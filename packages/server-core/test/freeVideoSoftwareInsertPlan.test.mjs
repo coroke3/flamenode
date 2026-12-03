@@ -256,3 +256,81 @@ test("MIG-0651 software: unique catalog collision fails whole SQLite transaction
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM video_softwares").get().n, 0);
   } finally { sqlite.close(); }
 });
+
+test("MIG-0651 software: bounded lookup receipt cannot silently replace alias or catalog identity", async () => {
+  const row=(softwareId,normalizedName,normalizedAlias=null)=>({softwareId,normalizedName,normalizedAlias});
+  const direct=[..."abcd"].map(name=>row("direct-"+name,name));
+  const aliases=[..."abcd"].map(name=>row("alias-"+name,"other-"+name,name));
+  const cases=[
+    [[],true], [direct,true], [aliases,true], [[...direct,...aliases],true],
+    [[row("one","legacy name","a"),row("one","legacy name","b")],true],
+    [[row("one","","a")],true], // legacy alias target name need not be normalized anew
+    [[row("one","b","a")],true],
+    [[row("one","a"),row("two","b","a")],true],
+    [[row("one","a","a"),row("one","a","b")],true],
+    [null,false], [{length:0},false], ["",false], [new Set(),false],
+    [[...direct,...aliases,row("extra","x","a")],false],
+    [[row("one","other")],false], [[row("one","a","foreign")],false],
+    [[row("one","a","")],false], [[row("one","a",1)],false],
+    [[row("","a")],false], [[row(" ","a")],false], [[row(1,"a")],false],
+    [[row("one",null,"a")],false], [[row("one",1,"a")],false],
+    [[row("one","a"),row("one","a")],false],
+    [[row("one","a","a"),row("one","a","a")],false],
+    [[row("one","a","a"),row("two","b","a")],false],
+    [[row("one","a","a"),row("one","b","b")],false],
+    [[row("one","a","a"),row("two","a","b")],false],
+    [[row("one","a"),row("one","a","a")],false],
+    [[row("one","a","a"),row("one","a")],false],
+    [[{softwareId:"one",normalizedName:"a"}],false],
+    [[Object.create(row("one","a"))],false],
+    [[null],false], [[["one","a",null]],false],
+    [Array(1),false],
+  ];
+  let hooks=0;
+  const getterRow={...row("one","a")};
+  Object.defineProperty(getterRow,"softwareId",{get(){hooks++;return "one"}});
+  cases.push([[getterRow],false]);
+  const getterSlot=[];
+  Object.defineProperty(getterSlot,"0",{get(){hooks++;return row("one","a")}});
+  cases.push([getterSlot,false]);
+  const customIterator=[row("one","a")];
+  customIterator[Symbol.iterator]=()=>{hooks++;throw Error("iterator")};
+  cases.push([customIterator,true]);
+  const args={videoId:"v",actorUserId:"u",raw:"A,B,C,D",now:NOW};
+  for(const [receipt,valid] of cases){
+    const stats={reads:0,prepares:0};
+    let selects=0;
+    const db={
+      select(){
+        const outer=++selects===1;
+        const q={from:()=>q,leftJoin:()=>q,where:()=>{
+          if(!outer)return {subquery:true};
+          stats.reads++;return receipt;
+        }};
+        return q;
+      },
+      run(expr){stats.prepares++;return {sqlExpr:expr}},
+      insert(table){return {values:values=>{stats.prepares++;return {table,values}}}},
+    };
+    if(valid){
+      const plan=await buildFreeVideoSoftwareInsertPlan(db,args);
+      assert.equal(plan.expectedChanges[0],null);
+      assert.equal(stats.prepares,plan.statements.length);
+      assert.ok(plan.audits.every(a=>a.strict&&a.actor_user_id==="u"));
+      if(receipt===cases[3][0]){
+        assert.deepEqual(plan.audits.map(a=>a.after.software_id),["alias-a","alias-b","alias-c","alias-d"]);
+        assert.deepEqual(plan.expectedChanges,[null,4]);
+      }
+      if(receipt===cases[4][0]){
+        const links=plan.audits.filter(a=>a.table_name==="video_softwares");
+        assert.equal(links[0].after.software_id,"one");
+        assert.equal(links.filter(a=>a.after.software_id==="one").length,1);
+      }
+    }else{
+      await assert.rejects(()=>buildFreeVideoSoftwareInsertPlan(db,args),/free_video_software_lookup_receipt_invalid/);
+      assert.equal(stats.prepares,0,"invalid receipt must stop before any statement preparation");
+    }
+    assert.equal(stats.reads,1);
+  }
+  assert.equal(hooks,0);
+});

@@ -45,6 +45,57 @@ export function buildFreeVideoSoftwareSelectionGuardSql(
   `;
 }
 
+/** The existing UNIQUE indexes and LEFT JOIN bound this receipt to at most
+ * one row per requested alias, plus one null-alias row per requested name.
+ * A catalog may appear for several distinct aliases, but never with conflicting
+ * names or both a null and a matching alias. Do not normalize stored identity.
+ * This checks receipt shape, not completeness/freshness: the existing
+ * transaction-time selection guard still has to re-evaluate all input keys.
+ */
+function decodeSoftwareLookup(
+  rows: unknown, names: readonly string[], aliasKeys: readonly string[],
+) {
+  const invalid = () => new Error("free_video_software_lookup_receipt_invalid");
+  const own = (object: object, key: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (!descriptor || !("value" in descriptor)) throw invalid();
+    return descriptor.value;
+  };
+  if (!Array.isArray(rows)) throw invalid();
+  const length = own(rows, "length");
+  if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+      length < 0 || length > names.length + aliasKeys.length) throw invalid();
+  const aliasByKey = new Map<string, string>();
+  const catalogByName = new Map<string, string>();
+  const nameById = new Map<string, string>();
+  const nullAliasIds = new Set<string>();
+  const aliasedIds = new Set<string>();
+  const requestedNames = new Set(names);
+  const requestedAliases = new Set(aliasKeys);
+  for (let index = 0; index < length; index++) {
+    const row = own(rows, String(index));
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw invalid();
+    const id = own(row, "softwareId");
+    const name = own(row, "normalizedName");
+    const alias = own(row, "normalizedAlias");
+    if (typeof id !== "string" || !id.trim() || typeof name !== "string" ||
+        (nameById.has(id) && nameById.get(id) !== name) ||
+        (catalogByName.has(name) && catalogByName.get(name) !== id)) throw invalid();
+    if (alias === null) {
+      if (!requestedNames.has(name) || nullAliasIds.has(id) || aliasedIds.has(id)) throw invalid();
+      nullAliasIds.add(id);
+    } else {
+      if (typeof alias !== "string" || !requestedAliases.has(alias) ||
+          aliasByKey.has(alias) || nullAliasIds.has(id)) throw invalid();
+      aliasByKey.set(alias, id);
+      aliasedIds.add(id);
+    }
+    nameById.set(id, name);
+    catalogByName.set(name, id);
+  }
+  return { aliasByKey, catalogByName };
+}
+
 /**
  * MIG-0651 SA-086 U02 UNMOUNTED: bounded new-video software INSERT plan.
  * Mirrors CURRENT alias-first resolution and active catalog lookup. Unlike
@@ -98,11 +149,7 @@ export async function buildFreeVideoSoftwareInsertPlan(
         )),
       ),
     ));
-  const aliasByKey = new Map(matching
-    .filter((row) => row.normalizedAlias !== null)
-    .map((row) => [row.normalizedAlias!, row.softwareId]));
-  const catalogByName = new Map(matching.map((row) =>
-    [row.normalizedName, row.softwareId]));
+  const { aliasByKey, catalogByName } = decodeSoftwareLookup(matching, names, aliasKeys);
   const newCatalogs: (typeof softwareCatalog.$inferSelect)[] = [];
   const links: (typeof videoSoftwares.$inferSelect)[] = [];
   const seen = new Set<string>();
