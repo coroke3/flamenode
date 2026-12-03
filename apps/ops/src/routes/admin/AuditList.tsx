@@ -1,8 +1,8 @@
 import * as React from "react";
-import { useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { createAdminAuditApi, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { auditDetailSegment, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
+import { auditDetailSegment, auditFilterHref, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
@@ -38,6 +38,9 @@ export function AuditList({
 }: { search?: string; fetchFn?: OpsFetch }): React.ReactElement {
   // The router owns the current location, including same-route query changes.
   const { search: routerSearch } = useLocation();
+  const navigate = useNavigate();
+  const [retryKey, setRetryKey] = React.useState(0);
+  const retry = () => setRetryKey(value => value + 1);
   const search = explicitSearch ?? routerSearch;
   const query = React.useMemo(() => parseAuditListQuery(search), [search]);
   // The shared read hook keys by string, not loader identity. Rotate the
@@ -51,14 +54,30 @@ export function AuditList({
   const api = React.useMemo(() => createAdminAuditApi(fetchFn), [fetchFn]);
   const data = useApiResult(
     (signal) => api.list(query, signal),
-    JSON.stringify([generation,query]),
+    JSON.stringify([generation,query,retryKey]),
   );
-  return <AuditListContent query={query} state={data} api={api} />;
+  const submitFilters = (href: string): void => {
+    // A repeated explicit search is a fresh read even when normalization
+    // leaves the same key. The new read retires the old private receipt.
+    if (href === auditViewHref(query, query.view)) retry();
+    if (href !== "/admin/audit" + routerSearch) void navigate(href);
+  };
+  return <AuditListContent query={query} state={data} api={api}
+    onRetry={retry} onFilter={explicitSearch === undefined ? submitFilters : undefined}
+    routedLinks={explicitSearch === undefined} />;
+}
+
+/** Route-owned navigation with a native anchor fallback for the standalone view. */
+function AuditListLink({ href, routed, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & {
+  href: string; routed: boolean;
+}): React.ReactElement {
+  return routed ? <Link to={href} {...props} /> : <a href={href} {...props} />;
 }
 
 /** Stateless view is exported for parity/SSR tests; access control remains server-side. */
-export function AuditListContent({ query, state, api }: {
+export function AuditListContent({ query, state, api, onFilter, onRetry, routedLinks = false }: {
   query: AuditListQuery; state: OpsDataState<AdminAuditListResponseWithDiffSummary>; api: AuditAuditApi;
+  onFilter?: (href: string) => void; onRetry?: () => void; routedLinks?: boolean;
 }): React.ReactElement {
   return (
     <section className="fn-public-container fn-page" aria-label="監査ログ">
@@ -67,18 +86,20 @@ export function AuditListContent({ query, state, api }: {
         <p>管理操作を新しい順に表示します。before / after の変更キーをサマリで確認できます。</p>
       </header>
       <nav aria-label="監査メニュー" className="fn-panel-actions">
-        <a href="/admin/audit" aria-current="page">監査一覧</a>
-        <a href="/admin/audit/restore">復元履歴</a>
-        <a href="/admin/audit/settings">監査設定</a>
+        <AuditListLink routed={routedLinks} href="/admin/audit" aria-current="page">監査一覧</AuditListLink>
+        <AuditListLink routed={routedLinks} href="/admin/audit/restore">復元履歴</AuditListLink>
+        <AuditListLink routed={routedLinks} href="/admin/audit/settings">監査設定</AuditListLink>
       </nav>
-      <AuditFilterForm key={JSON.stringify(query)} query={query} />
+      <AuditFilterForm key={JSON.stringify(query)} query={query} onFilter={onFilter} />
       {state.status === "loading" ? <p role="status">読み込み中...</p>
         : state.status === "anonymous" ? <p role="alert">セッションが期限切れです。<a href="/entry">ログイン</a></p>
         : state.status === "forbidden" ? <p role="alert">監査ログを閲覧する権限がありません。</p>
         : state.status === "unsupported" ? <p role="alert">監査ログAPIは現在利用できません。</p>
         : state.status === "notFound" ? <p role="alert">監査ログが見つかりません。</p>
-        : state.status === "unavailable" ? <p role="alert">監査ログの取得に失敗しました。<a href={auditViewHref(query, query.view)}>再読み込み</a></p>
-        : <AuditResults query={query} data={state.data} api={api} />}
+        : state.status === "unavailable" ? <p role="alert">監査ログの取得に失敗しました。{onRetry
+          ? <button type="button" className="fn-btn fn-btn-sm" onClick={onRetry}>再読み込み</button>
+          : <a href={auditViewHref(query, query.view)}>再読み込み</a>}</p>
+        : <AuditResults query={query} data={state.data} api={api} routedLinks={routedLinks} />}
     </section>
   );
 }
@@ -93,8 +114,14 @@ function FilterSelect({ name, value, options }: {
     </select>
   </label>;
 }
-function AuditFilterForm({ query }: { query: AuditListQuery }): React.ReactElement {
+function AuditFilterForm({ query, onFilter }: {
+  query: AuditListQuery; onFilter?: (href: string) => void;
+}): React.ReactElement {
   return <form method="get" action="/admin/audit" className="fn-panel fn-audit-filters"
+    onSubmit={onFilter ? event => {
+      event.preventDefault();
+      onFilter(auditFilterHref(new FormData(event.currentTarget)));
+    } : undefined}
     style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
     <FilterSelect name="table" value={query.table} options={TABLES.map(x => [x,x] as [string,string])} />
     <FilterSelect name="operation" value={query.operation} options={OPERATIONS.map(x => [x,x] as [string,string])} />
@@ -108,17 +135,17 @@ function AuditFilterForm({ query }: { query: AuditListQuery }): React.ReactEleme
     <button type="submit" className="fn-btn fn-btn-primary">絞り込む</button>
   </form>;
 }
-function AuditResults({ query, data, api }: {
-  query: AuditListQuery; data: AdminAuditListResponseWithDiffSummary; api: AuditAuditApi;
+function AuditResults({ query, data, api, routedLinks }: {
+  query: AuditListQuery; data: AdminAuditListResponseWithDiffSummary; api: AuditAuditApi; routedLinks: boolean;
 }): React.ReactElement {
   const operators = new Map(data.operators.map(operator => [operator.id, operator]));
   return <>
     <div className="fn-panel-actions" style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
       <span>{data.rows.length} 件表示中 (上限 {data.limit})</span>
       <nav role="tablist" aria-label="表示切替">
-        {VIEWS.map(({mode,label}) => <a key={mode} role="tab" aria-selected={query.view === mode}
+        {VIEWS.map(({mode,label}) => <AuditListLink key={mode} routed={routedLinks} role="tab" aria-selected={query.view === mode}
           className={"fn-btn fn-btn-sm " + (query.view === mode ? "fn-btn-primary" : "fn-btn-ghost")}
-          href={auditViewHref(query,mode)}>{label}</a>)}
+          href={auditViewHref(query,mode)}>{label}</AuditListLink>)}
       </nav>
     </div>
     {data.truncated && <p role="status" className="fn-entry-status fn-entry-status--warn">

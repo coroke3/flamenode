@@ -12,12 +12,12 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { parseAuditListQuery, auditListApiPath, auditViewHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
+import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
 import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditList, AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
-import { MemoryRouter, Routes, Route, useNavigate, matchRoutes } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useNavigate, useLocation, matchRoutes } from "react-router-dom";
 
 const row = (overrides={}) => ({
   id:"aud-1",table_name:"videos",target_id:"v1",operation:"UPDATE",
@@ -2482,6 +2482,118 @@ test("MIG-0733 U03: settings parent retains pending save lock and retires old re
   } finally {
     if(root)await React.act(async()=>root.unmount());
     target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
+
+test("MIG-0733 U01: submitted audit filters preserve the canonical GET scope", () => {
+  for (const view of ["table", "timeline", "cards", "unknown"]) {
+    for (const limit of ["", "0", "25", "99.8", "500", "NaN"]) {
+      const fields = new Map(Object.entries({
+        view, limit, table: " videos ", operation: " update ", actor: " op/1 &?#日本語 ",
+        record: " v+1 ", restore_status: "restorable", since: "2026-12-01", until: "2026-12-02",
+        operator: "wrong", other: "ignored",
+      }));
+      const href = auditFilterHref(fields);
+      const params = new URLSearchParams(href.split("?")[1]);
+      assert.equal(href.split("?")[0], "/admin/audit");
+      assert.equal(params.get("actor"), "op/1 &?#日本語");
+      assert.equal(params.get("record"), "v+1");
+      assert.equal(params.get("table"), "videos");
+      assert.equal(params.get("operation"), "UPDATE");
+      assert.equal(params.get("restore_status"), "restorable");
+      assert.equal(params.get("since"), "2026-12-01");
+      assert.equal(params.get("until"), "2026-12-02");
+      assert.equal(params.get("operator"), null);
+      assert.equal(params.get("other"), null);
+      assert.equal(params.get("view"), view === "unknown" ? "table" : view);
+      assert.equal(params.get("limit"), ({ "": "50", "0": "50", "25": "25", "99.8": "99", "500": "100", "NaN": "50" })[limit]);
+      assert.equal(auditViewHref(parseAuditListQuery(params), parseAuditListQuery(params).view), href);
+      assert.equal(auditListApiPath(parseAuditListQuery(params)).includes("view="), false);
+    }
+  }
+  assert.equal(auditFilterHref(new Map([["actor", ""], ["operator", "wrong"], ["limit", "25"]])),
+    "/admin/audit?limit=25&view=table");
+  assert.equal(auditFilterHref(new Map([["actor", { name: "not-text" }], ["operation", "bogus"]])),
+    "/admin/audit?limit=50&view=table");
+});
+
+test("MIG-0733 U01: mounted filter, view switch and retry stay inside the audit SPA", async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>',
+    { url: "https://flamenode.test/admin/audit" });
+  const globals = Object.fromEntries(["window","document","navigator","HTMLElement","Node","Event","FormData"].map(
+    k => [k, k === "window" ? dom.window : dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+  const previous = new Map(Object.keys(globals).map(k => [k, Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root;
+  const pending = [];
+  const fetchFn = (url,init) => new Promise(resolve => pending.push({url,init,resolve}));
+  const json = (status,body) => new Response(JSON.stringify(body),{status});
+  function Probe() {
+    const location = useLocation();
+    return React.createElement("output",{id:"route"},location.pathname+location.search);
+  }
+  try {
+    for (const [k,v] of Object.entries(globals)) Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target = document.getElementById("root");
+    root = createRoot(target);
+    const settle = (index,status,body) => React.act(async () => pending[index].resolve(json(status,body)));
+    const submit = () => React.act(async () => target.querySelector("form").dispatchEvent(
+      new dom.window.Event("submit",{bubbles:true,cancelable:true})));
+    const click = label => React.act(async () => {
+      const link = [...target.querySelectorAll("a,button")].find(el => el.textContent.trim() === label);
+      assert.ok(link,label);
+      link.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true,button:0}));
+    });
+    const marker = actor => ({...sample,limit:25,rows:[row({actor_user_id:actor,
+      actor_snapshot_json:JSON.stringify({discord_name:actor,x_name:null,x_user_id:null})})],operators:[]});
+    await React.act(async () => root.render(React.createElement(MemoryRouter,
+      {initialEntries:["/admin/audit?operator=OLD_ACTOR&limit=25"]},
+      React.createElement(Probe),React.createElement(Routes,null,
+        React.createElement(Route,{path:"/admin/audit",element:React.createElement(AuditList,{fetchFn})}),
+        React.createElement(Route,{path:"/admin/audit/restore",element:React.createElement("p",null,"RESTORE_ROUTE")})))));
+    assert.equal(pending[0].url,"/api/admin-read/audit?actor=OLD_ACTOR&limit=25");
+    await settle(0,200,marker("OLD_ACTOR"));
+    assert.match(target.textContent,/OLD_ACTOR/);
+    target.querySelector('input[name="actor"]').value = " NEW/ACTOR &?# ";
+    await submit();
+    const apiPath = "/api/admin-read/audit?actor=NEW%2FACTOR+%26%3F%23&limit=25";
+    const href = "/admin/audit?actor=NEW%2FACTOR+%26%3F%23&limit=25&view=table";
+    assert.equal(target.querySelector("#route").textContent,href);
+    assert.equal(pending.length,2);
+    assert.equal(pending[1].url,apiPath);
+    assert.equal(pending[0].init.signal.aborted,true);
+    assert.doesNotMatch(target.textContent,/OLD_ACTOR/);
+    await settle(1,200,marker("NEW/ACTOR &?#"));
+    assert.match(target.textContent,/NEW\/ACTOR &\?#/);
+    await click("カード");
+    assert.equal(target.querySelector("#route").textContent,href.replace("view=table","view=cards"));
+    assert.equal(pending.length,3);
+    assert.equal(pending[2].url,apiPath);
+    assert.equal(pending[1].init.signal.aborted,true);
+    await settle(2,503,{});
+    assert.doesNotMatch(target.textContent,/NEW\/ACTOR &\?#/);
+    assert.match(target.textContent,/監査ログの取得に失敗/);
+    await click("再読み込み");
+    assert.equal(pending.length,4);
+    assert.equal(pending[3].url,apiPath);
+    assert.equal(pending[2].init.signal.aborted,true);
+    await settle(3,200,marker("NEW/ACTOR &?#"));
+    assert.equal(target.querySelector('[role="tab"][aria-selected="true"]').textContent,"カード");
+    await submit(); // Explicit submit of the same normalized query is a new read.
+    assert.equal(pending.length,5);
+    assert.equal(pending[4].url,apiPath);
+    assert.equal(pending[3].init.signal.aborted,true);
+    await settle(4,200,marker("NEW/ACTOR &?#"));
+    await click("復元履歴");
+    assert.match(target.textContent,/RESTORE_ROUTE/);
+    assert.equal(target.querySelector("#route").textContent,"/admin/audit/restore");
+    assert.equal(pending[4].init.signal.aborted,true);
+    assert.equal(dom.window.location.href,"https://flamenode.test/admin/audit");
+    assert.ok(pending.every(call=>call.init.method==="GET"&&call.init.cache==="no-store"&&call.init.credentials==="same-origin"));
+  } finally {
+    if(root)await React.act(async()=>root.unmount());
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
     dom.window.close();
   }

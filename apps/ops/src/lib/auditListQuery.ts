@@ -63,6 +63,20 @@ export function auditViewHref(query: AuditListQuery, view: AuditView): string {
   return "/admin/audit?" + params.toString();
 }
 
+/** Submit only the visible CURRENT GET form fields, through the same
+ * normalization as a direct URL. Do not carry an old operator alias or
+ * arbitrary query keys into a new privileged search.
+ */
+export function auditFilterHref(fields: Pick<FormData, "get">): string {
+  const params = new URLSearchParams();
+  for (const key of ["table","operation","actor","record","restore_status","since","until","limit","view"] as const) {
+    const value = fields.get(key);
+    if (typeof value === "string") params.set(key, value);
+  }
+  const query = parseAuditListQuery(params);
+  return auditViewHref(query, query.view);
+}
+
 /** The existing Ops detail route cannot round-trip every legacy TEXT ID.
  * Never normalize or substitute a stored identity. This is a local
  * read/navigation guard, not a persistence rule or a recovery contract.
