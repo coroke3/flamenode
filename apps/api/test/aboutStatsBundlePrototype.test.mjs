@@ -575,6 +575,53 @@ test("U02b cache adapter synchronous cache exceptions preserve 200", async () =>
   assert.deepEqual(log, ["match", "put"]);
 });
 
+test("U02b failed cache repairs release their unused clone without delaying the canonical response", { timeout: 10000 }, async () => {
+  for (const mode of ["sync-fail", "reject", "late-reject", "reject-consumed", "success", "pending", "late-success"]) {
+    for (const cleanup of ["native", "pending", "reject", "throw"]) {
+      let repair, settle, fail;
+      let puts = 0, cancels = 0;
+      const pending = new Promise((resolve, reject) => { settle = resolve; fail = reject; });
+      const cache = {
+        async match() { return undefined; },
+        put(_key, response) {
+          puts++;
+          repair = response;
+          const body = response.body;
+          const nativeCancel = body.cancel.bind(body);
+          body.cancel = reason => {
+            cancels++;
+            const actual = nativeCancel(reason);
+            void actual.catch(() => undefined);
+            if (cleanup === "pending") return new Promise(() => {});
+            if (cleanup === "reject") return Promise.reject(new Error("cleanup rejected"));
+            if (cleanup === "throw") throw new Error("cleanup threw");
+            return actual;
+          };
+          if (mode === "sync-fail") throw new Error("write threw");
+          if (mode === "reject") return Promise.reject(new Error("write rejected"));
+          if (mode === "reject-consumed") return response.text().then(() => { throw new Error("consumed then rejected"); });
+          if (mode === "success") return response.text().then(() => undefined);
+          return pending;
+        },
+      };
+      const result = await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, cache);
+      await assertBundleCacheSuccess(result, statsA, "MISS");
+      assert.equal(puts, 1, mode + "/" + cleanup);
+      if (mode === "late-reject") {
+        assert.equal(cancels, 0, "do not cancel an in-progress write");
+        fail(new Error("late write rejection"));
+      } else if (mode === "pending" || mode === "late-success") {
+        assert.equal(cancels, 0, "provider retains its in-progress body");
+        assert.deepEqual(await repair.json(), { stats: statsA });
+        settle();
+      }
+      await new Promise(resolve => setImmediate(resolve));
+      const failed = ["sync-fail", "reject", "late-reject", "reject-consumed"].includes(mode);
+      assert.equal(cancels, failed ? 1 : 0, mode + "/" + cleanup);
+    }
+  }
+});
+
 for (const [name, candidate, epoch] of [
   ["missing", null, 7],
   ["stale", descriptor(), 8],
