@@ -213,11 +213,19 @@ async function loadSearchVideos(
       }
       options.sort((a, b) => a.total - b.total || a.gram.localeCompare(b.gram));
       const selected = options[0]!;
-      if (selected.pages.length <= STATIC_SEARCH_POSTINGS_MAX_QUERY_PAGES) {
+      const selectedBucket = staticSearchPostingBucket(selected.gram);
+      const lastPage = manifest.page_counts?.[selectedBucket];
+      // Producer parts are emitted in increasing page order. When present,
+      // the manifest's page inventory must also admit every selected key.
+      if (selected.total <= manifest.total &&
+          selected.pages.length <= STATIC_SEARCH_POSTINGS_MAX_QUERY_PAGES &&
+          selected.pages.every((number, index) =>
+            (index === 0 || number > selected.pages[index - 1]!) &&
+            (lastPage === undefined || number <= lastPage))) {
         const candidates = new Map<string, StaticSearchIndexVideo>();
         const generation = manifest.generation.slice("videos-".length);
         let pageMiss = false;
-        for (const pageNumber of selected.pages) {
+        for (const [part, pageNumber] of selected.pages.entries()) {
           const pageSnapshot = await loadPublicSnapshot({
             bucket,
             key: staticVideoSearchPostingPageObjectKey(
@@ -242,10 +250,22 @@ async function loadSearchVideos(
             pageMiss = true;
             break;
           }
-          for (const record of postingPage.records) {
-            if (record.gram !== selected.gram) continue;
-            for (const item of record.items) candidates.set(item.id, item);
+          // Aggregate cardinality alone cannot prove shard identity/order.
+          // The producer writes one record per gram per page, with a
+          // zero-based part ordinal and the directory's total.
+          const record = postingPage.records.find(row => row.gram === selected.gram);
+          if (!record || record.part !== part || record.total !== selected.total) {
+            pageMiss = true;
+            break;
           }
+          for (const item of record.items) {
+            if (candidates.has(item.id)) {
+              pageMiss = true;
+              break;
+            }
+            candidates.set(item.id, item);
+          }
+          if (pageMiss) break;
         }
 
         if (!pageMiss && candidates.size === selected.total) {

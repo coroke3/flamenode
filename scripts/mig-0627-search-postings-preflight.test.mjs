@@ -761,4 +761,65 @@ if (runUnderRootTsx(import.meta.url)) {
     assertNoD1(missing);
   });
 
+  test("MIG-0627 U02d T23: posting shard identity and ordering must match the selected directory", async (t) => {
+    const { staticSearchPostingBucket } = await import("@flamenode/server-core/publicData/searchPostingsCore");
+    const gram = "to", bucketId = staticSearchPostingBucket(gram);
+    const dirKey = staticVideoSearchPostingDirectoryObjectKey(generation, bucketId);
+    const pageKeys = [1, 2].map(n => staticVideoSearchPostingPageObjectKey(generation, bucketId, n));
+    const modes = ["off", "enforce"];
+    for (const mode of modes) {
+      for (const fault of ["healthy", "legacy-inventory", "reversed", "wrong-part",
+        "wrong-total", "missing-record", "duplicate-id", "outside-inventory", "excess-total"]) {
+        for (const withLite of [false, true]) {
+          const h = harness(t, mode);
+          if (mode === "enforce") {
+            await h.storage.put("visibility/blocked-entities.v1.json",
+              {schema_version:1,revision:1,generated_at:1700000000,entities:[]},
+              {httpMetadata:{etag:'"stable"'}});
+          }
+          const counts = Array(16).fill(0);
+          counts[bucketId] = fault === "outside-inventory" ? 1 : 2;
+          const manifest = {schema_version:1,generation:"videos-"+generation,
+            generated_at:1700000000,total:fault==="excess-total"?1:2,bucket_count:16,
+            backend:"postings-v1",buckets:[bucketId],page_counts:counts};
+          if (fault === "legacy-inventory") delete manifest.page_counts;
+          await h.storage.put(manifestKey, manifest);
+          await h.storage.put(dirKey, {schema_version:1,generation:"videos-"+generation,
+            bucket:bucketId,grams:{[gram]:{pages:fault==="reversed"?[2,1]:[1,2],total:2}}});
+          for (let i = 0; i < 2; i++) {
+            const record = {gram,part:i,total:2,items:[source[i]]};
+            if (i === 1 && fault === "wrong-part") record.part = 0;
+            if (i === 1 && fault === "wrong-total") record.total = 3;
+            if (i === 1 && fault === "duplicate-id") record.items = [source[0], source[1]];
+            if (i === 0 && fault === "missing-record") {record.gram="zz";record.items=[];}
+            if (i === 1 && fault === "missing-record") record.items=[source[0],source[1]];
+            await h.storage.put(pageKeys[i],{schema_version:1,generation:"videos-"+generation,
+              bucket:bucketId,page:i+1,records:[record]});
+          }
+          if (withLite) await seedLite(h.storage);
+          const {response,payload} = await h.query(gram);
+          const label = mode+"/"+fault+"/"+withLite;
+          const valid = fault === "healthy" || fault === "legacy-inventory";
+          if (valid) {
+            assert.equal(response.status,200,label);
+            assert.deepEqual(payload.items.map(x=>x.id),source.map(x=>x.id),label);
+            assert.equal(h.reads.includes(liteKey),false,label);
+          } else if (withLite) {
+            assert.equal(response.status,200,label);
+            assert.deepEqual(payload.items.map(x=>x.id),["lite-only-tokyo"],label);
+            assert.ok(h.reads.includes(liteKey),label);
+          } else {
+            assert.equal(response.status,503,label);
+            assert.equal(response.headers.get("Cache-Control"),"no-store",label);
+            assert.deepEqual(payload,{error:"static_list_unavailable"},label);
+          }
+          if (["reversed","outside-inventory","excess-total"].includes(fault))
+            assert.ok(pageKeys.every(key=>!h.reads.includes(key)),label+": no invalid shard reads");
+          assert.equal(h.d1.stats.statements,0,label);
+          assert.equal(h.d1.stats.writes,0,label);
+        }
+      }
+    }
+  });
+
 }
