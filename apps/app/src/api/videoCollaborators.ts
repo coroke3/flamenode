@@ -24,6 +24,32 @@ export function encodeCollaboratorVideoId(videoId: string): string | null {
   }
 }
 
+/** The GET producer bounds both lists at 100 and aggregates subjects by
+ * exact stored normalized X ID. Public members are raw ordered rows and may
+ * legitimately repeat an X ID or have no X ID. Never infer write authority
+ * from this consistency check; the server remains authoritative.
+ */
+export function validEditPermissionsReceipt(data: EditPermissionsResponse, videoId: string): boolean {
+  if (data.kind === "no_access") return true;
+  if (data.video.id !== videoId || data.subjects.length > 100 || data.publicMembers.length > 100) return false;
+  if (!data.showCollabSection) {
+    return data.video.collaboration_type !== "collab" && data.subjects.length === 0 &&
+      data.publicMembers.length === 0 && !data.truncated;
+  }
+  // The producer computes showCollabSection before the byte cut. A
+  // truncated solo receipt may legitimately have lost all its subjects.
+  if (data.video.collaboration_type !== "collab" && data.subjects.length === 0 && !data.truncated) return false;
+  const seen = new Set<string>();
+  for (const subject of data.subjects) {
+    if (!subject.x_user_id || seen.has(subject.x_user_id) ||
+        (subject.can_edit !== 0 && subject.can_edit !== 1) ||
+        (subject.is_public_member !== 0 && subject.is_public_member !== 1) ||
+        (subject.can_edit !== 1 && subject.is_public_member !== 1)) return false;
+    seen.add(subject.x_user_id);
+  }
+  return true;
+}
+
 export async function getEditPermissions({
   videoId,
   privilegeModes,
@@ -74,7 +100,7 @@ export async function getEditPermissions({
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = EditPermissionsResponseSchema.safeParse(body);
     if (signal?.aborted) return { status: "unavailable" };
-    if (!parsed.success || (parsed.data.kind === "ok" && parsed.data.video.id !== videoId)) {
+    if (!parsed.success || !validEditPermissionsReceipt(parsed.data, videoId)) {
       return { status: "invalid" };
     }
     return { status: "ok", data: parsed.data };

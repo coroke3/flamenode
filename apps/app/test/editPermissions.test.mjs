@@ -578,7 +578,10 @@ test("MIG-0715 U03: admin menu retires before passive effects on resource and mo
 test("MIG-0715 U03: CURRENT audit footnote retains decorative info icon on authorized views", async () => {
   for (const showCollabSection of [true, false]) {
     const receipt = { ...permissionReceipt("A", "video"), privilegeMode: "admin", showCollabSection };
-    if (!showCollabSection) receipt.subjects = [];
+    if (!showCollabSection) {
+      receipt.subjects = [];
+      receipt.video = { ...receipt.video, collaboration_type: "solo" };
+    }
     const m = await mountPermissions("/dashboard/edit/A/permissions", async () => ok(receipt));
     try {
       const footnote = m.container.querySelector(".fn-page-footnote");
@@ -841,7 +844,9 @@ test("MIG-0715 U03b post-write refresh keeps the read view visible without LOADI
   let loads = 0;
   let resolveRefresh;
   const after = permissionReceipt("A", "after");
-  after.subjects = after.subjects.map((subject) => ({ ...subject, can_edit: 0 }));
+  // Hono omits a revoked hidden editor from the subject projection.
+  after.subjects = after.subjects.filter(subject => subject.is_public_member === 1)
+    .map(subject => ({ ...subject, can_edit: 0 }));
   const load = async () => {
     loads += 1;
     if (loads === 1) return ok(permissionReceipt("A", "before"));
@@ -1218,6 +1223,105 @@ test("MIG-0715: an authority generation change retires private receipts before p
     assert.equal(writes, 1, "authority refresh never replays a mutation");
   } finally {
     await act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("MIG-0715 U01: GET enforces producer list bounds and subject identity invariants", async () => {
+  const base = permissionReceipt("A", "bounded");
+  const subject = base.subjects[0];
+  const member = { x_user_id: "coauthor", display_name: "Public", role: null, can_edit: 0 };
+  const many = n => Array.from({ length: n }, (_, i) => ({ ...subject, x_user_id: "x" + i }));
+  const solo = { ...base, video: { ...base.video, collaboration_type: "solo" } };
+  const personal = { ...solo, showCollabSection: false, subjects: [], publicMembers: [], truncated: false };
+  const valid = [
+    base, personal, { kind: "no_access", privilegeMode: "event" },
+    { ...base, subjects: [], publicMembers: [] },
+    { ...base, subjects: many(100), publicMembers: Array(100).fill(member) },
+    { ...base, subjects: many(100), publicMembers: Array(100).fill(member), truncated: true },
+    { ...base, publicMembers: [member, member, { ...member, x_user_id: null }, { ...member, can_edit: 7 }] },
+    { ...base, subjects: [{ ...subject, x_user_id: "legacy/handle" }, { ...subject, x_user_id: " foo" }] },
+    { ...base, subjects: [{ ...subject, can_edit: 0, is_public_member: 1 }] },
+    solo, { ...solo, subjects: [], truncated: true },
+  ];
+  const invalid = [
+    { ...base, subjects: many(101) }, { ...base, subjects: many(101), truncated: true },
+    { ...base, publicMembers: Array(101).fill(member) }, { ...base, publicMembers: Array(101).fill(member), truncated: true },
+    { ...base, subjects: [subject, subject] },
+    { ...base, subjects: [subject, { ...subject, display_name: "other", can_edit: 0, is_public_member: 1 }] },
+    { ...base, subjects: [{ ...subject, x_user_id: "" }] },
+    { ...base, subjects: [{ ...subject, can_edit: 2 }] },
+    { ...base, subjects: [{ ...subject, can_edit: -1 }] },
+    { ...base, subjects: [{ ...subject, is_public_member: 2 }] },
+    { ...base, subjects: [{ ...subject, can_edit: 0, is_public_member: 0 }] },
+    { ...personal, subjects: [subject] },
+    { ...personal, publicMembers: [member] },
+    { ...personal, truncated: true },
+    { ...base, showCollabSection: false, subjects: [] },
+    { ...solo, subjects: [], truncated: false },
+    { ...base, video: { ...base.video, id: "B" } },
+  ];
+  for (const [cases, expected] of [[valid, "ok"], [invalid, "invalid"]]) {
+    for (const data of cases) {
+      let calls = 0;
+      const result = await getEditPermissions({
+        videoId: "A", privilegeModes: [],
+        fetchFn: async (path, init) => {
+          calls++;
+          assert.equal(path, "/api/personal/edit/A/permissions");
+          assert.equal(init.redirect, "error");
+          return res(200, data);
+        },
+      });
+      assert.equal(result.status, expected);
+      assert.equal(calls, 1);
+      if (expected === "ok") assert.deepEqual(result.data, data);
+      else assert.deepEqual(result, { status: "invalid" });
+    }
+  }
+});
+
+test("MIG-0715 U03b: contradictory list refresh evicts old permission data and recovers only by GET", async () => {
+  const previousFetch = globalThis.fetch;
+  let loads = 0, writes = 0;
+  const before = permissionReceipt("A", "old");
+  const fresh = permissionReceipt("A", "recovered");
+  const row = before.subjects[0];
+  const broken = [
+    { ...before, subjects: [row, row] },
+    { ...before, publicMembers: Array.from({ length: 101 }, (_, i) => ({
+      x_user_id: "member" + i, display_name: "Member", role: null, can_edit: 0,
+    })) },
+    { ...before, showCollabSection: false },
+  ];
+  const load = async () => {
+    loads++;
+    return ok(loads === 1 ? before : loads <= 4 ? broken[loads - 2] : fresh);
+  };
+  globalThis.fetch = async () => {
+    writes++;
+    return res(200, { ok: true, videoId: "A", message: "解除しました。" });
+  };
+  const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
+  try {
+    assert.ok(m.container.querySelector("#video-collab-perms"));
+    await press(m.container, "変更");
+    await press(m.container, "解除する");
+    for (let i = 0; i < broken.length; i++) {
+      assert.equal(loads, i + 2);
+      assert.equal(writes, 1);
+      assert.match(m.container.textContent, /編集権限情報を確認できません/);
+      assert.doesNotMatch(m.container.textContent, /private-old|private-recovered/);
+      assert.equal(m.container.querySelector("#video-collab-perms"), null);
+      assert.deepEqual([...m.container.querySelectorAll("button")].map(b => b.textContent.trim()), ["再取得"]);
+      await press(m.container, "再取得");
+    }
+    assert.equal(loads, 5);
+    assert.equal(writes, 1);
+    assert.match(m.container.textContent, /private-recovered/);
+    assert.ok(m.container.querySelector("#video-collab-perms"));
+  } finally {
+    await m.unmount();
     globalThis.fetch = previousFetch;
   }
 });

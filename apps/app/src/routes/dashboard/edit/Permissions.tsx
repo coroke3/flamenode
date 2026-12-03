@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import type { EditPermissionsResponse } from "@flamenode/contracts";
-import { getEditPermissions, type EditPermissionsReadResult } from "../../../api/videoCollaborators.js";
+import { getEditPermissions, validEditPermissionsReceipt, type EditPermissionsReadResult } from "../../../api/videoCollaborators.js";
 import { VideoCollabPermsManager } from "../../../components/VideoCollabPermsManager.js";
 import type { NotificationUrlEnv, NotificationRuntimeMode } from "../../../lib/videoPermissionNotification.js";
 import { AuthUnavailable, BannedNotice, LoginRequired, SessionLoading } from "../../guard.js";
@@ -188,8 +188,8 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
       .then(
         (result) => {
           if (controller.signal.aborted) return;
-          // Even an injected loader cannot display a receipt for another video.
-          const ownedResult = result.status === "ok" && result.data.kind === "ok" && result.data.video.id !== id
+          // Even an injected loader must supply the same bounded, coherent receipt.
+          const ownedResult = result.status === "ok" && !validEditPermissionsReceipt(result.data, id)
             ? { status: "invalid" as const }
             : result;
           if (preservePrevious && ownedResult.status === "unavailable") {
