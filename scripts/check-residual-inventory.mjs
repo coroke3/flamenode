@@ -290,6 +290,14 @@ export function extractConfigRows(source,config) {
       } else if(Object.hasOwn(d,"workers_dev")) {
         throw Error(where+": unexpected background workers_dev (review required)");
       }
+      // Script-bearing templates must preserve the tracked size-reduction
+      // setting. A matching binding ledger is not a script-upload size check.
+      if(STATIC_ONLY_CONFIGS.has(config)) {
+        if(Object.hasOwn(d,"minify"))
+          throw Error(where+": unexpected static-only minify (review required)");
+      } else if(d.minify!==true) {
+        throw Error(where+": expected minify = true (review required)");
+      }
       if("name" in d) add("worker.name","name",req("name"));
       if("main" in d) add("worker.main","main",req("main"));
     } else if(section==="build") {

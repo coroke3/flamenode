@@ -882,3 +882,24 @@ test("T79: the target gateway's CURRENT Auth.js service remains a retirement dep
   for(const gate of ["MIG-0805","MIG-0901","MIG-0904"])
     assert.ok(dependencies[0].retirement.includes(gate),gate);
 });
+
+test("T80: executable Worker minify settings cannot silently drift",()=>{
+  const executable=[["wrangler.toml",web],[sitePath,site],[apiPath,api],
+    [fastPath,fast],[contentPath,content],[syncPath,sync]];
+  for(const [path,source] of executable) {
+    const rows=extractConfigRows(source,path);
+    for(const replacement of ["minify = false","", "# minify = true",'minify = "true"',"minify = 1"]) {
+      const changed=source.replace("minify = true",replacement);
+      assert.notEqual(changed,source,path);
+      assert.throws(()=>extractConfigRows(changed,path),/expected minify = true/,path);
+    }
+    assert.deepEqual(extractConfigRows(source.replace("minify = true","minify = true # size guard"),path),rows);
+  }
+  for(const [path,source] of [[appPath,app],[opsPath,ops]]) {
+    for(const setting of ["true","false",'"true"',"1"]) {
+      const changed=source.replace("workers_dev = false","workers_dev = false\nminify = "+setting);
+      assert.notEqual(changed,source,path);
+      assert.throws(()=>extractConfigRows(changed,path),/unexpected static-only minify/,path);
+    }
+  }
+});
