@@ -28,7 +28,11 @@ function setup(rows) {
 }
 function run(db,input) {
   const query = dialect.sqlToQuery(buildSlotBatchCasMutation(input));
-  assert.ok(query.params.length <= 4, "bounded binds for <=3 rows");
+  const fixedBinds = input.kind === "delete-available" ? 2
+    : input.kind === "update-labels" ? 4 : 3;
+  assert.equal(query.params.length, fixedBinds + input.rows.length,
+    "one bound ID per validated row plus original scalar/JSON binds");
+  assert.ok(query.params.length <= 7, "bounded binds for <=3 rows");
   return db.prepare(query.sql).run(...query.params).changes;
 }
 function read(db,id) { return db.prepare("SELECT * FROM slots WHERE id=?").get(id); }
@@ -78,6 +82,42 @@ test("MIG-0656 U02b-3: reserved release clears reservations but retains slot lab
     assert.equal(after.updated_at,201);
     assert.equal(run(db,{kind:"release-reserved",eventId:"event_1",rows:[row],updatedAt:202}),0);
   } finally { db.close(); }
+});
+
+test("MIG-0656: bounded slot DML seeks selected primary keys in dense events", () => {
+  for (const kind of ["delete-available", "release-reserved", "update-labels"]) {
+    const status = kind === "release-reserved" ? "reserved" : "available";
+    const rows = Array.from({ length: 2000 }, (_, i) => makeRow("slot-" + i, {
+      status, sort_order: i, start_time: 1000 + i,
+    }));
+    const unrelated = Array.from({ length: 100 }, (_, i) =>
+      makeRow("foreign-" + i, { event_id: "foreign", status }));
+    const db = setup([...rows, ...unrelated]);
+    try {
+      db.exec("CREATE INDEX slots_event_idx ON slots(event_id, start_time); ANALYZE;");
+      for (const n of [1, 2, 3]) {
+        const selected = [rows[0], rows[1000], rows[1999]].slice(0, n);
+        const input = { kind, eventId: "event_1", rows: selected, updatedAt: 201, label: "new" };
+        const q = dialect.sqlToQuery(buildSlotBatchCasMutation(input));
+        const fixedBinds = kind === "delete-available" ? 2 : kind === "update-labels" ? 4 : 3;
+        assert.equal(q.params.length, fixedBinds + n);
+        assert.match(q.sql, /slots\.id IN \(/);
+        assert.ok(selected.every(row => q.params.includes(row.id)));
+        const details = db.prepare("EXPLAIN QUERY PLAN " + q.sql).all(...q.params)
+          .map(row => row.detail);
+        assert.ok(details.some(detail => /SEARCH slots .*\(id=\?\)/i.test(detail)),
+          details.join("\n"));
+        db.exec("BEGIN");
+        assert.equal(db.prepare(q.sql).run(...q.params).changes, n);
+        assert.equal(read(db, "foreign-0").event_id, "foreign");
+        assert.equal(read(db, "slot-2").version, 2);
+        assert.equal(read(db, "slot-2").slot_label, "old");
+        db.exec("ROLLBACK");
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM slots").get().n, 2100);
+        assert.equal(read(db, "slot-0").version, 2);
+      }
+    } finally { db.close(); }
+  }
 });
 
 test("MIG-0656 U02b-3: SQL CAS detects changed snapshots and rejects out-of-event rows", () => {
@@ -246,7 +286,7 @@ test("MIG-0656: batch DML fences all strict-audit fields before committing", () 
         const before = db.prepare("SELECT *, hex(CAST(slot_label AS BLOB)) AS raw_label FROM slots ORDER BY id").all();
         const plan = buildSlotBatchAtomicPlan({ kind, eventId: "event_1", rows, updatedAt: 201, label: "new" });
         const compiled = dialect.sqlToQuery(plan.mutationStatement);
-        assert.ok(compiled.params.length <= 4);
+        assert.ok(compiled.params.length <= 7);
         db.exec("BEGIN");
         // The full DML predicate is independently necessary even when the
         // reserved-group precondition also catches some of these changes.

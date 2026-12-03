@@ -245,7 +245,7 @@ test("SA-059 SQL uses bound snapshot and mutation helper is not imported directl
   const query=dialect.sqlToQuery(plan.mutationStatement);
   assert.match(query.sql,/^\s*DELETE FROM slots/i);
   assert.match(query.sql,/json_each\(\?\)/);
-  assert.ok(query.params.length<=4);
+  assert.ok(query.params.length<=5, "two original binds plus at most three selected IDs");
   const {readFile}=await import("node:fs/promises");
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotAvailableDeleteChunkMutation/);

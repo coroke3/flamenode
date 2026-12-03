@@ -74,6 +74,11 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
     version: row.version,
   })));
 
+  // Bound the outer UPDATE/DELETE to the already validated 1..3 primary keys.
+  // A correlated JSON1 EXISTS alone lets SQLite walk every row of the event.
+  // Keep the exact event/status and all fourteen typed before-image predicates.
+  const idPredicate = sql`slots.id IN (${sql.join([...ids].map(id => sql`${id}`), sql`, `)})`;
+
   // Keep the ID lookup and one bound JSON1 receipt. Check each audit column
   // in the DML itself, including storage class and nullable byte-exact TEXT.
   // Even if a legacy writer fails to bump a revision, an old before-image
@@ -117,7 +122,7 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
     return sql`
       DELETE FROM slots
       WHERE event_id = ${eventId} AND status = 'available'
-        AND ${predicate}
+        AND ${idPredicate} AND ${predicate}
     `;
   }
   const now = input.updatedAt!;
@@ -126,7 +131,7 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
       UPDATE slots
       SET slot_label = ${label!}, updated_at = ${now},
           version = version + 1
-      WHERE event_id = ${eventId} AND ${predicate}
+      WHERE event_id = ${eventId} AND ${idPredicate} AND ${predicate}
     `;
   }
   return sql`
@@ -136,7 +141,7 @@ export function buildSlotBatchCasMutation(input: SlotBatchMutationInput): SQL {
         display_name = NULL, reservation_group_id = NULL,
         video_id = NULL, updated_at = ${now}, version = version + 1
     WHERE event_id = ${eventId} AND status = 'reserved'
-      AND ${predicate}
+      AND ${idPredicate} AND ${predicate}
   `;
 }
 
