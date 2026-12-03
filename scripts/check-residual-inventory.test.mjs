@@ -872,3 +872,13 @@ test("T78: app template Worker exposure, migration paths and static-only shape f
   assert.throws(()=>extractConfigRows(personalBinding,appPath),
     /static-only assets must not declare a binding/);
 });
+
+test("T79: the target gateway's CURRENT Auth.js service remains a retirement dependency",()=>{
+  const result=checkResidualInventory();
+  const dependencies=result.unknown.filter(row=>
+    row.config===sitePath && row.kind==="service.binding" &&
+    row.setting==="AUTH_ORIGIN" && row.value==="flamenode-web");
+  assert.equal(dependencies.length,1);
+  for(const gate of ["MIG-0805","MIG-0901","MIG-0904"])
+    assert.ok(dependencies[0].retirement.includes(gate),gate);
+});

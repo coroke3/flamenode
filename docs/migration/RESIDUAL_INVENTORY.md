@@ -30,7 +30,7 @@ Every distinct `name`, `main`, cron expression, Queue producer/consumer and bind
 | `apps/site/wrangler.toml` | r2.binding | `R2_STORAGE` | `flamenode-storage` | `apps/site` gateway non-production template; placeholder resource only | 対象外（TARGET template） |
 | `apps/site/wrangler.toml` | kv.binding | `KV` | checked-in placeholder ID | `apps/site` gateway non-production template | 対象外（TARGET template） |
 | `apps/site/wrangler.toml` | kv.binding | `VISIBILITY_KV` | checked-in placeholder ID | `apps/site` visibility deny fence template | 対象外（TARGET template） |
-| `apps/site/wrangler.toml` | service.binding | `AUTH_ORIGIN` | `flamenode-web` | `apps/site` Auth.js origin bridge while Phase 8 remains in CURRENT | 対象外（TARGET template） |
+| `apps/site/wrangler.toml` | service.binding | `AUTH_ORIGIN` | `flamenode-web` | `apps/site` Auth.js origin bridge while Phase 8 remains in CURRENT | 未定（MIG-0805 cutover proposal + separately approved cutover; MIG-0901 verify no remaining dependency on `flamenode-web` before MIG-0904 retirement） |
 | `apps/api/wrangler.toml` | worker.name | `name` | `flamenode-hono-api` | `apps/api` Hono API target (MIG-0628; non-production dry-run template only) | 対象外（TARGET template） |
 | `apps/api/wrangler.toml` | worker.main | `main` | `./src/index.ts` | `apps/api` Hono API target; not deployed | 対象外（TARGET template） |
 | `apps/api/wrangler.toml` | d1.binding | `DB` | `flamenode_db` | `apps/api` Hono non-production template; placeholder ID only | 対象外（TARGET template） |
