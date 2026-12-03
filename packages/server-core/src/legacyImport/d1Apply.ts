@@ -1411,6 +1411,27 @@ export function partitionLegacyImportStepReadRows(
   };
 }
 
+export function buildLegacyImportStepMarkerRows(targetId: string) {
+  // Keep duplicate/invalid marker rows as witnesses. Never convert an
+  // oversized or malformed committed receipt into a missing marker.
+  // LIMIT before the window bounds the count; duplicate payloads are masked.
+  // Raw NUL is never legal JSON, and some SQLite adapters truncate TEXT at it.
+  return sql`
+    SELECT CASE WHEN COUNT(*) OVER () = 1
+        AND typeof(payload) = 'text'
+        AND length(CAST(payload AS BLOB)) <= ${sql.raw(String(MAX_LEGACY_IMPORT_STEP_BYTES))}
+      THEN CASE WHEN instr(CAST(payload AS BLOB), x'00') = 0
+        THEN payload ELSE NULL END ELSE NULL END AS payload
+    FROM (
+      SELECT after_json AS payload FROM audit_logs
+       WHERE table_name = ${STEP_AUDIT_TABLE}
+         AND target_id = ${targetId}
+         AND context = ${STEP_AUDIT_CONTEXT}
+       LIMIT 2
+    ) AS bounded_marker_rows
+  `;
+}
+
 export async function legacyImportD1ApplyStep(
   input: ApplyInput,
 ): Promise<{ progress: LegacyImportApplyProgress; complete: boolean }> {
@@ -1576,24 +1597,17 @@ export async function legacyImportD1ApplyStep(
     ? sql`UNION ALL SELECT kind, payload, sort1, sort2 FROM video_replacement`
     : sql``;
 
+  const markerRowsSql = buildLegacyImportStepMarkerRows(identity.targetId);
   // One bounded D1 read: receipt plus the stage-specific existing-state
   // snapshot. Video support rows are only selected for a fresh candidate write.
   const readRows = stage === "videos"
     ? !plannedVideo
       ? await input.db.all(sql`
-          SELECT 'marker' AS kind, after_json AS payload FROM audit_logs
-           WHERE table_name = ${STEP_AUDIT_TABLE}
-             AND target_id = ${identity.targetId}
-             AND context = ${STEP_AUDIT_CONTEXT}
-           LIMIT 2
+          SELECT 'marker' AS kind, payload FROM (${markerRowsSql})
         `) as unknown as ReadRow[]
       : await input.db.all(sql`
           WITH marker_rows AS (
-            SELECT after_json AS payload FROM audit_logs
-             WHERE table_name = ${STEP_AUDIT_TABLE}
-               AND target_id = ${identity.targetId}
-               AND context = ${STEP_AUDIT_CONTEXT}
-             LIMIT 2
+            ${markerRowsSql}
           ), video_rows AS (
             SELECT id AS payload FROM videos
              WHERE id = ${plannedVideo.id}
@@ -1635,20 +1649,11 @@ export async function legacyImportD1ApplyStep(
     : stage === "custom_questions"
     ? questions.length === 0
       ? await input.db.all(sql`
-          SELECT 'marker' AS kind, after_json AS payload
-            FROM audit_logs
-           WHERE table_name = ${STEP_AUDIT_TABLE}
-             AND target_id = ${identity.targetId}
-             AND context = ${STEP_AUDIT_CONTEXT}
-           LIMIT 2
+          SELECT 'marker' AS kind, payload FROM (${markerRowsSql})
         `) as unknown as ReadRow[]
       : await input.db.all(sql`
           WITH marker_rows AS (
-            SELECT after_json AS payload FROM audit_logs
-             WHERE table_name = ${STEP_AUDIT_TABLE}
-               AND target_id = ${identity.targetId}
-               AND context = ${STEP_AUDIT_CONTEXT}
-             LIMIT 2
+            ${markerRowsSql}
           ), existing_rows AS (
             SELECT ${existingQuestionJson} AS payload FROM event_custom_questions
              WHERE NOT EXISTS (SELECT 1 FROM marker_rows)
@@ -1671,12 +1676,7 @@ export async function legacyImportD1ApplyStep(
     : stage === "system_user"
     ? await input.db.all(sql`
         WITH marker_rows AS (
-          SELECT after_json AS payload
-            FROM audit_logs
-           WHERE table_name = ${STEP_AUDIT_TABLE}
-             AND target_id = ${identity.targetId}
-             AND context = ${STEP_AUDIT_CONTEXT}
-           LIMIT 2
+          ${markerRowsSql}
         ),
         principal_rows AS (
           SELECT json_object(
@@ -1708,12 +1708,7 @@ export async function legacyImportD1ApplyStep(
     : stage === "x_users"
       ? await input.db.all(sql`
           WITH marker_rows AS (
-            SELECT after_json AS payload
-              FROM audit_logs
-             WHERE table_name = ${STEP_AUDIT_TABLE}
-               AND target_id = ${identity.targetId}
-               AND context = ${STEP_AUDIT_CONTEXT}
-             LIMIT 2
+            ${markerRowsSql}
           ),
           existing_rows AS (
             SELECT id AS payload
@@ -1732,12 +1727,7 @@ export async function legacyImportD1ApplyStep(
       : stage === "softwares"
         ? await input.db.all(sql`
             WITH marker_rows AS (
-              SELECT after_json AS payload
-                FROM audit_logs
-               WHERE table_name = ${STEP_AUDIT_TABLE}
-                 AND target_id = ${identity.targetId}
-                 AND context = ${STEP_AUDIT_CONTEXT}
-               LIMIT 2
+              ${markerRowsSql}
             ),
             existing_rows AS (
               SELECT normalized_name AS payload
@@ -1755,21 +1745,11 @@ export async function legacyImportD1ApplyStep(
           `) as unknown as ReadRow[]
         : input.plan.events.length === 0
           ? await input.db.all(sql`
-              SELECT 'marker' AS kind, after_json AS payload
-                FROM audit_logs
-               WHERE table_name = ${STEP_AUDIT_TABLE}
-                 AND target_id = ${identity.targetId}
-                 AND context = ${STEP_AUDIT_CONTEXT}
-               LIMIT 2
+              SELECT 'marker' AS kind, payload FROM (${markerRowsSql})
             `) as unknown as ReadRow[]
           : await input.db.all(sql`
               WITH marker_rows AS (
-                SELECT after_json AS payload
-                  FROM audit_logs
-                 WHERE table_name = ${STEP_AUDIT_TABLE}
-                   AND target_id = ${identity.targetId}
-                   AND context = ${STEP_AUDIT_CONTEXT}
-                 LIMIT 2
+                ${markerRowsSql}
               ),
               event_rows AS (
                 SELECT id AS payload

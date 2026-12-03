@@ -39,6 +39,7 @@ import { legacyImportD1ApplyStep } from "../src/routes/admin/legacyImportD1Apply
 import {
   projectLegacyVideoCreate,
   partitionLegacyImportStepReadRows,
+  buildLegacyImportStepMarkerRows,
   readLegacyVideoReplacementSnapshot,
   buildLegacyVideoReplacementAssertion,
   prepareLegacyVideoReplacementAnswers,
@@ -48,6 +49,7 @@ import {
   inspectLegacyImportFenceRecovery,
 } from "@flamenode/server-core/legacyImport/d1Apply";
 import { createAdminD1, seedBase, seedEvent } from "./helpers/sqliteD1.mjs";
+import { MAX_LEGACY_IMPORT_STEP_BYTES } from "@flamenode/server-core/legacyImport/cpuBudget";
 
 // The guards return lazy db.run() SQL wrappers, not prepared D1 queries.
 // Production mutateWithAudit normalizes these wrappers before db.batch().
@@ -63,6 +65,50 @@ async function runBoundTestBatch(serverDb, statements) {
   });
   return client.batch(bound);
 }
+
+test("MIG-0645 U02: marker projection bounds bytes while preserving presence and duplicate witnesses", async () => {
+  const { db: d1, sqlite, stats } = createAdminD1();
+  try {
+    const db = drizzle(d1);
+    const cap = MAX_LEGACY_IMPORT_STEP_BYTES;
+    const receipt = '{"kind":"system_user"}';
+    const insert = sqlite.prepare("INSERT INTO audit_logs (id, table_name, target_id, context, after_json) VALUES (?,?,?,?,?)");
+    const read = async (values) => {
+      sqlite.exec("DELETE FROM audit_logs");
+      insert.run("other-target", "legacy_import_steps", "other", "legacy_import:step", "never transfer");
+      insert.run("other-context", "legacy_import_steps", "own", "other", "never transfer");
+      insert.run("other-table", "other", "own", "legacy_import:step", "never transfer");
+      for (const [i, value] of values.entries())
+        insert.run("marker-" + i, "legacy_import_steps", "own", "legacy_import:step", value);
+      const previous = stats.reads;
+      const rows = await db.all(sql`
+        WITH marker_rows AS (${buildLegacyImportStepMarkerRows("own")}),
+        support AS (SELECT 'fresh' AS payload WHERE NOT EXISTS(SELECT 1 FROM marker_rows))
+        SELECT 'marker' AS kind,payload FROM marker_rows
+        UNION ALL SELECT 'support' AS kind,payload FROM support
+      `);
+      assert.equal(stats.reads - previous, 1);
+      return rows.map(row => ({ ...row }));
+    };
+    assert.deepEqual(await read([]), [{ kind: "support", payload: "fresh" }]);
+    for (const payload of [receipt, receipt.padEnd(cap - 1, " "), receipt.padEnd(cap, " "), '{"escaped":"\\u0000"}']) {
+      assert.deepEqual(await read([payload]), [{ kind: "marker", payload }]);
+    }
+    for (const payload of [
+      null, Buffer.from(receipt), receipt + "\u0000junk",
+      receipt.padEnd(cap + 1, " "),
+      JSON.stringify({ padding: "雪".repeat(Math.ceil(cap / 3)) }),
+    ]) {
+      assert.deepEqual(await read([payload]), [{ kind: "marker", payload: null }]);
+    }
+    for (const values of [[receipt, receipt], [receipt, receipt.padEnd(cap + 1, " ")], [null, receipt, receipt]]) {
+      assert.deepEqual(await read(values), [
+        { kind: "marker", payload: null }, { kind: "marker", payload: null },
+      ]);
+    }
+    assert.equal(stats.batches, 0);
+  } finally { sqlite.close(); }
+});
 
 test("MIG-0645 U02: D1 step receipt partition preserves mixed replacement order and rejects unknown kinds", () => {
   const ordinaryKinds = ["marker", "principal", "existing", "event", "video", "creator", "software", "staff", "replacement_event", "replacement_staff", "replacement_audit"];
@@ -961,6 +1007,10 @@ test("MIG-0645 U02u Hono: real system_user D1 receipt survives R2 CAS failure an
       ["event skip fingerprint mismatch", JSON.stringify({ ...expected, skip_event_snapshot_fingerprint: "0:0000000000000000" })],
       ["video skip fingerprint mismatch", JSON.stringify({ ...expected, skip_video_snapshot_fingerprint: "0:0000000000000000" })],
       ["malformed JSON", '{"incomplete":'],
+      ["oversized otherwise valid receipt", originalReceipt.padEnd(MAX_LEGACY_IMPORT_STEP_BYTES + 1, " ")],
+      ["multibyte oversized receipt", JSON.stringify({ ...expected, padding: "雪".repeat(Math.ceil(MAX_LEGACY_IMPORT_STEP_BYTES / 3)) })],
+      ["valid JSON prefix followed by raw NUL", originalReceipt + "\u0000junk"],
+      ["BLOB instead of TEXT receipt", Buffer.from(originalReceipt)],
     ];
     for (const [reason, brokenJson] of unsafeMarkers) {
       sqlite.prepare("UPDATE audit_logs SET after_json = ? WHERE id = ?").run(brokenJson, auditRow.id);
