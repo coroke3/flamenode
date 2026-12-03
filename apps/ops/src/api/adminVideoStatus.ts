@@ -18,7 +18,7 @@ const ALLOWED_STATUSES = new Set(["pending", "public", "private", "voided"]);
 const ALLOWED_CASE_TYPES = new Set(["rights", "duplicate", "void", "x_reapply", "operator"]);
 const ALLOWED_CASE_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
 
-function resultFromResponse(data: unknown): AdminVideoMutationResult | null {
+function resultFromResponse(data: unknown, submitted: Record<string, string>): AdminVideoMutationResult | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const x = data as Record<string, unknown>;
   if (typeof x.ok !== "boolean" ||
@@ -28,7 +28,11 @@ function resultFromResponse(data: unknown): AdminVideoMutationResult | null {
       (x.pendingPublicReflection !== undefined && typeof x.pendingPublicReflection !== "boolean")) {
     return null;
   }
-  const nextHref = typeof x.nextHref === "string" && safeAdminNextHref(x.nextHref)
+  // Only CURRENT's public approve-and-next operation can return a queue
+  // navigation receipt. Ordinary approve/status/case mutations only refresh.
+  const nextHref = x.ok === true && submitted.and_next === "1" &&
+    submitted.status === "public" && typeof x.nextHref === "string" &&
+    safeAdminNextHref(x.nextHref, { videoId: submitted.video_id, eventId: submitted.review_event_id ?? "" })
     ? x.nextHref : undefined;
   return {
     ok: x.ok,
@@ -38,12 +42,36 @@ function resultFromResponse(data: unknown): AdminVideoMutationResult | null {
     ...(x.retryable === true ? { retryable: true } : {}),
   };
 }
-export function safeAdminNextHref(url: string): boolean {
-  if (!url.startsWith("/admin/videos/") || /[\\\x00-\x1f]/.test(url)) return false;
+/** CURRENT resolveApproveAndNextHref returns a next detail OR the review queue
+ * fallback. Admit only those two route shapes and preserve the submitted event
+ * filter; a confirmed mutation with a bad navigation hint still needs readback.
+ */
+export function safeAdminNextHref(url: string, expected?: { videoId: string; eventId: string }): boolean {
+  if (typeof url !== "string" || url !== url.trim() || /[\\\x00-\x1f\x7f#]/.test(url)) return false;
+  const question = url.indexOf("?");
+  const path = question < 0 ? url : url.slice(0, question);
+  const query = question < 0 ? "" : url.slice(question + 1);
+  const list = path === "/admin/videos";
+  const detail = /^\/admin\/videos\/([^/]+)$/.exec(path);
+  if (!list && !detail) return false;
   try {
-    const parsed = new URL(url, "https://flamenode.invalid");
-    return parsed.origin === "https://flamenode.invalid" &&
-      /^\/admin\/videos\/[^/]+$/.test(parsed.pathname);
+    // Check the raw path before any browser URL normalization, then decode
+    // the single segment just as the detail route does. No dot segments,
+    // control characters, double-encoded slash aliases or self-next.
+    if (detail) {
+      const id = decodeURIComponent(detail[1]!);
+      if (!id || id.length > 256 || id !== id.trim() || id === "." || id === ".." ||
+          /[\u0000-\u001f\u007f]/.test(id) || /%2f/i.test(id) || id === expected?.videoId) return false;
+    }
+    let eventId = "";
+    const event = list ? /^status=review(?:&event=([^&]+))?$/.exec(query)
+      : question < 0 ? null : /^event=([^&]+)$/.exec(query);
+    if (list ? !event : question >= 0 && !event) return false;
+    if (event?.[1]) {
+      eventId = decodeURIComponent(event[1].replace(/\+/g, " "));
+      if (!eventId || eventId !== eventId.trim() || eventId.length > 128) return false;
+    }
+    return expected === undefined || eventId === expected.eventId;
   } catch { return false; }
 }
 async function post(
@@ -73,7 +101,7 @@ async function post(
     if (res.status >= 200 && res.status < 300 && res.status !== 200) {
       throw new Error("Unexpected non-final admin video mutation status");
     }
-    const parsed = resultFromResponse(await res.json());
+    const parsed = resultFromResponse(await res.json(), body);
     if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true };
     if (res.status < 200 || res.status >= 300) {
       // A 400/422 validation failure is not an uncertain write and must not

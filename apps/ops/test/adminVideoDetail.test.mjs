@@ -405,15 +405,16 @@ test("MIG-0729 T01/T02: status action preserves event, approval and approved-nex
   const fd = new FormData();
   fd.set("video_id", "video-1");
   fd.set("review_event_id", "e1");
-  assert.deepEqual(await actions.approve(fd), {
-    ok: true, nextHref: "/admin/videos/next-video?event=e1",
-  });
+  assert.deepEqual(await actions.approve(fd), { ok: true },
+    "ordinary approval must not consume a next receipt");
   assert.equal(calls[0].path, "/api/admin/videos/video-1/status");
   assert.deepEqual(calls[0].body, { video_id: "video-1", status: "public", reason: "", review_event_id: "e1" });
   assert.equal(calls[0].init.method, "POST");
   assert.equal(calls[0].init.credentials, "same-origin");
   assert.equal(calls[0].init.cache, "no-store");
-  await actions.approveAndNext(fd);
+  assert.deepEqual(await actions.approveAndNext(fd), {
+    ok: true, nextHref: "/admin/videos/next-video?event=e1",
+  });
   assert.deepEqual(calls[1].body, {
     video_id: "video-1", status: "public", reason: "", review_event_id: "e1", and_next: "1",
   });
@@ -637,8 +638,9 @@ test("MIG-0729 U02: all provisional writes refuse redirect and opaque receipts w
   assert.equal(calls, 2);
 });
 
-test("MIG-0729 U02: nextHref must stay within one admin video detail", () => {
-  for (const link of ["/admin/videos/next", "/admin/videos/next?event=e1"]) {
+test("MIG-0729 U02: nextHref must stay within admin review detail or CURRENT queue fallback", () => {
+  for (const link of ["/admin/videos/next", "/admin/videos/next?event=e1",
+    "/admin/videos?status=review", "/admin/videos?status=review&event=e1"]) {
     assert.equal(safeAdminNextHref(link), true, link);
   }
   for (const link of [
@@ -647,7 +649,6 @@ test("MIG-0729 U02: nextHref must stay within one admin video detail", () => {
     "/admin/videos/next\\evil.example", "/admin/videos/next\n",
     "/admin/videos/next#fragment",
   ]) {
-    if (link === "/admin/videos/next#fragment") continue; // legacy fragments are local
     assert.equal(safeAdminNextHref(link), false, link);
   }
 });
@@ -1838,4 +1839,107 @@ test("MIG-0729 U02: mounted admin detail shows CURRENT status labels and submits
     ]]);
     assert.equal(calls.filter(call => call[1] === "GET").length, 2);
   });
+});
+
+test("MIG-0729 U02: approve-next receipts preserve CURRENT last-item fallback and submitted event scope", async () => {
+  for(const eventId of ["","event/1","日本語 & space"]){
+    const eventQuery=eventId?"&event="+encodeURIComponent(eventId):"";
+    const nextDetail="/admin/videos/video-2"+(eventId?"?event="+encodeURIComponent(eventId):"");
+    const fallback="/admin/videos?status=review"+eventQuery;
+    const mismatched=eventId?"/admin/videos/video-2":"/admin/videos/video-2?event=other";
+    const wrongFallback=eventId?"/admin/videos?status=review":"/admin/videos?status=review&event=other";
+    const eventSuffix=eventId?"?event="+encodeURIComponent(eventId):"";
+    const rejected=[mismatched,wrongFallback,"/admin/videos/video-1"+eventSuffix,
+      "/admin/videos/video-2?event=other","/admin/videos?status=all"+eventQuery,
+      "/admin/videos?status=review&status=review"+eventQuery,
+      "/admin/videos/video-2?event=e&event=e","/admin/videos/video-2?status=review",
+      "/admin/videos/a/../video-2"+eventSuffix,"/admin/videos/%2e%2e",
+      "/admin/videos/video-2#fragment","/admin/videos/%ZZ",
+      "/admin/videos/%252F","/admin/videos/%00","/admin/videos/video-2?event=%ZZ",
+      "//example.com/admin/videos/video-2","/admin/videos/video-2?"];
+    for(const nextHref of [nextDetail,fallback,...rejected]){
+      for(const mode of ["approve","approveAndNext","setStatus","case"]){
+        let requests=0;
+        const fd=new FormData();
+        fd.set("video_id","video-1");fd.set("review_event_id",eventId);
+        fd.set("status","public");fd.set("case_type","void");
+        const fetchFn=async(path,init)=>{
+          requests++;
+          const wire=JSON.parse(init.body);
+          assert.equal(wire.video_id,"video-1");
+          assert.equal(wire.and_next,mode==="approveAndNext"?"1":undefined);
+          return json(200,{ok:true,message:"確認済み",pendingPublicReflection:true,nextHref});
+        };
+        const action=mode==="case"?createModerationCaseAction(fetchFn):createAdminVideoStatusActions(fetchFn)[mode];
+        const admitted=mode==="approveAndNext"&&[nextDetail,fallback].includes(nextHref);
+        assert.deepEqual(await action(fd),{ok:true,message:"確認済み",pendingPublicReflection:true,
+          ...(admitted?{nextHref}:{})});
+        assert.equal(requests,1);
+      }
+    }
+  }
+});
+
+test("MIG-0729 U02: last pending video returns to the scoped review queue without document reload", async () => {
+  for(const eventId of ["","event/1"]){
+    await withMutationDom(async({dom,root})=>{
+      const requests=[];
+      const eventQuery=eventId?"&event="+encodeURIComponent(eventId):"";
+      const expected="/admin/videos?status=review"+eventQuery;
+      const fetchFn=async(path,init)=>{
+        requests.push([init.method,path]);
+        if(init.method==="POST"){
+          assert.deepEqual(JSON.parse(init.body),{video_id:"video-1",status:"public",reason:"",
+            ...(eventId?{review_event_id:eventId}:{}),and_next:"1"});
+          return json(200,{ok:true,nextHref:expected,pendingPublicReflection:true});
+        }
+        if(path.startsWith("/api/admin-read/videos/video-1")){
+          return json(200,{...detail,event:eventId||null});
+        }
+        return json(200,{q:"",status:"review",event:eventId,paging:{page:1,pageSize:50,total:0},
+          videos:[],events:[],eventOptionsPaging:{offset:0,hasMore:false},reviewSummaries:"included",degraded:false});
+      };
+      function Probe(){
+        const location=useLocation();
+        return React.createElement("output",{id:"queue-location"},location.pathname+location.search);
+      }
+      const route="/admin/videos/video-1"+(eventId?"?event="+encodeURIComponent(eventId):"");
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:[route]},
+        React.createElement(Probe),React.createElement(Routes,null,
+          React.createElement(Route,{path:"/admin/videos/:id",element:React.createElement(AdminVideoDetail,{fetchFn})}),
+          React.createElement(Route,{path:"/admin/videos",element:React.createElement(AdminVideos,{fetchFn})})))));
+      const next=[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()==="承認して次へ");
+      assert.ok(next);
+      await React.act(async()=>next.click());
+      assert.equal(dom.window.document.querySelector("#queue-location").textContent,expected);
+      assert.equal(dom.window.document.querySelector('form [name="private_note"]'),null);
+      assert.deepEqual(requests,[["GET","/api/admin-read/videos/video-1"+(eventId?"?event="+encodeURIComponent(eventId):"")],
+        ["POST","/api/admin/videos/video-1/status"],
+        ["GET","/api/admin-read/videos?status=review"+eventQuery+"&page=1"]]);
+    });
+  }
+});
+
+test("MIG-0729 U02: injected status controls only navigate for scoped approve-next", async()=>{
+  for(const [label,href,shouldNavigate] of [
+    ["承認","/admin/videos/next?event=e1",false],
+    ["承認して次へ","/admin/videos?status=review&event=e1",true],
+    ["承認して次へ","/admin/videos/next?event=other",false],
+    ["承認して次へ","/admin/videos/video-1?event=e1",false],
+  ]){
+    await withMutationDom(async({dom,root})=>{
+      const next=[],refresh=[],writes=[];
+      const action=async fd=>{writes.push(fd.get("video_id"));return {ok:true,nextHref:href}};
+      await React.act(async()=>root.render(React.createElement(StatusControls,{
+        data:detail,eventId:"e1",actions:{approve:action,approveAndNext:action,setStatus:action},
+        onRefresh:()=>refresh.push(true),onNext:url=>next.push(url),
+      })));
+      const btn=[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+      assert.ok(btn);
+      await React.act(async()=>btn.click());
+      assert.deepEqual(writes,["video-1"]);
+      assert.deepEqual(next,shouldNavigate?[href]:[]);
+      assert.equal(refresh.length,shouldNavigate?0:1);
+    });
+  }
 });

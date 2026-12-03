@@ -16,6 +16,7 @@ import {
 import {
   createAdminVideoStatusActions,
   createModerationCaseAction,
+  safeAdminNextHref,
   type AdminVideoMutation,
   type AdminVideoMutationResult,
 } from "../../api/adminVideoStatus.js";
@@ -156,7 +157,7 @@ function VideoStatusControls({
   // A successful mutation refreshes the same video with a new status. Keep its
   // success / delayed-public-reflection notice visible across that refresh.
   React.useEffect(() => { setSelected(v.visibility_status); }, [v.id, v.visibility_status]);
-  async function run(action: AdminVideoMutation, form: FormData): Promise<void> {
+  async function run(action: AdminVideoMutation, form: FormData, allowNext = false): Promise<void> {
     const scope = liveScope.current;
     if (!scope || inFlight.current) return;
     inFlight.current = true;
@@ -176,9 +177,12 @@ function VideoStatusControls({
           pendingPublicReflection: result.pendingPublicReflection === true,
         });
         setReason("");
-        if (result.nextHref) {
-          // Admin approval nextHref is allowlisted at the API boundary; preserve
-          // the Ops SPA rather than sending a document request to legacy Next.
+        if (allowNext && result.nextHref && safeAdminNextHref(result.nextHref, {
+          videoId: v.id, eventId: (eventId ?? "").trim(),
+        })) {
+          // CURRENT may return the last-item review-list fallback. Both
+          // accepted destinations stay inside the Ops SPA; never consume
+          // navigation from a non-next or differently scoped receipt.
           onNext(result.nextHref);
         } else onRefresh();
       } else {
@@ -222,7 +226,7 @@ function VideoStatusControls({
           <button type="button" className="fn-btn fn-btn-primary" disabled={pending}
             onClick={() => { const fd = new FormData(); void run(actions.approve, fd); }}>承認</button>
           <button type="button" className="fn-btn fn-btn-ghost" disabled={pending}
-            onClick={() => { const fd = new FormData(); void run(actions.approveAndNext, fd); }}>承認して次へ</button>
+            onClick={() => { const fd = new FormData(); void run(actions.approveAndNext, fd, true); }}>承認して次へ</button>
         </div>
       ) : null}
       <form onSubmit={statusForm} style={{ display: "grid", gap: 8 }}>
