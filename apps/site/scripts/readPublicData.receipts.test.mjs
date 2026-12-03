@@ -38,17 +38,23 @@ test("D1 REST row receipts aggregate rows_read and rows_written by fixed scope",
 });
 
 test("missing or malformed D1 row metadata is null, never interpreted as zero", async () => {
-  for (const meta of [undefined, {}, { rows_read: "7", rows_written: 0 }, { rows_read: 7, rows_written: -1 }]) {
+  const cases = [
+    { meta: undefined, rowsRead: null, rowsWritten: null },
+    { meta: {}, rowsRead: null, rowsWritten: null },
+    { meta: { rows_read: "7", rows_written: 0 }, rowsRead: null, rowsWritten: 0 },
+    { meta: { rows_read: 7, rows_written: -1 }, rowsRead: 7, rowsWritten: null },
+  ];
+  for (const item of cases) {
     const reader = openD1HttpReader({
       accountId: ACCOUNT,
       databaseId: DATABASE,
       token: TOKEN,
-      fetchFn: async () => response(meta),
+      fetchFn: async () => response(item.meta),
     });
     await reader.db.prepare("SELECT 1").all();
     const [receipt] = reader.readReceipts();
-    assert.equal(receipt.rowsRead, null);
-    assert.equal(receipt.rowsWritten, meta?.rows_read === 7 && meta?.rows_written === -1 ? null : null);
+    assert.equal(receipt.rowsRead, item.rowsRead);
+    assert.equal(receipt.rowsWritten, item.rowsWritten);
   }
 });
 

@@ -4136,12 +4136,16 @@ test("D1 HTTP reader reports total and maximum decoded response bytes by fixed b
       statements: 2,
       responseBytes: sizes[0] + sizes[1],
       maxResponseBytes: Math.max(sizes[0], sizes[1]),
+      rowsRead: null,
+      rowsWritten: null,
     },
     {
       scope: "mirror:videos",
       statements: 1,
       responseBytes: sizes[2],
       maxResponseBytes: sizes[2],
+      rowsRead: null,
+      rowsWritten: null,
     },
   ]);
 });
@@ -4170,7 +4174,10 @@ test("batched snapshot report carries scoped D1 receipts and per-table mirror pa
   const sqlite = migrated();
   seed(sqlite);
   const scopes = [];
-  const receipt = { scope: "generator:top", statements: 1, responseBytes: 42, maxResponseBytes: 42 };
+  const receipt = {
+    scope: "generator:top", statements: 1, responseBytes: 42, maxResponseBytes: 42,
+    rowsRead: null, rowsWritten: null,
+  };
   const result = await produceSnapshots({
     db: d1(sqlite, []),
     mode: "batched",
