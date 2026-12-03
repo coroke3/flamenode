@@ -1082,7 +1082,7 @@ CURRENT `src/lib/video/unslottedEventQuery.ts` は duplicate event_q を空へ�
 
 #### U01b receipt-bound continuation follow-up (2026-12-03)
 
-The existing Draft #912 now contains an additive receipt-bound option-page producer/consumer: ready DTOs carry `optionsSnapshotAt` / `readScope`; slotted and unslotted readers freeze the eligibility-time bind and reject a changed scope; the PersonalApi follows pages sequentially, fails closed on duplicate IDs or invalid cursors, and publishes only the CURRENT 120-option prefix. Unslotted reads use `event_scope=current-prefix` and retain raw repeated `event_q` values at the initial boundary.
+The existing Draft #912 now contains an additive receipt-bound option-page producer/consumer: ready DTOs carry `optionsSnapshotAt` / `readScope`; slotted and unslotted readers freeze the eligibility-time bind and reject a changed scope; the PersonalApi follows pages sequentially, fails closed on duplicate IDs or invalid cursors, and returns the complete slotted list within the existing bounded API (fails closed on an incomplete terminal); only unslotted uses the CURRENT 120-option prefix. Unslotted reads use `event_scope=current-prefix` and retain raw repeated `event_q` values at the initial boundary.
 
 This is a bounded read-path implementation, not route activation or full U01b acceptance. The receipt is a continuity fingerprint, not an authorization capability or an atomic DB snapshot. Mutable event/question/answer row consistency, trusted host/current-cycle authority (#703), URL/history and browser behavior, outer-404 composition, canonical write adapters, Workerd/provider S2 CPU and independent/Lead gates remain open. Keep MIG-0716 NEEDS_REFINEMENT and the route unregistered until those gates pass.
 
