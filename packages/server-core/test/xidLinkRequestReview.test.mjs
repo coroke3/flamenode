@@ -2842,13 +2842,16 @@ test("U05x-C2m/n bounded staged request SELECT preserves absence, full audit ima
     insert({...base,id:"outside",restore_snapshot_json:"x".repeat(128*1024)});
     const input = {requestId:"req",expectedToken:{attemptCount:2,updatedAt:20},
       actorUserId:"reviewer",actorXUserId:null,now:30,callerQueryCountBeforeRead:0};
-    let reads=[], batches=0;
+    let reads=[], batches=0, injected=null;
     const statement=(text,params=[])=>({
       bind:(...values)=>statement(text,values),
       async raw(){
         const stmt=sqlite.prepare(text);
         stmt.setReturnArrays(true);
         const result=stmt.all(...params);
+        if (injected && /WITH request_row AS MATERIALIZED/i.test(text) && result.length === 1) {
+          result[0][columns.indexOf(injected.field)] = injected.value;
+        }
         reads.push({text,params,result});
         return result;
       }
@@ -2881,6 +2884,39 @@ test("U05x-C2m/n bounded staged request SELECT preserves absence, full audit ima
         if(valid) assert.deepEqual(outcome.mutation.audits[0].before,{...base,decision_reason:reason,restore_snapshot_json:restore});
         else assert.ok(first.result[0].every(v=>v===null),name+" fully masked");
       }
+    }
+    // D1 transport admission is not a substitute for validating the exact
+    // decoded receipt that becomes the full-row CAS and audit before-image.
+    sqlite.prepare("UPDATE x_identity_requests SET decision_reason=?,restore_snapshot_json=NULL WHERE id='req'").run("\uFFFD");
+    for (const [field,value] of [
+      ["decision_reason","\uD800"], ["decision_reason","x\uDC00"],
+      ["decision_reason","prefix\u0000tail"], ["decision_reason",123],
+      ["requested_at","1"], ["requested_at",null], ["updated_at",1.5],
+      ["requested_by_auth_user_id",null],
+    ]) {
+      injected={field,value};
+      for (const prepare of [prepareXIdSlotBindGuardedAttempt,prepareXIdSlotBindGuardedCompletion]) {
+        reads=[];
+        assert.deepEqual(await prepare(host,input),{kind:"deferred",reason:"invalid_receipt"},field);
+        assert.equal(reads.length,1,field);
+      }
+    }
+    injected=null;
+    const attempt=await prepareXIdSlotBindGuardedAttempt(host,input);
+    assert.equal(attempt.kind,"prepared");
+    const update=attempt.mutation.mutationStatements[0].toSQL();
+    assert.match(update.sql,/typeof\(.+\) = 'text'/);
+    assert.match(update.sql,/CAST\(.+\s+AS BLOB\)/i);
+    assert.match(update.sql,/typeof\(.+\) = 'integer'/);
+    assert.ok(update.params.length<=100);
+    for (const drift of [null,"CAST(x'FF' AS TEXT)","CAST(x'EFBFBD00' AS TEXT)","CAST(x'EFBFBD' AS BLOB)"]) {
+      sqlite.exec("SAVEPOINT typed_request_cas");
+      try {
+        if(drift) sqlite.exec("UPDATE x_identity_requests SET decision_reason="+drift+" WHERE id='req'");
+        const result=sqlite.prepare(update.sql).run(...update.params);
+        assert.equal(Number(result.changes),drift?0:1,String(drift));
+        assert.equal(sqlite.prepare("SELECT slot_bind_attempt_count AS n FROM x_identity_requests WHERE id='req'").get().n,drift?2:3);
+      } finally { sqlite.exec("ROLLBACK TO typed_request_cas; RELEASE typed_request_cas"); }
     }
     sqlite.exec("DELETE FROM x_identity_requests WHERE id='req'");
     for(const prepare of [prepareXIdSlotBindGuardedAttempt,prepareXIdSlotBindGuardedCompletion]){

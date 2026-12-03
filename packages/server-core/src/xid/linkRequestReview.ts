@@ -3243,26 +3243,49 @@ function snapshotXIdSlotBindCompletionRequest(
   candidate: XIdLinkApprovalRequestRow,
 ): XIdLinkApprovalRequestRow | null {
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
-  const row = Object.fromEntries(Object.keys(getTableColumns(xIdentityRequests)).map(key => {
+  const entries: [string, unknown][] = [];
+  for (const [key, column] of Object.entries(getTableColumns(xIdentityRequests))) {
     const descriptor = Object.getOwnPropertyDescriptor(candidate, key);
     if (!descriptor || !("value" in descriptor)) throw new Error("invalid_request_snapshot");
-    return [key, descriptor.value];
-  })) as XIdLinkApprovalRequestRow;
-  const nullableText = (value: unknown) => value === null || typeof value === "string";
-  const nullableInteger = (value: unknown) => value === null || Number.isSafeInteger(value);
-  if (!Object.values(row).every(value => nullableText(value) || Number.isSafeInteger(value)) ||
-      typeof row.id !== "string" || !row.id ||
+    const value = descriptor.value;
+    if (value === null) {
+      if (column.notNull) return null;
+    } else if (column.dataType === "string") {
+      // Lone UTF-16 surrogates can bind as U+FFFD. Embedded NULs
+      // may be truncated by a provider; neither is a lossless audit cell.
+      if (typeof value !== "string" || /[\u0000\uD800-\uDFFF]/u.test(value)) return null;
+    } else if (column.dataType !== "number" || !Number.isSafeInteger(value)) {
+      return null;
+    }
+    entries.push([key, value]);
+  }
+  const row = Object.fromEntries(entries) as XIdLinkApprovalRequestRow;
+  if (typeof row.id !== "string" || !row.id ||
       typeof row.requested_by_auth_user_id !== "string" || !row.requested_by_auth_user_id ||
       typeof row.request_type !== "string" || typeof row.status !== "string" ||
       typeof row.slot_bind_status !== "string" ||
       !Number.isSafeInteger(row.slot_bind_attempt_count) || row.slot_bind_attempt_count < 0 ||
-      !Number.isSafeInteger(row.requested_at) || !Number.isSafeInteger(row.updated_at) ||
-      ![row.requested_x_id, row.source_x_user_id, row.target_x_user_id, row.parent_request_id,
-        row.restore_snapshot_json, row.decision_reason, row.decided_by_auth_user_id].every(nullableText) ||
-      ![row.revert_deadline_at, row.decided_at, row.slot_bind_updated_at].every(nullableInteger)) {
+      !Number.isSafeInteger(row.requested_at) || !Number.isSafeInteger(row.updated_at)) {
     return null;
   }
   return row;
+}
+
+/** Staged attempt/completion only: compare canonical storage classes and
+ * exact TEXT bytes, not affinity-coerced scalar equality. Preserve the
+ * indexed primary-key condition and one bind per non-null column.
+ */
+function stagedXIdSlotBindRequestCas(current: XIdLinkApprovalRequestRow): SQL {
+  const predicates = Object.entries(getTableColumns(xIdentityRequests)).map(([key, column]) => {
+    const value = current[key as keyof XIdLinkApprovalRequestRow];
+    if (value === null) return sql`${column} IS NULL`;
+    if (key === "id") return sql`typeof(${column}) = 'text' AND ${column} COLLATE BINARY = ${value}`;
+    if (column.dataType === "string") {
+      return sql`typeof(${column}) = 'text' AND CAST(${column} AS BLOB) = CAST(${value} AS BLOB)`;
+    }
+    return sql`typeof(${column}) = 'integer' AND ${column} IS ${value}`;
+  });
+  return sql.join(predicates, sql` AND `);
 }
 
 /**
@@ -3356,7 +3379,7 @@ export async function prepareXIdSlotBindGuardedCompletion(
       // Exact full before-image CAS, including every nullable request field
       // and the original token. No partial or refreshed marker predicate.
       mutationStatements: [
-        db.update(xIdentityRequests).set(update).where(expectedRowCondition({ expectedCurrent: current })),
+        db.update(xIdentityRequests).set(update).where(stagedXIdSlotBindRequestCas(current)),
       ],
       preMutationAssertions: [marker, ...ready.preMutationAssertions, absence],
       callerQueryCount,
@@ -3452,7 +3475,7 @@ export async function prepareXIdSlotBindGuardedAttempt(
       ...plan,
       mutationStatements: [db.update(xIdentityRequests).set({
         slot_bind_attempt_count: token.attemptCount, slot_bind_updated_at: token.updatedAt,
-      }).where(expectedRowCondition({ expectedCurrent: current }))],
+      }).where(stagedXIdSlotBindRequestCas(current))],
       callerQueryCount,
     };
     if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
