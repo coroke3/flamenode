@@ -3230,13 +3230,17 @@ if (runUnderRootTsx(import.meta.url)) {
       const request = async (mutate = row => row) => {
         const d1 = createD1(fixture);
         const prepare = d1.prepare;
-        let captured, calls = 0;
+        let captured, boundNow, calls = 0;
         d1.prepare = sql => {
           const stmt = prepare(sql);
-          if (!sql.includes("AS unhealthy") || !sql.includes("SUM(CASE WHEN status = 'pending'")) return stmt;
+          if (!sql.includes("AS unhealthy") || !sql.includes("WITH counts AS MATERIALIZED")) return stmt;
           const wrap = bound => ({
             ...bound,
-            bind: (...args) => wrap(bound.bind(...args)),
+            bind: (...args) => {
+              assert.equal(args.length, 1);
+              boundNow = args[0];
+              return wrap(bound.bind(...args));
+            },
             async first() {
               captured = await bound.first();
               calls++;
@@ -3249,7 +3253,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(calls, 1);
         assert.equal(response.stats.statements, 3);
         assert.equal(response.stats.batches, 0);
-        return { response, captured };
+        return { response, captured, boundNow };
       };
       const zeros = { pending: 0, processing: 0, failed: 0, deadLetter: 0, unhealthyLease: 0 };
       const empty = await request();
@@ -3270,6 +3274,39 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(historical.response.body.error, null);
       assert.deepEqual(historical.response.body.counts, zeros);
       assert.equal(historical.response.body.rows.length, 2);
+
+      // Verify the indexed per-status aggregates against the previous
+      // CURRENT-compatible SUM/COUNT receipt, including the actual bound time.
+      const priorAggregate = fixture.prepare(`SELECT
+        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing,
+        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN status = 'dead_letter' THEN 1 ELSE 0 END) AS dead_letter,
+        (SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing'
+          AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) AS unhealthy
+        FROM notification_outbox WHERE status IN ('pending', 'processing', 'failed', 'dead_letter')`);
+      for (const count of [1, 600]) {
+        fixture.exec("DELETE FROM notification_outbox");
+        const statuses = ["pending", "processing", "failed", "dead_letter", "sent", "cancelled"];
+        const leases = [null, 0, 4102444800];
+        for (let i = 0; i < count; i++) insert(fixture, "notification_outbox", {
+          id: "indexed-count-" + i, status: statuses[i % statuses.length],
+          type: "video_bulk", payload_json: "{}", recipient_user_id: "u_alice",
+          created_at: T0 + i, lease_expires_at: leases[Math.floor(i / statuses.length) % leases.length],
+        });
+        const indexed = await request();
+        assert.equal(typeof indexed.boundNow, "number");
+        assert.deepEqual(indexed.captured, { ...priorAggregate.get(indexed.boundNow) });
+        assert.equal(indexed.response.body.error, null);
+        assert.deepEqual(indexed.response.body.counts, {
+          pending: indexed.captured.pending, processing: indexed.captured.processing,
+          failed: indexed.captured.failed, deadLetter: indexed.captured.dead_letter,
+          unhealthyLease: indexed.captured.unhealthy,
+        });
+        assert.equal(indexed.response.stats.writes, 0);
+        assert.equal(indexed.response.body.rows.length, Math.min(count, 100));
+        assert.equal(indexed.response.body.truncated, false);
+      }
       fixture.exec("DELETE FROM notification_outbox");
       for (const [id, status, lease] of [
         ["count-pending", "pending", null],

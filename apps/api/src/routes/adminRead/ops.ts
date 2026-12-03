@@ -365,14 +365,26 @@ adminOpsRoutes.get("/notifications", async (c) => {
         .bind(...params, MAX_NOTIFICATIONS)
         .all<NotificationJoinRow>(),
       c.env.DB.prepare(
-        "SELECT " +
-          "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, " +
-          "SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing, " +
-          "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, " +
-          "SUM(CASE WHEN status = 'dead_letter' THEN 1 ELSE 0 END) AS dead_letter, " +
-          "(SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing' " +
-          "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) AS unhealthy " +
-          "FROM notification_outbox WHERE status IN ('pending', 'processing', 'failed', 'dead_letter')",
+        // Each status is disjoint and has a covering-index prefix. Count its
+        // range without evaluating four CASE expressions for every row.
+        // Preserve the predecessor's four NULL sums on an empty operational
+        // set; this exact receipt is required by the aggregate decoder.
+        `WITH counts AS MATERIALIZED (
+          SELECT
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'pending') AS pending,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing') AS processing,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'failed') AS failed,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'dead_letter') AS dead_letter,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing'
+              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) AS unhealthy
+        ), total AS (
+          SELECT *, pending + processing + failed + dead_letter AS operational_total FROM counts
+        )
+        SELECT CASE WHEN operational_total = 0 THEN NULL ELSE pending END AS pending,
+          CASE WHEN operational_total = 0 THEN NULL ELSE processing END AS processing,
+          CASE WHEN operational_total = 0 THEN NULL ELSE failed END AS failed,
+          CASE WHEN operational_total = 0 THEN NULL ELSE dead_letter END AS dead_letter,
+          unhealthy FROM total`,
       )
         .bind(now)
         .first<{
