@@ -125,9 +125,10 @@ export function XIdRows({ rows }: { rows: AdminXUserRow[] }): React.ReactElement
     </FnTable>
   );
 }
-export function UserListContent({ data, onSaved, onAccessRevoked, permissionActivity }: {
+export function UserListContent({ data, onSaved, onAccessRevoked, permissionActivity, saveNotice }: {
   data: AdminUsersResponse;
-  onSaved: () => void;
+  onSaved: (message?: string) => void;
+  saveNotice?: string;
   onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
   permissionActivity?: PermissionWriteActivity;
 }): React.ReactElement {
@@ -144,7 +145,8 @@ export function UserListContent({ data, onSaved, onAccessRevoked, permissionActi
     return <section className="fn-public-container fn-page" role="alert">
       <h1 className="fn-page-title">ユーザー管理情報を取得できませんでした。</h1>
       <p>読み取りに失敗したため、一覧と権限設定の表示を停止しました。</p>
-      <button className="fn-btn fn-btn-primary" type="button" onClick={onSaved}>再試行</button>
+      {saveNotice !== undefined ? <p role="status">保存は確認済みですが、最新設定を取得できませんでした。</p> : null}
+      <button className="fn-btn fn-btn-primary" type="button" onClick={() => onSaved()}>再試行</button>
     </section>;
   }
   function submitFilters(form: HTMLFormElement): void {
@@ -165,7 +167,7 @@ export function UserListContent({ data, onSaved, onAccessRevoked, permissionActi
       </header>
       <AdminUserManagementTabs view={view} q={q} status={status} />
       {view === "permissions" ? <GlobalEditableFieldsPanel settings={data.permissionSettings}
-        onSaved={onSaved} onAccessRevoked={onAccessRevoked} activity={permissionActivity} /> : (
+        onSaved={onSaved} onAccessRevoked={onAccessRevoked} activity={permissionActivity} initialMessage={saveNotice} /> : (
         <>
           <form key={searchParams.toString()} action="/admin/users" onSubmit={(event) => {
             event.preventDefault(); submitFilters(event.currentTarget);
@@ -205,7 +207,9 @@ export function UserListContent({ data, onSaved, onAccessRevoked, permissionActi
 /** One global policy write fence per mounted user-management route, not per
  * tab. The server still owns authorization and actual commit semantics.
  */
-function usePermissionWriteActivity(): PermissionWriteActivity {
+function usePermissionWriteActivity(): PermissionWriteActivity & {
+  startReadback: () => boolean; finishReadback: () => void;
+} {
   const [state, setState] = React.useState<PermissionWriteActivityState>("idle");
   const stateRef = React.useRef<PermissionWriteActivityState>("idle");
   const mountedRef = React.useRef(false);
@@ -225,7 +229,21 @@ function usePermissionWriteActivity(): PermissionWriteActivity {
     stateRef.current = next;
     setState(next);
   }
-  return { state, begin, finish };
+  // Move out of pending synchronously before the success callback can
+  // release the old editor's lock. Only a fresh healthy permissions GET
+  // may release this phase; a retired or unknown write still needs reload.
+  function startReadback(): boolean {
+    if (!mountedRef.current || stateRef.current !== "pending") return false;
+    stateRef.current = "readback";
+    setState("readback");
+    return true;
+  }
+  const finishReadback = React.useCallback(() => {
+    if (!mountedRef.current || stateRef.current !== "readback") return;
+    stateRef.current = "idle";
+    setState("idle");
+  }, []);
+  return { state, begin, finish, startReadback, finishReadback };
 }
 /** Guarded by OpsGate AND server-side admin-read auth. Never retain data after 401/403. */
 export function AdminUsers(): React.ReactElement {
@@ -234,6 +252,9 @@ export function AdminUsers(): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [writeRedirect, setWriteRedirect] = React.useState<"/entry" | "/dashboard" | null>(null);
   const queryKey = params.toString();
+  const [saveNotice, setSaveNotice] = React.useState<{ queryKey: string; message: string } | null>(null);
+  React.useLayoutEffect(() => { setSaveNotice(null); }, [queryKey]);
+  const scopedSaveNotice = saveNotice?.queryKey === queryKey ? saveNotice.message : undefined;
   const query = usersQueryFromSearchParams(params);
   const view = normalizeUsersTab(query.view);
   const result = useApiResult(
@@ -241,8 +262,15 @@ export function AdminUsers(): React.ReactElement {
       const response = await api.getUsers(query, signal);
       return response.status === "redirect" ? { status: "notFound" as const } : response;
     },
-    "admin-users:" + queryKey, refreshKey,
+    // An explicit retry or confirmed save requires a new read generation.
+    // Same-key silent refresh can retain a previous successful DTO on 503.
+    JSON.stringify(["admin-users", queryKey, refreshKey]),
   );
+  React.useEffect(() => {
+    if (view === "permissions" && result.status === "ok" && !result.data.degraded) {
+      permissionActivity.finishReadback();
+    }
+  }, [view, result, permissionActivity.finishReadback]);
   React.useEffect(() => {
     if (writeRedirect) { window.location.assign(writeRedirect); return; }
     if (view === "links") window.location.assign("/admin/x-link-requests");
@@ -263,11 +291,18 @@ export function AdminUsers(): React.ReactElement {
         <OpsLink href={"/admin/users?view=" + view} className="fn-btn" prefetch={false}>検索条件を解除</OpsLink>
       </> : <>
         <p>ユーザー管理画面を取得できませんでした。</p>
+        {scopedSaveNotice !== undefined ? <p role="status">保存は確認済みですが、最新設定を取得できませんでした。</p> : null}
         <button type="button" className="fn-btn" onClick={() => setRefreshKey((x) => x + 1)}>再試行</button>
       </>}
     </section>;
   }
-  return <UserListContent data={result.data}
-    onSaved={() => setRefreshKey((x) => x + 1)}
+  return <UserListContent data={result.data} saveNotice={scopedSaveNotice}
+    onSaved={message => {
+      if (message !== undefined) {
+        if (!permissionActivity.startReadback()) return;
+        setSaveNotice({ queryKey, message });
+      }
+      setRefreshKey(x => x + 1);
+    }}
     onAccessRevoked={setWriteRedirect} permissionActivity={permissionActivity} />;
 }

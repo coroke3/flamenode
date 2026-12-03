@@ -79,7 +79,7 @@ export function acquirePermissionSaveLock(ref: { current: boolean }): boolean {
   ref.current = true;
   return true;
 }
-export type PermissionWriteActivityState = "idle" | "pending" | "reload";
+export type PermissionWriteActivityState = "idle" | "pending" | "readback" | "reload";
 export type PermissionWriteActivity = {
   state: PermissionWriteActivityState;
   begin: () => boolean;
@@ -87,9 +87,9 @@ export type PermissionWriteActivity = {
 };
 
 export function GlobalEditableFieldsPanel({
-  settings, onSaved, onAccessRevoked, activity,
-}: { settings: AdminPermissionSettings; onSaved?: () => void; onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
-  activity?: PermissionWriteActivity }): React.ReactElement {
+  settings, onSaved, onAccessRevoked, activity, initialMessage,
+}: { settings: AdminPermissionSettings; onSaved?: (message: string) => void; onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
+  activity?: PermissionWriteActivity; initialMessage?: string }): React.ReactElement {
   const [defaultFields, setDefaultFields] = React.useState(() => fieldsSetFromCsv(settings.default_editable_fields));
   const [upcomingFields, setUpcomingFields] = React.useState(() => fieldsSetFromCsv(settings.upcoming_editable_fields));
   const [busy, setBusy] = React.useState(false);
@@ -104,7 +104,7 @@ export function GlobalEditableFieldsPanel({
   }, []);
   const activityBlocked = activity !== undefined && activity.state !== "idle";
   const locked = busy || unverified || activityBlocked;
-  const [message, setMessage] = React.useState("");
+  const [message, setMessage] = React.useState(initialMessage ?? "");
   const [error, setError] = React.useState("");
   const skipSync = React.useRef(false);
   React.useEffect(() => {
@@ -163,7 +163,7 @@ export function GlobalEditableFieldsPanel({
       setDefaultFields(fieldsSetFromCsv(result.data.settings.default_editable_fields));
       setUpcomingFields(fieldsSetFromCsv(result.data.settings.upcoming_editable_fields));
       setMessage(result.data.message);
-      onSaved?.();
+      onSaved?.(result.data.message);
     } catch {
       if (lifetimeRef.current === lifetime) {
         unverifiedRef.current = true;
@@ -205,7 +205,9 @@ export function GlobalEditableFieldsPanel({
       {!busy && !unverified && activityBlocked ? <p role="alert">
         {activity?.state === "pending"
           ? "別の権限設定画面から送信した保存処理が完了するまで、変更操作を停止しています。"
-          : "前の権限設定画面の保存結果または最新状態を確認するため、ページを再読み込みしてください。"}
+          : activity?.state === "readback"
+            ? "保存後の最新設定を確認しています。変更操作を停止しています。"
+            : "前の権限設定画面の保存結果または最新状態を確認するため、ページを再読み込みしてください。"}
       </p> : null}
       {message ? <SaveSuccessNotice
         message={<><Icon name="check" size={12} aria-hidden /> {message}</>}

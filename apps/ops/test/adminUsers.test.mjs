@@ -2342,3 +2342,84 @@ test("MIG-0731 U02: a legacy user ID that trims to another row remains visible b
     }finally{dom.window.close()}
   }
 });
+
+test("MIG-0731 U04: confirmed policy save needs a fresh healthy read before another PUT", async () => {
+  for(const mode of ["success","503","degraded","wrong-scope","retire"]){
+    const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.invalid/admin/users?view=permissions"});
+    const names=["window","document","navigator","HTMLElement","Node","FormData","IS_REACT_ACT_ENVIRONMENT","fetch"];
+    const previous=Object.fromEntries(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+    const calls=[];let navigate;
+    const data={...fixture,view:"permissions",q:"",status:"",users:[],paging:{page:1,pageSize:50,total:0},
+      permissionSettings:{default_editable_fields:"title",upcoming_editable_fields:"chapters"}};
+    const fresh={...data,permissionSettings:{default_editable_fields:"members",upcoming_editable_fields:"title"}};
+    const list={...fixture,q:""};
+    const fakeFetch=(path,init)=>new Promise(resolve=>calls.push({path,init,resolve}));
+    for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,writable:true,
+      value:name==="IS_REACT_ACT_ENVIRONMENT"?true:name==="fetch"?fakeFetch:dom.window[name]});
+    const target=dom.window.document.getElementById("root"),root=createRoot(target);
+    const Harness=()=>{navigate=useNavigate();return React.createElement(AdminUsers);};
+    const form=()=>target.querySelector("form");
+    const submit=()=>form().dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+    const settle=(i,status,body)=>React.act(async()=>calls[i].resolve(response(status,body)));
+    const go=view=>React.act(async()=>navigate("/admin/users?view="+view));
+    const healthy=()=>{
+      assert.ok(form());
+      assert.equal(form().querySelector('button[type="submit"]').disabled,false);
+      assert.equal(form().querySelectorAll("fieldset:disabled").length,0);
+      assert.equal(form().querySelector('input[name="default_editable_fields"][value="members"]').checked,true);
+      assert.equal(form().querySelector('input[name="default_editable_fields"][value="title"]').checked,false);
+      assert.equal(form().querySelector('input[name="upcoming_editable_fields"][value="title"]').checked,true);
+    };
+    try{
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:["/admin/users?view=permissions"]},React.createElement(Harness))));
+      await settle(0,200,data);
+      assert.ok(form());
+      await React.act(async()=>{submit();submit()});
+      assert.deepEqual(calls.map(c=>c.init.method),["GET","PUT"]);
+      await settle(1,200,{ok:true,message:"CONFIRMED_POLICY_SAVE",settings:data.permissionSettings});
+      assert.equal(form(),null,"no old form during readback");
+      assert.equal(calls.length,3);
+      assert.ok(target.querySelector('[aria-busy="true"]'));
+      if(mode==="retire"){
+        await go("discord");
+        assert.equal(calls[2].init.signal.aborted,true);
+        await settle(3,200,list);
+        await go("permissions");
+        assert.equal(form(),null);
+        await settle(2,200,data); // retired readback is not the new receipt
+        assert.equal(form(),null);
+        await settle(4,200,fresh);
+        healthy();
+        assert.doesNotMatch(target.textContent,/CONFIRMED_POLICY_SAVE/);
+        assert.deepEqual(calls.map(c=>c.init.method),["GET","PUT","GET","GET","GET"]);
+      }else{
+        if(mode==="503")await settle(2,503,{});
+        else if(mode==="degraded")await settle(2,200,{...data,degraded:true,permissionSettings:{default_editable_fields:null,upcoming_editable_fields:null}});
+        else if(mode==="wrong-scope")await settle(2,200,list);
+        else await settle(2,200,fresh);
+        if(mode!=="success"){
+          assert.equal(form(),null);
+          assert.match(target.textContent,/保存は確認済み/);
+          assert.doesNotMatch(target.textContent,/一般作品の編集権限/);
+          const retry=[...target.querySelectorAll("button")].find(b=>b.textContent==="再試行");
+          assert.ok(retry);
+          await React.act(async()=>retry.click());
+          assert.equal(form(),null);
+          assert.ok(target.querySelector('[aria-busy="true"]'));
+          await settle(3,200,fresh);
+        }
+        healthy();
+        assert.match(target.querySelector(".fn-success[role=status]").textContent,/CONFIRMED_POLICY_SAVE/);
+        assert.deepEqual(calls.map(c=>c.init.method),mode==="success"?["GET","PUT","GET"]:["GET","PUT","GET","GET"]);
+      }
+      await React.act(async()=>{submit();submit()});
+      assert.equal(calls.filter(c=>c.init.method==="PUT").length,2);
+      assert.deepEqual(JSON.parse(calls.at(-1).init.body),{default_editable_fields:["members"],upcoming_editable_fields:["title"]});
+      assert.ok(calls.filter(c=>c.init.method==="GET").every(c=>c.init.cache==="no-store"&&c.init.redirect==="error"));
+      await settle(calls.length-1,409,{ok:false,message:"conflict"});
+    }finally{
+      await React.act(async()=>root.unmount());dom.window.close();
+      for(const name of names){if(previous[name])Object.defineProperty(globalThis,name,previous[name]);else delete globalThis[name];}
+    }
+  }
+});
