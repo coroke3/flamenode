@@ -50,6 +50,8 @@ test("MIG-0656: reject incomplete or malformed fourteen-column audit receipts be
   const malformed = [
     ...cols.map(key => { const value = { ...anchor }; delete value[key]; return value; }),
     ...nullable.flatMap(key => [0, true, [], {}].map(value => ({ ...anchor, [key]: value }))),
+    ...["id", "event_id", "status", ...nullable].flatMap(key =>
+      ["\ud800", "\udc00", "A\ud800B", "\ud83d\ude00\udc00"].map(value => ({ ...anchor, [key]: value }))),
     ...["start_time", "sort_order", "updated_at", "version"].flatMap(key =>
       ["1", 1.5, Number.MAX_SAFE_INTEGER + 1, true, []].map(value => ({ ...anchor, [key]: value }))),
     ...["updated_at", "version", "status", "id", "event_id"].map(key => ({ ...anchor, [key]: null })),
@@ -73,6 +75,9 @@ test("MIG-0656: reject incomplete or malformed fourteen-column audit receipts be
   assert.deepEqual(parseSlotRows(JSON.stringify([legacy])), [legacy]);
   const nullableOrder = { ...legacy, sort_order: null };
   assert.deepEqual(parseSlotRows(JSON.stringify([nullableOrder])), [nullableOrder]);
+  const lossless = { ...anchor, display_name: "名前😀\u0000\ufffd",
+    slot_label: "e\u0301", reserved_x_id_snapshot: " \u3000" };
+  assert.deepEqual(parseSlotRows(JSON.stringify([lossless])), [lossless]);
   const valid = selectBatchReservedReleaseSnapshot("e1", ["a"], {
     slots_json: JSON.stringify([anchor]), grouped_slots_json: JSON.stringify([anchor, sibling]),
   });

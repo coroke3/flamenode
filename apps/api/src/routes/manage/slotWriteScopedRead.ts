@@ -62,6 +62,15 @@ export const SLOT_BATCH_WRITE_SNAPSHOT_SQL = `
     ${SLOT_CHUNK_COST_GUARD_SELECT}
 `;
 
+/** JSON1 can decode an unpaired UTF-16 surrogate into malformed UTF-8
+ * TEXT. Never use such a receipt as a strict audit before-image or CAS
+ * witness. Valid pairs, NULs, legacy whitespace and U+FFFD stay unchanged.
+ */
+function isLosslessSlotText(value: unknown): value is string {
+  return typeof value === "string" &&
+    !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
+}
+
 /** The SELECT projects all fourteen audit columns, not just the CAS fields.
  * Missing/extra fields or non-round-trippable integers must never be audited
  * as if they were a complete before-image. Preserve raw nullable text and
@@ -76,10 +85,10 @@ export function isCompleteSlotAuditRow(item: unknown): item is SlotLabelWriteRow
     "reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
     "display_name", "slot_label", "reservation_group_id", "video_id",
   ];
-  return typeof row.id === "string" && row.id.length > 0 &&
-    typeof row.event_id === "string" && row.event_id.length > 0 &&
-    typeof row.status === "string" &&
-    nullableText.every(key => row[key] === null || typeof row[key] === "string") &&
+  return isLosslessSlotText(row.id) && row.id.length > 0 &&
+    isLosslessSlotText(row.event_id) && row.event_id.length > 0 &&
+    isLosslessSlotText(row.status) &&
+    nullableText.every(key => row[key] === null || isLosslessSlotText(row[key])) &&
     (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
     (row.sort_order === null || Number.isSafeInteger(row.sort_order)) &&
     Number.isSafeInteger(row.updated_at) &&

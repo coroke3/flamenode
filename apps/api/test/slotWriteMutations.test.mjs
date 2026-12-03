@@ -286,6 +286,21 @@ test("MIG-0656: complete CAS keeps unchanged Unicode/NUL/NULL and any-status lab
   }
 });
 
+test("MIG-0656: malformed UTF-16 audit images cannot authorize a JSON1 CAS", () => {
+  const textColumns = ["id", "event_id", "status", "slot_label", "reserved_by_user_id", "x_user_id",
+    "reserved_x_id_snapshot", "display_name", "reservation_group_id", "video_id"];
+  for (const kind of ["delete-available", "release-reserved", "update-labels"]) {
+    for (const key of textColumns) {
+      for (const text of ["\ud800", "\udc00", "x\ud800y", "😀\udc00"]) {
+        const row = makeRow("a", { [key]: text });
+        assert.throws(() => buildSlotBatchCasMutation({
+          kind, eventId: row.event_id, rows: [row], updatedAt: 101, label: "new",
+        }), /slot_batch_mutation_invalid_snapshot/, kind + "/" + key);
+      }
+    }
+  }
+});
+
 test("MIG-0656: nullable sort_order stays exact across bounded delete, release and label CAS", () => {
   for (const kind of ["delete-available","release-reserved","update-labels"]) {
     for (const drift of [false,true]) {
