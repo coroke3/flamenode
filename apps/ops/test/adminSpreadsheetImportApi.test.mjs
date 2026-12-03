@@ -171,6 +171,27 @@ test("MIG-0737 RH-008 distinguish feature-disabled 404 from unknown-table, auth,
   }
 });
 
+test("MIG-0737 RH-008 does not infer feature-disabled from a non-JSON 404 body", async () => {
+  const fingerprint = spreadsheetImportFingerprint(draft);
+  for (const invoke of [
+    fn => previewSpreadsheetImport(fn, draft),
+    fn => applySpreadsheetImport(fn, draft, preview, fingerprint),
+  ]) {
+    let reads = 0, requests = 0;
+    const result = await invoke(async () => {
+      requests++;
+      return {
+        status: 404,
+        headers: { get: name => name.toLowerCase() === "content-type" ? "text/plain; charset=utf-8" : null },
+        json() { reads++; return Promise.resolve({ error: "spreadsheet_disabled" }); },
+      };
+    });
+    assert.deepEqual(result, { status: "notFound" });
+    assert.equal(requests, 1);
+    assert.equal(reads, 0, "non-JSON error receipt is not parsed");
+  }
+});
+
 test("MIG-0737 RH-008 aborted and offline requests return unavailable", async () => {
   let calls = 0;
   const ac = new AbortController();
@@ -279,7 +300,7 @@ test("MIG-0737 RH-008: feature-disabled 404 body read settles on abort for previ
       assert.equal(path, "/api/admin/spreadsheet/import", label);
       assert.equal(init.method, "POST", label);
       assert.equal(init.signal, controller.signal, label);
-      return { status: 404, json() { reads++; return body; } };
+      return { status: 404, headers: { get: name => name.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : null }, json() { reads++; return body; } };
     }, controller.signal);
     await Promise.resolve();
     assert.equal(reads, 1, label);

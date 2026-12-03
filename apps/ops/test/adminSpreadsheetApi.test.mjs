@@ -103,6 +103,11 @@ test("MIG-0737 T01: only explicit 404 spreadsheet_disabled renders disabled stat
     new Response("<html>not found</html>", { status: 404 })), { status: "notFound" });
   assert.deepEqual(await loadSpreadsheetPage(async () =>
     json(404, { error: "spreadsheet_disabled" }), "videos", 1), { status: "disabled" });
+  const wrongMime = new Response(JSON.stringify({ error: "spreadsheet_disabled" }), {
+    status: 404, headers: { "content-type": "text/plain; charset=utf-8" },
+  });
+  assert.deepEqual(await loadSpreadsheetCatalog(async () => wrongMime), { status: "notFound" });
+  assert.equal(wrongMime.bodyUsed, false, "non-JSON 404 is not parsed as the feature gate receipt");
 });
 
 test("MIG-0737 U01: authentication and denial are never interpreted as feature disablement", async () => {
@@ -282,7 +287,7 @@ for (const [label, load] of read404Adapters) {
       const pending = load(async (_, init) => {
         calls++;
         assert.equal(init.signal, controller.signal);
-        return { status: 404, json() { reads++; started(); return body; } };
+        return { status: 404, headers: new Headers({ "content-type": "application/json" }), json() { reads++; started(); return body; } };
       }, controller.signal);
       try {
         await bodyStarted;
@@ -310,7 +315,7 @@ for (const [label, load] of read404Adapters) {
       [() => new Response("<html>missing</html>", { status: 404 }), "notFound"],
       [() => json(404, null), "notFound"],
       [() => json(404, [{ error: "spreadsheet_disabled" }]), "notFound"],
-      [() => ({ status: 404, json() { throw Error("sync body failure"); } }), "unavailable"],
+      [() => ({ status: 404, headers: new Headers({ "content-type": "application/json" }), json() { throw Error("sync body failure"); } }), "unavailable"],
     ];
     for (const [makeResponse, status] of cases) {
       const controller = new AbortController();
@@ -322,6 +327,7 @@ for (const [label, load] of read404Adapters) {
     let reads = 0;
     const result = await load(async () => ({
       status: 404,
+      headers: new Headers({ "content-type": "application/json" }),
       json() { reads++; controller.abort(); return new Promise(() => {}); },
     }), controller.signal);
     assert.deepEqual(result, { status: "unavailable" });

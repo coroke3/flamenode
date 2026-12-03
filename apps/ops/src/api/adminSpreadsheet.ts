@@ -29,6 +29,10 @@ function encodeSpreadsheetTable(table: string): string | null {
   catch { return null; }
 }
 
+function isSpreadsheetJsonReceipt(response: Response): boolean {
+  return response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json";
+}
+
 // A cancelled 404 read must settle even if its optional body reader ignores abort.
 export async function classifySpreadsheet404(
   response: Response,
@@ -37,6 +41,9 @@ export async function classifySpreadsheet404(
   let onAbort: (() => void) | undefined;
   try {
     if (signal?.aborted) return { status: "unavailable" };
+    // The feature flag contract is a JSON error envelope. A proxy HTML/text
+    // 404 that happens to contain JSON is not proof that the feature is disabled.
+    if (!isSpreadsheetJsonReceipt(response)) return { status: "notFound" };
     const aborted = new Promise<null>(resolve => {
       if (!signal) return;
       onAbort = () => resolve(null);
