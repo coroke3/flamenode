@@ -1829,6 +1829,7 @@ test("MIG-0729 U02: mounted admin detail shows CURRENT status labels and submits
       const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
       setValue.call(reason, "重複確認");
       reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      reason.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     });
     await React.act(async () => controls.querySelector("form").dispatchEvent(
       new dom.window.Event("submit", { bubbles: true, cancelable: true })));
