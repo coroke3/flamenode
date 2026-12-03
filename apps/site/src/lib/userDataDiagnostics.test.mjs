@@ -183,3 +183,51 @@ test("MIG-0627: build index and detail pages share unique canonical IDs and one 
     assert.equal(profiles,expected===null?0:1);
   }
 });
+
+test("MIG-0627: canonical profile identity and paged receipts agree with the emitted route and requested key", async () => {
+  const good={page:2,page_size:24,total:49,items:[]};
+  const cases=[
+    ["valid",good,true],
+    ["legacy",{items:[]},true],
+    ["decimal strings",{...good,page:"02",page_size:"24",total:"49"},true],
+    ["wrong page",{...good,page:3},false],
+    ["fractional page",{...good,page:2.9},false],
+    ["malformed page",{...good,page:"invalid"},false],
+    ["null page",{...good,page:null},false],
+    ["wrong size",{...good,page_size:12},false],
+    ["fractional size",{...good,page_size:24.9},false],
+    ["malformed size",{...good,page_size:"0x18"},false],
+    ["wrong total",{...good,total:48},false],
+    ["fractional total",{...good,total:49.9},false],
+    ["malformed total",{...good,total:true},false],
+    ["missing",null,false],
+  ];
+  for(const rawId of ["ALPHA"," @Alpha ","alpha"]){
+    for(const [label,payload,admitted] of cases){
+      const reads=[];
+      const rawProfile={user:{id:rawId,x_name:"Display Name",profile_text:"kept"},
+        page_size:24,works:{total:49,items:[]},collabs:{total:49,items:[]}};
+      const inputBefore=JSON.stringify([rawProfile,payload]);
+      const build=await loadUserBuildDataFrom({
+        kind:"snapshot",
+        async index(){reads.push(["index"]);return {items:[{x_id:"@ALPHA",x_name:"index name"}]};},
+        async profile(id){reads.push(["profile",id]);return rawProfile;},
+        async page(id,section,page){reads.push(["page",id,section,page]);return page===2?payload:{page:3,page_size:24,total:49,items:[]};},
+      });
+      const entry=build.users.get("alpha");
+      assert.deepEqual([...build.users.keys()],["alpha"],label);
+      assert.equal(build.index[0].x_id,"alpha",label);
+      assert.equal(entry.profile.user.id,"alpha",label);
+      assert.equal(entry.profile.user.x_name,"Display Name",label);
+      assert.equal(entry.profile.user.profile_text,"kept",label);
+      for(const pages of [entry.worksPages,entry.collabsPages]){
+        assert.deepEqual([...pages.keys()],admitted?[2,3]:[3],label);
+        assert.equal(pages.get(3).page,3,label);
+        if(admitted){assert.equal(pages.get(2).page,2,label);assert.equal(pages.get(2).pageSize,24,label);}
+      }
+      assert.deepEqual(reads,[["index"],["profile","alpha"],["page","alpha","works",2],
+        ["page","alpha","works",3],["page","alpha","collabs",2],["page","alpha","collabs",3]],label);
+      assert.equal(JSON.stringify([rawProfile,payload]),inputBefore,label);
+    }
+  }
+});

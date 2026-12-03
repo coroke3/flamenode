@@ -737,11 +737,16 @@ test("MIG-0627 U02a: mixed-case index aliases cannot advertise non-emitted creat
         {x_id:"wrong/path",x_name:"invalid"},
       ]};
     },
-    profile:async id=>{profileReads++;return fixture.profile(id)},
+    profile:async id=>{
+      profileReads++;
+      const payload=await fixture.profile(id);
+      return payload?{...payload,user:{...payload.user,id:"@"+id.toUpperCase()}}:null;
+    },
     page:async (...args)=>{pageReads++;return fixture.page(...args)},
   });
   assert.deepEqual([...build.users.keys()],["miku_producer","minimal_user"]);
   assert.deepEqual(build.index.map(row=>row.x_id),["miku_producer","minimal_user"]);
+  assert.deepEqual([...build.users.values()].map(entry=>entry.profile.user.id),["miku_producer","minimal_user"]);
   const reads=[indexReads,profileReads,pageReads];
   assert.deepEqual(reads,[1,3,0]);
   const creators=sitemapRowsForEmittedCreatorPages(build.index,build.users);

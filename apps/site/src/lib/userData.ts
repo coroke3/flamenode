@@ -111,6 +111,16 @@ export function userPayloadSourceFromEnv(env: Record<string, string | undefined>
   return snapshotPayloadSource(access.source, access.options.manifest, access.options.generation);
 }
 
+// Both current producers emit integer page receipts. Older artifacts can
+// omit them; preserve that fallback and decimal-string compatibility, but
+// do not let normalization round a conflicting page into the requested one.
+function matchesOptionalPageReceipt(value: unknown, expected: number): boolean {
+  if (value === undefined) return true;
+  if (!Number.isSafeInteger(expected)) return false;
+  if (typeof value === "number") return Number.isSafeInteger(value) && value === expected;
+  return typeof value === "string" && /^\d+$/.test(value.trim()) && Number(value) === expected;
+}
+
 async function loadPages(
   source: UserPayloadSource,
   id: string,
@@ -122,8 +132,17 @@ async function loadPages(
   const last = Math.min(STATIC_USER_MAX_PAGES, Math.ceil(total / artifactPageSize));
   for (let page = 2; page <= last; page += 1) {
     const payload = await source.page(id, section, page);
-    const normalized = payload ? normalizeStaticUserVideoPage(payload, page, artifactPageSize) : null;
-    if (normalized) pages.set(page, normalized);
+    // The verified envelope names the key, not the meaning of the payload.
+    // Never attach a contradictory page/size/section total to that key.
+    // Keep the existing missing-page behavior (no stale/alternate read).
+    if (!payload ||
+        !matchesOptionalPageReceipt(payload.page, page) ||
+        !matchesOptionalPageReceipt(payload.page_size, artifactPageSize) ||
+        !matchesOptionalPageReceipt(payload.total, total)) continue;
+    const normalized = normalizeStaticUserVideoPage(payload, page, artifactPageSize);
+    if (normalized && normalized.page === page && normalized.pageSize === artifactPageSize) {
+      pages.set(page, normalized);
+    }
   }
   return pages;
 }
@@ -155,7 +174,10 @@ export async function loadUserBuildDataFrom(source: UserPayloadSource): Promise<
       continue;
     }
     users.set(id, {
-      profile,
+      // Routes are keyed by id; the header, canonical, JSON-LD and
+      // portfolio navigation also derive their identity from profile.user.
+      // Preserve the display name and other metadata, not the raw alias.
+      profile: { ...profile, user: { ...profile.user, id } },
       worksPages: await loadPages(source, id, "works", profile.works.total, STATIC_USER_WORKS_PAGE_SIZE),
       collabsPages: await loadPages(source, id, "collabs", profile.collabs.total, STATIC_USER_COLLABS_PAGE_SIZE),
     });
