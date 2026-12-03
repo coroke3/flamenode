@@ -4,6 +4,7 @@ import type { AdminUserEditResponse } from "@flamenode/contracts";
 import { adminUserDetailRouteHref, createAdminUsersApi } from "../../api/adminUsers.js";
 import { createAdminUserEditMutations, encodeAdminWriteId, type UserEditResult } from "../../api/adminUserEdits.js";
 import { useApiResult } from "../useApiResult.js";
+import type { OpsResult } from "../../api/read.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
 import { AdminUserTabs } from "../../components/admin/AdminUserTabs.js";
@@ -26,31 +27,73 @@ export function acquireAdminUserWriteLock(lock: { current: boolean }): boolean {
   return true;
 }
 
-/** CURRENT UserAdminForm parity candidate. Writes stay protected by Hono admin guard and atomic D1 audit. */
-export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
+type EditorProps = {
   data: AdminUserEditResponse;
-  onSaved: () => void;
+  // The real route resolves this promise only after a fresh authorized GET.
+  onSaved: () => void | Promise<void>;
   onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
-}): React.ReactElement {
+};
+
+/** CURRENT UserAdminForm parity candidate. Writes stay protected by Hono admin guard and atomic D1 audit. */
+export function AdminUserEditContent(props: EditorProps): React.ReactElement {
+  return <ScopedAdminUserEditContent key={props.data.user.id} {...props} />;
+}
+
+function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorProps): React.ReactElement {
   const { user, xUserIds, truncated } = data;
   const detailHref = adminUserDetailRouteHref(user.id);
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
   const [unverified, setUnverified] = React.useState(false);
   const unverifiedRef = React.useRef(false);
-  const locked = busy || unverified;
+  const [refreshFailed, setRefreshFailed] = React.useState(false);
+  const refreshFailedRef = React.useRef(false);
+  const lifetimeRef = React.useRef<object | null>(null);
+  React.useLayoutEffect(() => {
+    const lifetime = {};
+    lifetimeRef.current = lifetime;
+    return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
+  }, []);
+  const locked = busy || unverified || refreshFailed;
   const [banReason, setBanReason] = React.useState("");
   const [banConfirmReason, setBanConfirmReason] = React.useState<string | null>(null);
   React.useEffect(() => { setBanConfirmReason(null); }, [user.id, user.is_banned]);
   const [error, setError] = React.useState("");
   const [success, setSuccess] = React.useState<{ message: string; pendingPublicReflection?: boolean } | null>(null);
+  async function refreshAfterSave(lifetime: object): Promise<void> {
+    try {
+      await onSaved();
+      if (lifetimeRef.current !== lifetime) return;
+      refreshFailedRef.current = false;
+      setRefreshFailed(false);
+    } catch {
+      if (lifetimeRef.current !== lifetime) return;
+      // The write is confirmed; failure to re-read is NOT a failed write.
+      refreshFailedRef.current = true;
+      setRefreshFailed(true);
+    }
+  }
+  async function retryRead(): Promise<void> {
+    const lifetime = lifetimeRef.current;
+    if (!lifetime || !refreshFailedRef.current || !acquireAdminUserWriteLock(busyRef)) return;
+    setBusy(true);
+    try {
+      await refreshAfterSave(lifetime);
+    } finally {
+      busyRef.current = false;
+      if (lifetimeRef.current === lifetime) setBusy(false);
+    }
+  }
   async function run(action: () => Promise<UserEditResult>, message: string): Promise<void> {
-    if (unverifiedRef.current || !acquireAdminUserWriteLock(busyRef)) return;
+    const lifetime = lifetimeRef.current;
+    if (!lifetime || unverifiedRef.current || refreshFailedRef.current ||
+        !acquireAdminUserWriteLock(busyRef)) return;
     setBusy(true);
     setError("");
     setSuccess(null);
     try {
       const result = await action();
+      if (lifetimeRef.current !== lifetime) return;
       if (result.status === "anonymous") {
         onAccessRevoked("/entry");
         return;
@@ -72,14 +115,17 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         return;
       }
       setSuccess({ message, pendingPublicReflection: result.data.pendingPublicReflection });
-      onSaved();
+      // Retain the single-flight lock through the authoritative post-write GET.
+      // Never toggle a role or flag using the pre-write snapshot.
+      await refreshAfterSave(lifetime);
     } catch {
+      if (lifetimeRef.current !== lifetime) return;
       unverifiedRef.current = true;
       setUnverified(true);
       setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の状態を確認してください。");
     } finally {
       busyRef.current = false;
-      setBusy(false);
+      if (lifetimeRef.current === lifetime) setBusy(false);
     }
   }
   const inverse = (value: number) => value === 1 ? 0 as const : 1 as const;
@@ -102,6 +148,11 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
         pendingPublicReflection={success.pendingPublicReflection}
         style={{ color: "var(--accent-primary)", fontSize: 12 }}
       /> : null}
+      {refreshFailed ? <div role="alert">
+        <p>保存後の最新状態を取得できませんでした。変更操作を停止しています。</p>
+        <button type="button" className="fn-btn fn-btn-ghost" disabled={busy}
+          onClick={() => { void retryRead(); }}>再取得</button>
+      </div> : null}
       <section>
         <h2 style={headingStyle}>ロール</h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -192,10 +243,37 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
 
 export function AdminUserEdit(): React.ReactElement {
   const { id } = useParams<"id">();
+  return id ? <AdminUserEditResource key={id} id={id} /> : <NotFoundView />;
+}
+
+function AdminUserEditResource({ id }: { id: string }): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [writeRedirect, setWriteRedirect] = React.useState<"/entry" | "/dashboard" | null>(null);
-  const result = useApiResult((signal) => readApi.getUserEdit(id ?? "", signal),
-    "admin-user-edit:" + (id ?? ""), refreshKey);
+  const initialResult = useApiResult((signal) => readApi.getUserEdit(id, signal),
+    "admin-user-edit:" + id, refreshKey);
+  const [postWriteResult, setPostWriteResult] = React.useState<OpsResult<AdminUserEditResponse> | null>(null);
+  const refreshControllerRef = React.useRef<AbortController | null>(null);
+  React.useLayoutEffect(() => () => {
+    refreshControllerRef.current?.abort();
+    refreshControllerRef.current = null;
+  }, []);
+  // The shared hook deliberately retains old data on same-key unavailability.
+  // Use a dedicated one-shot GET here so the editor can distinguish a fresh
+  // receipt from that old snapshot and keep its mutation lock until settlement.
+  const refreshAfterWrite = React.useCallback(async () => {
+    const controller = new AbortController();
+    refreshControllerRef.current?.abort();
+    refreshControllerRef.current = controller;
+    try {
+      const next = await readApi.getUserEdit(id, controller.signal);
+      if (controller.signal.aborted || refreshControllerRef.current !== controller) return;
+      if (next.status === "unavailable") throw new Error("user edit refresh unavailable");
+      setPostWriteResult(next);
+    } finally {
+      if (refreshControllerRef.current === controller) refreshControllerRef.current = null;
+    }
+  }, [id]);
+  const result = postWriteResult ?? initialResult;
   React.useEffect(() => {
     if (writeRedirect) { window.location.assign(writeRedirect); return; }
     if (result.status === "anonymous") window.location.assign("/entry");
@@ -212,6 +290,6 @@ export function AdminUserEdit(): React.ReactElement {
     <button type="button" className="fn-btn" onClick={() => setRefreshKey((x) => x + 1)}>再試行</button>
   </section>;
   return <AdminUserEditContent data={result.data}
-    onSaved={() => setRefreshKey((x) => x + 1)}
+    onSaved={refreshAfterWrite}
     onAccessRevoked={setWriteRedirect} />;
 }

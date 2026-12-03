@@ -11,7 +11,7 @@ import {
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
 import { DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
-import { AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
+import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
 import { createAdminUserEditMutations } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
 import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
 
@@ -1788,6 +1788,109 @@ test("MIG-0731 U02b: uncertain user mutation receipt is sticky and cannot be res
     for (const name of names) {
       if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
       else delete globalThis[name];
+    }
+  }
+});
+
+test("MIG-0731 U02: real editor route locks until fresh GET, preserves confirmed success and retries only GET", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users/u1/edit" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const requests = [];
+  const data = (id, canCreate = 0) => ({ user: { id, name: id, role: "user", is_banned: 0,
+    can_create_events: canCreate, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false });
+  const fakeFetch = (path, init) => new Promise(resolve => requests.push({ path, init, resolve }));
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root"), root = createRoot(target);
+  const button = label => [...target.querySelectorAll("button")].find(node => node.textContent === label);
+  const settle = (index, status, body) => React.act(async () => requests[index].resolve(response(status, body)));
+  const press = label => React.act(async () => { const node = button(label); assert.ok(node, label); node.click(); node.click(); });
+  try {
+    await React.act(async () => root.render(React.createElement(MemoryRouter, { initialEntries: ["/admin/users/u1/edit"] },
+      React.createElement(Routes, null, React.createElement(Route, { path: "/admin/users/:id/edit", element: React.createElement(AdminUserEdit) })))));
+    assert.equal(requests.length, 1);
+    await settle(0, 200, data("u1"));
+    await press("開催権限OFF");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(JSON.parse(requests[1].init.body), { can_create_events: 1 });
+    await settle(1, 200, { ok: true });
+    assert.equal(requests.length, 3);
+    assert.ok(button("開催権限OFF").disabled);
+    assert.match(target.querySelector('.fn-success[role="status"]').textContent, /開催権限を更新/);
+    await press("開催権限OFF");
+    assert.equal(requests.length, 3);
+    await settle(2, 503, {});
+    assert.match(target.querySelector('[role="alert"]').textContent, /最新状態を取得できません/);
+    assert.ok(button("開催権限OFF").disabled);
+    assert.ok(button("moderator").disabled);
+    assert.ok(target.querySelector('input[aria-label="BAN 理由"]').disabled);
+    assert.ok(target.querySelector('.fn-success[role="status"]'));
+    await press("再取得");
+    assert.equal(requests.length, 4);
+    assert.ok(button("再取得").disabled);
+    await settle(3, 200, data("u1", 1));
+    assert.equal(target.querySelector('[role="alert"]'), null);
+    assert.ok(button("開催権限ON"));
+    assert.equal(button("開催権限ON").disabled, false);
+    await press("開催権限ON");
+    assert.equal(requests.length, 5);
+    assert.deepEqual(JSON.parse(requests[4].init.body), { can_create_events: 0 });
+    await settle(4, 200, { ok: true });
+    await settle(5, 404, {});
+    assert.equal(target.querySelector("button"), null);
+    assert.doesNotMatch(target.textContent, /開催権限|BAN 理由/);
+    assert.deepEqual(requests.map(c => c.init.method), ["GET","POST","GET","GET","POST","GET"]);
+    assert.deepEqual(requests.map(c => c.path), [
+      "/api/admin-read/users/u1/edit","/api/admin/users/u1/can-create-events",
+      "/api/admin-read/users/u1/edit","/api/admin-read/users/u1/edit",
+      "/api/admin/users/u1/can-create-events","/api/admin-read/users/u1/edit"]);
+  } finally {
+    await React.act(async () => root.unmount()); dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]); else delete globalThis[name];
+    }
+  }
+});
+
+test("MIG-0731 U02: retired A-B-A editor never refreshes or redirects the successor", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users/u1/edit" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const requests = [], effects = [];
+  const fakeFetch = (path, init) => new Promise(resolve => requests.push({ path, init, resolve }));
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root"), root = createRoot(target);
+  const show = (id, generation) => React.act(async () => root.render(adminPageElement(AdminUserEditContent, {
+    data: { user: { id, name: id, role: "user", is_banned: 0, can_create_events: 0, is_notification_enabled: 1 },
+      xUserIds: [], truncated: false },
+    onSaved() { effects.push([generation, "saved"]); },
+    onAccessRevoked(dest) { effects.push([generation, dest]); },
+  })));
+  try {
+    for (const [status, body] of [[200, {ok:true}], [401, {}], [403, {}], [503, {}], [409, {ok:false,message:"old"}]]) {
+      await show("u1", "old");
+      const count = requests.length;
+      await React.act(async () => [...target.querySelectorAll("button")].find(b => b.textContent === "moderator").click());
+      assert.equal(requests.length, count + 1);
+      await show("u2", "other");
+      await show("u1", "new");
+      await React.act(async () => requests[count].resolve(response(status, body)));
+      assert.deepEqual(effects, []);
+      assert.equal(requests.length, count + 1);
+      assert.equal(target.querySelector('.fn-success[role="status"]'), null);
+      assert.equal(target.querySelector('[role="alert"]'), null);
+      assert.equal([...target.querySelectorAll("button")].find(b => b.textContent === "moderator").disabled, false);
+    }
+  } finally {
+    await React.act(async () => root.unmount()); dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]); else delete globalThis[name];
     }
   }
 });
