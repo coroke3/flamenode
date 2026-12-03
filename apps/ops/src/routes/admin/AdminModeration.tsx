@@ -153,10 +153,11 @@ export function AdminModerationContent({ data, filters, onSaved, onAccessRevoked
   </div>;
 }
 
-/** Read-only Ops route; case updates remain unmounted until the approved Hono SA-044 counterpart exists. */
-export function AdminModeration({ client = api, navigateOnRevocation = navigateOnDenial }: {
+/** Candidate component; the mounted Ops route explicitly opts into readOnly until SA-044 exists. */
+export function AdminModeration({ client = api, navigateOnRevocation = navigateOnDenial, readOnly = false }: {
   client?: ReturnType<typeof createAdminModerationApi>;
   navigateOnRevocation?: (destination: string) => void;
+  readOnly?: boolean;
 } = {}): React.ReactElement {
   const [params, setParams] = useSearchParams();
   const [refreshKey, setRefreshKey] = React.useState(0);
@@ -191,11 +192,15 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
   if (accessRedirect || result.status === "loading" || result.status === "anonymous" || result.status === "forbidden")
     return <div role="status" aria-busy="true">読み込み中...</div>;
   if (result.status !== "ok") return <section role="alert">モデレーション情報を取得できませんでした。</section>;
+  const canSubmit = () => revokedRef.current === null;
   return <>
     <ModerationFlashNotice refreshKey={successfulReadKey} />
-    <AdminModerationContent data={result.data} filters={filters}
-      // SA-044 is not mounted until MIG-0603 supplies the authorized atomic Hono host.
-      // Keep the GET screen useful without exposing a form that cannot be committed safely.
-      onFilterChange={(next) => { if (next.toString() !== params.toString()) setParams(next); }} />
+    {readOnly
+      ? <AdminModerationContent data={result.data} filters={filters}
+          onFilterChange={(next) => { if (next.toString() !== params.toString()) setParams(next); }} />
+      : <AdminModerationContent data={result.data} filters={filters}
+          client={client} canSubmit={canSubmit} onAccessRevoked={revokeAccess}
+          onSaved={() => { if (canSubmit()) setRefreshKey((value) => value + 1); }}
+          onFilterChange={(next) => { if (next.toString() !== params.toString()) setParams(next); }} />}
   </>;
 }

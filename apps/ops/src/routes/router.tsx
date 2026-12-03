@@ -103,7 +103,7 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
               <Route path="users" element={<AdminUsers />} />
               <Route path="users/:id" element={<AdminUserDetail />} />
               <Route path="users/:id/edit" element={<AdminUserEdit />} />
-              <Route path="moderation" element={<AdminModeration />} />
+              <Route path="moderation" element={<AdminModeration readOnly />} />
               <Route path="permissions/simulator" element={<PermissionSimulator />} />
               <Route path="announcements" element={<AnnouncementsPage />} />
               <Route path="announcements/new" element={<AnnouncementCreatePage />} />
