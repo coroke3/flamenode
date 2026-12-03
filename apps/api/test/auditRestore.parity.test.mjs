@@ -2276,6 +2276,17 @@ test("T03 #730 authenticated restore masks SQL params and provider metadata on D
       "the Hono error path must not log the canary");
     assert.equal(logged.join("\n").includes(privateUrl), false,
       "the Hono error path must not log private metadata");
+    // #691: a rolled-back atomic batch is not the entire request cost.
+    // CURRENT separately persists the failed-run record; count it without
+    // weakening the existing sanitization or rollback assertions above.
+    const budget = recordRestoreD1Budget(
+      "announcements_authjs_sqlite_session_failed_batch", ctx.stats, ctx.readTrace,
+      "authjs_middleware_sqlite_fixture",
+    );
+    assert.ok(budget.d1_standalone_runs >= 1, "separate failed-run execution is accounted for");
+    assert.equal(budget.over_s3_budget, true, "standalone failure recording still requires disposition");
+    assert.equal(budget.d1_batches, 1);
+    await assertS3PreReadGate(t, "announcements_authjs_sqlite_session_failed_batch", ctx.stats);
   } finally {
     console.warn = originalWarn;
     console.error = originalError;
@@ -2348,6 +2359,13 @@ test("T04 R2 CAS succeeds but D1 batch fails: event/video remain public, compens
     assert.equal(state.manifest.entities.some((entry) =>
       entry.entity_type === scenario.kind && entry.entity_id === scenario.entityId,
     ), false, "shared-core compensation releases our precommitted block if D1 stays public");
+    // These are injected-session lower-bound diagnostics, not S3 acceptance.
+    const budget = recordRestoreD1Budget(
+      `${scenario.table}_failed_batch_compensated`, ctx.stats, ctx.readTrace,
+    );
+    assert.ok(budget.d1_standalone_runs >= 1, "separate failed-run execution is accounted for");
+    assert.equal(budget.over_s3_budget, true, "retain the failure-path STOP");
+    assert.equal(budget.d1_batches, 1);
   }
 });
 
