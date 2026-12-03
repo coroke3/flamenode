@@ -1612,6 +1612,10 @@ test("MIG-0721 U02c: current grant requires fresh valid owner/resource/section r
         json(200, { ...valid, initial: { ...valid.initial, custom_questions: [
           ...valid.initial.custom_questions, ...valid.initial.custom_questions,
         ] } }),
+        ...[[""], ["duplicate","duplicate"], ["x".repeat(201)], Array.from({length:51},(_,i)=>"choice-"+i), ["\uD83D"]].map(options =>
+          json(200, { ...valid, initial: { ...valid.initial, custom_questions: [
+            { ...valid.initial.custom_questions[0], options },
+          ] } })),
         json(200, { ...valid, editableSections: { ...onlySlots, slots: false } }),
       ]) {
         const start = commits.length;
@@ -1980,6 +1984,39 @@ test("MIG-0721 U02b: editable question snapshot must match Hono partitions and b
     });
     assert.equal(calls,1);
     assert.deepEqual(result,accepted?{status:"ok",data:body}:{status:"unavailable"});
+  }
+});
+
+
+test("MIG-0721 U02b: editable question choices preserve actual CURRENT/Hono normalization and bounds", async () => {
+  const dto = editFixture(), question = dto.initial.custom_questions[0];
+  const cases = [
+    [[], true], [["A", "B"], true], [["A", "a"], true],
+    [Array.from({length:50},(_,i)=>"choice-"+i),true],
+    [["x".repeat(200)],true], [["😀".repeat(100)],true],
+    [["x".repeat(199)+" "],true], [["x".repeat(198)+"😀"],true],
+    [[""],false], [["A","A"],false],
+    [Array.from({length:51},(_,i)=>"choice-"+i),false],
+    [["x".repeat(201)],false], [["😀".repeat(101)],false],
+    [["x".repeat(199)+"\uD83D"],false], [["\uD83D"],false],
+  ];
+  for (const type of ["text","textarea","select","radio","checkbox"]) {
+    for (const enabled of [true,false]) {
+      for (const [choices, accepted] of cases) {
+        // Text questions and disabled questions are still stored and
+        // returned by this edit endpoint; do not apply posting rules here.
+        const body={...dto,initial:{...dto.initial,custom_questions:[{...question,type,enabled,options:choices}]}};
+        let calls=0;
+        const result=await readManageEventEdit("event-1",async(path,init)=>{
+          calls++;
+          assert.equal(path,"/api/manage/events/event-1/edit");
+          assert.equal(init.redirect,"error");
+          return json(200,body);
+        });
+        assert.equal(calls,1);
+        assert.deepEqual(result,accepted?{status:"ok",data:body}:{status:"unavailable"});
+      }
+    }
   }
 });
 

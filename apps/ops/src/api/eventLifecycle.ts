@@ -7,6 +7,8 @@ import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 // snapshot and must not seed an editable form.
 const MAX_GENERAL_QUESTIONS = 18;
 const MAX_STAGE_QUESTIONS = 100;
+const MAX_QUESTION_OPTIONS = 50;
+const MAX_OPTION_LENGTH = 200;
 function isStageKey(key: string): boolean {
   return key === "stage_permission" || key.startsWith("stage_permission_");
 }
@@ -17,6 +19,13 @@ function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boo
   for (const question of initial.custom_questions) {
     if (isStageKey(question.question_key) || keys.has(question.question_key) ||
         ids.has(question.clientId)) return false;
+    // Both CURRENT and Hono parseOptionsJson emit distinct, nonempty
+    // options within these bounds, including on inactive/text questions.
+    // Do not silently clip, deduplicate or trim a received edit snapshot:
+    // clipping on the producer can legitimately leave trailing whitespace.
+    if (question.options.length > MAX_QUESTION_OPTIONS ||
+        question.options.some(option => !option || option.length > MAX_OPTION_LENGTH || /[\uD800-\uDBFF]$/.test(option)) ||
+        new Set(question.options).size !== question.options.length) return false;
     keys.add(question.question_key);
     ids.add(question.clientId);
   }
