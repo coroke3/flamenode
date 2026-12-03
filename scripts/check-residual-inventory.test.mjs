@@ -1099,3 +1099,77 @@ test("T85: documented Queue consumer upper limits cannot be waived by matching i
     }
   }
 });
+
+
+test("T86: legacy static-rebuild Queue dependencies cannot be resolved by ledger text alone",()=>{
+  const wake="flamenode-static-rebuild-wake",dlq="flamenode-static-rebuild-dlq";
+  const baseline=checkResidualInventory();
+  const key=r=>[r.config,r.kind,r.setting,r.value].join("|");
+  const dependencies=baseline.legacyQueueDependencies;
+  assert.equal(dependencies.length,4);
+  assert.deepEqual(dependencies.map(r=>[r.config,r.kind,r.setting].join("|")).sort(),[
+    ["wrangler.toml","queue.producer","STATIC_REBUILD_WAKE_QUEUE"],
+    [contentPath,"queue.producer","STATIC_REBUILD_WAKE_QUEUE"],
+    [contentPath,"queue.consumer",wake],
+    [syncPath,"queue.producer","STATIC_REBUILD_WAKE_QUEUE"]
+  ].map(row=>row.join("|")).sort());
+  const keys=new Set(dependencies.map(key));
+  const matches=r=>keys.has(key(r));
+  assert.equal(baseline.unknown.filter(matches).length,4);
+  assert.deepEqual(baseline.missing,[]);
+  assert.deepEqual(baseline.stale,[]);
+  const originalLines=docs.split("\n").filter(line=>line.includes("| queue.")&&line.includes(wake));
+  assert.equal(originalLines.length,4);
+  for(const disposition of ["MIG-0907 DONE","retired","verified","target-only"]) {
+    const changed=docs.split("\n").map(line=>{
+      if(!originalLines.includes(line))return line;
+      const cells=line.split("|");
+      cells[5]=" target owner ";
+      cells[6]=" "+disposition+" ";
+      return cells.join("|");
+    }).join("\n");
+    const result=checkResidualInventory({markdown:changed});
+    assert.deepEqual(result.missing,[]);
+    assert.deepEqual(result.stale,[]);
+    assert.deepEqual(result.legacyQueueDependencies,dependencies);
+    assert.equal(result.unknown.filter(matches).length,4);
+  }
+  for(const line of originalLines){
+    const result=checkResidualInventory({markdown:docs.replace(line,"")});
+    assert.equal(result.missing.filter(matches).length,1);
+    assert.deepEqual(result.legacyQueueDependencies,dependencies);
+  }
+  // Include any executable target and distinguish exact resource names.
+  for(const [path,source] of [[sitePath,site],[apiPath,api],[fastPath,fast],[contentPath,content],[syncPath,sync]]){
+    for(const queue of [wake,dlq,wake+"-replacement",dlq+"-replacement"]){
+      const extra='\n[[queues.producers]]\nbinding = "LEGACY_QUEUE_TEST"\nqueue = "'+queue+'"\n';
+      const line="| "+path+" | queue.producer | LEGACY_QUEUE_TEST | "+queue+" | target | retired |";
+      const ledger=docs.replace("**Counts (tracked source only):**",line+"\n\n**Counts (tracked source only):**");
+      const expected=queue===wake||queue===dlq;
+      const result=checkResidualInventory({sources:{[path]:source+extra},markdown:ledger});
+      assert.deepEqual(result.missing,[]);
+      assert.deepEqual(result.stale,[]);
+      assert.equal(result.legacyQueueDependencies.length,expected?5:4);
+      assert.equal(result.unknown.filter(r=>r.setting==="LEGACY_QUEUE_TEST").length,expected?1:0);
+      const missing=checkResidualInventory({sources:{[path]:source+extra}});
+      assert.equal(missing.missing.filter(r=>r.setting==="LEGACY_QUEUE_TEST").length,1);
+      assert.equal(missing.legacyQueueDependencies.length,expected?5:4);
+    }
+  }
+  // A nonlegacy wake queue can still point to the legacy resource as DLQ.
+  for(const target of [wake,dlq,dlq+"-replacement"]){
+    const queue="flamenode-notification-wake",oldDlq="flamenode-notification-dlq";
+    const mutated=fast.replace('dead_letter_queue = "'+oldDlq+'"','dead_letter_queue = "'+target+'"');
+    assert.notEqual(mutated,fast);
+    const line=docs.split("\n").find(row=>row.includes(fastPath)&&row.includes("| queue.consumer |"));
+    assert.ok(line);
+    const cells=line.replace(oldDlq,target).split("|");
+    cells[5]=" target ";cells[6]=" retired ";
+    const result=checkResidualInventory({sources:{[fastPath]:mutated},markdown:docs.replace(line,cells.join("|"))});
+    assert.deepEqual(result.missing,[]);
+    assert.deepEqual(result.stale,[]);
+    const expected=target===wake||target===dlq;
+    assert.equal(result.legacyQueueDependencies.length,expected?5:4);
+    assert.equal(result.unknown.filter(r=>r.kind==="queue.consumer"&&r.setting===queue).length,expected?1:0);
+  }
+});

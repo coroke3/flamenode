@@ -535,13 +535,23 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     code.find(r=>r.config==="wrangler.toml"&&r.kind==="worker.name").value]);
   const legacyServiceDependencies=code.filter(r=>r.config!=="wrangler.toml"&&
     r.kind==="service.binding"&&legacyNames.has(r.value));
-  const legacyDependencySignatures=new Set(legacyServiceDependencies.map(signature));
+  // The legacy static rebuild pair must remain a retirement dependency
+  // even if a ledger cell says retired or DONE. Inspect all tracked producers
+  // and consumers, including a consumer whose DLQ is the historical resource.
+  // The consumer value is constructed above with the exact DLQ prefix.
+  const legacyQueueNames=new Set(["flamenode-static-rebuild-wake","flamenode-static-rebuild-dlq"]);
+  const legacyQueueDependencies=code.filter(r=>
+    (r.kind==="queue.producer" && legacyQueueNames.has(r.value)) ||
+    (r.kind==="queue.consumer" && (legacyQueueNames.has(r.setting) ||
+      [...legacyQueueNames].some(name=>r.value.startsWith("DLQ "+name+"; batch ")))));
+  const legacyDependencySignatures=new Set([...legacyServiceDependencies,...legacyQueueDependencies].map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),
     stale:docs.filter(r=>!declaration.has(signature(r))),
     unknown:docs.filter(r=>r.owner.includes("未定")||r.retirement.includes("未定")||
       legacyDependencySignatures.has(signature(r))),
     legacyServiceDependencies,
+    legacyQueueDependencies,
     declaredCount:code.length,documentedCount:docs.length
   };
 }
@@ -554,6 +564,9 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
     if(r.legacyServiceDependencies.length)
       console.warn("WARN: "+r.legacyServiceDependencies.length+
         " direct service references to legacy web Worker (source only; MIG-0901 retirement NOT_VERIFIED)");
+    if(r.legacyQueueDependencies.length)
+      console.warn("WARN: "+r.legacyQueueDependencies.length+
+        " direct legacy static-rebuild Queue references (source only; MIG-0907 retirement NOT_VERIFIED)");
     if(r.missing.length||r.stale.length) process.exitCode=1;
     else console.log("PASS: "+r.declaredCount+" tracked config records");
   } catch(e){console.error("FAIL residual inventory: "+e.message);process.exitCode=1;}
