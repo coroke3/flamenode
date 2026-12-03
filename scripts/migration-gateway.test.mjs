@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { RESERVED_ROOT_SLUGS, buildRouteMap } from "../apps/site/src/lib/routeMap.ts";
 import gateway, { resetGatewayCaches } from "../apps/site/src/gateway/index.ts";
 import { loadR2PrebuiltHtml, resetRebuildMemory } from "../apps/site/src/gateway/r2Html.ts";
+import { evaluateVisibility } from "../apps/site/src/gateway/visibility.ts";
 import {
   FIXED_PUBLIC_PAGES,
   PUBLIC_ASSET_FILES,
@@ -1505,4 +1506,71 @@ test("MIG-0411: malformed R2 receipts become private no-store gateway 503s", asy
     }
   }
   resetRebuildMemory();
+});
+
+test("MIG-0405/MIG-0411: canonical receipts and redirect hops must agree with the lookup key and generation", async () => {
+  const generation = "gen-a";
+  const canonical = (kind, id, canonicalPath) => ({type:"canonical",kind,id,canonicalPath});
+  const redirect = (targetPath) => ({type:"redirect",targetPath,status:308,reason:"alias"});
+  const row = (resolution, gen = generation) => ({resolution,generation:gen});
+  const corrupt = {action:"unavailable",status:503,reason:"manifest_corrupt"};
+  const valid = canonical("video","internal-id","/slug");
+  for (const [path, key, entry] of [
+    ["/slug","slug",canonical("video","internal-id","/other")],
+    ["/slug","slug",canonical("event","internal-id","/slug")],
+    ["/event/slug","event/slug",canonical("user","internal-id","/event/slug")],
+    ["/user/slug","user/slug",canonical("video","internal-id","/user/slug")],
+    ["/slug","slug",canonical("video","internal-id","/slug?tab=works")],
+    ["/slug","slug",canonical("video","internal-id","/slug#part")],
+    ["/slug%3Fhidden","slug?hidden",canonical("video","internal-id","/slug%3Fhidden")],
+    ["/slug%23hidden","slug#hidden",canonical("video","internal-id","/slug%23hidden")],
+    ["/slug%252Fhidden","slug%2Fhidden",canonical("video","internal-id","/slug%252Fhidden")],
+    ["/slug","slug",valid],
+  ]) {
+    let fences=0;
+    const actual=await evaluateVisibility(path,async k=>{
+      assert.equal(k,key);
+      return row(entry,entry===valid?"":generation);
+    },async()=>{fences++;return false;});
+    assert.deepEqual(actual,corrupt);
+    assert.equal(fences,0);
+  }
+  for (const [target, targetGen, intermediate, expected] of [
+    [valid,generation,false,"redirect"],
+    [valid,"gen-b",false,"unavailable"],
+    [null,"gen-b",false,"unavailable"],
+    [null,generation,false,"deny"],
+    [canonical("video","internal-id","/other"),generation,false,"unavailable"],
+    [canonical("user","internal-id","/slug"),generation,false,"unavailable"],
+    [valid,generation,true,"unavailable"],
+  ]) {
+    const calls=[], fences=[];
+    const rows=new Map([
+      ["alias",row(redirect(intermediate?"/middle":"/slug"))],
+      ["middle",row(redirect("/slug"),"gen-b")],
+      ["slug",row(target,targetGen)],
+    ]);
+    const actual=await evaluateVisibility("/alias",async key=>{calls.push(key);return rows.get(key);},
+      async (kind,id)=>{fences.push([kind,id]);return false;});
+    assert.equal(actual.action,expected);
+    if(expected==="unavailable")assert.deepEqual(actual,corrupt);
+    assert.deepEqual(calls,["alias",intermediate?"middle":"slug"]);
+    assert.deepEqual(fences,expected==="redirect"?[["video","internal-id"]]:[]);
+  }
+  for(const [path, entry, key] of [
+    ["/user/@MIXED",canonical("user","Mixed","/user/Mixed"),"user/mixed"],
+    ["/event/Slug",canonical("event","internal-id","/event/Slug"),"event/Slug"],
+    ["/slug",valid,"slug"],
+  ]){
+    const fences=[];
+    const actual=await evaluateVisibility(path,async k=>{assert.equal(k,key);return row(entry);},
+      async (kind,id)=>{fences.push([kind,id]);return false;});
+    assert.equal(actual.action,"serve");
+    assert.equal(actual.key,key);
+    assert.deepEqual(fences,[[entry.kind,entry.id]]);
+  }
+  let reads=0;
+  assert.equal((await evaluateVisibility("/old",async()=>{reads++;return row(redirect("/event#group"));},
+    async()=>{throw new Error("unexpected fence");})).action,"redirect");
+  assert.equal(reads,1);
 });
