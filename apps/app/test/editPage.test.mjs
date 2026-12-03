@@ -1557,3 +1557,85 @@ test("MIG-0717 U01b: invalid answer page suppresses the private shell and fresh 
   assert.equal(container.querySelector("form"),null);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
 });
+
+test("MIG-0717 U02c: CURRENT public member inventory stays bounded and distinct from hidden editors", async () => {
+  const publicMember = (over = {}) => ({name:"表示メンバー",x_user_id:"member",role:"制作",
+    comment:"説明",can_edit:0,is_public_member:1,...over});
+  const ordered = [publicMember({x_user_id:"",name:"",role:"",comment:""}),
+    publicMember({can_edit:1}),publicMember({name:"同じX ID",can_edit:0})];
+  for (const collaboration_type of ["solo","collab","legacy"]) {
+    for (const [members,publicAndBounded] of [
+      [[],true],[ordered,true],
+      [Array.from({length:100},(_,i)=>publicMember({name:"Member "+i})),true],
+      [Array.from({length:101},(_,i)=>publicMember({name:"Member "+i})),false],
+      [[publicMember({is_public_member:0,can_edit:1,name:"PRIVATE_HIDDEN_EDITOR"})],false],
+      [[publicMember({is_public_member:2})],false],
+      [[publicMember({is_public_member:-1})],false],
+      [[...ordered,publicMember({is_public_member:0})],false],
+    ]) {
+      for(const isCollab of [false,true]) {
+        const page=editPage({video:{...editPage().video,collaboration_type},members,isCollab});
+        const valid=publicAndBounded && isCollab===(collaboration_type==="collab" || members.length>0);
+        for (const transport of ["http","injected"]) {
+          const calls=[];
+          const api=transport==="http"?createVideoEditApi(async path=>{
+            calls.push(isOptions(path)?"options":"page");
+            return json(isOptions(path)?options():page);
+          }):{
+            getPage:async()=>{calls.push("page");return {status:"ok",data:page}},
+            getFormOptions:async()=>{calls.push("options");return {status:"ok",data:options()}},
+          };
+          const result=await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal});
+          assert.equal(result.status,valid?"ok":"unavailable");
+          assert.deepEqual(calls,valid?["page","options"]:["page"]);
+          if(valid) assert.deepEqual(result.data.page.members,members);
+        }
+        const projected=buildEditFormInput({kind:"editable",page,options:options()},"https://public.example.invalid");
+        if(valid){
+          assert.ok(projected);
+          assert.deepEqual(projected.initial.members,members);
+          assert.equal(projected.initial.is_collab,isCollab);
+        }else assert.equal(projected,null);
+      }
+    }
+  }
+  for(const patch of [{membersTruncated:true},{collabTruncated:true}]){
+    const page=editPage(patch);
+    let optionsReads=0;
+    const api={getPage:async()=>({status:"ok",data:page}),
+      getFormOptions:async()=>{optionsReads++;return {status:"ok",data:options()}}};
+    assert.deepEqual(await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal}),
+      {status:"unavailable"});
+    assert.equal(optionsReads,0);
+    assert.equal(buildEditFormInput({kind:"editable",page,options:options()},"https://public.example.invalid"),null);
+  }
+});
+
+test("MIG-0717 U02c: contradictory public member receipt suppresses private shell before options", async(t)=>{
+  const calls=[];
+  const good=editPage({video:{...editPage().video,title:"PRIVATE_EDIT_TITLE"},isCollab:true,
+    members:[{name:"PUBLIC_MEMBER",x_user_id:"",role:"",comment:"",can_edit:0,is_public_member:1}],
+    permissionSummary:permissionSummary()});
+  const hidden={...good.members[0],name:"PRIVATE_HIDDEN_EDITOR",can_edit:1,is_public_member:0};
+  const bad={...good,members:[...good.members,hidden]};
+  const make=page=>createVideoEditApi(async(path)=>{
+    calls.push(isOptions(path)?"options":"page");
+    return json(isOptions(path)?options():page);
+  });
+  const {container,render}=await mountEdit(t,make(bad));
+  for(const page of [bad,{...good,isCollab:false},{...good,members:Array.from({length:101},()=>good.members[0])}]){
+    calls.length=0;
+    await render({api:make(page)});
+    assert.deepEqual(calls,["page"]);
+    assert.match(container.textContent,/画面の表示中に問題が発生しました/);
+    assert.doesNotMatch(container.textContent,/PRIVATE_EDIT_TITLE|PRIVATE_HIDDEN_EDITOR|PUBLIC_MEMBER/);
+    assert.equal(overview(container),null);
+    assert.equal(container.querySelector("form,#video-collab-perms"),null);
+  }
+  calls.length=0;
+  await render({api:make(good)});
+  assert.deepEqual(calls,["page","options"]);
+  assert.equal(container.querySelector("h1").textContent,"PRIVATE_EDIT_TITLE");
+  assert.ok(container.querySelector("#video-collab-perms"));
+  assert.equal(container.querySelector("form"),null,"real form mount remains gated by the trusted host");
+});

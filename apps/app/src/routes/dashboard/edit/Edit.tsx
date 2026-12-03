@@ -83,6 +83,18 @@ function validResolvedEditMode(page: EditPageWithHeader, requested: PrivilegeMod
   return page.access.privilegeMode === expected;
 }
 
+// CURRENT's editor receives only public member rows, in stored order.
+// Hono selects is_public_member = 1 with a 101st-row overflow sentinel.
+// The complete form receipt cannot contain hidden editors or contradict
+// the original collaboration flag. Preserve raw names, duplicate X IDs,
+// blank legacy X IDs and can_edit values; those are not this read's identity.
+function validEditMemberInventory(page: EditablePage): boolean {
+  return !page.membersTruncated && !page.collabTruncated &&
+    page.members.length <= 100 &&
+    page.members.every(member => member.is_public_member === 1) &&
+    page.isCollab === (page.video.collaboration_type === "collab" || page.members.length > 0);
+}
+
 /** U02c preparation: actual VideoForm input from the joined read, never
  * from a fixture or a second GET. The trusted canonical public origin is
  * an explicit future host input (not window.location or the API host).
@@ -92,7 +104,7 @@ export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: str
   const { page, options } = snapshot;
   const { video, user, access } = page;
   if (!validResolvedEditMode(page, access.privilegeMode) ||
-      page.membersTruncated || page.collabTruncated || options.kind !== "ready" ||
+      !validEditMemberInventory(page) || options.kind !== "ready" ||
       options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
       !validEditCustomAnswers(options.customAnswers) ||
@@ -178,7 +190,7 @@ export async function readEditSnapshot({ api, videoId, mode, signal }: {
   if (page.kind !== "no_access" &&
       (page.video.id !== videoId || !validResolvedEditMode(page, mode))) return UNAVAILABLE;
   if (page.kind !== "edit") return { status: "ok", data: { kind: "read_only", page } };
-  if (page.membersTruncated || page.collabTruncated) return UNAVAILABLE;
+  if (!validEditMemberInventory(page)) return UNAVAILABLE;
 
   // Keep the complete authorized pair together for U02c. Publishing just
   // the header would discard the form values and force a second read.
