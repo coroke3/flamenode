@@ -49,27 +49,53 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
   const [error,setError]=React.useState("");
   const canRestore=restoreStatus==="restorable";
   const required="RESTORE "+auditId;
+  const busy=dryBusy||restoreBusy;
+  // SA-010 and SA-011 accept a nonempty trimmed reason of at most 500 chars.
+  // The DOM maxLength is not a guard against a synthetic form submission.
+  const validReason=reason.trim().length>0 && reason.trim().length<=500;
+  const lifetimeRef=React.useRef<object|null>(null);
+  React.useLayoutEffect(()=>{
+    const lifetime={};
+    lifetimeRef.current=lifetime;
+    return ()=>{if(lifetimeRef.current===lifetime)lifetimeRef.current=null;};
+  },[]);
+  function changeReason(value:string) {
+    if(!lifetimeRef.current || dryInFlight.current || restoreInFlight.current)return;
+    if(value!==reason){
+      setReason(value);
+      // A previous dry run describes its submitted reason and DB snapshot,
+      // not a subsequently edited operation.
+      setDry(null);
+    }
+  }
   async function dryRun(e:React.FormEvent<HTMLFormElement>) {
-    e.preventDefault(); if (!canRestore || !reason.trim() || dryInFlight.current) return;
+    e.preventDefault();
+    const lifetime=lifetimeRef.current;
+    if(!lifetime || !canRestore || !validReason || dryInFlight.current || restoreInFlight.current)return;
     dryInFlight.current=true;
     setDryBusy(true);setError("");setDry(null);
     try {
       const result=await api.dryRun(auditId,reason);
+      if(lifetimeRef.current!==lifetime)return;
       if(result.status==="ok")setDry(result.data);
       else setError(result.status==="anonymous"?"セッションが期限切れです。":"競合チェックに失敗しました。");
-    }catch{setError("競合チェックに失敗しました。");}
+    }catch{if(lifetimeRef.current===lifetime)setError("競合チェックに失敗しました。");}
     finally{dryInFlight.current=false;setDryBusy(false);}
   }
   async function execute(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if(!canRestore || !reason.trim() || confirm!==required || dryBusy || restoreBusy || dryInFlight.current || restoreInFlight.current)return;
+    const lifetime=lifetimeRef.current;
+    if(!lifetime || !canRestore || !validReason || confirm!==required || dryInFlight.current || restoreInFlight.current)return;
     restoreInFlight.current=true;
-    setRestoreBusy(true);setError("");setRestored(null);
+    // A restore may change the very record a dry run inspected. Retire the
+    // preview on submission, including unknown and rejected outcomes.
+    setRestoreBusy(true);setError("");setRestored(null);setDry(null);
     try {
       const result=await api.restore(auditId,reason,confirm,force);
+      if(lifetimeRef.current!==lifetime)return;
       if(result.status==="ok")setRestored(result.data);
       else setError(result.status==="anonymous"?"セッションが期限切れです。":"リストアに失敗しました。");
-    }catch{setError("リストアに失敗しました。");}
+    }catch{if(lifetimeRef.current===lifetime)setError("リストアに失敗しました。");}
     finally{restoreInFlight.current=false;setRestoreBusy(false);}
   }
   return <section aria-label="リストア" className="fn-panel">
@@ -83,12 +109,12 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
     </div> : <>
       <label>理由 <span aria-hidden="true">*</span>
         <textarea className="fn-input" rows={2} value={reason}
-          onChange={e=>setReason(e.target.value)} maxLength={500}
+          disabled={busy} onChange={e=>changeReason(e.target.value)} maxLength={500}
           placeholder="リストアの理由を入力してください"/>
       </label>
       <form onSubmit={dryRun}>
         <h3>ドライラン (競合チェック)</h3>
-        <button className="fn-btn fn-btn-ghost" type="submit" disabled={dryBusy||!reason.trim()}>
+        <button className="fn-btn fn-btn-ghost" type="submit" disabled={busy||!validReason}>
           {dryBusy?"確認中…":"競合チェック実行"}</button>
         {dry&&<div role="status">
           <strong>{dry.ok?"ドライラン成功":"ドライランエラー"}</strong>
@@ -103,14 +129,18 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
       <form onSubmit={execute}>
         <h3>リストア実行</h3>
         <label>確認テキスト: <code>{required}</code> と入力してください
-          <input className="fn-input" value={confirm} onChange={e=>setConfirm(e.target.value)}
+          <input className="fn-input" value={confirm} disabled={busy} onChange={e=>{
+            if(!dryInFlight.current&&!restoreInFlight.current)setConfirm(e.target.value);
+          }}
             placeholder={required} autoComplete="off" />
         </label>
-        <label><input type="checkbox" checked={force} onChange={e=>setForce(e.target.checked)}/>
+        <label><input type="checkbox" checked={force} disabled={busy} onChange={e=>{
+          if(!dryInFlight.current&&!restoreInFlight.current)setForce(e.target.checked);
+        }}/>
           競合を強制上書き (force_overwrite) ― 現行レコードと競合しても上書きします
         </label>
         <button type="submit" className="fn-btn fn-btn-danger"
-          disabled={restoreBusy||dryBusy||confirm!==required||!reason.trim()}>
+          disabled={busy||confirm!==required||!validReason}>
           {restoreBusy?"実行中…":"リストア実行"}
         </button>
         {restored&&<p role="status">{restored.ok?"リストア完了":"エラー"}
