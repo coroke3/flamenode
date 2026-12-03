@@ -1151,12 +1151,21 @@ function buildYoutubePlaylistConfigSql(where: string): string {
         CASE WHEN typeof(last_synced_at) IN ('text','blob') THEN length(CAST(last_synced_at AS BLOB)) ELSE 0 END +
         CASE WHEN typeof(last_full_scan_at) IN ('text','blob') THEN length(CAST(last_full_scan_at AS BLOB)) ELSE 0 END +
         CASE WHEN typeof(last_error) IN ('text','blob') THEN length(CAST(last_error AS BLOB)) ELSE 0 END), 0) AS raw_text_bytes,
-        ? AS max_raw_text_bytes
+        ? AS max_raw_text_bytes,
+        COALESCE(MIN(CASE WHEN
+          typeof(event_id) = 'text' AND typeof(event_title) = 'text'
+          AND typeof(sync_mode) = 'text' AND typeof(sync_status) = 'text'
+          AND typeof(playlist_id) IN ('text','null') AND typeof(last_error) IN ('text','null')
+          AND typeof(enabled) IN ('integer','real') AND typeof(sync_interval_minutes) IN ('integer','real')
+          AND typeof(next_sync_at) IN ('integer','real','null')
+          AND typeof(last_synced_at) IN ('integer','real','null')
+          AND typeof(last_full_scan_at) IN ('integer','real','null')
+        THEN 1 ELSE 0 END), 1) AS storage_valid
       FROM numbered WHERE ordinal <= ${MAX_PLAYLIST_SYNC_ROWS}
     ), admitted_ids AS MATERIALIZED (
       SELECT numbered.event_id FROM numbered CROSS JOIN admission
       WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS}
-        AND admission.raw_text_bytes <= admission.max_raw_text_bytes
+        AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1
         AND numbered.event_id <> ''
     ), counts AS MATERIALIZED (
       SELECT ve.event_id,
@@ -1174,28 +1183,28 @@ function buildYoutubePlaylistConfigSql(where: string): string {
       GROUP BY ve.event_id
     )
     SELECT NULL AS event_id, NULL AS event_title, NULL AS playlist_id, NULL AS enabled, NULL AS sync_mode, NULL AS sync_interval_minutes, NULL AS sync_status, NULL AS next_sync_at, NULL AS last_synced_at, NULL AS last_full_scan_at, NULL AS last_error, NULL AS linked_count, NULL AS eligible_count, NULL AS synced_count,
-      CASE WHEN admission.raw_text_bytes > admission.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow,
+      CASE WHEN admission.raw_text_bytes > admission.max_raw_text_bytes OR admission.storage_valid <> 1 THEN 1 ELSE 0 END AS __raw_text_overflow,
       0 AS __ordinal, (SELECT COUNT(*) FROM numbered) AS __selected_count
     FROM admission
     UNION ALL
     SELECT
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.event_id ELSE NULL END AS event_id,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.event_title ELSE NULL END AS event_title,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.playlist_id ELSE NULL END AS playlist_id,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.enabled ELSE NULL END AS enabled,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.sync_mode ELSE NULL END AS sync_mode,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.sync_interval_minutes ELSE NULL END AS sync_interval_minutes,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.sync_status ELSE NULL END AS sync_status,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.next_sync_at ELSE NULL END AS next_sync_at,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.last_synced_at ELSE NULL END AS last_synced_at,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.last_full_scan_at ELSE NULL END AS last_full_scan_at,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN numbered.last_error ELSE NULL END AS last_error,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.linked_count, 0) ELSE NULL END AS linked_count,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.eligible_count, 0) ELSE NULL END AS eligible_count,
-      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes THEN COALESCE(counts.synced_count, 0) ELSE NULL END AS synced_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.event_id ELSE NULL END AS event_id,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.event_title ELSE NULL END AS event_title,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.playlist_id ELSE NULL END AS playlist_id,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.enabled ELSE NULL END AS enabled,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.sync_mode ELSE NULL END AS sync_mode,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.sync_interval_minutes ELSE NULL END AS sync_interval_minutes,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.sync_status ELSE NULL END AS sync_status,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.next_sync_at ELSE NULL END AS next_sync_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.last_synced_at ELSE NULL END AS last_synced_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.last_full_scan_at ELSE NULL END AS last_full_scan_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.last_error ELSE NULL END AS last_error,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN COALESCE(counts.linked_count, 0) ELSE NULL END AS linked_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN COALESCE(counts.eligible_count, 0) ELSE NULL END AS eligible_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN COALESCE(counts.synced_count, 0) ELSE NULL END AS synced_count,
       0 AS __raw_text_overflow, numbered.ordinal AS __ordinal, NULL AS __selected_count
     FROM numbered CROSS JOIN admission LEFT JOIN counts ON counts.event_id = numbered.event_id
-    WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes
+    WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1
     ORDER BY __ordinal`;
 }
 

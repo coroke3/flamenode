@@ -3534,6 +3534,33 @@ if (runUnderRootTsx(import.meta.url)) {
         ["__raw_text_overflow", "__ordinal", "__selected_count"].includes(key) || value === null));
       assert.doesNotMatch(JSON.stringify(rawReceipt), new RegExp(canary));
       assert.doesNotMatch(refused.text, new RegExp(canary));
+      // Malformed storage must not cross the D1 projection, even when its
+      // raw byte count fits. Keep the count header and existing refusal DTO.
+      const expectStorageRejected = async () => {
+        rawReceipt = undefined;
+        d1.stats.statements = d1.stats.writes = d1.stats.batches = 0;
+        const result = await read({ d1 });
+        assert.equal(result.status, 503);
+        assert.equal(result.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(result.body, { error: "unavailable" });
+        assert.equal(result.stats.statements, 2);
+        assert.equal(result.stats.writes, 0);
+        assert.equal(result.stats.batches, 0);
+        assert.equal(rawReceipt.length, 1, "invalid storage returns only the receipt header");
+        assert.equal(rawReceipt[0].__raw_text_overflow, 1);
+        assert.equal(rawReceipt[0].__ordinal, 0);
+        assert.ok(Object.entries(rawReceipt[0]).every(([key, value]) =>
+          ["__raw_text_overflow", "__ordinal", "__selected_count"].includes(key) || value === null));
+        assert.doesNotMatch(JSON.stringify(rawReceipt), new RegExp(canary));
+      };
+      update.run(Buffer.from(canary, "utf8"));
+      await expectStorageRejected();
+      update.run("");
+      const previousTimestamp = sqlite.prepare("SELECT last_synced_at FROM event_youtube_playlist_sync WHERE event_id='ev2'").get().last_synced_at;
+      const updateTimestamp = sqlite.prepare("UPDATE event_youtube_playlist_sync SET last_synced_at=? WHERE event_id='ev2'");
+      updateTimestamp.run(Buffer.from(canary, "utf8"));
+      await expectStorageRejected();
+      updateTimestamp.run(previousTimestamp);
       // Repeated scalar keys for these two CURRENT pages use the first
       // trimmed value, unlike announcements/rules/health.
       update.run("");
