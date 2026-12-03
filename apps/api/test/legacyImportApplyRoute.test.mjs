@@ -1831,6 +1831,59 @@ test("MIG-0645 U02ba: real Auth.js session exposes four pre-reads; S3 three-read
   assert.ok(4 > 3, "the actual session path exceeds ZERO_1102's three pre-read ceiling");
 });
 
+test("MIG-0645 U02 real metered prior queries are charged to the atomic step budget", async () => {
+  const { bucket, record } = previewBucket();
+  let supplied, startReads;
+  const { request, sqlite, stats } = setup({
+    bucket, applyStep: async (input) => {
+      // Exercise real fixture SELECTs rather than pretending that a large
+      // trusted count was already consumed. The future shared meter owns
+      // this count; it is never read from multipart form data.
+      if (Number.isSafeInteger(supplied) && supplied >= 0 && supplied < 50) {
+        while (stats.reads - startReads < supplied) await input.db.all(sql`SELECT 1 AS n`);
+        assert.equal(stats.reads - startReads, supplied);
+      }
+      return legacyImportD1ApplyStep({ ...input, callerQueryCountBeforeStep: supplied });
+    },
+  });
+  try {
+    extendLegacyImportUserSchema(sqlite);
+    const { form } = await createApplyCredential(bucket, ADMIN.id, questionPlan(1));
+    const before = record().progress;
+    const untouched = () => {
+      assert.equal(record().status, "ready");
+      assert.deepEqual(record().progress, before);
+      assert.equal(stats.batches, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
+      assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM "user" WHERE id=?').get("system_legacy_import").n, 0);
+    };
+    for (const bad of [-1, 0.5, NaN, Infinity, -Infinity, 50, 51, Number.MAX_SAFE_INTEGER, "3", null, false, {}, 1n]) {
+      supplied = bad; startReads = stats.reads;
+      const rejected = await request(form());
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.headers.get("cache-control"), "private, no-store");
+      assert.equal(stats.reads - startReads, 2, "invalid receipt stops before step SELECT");
+      untouched();
+    }
+    // A newly created principal uses marker-absence, INSERT, changes(),
+    // and one two-row audit INSERT/assertion = five batch statements.
+    supplied = 45; startReads = stats.reads;
+    const over = await request(form());
+    assert.equal(over.status, 409, JSON.stringify(await over.clone().json()));
+    assert.equal(stats.reads - startReads, 46);
+    untouched();
+    supplied = 44; startReads = stats.reads;
+    const exact = await request(form());
+    assert.equal(exact.status, 200, JSON.stringify(await exact.clone().json()));
+    assert.equal(stats.reads - startReads, 45);
+    assert.equal(stats.batches, 1);
+    assert.equal(stats.batchStatements, 5);
+    assert.equal(stats.reads - startReads + stats.batchStatements, 50);
+    assert.equal(record().progress.stage, "x_users");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 2);
+  } finally { sqlite.close(); }
+});
+
 test("MIG-0645 U02bb: real Auth.js session video create, receipt replay and private replacement each retain four-read budget", async () => {
   const { bucket } = previewBucket({ failCompleteOnce: true });
   const { request, sqlite, d1Budget } = setup({

@@ -9,6 +9,7 @@ import {
   type PreloadedAuditContext,
 } from "../audit/logger.ts";
 import { mutateWithAudit } from "../audit/mutate.ts";
+import { D1_MAX_BATCH_QUERIES } from "../audit/mutateBudget.ts";
 import type { ServerCoreDb } from "../db.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import type { QueueWakeKind } from "../queues/wakeBudget.ts";
@@ -271,6 +272,8 @@ function sameQuestionDefinition(current: Record<string, unknown>, planned: Plann
 type ApplyInput = {
   db: ServerCoreDb;
   preloaded: PreloadedAuditContext;
+  /** Trusted host meter before the one combined step SELECT; never form input. */
+  callerQueryCountBeforeStep?: number;
   plan: CanonicalLegacyPlan;
   strategy: LegacyImportStrategy;
   previewToken: string;
@@ -1412,6 +1415,18 @@ export async function legacyImportD1ApplyStep(
   input: ApplyInput,
 ): Promise<{ progress: LegacyImportApplyProgress; complete: boolean }> {
   if (input.plan.errors.length > 0) return fixedFailure(input.plan.errors.join("\n"));
+  // The existing real-session parent spends three reads (session, write
+  // identity, CostGuard). Reserve all three until shared admission provides
+  // a trusted request-wide count. Every stage issues exactly one combined
+  // step SELECT, including marker recovery. Never treat the reserve as S3
+  // evidence or subtract the session read on the basis of a fixture.
+  const priorReads = input.callerQueryCountBeforeStep;
+  const parentQueries = priorReads === undefined ? 3 : priorReads;
+  if (!Number.isSafeInteger(parentQueries) || parentQueries < 0 ||
+      parentQueries >= D1_MAX_BATCH_QUERIES) {
+    return fixedFailure("旧形式インポートのD1 query予算が不正または上限超過です。");
+  }
+  const callerQueryCount = parentQueries + 1;
   const stage = input.progress.stage;
   if (stage !== "system_user" && stage !== "x_users" && stage !== "softwares" && stage !== "events" && stage !== "custom_questions" && stage !== "videos") {
     return fixedFailure("旧形式インポートのこの段階はHono側でまだ利用できません。");
@@ -2008,7 +2023,7 @@ export async function legacyImportD1ApplyStep(
       mutationStatements: [mutation],
       expectedMutationChanges: createPrincipal ? [1] : [null],
       audits,
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
     });
     return { progress: nextProgress, complete: false };
@@ -2028,7 +2043,7 @@ export async function legacyImportD1ApplyStep(
         ],
         expectedMutationChanges: [null],
         audits: [buildMarkerAudit(nextProgress, outcome)],
-        callerQueryCount: 3,
+        callerQueryCount,
         preloaded: input.preloaded,
       });
       return { progress: nextProgress, complete: false };
@@ -2064,7 +2079,7 @@ export async function legacyImportD1ApplyStep(
         ],
         expectedMutationChanges: [null],
         audits: [markerAudit],
-        callerQueryCount: 3,
+        callerQueryCount,
         preloaded: input.preloaded,
       });
       return { progress: nextProgress, complete: false };
@@ -2147,7 +2162,7 @@ export async function legacyImportD1ApplyStep(
         },
         markerAudit,
       ],
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
       staticRebuildWakeSource: "import",
     }, input.loadWakeHost);
@@ -2169,7 +2184,7 @@ export async function legacyImportD1ApplyStep(
         ],
         expectedMutationChanges: [null],
         audits: [buildMarkerAudit(nextProgress, outcome)],
-        callerQueryCount: 3,
+        callerQueryCount,
         preloaded: input.preloaded,
       });
       return { progress: nextProgress, complete: false };
@@ -2206,7 +2221,7 @@ export async function legacyImportD1ApplyStep(
           ],
           expectedMutationChanges: [null],
           audits: [buildMarkerAudit(nextProgress, outcome)],
-          callerQueryCount: 3,
+          callerQueryCount,
           preloaded: input.preloaded,
         });
         return { progress: nextProgress, complete: false };
@@ -2483,7 +2498,7 @@ export async function legacyImportD1ApplyStep(
         },
         buildMarkerAudit(nextProgress, outcome),
       ],
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
       staticRebuildWakeSource: "import",
     }, input.loadWakeHost);
@@ -2616,7 +2631,7 @@ export async function legacyImportD1ApplyStep(
         })),
         buildMarkerAudit(nextProgress, outcome),
       ],
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
     });
     return { progress: nextProgress, complete: false };
@@ -2964,7 +2979,7 @@ export async function legacyImportD1ApplyStep(
             })),
             buildMarkerAudit(nextProgress, outcome),
           ],
-          callerQueryCount: 3,
+          callerQueryCount,
           preloaded: input.preloaded,
           staticRebuildWakeSource: "import",
           wakeSentKinds: sentKinds,
@@ -2997,7 +3012,7 @@ export async function legacyImportD1ApplyStep(
       mutationStatements: [input.db.run(sql`SELECT 1`)],
       expectedMutationChanges: [null],
       audits: [buildMarkerAudit(nextProgress, outcome)],
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
     });
     return { progress: nextProgress, complete: nextProgress.stage === "complete" };
@@ -3019,7 +3034,7 @@ export async function legacyImportD1ApplyStep(
       ],
       expectedMutationChanges: [null],
       audits: [buildMarkerAudit(nextProgress, outcome)],
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
     });
     return { progress: nextProgress, complete: false };
@@ -3051,7 +3066,7 @@ export async function legacyImportD1ApplyStep(
       ],
       expectedMutationChanges: [null],
       audits: [markerAudit],
-      callerQueryCount: 3,
+      callerQueryCount,
       preloaded: input.preloaded,
     });
     return { progress: nextProgress, complete: false };
@@ -3091,7 +3106,7 @@ export async function legacyImportD1ApplyStep(
       },
       markerAudit,
     ],
-    callerQueryCount: 3,
+    callerQueryCount,
     preloaded: input.preloaded,
   });
   return { progress: nextProgress, complete: false };
