@@ -56,14 +56,15 @@ test("MIG-0724 U02: 200 exactly stops after two, 0 needs one", async () => {
   assert.equal(empty.status, "ok");
 });
 test("MIG-0724 U02: fail-closed on page 2 unavailable, metadata drift, duplicate IDs, invalid row and wrong event", async () => {
-  const first = page(0, Array.from({ length: 100 }, (_, i) => orderedRow(i)));
+  const first = page(0, Array.from({ length: 100 }, (_, i) => orderedRow(i)), { pendingCount: 101 });
+  const secondPage = (offset, rows, overrides = {}) => page(offset, rows, { pendingCount: 101, ...overrides });
   for (const second of [
     { status: 503, data: { error: "Unavailable" } },
-    { status: 200, data: page(100, [orderedRow(100)], { pendingCount: 148 }) },
-    { status: 200, data: page(100, [orderedRow(99)]) },
-    { status: 200, data: page(100, [orderedRow(100)], { canApproveVideoStatus: "yes" }) },
-    { status: 200, data: page(100, [orderedRow(100)], { event: { id: "other", title: "secret", accent_color: null } }) },
-    { status: 200, data: page(0, [orderedRow(100)]) },
+    { status: 200, data: secondPage(100, [orderedRow(100)], { pendingCount: 148 }) },
+    { status: 200, data: secondPage(100, [orderedRow(99)]) },
+    { status: 200, data: secondPage(100, [orderedRow(100)], { canApproveVideoStatus: "yes" }) },
+    { status: 200, data: secondPage(100, [orderedRow(100)], { event: { id: "other", title: "secret", accent_color: null } }) },
+    { status: 200, data: secondPage(0, [orderedRow(100)]) },
   ]) {
     let step = 0;
     const api = create(async () => step++ === 0 ? response(200, first) : response(second.status, second.data));
