@@ -154,7 +154,7 @@ function auditManifestReadPort(bucket: R2Bucket) {
 
 // Capture the acknowledgement ETag once, just like the GET port. The
 // shared loop needs only success/null, never a second provider property read.
-function validateAuditManifestPutReceipt(receipt: R2Object | null): R2Object | null {
+function validateAuditManifestPutReceipt(receipt: R2Object | null): { etag: string } | null {
   if (receipt === null) return null;
   if (typeof receipt !== "object" || Array.isArray(receipt)) {
     throw new Error("public_visibility_manifest_put_failed");
@@ -163,7 +163,10 @@ function validateAuditManifestPutReceipt(receipt: R2Object | null): R2Object | n
   if (typeof etag !== "string" || etag.trim().length === 0) {
     throw new Error("public_visibility_manifest_put_failed");
   }
-  return receipt;
+  // Do not return the provider object from the async PUT adapter: promise
+  // resolution would inspect its then property again after validation.
+  // The shared CAS loop only needs an object/null acknowledgement.
+  return { etag };
 }
 
 // Matches CURRENT nextVideoPublicCacheKeyHost. Shared producer keys are

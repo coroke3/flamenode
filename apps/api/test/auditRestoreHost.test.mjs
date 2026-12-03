@@ -982,6 +982,45 @@ test("U01 CAS PUT acknowledgement reads a native-like ETag exactly once", async 
   assert.equal(reads, 3);
 });
 
+
+test("U01 CAS projects validated PUT acknowledgements without re-assimilating provider thenables", async () => {
+  const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
+  for (const initial of [null, "before", undefined]) {
+    for (const fault of ["throw", "resolve-null", "resolve-invalid", "resolve-object"]) {
+      let puts = 0, gets = 0, thenReads = 0, etagReads = 0, thenCalls = 0;
+      const current = host({ BUCKET: {
+        get: async () => { gets++; throw new Error("unexpected conflict reread"); },
+        async put(_key, _body, options) {
+          puts++;
+          assert.equal(options.httpMetadata.cacheControl, "no-store");
+          if (initial === null) assert.equal(options.onlyIf.get("If-None-Match"), "*");
+          else if (initial === undefined) assert.equal(options.onlyIf, undefined);
+          else assert.equal(options.onlyIf.etagMatches, initial);
+          // Native promise resolution must inspect then once. Returning the
+          // already-validated raw acknowledgement across another async
+          // boundary would inspect it a second time.
+          return Object.defineProperties({}, {
+            etag: { get() { etagReads++; return "committed"; } },
+            then: { get() {
+              if (++thenReads === 1) return undefined;
+              if (fault === "throw") throw new Error("SECOND_THEN_CANARY");
+              return resolve => {
+                thenCalls++;
+                resolve(fault === "resolve-null" ? null :
+                  fault === "resolve-invalid" ? false : { etag: "substitute" });
+              };
+            } },
+          });
+        },
+      } });
+      await current.manifest.write(manifest, initial === undefined ? {} : { ifMatchEtag: initial });
+      assert.deepEqual({ puts, gets, thenReads, etagReads, thenCalls },
+        { puts: 1, gets: 0, thenReads: 1, etagReads: 1, thenCalls: 0 },
+        String(initial) + "/" + fault);
+    }
+  }
+});
+
 test("U01 CAS rejects malformed R2 PUT success receipts without reporting a committed fence", async () => {
   const manifest = { schema_version: 1, revision: 0, generated_at: 1, entities: [] };
   const secret = "SYNTHETIC_PRIVATE_PUT_RECEIPT_0662";
