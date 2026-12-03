@@ -101,6 +101,44 @@ test("MIG-0725 U02: GET is no-store/same-origin and validates entire contract", 
   assert.equal(request.init.signal, control.signal);
 });
 
+test("MIG-0725 U02: request scope is captured before transport and cannot drift with mutable filters", async () => {
+  const first = { ...fixture, notifFilter: "video", statusFilter: "failed" };
+  const foreign = { ...fixture, eventFilter: "other-event", notifFilter: "slot", statusFilter: "sent" };
+  for (const [receipt, expected] of [[first, "ok"], [foreign, "unavailable"]]) {
+    const search = new URLSearchParams("event=a%2Fb&notif=video&status=failed");
+    let finish, calls = 0;
+    const pending = readManageNotifications(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/manage/notifications?event=a%2Fb&notif=video&status=failed");
+      assert.equal(init.method, "GET");
+      return new Promise(resolve => { finish = resolve; });
+    }, search);
+    // A router or another caller may reuse and mutate the same URLSearchParams
+    // while the private read is in flight; its actual URL is already fixed.
+    search.set("event", "other-event");
+    search.set("notif", "slot");
+    search.set("status", "sent");
+    finish(response(200, receipt));
+    const result = await pending;
+    assert.equal(result.status, expected);
+    assert.equal(calls, 1);
+    if (expected === "ok") assert.equal(result.data.eventFilter, "a/b");
+    else assert.equal("data" in result, false);
+  }
+});
+
+test("MIG-0725 U02: pre-aborted notification read makes no request", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  const result = await readManageNotifications(async () => {
+    calls++;
+    return response(200, fixture);
+  }, new URLSearchParams("event=a%2Fb"), controller.signal);
+  assert.deepEqual(result, { status: "unavailable" });
+  assert.equal(calls, 0);
+});
+
 test("MIG-0725 U02: private notification GET refuses redirects before status or body mapping", async () => {
   const search = new URLSearchParams("event=a%2Fb&notif=all&status=&unused=ignored");
   const signal = new AbortController().signal;
@@ -559,5 +597,98 @@ test("MIG-0725 U02: capped selector preserves exact event across filter changes 
     if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
     if (oldAct === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = oldAct;
+  }
+});
+
+test("MIG-0725 U02: non-direct notification receipts never map to private data or a denial redirect", async () => {
+  for (const status of [200,401,403,404,501,503]) {
+    for (const type of ["opaque","opaqueredirect"]) {
+      const receipt=response(status,fixture);
+      Object.defineProperty(receipt,"type",{value:type});
+      let calls=0;
+      const result=await readManageNotifications(async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/manage/notifications?event=a%2Fb");
+        assert.equal(init.redirect,"error");
+        return receipt;
+      },new URLSearchParams("event=a%2Fb"));
+      assert.deepEqual(result,{status:"unavailable"});
+      assert.equal(receipt.bodyUsed,false);
+      assert.equal(calls,1);
+    }
+  }
+});
+
+test("MIG-0725 U02: provider rotation and explicit retry retire private notification receipts", async () => {
+  const oldWindow=globalThis.window,oldDocument=globalThis.document,oldAct=globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.invalid"});
+  globalThis.window=dom.window;
+  globalThis.document=dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+  const target=dom.window.document.getElementById("root"),root=createRoot(target);
+  const calls=[],frames=[];
+  const provider=name=>(path,init)=>new Promise(resolve=>calls.push({name,path,init,resolve}));
+  const a=provider("A"),b=provider("B");
+  const entry="/manage/notifications?event=a%2Fb";
+  const body=title=>({...fixture,managedEvents:[{id:"a/b",title}],eventTitles:{"a/b":title}});
+  const show=fetchFn=>React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:[entry]},
+    React.createElement(React.Profiler,{id:"notifications",onRender:()=>frames.push(target.textContent)},
+      React.createElement(ManageNotifications,{fetchFn})))));
+  const settle=(i,status,data)=>React.act(async()=>calls[i].resolve(response(status,data)));
+  const hidden=(start,...markers)=>{for(const frame of frames.slice(start))for(const marker of markers)assert.ok(!frame.includes(marker),marker+" in retired commit")};
+  try {
+    await show(a);
+    assert.equal(calls.length,1);
+    await settle(0,200,body("PRIVATE_OLD"));
+    assert.match(target.textContent,/PRIVATE_OLD/);
+    await show(a);
+    assert.equal(calls.length,1,"stable provider does not refetch");
+    let start=frames.length;
+    await show(b);
+    assert.equal(calls.length,2);
+    assert.equal(calls[0].init.signal.aborted,true);
+    hidden(start,"PRIVATE_OLD");
+    assert.match(target.textContent,/読み込み中/);
+    await show(a);
+    assert.equal(calls.length,3);
+    assert.equal(calls[1].init.signal.aborted,true);
+    await settle(1,200,body("PRIVATE_RETIRED"));
+    hidden(start,"PRIVATE_OLD","PRIVATE_RETIRED");
+    assert.match(target.textContent,/読み込み中/);
+    await settle(2,200,body("FRESH_RECEIPT"));
+    assert.match(target.textContent,/FRESH_RECEIPT/);
+    hidden(start,"PRIVATE_OLD","PRIVATE_RETIRED");
+    start=frames.length;
+    await show(b);
+    assert.equal(calls.length,4);
+    await settle(3,503,{});
+    assert.ok(target.querySelector('[role="alert"]'));
+    hidden(start,"PRIVATE_OLD","PRIVATE_RETIRED","FRESH_RECEIPT");
+    assert.equal(target.querySelector("form"),null);
+    const retry=[...target.querySelectorAll("button")].find(el=>el.textContent.trim()==="通知を再取得");
+    assert.ok(retry);
+    await React.act(async()=>retry.click());
+    assert.equal(calls.length,5);
+    assert.equal(calls[3].init.signal.aborted,true);
+    assert.match(target.textContent,/読み込み中/);
+    assert.equal(target.querySelector("form"),null);
+    await settle(4,200,body("AFTER_RETRY"));
+    assert.match(target.textContent,/AFTER_RETRY/);
+    hidden(start,"PRIVATE_OLD","PRIVATE_RETIRED","FRESH_RECEIPT");
+    await show(a);
+    assert.equal(calls.length,6);
+    await settle(5,404,{});
+    assert.doesNotMatch(target.textContent,/PRIVATE_OLD|PRIVATE_RETIRED|FRESH_RECEIPT|AFTER_RETRY/);
+    assert.equal(target.querySelector("form"),null);
+    assert.deepEqual(calls.map(call=>call.name),["A","B","A","B","B","A"]);
+    assert.ok(calls.every(call=>call.path==="/api/manage/notifications?event=a%2Fb"&&
+      call.init.method==="GET"&&call.init.cache==="no-store"&&call.init.credentials==="same-origin"&&call.init.redirect==="error"));
+    assert.equal(dom.window.location.href,"https://flamenode.invalid/");
+  } finally {
+    await React.act(async()=>root.unmount());
+    dom.window.close();
+    if(oldWindow===undefined)delete globalThis.window;else globalThis.window=oldWindow;
+    if(oldDocument===undefined)delete globalThis.document;else globalThis.document=oldDocument;
+    if(oldAct===undefined)delete globalThis.IS_REACT_ACT_ENVIRONMENT;else globalThis.IS_REACT_ACT_ENVIRONMENT=oldAct;
   }
 });

@@ -193,7 +193,11 @@ function ManageNotificationsForQuery({ fetchFn, search, setSearch }: {
   search: URLSearchParams;
   setSearch: ReturnType<typeof useSearchParams>[1];
 }): React.ReactElement {
-  const result = useApiResult((signal) => readManageNotifications(fetchFn, search, signal), search.toString());
+  const [retryKey, setRetryKey] = React.useState(0);
+  const result = useApiResult(
+    (signal) => readManageNotifications(fetchFn, search, signal),
+    JSON.stringify([search.toString(), retryKey]),
+  );
   const redirect = manageNotificationsRedirect(
     result.status,
     result.status === "forbidden" ? result.reason : undefined,
@@ -206,7 +210,12 @@ function ManageNotificationsForQuery({ fetchFn, search, setSearch }: {
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status === "anonymous") return <div role="alert">セッションが切れました。<a href="/entry">ログイン</a></div>;
   if (result.status === "forbidden") return <div role="alert">この画面へのアクセス権限がありません。<a href="/dashboard">ダッシュボードへ</a></div>;
-  if (result.status !== "ok") return <div role="alert">通知を取得できませんでした。再読み込みしてください。</div>;
+  if (result.status !== "ok") return <div role="alert">
+    <p>通知を取得できませんでした。再読み込みしてください。</p>
+    <button type="button" className="fn-btn fn-btn-ghost" onClick={() => setRetryKey(key => key + 1)}>
+      通知を再取得
+    </button>
+  </div>;
   return (
     <ManageNotificationsBody data={result.data} change={(name, value) => {
       const next = new URLSearchParams(search);
@@ -216,8 +225,17 @@ function ManageNotificationsForQuery({ fetchFn, search, setSearch }: {
   );
 }
 
-/** Remount on filter changes so previous-event data cannot flash before a new GET. */
+/** Remount on filter or provider changes so retired private data cannot flash. */
 export function ManageNotifications({ fetchFn = DEFAULT_FETCH }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [search, setSearch] = useSearchParams();
-  return <ManageNotificationsForQuery key={search.toString()} fetchFn={fetchFn} search={search} setSearch={setSearch} />;
+  // A provider change is a distinct read lifetime even with the same URL.
+  // Keep the stable default provider and ordinary same-URL renders unchanged.
+  const [provider, setProvider] = React.useState({ fetchFn, generation: 0 });
+  let generation = provider.generation;
+  if (provider.fetchFn !== fetchFn) {
+    generation += 1;
+    setProvider({ fetchFn, generation });
+  }
+  const key = JSON.stringify([generation, search.toString()]);
+  return <ManageNotificationsForQuery key={key} fetchFn={fetchFn} search={search} setSearch={setSearch} />;
 }

@@ -49,16 +49,23 @@ export async function readManageNotifications(
   search: URLSearchParams,
   signal?: AbortSignal,
 ): Promise<OpsResult<ManageNotificationCenterResponse>> {
+  if (signal?.aborted) return { status: "unavailable" };
+  // Capture the request filters before transport. A later mutation of the
+  // caller-owned URLSearchParams cannot redefine the expected receipt scope.
+  const requestedSearch = new URLSearchParams(search);
   // The requested private notification endpoint must supply the receipt.
   // Do not follow redirects or interpret a followed response's body/status.
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected) throw new Error("notification_center_redirected");
+    if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
+        response.status === 0 || (response.status >= 300 && response.status < 400)) {
+      throw new Error("notification_center_non_direct_receipt");
+    }
     return response;
-  }, notificationCenterPath(search), signal);
+  }, notificationCenterPath(requestedSearch), signal);
   if (result.status !== "ok") return result;
   const parsed = ManageNotificationCenterResponseSchema.safeParse(result.data);
   // A schema-valid but misplaced or contradictory receipt is also unavailable.
-  return parsed.success && validNotificationReceipt(parsed.data, search)
+  return parsed.success && validNotificationReceipt(parsed.data, requestedSearch)
     ? { status: "ok", data: parsed.data } : { status: "unavailable" };
 }
