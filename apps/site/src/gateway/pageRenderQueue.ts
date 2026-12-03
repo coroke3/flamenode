@@ -39,7 +39,7 @@ import { r2HtmlKey, type RebuildRequest } from "./r2Html.ts";
 import type { PageRenderEntityKind } from "./pageRenderRecovery.ts";
 export { MAX_RECOVERY_DOORBELLS, recoverPendingPageRenders } from "./pageRenderRecovery.ts";
 export type { PageRenderEntityKind, PageRenderQueueSender } from "./pageRenderRecovery.ts";
-import { canonicalEntityId, revocationKey, routeKeyFromPath } from "./routeShards.ts";
+import { canonicalEntityId, isValidResolution, revocationKey, routeKeyFromPath } from "./routeShards.ts";
 import type { RouteLookup } from "./visibility.ts";
 
 const MAX_PAGE_RENDERS_PER_INVOCATION = 1;
@@ -212,23 +212,34 @@ export async function processPageRender(
 
   let route = await lookup(key);
   if (!route) throw new Error("page render: route data unavailable");
-  // Doorbell for a video whose slug is its YouTube id: the internal id is an alias of that key.
+  if (route.resolution !== null && !isValidResolution(route.resolution)) {
+    throw new Error("page render: invalid route resolution");
+  }
+  // Follow an internal video-id alias only after proving the target belongs
+  // to the same video and build. Never delete another entity's canonical HTML.
   if (message.source === "doorbell" && kind === "video" && route.resolution?.type === "redirect" && route.resolution.reason === "alias") {
     const slugKey = routeKeyFromPath(route.resolution.targetPath.split(/[?#]/, 1)[0]);
-    if (slugKey) {
-      key = slugKey;
-      route = await lookup(key);
-      if (!route) throw new Error("page render: route data unavailable");
+    if (!slugKey || slugKey === key || canonicalRouteKey("video", slugKey) !== slugKey) {
+      throw new Error("page render: invalid video alias target");
     }
+    const target = await lookup(slugKey);
+    if (!target || target.generation !== route.generation ||
+        !isValidResolution(target.resolution) || target.resolution.type !== "canonical" ||
+        target.resolution.kind !== kind || canonicalEntityId(kind, target.resolution.id) !== entityId) {
+      throw new Error("page render: video alias identity unavailable");
+    }
+    key = slugKey;
+    route = target;
   }
   const resolution = route.resolution;
-  if (
-    !resolution ||
-    resolution.type !== "canonical" ||
-    resolution.kind !== kind ||
-    canonicalEntityId(kind, resolution.id) !== entityId
-  ) {
-    // The gateway would answer 404 or redirect for this key; HTML there is never served.
+  if (resolution?.type === "canonical" &&
+      (resolution.kind !== kind || canonicalEntityId(kind, resolution.id) !== entityId)) {
+    // A stale gateway message or a reassigned key is not proof of an orphan.
+    // Keep the tracker pending; retry/recovery must not remove the new owner.
+    throw new Error("page render: canonical route identity mismatch");
+  }
+  if (!resolution || resolution.type !== "canonical") {
+    // A valid absent or redirect entry is not served as HTML at this key.
     return remove("not_routed");
   }
   if ((await kv.get(revocationKey(kind, entityId))) !== null) return remove("revoked");

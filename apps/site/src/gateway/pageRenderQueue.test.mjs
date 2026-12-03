@@ -253,8 +253,12 @@ test("F-07: video doorbells follow internal-id -> YouTube slug only for deletion
   const deleted = (await h.consume(doorbell("video", "vid-yt"))).outcomes[0];
   assert.deepEqual(deleted, { action: "deleted", kind: "video", id: "vid-yt", key: slug, reason: "revoked" });
   assert.deepEqual(h.ops, [["delete", r2HtmlKey(slug)]], "never deletes internal-id alias HTML");
+  h.r2.set(r2HtmlKey(slug), html);
   const spoof = await h.consume({ type: "rebuild-page", kind: "video", id: slug, key: slug, generation: "g", reason: "html_missing" });
-  assert.equal(spoof.outcomes[0].reason, "not_routed", "a YouTube id is not videos.id");
+  assert.deepEqual(spoof.outcomes, [{ action: "retry", reason: "processing_failed" }]);
+  assert.deepEqual(spoof.acks, [["retry", 0]]);
+  assert.equal(h.r2.get(r2HtmlKey(slug)), html, "a YouTube id is not videos.id; preserve the canonical owner");
+  assert.deepEqual(h.ops, [["delete", r2HtmlKey(slug)]], "no extra delete for mismatched identity");
 });
 
 test("T05: failed R2 DELETE retries and leaves the tracker pending for recovery", async () => {
@@ -357,7 +361,7 @@ test("U04: local DELETE/excluded path measurement (200 × 2, Node wall ms; not w
       R2_STORAGE: { put: async () => { puts++; }, delete: async () => { deletes++; } },
       VISIBILITY_KV: { get: async () => null },
     };
-    const lookup = async () => ({ generation: GENERATION, resolution: { type: "canonical", kind, id } });
+    const lookup = async () => ({ generation: GENERATION, resolution: { type: "canonical", kind, id, canonicalPath: "/" + id } });
     const message = parsePageRenderMessage(doorbell(kind, id));
     const samples = [];
     for (let i = 0; i < 200; i++) {
@@ -439,4 +443,77 @@ test("SEC-783: ordinary provider failures do not leak Error.message via Queue ou
   assert.deepEqual(outcomes, [{ action: "retry", reason: "processing_failed" }]);
   assert.deepEqual(callbacks, ["retry"]);
   assert.doesNotMatch(JSON.stringify(outcomes), /SEC783_SECRET/);
+});
+
+
+test("MIG-0411: route identity conflicts cannot delete canonical HTML or close pending trackers", async () => {
+  const canonical = (kind, id, path) => ({type:"canonical",kind,id,canonicalPath:path});
+  const alias = path => ({type:"redirect",reason:"alias",status:301,targetPath:path});
+  const receipt = (resolution,generation="g1") => ({generation,resolution});
+  const direct = {type:"rebuild-page",kind:"video",id:"old-id",key:"slug",generation:"old",reason:"html_missing"};
+  const bell = {type:"render-page",kind:"video",id:"old-id"};
+  const cases = [
+    [direct, [receipt(canonical("video","new-id","/slug"))]],
+    [direct, [receipt(canonical("event","old-id","/event/old-id"))]],
+    [direct, [receipt({type:"unknown"})]],
+    [direct, [receipt({type:"canonical",kind:"video",id:"old-id"})]],
+    [bell, [receipt(canonical("video","new-id","/old-id"))]],
+    [bell, [receipt(alias("/slug")),receipt(canonical("video","new-id","/slug"))]],
+    [bell, [receipt(alias("/slug")),receipt(canonical("event","old-id","/slug"))]],
+    [bell, [receipt(alias("/slug")),receipt(canonical("video","old-id","/slug"),"g2")]],
+    [bell, [receipt(alias("/slug")),receipt(null)]],
+    [bell, [receipt(alias("/slug")),undefined]],
+    [bell, [receipt(alias("/slug")),receipt(alias("/other"))]],
+    [bell, [receipt(alias("/old-id"))]],
+    [bell, [receipt(alias("/event/old-id"))]],
+    [bell, [receipt(alias("/%2fslug"))]],
+    [bell, [receipt(alias("/"))]],
+    [bell, [receipt(alias("/slug")),receipt({type:"canonical",kind:"video",id:"old-id"})]],
+  ];
+  for (const [body, routes] of cases) {
+    let reads=0,writes=0,kv=0,lookups=0;
+    const deleted=[],callbacks=[];
+    const env={
+      DB:{prepare(sql){const stmt={bind:()=>stmt,
+        first:async()=>{reads++;return sql.includes("public_page_renders")?
+          {request_version:2,rendered_version:1}:{id:"old-id",visibility_status:"private"};},
+        run:async()=>{writes++;return {meta:{changes:1}};},
+      };return stmt;}},
+      R2_STORAGE:{async delete(key){deleted.push(key);}},
+      VISIBILITY_KV:{async get(){kv++;return null;}},
+    };
+    const outcomes=await handlePageRenderQueue({messages:[{body,
+      ack(){callbacks.push("ack");},retry(){callbacks.push("retry");},
+    }]},env,async()=>routes[lookups++]);
+    assert.deepEqual(outcomes,[{action:"retry",reason:"processing_failed"}]);
+    assert.deepEqual(callbacks,["retry"]);
+    assert.deepEqual(deleted,[]);
+    assert.deepEqual([reads,writes,kv],[1,0,0]);
+    assert.ok(lookups<=2);
+  }
+  // A valid orphan, same-owner canonical and same-generation video alias
+  // retain the existing cleanup and version-closure contract.
+  for(const [body,routes,key,reason] of [
+    [direct,[receipt(null)],"slug","not_routed"],
+    [direct,[receipt(canonical("video","old-id","/slug"))],"slug","not_public"],
+    [bell,[receipt(alias("/slug")),receipt(canonical("video","old-id","/slug"))],"slug","not_public"],
+    [bell,[receipt({type:"redirect",reason:"legacy",status:301,targetPath:"/new"})],"old-id","not_routed"],
+  ]) {
+    let reads=0,writes=0,kv=0,lookups=0;
+    const deleted=[],callbacks=[];
+    const env={
+      DB:{prepare(sql){const stmt={bind:()=>stmt,first:async()=>{reads++;return sql.includes("public_page_renders")?
+        {request_version:2,rendered_version:1}:{id:"old-id",visibility_status:"private"};},
+        run:async()=>{writes++;return {meta:{changes:1}};}};return stmt;}},
+      R2_STORAGE:{async delete(key){deleted.push(key);}},
+      VISIBILITY_KV:{async get(){kv++;return null;}},
+    };
+    const outcomes=await handlePageRenderQueue({messages:[{body,ack(){callbacks.push("ack");},retry(){callbacks.push("retry");}}]},
+      env,async()=>routes[lookups++]);
+    assert.deepEqual(outcomes,[{action:"deleted",kind:"video",id:"old-id",key,reason}]);
+    assert.deepEqual(callbacks,["ack"]);
+    assert.deepEqual(deleted,[r2HtmlKey(key)]);
+    assert.deepEqual([reads,writes,kv],reason==="not_routed"?[1,1,0]:[2,1,1]);
+    assert.ok(lookups<=2);
+  }
 });
