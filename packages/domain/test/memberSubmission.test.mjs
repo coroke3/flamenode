@@ -157,6 +157,25 @@ test("MIG-0651 SA-089: direct chapter map comparison preserves exact historical 
   compare(fixture([[NaN, [row()]]]), fixture([[Infinity, [row()]]]), false);
   compare(fixture([[-1, [row()]], [2, []]]), fixture([[2, []], [-1, [row()]]]), false);
   compare(fixture([[0, [row(60, "Intro", "", NaN)]]]), fixture([[0, [row(60, "Intro", "", -Infinity)]]]), false);
+
+  // CURRENT serializes both complete snapshots before comparing them.
+  // An earlier ordinary difference must not suppress a malformed later row.
+  for (const difference of ["scalar", "key", "size", "length"]) {
+    for (const malformed of [null, undefined, {}, [null], [undefined], [row(1n)]]) {
+      for (const side of ["baseline", "submitted"]) {
+        const a = [[0, [row()]], [1, [row(120)]], [2, [row(180)]]];
+        const b = [[0, [row()]], [1, [row(120)]], [2, [row(180)]]];
+        if (difference === "scalar") b[0][1] = [row(61)];
+        if (difference === "key") b[0][0] = 3;
+        if (difference === "size") b.push([4, []]);
+        if (difference === "length") b[0][1].push(row(62));
+        (side === "baseline" ? a : b)[2][1] = malformed;
+        assert.throws(() => memberChaptersPayloadChanged(fixture(a), fixture(b)), TypeError);
+        assert.throws(() => memberSubmissionPayloadChanged(fixture(a), fixture(b)), TypeError);
+      }
+    }
+  }
+
   // Keep map/array insertion and chapter ordering distinct at the full form cap.
   const rows = Array.from({ length: 30 }, (_, i) => row(i * 60, "章 " + i, "引用 \"😀\"\n", i));
   const all = Array.from({ length: 100 }, (_, i) => [i, rows.map(r => ({ ...r }))]);

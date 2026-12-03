@@ -94,7 +94,9 @@ function chaptersByIndexSnapshot(chaptersByIndex: Map<number, ParsedMemberChapte
 /** Canonical member-index maps are order-independent. Compare their
  * existing scalar rows directly rather than sorting and serializing two
  * complete snapshots. Preserve the historical JSON comparison for legacy
- * noncanonical keys or scalar values (including nonfinite numbers). */
+ * noncanonical keys or scalar values (including nonfinite numbers).
+ * A mismatch also uses that snapshot: returning immediately could hide a
+ * malformed later row that CURRENT would still visit before comparing. */
 function chapterMapsChanged(
   left: Map<number, ParsedMemberChapter[]>,
   right: Map<number, ParsedMemberChapter[]>,
@@ -106,12 +108,12 @@ function chapterMapsChanged(
   for (const index of right.keys()) {
     if (!Number.isSafeInteger(index) || index < 0) return fallback();
   }
-  if (left.size !== right.size) return true;
+  if (left.size !== right.size) return fallback();
   for (const [index, leftChapters] of left) {
-    if (!right.has(index)) return true;
+    if (!right.has(index)) return fallback();
     const rightChapters = right.get(index);
     if (!Array.isArray(leftChapters) || !Array.isArray(rightChapters)) return fallback();
-    if (leftChapters.length !== rightChapters.length) return true;
+    if (leftChapters.length !== rightChapters.length) return fallback();
     for (let i = 0; i < leftChapters.length; i++) {
       const a = leftChapters[i];
       const b = rightChapters[i];
@@ -121,7 +123,7 @@ function chapterMapsChanged(
           typeof a.label !== "string" || typeof b.label !== "string" ||
           typeof a.note !== "string" || typeof b.note !== "string") return fallback();
       if (a.time_seconds !== b.time_seconds || a.order_index !== b.order_index ||
-          a.label !== b.label || a.note !== b.note) return true;
+          a.label !== b.label || a.note !== b.note) return fallback();
     }
   }
   return false;
