@@ -352,8 +352,8 @@ STATUS の MIG-0409 を DONE（D-13-10 の統合 PR）。`BUILD_TIME_DATA.md` §
 PR #323 を revert。本番には影響しない。
 
 ### MIG-0410: deploy hook を呼ぶ build 要求の確認（Cron、D-09）
-- **Model:** small
-- **Readiness:** READY_FOR_SMALL_MODEL — this readiness applies only to U05a evidence transcription. U05b remains owner-only; overall MIG-0410 stays BLOCKED until the production steps and T08 are evidenced.
+- **Model:** lead
+- **Readiness:** NEEDS_REFINEMENT — U05a evidence transfer is complete; U05b is owner-only and overall MIG-0410 remains BLOCKED until the production steps and T08 are evidenced.
 - **Recipe:** R-EVIDENCE
 - **Runtime:** N
 - **Depends on:** MIG-0409 / **Decisions:** D-09 DECIDED
@@ -362,23 +362,19 @@ PR #323 を revert。本番には影響しない。
 #### Source snapshot
 - Code is already merged by PR #325 (merge `64781657`): `workers/fast-jobs/publicBuildTrigger.ts`, `workers/fast-jobs/index.ts`, and `migrations/0065_public_build_state.sql`. Existing code tests T01–T07 remain the source evidence; this follow-up does not change runtime code.
 - The complete 2026-10-23 non-production measurement receipt is in `docs/migration/work-items/MIG-0410.md:75-85`: Worker `flamenode-fast-jobs-nonprod`, wrapper invocation of the real `scheduled` handler, D1 `aa995111`, non-prod KV, synthetic hook sink, and C1–C7 results.
-- `docs/migration/PERF_HOTPATH_MATRIX.md` has no dedicated MIG-0410 public-build-trigger Cron evidence section. Keep this Cron stage distinct from the static rebuild Queue consumer row.
+- U05a copied the C1–C7 receipt into the dedicated `MIG-0410 — public-build-trigger Cron (B-add)` section of `PERF_HOTPATH_MATRIX.md`. It remains separate from the static rebuild Queue consumer row.
 - C1→C3 max CPU is 15→17 ms (+2 ms), which meets the B-add increment limit exactly. The whole fast-jobs Worker warm maxima are 14–33 ms and cold max is 30 ms; this is **not** a B-new <8 ms pass. Whole-worker decomposition remains MIG-0609/MIG-0610.
 - The scheduled handler ran inside a fetch wrapper. Scheduled-event overhead and Cron cold start were not measured. `wrangler tail` CPU values are integer milliseconds; do not imply finer precision.
-- No fresh production read confirms migration 0065, no Deploy Hook/secret/deploy receipt exists in this task checkpoint, and no T08 production Cron receipt exists. Do not infer 0065 is applied merely because 0066 is recorded as applied.
+- No fresh production read, current Deploy Hook/secret/deploy receipt, or T08 production Cron receipt is included in this U05a evidence transfer. Do not infer production readiness from the non-production measurement or from 0066's historical application record.
 
 #### Owned paths
-- U05a: `docs/migration/PERF_HOTPATH_MATRIX.md`; `docs/migration/work-items/MIG-0410.md`.
+- U05a: `docs/migration/PERF_HOTPATH_MATRIX.md`; `docs/migration/work-items/MIG-0410.md`; this Work Order and its task card.
 - U05b: `docs/migration/work-items/MIG-0410.md` only after the owner supplies the production evidence.
 - Do not edit runtime source, `workers/fast-jobs/wrangler.toml`, `STATUS.md`, migrations, secrets, Worker Routes, or production resources.
 
 #### Micro-units
 - **U01–U04:** DONE (PR #325).
-- **U05a — non-production evidence transcription (READY_FOR_SMALL_MODEL):**
-  - Add a dedicated `MIG-0410 — public-build-trigger Cron (B-add)` section to `PERF_HOTPATH_MATRIX.md`, after the existing matrix table and before “Evidence required to mark a row complete”.
-  - Copy C1–C7 exactly from `work-items/MIG-0410.md:75-85`, including each sample count, p50/p95/max, D1 statement count, max rows read/written, the one C3 dropped sample, and the one C7 lease-skipped sample.
-  - Record the environment and limitations above. State explicitly: B-add increment C1→C3 = +2 ms (PASS for the added stage only); whole-worker B-new <8 ms = NOT PASS / not established; Cron scheduled-event overhead/cold start = NOT MEASURED.
-  - Do not change MIG-0410 or Phase 4 status from BLOCKED.
+- **U05a — non-production evidence transcription:** DONE. C1–C7 were copied exactly from `work-items/MIG-0410.md:75-85` into `PERF_HOTPATH_MATRIX.md`, preserving sample counts, CPU p50/p95/max, D1 statement counts, max rows read/written, the C3 49/50 captured sample count, and the C7 lease-skipped sample. B-add arithmetic is 17 − 15 = +2 ms; this is a stage-only PASS. Whole-worker B-new <8 ms remains NOT PASS / not established. Scheduled-event overhead and Cron cold start remain NOT MEASURED.
 - **U05b — owner-only production readiness (NOT agent-executable):**
   - After separate explicit approval for each step, the owner checks `npx wrangler d1 migrations list flamenode_db --remote` read-only; creates the production Workers Builds Deploy Hook; registers `PUBLIC_BUILD_DEPLOY_HOOK_URL`; and deploys `flamenode-fast-jobs`.
   - The owner then supplies the first production Cron receipt for T08: `public-build-trigger skipped: 1`, no exception, and zero hook calls. Never record the hook URL or secret value.
@@ -398,13 +394,18 @@ npm run check:project-docs
 node scripts/check-migration-task-cards.mjs
 ```
 
+#### Expected result
+- 期待: the task-card and project-doc checkers complete successfully; C1–C7 in the performance matrix exactly match the source receipt; 17 − 15 = +2 ms.
+- This documentation-only unit does not run a Cloudflare measurement and cannot establish production readiness.
+
 #### Ledger updates
-- Append the U05a evidence section to `PERF_HOTPATH_MATRIX.md`.
-- Update the task-specific `work-items/MIG-0410.md` checkpoint on the U05a implementation PR with the source/validation link.
+- U05a evidence is recorded in `PERF_HOTPATH_MATRIX.md`; the source receipt remains in `work-items/MIG-0410.md:75-85`.
+- The task-specific work-item checkpoint is updated on PR #975.
 - No `FILE_MIGRATION_MATRIX.md` source row change and no `STATUS.md` change for this documentation-only evidence unit.
 
 #### DONE checklist
-- [ ] U05a C1–C7 evidence is transcribed exactly and limitations are explicit.
+- [x] U01–U04 code and regression work from PR #325.
+- [x] U05a C1–C7 evidence is transcribed and limitations are explicit.
 - [x] B-add stage increment is +2 ms (PASS for this stage only).
 - [ ] U05b owner production steps and T08 receipt are supplied.
 - Overall MIG-0410 remains BLOCKED until U05b is evidenced; this evidence transfer alone cannot close Phase 4.

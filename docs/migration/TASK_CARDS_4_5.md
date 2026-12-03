@@ -78,11 +78,10 @@
 
 ### MIG-0410 — deploy-hook build scheduler (D-09)
 
-- Read: `PHASE_4_5_SPEC.md` MIG-0410 Work Order and `work-items/MIG-0410.md:75-85`.
-- U05a (agent-executable): transcribe the existing non-production C1–C7 Cron CPU receipt into `PERF_HOTPATH_MATRIX.md`. Preserve sample counts, CPU p50/p95/max, D1 statements, row counts, wrapper limitations, and the distinction between B-add (+2 ms stage increment PASS) and whole-worker B-new (<8 ms NOT PASS / not established).
-- U05b (owner-only): production 0065 read-only confirmation, Deploy Hook, secret, fast-jobs deploy, then T08 first-Cron receipt. Each production operation needs separate explicit approval; the agent does not perform them.
-- Tests: U05a exact-match check against `work-items/MIG-0410.md:75-85`, B-add arithmetic (17 − 15 = +2 ms), and `npm run check:project-docs` / `node scripts/check-migration-task-cards.mjs`. T08 is owner-supplied production evidence only.
-- Completion: U05a closes only the evidence-transcription unit. MIG-0410 and Phase 4 remain BLOCKED until U05b is evidenced; never mark the whole Worker B-new <8 ms PASS from this measurement.
+- 読む: `PHASE_4_5_SPEC.md` の MIG-0410 Work Order、`work-items/MIG-0410.md:75-85`、`PERF_HOTPATH_MATRIX.md` の MIG-0410 B-add evidence。
+- 変更: U05aでC1–C7の非本番Cron計測値を性能台帳へ転記。U05bはowner-onlyの本番手順・T08証跡として分離。runtime code、STATUS、production resourceは変更しない。
+- 試験: C1–C7をsource receiptと照合、B-addは17 − 15 = +2ms。実行コマンドは `npm run check:project-docs` と `node scripts/check-migration-task-cards.mjs`。T08はownerが本番設定後に取得する。
+- DONE: U05aの証拠転記と制約記録。B-addのみPASS。Worker全体のB-new <8ms、Cron起動オーバーヘッド、production T08は未達・未実測で、MIG-0410 / Phase 4はBLOCKEDを維持。
 ### MIG-0411 — per-page Queue consumer: DELETE + tracker close (D-09, D-11)
 
 - 読む: `PHASE_4_5_SPEC.md` の MIG-0411 Work Order、`OPEN_DECISIONS.md` D-11、`apps/site/src/gateway/pageRenderQueue.ts`、`r2Html.ts`。
