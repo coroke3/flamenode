@@ -223,6 +223,31 @@ function entitySubPage(path: string): { parent: string; sub: string } | null {
   const user = USER_SUB_PAGE.exec(path);
   return user ? { parent: `/user/${user[1]}`, sub: user[2] } : null;
 }
+// Static Assets may redirect a slots page to its slash variant, or a
+// zero-slot event to its own parent (the generated 307 _redirects rule).
+// The parent fence does not authorize any other redirect destination.
+function admittedSlotRedirect(asset: Response, key: string, requestUrl: URL): Response | undefined {
+  if (asset.redirected || ![301, 302, 307, 308].includes(asset.status)) return undefined;
+  const location = asset.headers.get("Location");
+  if (!location || /[\u0000-\u0020\u007f\\#]/.test(location)) return undefined;
+  let target: URL;
+  try { target = new URL(location, requestUrl); } catch { return undefined; }
+  if (target.origin !== requestUrl.origin || target.username || target.password ||
+      (target.search !== "" && target.search !== requestUrl.search)) return undefined;
+  const parent = `/${key}`;
+  const slots = `${parent}/slots`;
+  const zeroSlots = asset.status === 307 && (target.pathname === parent || target.pathname === parent + "/");
+  const slashVariant = (target.pathname === slots || target.pathname === slots + "/") &&
+    target.pathname !== requestUrl.pathname;
+  if (!zeroSlots && !slashVariant) return undefined;
+  // Emit a local path, never the raw upstream Location or a cacheable
+  // redirect that could bypass a later parent revocation check.
+  return new Response(null, {
+    status: asset.status,
+    headers: { Location: target.pathname + target.search, "Cache-Control": NO_STORE },
+  });
+}
+
 const GROUP_SLUG_PATH = /^\/groups\/([^/]+)\/?$/;
 
 /** CURRENT `/groups` -> `/event`, `/groups/{slug}` -> `/event#event-group-{slug}`; null otherwise. */
@@ -331,8 +356,16 @@ export default {
               redirect: "manual",
             });
         const asset = await env.ASSETS.fetch(assetRequest);
-        if (asset.status === 200 || asset.status === 304 ||
-          (subPage.sub === "slots" && asset.status >= 300 && asset.status < 400)) return asset;
+        if (asset.redirected) {
+          discardAssetBody(asset);
+          return unavailablePage(env, url, request.method);
+        }
+        if (asset.status === 200 || asset.status === 304) return asset;
+        if (subPage.sub === "slots" && asset.status >= 300 && asset.status < 400) {
+          const redirect = admittedSlotRedirect(asset, decision.key, url);
+          discardAssetBody(asset);
+          return redirect ?? unavailablePage(env, url, request.method);
+        }
         discardAssetBody(asset);
         if (asset.status === 404) return notFoundPage(env, url, request.method);
         return unavailablePage(env, url, request.method);

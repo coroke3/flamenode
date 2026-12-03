@@ -1713,3 +1713,77 @@ test("MIG-0405/0411: shard admission rejects redirects and partial receipts with
     }
   }
 });
+
+
+test("MIG-0512: slot Assets redirects stay within the fenced event and cannot be cached", async () => {
+  const parent = "/event/spring-fest-2026";
+  const slots = parent + "/slots";
+  const query = "?from=calendar";
+  const cases = [
+    [307, parent, parent],
+    [307, parent + "/", parent + "/"],
+    [307, "https://flamenode.net" + parent, parent],
+    [307, parent + query, parent + query],
+    [307, slots + "/", slots + "/"],
+    [308, slots + "/" + query, slots + "/" + query],
+    [301, "slots/", slots + "/"],
+    [302, slots + "/", slots + "/"],
+    [307, slots, slots, slots + "/"],
+    [301, parent, null],
+    [307, "/event/another/slots", null],
+    [307, "/admin", null],
+    [307, "https://outside.example" + parent, null],
+    [307, "//outside.example" + parent, null],
+    [307, "https://user@flamenode.net" + parent, null],
+    [307, "http://flamenode.net" + parent, null],
+    [307, parent + "#hidden", null],
+    [307, parent + "?extra=1", null],
+    [307, slots, null],
+    [307, slots + "/?different=1", null],
+    [307, null, null],
+    [300, slots + "/", null],
+    [303, slots + "/", null],
+    [305, slots + "/", null],
+    [307, parent, null, slots, true],
+    [200, null, null, slots, true],
+  ];
+
+  for(const method of ["GET","HEAD"])for(const [status,location,expected,pathname=slots,followed=false] of cases){
+    const live=createEnv();
+    const original=live.env.ASSETS.fetch;
+    let cancels=0,slotReads=0;
+    live.env.ASSETS.fetch=async req=>{
+      const p=new URL(req.url).pathname;
+      if(p!==slots&&p!==slots+"/")return original(req);
+      slotReads++;
+      live.calls.assets.push(p);
+      assert.equal(req.redirect,"manual");
+      const stream=new ReadableStream({cancel(){cancels++;return new Promise(()=>{});}});
+      const asset=new Response(stream,{status,headers:{...(location?{Location:location}:{}),
+        "Cache-Control":"public, max-age=3600","Set-Cookie":"untrusted=1"}});
+      if(followed)Object.defineProperty(asset,"redirected",{value:true});
+      return asset;
+    };
+    const response=await get(pathname+query,live.env,{method});
+    assert.equal(response.status,expected===null?503:status);
+    assert.equal(response.headers.get("location"),expected);
+    assert.equal(response.headers.get("cache-control"),"no-store, private");
+    assert.equal(response.headers.get("set-cookie"),null);
+    assert.equal(await response.text(),expected===null&&method==="GET"?"Service Unavailable":"");
+    assert.equal(cancels,1);
+    assert.equal(slotReads,1);
+    assert.deepEqual(live.calls.kv,["deny:event:spring-fest-2026"]);
+    assert.equal(live.calls.assets.filter(p=>p.startsWith("/_fn/routes/")).length,1);
+    assert.deepEqual(live.calls.r2,[]);
+    assert.deepEqual(live.calls.rebuild,[]);
+  }
+  for(const status of [200,304]){
+    const live=createEnv();
+    const original=live.env.ASSETS.fetch;
+    const asset=new Response(status===304?null:"valid slots",{status});
+    live.env.ASSETS.fetch=async req=>new URL(req.url).pathname===slots?asset:original(req);
+    const response=await get(slots,live.env);
+    assert.equal(response,asset);
+    assert.equal(await response.text(),status===304?"":"valid slots");
+  }
+});
