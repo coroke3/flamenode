@@ -5,7 +5,7 @@ import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditRestoreForm, useAuditRestoreActivity, type AuditRestoreActivity } from "./AuditRestoreForm.js";
-import { AuditDetailLink } from "./AuditTargetLink.js";
+import { AuditDetailLink, AuditNavigationLink } from "./AuditTargetLink.js";
 import { auditHistoryHref, auditPathSegment } from "../../lib/auditListQuery.js";
 import { AuditDiffGrid, parseAuditChanges } from "./AuditDiffGrid.js";
 
@@ -88,28 +88,33 @@ export function AuditDetail({id,fetchFn=fetch,allowRestore=false}:{id:string;fet
     setReadScope({fetchFn,generation});
   }
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
-  const state=useApiResult((signal)=>api.detail(id,signal),JSON.stringify([generation,id]));
-  return <AuditDetailContent id={id} state={state} api={api} allowRestore={allowRestore}/>;
+  // A failed payload needs fresh authorization and length metadata before
+  // re-reading chunks. A new primary key retires the entire old detail.
+  const [retryKey,setRetryKey]=React.useState(0);
+  const state=useApiResult((signal)=>api.detail(id,signal),JSON.stringify([generation,id,retryKey]));
+  return <AuditDetailContent id={id} state={state} api={api} allowRestore={allowRestore}
+    onRetry={()=>setRetryKey(v=>v+1)}/>;
 }
-export function AuditDetailContent({id,state,api,allowRestore=false}:{
-  id:string;state:OpsDataState<AdminAuditDetailResponse>;api:AuditAuditApi;allowRestore?:boolean;
+export function AuditDetailContent({id,state,api,allowRestore=false,onRetry}:{
+  id:string;state:OpsDataState<AdminAuditDetailResponse>;api:AuditAuditApi;allowRestore?:boolean;onRetry?:()=>void;
 }):React.ReactElement {
   // This parent survives detail loading/error, payload refresh and the
   // allowRestore gate. A full route unmount still requires backend CAS and
   // lost-acknowledgement handling; never use global cross-account state.
   const restoreActivity=useAuditRestoreActivity();
   return <section className="fn-public-container fn-page" aria-label="監査ログ詳細">
-    <p><a href="/admin/audit">監査ログ一覧へ</a></p>
+    <p><AuditNavigationLink href="/admin/audit">監査ログ一覧へ</AuditNavigationLink></p>
     {state.status==="loading"?<p role="status">読み込み中...</p>
       :state.status==="notFound"?<p role="alert">監査ログが見つかりません。</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">閲覧権限がありません。</p>
-      :state.status!=="ok"?<p role="alert">監査ログの詳細を取得できません。</p>
-      :<AuditDetailBody id={id} detail={state.data} api={api} allowRestore={allowRestore} restoreActivity={restoreActivity}/>}
+      :state.status!=="ok"?<div role="alert">監査ログの詳細を取得できません。
+        {state.status==="unavailable"&&onRetry&&<button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>監査ログを再取得</button>}</div>
+      :<AuditDetailBody id={id} detail={state.data} api={api} allowRestore={allowRestore} restoreActivity={restoreActivity} onRetry={onRetry}/>}
   </section>;
 }
-function AuditDetailBody({id,detail,api,allowRestore,restoreActivity}:{
-  id:string;detail:AdminAuditDetailResponse;api:AuditAuditApi;allowRestore:boolean;restoreActivity:AuditRestoreActivity;
+function AuditDetailBody({id,detail,api,allowRestore,restoreActivity,onRetry}:{
+  id:string;detail:AdminAuditDetailResponse;api:AuditAuditApi;allowRestore:boolean;restoreActivity:AuditRestoreActivity;onRetry?:()=>void;
 }):React.ReactElement {
   const row=detail.row;
   const [receipt,setReceipt]=React.useState<AuditPayloadReceipt|null>(null);
@@ -151,7 +156,7 @@ function AuditDetailBody({id,detail,api,allowRestore,restoreActivity}:{
         前 ({formatUnix(detail.prev.created_at)})</AuditDetailLink>}
       {detail.next&&<AuditDetailLink id={detail.next.id}>
         次 ({formatUnix(detail.next.created_at)})</AuditDetailLink>}
-      {historyHref?<a href={historyHref}>同じ target_id を一覧表示</a>:
+      {historyHref?<AuditNavigationLink href={historyHref}>同じ target_id を一覧表示</AuditNavigationLink>:
         <span className="fn-muted">同じ target_id を一覧表示できません</span>}
     </nav>
     <section className="fn-panel" aria-label="基本情報">
@@ -183,7 +188,8 @@ function AuditDetailBody({id,detail,api,allowRestore,restoreActivity}:{
     <section className="fn-panel" aria-label="変更前後の差分">
       <h2>差分</h2>
       {payload.status==="loading"?<p role="status">変更履歴を読み込み中...</p>
-        :payload.status==="error"?<p role="alert">JSONの取得に失敗しました。リストア前に再読み込みしてください。</p>
+        :payload.status==="error"?<div role="alert">JSONの取得に失敗しました。リストア前に再読み込みしてください。
+          {onRetry&&<button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>監査ログを再取得</button>}</div>
         :<AuditDiffDetail before={payload.value.before} after={payload.value.after}/>}
     </section>
     {payload.status==="ok"&&<>

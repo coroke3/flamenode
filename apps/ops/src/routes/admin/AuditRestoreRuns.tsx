@@ -4,7 +4,7 @@ import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatRelative } from "./adminFormat.js";
-import { AuditDetailLink } from "./AuditTargetLink.js";
+import { AuditDetailLink, AuditNavigationLink } from "./AuditTargetLink.js";
 
 const format = (at:number):string=>{
   const date=new Date(at*1000);
@@ -23,23 +23,25 @@ export function AuditRestoreRuns({fetchFn=fetch}:{fetchFn?:OpsFetch}):React.Reac
     setReadScope({fetchFn,generation});
   }
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
-  const state=useApiResult(signal=>api.runs(signal),"audit-restore-runs:"+generation);
-  return <AuditRestoreRunsContent state={state}/>;
+  const [retryKey,setRetryKey]=React.useState(0);
+  const state=useApiResult(signal=>api.runs(signal),JSON.stringify(["audit-restore-runs",generation,retryKey]));
+  return <AuditRestoreRunsContent state={state} onRetry={()=>setRetryKey(v=>v+1)}/>;
 }
-export function AuditRestoreRunsContent({state}:{
-  state:OpsDataState<AdminAuditRestoreResponse>;
+export function AuditRestoreRunsContent({state,onRetry}:{
+  state:OpsDataState<AdminAuditRestoreResponse>;onRetry?:()=>void;
 }):React.ReactElement {
   return <section className="fn-public-container fn-page" aria-label="復元履歴">
     <header className="fn-page-head"><h1>復元履歴</h1><p>直近 50 件のリストア実行履歴を表示します。</p></header>
     <nav aria-label="監査メニュー" className="fn-panel-actions">
-        <a href="/admin/audit">監査一覧</a>
-        <a href="/admin/audit/restore" aria-current="page">復元履歴</a>
-        <a href="/admin/audit/settings">監査設定</a>
+        <AuditNavigationLink href="/admin/audit">監査一覧</AuditNavigationLink>
+        <AuditNavigationLink href="/admin/audit/restore" aria-current="page">復元履歴</AuditNavigationLink>
+        <AuditNavigationLink href="/admin/audit/settings">監査設定</AuditNavigationLink>
       </nav>
     {state.status==="loading"?<p role="status">読み込み中...</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">権限がありません。</p>
-      :state.status!=="ok"?<p role="alert">復元履歴の取得に失敗しました。</p>
+      :state.status!=="ok"?<div role="alert">復元履歴の取得に失敗しました。
+        {state.status==="unavailable"&&onRetry&&<button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>復元履歴を再取得</button>}</div>
       :state.data.runs.length===0?<p className="fn-empty-message">復元履歴はまだありません。</p>
       :<div style={{overflowX:"auto"}}><table className="fn-table">
         <thead><tr><th>実行日時</th><th>状態</th><th>対象ログ</th>

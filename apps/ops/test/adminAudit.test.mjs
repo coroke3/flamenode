@@ -2598,3 +2598,107 @@ test("MIG-0733 U01: mounted filter, view switch and retry stay inside the audit 
     dom.window.close();
   }
 });
+
+test("MIG-0733 U02/U03: mounted audit navigation and explicit recovery use fresh GETs, not document reload", async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.test/admin/audit/restore"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  const pending=[],frames=[];
+  const fetchFn=(url,init)=>new Promise(resolve=>pending.push({url,init,resolve}));
+  const json=(status,body)=>new Response(JSON.stringify(body),{status});
+  let root;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target=document.getElementById("root");
+    root=createRoot(target);
+    function Probe(){const loc=useLocation();return React.createElement("output",{id:"route"},loc.pathname+loc.search);}
+    const click=label=>React.act(async()=>{
+      const el=[...target.querySelectorAll("a,button")].find(x=>typeof label==="string"?x.textContent.trim()===label:label.test(x.textContent.trim()));
+      assert.ok(el,String(label));
+      el.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true,button:0}));
+    });
+    const settle=(i,status,body)=>React.act(async()=>pending[i].resolve(json(status,body)));
+    const path=(i,expected)=>assert.equal(pending[i]?.url,expected);
+    const runBody={runs:[{id:"run1",audit_log_id:"aud-1",status:"failed",executed_at:1735776000,
+      executed_by_user_id:"admin",reason:"RUN_MARKER",error_message:"fixture error",log:null}]};
+    const meta=(id,reason)=>({...detailFixture,row:{...detailFixture.row,id,reason},
+      payload:{before:7,after:null,inverse:null},prev:id==="aud-1"?detailFixture.prev:null,next:id==="aud-1"?detailFixture.next:null});
+    await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:["/admin/audit/restore"]},
+      React.createElement(Probe),
+      React.createElement(React.Profiler,{id:"audit",onRender:()=>frames.push(target.textContent)},
+        React.createElement(Routes,null,
+          React.createElement(Route,{path:"/admin/audit",element:React.createElement(AuditList,{fetchFn})}),
+          React.createElement(Route,{path:"/admin/audit/restore",element:React.createElement(AuditRestoreRuns,{fetchFn})}),
+          React.createElement(Route,{path:"/admin/audit/settings",element:React.createElement(AuditSettings,{fetchFn})}),
+          React.createElement(Route,{path:"/admin/audit/:id",element:React.createElement(AdminAuditDetailRoute,{fetchFn})}))))));
+    path(0,"/api/admin-read/audit/restore");
+    await settle(0,503,{});
+    await click("復元履歴を再取得");
+    path(1,"/api/admin-read/audit/restore");
+    assert.equal(pending[0].init.signal.aborted,true);
+    assert.match(target.textContent,/読み込み中/);
+    await settle(1,200,runBody);
+    assert.match(target.textContent,/RUN_MARKER/);
+    await click("aud-1");
+    assert.equal(target.querySelector("#route").textContent,"/admin/audit/aud-1");
+    path(2,"/api/admin-read/audit/aud-1");
+    assert.equal(pending[1].init.signal.aborted,true);
+    await settle(2,200,meta("aud-1","OLD_META"));
+    path(3,"/api/admin-read/audit/aud-1/payload/before?offset=0");
+    await settle(3,503,{});
+    assert.match(target.textContent,/OLD_META/);
+    assert.match(target.textContent,/JSONの取得に失敗/);
+    assert.equal(target.querySelector('section[aria-label="before"]'),null);
+    const from=frames.length;
+    await click("監査ログを再取得");
+    path(4,"/api/admin-read/audit/aud-1");
+    assert.equal(pending[2].init.signal.aborted,true);
+    assert.equal(pending[3].init.signal.aborted,true);
+    assert.ok(frames.slice(from).every(frame=>!frame.includes("OLD_META")));
+    assert.equal(pending.length,5,"do not issue payload requests before reauthorization");
+    await settle(4,200,meta("aud-1","FRESH_META"));
+    path(5,"/api/admin-read/audit/aud-1/payload/before?offset=0");
+    await settle(5,200,{field:"before",offset:0,total:7,chunk:'{"a":1}',nextOffset:null});
+    assert.match(target.textContent,/FRESH_META/);
+    assert.match(target.querySelector('section[aria-label="before"] pre').textContent,/"a": 1/);
+    assert.equal(target.querySelector("form"),null,"restore remains disabled");
+    await click(/^前 \(/);
+    assert.equal(target.querySelector("#route").textContent,"/admin/audit/aud-0");
+    path(6,"/api/admin-read/audit/aud-0");
+    assert.equal(pending[5].init.signal.aborted,true);
+    assert.doesNotMatch(target.textContent,/FRESH_META/);
+    await settle(6,503,{});
+    await click("監査ログを再取得");
+    path(7,"/api/admin-read/audit/aud-0");
+    await settle(7,403,{});
+    assert.match(target.textContent,/閲覧権限/);
+    assert.ok(![...target.querySelectorAll("button")].some(b=>b.textContent==="監査ログを再取得"));
+    await click("監査ログ一覧へ");
+    assert.equal(target.querySelector("#route").textContent,"/admin/audit");
+    path(8,"/api/admin-read/audit?limit=50");
+    await settle(8,200,sample);
+    await click("監査設定");
+    path(9,"/api/admin-read/audit-settings");
+    assert.equal(target.querySelector("#route").textContent,"/admin/audit/settings");
+    await settle(9,503,{});
+    await click("監査設定を再取得");
+    path(10,"/api/admin-read/audit-settings");
+    assert.equal(pending[9].init.signal.aborted,true);
+    await settle(10,200,{settings:settingsFixture});
+    assert.match(target.textContent,/現在値のみ表示/);
+    assert.equal(target.querySelector("form"),null);
+    await click("復元履歴");
+    path(11,"/api/admin-read/audit/restore");
+    assert.equal(pending[10].init.signal.aborted,true);
+    await settle(11,200,{runs:[]});
+    assert.match(target.textContent,/復元履歴はまだありません/);
+    assert.equal(pending.length,12);
+    assert.equal(dom.window.location.href,"https://flamenode.test/admin/audit/restore");
+    assert.ok(pending.every(({init})=>init.method==="GET"&&init.cache==="no-store"&&init.credentials==="same-origin"&&init.redirect==="error"));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});

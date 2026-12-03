@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Link, useInRouterContext } from "react-router-dom";
 import { auditDetailHref, auditHistoryHref, auditPathSegment, auditQueryComponent } from "../../lib/auditListQuery.js";
 
 /** Preserve CURRENT AuditTargetLink routes and unknown-table plain-text behavior. */
@@ -36,6 +37,13 @@ export function AuditTargetLink({tableName,recordId,maxChars=24}:{
   </span>;
 }
 
+/** Only use for already-registered audit routes. Keep the standalone
+ * rendering fallback and ordinary modified-click/new-tab link semantics. */
+export function AuditNavigationLink({href,...props}: React.AnchorHTMLAttributes<HTMLAnchorElement> & {href:string}): React.ReactElement {
+  const inRouter=useInRouterContext();
+  return inRouter ? React.createElement(Link,{...props,to:href}) : React.createElement("a",{...props,href});
+}
+
 /** Retain the original text when the current detail route cannot address it. */
 export function AuditDetailLink({id,children,style}:{
   id:string;children:React.ReactNode;style?:React.CSSProperties;
@@ -43,5 +51,5 @@ export function AuditDetailLink({id,children,style}:{
   const href = auditDetailHref(id);
   return href === null
     ? <span style={style}>{children} <small className="fn-muted">詳細表示不可</small></span>
-    : <a href={href} style={style}>{children}</a>;
+    : <AuditNavigationLink href={href} style={style}>{children}</AuditNavigationLink>;
 }

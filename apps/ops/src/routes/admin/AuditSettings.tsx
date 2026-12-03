@@ -3,6 +3,7 @@ import type { AdminAuditSettingsResponse } from "@flamenode/contracts";
 import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
+import { AuditNavigationLink } from "./AuditTargetLink.js";
 type Settings=AdminAuditSettingsResponse["settings"];
 type Key=keyof Settings;
 const FIELDS:readonly {key:Key;label:string;displayLabel:string;displayUnit?:string;min:number;max:number;unit:string}[]= [
@@ -30,11 +31,13 @@ export function AuditSettings({fetchFn=fetch,readOnly=true}:{fetchFn?:OpsFetch;r
   }
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
   const [refreshKey,setRefreshKey]=React.useState(0);
-  const state=useApiResult(signal=>api.settings(signal),"audit-settings:"+generation,refreshKey);
-  return <AuditSettingsContent state={state} api={api} refresh={()=>setRefreshKey(v=>v+1)} readOnly={readOnly}/>;
+  const [retryKey,setRetryKey]=React.useState(0);
+  const state=useApiResult(signal=>api.settings(signal),JSON.stringify(["audit-settings",generation,retryKey]),refreshKey);
+  return <AuditSettingsContent state={state} api={api} refresh={()=>setRefreshKey(v=>v+1)} readOnly={readOnly}
+    onRetry={()=>setRetryKey(v=>v+1)}/>;
 }
-export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
-  state:OpsDataState<AdminAuditSettingsResponse>;api:AuditAuditApi;refresh:()=>void;readOnly?:boolean;
+export function AuditSettingsContent({state,api,refresh,readOnly=true,onRetry}:{
+  state:OpsDataState<AdminAuditSettingsResponse>;api:AuditAuditApi;refresh:()=>void;readOnly?:boolean;onRetry?:()=>void;
 }):React.ReactElement {
   // Keep an unresolved save locked across loading/error/read-only branches
   // and replacement of the settings receipt, just as the restore detail does.
@@ -43,14 +46,15 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
     <header className="fn-page-head"><h1>監査ログ設定</h1>
       <p>監査ログの保持期間・ペイロードサイズ上限などを管理します。</p></header>
     <nav aria-label="監査メニュー" className="fn-panel-actions">
-        <a href="/admin/audit">監査一覧</a>
-        <a href="/admin/audit/restore">復元履歴</a>
-        <a href="/admin/audit/settings" aria-current="page">監査設定</a>
+        <AuditNavigationLink href="/admin/audit">監査一覧</AuditNavigationLink>
+        <AuditNavigationLink href="/admin/audit/restore">復元履歴</AuditNavigationLink>
+        <AuditNavigationLink href="/admin/audit/settings" aria-current="page">監査設定</AuditNavigationLink>
       </nav>
     {state.status==="loading"?<p role="status">読み込み中...</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">権限がありません。</p>
-      :state.status!=="ok"?<p role="alert">監査設定の取得に失敗しました。</p>
+      :state.status!=="ok"?<div role="alert">監査設定の取得に失敗しました。
+        {state.status==="unavailable"&&onRetry&&<button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>監査設定を再取得</button>}</div>
       :readOnly
         ? <section className="fn-panel" aria-label="現在の監査設定">
             <p role="status">設定変更は移行準備中です。現在値のみ表示します。</p>
