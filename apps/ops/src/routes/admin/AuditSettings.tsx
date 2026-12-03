@@ -36,6 +36,9 @@ export function AuditSettings({fetchFn=fetch,readOnly=true}:{fetchFn?:OpsFetch;r
 export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
   state:OpsDataState<AdminAuditSettingsResponse>;api:AuditAuditApi;refresh:()=>void;readOnly?:boolean;
 }):React.ReactElement {
+  // Keep an unresolved save locked across loading/error/read-only branches
+  // and replacement of the settings receipt, just as the restore detail does.
+  const activity=useAuditSettingsActivity();
   return <section className="fn-public-container fn-page" aria-label="監査ログ設定">
     <header className="fn-page-head"><h1>監査ログ設定</h1>
       <p>監査ログの保持期間・ペイロードサイズ上限などを管理します。</p></header>
@@ -55,27 +58,55 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true}:{
               <dt>{displayLabel}</dt><dd>{state.data.settings[key].toLocaleString()} {displayUnit}</dd>
             </React.Fragment>)}</dl>
           </section>
-        : <AuditSettingsForm key={JSON.stringify(state.data.settings)} initial={state.data.settings}
-            api={api} onSaved={refresh}/>}
+        : <AuditSettingsForm initial={state.data.settings}
+            api={api} onSaved={refresh} activity={activity}/>}
   </section>;
 }
-export function AuditSettingsForm({initial,api,onSaved}:{initial:Settings;api:AuditAuditApi;onSaved:()=>void}):React.ReactElement {
-  const [values,setValues]=React.useState<Settings>(initial);
+type AuditSettingsActivity={
+  loading:boolean;setLoading:(value:boolean)=>void;saveInFlight:{current:boolean};
+};
+function useAuditSettingsActivity():AuditSettingsActivity {
   const [loading,setLoading]=React.useState(false);
   const saveInFlight=React.useRef(false);
+  return {loading,setLoading,saveInFlight};
+}
+type AuditSettingsFormProps={initial:Settings;api:AuditAuditApi;onSaved:()=>void;activity?:AuditSettingsActivity};
+export function AuditSettingsForm(props:AuditSettingsFormProps):React.ReactElement {
+  const {initial,api}=props;
+  const initialKey=JSON.stringify(FIELDS.map(({key})=>initial[key]));
+  const [scope,setScope]=React.useState(()=>({initialKey,api,epoch:0}));
+  let epoch=scope.epoch;
+  if(scope.initialKey!==initialKey || scope.api!==api){
+    epoch+=1;
+    setScope({initialKey,api,epoch});
+  }
+  const localActivity=useAuditSettingsActivity();
+  return <AuditSettingsFormScoped key={epoch} {...props} activity={props.activity??localActivity}/>;
+}
+function AuditSettingsFormScoped({initial,api,onSaved,activity}:AuditSettingsFormProps & {activity:AuditSettingsActivity}):React.ReactElement {
+  const [values,setValues]=React.useState<Settings>(initial);
+  const {loading,setLoading,saveInFlight}=activity;
+  // A retired form must not display results or invoke its old refresh callback
+  // when the request finally settles. Always release the shared operation lock.
+  const active=React.useRef(false);
+  React.useLayoutEffect(()=>{
+    active.current=true;
+    return ()=>{active.current=false;};
+  },[]);
   const [result,setResult]=React.useState<{ok:boolean;message?:string}|null>(null);
   const [error,setError]=React.useState("");
   const shortened=retentionShortened(initial,values);
   async function save(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if(loading||saveInFlight.current||!validAuditSettings(values))return;
+    if(!active.current||loading||saveInFlight.current||!validAuditSettings(values))return;
     saveInFlight.current=true;
     setLoading(true);setResult(null);setError("");
     try{
       const response=await api.saveSettings(values);
+      if(!active.current)return;
       if(response.status!=="ok")setError(response.status==="anonymous"?"セッションが期限切れです。":"設定の更新に失敗しました。");
       else{setResult(response.data);if(response.data.ok)onSaved();}
-    }catch{setError("設定の更新に失敗しました。");}
+    }catch{if(active.current)setError("設定の更新に失敗しました。");}
     finally{saveInFlight.current=false;setLoading(false);}
   }
   return <div className="fn-panel">

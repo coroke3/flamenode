@@ -2406,3 +2406,83 @@ test("MIG-0733 U01: private list receipt stays inside exact query, limit and act
   assert.equal(validAuditListScope({...sample,rows:[row({created_at:at})]},leap),true);
   assert.equal(validAuditListScope({...sample,rows:[row({created_at:at+1})]},leap),false);
 });
+
+test("MIG-0733 U03: settings parent retains pending save lock and retires old result across receipt/authority changes", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/settings"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root,target;
+  try {
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const ok=settings=>({status:"ok",data:{settings}});
+    const fresh={...settingsFixture,normal_retention_days:settingsFixture.normal_retention_days===365?364:365};
+    for(const transition of ["loading","forbidden","readOnly","new-settings","provider","provider-ABA"]) {
+      for(const settle of ["success","business","unavailable","reject"]) {
+        const label=transition+"/"+settle;
+        target=document.createElement("div");document.body.append(target);root=createRoot(target);
+        const calls=[],pending=[],refreshes=[];
+        const makeApi=name=>({saveSettings:values=>{
+          calls.push({name,values:{...values}});
+          return new Promise((resolve,reject)=>pending.push({resolve,reject}));
+        }});
+        const a=makeApi("A"),b=makeApi("B");
+        const render=(state,api=a,readOnly=false,tag="current")=>React.act(async()=>root.render(
+          React.createElement(AuditSettingsContent,{state,api,readOnly,refresh:()=>refreshes.push(tag)})));
+        const form=()=>target.querySelector("form");
+        const button=()=>form().querySelector("button");
+        const submit=()=>form().dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+        await render(ok(settingsFixture),a,false,"retired");
+        await React.act(async()=>{submit();submit();});
+        assert.equal(calls.length,1,label);
+        assert.equal(button().disabled,true,label);
+        assert.deepEqual(calls[0],{name:"A",values:settingsFixture},label);
+        let expectedApi=a,expectedName="A",expectedSettings=settingsFixture;
+        if(transition==="loading"||transition==="forbidden"){
+          await render({status:transition});
+          assert.equal(form(),null,label);
+          await render(ok(settingsFixture));
+        }else if(transition==="readOnly"){
+          await render(ok(settingsFixture),a,true);
+          assert.equal(form(),null,label);
+          await render(ok(settingsFixture));
+        }else if(transition==="new-settings"){
+          expectedSettings=fresh;
+          await render(ok(fresh));
+        }else{
+          await render(ok(settingsFixture),b);
+          if(transition==="provider-ABA")await render(ok(settingsFixture),a);
+          else{expectedApi=b;expectedName="B";}
+        }
+        assert.equal(form().querySelector('input[type="number"]').value,String(expectedSettings.normal_retention_days),label);
+        assert.equal(button().disabled,true,label);
+        await React.act(async()=>{submit();submit();});
+        assert.equal(calls.length,1,label+" pending request remains locked");
+        await React.act(async()=>{
+          if(settle==="reject")pending[0].reject(Error("OLD_ERROR"));
+          else if(settle==="success")pending[0].resolve({status:"ok",data:{ok:true,message:"OLD_SUCCESS"}});
+          else if(settle==="business")pending[0].resolve({status:"ok",data:{ok:false,message:"OLD_BUSINESS"}});
+          else pending[0].resolve({status:"unavailable"});
+        });
+        assert.deepEqual(refreshes,[],label+" retired callback must not run");
+        assert.doesNotMatch(target.textContent,/OLD_|保存しました|設定の更新に失敗しました/,label);
+        assert.equal(calls.length,1,label+" no automatic replay");
+        assert.equal(button().disabled,false,label);
+        // A stable current render must not retire the fresh submission.
+        await render(ok(expectedSettings),expectedApi);
+        await React.act(async()=>{submit();submit();});
+        assert.equal(calls.length,2,label);
+        assert.deepEqual(calls[1],{name:expectedName,values:expectedSettings},label);
+        await React.act(async()=>pending[1].resolve({status:"ok",data:{ok:true}}));
+        assert.deepEqual(refreshes,["current"],label);
+        assert.match(target.textContent,/保存しました/,label);
+        await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
+      }
+    }
+  } finally {
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
