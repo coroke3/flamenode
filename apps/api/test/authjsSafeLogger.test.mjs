@@ -94,6 +94,9 @@ if (runTestWithTsx(import.meta.url)) {
       [Object.assign(new Error("private"), { type: "UnknownFutureAuthCode", name: "AdapterError" }), "AUTH_ERROR"],
       [Object.assign(new Error("private"), { name: "SessionTokenError" }), "SessionTokenError"],
       [Object.assign(new Error("private"), { type: "AdapterError" }), "AdapterError"],
+      [Object.assign(new Error("private"), { type: "AuthError", name: "SignInError" }), "AuthError"],
+      [Object.assign(new Error("private"), { name: "AuthError" }), "AuthError"],
+      [Object.assign(new Error("private"), { type: "AuthErrorSyntheticCanary" }), "AUTH_ERROR"],
       [Object.assign(new Error("private"), { type: { toString() { throw new Error("private"); } } }), "Error"],
     ];
     

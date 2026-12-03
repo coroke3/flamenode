@@ -122,10 +122,12 @@ export function authAdapterTables() {
 }
 
 // Only fixed labels from the pinned @auth/core 0.41.3 / next-auth
-// 5.0.0-beta.32 error classes, plus the generic Error fallback. A regex
+// 5.0.0-beta.32 error classes and their fixed AuthError base fallback,
+// plus the generic Error label. A regex
 // would allow a credential-shaped provider type/name to enter diagnostics.
 const SAFE_AUTH_ERROR_TYPES = new Set([
   "Error",
+  "AuthError",
   "AdapterError",
   "AccessDenied",
   "CallbackRouteError",
