@@ -1588,7 +1588,8 @@ test("MIG-0514 U03b: reused Island never leaks previous event slots or private o
     await settle();
     assert.equal(container.querySelectorAll(".sl.open").length, 4);
     assert.equal(container.querySelectorAll(".sl.mine").length, 0);
-    assert.equal(container.querySelectorAll("button").length, 0);
+    assert.deepEqual([...container.querySelectorAll("button")].map(button => button.textContent.trim()), ["ログイン状態を再取得"],
+      "unavailable new-event viewer exposes only the read-only recovery control");
     assert.ok(requests.some(u => u.includes("/different-event/slots/viewer-overlay")));
   } finally {
     if (root) await act(async () => root.unmount());
