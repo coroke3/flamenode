@@ -10,6 +10,8 @@ import { applyEdgePolicy, type EdgePolicyEnv } from "./edgePolicy.ts";
 import { loadR2PrebuiltHtml, type R2HtmlBucket, type RebuildQueue, type ServeDecision } from "./r2Html.ts";
 import {
   FIXED_PUBLIC_PAGES,
+  MAX_ROUTE_SHARD_BYTES,
+  MAX_ROUTE_SHARD_CHUNKS,
   fixedPublicPath,
   parseRouteShard,
   revocationKey,
@@ -168,6 +170,46 @@ export function resetGatewayCaches(): void {
   shardCache.clear();
 }
 
+// Bound actual decoded input, including a lying or absent size hint and
+// empty-chunk floods. Reject corrupt UTF-8 rather than changing route data.
+// A partial/invalid read is never cached; cleanup cannot block the fallback.
+async function readRouteShardBody(response: Response): Promise<string | null> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let complete = false;
+  try {
+    const declared = response.headers.get("content-length");
+    if (declared && /^\d+$/.test(declared) && Number(declared) > MAX_ROUTE_SHARD_BYTES) return null;
+    reader = response.body?.getReader();
+    if (!reader) return null;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const parts: string[] = [];
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        parts.push(decoder.decode());
+        complete = true;
+        return parts.join("");
+      }
+      if (parts.length >= MAX_ROUTE_SHARD_CHUNKS || !(value instanceof Uint8Array) ||
+          value.byteLength > MAX_ROUTE_SHARD_BYTES - bytes) return null;
+      bytes += value.byteLength;
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+  } catch {
+    return null;
+  } finally {
+    if (reader) {
+      if (!complete) {
+        try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* best effort */ }
+      }
+      try { reader.releaseLock(); } catch { /* best effort */ }
+    } else {
+      discardAssetBody(response);
+    }
+  }
+}
+
 function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
   return async (key) => {
     const index = shardIndexForKey(key);
@@ -185,13 +227,9 @@ function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
         discardAssetBody(response);
         return undefined;
       }
-      let parsed: RouteShard | null;
-      try {
-        parsed = parseRouteShard(await response.text(), index);
-      } catch {
-        discardAssetBody(response);
-        return undefined;
-      }
+      const raw = await readRouteShardBody(response);
+      if (raw === null) return undefined;
+      const parsed = parseRouteShard(raw, index);
       if (!parsed) return undefined;
       shard = parsed;
       rememberShard(index, shard);

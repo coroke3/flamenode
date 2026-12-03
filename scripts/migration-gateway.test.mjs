@@ -12,6 +12,8 @@ import {
   FIXED_PUBLIC_PAGES,
   PUBLIC_ASSET_FILES,
   ROUTE_SHARD_COUNT,
+  MAX_ROUTE_SHARD_BYTES,
+  MAX_ROUTE_SHARD_CHUNKS,
   buildRouteShards,
   isValidResolution,
   revocationKey,
@@ -1678,8 +1680,16 @@ test("MIG-0405/0411: shard admission rejects redirects and partial receipts with
                 redirected:mode==="followed",
                 headers:new Headers(mode==="partial"?{"Content-Range":"bytes 0-9/100"}:
                   typeof mode==="number"&&mode!==206?{Location:"/alternate-shard"}:{}),
-                body:{cancel(){cancels++;return new Promise(()=>{});}},
-                async text(){bodyReads++;if(mode==="read-failure")throw new Error("shard read failed");return shard;},
+                body:{
+                  cancel(){cancels++;return new Promise(()=>{});},
+                  getReader(){
+                    return {
+                      async read(){bodyReads++;throw new Error("shard read failed");},
+                      cancel(){cancels++;return new Promise(()=>{});},
+                      releaseLock(){},
+                    };
+                  },
+                },
               };
             }
             return new Response(shard,{status:200});
@@ -1864,4 +1874,126 @@ test("MIG-0405/0512: public HTML requires direct complete Assets receipts", asyn
       assert.equal(await response.text(), method === "HEAD" || status === 304 ? "" : "kept");
     }
   }
+});
+
+test("MIG-0405: build shard byte cap is inclusive and counts UTF-8, not UTF-16 units", () => {
+  const manifest = { ...sampleManifest(), generation: "x" };
+  const baseline = buildRouteShards(manifest, 1)[0].body;
+  const pad = MAX_ROUTE_SHARD_BYTES - Buffer.byteLength(baseline);
+  for (const generation of [
+    "x" + "a".repeat(pad),
+    "x" + "\u3042".repeat(Math.floor(pad / 3)) + "a".repeat(pad % 3),
+  ]) {
+    const atLimit = buildRouteShards({ ...manifest, generation }, 1)[0];
+    assert.equal(Buffer.byteLength(atLimit.body), MAX_ROUTE_SHARD_BYTES);
+    assert.throws(() => buildRouteShards({ ...manifest, generation: generation + "a" }, 1),
+      /ROUTE_SHARD_SIZE_LIMIT/);
+  }
+});
+
+test("MIG-0405/0411: bounded shard admission preserves GET/HEAD and Queue fail-closed recovery", async () => {
+  const key = "video-public-1";
+  const path = shardAssetPath(shardIndexForKey(key));
+  const raw = Buffer.from(buildRouteShards(sampleManifest()).find(s => s.path === path).body);
+  const padded = Buffer.concat([raw, Buffer.alloc(MAX_ROUTE_SHARD_BYTES - raw.length, 32)]);
+  const prefix = Buffer.from('{"schemaVersion":1,"generation":"');
+  assert.deepEqual(raw.subarray(0, prefix.length), prefix);
+  const corrupt = Buffer.concat([prefix, Buffer.from([0xff]), raw.subarray(prefix.length)]);
+  const unicode = Buffer.from(raw.toString().replace(GENERATION, GENERATION + "\u3042"));
+  const split = unicode.indexOf(0xe3) + 1;
+  assert.ok(split > 0);
+  const cases = [
+    { parts:[raw], headers:{"content-length":String(MAX_ROUTE_SHARD_BYTES+1)}, reads:0 },
+    { parts:[padded,Buffer.from(" ")], headers:{"content-length":"1"}, reads:2 },
+    { parts:[corrupt], reads:1 },
+    { parts:[...Array.from({length:MAX_ROUTE_SHARD_CHUNKS+1},()=>new Uint8Array()),raw],
+      reads:MAX_ROUTE_SHARD_CHUNKS+1 },
+  ];
+  for (const method of ["GET","HEAD","QUEUE"]) {
+    for (const entry of cases) {
+      resetGatewayCaches();
+      resetRebuildMemory();
+      let reads=0,cancels=0,shardReads=0,kvReads=0,pageReads=0,r2Reads=0,deletes=0,sends=0,d1Reads=0,d1Writes=0;
+      let version=0,index=0,acks=0,retries=0;
+      const bad = new Response(new ReadableStream({
+        pull(controller) {
+          reads++;
+          if (index<entry.parts.length) controller.enqueue(entry.parts[index++]);
+          else controller.close();
+        },
+        cancel() { cancels++; return new Promise(()=>{}); },
+      },{highWaterMark:0}),{headers:entry.headers});
+      const env={
+        ASSETS:{async fetch(req){
+          const p=new URL(req.url).pathname;
+          if(p===path){
+            shardReads++;
+            assert.equal(req.redirect,"manual");
+            if(shardReads===1)return bad;
+            return new Response(padded);
+          }
+          if(p==="/503/")return new Response(null,{status:404});
+          if(p==="/"+key+"/"){pageReads++;return new Response(method==="HEAD"?null:"valid");}
+          assert.fail("unexpected asset "+p);
+        }},
+        VISIBILITY_KV:{async get(){kvReads++;return null;}},
+        R2_STORAGE:{async get(){r2Reads++;return null;},async delete(){deletes++;}},
+        REBUILD_QUEUE:{async send(){sends++;}},
+        DB:{prepare(sql){return {bind(){return this;},async first(){
+          d1Reads++;
+          return sql.includes("public_page_renders")?{request_version:1,rendered_version:version}:
+            {id:key,visibility_status:"public"};
+        },async run(){d1Writes++;version=1;return {meta:{changes:1}};}};}},
+      };
+      const request=()=>new Request("https://flamenode.net/"+key,{method:method==="QUEUE"?"GET":method});
+      const consume=()=>gateway.queue({messages:[{body:{type:"render-page",kind:"video",id:key},
+        ack(){acks++;},retry(){retries++;}}]},env);
+      if(method==="QUEUE"){
+        assert.deepEqual(await consume(),[{action:"retry",reason:"processing_failed"}]);
+        assert.deepEqual([acks,retries,d1Reads,d1Writes,version],[0,1,1,0,0]);
+      }else{
+        const denied=await gateway.fetch(request(),env);
+        assert.equal(denied.status,503);
+        assert.equal(denied.headers.get("cache-control"),"no-store, private");
+        assert.equal(await denied.text(),method==="HEAD"?"":"Service Unavailable");
+        assert.deepEqual([d1Reads,d1Writes],[0,0]);
+      }
+      assert.deepEqual([shardReads,reads,cancels,kvReads,pageReads,r2Reads,deletes,sends],
+        [1,entry.reads,1,0,0,0,0,0]);
+      assert.equal(bad.body.locked,false);
+      if(method==="QUEUE"){
+        assert.deepEqual(await consume(),[{action:"excluded_kind",kind:"video",id:key}]);
+        assert.deepEqual([acks,retries,d1Reads,d1Writes,version,kvReads],[1,1,3,1,1,1]);
+        assert.deepEqual(await consume(),[{action:"skipped_up_to_date",kind:"video",id:key}]);
+        assert.deepEqual([acks,retries,shardReads,kvReads,d1Reads,d1Writes],[2,1,2,1,4,1]);
+      }else{
+        for(let i=0;i<2;i++){
+          const res=await gateway.fetch(request(),env);
+          assert.equal(res.status,200);
+          assert.equal(await res.text(),method==="HEAD"?"":"valid");
+        }
+        assert.deepEqual([shardReads,kvReads,pageReads,d1Reads,d1Writes],[2,2,2,0,0]);
+      }
+      assert.deepEqual([r2Reads,deletes,sends],[0,0,0]);
+    }
+  }
+  // Split a multibyte generation across chunks; both halves are needed.
+  // Exactly MAX_ROUTE_SHARD_CHUNKS chunks (including empty ones) is valid.
+  resetGatewayCaches();
+  let part=0;
+  const pieces=[...Array.from({length:MAX_ROUTE_SHARD_CHUNKS-2},()=>new Uint8Array()),
+    unicode.subarray(0,split),unicode.subarray(split)];
+  const {env}=createEnv({assets:{async fetch(req){
+    const p=new URL(req.url).pathname;
+    if(p===path)return new Response(new ReadableStream({pull(c){
+      if(part<pieces.length)c.enqueue(pieces[part++]);else c.close();
+    }},{highWaterMark:0}));
+    if(p==="/"+key+"/")return new Response("valid");
+    assert.fail("unexpected asset "+p);
+  }}});
+  const res=await gateway.fetch(new Request("https://flamenode.net/"+key),env);
+  assert.equal(res.status,200);
+  assert.equal(await res.text(),"valid");
+  assert.equal(part,MAX_ROUTE_SHARD_CHUNKS);
+  resetGatewayCaches();
 });
