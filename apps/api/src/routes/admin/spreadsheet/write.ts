@@ -3183,13 +3183,21 @@ export function validateSpreadsheetMemberFkReleaseLookupReceipt(
 ): { eventIdsByVideo: Map<string, string[]> } {
   const fkRowsByIndex: Array<Array<{ value: string | number | null }>> = [];
   const releaseRows: unknown[] = [];
-  // Provider receipt access (including accessors/proxy traps) is not a
-  // domain decision. Never let it forge a preview, FK or constraint error.
+  // Capture the receipt once. An own accessor is not provider data, and
+  // a sparse/overridden array iterator must not select a different row set.
   try {
+    const own = (object: object, key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(object, key);
+      if (!descriptor || !Object.hasOwn(descriptor, "value")) {
+        throw new Error("invalid_snapshot");
+      }
+      return descriptor.value;
+    };
     if (!plan || !Array.isArray(plan.fkLookups) ||
         plan.fkLookups.length < 1 ||
         plan.fkLookups.length > SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES ||
-        !Array.isArray(plan.releaseIds) || !result || result.success !== true) {
+        !Array.isArray(plan.releaseIds) || !result || typeof result !== "object" ||
+        Array.isArray(result) || own(result, "success") !== true) {
       throw new Error("invalid_snapshot");
     }
     const fkRowLimit = plan.fkLookups.reduce((total, lookup) => {
@@ -3199,33 +3207,35 @@ export function validateSpreadsheetMemberFkReleaseLookupReceipt(
       }
       return total + lookup.values.length + 1;
     }, 0);
-    const rows = result.results;
+    const rows = own(result, "results");
     const maxRows = fkRowLimit + SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1;
-    if (!Array.isArray(rows) || rows.length > maxRows) throw new Error("invalid_snapshot");
+    if (!Array.isArray(rows)) throw new Error("invalid_snapshot");
+    const count = own(rows, "length");
+    if (typeof count !== "number" || !Number.isSafeInteger(count) ||
+        count < 0 || count > maxRows) throw new Error("invalid_snapshot");
     for (let index = 0; index < plan.fkLookups.length; index++) fkRowsByIndex.push([]);
 
-    for (const row of rows) {
-      if (!row || typeof row !== "object" || Array.isArray(row) ||
-          !Object.hasOwn(row, "kind") || !Object.hasOwn(row, "fkIndex") ||
-          !Object.hasOwn(row, "value") || !Object.hasOwn(row, "videoId") ||
-          !Object.hasOwn(row, "eventId") || !Object.hasOwn(row, "primaryEventId")) {
+    for (let index = 0; index < count; index++) {
+      const row = own(rows, String(index));
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
         throw new Error("invalid_snapshot");
       }
-      const kind = (row as { kind?: unknown }).kind;
-      const fkIndex = (row as { fkIndex?: unknown }).fkIndex;
-      const value = (row as { value?: unknown }).value;
+      const kind = own(row, "kind");
+      const fkIndex = own(row, "fkIndex");
+      const value = own(row, "value");
+      const videoId = own(row, "videoId");
+      const eventId = own(row, "eventId");
+      const primaryEventId = own(row, "primaryEventId");
       if (kind === "fk") {
         if (typeof fkIndex !== "number" || !Number.isSafeInteger(fkIndex) ||
             fkIndex < 0 || fkIndex >= fkRowsByIndex.length ||
-            (row as { videoId: unknown }).videoId !== null ||
-            (row as { eventId: unknown }).eventId !== null ||
-            (row as { primaryEventId: unknown }).primaryEventId !== null) {
+            videoId !== null || eventId !== null || primaryEventId !== null) {
           throw new Error("invalid_snapshot");
         }
         fkRowsByIndex[fkIndex]!.push({ value: value as string | number | null });
       } else if (kind === "release") {
         if (fkIndex !== null || value !== null) throw new Error("invalid_snapshot");
-        releaseRows.push(row);
+        releaseRows.push({ value, videoId, eventId, primaryEventId });
       } else {
         throw new Error("invalid_snapshot");
       }
@@ -3241,7 +3251,6 @@ export function validateSpreadsheetMemberFkReleaseLookupReceipt(
   }
   return validateSpreadsheetMemberReleaseLookupRows(plan.releaseIds, releaseRows);
 }
-
 
 /**
  * Validate the one-read member snapshot/FK/release receipt. FK checks are

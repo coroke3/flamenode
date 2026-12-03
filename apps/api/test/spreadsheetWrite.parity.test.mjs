@@ -2886,6 +2886,60 @@ if (runUnderRootTsx(import.meta.url)) {
     }), /invalid_snapshot/);
   });
 
+  test("MIG-0638 T06: combined FK/release receipt snapshots own data without invoking accessors or iterators", async () => {
+    const { validateSpreadsheetMemberFkReleaseLookupReceipt: validate } = await import("../src/routes/admin/spreadsheet/write.ts");
+    const plan = {
+      fkLookups: [{ statement: "SELECT ?", binds: ["v"], values: ["v"] }],
+      releaseIds: ["v"],
+    };
+    const fk = { kind: "fk", fkIndex: 0, value: "v", videoId: null, eventId: null, primaryEventId: null };
+    const link = { kind: "release", fkIndex: null, value: null, videoId: "v", eventId: "e", primaryEventId: "p" };
+    const good = { success: true, results: [fk, link] };
+    const expected = new Map([["v", ["e", "p"]]]);
+    let calls = 0;
+    const accessor = (object, key) => Object.defineProperty({ ...object }, key, {
+      get() { calls++; return object[key]; },
+    });
+    const inherited = (object, key) => {
+      const copy = { ...object }; delete copy[key];
+      return Object.assign(Object.create({ [key]: object[key] }), copy);
+    };
+    const envelopes = [
+      ...Object.keys(good).flatMap(key => [accessor(good, key), inherited(good, key)]),
+      ...[fk, link].flatMap((row, index) => Object.keys(row).flatMap(key =>
+        [accessor(row, key), inherited(row, key)].map(candidate => ({
+          success: true, results: good.results.map((original, i) => i === index ? candidate : original),
+        })))),
+      { success: true, results: Object.defineProperty([fk, link], "0", {
+        get() { calls++; return fk; },
+      }) },
+      { success: true, results: [fk, , link] },
+      { success: true, results: [new Proxy(fk, {
+        getOwnPropertyDescriptor() { throw Error("PRIVATE_RECEIPT_CANARY"); },
+      }), link] },
+      new Proxy(good, { getOwnPropertyDescriptor() { throw Error("PRIVATE_RECEIPT_CANARY"); } }),
+    ];
+    for (const result of envelopes) assert.throws(() => validate(plan, result), /^Error: invalid_snapshot$/);
+    const overridden = [fk, link];
+    overridden[Symbol.iterator] = function* () { calls++; yield fk; };
+    const valid = [
+      good,
+      Object.assign(Object.create(null), { success: true, results: [
+        Object.assign(Object.create(null), fk), Object.assign(Object.create(null), link),
+      ] }),
+      { success: true, results: overridden },
+    ];
+    for (const result of valid) assert.deepEqual(validate(plan, result).eventIdsByVideo, expected);
+    assert.equal(calls, 0, "provider getters/iterators are never invoked");
+    // Domain error precedence is unchanged for well-formed envelope rows.
+    assert.throws(() => validate(plan, { success: true, results: [
+      link, { ...link, eventId: null },
+    ] }), /foreign_key_violation/);
+    assert.throws(() => validate(plan, { success: true, results: [
+      fk, link, { ...link, eventId: null },
+    ] }), /invalid_snapshot/);
+  });
+
   // #893: characterization only. These expectations deliberately record the
   // CURRENT TARGET costs, including over-budget requests. Do not interpret
   // a green test as compliance with the <=3 pre-read S3 gate.
