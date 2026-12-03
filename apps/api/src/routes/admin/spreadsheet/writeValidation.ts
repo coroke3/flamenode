@@ -1575,7 +1575,7 @@ export function assertSpreadsheetImportQueueTargets(
         typeof target.targetId !== "string" || !target.targetId.trim() ||
         typeof target.reason !== "string" || !target.reason.trim() ||
         target.targetId.includes("\0") || target.reason.includes("\0") ||
-        target.targetId.length > 256 || target.reason.length > 128 ||
+        target.reason.length > 128 ||
         (target.requestedByUserId != null &&
           target.requestedByUserId !== authorizedActorId)) {
       throw new Error("invalid_row");
@@ -1608,6 +1608,11 @@ export async function planSpreadsheetAtomicAuditedImport(
     throw new Error("invalid_row");
   }
   assertSpreadsheetImportQueueTargets(options.queueTargets, options.authorizedActorId);
+  // Retain the narrower standalone planner contract; RH-008 derives
+  // queue targets from validated CURRENT-compatible snapshots instead.
+  if (options.queueTargets.some(target => target.targetId.length > 256)) {
+    throw new Error("invalid_row");
+  }
   const queue = await buildStaticRebuildQueueBatch(db, options.queueTargets.map(
     target => ({ ...target, requestedByUserId: options.authorizedActorId }),
   ));

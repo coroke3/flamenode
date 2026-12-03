@@ -3573,7 +3573,6 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
       { ...wideTargets[0], requestedByUserId: "other" },
       { ...wideTargets[0], targetType: "not_a_target" },
       { ...wideTargets[0], targetId: " " },
-      { ...wideTargets[0], targetId: "x".repeat(257) },
       { ...wideTargets[0], reason: "bad\0reason" },
       { ...wideTargets[0], reason: "x".repeat(129) },
       null,
@@ -3590,6 +3589,19 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
     await assert.rejects(() => buildImportAtomicBatch(
       db, ctx, planned, claims, options("sparse-targets", { queueTargets: sparseWide }),
     ), { message: "invalid_row" });
+    const legacyTarget = { ...target("legacy")[0], targetId: "x".repeat(257) };
+    await assert.rejects(() => planSpreadsheetAtomicAuditedImport(
+      db, ctx, planned, claims, options("standalone-limit", { queueTargets: [legacyTarget] }),
+    ), { message: "invalid_row" });
+    for (const queueTargets of [[legacyTarget], [legacyTarget, ...wideTargets.slice(1)]]) {
+      const legacyBatch = await buildImportAtomicBatch(
+        db, ctx, planned, claims, options("legacy-route", { queueTargets }),
+      );
+      assert.equal(legacyBatch.audits.length, 3);
+      assert.deepEqual(legacyBatch.expectedMutationChanges.slice(0, 3), [1, 1, 1]);
+      assert.equal(legacyBatch.staticRebuildWakeSource, "admin");
+      assert.equal(stats.batches, batchesBeforeForged);
+    }
     const noOp = await buildImportAtomicBatch(
       db, ctx, skipped, skippedClaims, options("nonce-only", { queueTargets: [] }),
     );
