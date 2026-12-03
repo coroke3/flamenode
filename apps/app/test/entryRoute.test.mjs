@@ -545,6 +545,20 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
         guarded.push(React.createElement(Page, { key: `${kind}-${publicOrigin}`, ...pageProps(formPageData(kind)), publicOrigin }));
       }
     }
+    const slotted = formPageData("slotted");
+    const fixed = slotted.eventOptions[0];
+    const unrelated = { ...fixed, id: "unrelated-event" };
+    const malformed = [
+      { eventOptions: [] },
+      { eventOptions: [unrelated] },
+      { eventOptions: [fixed, fixed] },
+      { eventOptions: [fixed, unrelated, unrelated] },
+      { slot: { ...slotted.slot, id: "" } },
+      { event: { ...slotted.event, id: "" }, eventOptions: [{ ...fixed, id: "" }] },
+    ];
+    for (const [i, override] of malformed.entries()) {
+      guarded.push(React.createElement(Slotted, { key: "malformed-fixed-" + i, ...pageProps(formPageData("slotted", override)) }));
+    }
     m = await mountFormPage(React.createElement(React.Fragment, null, ...guarded));
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 650)); });
     assert.equal(m.container.querySelectorAll('[role="alert"]').length, guarded.length);

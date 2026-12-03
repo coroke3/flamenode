@@ -34,6 +34,11 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
     return to.split(/[?#]/, 1)[0] === "/entry" ? <Navigate to={to} replace /> : <ExternalRedirect to={to} />;
   }
   if (data.truncated || data.nextOffset !== null) return <AuthUnavailable />;
+  // The fixed slot event is mandatory in CURRENT. A malformed ready DTO must
+  // never mount the form (including draft storage and submission ports).
+  const optionIds = new Set(data.eventOptions.map(option => option.id));
+  if (!data.slot.id || !data.event.id || optionIds.size !== data.eventOptions.length ||
+      !optionIds.has(data.event.id)) return <AuthUnavailable />;
   let origin: string;
   try {
     const configured = new URL(publicOrigin);

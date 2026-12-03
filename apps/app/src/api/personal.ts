@@ -201,9 +201,14 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const initial = first.data;
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
-      if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
+      // A ready response must belong to the requested slot and include the fixed
+      // event exactly once, even if the first page is already complete.
+      if (!slot || initial.slot.id !== slot || !initial.event.id ||
+          !appendUniqueOptions([], seen, options) || !seen.has(initial.event.id)) {
+        return { status: "unavailable" };
+      }
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
-      const acceptingCount = options.length - Number(options.some(option => option.id === initial.event.id));
+      const acceptingCount = options.length - 1;
       if (initial.nextOffset === null || initial.nextOffset !== acceptingCount || acceptingCount <= 0 ||
           initial.nextOffset > MAX_ENTRY_OFFSET) return { status: "unavailable" };
       const initialContext = entryFormContextKey(initial);
@@ -214,8 +219,8 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > MAX_ENTRY_OFFSET) {
           return { status: "unavailable" };
         }
-        const currentOffset = cursor;
-        const pageResult = await readInitialEntry(
+        const currentOffset: number = cursor;
+        const pageResult: ApiResult<SlottedEntryResponse> | { status: "not_found" } = await readInitialEntry<SlottedEntryResponse>(
           fetchFn,
           url("entry/slotted", {
             slot,
@@ -229,7 +234,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         );
         if (pageResult.status === "not_found") return pageResult;
         if (pageResult.status !== "ok" || pageResult.data.kind !== "ready") return pageResult;
-        const page = pageResult.data;
+        const page: Extract<SlottedEntryResponse, { kind: "ready" }> = pageResult.data;
         if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
             entryFormContextKey(page) !== initialContext || page.activeXName !== initial.activeXName ||
             page.slotPart !== initial.slotPart || JSON.stringify(page.slot) !== JSON.stringify(initial.slot) ||
@@ -277,8 +282,8 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor >= MAX_CURRENT_UNSLOTTED_OPTIONS) {
           return { status: "unavailable" };
         }
-        const currentOffset = cursor;
-        const pageResult = await readInitialEntry(
+        const currentOffset: number = cursor;
+        const pageResult: ApiResult<UnslottedEntryResponse> | { status: "not_found" } = await readInitialEntry<UnslottedEntryResponse>(
           fetchFn,
           // Repeat the original URL, preserving ambiguous and clipped raw queries.
           target + "&" + new URLSearchParams({
@@ -293,7 +298,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         if (pageResult.status !== "ok") {
           return pageResult.status === "not_found" ? { status: "unavailable" } : pageResult;
         }
-        const page = pageResult.data;
+        const page: UnslottedEntryResponse = pageResult.data;
         if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
             entryFormContextKey(page) !== initialContext || page.eventQuery !== initial.eventQuery) {
           return { status: "unavailable" };

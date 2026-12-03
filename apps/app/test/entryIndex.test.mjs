@@ -113,7 +113,7 @@ test("U01 continuation: offset=100 is encoded exactly once and still validates t
   assert.equal(targets[0][1].body, undefined);
 });
 
-// MIG-0716 U01a: these clients only obtain the initial response; paging/authority stays with the later host.
+// MIG-0716 U01b: clients aggregate receipt-bound options; trusted host authority remains separate.
 const initialFormData = () => ({
   user: user({ active_x_user_id: "active_x" }), activeXId: "active_x", submitBlock: null,
   initialProfile: { display_name: "投稿者", icon_url: null, profile_text: "", youtube_channel_url: null, other_social_links: null },
@@ -121,11 +121,13 @@ const initialFormData = () => ({
   eventOptions: [], optionsSnapshotAt: 1_700_000_000, readScope: "a".repeat(64),
   truncated: false, nextOffset: null,
 });
-const slottedRead = () => ({
+const slottedRead = (slotId = "slot_1") => ({
   ...initialFormData(), kind: "ready", activeXName: "投稿者", slotPart: "A",
-  slot: { id: "slot_1", slot_label: "通常枠", display_name: null, has_reservation_group: false,
+  slot: { id: slotId, slot_label: "通常枠", display_name: null, has_reservation_group: false,
     reserved_at_x_id: "active_x", start_time: null, end_time: null, group_size: 1 },
   event: { id: "event_1", title: "イベント" },
+  eventOptions: [{ id: "event_1", title: "イベント", parts_json: null,
+    youtube_description_template: null, required_video_fields_json: null, custom_questions: [], video_form_settings_json: null }],
 });
 const unslottedRead = () => ({ ...initialFormData(), eventQuery: "合成 %_" });
 
@@ -135,7 +137,9 @@ test("MIG-0716 U01a: both initial GETs encode only the named query and preserve 
     ["getUnslottedEntry", "unslotted", "event_q", unslottedRead],
   ]) {
     for (const value of ["", "  枠/100% + ?&offset=900  "]) {
-      const calls = [], payload = fixture(), signal = new AbortController().signal;
+      const calls = [], signal = new AbortController().signal;
+      const payload = method === "getSlottedEntry"
+        ? (value ? fixture(value) : { kind: "redirect", to: "/entry" }) : fixture();
       const api = createPersonalApi(async (target, init) => { calls.push({ target, init }); return respond(200, payload); });
       assert.deepEqual(await api[method](value, signal), { status: "ok", data: payload });
       assert.equal(calls.length, 1, "no session/preload/continuation read");
@@ -169,7 +173,7 @@ test("MIG-0716 U01b: Entry option lists are aggregated only across matching rece
     ["getUnslottedEntry", unslottedRead, "合成 %_", unslottedOption],
   ]) {
     const first = fixture();
-    first.eventOptions = [makeOption("first")];
+    first.eventOptions = [...first.eventOptions, makeOption("first")];
     first.truncated = true;
     first.nextOffset = 1;
     const second = fixture();
@@ -184,7 +188,8 @@ test("MIG-0716 U01b: Entry option lists are aggregated only across matching rece
     });
     const result = await api[method](query, signal);
     assert.equal(result.status, "ok", method);
-    assert.deepEqual(result.data.eventOptions.map(option => option.id), ["first", "second"]);
+    assert.deepEqual(result.data.eventOptions.map(option => option.id),
+      method === "getSlottedEntry" ? ["event_1", "first", "second"] : ["first", "second"]);
     assert.equal(result.data.truncated, false);
     assert.equal(result.data.nextOffset, null);
     assert.equal(calls.length, 2);
@@ -200,6 +205,40 @@ test("MIG-0716 U01b: Entry option lists are aggregated only across matching rece
       assert.equal(continuation.searchParams.get("event_scope"), "current-prefix");
       assert.equal(continuation.searchParams.get("event_q"), query);
     }
+  }
+});
+
+test("MIG-0716 U01b: a ready slotted read requires the requested slot and exactly one fixed event", async () => {
+  const good = slottedRead();
+  const fixed = good.eventOptions[0];
+  const other = { ...fixed, id: "another_event", title: "別イベント" };
+  for (const [slot, data] of [
+    ["slot_1", { ...good, eventOptions: [] }],
+    ["slot_1", { ...good, eventOptions: [other] }],
+    ["slot_1", { ...good, eventOptions: [fixed, fixed] }],
+    ["slot_1", { ...good, eventOptions: [fixed, other, other] }],
+    ["slot_1", { ...good, event: { ...good.event, id: "" }, eventOptions: [{ ...fixed, id: "" }] }],
+    ["different_slot", good],
+    ["", { ...good, slot: { ...good.slot, id: "" } }],
+    ["slot_1", { ...good, eventOptions: [other], truncated: true, nextOffset: 1 }],
+  ]) {
+    let calls = 0;
+    const api = createPersonalApi(async () => { calls++; return respond(200, data); });
+    assert.deepEqual(await api.getSlottedEntry(slot), { status: "unavailable" });
+    assert.equal(calls, 1, "invalid first page must not request a continuation");
+  }
+  assert.deepEqual(await createPersonalApi(async () => respond(200, good)).getSlottedEntry("slot_1"), { status: "ok", data: good });
+  // Page-zero fixed event in CURRENT order, rather than at array index zero.
+  const first = { ...good, eventOptions: [other, fixed], truncated: true, nextOffset: 1 };
+  const last = { ...good, eventOptions: [{ ...other, id: "last" }] };
+  for (const repeatedFixed of [false, true]) {
+    let calls = 0;
+    const second = repeatedFixed ? { ...last, eventOptions: [fixed, ...last.eventOptions] } : last;
+    const api = createPersonalApi(async () => respond(200, ++calls === 1 ? first : second));
+    const result = await api.getSlottedEntry("slot_1");
+    if (repeatedFixed) assert.deepEqual(result, { status: "unavailable" });
+    else assert.deepEqual(result, { status: "ok", data: { ...good, eventOptions: [...first.eventOptions, ...last.eventOptions] } });
+    assert.equal(calls, 2);
   }
 });
 
@@ -226,7 +265,7 @@ test("MIG-0716 U01b: partial, duplicate, drifting or non-advancing Entry pages f
       page => { page.truncated = true; page.nextOffset = null; },
     ]) {
       const first = fixture();
-      first.eventOptions = [makeOption("first")];
+      first.eventOptions = [...first.eventOptions, makeOption("first")];
       first.truncated = true;
       first.nextOffset = 1;
       const second = fixture();
@@ -253,19 +292,20 @@ test("MIG-0716 U01b: only unslotted is capped at 120; slotted retains all candid
     ["getUnslottedEntry", unslottedRead, "query", false],
   ]) {
     const first = fixture();
-    first.eventOptions = Array.from({ length: 100 }, (_, i) => makeOption(String(i), slotted));
+    first.eventOptions = [...first.eventOptions, ...Array.from({ length: 100 }, (_, i) => makeOption(String(i), slotted))];
     first.truncated = true;
     first.nextOffset = 100;
     const second = fixture();
-    const total = slotted ? 130 : 120;
+    const total = slotted ? 129 : 120;
     second.eventOptions = Array.from({ length: total - 100 }, (_, i) => makeOption(String(i + 100), slotted));
     second.truncated = false;
     second.nextOffset = null;
     let calls = 0;
     const result = await createPersonalApi(async () => respond(200, ++calls === 1 ? first : second))[method](query);
     assert.equal(result.status, "ok");
-    assert.equal(result.data.eventOptions.length, total);
-    assert.deepEqual(result.data.eventOptions.map(option => option.id), Array.from({ length: total }, (_, i) => String(i)));
+    assert.equal(result.data.eventOptions.length, total + Number(slotted));
+    assert.deepEqual(result.data.eventOptions.map(option => option.id),
+      [...(slotted ? ["event_1"] : []), ...Array.from({ length: total }, (_, i) => String(i))]);
     assert.equal(result.data.truncated, false);
     assert.equal(result.data.nextOffset, null);
   }
@@ -330,7 +370,7 @@ test("MIG-0716 U01b: redirect remains a data outcome and malformed paging metada
     for (const [truncated, nextOffset] of [[true, 100], [true, null], [false, 100], [false, null]]) {
       const payload = { ...fixture(), truncated, nextOffset };
       const expected = !truncated && nextOffset === null ? { status: "ok", data: payload } : { status: "unavailable" };
-      assert.deepEqual(await createPersonalApi(async () => respond(200, payload))[method]("query"), expected);
+      assert.deepEqual(await createPersonalApi(async () => respond(200, payload))[method](method === "getSlottedEntry" ? "slot_1" : "query"), expected);
     }
   }
   const payload = { ...unslottedRead(), eventQuery: "A".repeat(99) + "\ud83d" };
@@ -370,7 +410,7 @@ test("MIG-0716 U01a: only canonical slotted404 is not_found; unrelated reads and
 
 test("MIG-0716 U01b: initial entry accepts JSON only and never follows an HTTP redirect", async () => {
   for (const [method, fixture] of [["getSlottedEntry", slottedRead], ["getUnslottedEntry", unslottedRead]]) {
-    const valid = fixture();
+    const valid = fixture("id");
     for (const mime of ["application/json", "Application/JSON; charset=UTF-8"]) {
       assert.deepEqual(await createPersonalApi(async () => respond(200, valid, mime))[method]("id"), { status: "ok", data: valid });
     }
@@ -435,14 +475,14 @@ test("MIG-0716 U01b: aborted initial entry cycles cannot publish a late result",
       let calls = 0;
       const client = createPersonalApi(async () => {
         if (++calls === 1) return { ...respond(status, null), json: () => { started(); return body; } };
-        return respond(200, fixture());
+        return respond(200, fixture("id"));
       });
       const pending = client[method]("id", controller.signal);
       await entered;
       controller.abort();
       releaseBody(status === 404 ? { error: "not_found" } : fixture());
       assert.deepEqual(await pending, { status: "unavailable" });
-      assert.deepEqual(await client[method]("id", new AbortController().signal), { status: "ok", data: fixture() });
+      assert.deepEqual(await client[method]("id", new AbortController().signal), { status: "ok", data: fixture("id") });
       assert.equal(calls, 2, "the next independent request is healthy");
     }
   }
