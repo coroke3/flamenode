@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../../env.ts";
-import { loadPublicSnapshot } from "../../lib/publicSnapshot.ts";
+import { loadPublicSnapshot, resolveGuardMode, type SnapshotReadResult } from "../../lib/publicSnapshot.ts";
 import { resolvePublicOperationMode } from "../live/operationMode.ts";
 import {
   checkPublicApiRateLimit,
@@ -144,6 +144,21 @@ async function loadSearchVideos(
     guardModeRaw,
   });
 
+  // Each successful enforce-mode read carries its own manifest ETag. Do
+  // not assemble postings from different visibility epochs (including rows
+  // admitted before a fence appeared). This is not a final commit-point HEAD;
+  // changes after the last admission still need the separate cutover fence.
+  const enforce = resolveGuardMode(guardModeRaw) === "enforce";
+  let admittedEpoch: string | undefined;
+  const acceptsEpoch = (snapshot: SnapshotReadResult): boolean => {
+    if (!enforce || snapshot.kind !== "ok") return true;
+    const etag = snapshot.manifestEtag;
+    if (typeof etag !== "string" || !etag.trim()) return false;
+    if (admittedEpoch === undefined) admittedEpoch = etag;
+    return etag === admittedEpoch;
+  };
+  if (!acceptsEpoch(manifestSnapshot)) return null;
+
   const manifest =
     manifestSnapshot.kind === "ok" && manifestSnapshot.data
       ? normalizeStaticVideoSearchPostingManifest(manifestSnapshot.data)
@@ -172,6 +187,7 @@ async function loadSearchVideos(
           targetType: "search_index",
           guardModeRaw,
         });
+        if (!acceptsEpoch(dirSnapshot)) return null;
         const normalizedDir =
           dirSnapshot.kind === "ok" && dirSnapshot.data
             ? normalizeStaticVideoSearchPostingDirectory(dirSnapshot.data)
@@ -212,6 +228,7 @@ async function loadSearchVideos(
             targetType: "search_index",
             guardModeRaw,
           });
+          if (!acceptsEpoch(pageSnapshot)) return null;
           const postingPage =
             pageSnapshot.kind === "ok" && pageSnapshot.data
               ? normalizeStaticVideoSearchPostingPage(pageSnapshot.data)
@@ -258,6 +275,10 @@ async function loadSearchVideos(
     guardModeRaw,
   });
   if (liteSnapshot.kind !== "ok" || !liteSnapshot.data) return null;
+  // The lite fallback never reuses partial postings. Its independent epoch
+  // may differ, but enforce still requires a positive admission receipt.
+  admittedEpoch = undefined;
+  if (!acceptsEpoch(liteSnapshot)) return null;
   const payload = normalizeStaticSearchIndexPayload(liteSnapshot.data as any);
   if (!payload) return null;
   const poolSize = Array.isArray(payload.videos) ? payload.videos.length : 0;

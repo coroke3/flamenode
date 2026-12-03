@@ -25,7 +25,7 @@ if (runUnderRootTsx(import.meta.url)) {
   const manifestKey = staticVideoSearchPostingManifestObjectKey("current");
   const liteKey = "search-index-lite.json";
 
-  function harness(t, mode = "off") {
+  function harness(t, mode = "off", beforeRead = async () => {}) {
     clearPublicApiRateLimitForTests();
     resetOperationModeCachesForTests();
     const sqlite = createSqlite();
@@ -36,6 +36,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const bucket = {
       async get(key) {
         reads.push(key);
+        await beforeRead(key, storage);
         return storage.get(key);
       },
       async head(key) {
@@ -677,6 +678,87 @@ if (runUnderRootTsx(import.meta.url)) {
         }
       }
     }
+  });
+
+
+
+  test("MIG-0627 U02d T22: posting search refuses mixed visibility epochs without adding R2 or D1 reads", async (t) => {
+    const { staticSearchPostingBucket } = await import("@flamenode/server-core/publicData/searchPostingsCore");
+    const gram="to",bucketId=staticSearchPostingBucket(gram);
+    const dirKey=staticVideoSearchPostingDirectoryObjectKey(generation,bucketId);
+    const pages=[1,2].map(n=>staticVideoSearchPostingPageObjectKey(generation,bucketId,n));
+    const visKey="visibility/blocked-entities.v1.json";
+    const original={schema_version:1,revision:1,generated_at:1700000000,entities:[]};
+    const revoked={...original,revision:2,entities:[{entity_type:"video",entity_id:source[0].id,
+      fence_token:"fixture-fence",blocked_at:1700000000}]};
+    const seed=async h=>{
+      await h.storage.put(visKey,original,{httpMetadata:{etag:'"epoch-1"'}});
+      await h.storage.put(manifestKey,{schema_version:1,generation:"videos-"+generation,
+        generated_at:1700000000,total:2,bucket_count:16,backend:"postings-v1",buckets:[bucketId]});
+      await h.storage.put(dirKey,{schema_version:1,generation:"videos-"+generation,
+        bucket:bucketId,grams:{[gram]:{pages:[1,2],total:2}}});
+      for(let i=0;i<2;i++)await h.storage.put(pages[i],{
+        schema_version:1,generation:"videos-"+generation,bucket:bucketId,page:i+1,
+        records:[{gram,part:i,total:2,items:[source[i]]}],
+      });
+      await seedLite(h.storage);
+    };
+    const fullReads=[manifestKey,dirKey,...pages].flatMap(key=>[visKey,key]);
+    const stable=harness(t,"enforce");
+    await seed(stable);
+    const good=await stable.query(gram);
+    assert.equal(good.response.status,200);
+    assert.deepEqual(good.payload.items.map(row=>row.id),source.map(row=>row.id));
+    assert.deepEqual(stable.reads,fullReads);
+    const tag=good.response.headers.get("ETag");
+    assert.ok(tag);
+    stable.reads.length=0;
+    const good304=await stable.query(gram,{},{"If-None-Match":tag});
+    assert.equal(good304.response.status,304);
+    assert.deepEqual(stable.reads,fullReads);
+    assertNoD1(stable);
+    for(const mode of ["enforce"," ENFORCE "]){
+      for(const changeAt of [2,3,4]){
+        for(const conditional of [null,tag,"*"]){
+          let observations=0;
+          const h=harness(t,mode,async(key,storage)=>{
+            if(key===visKey && ++observations===changeAt){
+              // The two epochs are both valid. Only the first page's old
+              // video is revoked; later pages still have their expected count.
+              await storage.put(visKey,revoked,{httpMetadata:{etag:'"epoch-2"'}});
+            }
+          });
+          await seed(h);
+          const result=await h.query(gram,{},conditional===null?{}:{"If-None-Match":conditional});
+          assertIdentityUnavailable(result);
+          assert.deepEqual(h.reads,fullReads.slice(0,changeAt*2));
+          assert.equal(h.reads.includes(liteKey),false,"epoch conflict is not a missing posting");
+          assertNoD1(h);
+        }
+      }
+    }
+    for(const mode of ["off","observe"]){
+      let observations=0;
+      const h=harness(t,mode,async(key,storage)=>{
+        if(key===visKey && ++observations===4)await storage.put(visKey,revoked,{httpMetadata:{etag:'"epoch-2"'}});
+      });
+      await seed(h);
+      const result=await h.query(gram);
+      assert.equal(result.response.status,200);
+      assert.deepEqual(result.payload.items.map(row=>row.id),source.map(row=>row.id));
+      assert.deepEqual(h.reads,mode==="off"?[manifestKey,dirKey,...pages]:fullReads);
+      assertNoD1(h);
+    }
+    // A normal missing page discards the partial posting result and uses the
+    // independently admitted lite path; the new fence does not disable that.
+    const missing=harness(t,"enforce");
+    await seed(missing);
+    missing.storage.setRaw(pages[1],{data:"{broken"});
+    const fallback=await missing.query(gram);
+    assert.equal(fallback.response.status,200);
+    assert.deepEqual(fallback.payload.items.map(row=>row.id),["lite-only-tokyo"]);
+    assert.deepEqual(missing.reads,[...fullReads,visKey,liteKey]);
+    assertNoD1(missing);
   });
 
 }
