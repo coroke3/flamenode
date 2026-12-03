@@ -223,6 +223,55 @@ test("MIG-0722 U02a: filter nav, counts, encoded URLs, CURRENT cap description a
   assert.doesNotMatch(noSlots, /最大500件まで表示しています/);
 });
 
+
+test("MIG-0722 U02a: event shell restores CURRENT tabs, pending count, accent and admin navigation from the read receipt", () => {
+  for (const isAdmin of [false,true]) for (const pendingCount of [0,4]) {
+    for (const accent_color of [null,"#AbC"," #123456 ","url(https://example.invalid)"]) {
+      for (const status of ["all","available","reserved","submitted"]) {
+        const current = data({isAdmin,pendingCount,statusFilter:status,event:{...data().event,accent_color}});
+        const base="/manage/events/ev%20id";
+        const location=base+"/slots"+(status==="all"?"":"?status="+status);
+        const html=renderToStaticMarkup(React.createElement(MemoryRouter,{initialEntries:[location]},
+          React.createElement(EventSlotsView,{eventId:"ev id",status,data:current})));
+        const dom=new JSDOM(html);
+        try {
+          const doc=dom.window.document;
+          const shell=doc.querySelector(".manage-event-page-shell");
+          assert.ok(shell);
+          assert.equal(shell.querySelector(".fn-console-title")?.textContent,current.event.title);
+          assert.equal(shell.querySelector(".fn-console-lead")?.textContent,"枠管理 — 全3件中、最大500件を表示");
+          assert.equal(shell.querySelector(".fn-console-back a")?.getAttribute("href"),base);
+          assert.equal(shell.querySelector(".fn-console-back a")?.textContent.trim(),"イベント概要へ");
+          const primary=shell.querySelector('nav[aria-label="イベント運営メニュー"]');
+          const sub=shell.querySelector('nav[aria-label="参加者・作品"]');
+          assert.ok(primary&&sub);
+          assert.equal(primary.querySelector('[aria-current="page"]')?.textContent,"参加者・作品");
+          assert.equal(sub.querySelector('[aria-current="page"]')?.textContent,"枠管理");
+          assert.equal(sub.querySelector('[aria-current="page"]')?.getAttribute("href"),base+"/slots");
+          assert.deepEqual([...sub.querySelectorAll("a")].map(a=>a.getAttribute("href")),
+            [base+"/videos?status=all",base+"/slots",base+"/audience"]);
+          assert.equal(primary.querySelector(".fn-console-event-tab-count")?.textContent??null,
+            pendingCount>0?String(pendingCount):null);
+          assert.equal(shell.querySelectorAll(".fn-console-event-more").length,isAdmin?2:1);
+          const hrefs=[...shell.querySelectorAll(".fn-console-event-more a")].map(a=>a.getAttribute("href"));
+          assert.deepEqual(hrefs,[
+            "/manage/notifications?event=ev%20id","/event/ev%20id",
+            ...(isAdmin?["/admin/videos?event=ev%20id&status=pending","/admin/audit?table=events&record=ev%20id",
+              "/admin/notifications?event=ev%20id","/admin/videos?event=ev%20id"]:[]),
+          ]);
+          assert.equal(shell.style.getPropertyValue("--manage-event-accent"),
+            accent_color==="#AbC"?"#AbC":accent_color===" #123456 "?"#123456":"");
+          assert.equal(shell.querySelector(".manage-active-x-notice"),null);
+          assert.equal(shell.querySelector('.manage-slot-stat[aria-current="page"]')?.getAttribute("href"),location);
+          assert.equal(shell.querySelectorAll(".manage-slot-stat-value").length,4);
+          assert.equal(shell.querySelector('section[aria-label="枠を追加・一括編集"]'),null);
+          assert.equal(shell.querySelector("table")!==null,true);
+        } finally {dom.window.close();}
+      }
+    }
+  }
+});
+
 test("MIG-0722 U02b-6: EventSlotsView composes injected forms and actions only with complete callbacks", () => {
   let invoked = 0;
   const writeActions = {
@@ -248,6 +297,10 @@ test("MIG-0722 U02b-6: EventSlotsView composes injected forms and actions only w
     eventId: "ev id", status: "all", data: current, writeActions,
   }));
   assert.match(injected, /枠を追加・一括編集/);
+  const injectedDom = new JSDOM(injected);
+  try {
+    assert.ok(injectedDom.window.document.querySelector('.manage-section > section[aria-label="枠を追加・一括編集"]'));
+  } finally { injectedDom.window.close(); }
   assert.match(injected, /一括生成/);
   assert.match(injected, /空き枠を全削除/);
   assert.match(injected, /すべて選択/);
@@ -675,6 +728,7 @@ test("MIG-0722 U02b-8: permission-loss refetch hides previous private slots and 
       await React.act(async () => { await new Promise(resolve => setImmediate(resolve)); });
     }
     assert.match(dom.window.document.body.textContent, /User <name>/);
+    assert.ok(dom.window.document.querySelector(".manage-event-page-shell"));
     const findButton = label => [...dom.window.document.querySelectorAll("button")]
       .find(button => button.textContent.trim() === label);
     await React.act(async () => findButton("削除").click());
@@ -684,9 +738,11 @@ test("MIG-0722 U02b-8: permission-loss refetch hides previous private slots and 
     assert.equal(typeof replyRevoked, "function", "revoked request must be held in flight");
     assert.match(dom.window.document.body.textContent, /枠を読み込み中/);
     assert.doesNotMatch(dom.window.document.body.textContent, /User <name>|枠を追加・一括編集/);
+    assert.equal(dom.window.document.querySelector(".manage-event-page-shell"),null);
     await React.act(async () => replyRevoked(new Response(null, { status: 403 })));
     assert.match(dom.window.document.body.textContent, /権限がありません/);
     assert.doesNotMatch(dom.window.document.body.textContent, /User <name>|すべて選択|一括生成/);
+    assert.equal(dom.window.document.querySelector(".manage-event-page-shell"),null);
   });
 });
 

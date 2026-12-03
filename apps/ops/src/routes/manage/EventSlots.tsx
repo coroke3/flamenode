@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { EmptyState } from "../../components/shared/EmptyState.js";
+import { ManageEventPageShell, manageEventAccentStyle } from "../../components/manage/ManageEventPageShell.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { listSlots, normalizeSlotFilter, type ManageSlotsList } from "../../api/manageSlots.js";
 import { SlotList, type SlotListOperation, type SlotListActionResult } from "./SlotList.js";
@@ -119,12 +120,12 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
   // still requires independent server-side authorization and audit.
   const selected = normalizeSlotFilter(status);
   const url = "/manage/events/" + encodeURIComponent(eventId);
-  return <div className="fn-public-container fn-page">
-    <header className="fn-page-head">
-      <h1 className="fn-display fn-page-title">{data.event.title} — 枠管理</h1>
-      <p>{`枠管理 — 全${data.total}件中、最大500件を表示`}</p>
-      <Link to={url}>イベント概要へ</Link>
-    </header>
+  // CURRENT's event shell is already ported by MIG-0720. Use the admitted
+  // first-page metadata rather than another request or a caller role guess.
+  return <ManageEventPageShell eventId={eventId} title={data.event.title}
+    description={`枠管理 — 全${data.total}件中、最大500件を表示`}
+    backHref={url} backLabel="イベント概要へ" isAdmin={data.isAdmin}
+    pendingCount={data.pendingCount} accentStyle={manageEventAccentStyle(data.event.accent_color)}>
     <nav aria-label="枠の状態" className="manage-slot-stats">
       {FILTERS.map(([filter, label]) => (
         <Link key={filter} to={filter === "all" ? url + "/slots"
@@ -135,9 +136,11 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
         </Link>
       ))}
     </nav>
-    {preparedWrites && <SlotBatchForm eventId={eventId} totalSlots={data.total}
-      onGenerate={preparedWrites.onGenerate} onClearAvailable={preparedWrites.onClearAvailable}
-      onChanged={onChanged} writeBlocked={writeBlocked} canStartWrite={canStartWrite} />}
+    {preparedWrites && <section className="manage-section">
+      <SlotBatchForm eventId={eventId} totalSlots={data.total}
+        onGenerate={preparedWrites.onGenerate} onClearAvailable={preparedWrites.onClearAvailable}
+        onChanged={onChanged} writeBlocked={writeBlocked} canStartWrite={canStartWrite} />
+    </section>}
     <section className="manage-section" aria-label="枠一覧">
       <h2 className="fn-console-eyebrow">{`枠一覧 (${data.slots.length})`}</h2>
       {data.total === 0 ? <EmptyState tone="warning" title="枠はまだありません"
@@ -149,7 +152,7 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
           writeBlocked={writeBlocked} canStartWrite={canStartWrite}
           canManageSubmittedSlots={Boolean(preparedWrites?.canManageSubmittedSlots)} />}
     </section>
-  </div>;
+  </ManageEventPageShell>;
 }
 
 type ReadContext = {
