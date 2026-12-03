@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MAX_OBJECT_BYTES } from "./publicDataLoader.ts";
-import { snapshotAccessFromEnv } from "./snapshotEnv.ts";
+import { MAX_MANIFEST_BYTES, snapshotAccessFromEnv } from "./snapshotEnv.ts";
 
 function fixture(run) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-snapshot-root-"));
@@ -119,5 +119,74 @@ test("snapshot adapter bounds actual file reads and never admits a truncated ove
     } finally {
       grow.mock.restore();
     }
+  });
+});
+
+test("snapshot manifest rejects invalid UTF-8, nonregular input and oversize receipts", async t => {
+  await fixture(async ({ temp, root, access }) => {
+    const manifestFile = path.join(temp, "manifest.json");
+    const env = {
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    };
+    const expected = { ...access.options.manifest, allowedKeys: ["snapshot/video/public.json"] };
+    const json = Buffer.from(JSON.stringify(expected));
+    const writePadded = size => {
+      fs.writeFileSync(manifestFile, json);
+      fs.appendFileSync(manifestFile, Buffer.alloc(size - json.length, 0x20));
+    };
+    // The manifest has a separate limit from one envelope, with an inclusive boundary.
+    for (const size of [json.length, MAX_OBJECT_BYTES + 1, MAX_MANIFEST_BYTES]) {
+      writePadded(size);
+      assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, expected);
+    }
+    fs.appendFileSync(manifestFile, " ");
+    const read = fs.readSync;
+    let consumed = 0;
+    const spy = t.mock.method(fs, "readSync", (...args) => {
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      assert.throws(() => snapshotAccessFromEnv(env), /manifest exceeds build size limit/);
+      assert.equal(consumed, 0, "known oversized files are not read");
+    } finally { spy.mock.restore(); }
+    for (const bad of [
+      Buffer.concat([Buffer.from('{"generation":"'), Buffer.from([0xff]), Buffer.from('"}')]),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), json]),
+      Buffer.from('{"private":"DO-NOT-LOG"'),
+      Buffer.alloc(0),
+    ]) {
+      fs.writeFileSync(manifestFile, bad);
+      assert.throws(() => snapshotAccessFromEnv(env), {
+        message: "Snapshot manifest is not valid JSON/UTF-8",
+      });
+    }
+    assert.throws(() => snapshotAccessFromEnv({ ...env, FLAMENODE_SNAPSHOT_MANIFEST_FILE: root }),
+      /manifest is not a regular file/);
+    // Grow a small file after descriptor fstat, before the first read. The
+    // size hint cannot authorize a truncated JSON prefix or unbounded read.
+    fs.writeFileSync(manifestFile, json);
+    consumed = 0;
+    let grown = false;
+    const grow = t.mock.method(fs, "readSync", (...args) => {
+      if (!grown) {
+        grown = true;
+        fs.truncateSync(manifestFile, MAX_MANIFEST_BYTES + 65536);
+      }
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      assert.throws(() => snapshotAccessFromEnv(env), /manifest exceeds build size limit/);
+      assert.equal(consumed, MAX_MANIFEST_BYTES + 1);
+    } finally { grow.mock.restore(); }
+    fs.writeFileSync(manifestFile, json);
+    assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, expected);
+    // The separate configured manifest can still be outside the object root.
+    assert.equal(new TextDecoder().decode(await snapshotAccessFromEnv(env).source.read("snapshot/video/public.json")), '{"ok":true}');
   });
 });
