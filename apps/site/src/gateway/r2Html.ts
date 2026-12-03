@@ -143,21 +143,27 @@ export async function loadR2PrebuiltHtml(
       !/^text\/html(?:\s*;|$)/i.test(contentType)) {
     return rejectCorruptObject();
   }
+  // Construct the response before admitting a stale-generation rebuild.
+  // Invalid header values or an unusable GET stream can throw synchronously;
+  // these are corrupt artifacts, not an uncaught gateway error. The corrupt
+  // rebuild must not be suppressed by a previously admitted stale marker.
+  let response: Response;
+  try {
+    response = new Response(method === "HEAD" ? null : object.body, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": "public, max-age=0, must-revalidate",
+      },
+    });
+  } catch {
+    return rejectCorruptObject();
+  }
   // An older generation is still this page: serve it and ask for one (deduplicated) rebuild.
   const rebuild = meta.generation !== decision.generation
     ? requestRebuild(queue, decision, "stale_generation", now)
     : undefined;
   // HEAD sends no body; release the R2 stream instead of leaving it open.
   if (method === "HEAD") cancelUnusedBody();
-  return {
-    action: "serve",
-    rebuild,
-    response: new Response(method === "HEAD" ? null : object.body, {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": "public, max-age=0, must-revalidate",
-      },
-    }),
-  };
+  return { action: "serve", rebuild, response };
 }

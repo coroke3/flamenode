@@ -1314,3 +1314,70 @@ test("MIG-0411 follow-up: bounded-map eviction and same-time marker reuse preser
   }
 });
 
+
+
+test("MIG-0411: response construction failures use the corrupt HTML rebuild path", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+    canonicalPath: "/event/spring-fest-2026",
+  };
+  for (const generation of [GENERATION, "previous"]) {
+    for (const method of ["GET", "HEAD"]) {
+      for (const contentType of ["text/html; charset=utf-8\r\nX-Invalid: 1", "text/html; x=\u0000", "text/html; \u0100"]) {
+        resetRebuildMemory();
+        let cancels = 0, gets = 0;
+        const sends = [];
+        const result = await loadR2PrebuiltHtml({ get: async () => {
+          gets++;
+          return {
+            body: new ReadableStream({ cancel() { cancels++; } }), size: 18,
+            httpMetadata: { contentType }, customMetadata: { ...EVENT_META, generation },
+          };
+        } }, decision, method, { send: async message => { sends.push(message); } }, 1000);
+        assert.equal(result.action, "unavailable");
+        assert.equal(result.reason, "corrupt_data");
+        await result.rebuild;
+        assert.equal(cancels, 1);
+        assert.equal(gets, 1);
+        assert.deepEqual(sends.map(message => message.reason), ["corrupt_data"]);
+      }
+    }
+    for (const unusable of ["locked", "disturbed"]) {
+      resetRebuildMemory();
+      const body = new Response("<html>r2</html>").body;
+      const reader = body.getReader();
+      if (unusable === "disturbed") {
+        await reader.read();
+        reader.releaseLock();
+      }
+      const sends = [];
+      try {
+        const result = await loadR2PrebuiltHtml({ get: async () => ({
+          body, size: 15, httpMetadata: { contentType: "text/html" },
+          customMetadata: { ...EVENT_META, generation },
+        }) }, decision, "GET", { send: async message => { sends.push(message); } }, 1000);
+        assert.equal(result.action, "unavailable");
+        assert.equal(result.reason, "corrupt_data");
+        await result.rebuild;
+        assert.deepEqual(sends.map(message => message.reason), ["corrupt_data"]);
+      } finally {
+        if (unusable === "locked") reader.releaseLock();
+      }
+    }
+  }
+  for (const method of ["GET", "HEAD"]) {
+    const { env, calls } = createEnv({ queue: true, r2: async () => ({
+      body: new Response("<html>r2</html>").body, size: 15,
+      httpMetadata: { contentType: "text/html; x=\u0000" },
+      customMetadata: { ...EVENT_META, generation: "previous" },
+    }) });
+    const result = await get("/event/spring-fest-2026", env, { method });
+    assert.equal(result.status, 503);
+    assert.equal(result.headers.get("cache-control"), "no-store, private");
+    assert.deepEqual(calls.r2, ["event/spring-fest-2026/index.html"]);
+    assert.deepEqual(calls.rebuild.map(message => message.reason), ["corrupt_data"]);
+    if (method === "HEAD") assert.equal(await result.text(), "");
+  }
+  resetRebuildMemory();
+});
