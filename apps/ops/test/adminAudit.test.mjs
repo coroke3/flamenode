@@ -2146,6 +2146,101 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
 });
 
 
+test("MIG-0733 U04: detail loading and payload retirement preserve unresolved operation locks", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","HTMLTextAreaElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root,target;
+  try {
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const setValue=(field,prototype,value)=>{
+      assert.ok(field);
+      field.attachEvent ??= ()=>{};field.detachEvent ??= ()=>{};
+      field.focus();
+      Object.getOwnPropertyDescriptor(prototype,"value").set.call(field,value);
+      field.dispatchEvent(new dom.window.InputEvent("input",{bubbles:true,inputType:"insertText",data:value}));
+      field.dispatchEvent(new dom.window.Event("change",{bubbles:true}));
+      field.dispatchEvent(new dom.window.KeyboardEvent("keyup",{bubbles:true,key:"a"}));
+      field.blur();
+    };
+    for(const transition of ["loading","forbidden","disabled","payload","payload-error"]) {
+      for(const kind of ["dry","restore"]) {
+        for(const settle of ["resolve","reject"]) {
+          const label=transition+"/"+kind+"/"+settle;
+          target=document.createElement("div");document.body.append(target);root=createRoot(target);
+          const calls=[],pending=[],reads=[];
+          let deferPayload=false;
+          const request=(op,args)=>{calls.push([op,...args]);return new Promise((resolve,reject)=>pending.push({resolve,reject}));};
+          const api={
+            payload:async(id,field,signal,expected)=>{
+              assert.equal(field,"before");assert.equal(expected,2);
+              if(!deferPayload)return {status:"ok",data:"{}"};
+              return new Promise(resolve=>reads.push({id,signal,resolve}));
+            },
+            dryRun:(...args)=>request("dry",args),restore:(...args)=>request("restore",args),
+          };
+          const first={...detailFixture,payload:{before:null,after:null,inverse:null}};
+          const refreshed={...first,payload:{before:2,after:null,inverse:null}};
+          const ok=data=>({status:"ok",data});
+          const render=(id,state,allowRestore=true)=>React.act(async()=>root.render(
+            React.createElement(AuditDetailContent,{id,state,api,allowRestore})));
+          const forms=()=>target.querySelector('section[aria-label="リストア"]').querySelectorAll("form");
+          const fill=async(reason)=>React.act(async()=>{
+            setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,reason);
+            setValue(target.querySelector('input:not([type="checkbox"])'),dom.window.HTMLInputElement.prototype,"RESTORE aud-1");
+          });
+          const submit=form=>form.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+          await render("aud-1",ok(first));await fill("original");
+          const active=forms()[kind==="dry"?0:1];assert.equal(active.querySelector("button").disabled,false,label);
+          await React.act(async()=>submit(active));assert.equal(calls.length,1,label);
+          if(transition==="loading" || transition==="forbidden"){
+            await render("aud-2",{status:transition});
+          }else if(transition==="disabled"){
+            await render("aud-1",ok(first),false);
+          }else{
+            deferPayload=true;
+            await render("aud-1",ok(refreshed));
+            assert.equal(reads.length,1,label);
+            if(transition==="payload-error")await React.act(async()=>reads[0].resolve({status:"unavailable"}));
+          }
+          assert.equal(target.querySelector('section[aria-label="リストア"]'),null,label);
+          if(transition==="payload"){
+            await React.act(async()=>reads[0].resolve({status:"ok",data:"{}"}));
+          }else{
+            deferPayload=false;
+            await render("aud-1",ok(first));
+          }
+          assert.equal(target.querySelector("textarea").value,"",label);
+          assert.equal(target.querySelector('input:not([type="checkbox"])').value,"",label);
+          await fill("fresh");
+          assert.equal(forms()[1].querySelector("button").disabled,true,label);
+          await React.act(async()=>{submit(forms()[1]);submit(forms()[1]);});
+          assert.equal(calls.length,1,label+" no second mutation while original unresolved");
+          await React.act(async()=>{
+            if(settle==="reject")pending[0].reject(new Error("OLD_FAILURE_CANARY"));
+            else pending[0].resolve({status:"ok",data:{ok:true,restore_run_id:"OLD_RESTORE_CANARY",message:"OLD_DRY_CANARY"}});
+          });
+          assert.doesNotMatch(target.textContent,/OLD_RESTORE_CANARY|OLD_DRY_CANARY|リストアに失敗しました|競合チェックに失敗しました|ドライラン成功|リストア完了/,label);
+          assert.equal(calls.length,1,label+" no automatic replay");
+          assert.equal(forms()[1].querySelector("button").disabled,false,label);
+          await React.act(async()=>{submit(forms()[1]);submit(forms()[1]);});
+          assert.deepEqual(calls[1],["restore","aud-1","fresh","RESTORE aud-1",false],label);
+          assert.equal(calls.length,2,label);
+          await React.act(async()=>pending[1].resolve({status:"ok",data:{ok:true,restore_run_id:"NEW_RUN"}}));
+          assert.match(target.textContent,/NEW_RUN/,label);
+          await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
+        }
+      }
+    }
+  } finally {
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
+
 test("MIG-0733 U03: repeated settings form submits do not duplicate an in-flight save", async () => {
   const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/settings"});
   const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));

@@ -7,12 +7,22 @@ type Submission = {ok:boolean;message?:string;restore_run_id?:string;diff?:{
 type AuditRestoreFormProps = {
   auditId:string;restoreStatus:string;unavailableMessage?:string|null;reasonCode?:string|null;api:AuditAuditApi;
 };
-type AuditRestoreActivity = {
+export type AuditRestoreActivity = {
   dryBusy:boolean;restoreBusy:boolean;
   setDryBusy:(value:boolean)=>void;setRestoreBusy:(value:boolean)=>void;
   dryInFlight:{current:boolean};restoreInFlight:{current:boolean};
 };
-export function AuditRestoreForm(props:AuditRestoreFormProps):React.ReactElement {
+// Keep only operation-lifecycle state in a stable parent. Form contents and
+// results remain in the keyed child; the caller may retire that child without
+// releasing an unresolved request.
+export function useAuditRestoreActivity():AuditRestoreActivity {
+  const [dryBusy,setDryBusy]=React.useState(false);
+  const [restoreBusy,setRestoreBusy]=React.useState(false);
+  const dryInFlight=React.useRef(false);
+  const restoreInFlight=React.useRef(false);
+  return {dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight};
+}
+export function AuditRestoreForm(props:AuditRestoreFormProps & {activity?:AuditRestoreActivity}):React.ReactElement {
   const {auditId,restoreStatus,api}=props;
   const [scope,setScope]=React.useState(()=>({auditId,restoreStatus,api,epoch:0}));
   // Reset the keyed child before it can commit a different authority/row.
@@ -22,13 +32,10 @@ export function AuditRestoreForm(props:AuditRestoreFormProps):React.ReactElement
     epoch+=1;
     setScope({auditId,restoreStatus,api,epoch});
   }
-  // Keep pending-operation locks across a scope change. Retiring the result
-  // UI does not cancel a mutation or authorize replay while it is unresolved.
-  const [dryBusy,setDryBusy]=React.useState(false);
-  const [restoreBusy,setRestoreBusy]=React.useState(false);
-  const dryInFlight=React.useRef(false);
-  const restoreInFlight=React.useRef(false);
-  const activity={dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight};
+  // Standalone callers retain their previous lifetime. The real detail screen
+  // supplies a coordinator mounted above its conditional body/payload branches.
+  const localActivity=useAuditRestoreActivity();
+  const activity=props.activity??localActivity;
   return <AuditRestoreFormScoped key={epoch} {...props} activity={activity}/>;
 }
 function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reasonCode,api,activity}:

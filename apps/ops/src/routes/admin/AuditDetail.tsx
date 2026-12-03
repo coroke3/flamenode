@@ -4,7 +4,7 @@ import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
-import { AuditRestoreForm } from "./AuditRestoreForm.js";
+import { AuditRestoreForm, useAuditRestoreActivity, type AuditRestoreActivity } from "./AuditRestoreForm.js";
 import { AuditDetailLink } from "./AuditTargetLink.js";
 import { auditHistoryHref, auditPathSegment } from "../../lib/auditListQuery.js";
 import { AuditDiffGrid, parseAuditChanges } from "./AuditDiffGrid.js";
@@ -86,6 +86,10 @@ export function AuditDetail({id,fetchFn=fetch,allowRestore=false}:{id:string;fet
 export function AuditDetailContent({id,state,api,allowRestore=false}:{
   id:string;state:OpsDataState<AdminAuditDetailResponse>;api:AuditAuditApi;allowRestore?:boolean;
 }):React.ReactElement {
+  // This parent survives detail loading/error, payload refresh and the
+  // allowRestore gate. A full route unmount still requires backend CAS and
+  // lost-acknowledgement handling; never use global cross-account state.
+  const restoreActivity=useAuditRestoreActivity();
   return <section className="fn-public-container fn-page" aria-label="監査ログ詳細">
     <p><a href="/admin/audit">監査ログ一覧へ</a></p>
     {state.status==="loading"?<p role="status">読み込み中...</p>
@@ -93,11 +97,11 @@ export function AuditDetailContent({id,state,api,allowRestore=false}:{
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">閲覧権限がありません。</p>
       :state.status!=="ok"?<p role="alert">監査ログの詳細を取得できません。</p>
-      :<AuditDetailBody id={id} detail={state.data} api={api} allowRestore={allowRestore}/>}
+      :<AuditDetailBody id={id} detail={state.data} api={api} allowRestore={allowRestore} restoreActivity={restoreActivity}/>}
   </section>;
 }
-function AuditDetailBody({id,detail,api,allowRestore}:{
-  id:string;detail:AdminAuditDetailResponse;api:AuditAuditApi;allowRestore:boolean;
+function AuditDetailBody({id,detail,api,allowRestore,restoreActivity}:{
+  id:string;detail:AdminAuditDetailResponse;api:AuditAuditApi;allowRestore:boolean;restoreActivity:AuditRestoreActivity;
 }):React.ReactElement {
   const row=detail.row;
   const [receipt,setReceipt]=React.useState<AuditPayloadReceipt|null>(null);
@@ -190,7 +194,7 @@ function AuditDetailBody({id,detail,api,allowRestore}:{
       : row.restore_status!=="restorable" || payload.status==="ok"
         ? <AuditRestoreForm auditId={row.id} restoreStatus={row.restore_status}
             unavailableMessage={row.restore_unavailable_message}
-            reasonCode={row.restore_unavailable_reason_code} api={api}/>
+            reasonCode={row.restore_unavailable_reason_code} api={api} activity={restoreActivity}/>
         : <p role="status">変更履歴の読込完了後にリストア操作が利用できます。</p>}
   </>;
 }
