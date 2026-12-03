@@ -407,3 +407,78 @@ test("MIG-0603: status/case decoders release acquired reader and preserve exact 
     assert.equal(broken.body.locked,false);
   }
 });
+
+test("MIG-0603: status/case decoders dispose rejected bodies and require native byte chunks", async () => {
+  const large = {ok:false,status:413,message:"リクエストが大きすぎます。"};
+  const invalid = {ok:false,status:400,message:"入力が不正です。"};
+  for (const [parse, valid] of [
+    [parseAdminVideoStatusInput,{video_id:"v",status:"public"}],
+    [parseManageVideoStatusInput,{event_id:"e",video_id:"v",status:"public"}],
+    [parseAdminModerationCreateInput,{video_id:"v",case_type:"void"}],
+    [request=>parseAdminModerationUpdateInput(request,"c1"),{status:"resolved"}],
+  ]) {
+    for (const mode of ["pending","reject","throw","resolve"]) {
+      for (const kind of ["declared","non-byte","oversize-view"]) {
+        let pulls = 0, cancels = 0;
+        const stream = new ReadableStream({
+          start(controller) {
+            if (kind === "non-byte") controller.enqueue(new Uint16Array(1));
+            if (kind === "oversize-view") {
+              const bytes = new Uint8Array(65537);
+              Object.defineProperty(bytes, "byteLength", { value: 0 });
+              controller.enqueue(bytes);
+            }
+          },
+          pull() { pulls++; },
+          cancel() {
+            cancels++;
+            if (mode === "pending") return new Promise(() => {});
+            if (mode === "reject") return Promise.reject(Error("PRIVATE_CANCEL"));
+            if (mode === "throw") throw Error("PRIVATE_CANCEL");
+          },
+        }, { highWaterMark: 0 });
+        const request = new Request("https://site.example/api/videos/status", {
+          method:"POST", body:stream, duplex:"half",
+          headers:kind === "declared" ? {"content-length":"65537"} : {},
+        });
+        let timer;
+        try {
+          const result = await Promise.race([
+            parse(request),
+            new Promise((_, reject) => {timer = setTimeout(() => reject(Error("body rejection stalled")),1000);}),
+          ]);
+          assert.deepEqual(result,kind === "non-byte" ? invalid : large);
+          assert.equal(cancels,1);
+          assert.equal(request.body.locked,false);
+          if (kind === "declared") assert.equal(pulls,0);
+        } finally { clearTimeout(timer); }
+      }
+    }
+    const canonical = await parse(statusRequest(valid));
+    const { runInNewContext } = await import("node:vm");
+    const foreignBytes = new TextEncoder().encode(JSON.stringify(valid));
+    for (const mode of ["plain", "buffer", "foreign", "shadowed-length"]) {
+      for (const split of [1, foreignBytes.length]) {
+        const request = new Request("https://site.example/api/videos/status", {
+          method:"POST", duplex:"half",headers:{"content-length":"0"},body:new ReadableStream({
+            start(controller) {
+              for (let offset=0; offset<foreignBytes.length; offset+=split) {
+                const part = foreignBytes.subarray(offset, offset+split);
+                const bytes = mode === "buffer" ? Buffer.from(part) :
+                  mode === "foreign" ? runInNewContext("Uint8Array.from(part)", {part}) :
+                  Uint8Array.from(part);
+                if (mode === "shadowed-length") Object.defineProperty(bytes, "byteLength", {
+                  get() { throw Error("shadowed length"); },
+                });
+                controller.enqueue(bytes);
+              }
+              controller.close();
+            },
+          }),
+        });
+        assert.deepEqual(await parse(request),canonical,mode+"/"+split);
+        assert.equal(request.body.locked,false);
+      }
+    }
+  }
+});

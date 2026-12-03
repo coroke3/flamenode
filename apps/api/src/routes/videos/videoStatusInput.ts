@@ -46,12 +46,18 @@ function invalid(status: 400 | 413, message = INVALID_INPUT_MESSAGE) {
  * wait for a provider cancellation promise to return an already-known 413.
  * Keep this local to MIG-0603; shared reader ownership is unchanged.
  */
+// Inspect the native typed-array slots, not adapter-supplied properties.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const byteChunkTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const byteChunkLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+
 async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
   try {
     const declared = request.headers.get("content-length");
     if (declared !== null) {
       const length = Number(declared);
       if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+        try { void request.body?.cancel().catch(() => undefined); } catch { /* best effort */ }
         return { kind: "too_large" };
       }
     }
@@ -67,11 +73,13 @@ async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
           complete = true;
           break;
         }
-        if (value.byteLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
+        if (byteChunkTag.call(value) !== "Uint8Array") return { kind: "invalid" };
+        const chunkLength: number = byteChunkLength.call(value);
+        if (chunkLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
           return { kind: "too_large" };
         }
-        if (value.byteLength === 0) continue;
-        const required = total + value.byteLength;
+        if (chunkLength === 0) continue;
+        const required = total + chunkLength;
         if (required > bytes.byteLength) {
           const grown = new Uint8Array(Math.min(MAX_ADMIN_JSON_BODY_BYTES,
             Math.max(1024, bytes.byteLength * 2, required)));
