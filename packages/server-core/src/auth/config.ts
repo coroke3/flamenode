@@ -120,3 +120,57 @@ export function authAdapterTables() {
     verificationTokensTable: verificationTokens,
   };
 }
+
+// Only fixed labels from the pinned @auth/core 0.41.3 / next-auth
+// 5.0.0-beta.32 error classes and their fixed AuthError base fallback,
+// plus the generic Error label. A regex
+// would allow a credential-shaped provider type/name to enter diagnostics.
+const SAFE_AUTH_ERROR_TYPES = new Set([
+  "Error",
+  "AuthError",
+  "AdapterError",
+  "AccessDenied",
+  "CallbackRouteError",
+  "ErrorPageLoop",
+  "EventError",
+  "InvalidCallbackUrl",
+  "CredentialsSignin",
+  "InvalidEndpoints",
+  "InvalidCheck",
+  "JWTSessionError",
+  "MissingAdapter",
+  "MissingAdapterMethods",
+  "MissingAuthorize",
+  "MissingSecret",
+  "OAuthAccountNotLinked",
+  "OAuthCallbackError",
+  "OAuthProfileParseError",
+  "SessionTokenError",
+  "OAuthSignInError",
+  "EmailSignInError",
+  "SignOutError",
+  "UnknownAction",
+  "UnsupportedStrategy",
+  "InvalidProvider",
+  "UntrustedHost",
+  "Verification",
+  "MissingCSRF",
+  "DuplicateConditionalUI",
+  "MissingWebAuthnAutocomplete",
+  "WebAuthnVerificationError",
+  "AccountNotLinked",
+  "ExperimentalFeatureNotEnabled",
+]);
+
+/** Convert an untrusted Auth.js/provider error to a fixed diagnostic label. */
+export function safeAuthErrorType(error: unknown): string {
+  try {
+    const candidate = error as { type?: unknown; name?: unknown } | null;
+    const type = candidate?.type;
+    const label = typeof type === "string" ? type : candidate?.name;
+    if (typeof label === "string" && SAFE_AUTH_ERROR_TYPES.has(label)) return label;
+  } catch {
+    // Hostile getters/Proxies are not a source of diagnostic authority.
+  }
+  return "AUTH_ERROR";
+}
