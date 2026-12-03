@@ -195,18 +195,25 @@ test("CLI rejects arguments and missing credentials without network access", asy
 
 
 test("GraphQL analytics request times out and remains a sanitized NOT_VERIFIED result", async () => {
-  const report = await fetchR2Analytics({
-    accountId: "account-id",
-    apiToken: "secret-token",
-    window,
-    timeoutMs: 1,
-    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
-      init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout secret-token")), { once: true });
-    }),
-  });
-  assert.equal(report.status, "NOT_VERIFIED");
-  assert.equal(report.reason, "analytics_request_failed");
-  assert.doesNotMatch(JSON.stringify(report), /secret-token|synthetic timeout/);
+  // AbortSignal.timeout uses an unref'ed timer in Node. Keep the test process
+  // alive while the synthetic fetch waits for the abort event.
+  const keepAlive = setTimeout(() => {}, 100);
+  try {
+    const report = await fetchR2Analytics({
+      accountId: "account-id",
+      apiToken: "secret-token",
+      window,
+      timeoutMs: 1,
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout secret-token")), { once: true });
+      }),
+    });
+    assert.equal(report.status, "NOT_VERIFIED");
+    assert.equal(report.reason, "analytics_request_failed");
+    assert.doesNotMatch(JSON.stringify(report), /secret-token|synthetic timeout/);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test("GraphQL analytics timeout configuration is bounded", async () => {
