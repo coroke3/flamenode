@@ -45,7 +45,7 @@ export function r2HtmlKey(key: string): string {
 // key per isolate per minute. The MIG-0411 consumer must still deduplicate.
 const REBUILD_INTERVAL_MS = 60_000;
 const REBUILD_MEMORY_LIMIT = 256;
-const recentRebuilds = new Map<string, number>();
+const recentRebuilds = new Map<string, { at: number }>();
 
 /** Test hook: forget rebuild requests so each test starts clean. */
 export function resetRebuildMemory(): void {
@@ -60,13 +60,15 @@ function requestRebuild(
 ): Promise<void> | undefined {
   if (!queue) return undefined;
   const last = recentRebuilds.get(decision.key);
-  if (last !== undefined && now - last < REBUILD_INTERVAL_MS) return undefined;
+  if (last !== undefined && now - last.at < REBUILD_INTERVAL_MS) return undefined;
   if (recentRebuilds.size >= REBUILD_MEMORY_LIMIT) {
     const oldest = recentRebuilds.keys().next().value;
     if (oldest !== undefined) recentRebuilds.delete(oldest);
   }
   recentRebuilds.delete(decision.key);
-  recentRebuilds.set(decision.key, now);
+  // Compare marker identity on failure: timestamps can be reused after eviction.
+  const marker = { at: now };
+  recentRebuilds.set(decision.key, marker);
   const message: RebuildRequest = {
     type: "rebuild-page",
     key: decision.key,
@@ -82,7 +84,7 @@ function requestRebuild(
     .then(
       () => undefined,
       () => {
-        if (recentRebuilds.get(decision.key) === now) recentRebuilds.delete(decision.key);
+        if (recentRebuilds.get(decision.key) === marker) recentRebuilds.delete(decision.key);
       },
     );
 }
