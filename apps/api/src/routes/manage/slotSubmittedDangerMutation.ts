@@ -183,18 +183,25 @@ export function buildSubmittedDangerAtomicPlan(input: {
           sql` AND `,
         )}) = 1
     ` : sql``;
-    // A video can have submitted rows outside this event; compare all of them
-    // without limiting the SQL query. The 21-sentinel was validated on read.
+    // Submitted refs can cross event boundaries. For n distinct expected
+    // IDs (1..20), n+1 matching rows already disprove exact cardinality.
+    // Bound the count to that sentinel; then seek every expected PK to
+    // prove membership. NULL-ID and foreign-event phantoms still count.
+    // This bounds matching rows consumed by COUNT, not all index visits
+    // (e.g. many non-submitted rows with the same video_id).
     const refs = sql`
       SELECT CASE WHEN
         (SELECT COUNT(*) FROM videos
           WHERE id = ${videoId} AND updated_at = ${before.updated_at}
             AND scheduling_type IS ${before.scheduling_type}) = 1
         ${completeCas}
-        AND (SELECT COUNT(*) FROM slots
-          WHERE video_id = ${videoId} AND status = 'submitted') = ${refIds.length}
-        AND (SELECT COUNT(*) FROM slots AS s
-          JOIN json_each(${expectedRefs}) AS j ON j.value = s.id
+        AND (SELECT COUNT(*) FROM (
+          SELECT 1 FROM slots
+          WHERE video_id = ${videoId} AND status = 'submitted'
+          LIMIT ${refIds.length + 1}
+        )) = ${refIds.length}
+        AND (SELECT COUNT(*) FROM json_each(${expectedRefs}) AS j
+          CROSS JOIN slots AS s ON j.value = s.id
           WHERE s.video_id = ${videoId} AND s.status = 'submitted') = ${refIds.length}
       THEN 1 ELSE json_extract('invalid-submitted-video-refs','$') END
     `;

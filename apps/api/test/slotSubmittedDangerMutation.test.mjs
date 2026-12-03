@@ -341,7 +341,7 @@ test("SA-056/057: malformed selection rejects before SQL and mutation helper is 
   const p=buildSubmittedDangerAtomicPlan({
     kind:"force-release",eventId:"ev",selection:good,updatedAt:250,
   });
-  assert.deepEqual(p.preMutationAssertions.map(x=>q(x).params.length),[4,8]);
+  assert.deepEqual(p.preMutationAssertions.map(x=>q(x).params.length),[4,9]);
   assert.ok(p.mutationStatements.every(x=>q(x).params.length<=5));
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotSubmittedDangerMutation/);
@@ -405,7 +405,7 @@ test("SA-056/057: complete video CAS binds one JSON receipt and fences all thirt
         });
         const receipt = JSON.stringify(fullVideo);
         const compiled = q(plan.preMutationAssertions[1]);
-        assert.equal(compiled.params.length, 10, "one complete receipt plus existing references/summary");
+        assert.equal(compiled.params.length, 11, "one complete receipt plus bounded reference sentinel/summary");
         assert.equal(compiled.params.filter(value => value === receipt).length, 1);
         assert.equal(plan.preMutationAssertions.length, 2);
         assert.deepEqual(plan.expectedMutationChanges, [20, 1]);
@@ -461,6 +461,65 @@ test("SA-056/057: nullable sort_order preserves submitted-group compatibility an
           assert.equal(getSlot(db,"a").status,kind==="force-release"?"available":"reserved");
           assert.equal(getVideo(db).scheduling_type,"manual");
         }
+      } finally {db.close();}
+    }
+  }
+});
+
+test("SA-056/057: bounded reference CAS seeks expected IDs and denies foreign-event or NULL-ID overflow", () => {
+  for (const kind of ["force-release", "keep-reservation"]) {
+    for (const n of [1, 2, 20]) {
+      const selected = [slot("selected")];
+      const external = Array.from({length:n-1}, (_,i) => slot("other-"+i,{
+        event_id:"foreign",reservation_group_id:"other-group"
+      }));
+      const rows = [...selected,...external];
+      const {db,add} = fixture(rows);
+      try {
+        db.exec("CREATE INDEX slots_video_idx ON slots(video_id); CREATE INDEX slots_reservation_group_idx ON slots(reservation_group_id)");
+        const p=buildSubmittedDangerAtomicPlan({
+          kind,eventId:"ev",selection:selection(kind,selected,rows.map(r=>r.id)),updatedAt:250
+        });
+        const refGuard=q(p.preMutationAssertions[1]);
+        assert.equal(refGuard.params.length,9);
+        assert.match(refGuard.sql,/LIMIT\s+\?/i);
+        assert.ok(refGuard.params.includes(n+1),"one surplus reference disproves exact cardinality");
+        const eqp=db.prepare("EXPLAIN QUERY PLAN "+refGuard.sql).all(...refGuard.params).map(r=>r.detail).join("\n");
+        assert.match(eqp,/SEARCH s USING (?:COVERING )?INDEX sqlite_autoindex_slots_1 \(id=\?\)/);
+        const check=()=>Object.values(db.prepare(refGuard.sql).get(...refGuard.params))[0];
+        assert.equal(check(),1);
+        // Same video but non-submitted rows are not references.
+        add(slot("reserved-noise",{event_id:"foreign",status:"reserved"}));
+        add(slot("foreign-video",{event_id:"foreign",video_id:"other-video"}));
+        assert.equal(check(),1);
+        for(const phantom of [slot("extra",{event_id:"foreign"}),slot(null,{event_id:"foreign"})]){
+          db.exec("SAVEPOINT late_ref");
+          try {
+            add(phantom);
+            assert.throws(check,/malformed JSON/i);
+            const before=db.prepare("SELECT * FROM slots ORDER BY id").all();
+            assert.deepEqual(db.prepare("SELECT * FROM slots ORDER BY id").all(),before);
+          } finally {db.exec("ROLLBACK TO late_ref; RELEASE late_ref");}
+        }
+        // A disappeared reference outside the selected group must still
+        // fail even when the total count is preserved by a replacement.
+        if(external.length){
+          db.exec("SAVEPOINT replaced");
+          try {
+            db.prepare("DELETE FROM slots WHERE id=?").run(external.at(-1).id);
+            add(slot("replacement",{event_id:"foreign",reservation_group_id:"other"}));
+            assert.throws(check,/malformed JSON/i);
+          } finally {db.exec("ROLLBACK TO replaced; RELEASE replaced");}
+        }
+        db.exec("SAVEPOINT dense");
+        try {
+          for(let i=0;i<4096;i++)add(slot("late-"+i,{event_id:"foreign",reservation_group_id:"else"}));
+          assert.throws(check,/malformed JSON/i);
+        } finally {db.exec("ROLLBACK TO dense; RELEASE dense");}
+        assert.equal(check(),1);
+        assert.deepEqual(execute(db,p),n===1?[1,1]:[1]);
+        assert.equal(getSlot(db,"selected").status,kind==="force-release"?"available":"reserved");
+        assert.equal(getVideo(db).scheduling_type,n===1?"manual":"slotted");
       } finally {db.close();}
     }
   }
