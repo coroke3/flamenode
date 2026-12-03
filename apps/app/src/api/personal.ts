@@ -102,6 +102,19 @@ function entryFormContextKey(page: EntryFormContext): string {
     page.xIdOptions, page.softwareSuggestions, page.iconCandidates, page.channelCandidates]);
 }
 
+// Hono loads at most 100 linked identities and projects only approved rows.
+// Its resolved user active X comes from those same rows. A post-enabled
+// receipt must therefore name that exact identity (including slotted, whose
+// producer redirects when a nonempty slot X differs from the active X).
+// Blocked forms deliberately keep their CURRENT display snapshot; their
+// reservation X may remain non-null with no current active identity.
+export function validEntryFormIdentity(page: EntryFormContext): boolean {
+  const ids = new Set(page.xIdOptions.map(option => option.id));
+  if (page.xIdOptions.length > 100 || ids.size !== page.xIdOptions.length || ids.has("")) return false;
+  if (page.submitBlock !== null) return true;
+  return !!page.activeXId && page.activeXId === page.user.active_x_user_id && ids.has(page.activeXId);
+}
+
 // CURRENT fetchActiveCustomQuestionsForEvents and Hono's per-event SQL
 // receipt expose only active general questions, at most 18 per event.
 // The form keys answers by event ID + question key; a foreign or duplicate
@@ -116,6 +129,12 @@ export function validEntryQuestionOption(option: EntryQuestionOption): boolean {
     if (question.event_id !== option.id || !question.is_active ||
         key === "stage_permission" || key.startsWith("stage_permission_") ||
         ids.has(question.id) || keys.has(key)) return false;
+    // CURRENT/Hono parseOptionsJson emits at most 50 distinct nonempty
+    // strings of at most 200 UTF-16 units. Do not trim again: clipping
+    // can legitimately leave trailing whitespace.
+    if (question.options.length > 50 ||
+        question.options.some(choice => !choice || choice.length > 200) ||
+        new Set(question.options).size !== question.options.length) return false;
     ids.add(question.id);
     keys.add(key);
   }
@@ -227,6 +246,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       // A ready response must belong to the requested slot and include the fixed
       // event exactly once, even if the first page is already complete.
       if (!slot || initial.slot.id !== slot || !initial.event.id ||
+          !validEntryFormIdentity(initial) ||
           !appendUniqueOptions([], seen, options) || !seen.has(initial.event.id)) {
         return { status: "unavailable" };
       }
@@ -302,7 +322,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const initial = first.data;
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
-      if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
+      if (!validEntryFormIdentity(initial) || !appendUniqueOptions([], seen, options)) return { status: "unavailable" };
       if (options.length > ENTRY_PAGE_ROWS) return { status: "unavailable" };
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
       if (initial.nextOffset === null || initial.nextOffset !== options.length || options.length === 0 ||

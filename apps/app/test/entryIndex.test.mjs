@@ -670,6 +670,12 @@ test("MIG-0716 U01b: general question receipts match the selected event on every
       [[q(eventId,0,{question_key:"stage_permission_legacy"})], false],
       [[q(eventId,0),q(eventId,1,{id:q(eventId).id})], false],
       [[q(eventId,0),q(eventId,1,{question_key:q(eventId).question_key})], false],
+      [[q(eventId,0,{type:"select",options:["A","B","x".repeat(199)+" "]})], true],
+      [[q(eventId,0,{type:"checkbox",options:Array.from({length:50},(_,i)=>"choice-"+i)})], true],
+      [[q(eventId,0,{options:[""]})], false],
+      [[q(eventId,0,{options:["same","same"]})], false],
+      [[q(eventId,0,{options:["x".repeat(201)]})], false],
+      [[q(eventId,0,{options:Array.from({length:51},(_,i)=>"choice-"+i)})], false],
     ];
     for (const phase of ["single","first","later"]) {
       const id=phase==="later"?"later":"first";
@@ -693,6 +699,56 @@ test("MIG-0716 U01b: general question receipts match the selected event on every
           assert.equal(result.status,"ok");
           assert.deepEqual(result.data.eventOptions,pages.flatMap(p=>p.eventOptions));
         }
+      }
+    }
+  }
+});
+
+test("MIG-0716 U01b: post-enabled form identity and approved X choices match the producer", async () => {
+  for (const [method,fixture,query,slotted] of [
+    ["getSlottedEntry",slottedRead,"slot_1",true],
+    ["getUnslottedEntry",unslottedRead,"合成 %_",false],
+  ]) {
+    const base=fixture();
+    const option=id=>({id,x_name:id});
+    const cases=[
+      [{},true],
+      [{xIdOptions:[option("active_x"),...Array.from({length:99},(_,i)=>option("x"+i))]},true],
+      [{xIdOptions:[option("active_x"),...Array.from({length:100},(_,i)=>option("x"+i))]},false],
+      [{xIdOptions:[option("active_x"),option("")]},false],
+      [{xIdOptions:[option("active_x"),option("active_x")]},false],
+      [{activeXId:null},false],
+      [{activeXId:""},false],
+      [{activeXId:"foreign"},false],
+      [{user:{...base.user,active_x_user_id:null}},false],
+      [{user:{...base.user,active_x_user_id:"foreign"}},false],
+      [{xIdOptions:[]},false],
+      [{xIdOptions:[option("foreign")]},false],
+      [{submitBlock:"no_active_x",user:{...base.user,active_x_user_id:null},
+        activeXId:slotted?"reserved_x":null,xIdOptions:[]},true],
+      [{submitBlock:"not_approved",xIdOptions:[]},true],
+      [{submitBlock:"no_active_x",xIdOptions:[option("duplicate"),option("duplicate")]},false],
+    ];
+    for(const [patch,accepted] of cases){
+      const optionRow={id:"additional",title:"additional",parts_json:null,
+        youtube_description_template:null,required_video_fields_json:null,custom_questions:[],
+        ...(slotted?{video_form_settings_json:null}:{status_label:"終了済"})};
+      for(const paged of [false,true]){
+        const first={...base,...patch,eventOptions:[...base.eventOptions,optionRow],
+          truncated:paged,nextOffset:paged?1:null};
+        const last={...base,...patch,eventOptions:[],truncated:false,nextOffset:null};
+        let calls=0;
+        const result=await createPersonalApi(async(_url,init)=>{
+          assert.equal(init.method,"GET");return respond(200,[first,last][calls++]);
+        })[method](query);
+        assert.equal(calls,accepted&&paged?2:1);
+        if(accepted){
+          assert.equal(result.status,"ok");
+          assert.deepEqual(result.data.xIdOptions,first.xIdOptions);
+          assert.equal(result.data.activeXId,first.activeXId);
+          assert.equal(result.data.submitBlock,first.submitBlock);
+          assert.deepEqual(result.data.eventOptions,first.eventOptions);
+        }else assert.deepEqual(result,{status:"unavailable"});
       }
     }
   }

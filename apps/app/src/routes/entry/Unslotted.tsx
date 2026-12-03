@@ -1,7 +1,7 @@
 // MIG-0716 U01a: CURRENT ordinary-post page over a validated initial response; trusted host remains U01b.
 import * as React from "react";
 import type { UnslottedEntryResponse } from "@flamenode/contracts";
-import { validEntryQuestionOption } from "../../api/personal.js";
+import { validEntryFormIdentity, validEntryQuestionOption } from "../../api/personal.js";
 import { UnslottedPostForm } from "../../components/forms/UnslottedPostForm.js";
 import type { VideoFormPorts } from "../../components/forms/videoSubmitAdapter.js";
 import { StatusPanel } from "../../components/ui/StatusPanel.js";
@@ -18,7 +18,7 @@ export function Unslotted({ data, publicOrigin, ports, onRefresh }: {
   onRefresh: () => void;
 }): React.ReactElement {
   useDocumentTitle("枠なし投稿");
-  if (data.truncated || data.nextOffset !== null) return <AuthUnavailable />;
+  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data)) return <AuthUnavailable />;
   // Match the CURRENT 120-option prefix and the HTTP aggregator at the
   // direct presenter seam. A genuine empty option list remains usable.
   const optionIds = new Set(data.eventOptions.map(option => option.id));

@@ -469,7 +469,10 @@ test("MIG-0716 U01a: actual child props preserve references, all non-null blocks
         type: "select", required: true, options: ["A", "B"], placeholder: "選択", max_length: 12,
         sort_order: 3, is_active: true, visibility: "private" }] }, base.eventOptions[0]];
     for (const submitBlock of [null, "no_active_x", "not_linked", "pending", "rejected", "not_approved"]) {
-      const data = formPageData(kind, { eventOptions, submitBlock, user: user({ active_x_user_id: null }) });
+      // A post-enabled receipt must name the actual approved active X.
+      // Blocked cases intentionally retain a reservation/display snapshot.
+      const data = formPageData(kind, { eventOptions, submitBlock,
+        user: user({ active_x_user_id: submitBlock === null ? "active_x" : null }) });
       for (const profileValue of [null, ""]) {
         data.initialProfile = { display_name: "", icon_url: profileValue, profile_text: profileValue,
           youtube_channel_url: profileValue, other_social_links: profileValue };
@@ -556,11 +559,29 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
         [question, { ...question, question_key: "second" }],
         [question, { ...question, id: "q2" }],
         Array.from({length:19}, (_,i)=>({...question,id:"q"+i,question_key:"answer_"+i})),
+        [{...question,type:"select",options:[""]}],
+        [{...question,type:"radio",options:["duplicate","duplicate"]}],
+        [{...question,type:"checkbox",options:["x".repeat(201)]}],
+        [{...question,type:"select",options:Array.from({length:51},(_,i)=>"choice-"+i)}],
       ];
       for (const [i, custom_questions] of invalidQuestions.entries()) {
         guarded.push(React.createElement(Page, {
           key: kind + "-malformed-question-" + i,
           ...pageProps(formPageData(kind, {eventOptions:[{...option,custom_questions}]})),
+        }));
+      }
+      for (const [i, override] of [
+        {activeXId:null}, {activeXId:"foreign"}, {activeXId:""},
+        {user:{...original.user,active_x_user_id:null}},
+        {user:{...original.user,active_x_user_id:"foreign"}},
+        {xIdOptions:[]},
+        {xIdOptions:[...original.xIdOptions,{id:"",x_name:"invalid"}]},
+        {xIdOptions:[...original.xIdOptions,...original.xIdOptions]},
+        {xIdOptions:[...original.xIdOptions,...Array.from({length:100},(_,n)=>({id:"x"+n,x_name:"X"+n}))]},
+        {submitBlock:"no_active_x",xIdOptions:[...original.xIdOptions,...original.xIdOptions]},
+      ].entries()) {
+        guarded.push(React.createElement(Page, {
+          key:kind+"-malformed-identity-"+i,...pageProps(formPageData(kind,override)),
         }));
       }
       for (const publicOrigin of ["", "/relative", "not a URL", "ftp://public.example", "mailto:operator@example.test"]) {
