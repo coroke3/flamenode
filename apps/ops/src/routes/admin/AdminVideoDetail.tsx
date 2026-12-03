@@ -324,7 +324,20 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
     },
     [fetchFn, id, eventId],
   );
-  const result = useApiResult<AdminVideoDetailResponse | null>(load, JSON.stringify([id, eventId]), refreshKey);
+  // useApiResult's key identifies an admitted private snapshot. A replaced
+  // transport must get a new generation even when the URL is unchanged or
+  // a previously used transport returns (A -> B -> A).
+  const [readScope, setReadScope] = React.useState(() => ({ fetchFn, generation: 0 }));
+  let generation = readScope.generation;
+  if (readScope.fetchFn !== fetchFn) {
+    generation += 1;
+    setReadScope({ fetchFn, generation });
+  }
+  const [retryKey, setRetryKey] = React.useState(0);
+  const result = useApiResult<AdminVideoDetailResponse | null>(
+    load, JSON.stringify([generation, id, eventId, retryKey]), refreshKey);
+  // Explicit GET recovery differs from a silent post-mutation refresh.
+  const retry = () => setRetryKey(value => value + 1);
   const actions = React.useMemo(() => createAdminVideoStatusActions(fetchFn), [fetchFn]);
   const createCase = React.useMemo(() => createModerationCaseAction(fetchFn), [fetchFn]);
 
@@ -335,8 +348,8 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
         : result.status === "anonymous" ? "ログインが必要です。"
         : result.status === "forbidden" ? "管理者権限がありません。"
         : "作品詳細を取得できませんでした。"}</p>
-      {result.status === "ok" && result.data === null ? (
-        <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={refresh}>
+      {result.status === "unavailable" || (result.status === "ok" && result.data === null) ? (
+        <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={retry}>
           作品詳細を再取得
         </button>
       ) : null}

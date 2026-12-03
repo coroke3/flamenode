@@ -965,6 +965,87 @@ test("MIG-0729 U02: mounted detail rejects another event response before enablin
   });
 });
 
+
+test("MIG-0729 U01/U02: same-URL transport rotation retires old private list and detail, and explicit GET retries recover", async () => {
+  for (const kind of ["list","detail"]) {
+    await withMutationDom(async ({dom,root}) => {
+      const doc=dom.window.document;
+      const route=kind==="list"?"/admin/videos?status=review&event=event%2F1&page=1":
+        "/admin/videos/video-1?event=event%2F1";
+      const apiPath=kind==="list"?"/api/admin-read/videos?status=review&event=event%2F1&page=1":
+        "/api/admin-read/videos/video-1?event=event%2F1";
+      const Screen=kind==="list"?AdminVideos:AdminVideoDetail;
+      const payload=title=>kind==="detail"?{...detail,video:{...detail.video,title}}:{
+        q:"",status:"review",event:"event/1",paging:{page:1,pageSize:50,total:1},
+        videos:[{id:"video-1",title,source_type:"youtube",youtube_video_id:null,display_name:"Creator",
+          status:"pending",created_at:1700000000,review:{stage_permission_summary:"—",required_unanswered_count:0}}],
+        events:[],eventOptionsPaging:{offset:0,hasMore:false},reviewSummaries:"included",degraded:false,
+      };
+      const calls=[],lateB=deferredReceipt(),freshA=deferredReceipt(),retryD=deferredReceipt();
+      let aReads=0,dReads=0;
+      const transport=(name,read)=>async(path,init)=>{
+        calls.push({name,path,method:init.method,signal:init.signal});
+        assert.equal(init.method,"GET","read generation must never dispatch writes");
+        assert.equal(path,apiPath);
+        assert.equal(init.cache,"no-store");
+        return read();
+      };
+      const A=transport("A",()=>++aReads===1?json(200,payload("PRIVATE_A_FIRST")):freshA.promise);
+      const B=transport("B",()=>lateB.promise);
+      const C=transport("C",()=>json(403,{}));
+      const D=transport("D",()=>++dReads===1?json(503,{}):retryD.promise);
+      const render=fetchFn=>React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:[route]},
+        React.createElement(Routes,null,React.createElement(Route,{path:kind==="list"?"/admin/videos":"/admin/videos/:id",
+          element:React.createElement(Screen,{fetchFn})})))));
+      const hidden=()=>{
+        assert.doesNotMatch(doc.body.textContent,/PRIVATE_A_FIRST|PRIVATE_B_LATE|PRIVATE_A_FRESH|PRIVATE_D_FRESH/);
+        assert.equal(doc.querySelectorAll("table,form,a,[name=private_note]").length,0);
+      };
+      await render(A);
+      assert.match(doc.body.textContent,/PRIVATE_A_FIRST/);
+      assert.equal(calls.length,1);
+      await render(A);
+      assert.equal(calls.length,1,"stable provider and URL must not issue another GET");
+      await render(B);
+      hidden();
+      assert.ok(doc.querySelector('[aria-busy="true"]'));
+      assert.equal(calls.length,2);
+      await render(A);
+      hidden();
+      assert.ok(doc.querySelector('[aria-busy="true"]'));
+      assert.equal(calls.length,3);
+      assert.equal(calls[1].signal.aborted,true);
+      await React.act(async()=>lateB.resolve(json(200,payload("PRIVATE_B_LATE"))));
+      hidden();
+      assert.ok(doc.querySelector('[aria-busy="true"]'));
+      await React.act(async()=>freshA.resolve(json(200,payload("PRIVATE_A_FRESH"))));
+      assert.match(doc.body.textContent,/PRIVATE_A_FRESH/);
+      assert.doesNotMatch(doc.body.textContent,/PRIVATE_A_FIRST|PRIVATE_B_LATE/);
+      await render(C);
+      hidden();
+      assert.match(doc.querySelector('[role="alert"]').textContent,/権限がありません/);
+      assert.equal(doc.querySelector("button"),null);
+      assert.equal(calls.length,4);
+      await render(D);
+      hidden();
+      assert.match(doc.querySelector('[role="alert"]').textContent,/取得できませんでした/);
+      const retry=doc.querySelector("button");
+      assert.equal(retry?.textContent.trim(),kind==="list"?"作品一覧を再取得":"作品詳細を再取得");
+      assert.equal(calls.length,5);
+      await React.act(async()=>retry.click());
+      hidden();
+      assert.ok(doc.querySelector('[aria-busy="true"]'));
+      assert.equal(doc.querySelector('[role="alert"]'),null);
+      assert.equal(calls.length,6);
+      await React.act(async()=>retryD.resolve(json(200,payload("PRIVATE_D_FRESH"))));
+      assert.match(doc.body.textContent,/PRIVATE_D_FRESH/);
+      assert.equal(doc.querySelector('[role="alert"]'),null);
+      assert.deepEqual(calls.map(c=>c.name),["A","B","A","C","D","D"]);
+      assert.equal(calls.length,6);
+    });
+  }
+});
+
 test("MIG-0729 U02: same-key invalid detail refresh evicts private content and controls but 503 retains CURRENT state", async () => {
   for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect",
     "redirected-200", "opaque", "status-zero", "partial-206", "empty-204", "503", "network", "403"]) {

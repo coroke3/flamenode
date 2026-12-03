@@ -142,10 +142,19 @@ export function AdminVideos({ fetchFn = browserFetch }: { fetchFn?: OpsFetch }):
     (signal: AbortSignal) => loadAdminVideos(fetchFn, location.search, signal),
     [fetchFn, location.search],
   );
+  // useApiResult's key identifies an admitted private snapshot. A replaced
+  // transport must get a new generation even when the URL is unchanged or
+  // a previously used transport returns (A -> B -> A).
+  const [readScope, setReadScope] = React.useState(() => ({ fetchFn, generation: 0 }));
+  let generation = readScope.generation;
+  if (readScope.fetchFn !== fetchFn) {
+    generation += 1;
+    setReadScope({ fetchFn, generation });
+  }
   const [retryKey, setRetryKey] = React.useState(0);
   // A user-requested retry is a fresh read, not a silent same-key refresh.
   // Retire the previous failed snapshot immediately and retain exact filters.
-  const result = useApiResult(load, JSON.stringify([location.search, retryKey]));
+  const result = useApiResult(load, JSON.stringify([generation, location.search, retryKey]));
   const retry = () => setRetryKey(value => value + 1);
 
   if (result.status === "loading") {
