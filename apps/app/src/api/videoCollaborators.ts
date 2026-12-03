@@ -210,6 +210,12 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
         response.ok !== (response.status === 200)) {
       throw new Error("unknown collaborator write outcome");
     }
+    if (response.status === 200) {
+      const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (mime !== "application/json") {
+        throw new Error("untrusted collaborator write media type");
+      }
+    }
     // A verified direct 401 is authoritative at the headers. The shared
     // sender otherwise awaits JSON first; a stalled/forged denial body must
     // not retain the private editor. Supply a local empty 401 to that sender

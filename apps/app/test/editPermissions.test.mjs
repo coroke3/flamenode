@@ -951,7 +951,7 @@ test("MIG-0715 U03b post-write refresh keeps the read view visible without LOADI
     ok: true,
     videoId: "A",
     message: "解除しました。",
-  }), { status: 200 });
+  }), { status: 200, headers: { "content-type": "application/json" } });
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
   try {
     assert.ok(m.container.querySelector("#video-collab-perms"));
@@ -987,7 +987,7 @@ test("MIG-0715 U03b failed post-write refresh keeps only a read-only stale inven
   };
   globalThis.fetch = async () => {
     writes++;
-    return new Response(JSON.stringify({ ok: true, videoId: "A", message: "解除しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "A", message: "解除しました。" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
   try {
@@ -1043,7 +1043,7 @@ test("MIG-0715 U03b invalid post-write receipt evicts stale private data and ret
   };
   globalThis.fetch = async () => {
     writes += 1;
-    return new Response(JSON.stringify({ ok: true, videoId: "A", message: "解除しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "A", message: "解除しました。" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
   try {
@@ -1218,10 +1218,33 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
         requests++;
         assert.equal(init.redirect, "error");
         return { status: 200, ok: true, redirected: false,
+          headers: new Headers({ "content-type": "application/json" }),
           json: async () => { reads++; return body; } };
       }), { status: "unavailable" });
       assert.equal(requests, 1);
       assert.equal(reads, 1, "parse the contradictory receipt once");
+    }
+    // Restore the earlier reviewed MIME check without changing 4xx/401 mapping.
+    for (const mime of [null, "text/plain", "text/html", "application/jsonp", "application/problem+json"]) {
+      let requests = 0, reads = 0;
+      assert.deepEqual(await call(async (_url, init) => {
+        requests++;
+        assert.equal(init.redirect, "error");
+        return { status: 200, ok: true, redirected: false,
+          headers: { get: () => mime },
+          json: async () => { reads++; return { ok: true, videoId: "v" }; } };
+      }), { status: "unavailable" });
+      assert.equal(requests, 1);
+      assert.equal(reads, 0);
+    }
+    for (const mime of ["application/json", "Application/JSON; charset=utf-8", "application/json ; charset=utf-8"]) {
+      const body = { ok: true, videoId: "v", unchanged: 1 };
+      let reads = 0;
+      assert.deepEqual(await call(async () => ({
+        status: 200, ok: true, redirected: false, headers: { get: () => mime },
+        json: async () => { reads++; return body; },
+      })), { status: "ok", data: body });
+      assert.equal(reads, 1);
     }
     const success = { ok: true, videoId: "v", unchanged: 1 };
     assert.deepEqual(await call(async () => writeResponse(200, success)), { status: "ok", data: success });
@@ -1620,7 +1643,7 @@ test("MIG-0715 SA-082/084: only a direct 401 retires the session without reading
           const payload=status===200?{ok:true,videoId:"v"}:{ok:false,message:"PRIVATE_CANARY",sessionLost:true};
           const result=await call(async(_path,init)=>{
             requests++;assert.equal(init.redirect,"error");
-            return {type,redirected,ok,status,json:async()=>{reads++;return payload}};
+            return {type,redirected,ok,status,headers:new Headers({"content-type":"application/json"}),json:async()=>{reads++;return payload}};
           });
           const expected=!direct?{status:"unavailable"}:status===401?{status:"anonymous"}:{status:"ok",data:payload};
           assert.deepEqual(result,expected);

@@ -100,7 +100,7 @@ test("MIG-0715 U03 revoke preserves public membership and passes no notification
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "反映しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "反映しました。" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   try {
     const m = await mount();
@@ -172,10 +172,11 @@ test("MIG-0715 U03: unknown grant/revoke stops all further writes in the mounted
   const receipts = [
     ["network", () => { throw Error("connection reset"); }],
     ["unavailable", () => new Response("unavailable", { status: 503 })],
-    ["malformed", () => new Response(JSON.stringify({ ok: "true" }), { status: 200 })],
+    ["malformed", () => new Response(JSON.stringify({ ok: "true" }), { status: 200, headers: { "content-type": "application/json" } })],
     ["false-success", () => new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 503 })],
-    ["missing-resource", () => new Response(JSON.stringify({ ok: true }), { status: 200 })],
-    ["wrong-resource", () => new Response(JSON.stringify({ ok: true, videoId: "other" }), { status: 200 })],
+    ["missing-resource", () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } })],
+    ["wrong-resource", () => new Response(JSON.stringify({ ok: true, videoId: "other" }), { status: 200, headers: { "content-type": "application/json" } })],
+    ["wrong-media-type", () => new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200, headers: { "content-type": "text/plain" } })],
     ["nonfinal-success", () => new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 202 })],
     ["contradictory-200-denial", () => new Response(JSON.stringify({ ok: false, message: "not confirmed" }), {
       status: 200, headers: { "content-type": "application/json" },
@@ -185,13 +186,13 @@ test("MIG-0715 U03: unknown grant/revoke stops all further writes in the mounted
     })],
     ["wrong-direction-summary", () => new Response(JSON.stringify({
       ok: true, videoId: "vid 1", granted: ["One @a"], revoked: ["Two @b"], unchanged: 0,
-    }), { status: 200 })],
+    }), { status: 200, headers: { "content-type": "application/json" } })],
     ["incomplete-full-summary", () => new Response(JSON.stringify({
       ok: true, videoId: "vid 1", granted: [], revoked: [], unchanged: 0,
-    }), { status: 200 })],
+    }), { status: 200, headers: { "content-type": "application/json" } })],
     ["oversized-summary", () => new Response(JSON.stringify({
       ok: true, videoId: "vid 1", unchanged: 2,
-    }), { status: 200 })],
+    }), { status: 200, headers: { "content-type": "application/json" } })],
     ["ambiguous-denial", () => new Response(JSON.stringify({ ok: false, message: "not confirmed" }), {
       status: 503, headers: { "content-type": "application/json" },
     })],
@@ -230,7 +231,7 @@ test("MIG-0715 U03: confirmed save with failed refresh stops further writes with
   let requests = 0;
   globalThis.fetch = async () => {
     requests++;
-    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "反映しました。" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "反映しました。" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const m = await mount({ onRefresh: () => { throw Error("refresh failed"); } });
   try {
@@ -250,7 +251,7 @@ test("MIG-0715 U03: video, privilege and host authority changes retire grant/rev
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   try {
     for (const patch of [
@@ -301,7 +302,7 @@ test("MIG-0715 U03: same owner rerender preserves dialog; current grant uses lat
     assert.equal(sent[0].url, "/api/videos/vid%201/collaborators/second");
     assert.equal(JSON.parse(sent[0].init.body).edit_privilege_mode, "event");
     await m.rerender({ onRefresh: () => { currentRefreshes++; } });
-    await act(async () => { resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "現在の成功" }), { status: 200 })); });
+    await act(async () => { resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "現在の成功" }), { status: 200, headers: { "content-type": "application/json" } })); });
     await flush();
     assert.equal(m.refreshed, 0);
     assert.equal(currentRefreshes, 1);
@@ -325,7 +326,7 @@ test("MIG-0715 U03: A-to-B-to-A retired mutation outcomes never refresh or displ
         if (outcome === "unknown") requests[0].reject(Error("connection reset"));
         else requests[0].resolve(new Response(JSON.stringify({
           ok: outcome === "success", ...(outcome === "success" ? { videoId: "vid 1" } : {}), message: "retired-result",
-        }), { status: outcome === "success" ? 200 : 403 }));
+        }), { status: outcome === "success" ? 200 : 403, headers: { "content-type": "application/json" } }));
       });
       await flush();
       assert.equal(m.refreshed, 0);
@@ -335,7 +336,7 @@ test("MIG-0715 U03: A-to-B-to-A retired mutation outcomes never refresh or displ
       await press(button(m.container, "解除する"));
       assert.equal(requests.length, 2);
       assert.equal(requests[1].url, "/api/videos/vid%201/collaborators/batch");
-      await act(async () => { requests[1].resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "current-result" }), { status: 200 })); });
+      await act(async () => { requests[1].resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "current-result" }), { status: 200, headers: { "content-type": "application/json" } })); });
       await flush();
       assert.equal(m.refreshed, 1);
       assert.match(m.container.textContent, /current-result/);
@@ -359,7 +360,7 @@ test("MIG-0715 U03 preview uses normalized configured origin and preserves notif
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const m = await mount();
   try {
@@ -386,7 +387,7 @@ test("MIG-0715 U03 absent or invalid preview configuration blocks grant but not 
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   try {
     for (const notificationUrlEnv of [
@@ -424,7 +425,7 @@ test("MIG-0715 U03 preview authority rotation retires stale grant confirmation",
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1" }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const m = await mount();
   try {
@@ -458,7 +459,7 @@ test("MIG-0715 U03 grant preview and write address share the exact encoded video
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push({ url, init });
-    return new Response(JSON.stringify({ ok: true, videoId }), { status: 200 });
+    return new Response(JSON.stringify({ ok: true, videoId }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const m = await mount({ videoId });
   try {
@@ -558,7 +559,7 @@ test("MIG-0715 U03: preview changes preserve pending and retired write lifecycle
           await act(async () => {
             if (outcome === "unknown") requests[0].reject(Error("connection reset"));
             else if (outcome === "session-lost") requests[0].resolve(new Response(null, { status: 401 }));
-            else requests[0].resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "saved" }), { status: 200 }));
+            else requests[0].resolve(new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "saved" }), { status: 200, headers: { "content-type": "application/json" } }));
           });
           await flush();
           assert.equal(refreshes, outcome === "success" || outcome === "refresh-failed" ? 1 : 0);
