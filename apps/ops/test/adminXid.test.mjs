@@ -218,7 +218,7 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
       request_type: "alias", requested_at: now - 300,
     }],
     recentAudit: [{
-      id: "audit-1", table_name: "x_identity_requests", operation: "update",
+      id: "audit-1", table_name: "x_identity_requests", operation: "UPDATE",
       target_id: "request-1", created_at: now - 3600,
       changedKeys: ["status", "decision_reason"],
     }],
@@ -243,6 +243,14 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
   const calls = [];
   globals.fetch = async (path, init) => {
     calls.push({ path, method: init.method, cache: init.cache });
+    // First read has a merge request mixed into the link queue, second an
+    // unrelated audit, third the canonical receipt. Never expose partial rows.
+    if (calls.length === 1) return json(200, { ...fixture, pending: [
+      ...fixture.pending, { ...pending, id: "PRIVATE_WRONG_KIND", request_type: "merge" },
+    ] });
+    if (calls.length === 2) return json(200, { ...fixture, recentAudit: [
+      ...fixture.recentAudit, { ...fixture.recentAudit[0], id: "wrong-audit", table_name: "videos", target_id: "PRIVATE_WRONG_AUDIT" },
+    ] });
     return json(200, fixture);
   };
   const original = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -268,7 +276,17 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
       root.render(React.createElement(MemoryRouter, { initialEntries: ["/admin/x-link-requests"] },
         React.createElement(AdminXLinkRequests)));
     });
-    assert.deepEqual(calls, [{ path: "/api/admin-read/x-link-requests", method: "GET", cache: "no-store" }]);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      assert.equal(calls.length, attempt);
+      assert.match(target.querySelector('[role="alert"]').textContent, /データを取得できませんでした/);
+      assert.doesNotMatch(target.textContent, /PRIVATE_WRONG_KIND|PRIVATE_WRONG_AUDIT|request-1|承認待ちの X ID 連携申請はありません/);
+      assert.equal(target.querySelectorAll("table,form").length, 0);
+      assert.equal(observedTables.size, 0);
+      const buttons = [...target.querySelectorAll("button")];
+      assert.deepEqual(buttons.map(button => button.textContent.trim()), ["再読み込み"]);
+      await actWithDiagnostics(async () => { buttons[0].click(); });
+    }
+    assert.deepEqual(calls, Array(3).fill({ path: "/api/admin-read/x-link-requests", method: "GET", cache: "no-store" }));
     const tables = target.querySelectorAll("table");
     assert.equal(tables.length, 3);
     assert.equal(observedTables.size, 3, "all mounted tables register scroll observers");
@@ -299,4 +317,56 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
       }
     }
   }
+});
+
+test("MIG-0732 U01: queue and audit scope match CURRENT and Hono SQL predicates", async () => {
+  const rejected = {
+    id: "rejected-1", requested_x_id: null, requested_by_auth_user_id: "auth-1",
+    request_type: "alias", requested_at: pending.requested_at,
+  };
+  const audit = {
+    id: pending.id, table_name: "x_identity_requests", operation: "UPDATE",
+    target_id: null, created_at: pending.requested_at, changedKeys: [],
+  };
+  const types = ["new_link", "existing_link", "alias"];
+  const tables = ["x_identity_requests", "x_user_account_links", "x_users"];
+  const operations = ["UPDATE", "CREATE", "DELETE"];
+  const fixture = { ...body, recentRejected: [rejected], recentAudit: [audit] };
+  const check = async (data, expected) => {
+    let calls = 0;
+    const api = createXidLinkRequestsApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/x-link-requests");
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+      return json(200, data);
+    });
+    assert.deepEqual(await api.get(), expected === "ok" ? { status: "ok", data } : { status: "unavailable" });
+    assert.deepEqual(await api.approve("request-1"), { status: "unavailable" });
+    assert.deepEqual(await api.reject("request-1", "reason"), { status: "unavailable" });
+    assert.equal(calls, 1, "no write or retry");
+  };
+  for (const request_type of types) {
+    await check({ ...fixture, pending: [{ ...pending, request_type }] }, "ok");
+    await check({ ...fixture, recentRejected: [{ ...rejected, request_type }] }, "ok");
+  }
+  for (const table_name of tables) for (const operation of operations) {
+    await check({ ...fixture, recentAudit: [{ ...audit, table_name, operation }] }, "ok");
+  }
+  for (const request_type of ["merge", "revert_merge", "other", "", "ALIAS", " alias", "alias ", "constructor", "__proto__"]) {
+    await check({ ...fixture, pending: [pending, { ...pending, id: "wrong-kind", request_type }] }, "unavailable");
+    await check({ ...fixture, recentRejected: [rejected, { ...rejected, id: "wrong-kind", request_type }] }, "unavailable");
+  }
+  for (const table_name of ["videos", "user", "audit_logs", "", "X_USERS", "x_users ", "constructor", "__proto__"]) {
+    await check({ ...fixture, recentAudit: [audit, { ...audit, id: "wrong-table", table_name }] }, "unavailable");
+  }
+  for (const operation of ["SELECT", "INSERT", "REPLACE", "update", "create", "DELETE ", "", "constructor", "__proto__"]) {
+    await check({ ...fixture, recentAudit: [audit, { ...audit, id: "wrong-operation", operation }] }, "unavailable");
+  }
+  // A legacy missing X ID, an empty change summary, and an audit ID equal
+  // to a request ID do not change the producer's category predicates.
+  await check({ ...fixture, pending: [{ ...pending, requested_x_id: "" }] }, "ok");
+  await check({ pending: [], recentRejected: [], recentAudit: [] }, "ok");
 });

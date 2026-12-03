@@ -5,6 +5,12 @@ import { send, type OpsWriteResult } from "./write.js";
 
 export interface LinkRequestMutationResult { ok: boolean; message?: string }
 
+// Keep the read-only queue scoped to the same SQL predicates as CURRENT and
+// Hono. Merge/revert requests belong to a different administrative surface.
+const LINK_REQUEST_TYPES = new Set(["new_link", "existing_link", "alias"]);
+const LINK_AUDIT_TABLES = new Set(["x_identity_requests", "x_user_account_links", "x_users"]);
+const LINK_AUDIT_OPERATIONS = new Set(["UPDATE", "CREATE", "DELETE"]);
+
 /** Mutations remain disabled until MIG-0605 backend parity and independent review are accepted. */
 export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = false) {
   return {
@@ -26,7 +32,10 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
       if (pending.length > 100 || recentRejected.length > 10 || recentAudit.length > 30 ||
           requestIds.some(id => !id) || new Set(requestIds).size !== requestIds.length ||
           auditIds.some(id => !id) || new Set(auditIds).size !== auditIds.length ||
-          recentAudit.some(row => row.changedKeys.length > 6 ||
+          pending.some(row => !LINK_REQUEST_TYPES.has(row.request_type)) ||
+          recentRejected.some(row => !LINK_REQUEST_TYPES.has(row.request_type)) ||
+          recentAudit.some(row => !LINK_AUDIT_TABLES.has(row.table_name) ||
+            !LINK_AUDIT_OPERATIONS.has(row.operation) || row.changedKeys.length > 6 ||
             new Set(row.changedKeys).size !== row.changedKeys.length)) {
         return { status: "unavailable" };
       }
