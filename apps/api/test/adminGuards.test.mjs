@@ -1338,6 +1338,54 @@ test("MIG-0689: invalid approved-X receipt preserves identity and CostGuard deni
   }
 });
 
+test("MIG-0689: approved-X receipt never reinterprets BLOB links as JSON strings", async () => {
+  const cases = [
+    ["JSONB string matches selected ID", [[0x17, 0x61]], false, 403],
+    ["non-string JSONB", [[0x00]], false, 403],
+    ["invalid JSON BLOB", [[0xff]], false, 403],
+    ["valid TEXT plus same JSONB string", [[0x17, 0x61]], true, 200],
+    ["valid TEXT plus different JSONB string", [[0x17, 0x62]], true, 200],
+    ["valid TEXT plus invalid JSON BLOB", [[0xff]], true, 200],
+    ["valid TEXT plus mixed BLOBs", [[0x17, 0x62], [0x00], [0xff]], true, 200],
+    ["ordinary TEXT link", [], true, 200],
+  ];
+  for (const [label, blobs, linked, status] of cases) {
+    const g = guardApp({ user: U("admin", "a"), activeX: { requireApprovedActiveXId: true },
+      seed: (s) => {
+        const insertX = s.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, 'approved')");
+        const insertLink = s.prepare("INSERT INTO x_user_account_links (auth_user_id, x_user_id) VALUES ('u-1', ?)");
+        insertX.run("a");
+        if (linked) insertLink.run("a");
+        for (const bytes of blobs) {
+          const raw = Buffer.from(bytes);
+          insertX.run(raw);
+          insertLink.run(raw);
+        }
+        const stored = s.prepare("SELECT typeof(x_user_id) AS storage FROM x_user_account_links WHERE auth_user_id='u-1'").all();
+        assert.equal(stored.filter((row) => row.storage === "text").length, linked ? 1 : 0, label);
+        assert.equal(stored.filter((row) => row.storage === "blob").length, blobs.length, label);
+      },
+    });
+    try {
+      const response = await g.post();
+      assert.equal(response.status, status, label);
+      assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+      const result = await response.json();
+      if (linked) {
+        assert.equal(result.ok, true, label);
+        assert.deepEqual(result.activeX.approvedXIds, ["a"], label);
+      } else {
+        assert.equal(result.ok, false, label);
+        assert.equal(result.reason, "active_x_not_approved", label);
+      }
+      assert.equal(g.stats.reads, 1, label);
+      assert.equal(g.stats.batches, 0, label);
+    } finally {
+      g.sqlite.close();
+    }
+  }
+});
+
 // ---------------- default read guard for safe methods ----------------
 
 function readApp({ user, sessionState = "user" }) {

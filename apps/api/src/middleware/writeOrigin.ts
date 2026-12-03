@@ -298,7 +298,11 @@ export async function loadTosState(
          (WITH approved AS NOT MATERIALIZED (
             SELECT CASE
                      WHEN typeof(x_user_id) = 'text' AND length(CAST(x_user_id AS BLOB)) > ${MAX_APPROVED_X_IDS_JSON_PROJECTION_BYTES}
-                       THEN NULL ELSE x_user_id END AS x_user_id,
+                       THEN NULL
+                     -- JSON1 may interpret a BLOB as JSONB, including a string.
+                     -- Never let a non-TEXT persisted link become a string ID.
+                     WHEN typeof(x_user_id) = 'blob' THEN NULL
+                     ELSE x_user_id END AS x_user_id,
                    CASE
                      WHEN typeof(x_user_id) = 'text' AND length(CAST(x_user_id AS BLOB)) > ${MAX_APPROVED_X_IDS_JSON_PROJECTION_BYTES}
                        THEN 1 ELSE 0 END AS oversized
