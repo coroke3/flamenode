@@ -50,6 +50,20 @@ const REQUIRED_BACKGROUND_CRONS = new Map([
 // Retained notification/YouTube dispatch and recovery use these exact
 // Queue bindings and consumer targets. They are not part of the legacy
 // static-rebuild retirement; a coordinated replacement requires review.
+// The checked-in templates keep Queue dispatch opt-in. Production rollout
+// uses the separately approved Runtime/Build Variables procedure, not an
+// unreviewed change to the audited default. Do not retain arbitrary values.
+const QUEUE_ROLLOUT_FLAGS = new Set([
+  "QUEUE_DISPATCH_ENABLED",
+  "QUEUE_CONTINUATION_ENABLED",
+  "QUEUE_YOUTUBE_SYNC_ENABLED"
+]);
+const QUEUE_ROLLOUT_CONFIGS = new Set([
+  "wrangler.toml",
+  "workers/fast-jobs/wrangler.toml",
+  "workers/content-jobs/wrangler.toml",
+  "workers/sync-jobs/wrangler.toml"
+]);
 const REQUIRED_RETAINED_QUEUES = new Map([
   ["workers/fast-jobs/wrangler.toml", [
     ["queue.producer","NOTIFICATION_WAKE_QUEUE","flamenode-notification-wake"],
@@ -339,8 +353,12 @@ export function extractConfigRows(source,config) {
       // must never pass this CI gate. Validate without storing or echoing it.
       if(Object.hasOwn(block.fields,m[1]))
         throw Error(config+":"+(index+1)+": duplicate vars key "+m[1]);
-      try {decode(m[2].trim());}
+      let value;
+      try {value=decode(m[2].trim());}
       catch {throw Error(config+":"+(index+1)+": invalid vars TOML value (redacted)");}
+      if(QUEUE_ROLLOUT_FLAGS.has(m[1]) &&
+          (!QUEUE_ROLLOUT_CONFIGS.has(config)||value!=="0"))
+        throw Error(config+":"+(index+1)+": unexpected Queue rollout flag "+m[1]+" (value redacted; review required)");
       block.fields[m[1]]=true;
     }
   });
@@ -498,6 +516,13 @@ export function extractConfigRows(source,config) {
       bindingNames.set(r.setting,r.kind);
     }
   });
+  if(QUEUE_ROLLOUT_CONFIGS.has(config)) {
+    const vars=blocks.find(x=>x.section==="vars")?.fields;
+    for(const flag of QUEUE_ROLLOUT_FLAGS) {
+      if(!vars||!Object.hasOwn(vars,flag))
+        throw Error(config+": missing Queue rollout flag "+flag+" (review required)");
+    }
+  }
   if(config==="wrangler.toml" && !blocks.some(x=>x.section==="build"))
     throw Error(config+": missing guarded [build] section");
   const hasObservability=blocks.some(x=>x.section==="observability");

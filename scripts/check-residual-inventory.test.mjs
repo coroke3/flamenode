@@ -1606,3 +1606,55 @@ test("T93: indirect tracked Service Binding paths retain legacy retirement depen
   assert.ok(historical.missing.some(r=>r.config===fastPath&&r.setting==="TO_API"));
   assert.equal(baseline.unknown.length,31);
 });
+
+
+test("T94: Queue rollout flags cannot silently enable dispatch or move to another template",()=>{
+  const flags=["QUEUE_DISPATCH_ENABLED","QUEUE_CONTINUATION_ENABLED","QUEUE_YOUTUBE_SYNC_ENABLED"];
+  const guarded=[["wrangler.toml",web],[fastPath,fast],[contentPath,content],[syncPath,sync]];
+  const unguarded=[[sitePath,site],[apiPath,api],[appPath,app],[opsPath,ops]];
+  const secret="never-print-rollout-test-value";
+  for(const [path,source] of guarded) {
+    const baseline=extractConfigRows(source,path);
+    for(const flag of flags) {
+      const assignment=flag+' = "0"';
+      assert.ok(source.includes(assignment),path+" "+flag);
+      for(const value of ['"1"','"true"','"false"','" 0 "','""',"0","false","true",'["0"]','"'+secret+'"']) {
+        const mutated=source.replace(assignment,flag+" = "+value);
+        assert.throws(()=>checkResidualInventory({sources:{[path]:mutated}}),
+          error=>error.message.includes("unexpected Queue rollout flag "+flag)&&
+            error.message.includes("value redacted")&&!error.message.includes(secret),path+" "+flag);
+      }
+      for(const replacement of ["","# "+assignment]) {
+        const mutated=source.replace(assignment,replacement);
+        assert.throws(()=>checkResidualInventory({sources:{[path]:mutated}}),
+          new RegExp("missing Queue rollout flag "+flag),path+" "+flag);
+      }
+      for(const value of ["'0'",'"\\u0030"','"0" # same decoded default']) {
+        const equivalent=source.replace(assignment,flag+" = "+value);
+        assert.deepEqual(extractConfigRows(equivalent,path),baseline,path+" "+flag);
+      }
+    }
+  }
+  for(const [path,source] of unguarded) {
+    const baseline=extractConfigRows(source,path);
+    for(const flag of flags)for(const value of ['"0"','"1"','"'+secret+'"']){
+      const assignment=flag+" = "+value;
+      const mutated=source.includes("\n[vars]\n")
+        ? source.replace("\n[vars]\n","\n[vars]\n"+assignment+"\n")
+        : source+"\n[vars]\n"+assignment+"\n";
+      assert.throws(()=>checkResidualInventory({sources:{[path]:mutated}}),
+        error=>error.message.includes("unexpected Queue rollout flag "+flag)&&!error.message.includes(secret),path+" "+flag);
+    }
+    assert.deepEqual(extractConfigRows(source,path),baseline);
+  }
+  const r=checkResidualInventory();
+  assert.deepEqual(r.missing,[]);
+  assert.deepEqual(r.stale,[]);
+  assert.equal(r.declaredCount,51);
+  assert.equal(r.documentedCount,51);
+  assert.equal(r.unknown.length,31);
+  assert.equal(r.legacyQueueDependencies.length,4);
+  assert.equal(r.indirectLegacyQueueDependencies.length,0);
+  assert.equal(r.legacyServiceDependencies.length,1);
+  assert.equal(r.indirectLegacyServiceDependencies.length,0);
+});
