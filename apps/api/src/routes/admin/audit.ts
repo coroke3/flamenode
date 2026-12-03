@@ -70,6 +70,9 @@ async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
     if (declared !== null) {
       const length = Number(declared);
       if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+        // Header-only rejection never acquires a reader. Release the unread
+        // request body best-effort, without waiting for provider cancellation.
+        try { void request.body?.cancel().catch(() => undefined); } catch { /* best effort */ }
         return { kind: "too_large" };
       }
     }

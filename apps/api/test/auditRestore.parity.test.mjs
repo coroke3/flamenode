@@ -325,7 +325,7 @@ test("T00 authenticated audit POST body stream failure cannot leak exception det
   }
 });
 
-test("T00 audit POST oversized streams return before cancellation and release reader locks", async () => {
+test("T00 audit POST declared and streamed oversize return before cancellation and release reader locks", async () => {
   const ctx = setup({ useRealSessionMiddleware: true });
   seedRestorableAnnouncement(ctx.sqlite);
   const initial = changes(ctx.sqlite);
@@ -335,28 +335,34 @@ test("T00 audit POST oversized streams return before cancellation and release re
       "/api/admin/audit/dry-run",
       "/api/admin/audit/restore",
     ]) {
-      for (const cleanup of ["pending", "reject", "throw", "resolve"]) {
+      for (const [declaredOversize, cleanup] of [false, true].flatMap(declared =>
+        ["pending", "reject", "throw", "resolve"].map(cleanup => [declared, cleanup]))) {
         let cancelCount = 0;
+        let pulls = 0;
         let settle;
         const pending = new Promise(resolve => { settle = resolve; });
         const stream = new ReadableStream({
           start(controller) {
-            controller.enqueue(new Uint8Array(65536));
-            controller.enqueue(new Uint8Array(1));
+            if (!declaredOversize) {
+              controller.enqueue(new Uint8Array(65536));
+              controller.enqueue(new Uint8Array(1));
+            }
           },
+          pull() { pulls++; },
           cancel() {
             cancelCount++;
             if (cleanup === "pending") return pending;
             if (cleanup === "reject") return Promise.reject(new Error("private cleanup failure"));
             if (cleanup === "throw") throw new Error("private cleanup failure");
           },
-        });
+        }, { highWaterMark: 0 });
         const request = new Request(SITE + path, {
           method: "POST",
           headers: {
             Origin: SITE,
             Cookie: `__Secure-authjs.session-token=${SQLITE_AUTH_SESSION_TOKEN}`,
             "content-type": "application/json",
+            ...(declaredOversize ? { "content-length": "65537" } : {}),
           },
           body: stream, duplex: "half",
         });
@@ -368,10 +374,11 @@ test("T00 audit POST oversized streams return before cancellation and release re
               timer = setTimeout(() => reject(new Error("oversize response awaited cleanup")), 1000);
             }),
           ]);
-          assert.equal(result.status, 413, path + "/" + cleanup);
+          assert.equal(result.status, 413, `${path}/${declaredOversize}/${cleanup}`);
           assert.equal(result.headers.get("Cache-Control"), "private, no-store");
           assert.deepEqual(await result.json(), { ok: false, message: "リクエストが大きすぎます。" });
           assert.equal(cancelCount, 1);
+          if (declaredOversize) assert.equal(pulls, 0, "header-only rejection must not pull body bytes");
           assert.equal(request.body.locked, false);
           assert.equal(ctx.stats.batches, 0);
           assert.deepEqual(changes(ctx.sqlite), initial);
