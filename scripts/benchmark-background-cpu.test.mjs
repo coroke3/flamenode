@@ -11,15 +11,17 @@ import {
   createStrictD1TraceReplay, createStrictD1TraceRecorder,
   createStrictJobInputRecorder, createStrictJobInputReplay,
   captureStrictScoreDiagnostic, replayStrictScoreDiagnostic, scoreDiagnosticJobSource,
+  captureStrictPageRenderRecoveryDiagnostic, replayStrictPageRenderRecoveryDiagnostic,
+  pageRenderDiagnosticWrapperSource, runPageRenderRecoveryDiagnosticPair, profilePageRenderReplay,
   auditCleanupDiagnosticJobSource, captureStrictAuditCleanupDiagnostic, replayStrictAuditCleanupDiagnostic,
   auditCleanupDiagnosticStateSql, assertAuditCleanupDiagnosticState, runAuditCleanupDiagnosticPair, auditCleanupDiagnosticWrapperSource,
   auditCleanupDiagnosticFingerprints,
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
-  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild,
+  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild, readBackgroundBuildResponse, readBackgroundDiagnosticResponse,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -75,6 +77,18 @@ test("dry-run and run are explicitly exclusive, remote is rejected, each kind ha
   assert.deepEqual(parseArgs(["--run", "--probe", "--only", "score-recalc"]).only, ["score-recalc"]);
   assert.equal(parseArgs(["--run"]).only, null);
   assert.equal(parseArgs(["--score-diagnostic"]).scoreDiagnostic, true);
+  const render = ["--render", "report.json"];
+  assert.equal(parseArgs(render).render, "report.json");
+  for (const ignored of [
+    ["--run"], ["--dry-run"], ["--probe"], ["--only", "score-recalc"],
+    ["--samples", "50"], ["--cold-samples", "50"], ["--warmup", "10"],
+    ["--port", "8789"], ["--inspector-port", "9240"], ["--out", "other.json"],
+    ["--render", "other.json"],
+  ]) {
+    for (const args of [[...render, ...ignored], [...ignored, ...render]]) {
+      assert.throws(() => parseArgs(args), /--render accepts only a report filename/);
+    }
+  }
   // Empty selection previously exited 0 without opening a target or measuring a job.
   const empty = spawnSync(process.execPath, ["scripts/benchmark-background-cpu.mjs", "--run", "--only", ","],
     { cwd: process.cwd(), encoding: "utf8", timeout: 10_000 });
@@ -120,6 +134,16 @@ test("T04 budget compares max against 8ms with API judge's noise and resolution 
   assert.equal(judgeBackground([1,2,4],0,0.1).verdict,"PASS");
   assert.equal(judgeBackground([1,2,9],0,0.1).verdict,"FAIL");
   assert.equal(judgeBackground([1,2,9],5,0.1).verdict,"INCONCLUSIVE");
+  // The D-14-1 noise guard applies to the exported/dry-run helper too,
+  // even when the shared API judge would return PASS.
+  for (const max of [4, 6, 7.8, 8, 12]) {
+    const values = [1, 2, max];
+    assert.equal(judgeBackground(values, 4, 0.1).verdict, "INCONCLUSIVE");
+    const rows = values.map(cpuMs => ({ kind: "normal", cpuMs, resolutionMs: 0.1, status: 200, bytes: 2, d1: 0 }));
+    assert.equal(aggregateBackgroundSamples(rows, 4, 0.1).verdict, "INCONCLUSIVE");
+  }
+  assert.equal(judgeBackground([1,2,3.999],4,0.1).verdict,"PASS");
+  assert.equal(judgeBackground([1,2,6],3.999,0.1).verdict,"PASS");
   assert.equal(limitRecommendation(0.5),14);
   assert.equal(limitRecommendation(8),0);
   assert.equal(limitRecommendation(0),null);
@@ -257,10 +281,10 @@ test("workerd V8 sampling excludes idle CPU but includes all intervals and unsam
 });
 
 /** Loads the generated wrapper around a stub entry; counts calls reaching the REAL fetch. */
-async function loadWrapper(entrySource) {
+async function loadWrapper(entrySource, buildTag = "b0") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-bg-wrapper-test-"));
   fs.writeFileSync(path.join(dir, "entry.mjs"), entrySource);
-  fs.writeFileSync(path.join(dir, "wrapper.mjs"), wrapperSource("entry.mjs", dir));
+  fs.writeFileSync(path.join(dir, "wrapper.mjs"), wrapperSource("entry.mjs", dir, [], buildTag));
   const original = globalThis.fetch;
   const realCalls = [];
   globalThis.fetch = async (...args) => { realCalls.push(args); throw Error("real fetch reached"); };
@@ -269,7 +293,7 @@ async function loadWrapper(entrySource) {
     const call = async (spec, env = { DB: { prepare: () => ({ first: async () => ({}) }) } }) => {
       const res = await mod.default.fetch(new Request("http://127.0.0.1" + spec.path,
         { method: "POST", body: spec.body }), env, {});
-      return { status: res.status, text: await res.text() };
+      return { status: res.status, buildTag: res.headers.get("X-FlameNode-Bench-Build"), text: await res.text() };
     };
     return { call, realCalls, restore: () => { globalThis.fetch = original; fs.rmSync(dir, { recursive: true, force: true }); } };
   } catch (e) { globalThis.fetch = original; throw e; }
@@ -1813,6 +1837,7 @@ test("MIG-0610 T00b2: restricted score diagnostic captures and replays exact res
       [r => { r.inputs[0].value++; }, /logical input mismatch/],
       [r => { r.trace[0].request.binds[0][1]++; }, /request mismatch/],
       [r => { r.trace[0].request.sql += " "; }, /request mismatch/],
+      [r => { r.trace[0].request.extra = undefined; }, /request mismatch/],
       [r => { r.trace[0].result.meta.changes++; }, /change receipt mismatch/],
       [r => { delete r.trace[0].result.meta; }, /invalid D1 trace data|change receipt/],
     ]) {
@@ -1935,8 +1960,20 @@ test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job
   });
   try {
     const nowMs = 1760000000123;
-    const send = (input, env) => worker.fetch(new Request("http://localhost/__bench/score-diagnostic",
-      { method: "POST", body: JSON.stringify(input) }), env, {});
+    const send = async (input, env) => {
+      const response = await worker.fetch(new Request("http://localhost/__bench/score-diagnostic",
+        { method: "POST", body: JSON.stringify(input) }), env, {});
+      assert.equal(response.headers.get("X-FlameNode-Bench-Build"), "b0");
+      return response;
+    };
+    for (const [route, body, status] of [
+      ["/__bench/build", "{}", 200], ["/__bench/score-seed", "invalid!", 422],
+      ["/__bench/score-state", "{}", 422], ["/__bench/job", "{}", 404],
+    ]) {
+      const response = await worker.fetch(new Request("http://localhost"+route,{method:"POST",body}),{},{});
+      assert.equal(response.status,status);
+      assert.equal(response.headers.get("X-FlameNode-Bench-Build"),"b0");
+    }
     for (const [kind, changes] of [["normal", 1], ["limit", 150], ["invalid", 0]]) {
       const calls = [];
       const provider = { prepare(sql) { return { bind(...args) { return { async run() {
@@ -2340,17 +2377,23 @@ function campaignGoldenFixture() {
 }
 
 function campaignFixture(only = null, g18 = only === null ? campaignGoldenFixture() : null) {
-  const row = ({ id, worker, expectedD1 }) => ({ id, worker, noiseMs: 0.1, validMeasure: true, firstInvalidSample: null,
+  const row = ({ id, worker, expectedD1, limit }) => ({ id, worker, ...(limit === undefined ? {} : { limitItems: limit }), noiseMs: 0.1, validMeasure: true, firstInvalidSample: null,
+    warmupCounts: {normal:10,limit:10,invalid:10},
     summary: { overallMax: 1, resolutionMs: 0.1, verdict: "PASS",
       kinds: Object.fromEntries(["normal", "limit", "invalid", "cold"].map(kind => [kind,
         { n: 50, p50: 0.5, p95: 0.9, max: 1, unexpectedStatus: 0, maxD1Statements: expectedD1 ?? 1,
           ...(expectedD1 === undefined ? {} : { minD1Statements: expectedD1 }) }])) } });
   const workers = new Set(JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(j => j.worker));
   if (only === null) for (const item of plan().filter(s => s.kind === "scheduled")) workers.add(item.worker);
-  const baselineReceipts = [...workers].map(worker => ({ worker, samples: Array.from({ length: 50 }, () =>
+  const baselineReceipts = [...workers].map(worker => ({ worker, warmupDiscarded:10, samples: Array.from({ length: 50 }, () =>
     ({ status: 200, responseText: "ok", bytes: 2, cpuMs: 0.1, resolutionMs: 0.1 })) }));
-  return { label: "LOCAL ONLY - NOT PRODUCTION", samples: 50, coldSamples: 50,
-    campaign: { only }, g18, baselineReceipts, d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
+  const captured = [...workers].flatMap(worker => [1,17].map(n =>
+    captureBackgroundCalibration(worker,n,Array.from({length:30},(_,i)=>({
+      status:200,responseText:"ok",bytes:2,cpuMs:n/100+i/1000,resolutionMs:0.1,
+    })),10)));
+  return { label: "LOCAL ONLY - NOT PRODUCTION", samples: 50, coldSamples: 50, warmupDiscarded:10,
+    campaign: { only }, g18, baselineReceipts, calibration:captured.map(r=>r.summary),
+    calibrationReceipts:captured.map(r=>r.receipt), d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
     triggers: only === null ? plan().filter(s => s.kind === "scheduled").map(row) : [],
     jobs: JOBS.filter(j => !j.golden && (only === null || only.includes(j.id))).map(row) };
 }
@@ -2820,6 +2863,7 @@ test("MIG-0610 T00b2: audit cleanup pinned source admits exact nine-operation ca
       for(const mutate of [
         x=>{x.trace.pop();},x=>{x.trace[0].result.audit_compact_after_days=15;},
         x=>{x.trace[1].request.sql+=" ";},x=>{x.trace[1].request.binds[0][1]++;},
+        x=>{x.trace[0].request.extra=undefined;},x=>{x.trace[1].request.extra=undefined;},
         x=>{x.trace[1].result.meta.changes++;},x=>{[x.inputs[0],x.inputs[1]]=[x.inputs[1],x.inputs[0]];},
         x=>{x.inputs[2].value++;},x=>{x.result.retry_count=1;},
       ]) {
@@ -2980,8 +3024,12 @@ test("MIG-0610 T00b2: generated audit cleanup HTTP routes run pinned job and fai
     fs.writeFileSync(filename,generated);
     const {default:worker}=await import(pathToFileURL(filename).href);
     const job=auditCleanupDiagnosticJobSource(pinned,REPO);
-    const send=(route,body,env={},method="POST")=>worker.fetch(new Request("http://localhost"+route,
-      {method,...(method==="POST"?{body}: {})}),env);
+    const send=async(route,body,env={},method="POST")=>{
+      const response=await worker.fetch(new Request("http://localhost"+route,
+        {method,...(method==="POST"?{body}: {})}),env);
+      assert.equal(response.headers.get("X-FlameNode-Bench-Build"),"audit-build");
+      return response;
+    };
     const diagnostic=(input,env)=>send("/__bench/audit-diagnostic",JSON.stringify(input),env);
     assert.equal(await (await send("/__bench/build",null,{},"GET")).text(),"audit-build");
     for(const route of ["/__bench/job","/__bench/scheduled","/__bench/score-diagnostic"])
@@ -3102,6 +3150,69 @@ test("MIG-0610: startup and cold reload require the exact live invocation build"
   }
 });
 
+
+test("MIG-0610: ordinary background seed and measured responses require the live build tag", async () => {
+  const tag = "invocation-1", base = "http://127.0.0.1:8789";
+  for (const route of ["/__bench/noop", "/__bench/seed", "/__bench/scheduled?cron=15%20*%20*%20*%20*", "/__bench/job?job=score-recalc"]) {
+    for (const mode of ["exact", "exact-error", "missing", "foreign", "old", "combined",
+      "redirected", "redirect-error", "exited-before", "exited-headers", "exited-body", "body-error"]) {
+      let calls = 0, drains = 0, cancels = 0, live = mode !== "exited-before";
+      const fetchImpl = async (url, options) => {
+        calls++;
+        assert.equal(url, base + route);
+        assert.equal(options.redirect, "error");
+        assert.equal(options.method, "POST");
+        assert.equal(options.body, "{}");
+        assert.ok(options.signal instanceof AbortSignal);
+        if (mode === "redirect-error") throw new Error("redirect blocked");
+        if (mode === "exited-headers") live = false;
+        const value = mode === "missing" ? null : mode === "foreign" ? "foreign-1" :
+          mode === "old" ? "invocation-0" : mode === "combined" ? tag + ", " + tag : tag;
+        return {
+          status: mode === "exact-error" ? 503 : 200,
+          redirected: mode === "redirected",
+          headers: { get(name) { assert.equal(name, "X-FlameNode-Bench-Build"); return value; } },
+          body: { cancel() { cancels++; return new Promise(() => {}); } },
+          async arrayBuffer() {
+            drains++;
+            if (mode === "body-error") throw new Error("body failure");
+            if (mode === "exited-body") live = false;
+            return new Uint8Array([111, 107]).buffer;
+          },
+        };
+      };
+      const read = readBackgroundBuildResponse({url: base + route, tag, isAlive: () => live, body: "{}", fetchImpl});
+      if (mode === "exact" || mode === "exact-error") {
+        const result = await read;
+        assert.equal(result.status, mode === "exact-error" ? 503 : 200);
+        assert.deepEqual([...new Uint8Array(result.body)], [111, 107]);
+      } else await assert.rejects(read, /target exited|build mismatch|redirect blocked|body failure/);
+      assert.equal(calls, mode === "exited-before" ? 0 : 1);
+      assert.equal(drains, ["exact", "exact-error", "exited-body", "body-error"].includes(mode) ? 1 : 0);
+      assert.equal(cancels, ["missing", "foreign", "old", "combined", "redirected", "exited-headers"].includes(mode) ? 1 : 0);
+    }
+  }
+});
+
+test("MIG-0610: generated ordinary wrapper stamps both success and error receipts", async () => {
+  for (const tag of ["invocation-0", "invocation-1"]) {
+    const w = await loadWrapper("export default { async scheduled() {}, async queue() {} };", tag);
+    try {
+      for (const [path, body, status] of [
+        ["/__bench/build", "{}", 200], ["/__bench/noop", "{}", 200],
+        ["/__bench/seed", "{}", 200], ["/__bench/seed", "{", 500],
+        ["/__bench/d1?n=99", "{}", 400], ["/__bench/job?job=missing", "{}", 404],
+        ["/__bench/scheduled", "{}", 200], ["/__bench/queue", '{"count":11}', 400],
+      ]) {
+        const r = await w.call({path, body});
+        assert.equal(r.status, status, path);
+        assert.equal(r.buildTag, tag, path);
+        if (path === "/__bench/build") assert.equal(r.text, tag);
+      }
+    } finally { w.restore(); }
+  }
+});
+
 test("MIG-0610: local page-render recovery executes version-pending SELECT and exact bounded doorbells", async () => {
   const job = jobById("page-render-recovery");
   // Import the real stage; do not replace the worker's recovery function
@@ -3138,6 +3249,22 @@ test("MIG-0610: local page-render recovery executes version-pending SELECT and e
       assert.equal(reads,1);
       assert.equal(result.processed,count);
       assert.equal(job.check(kind,result),true);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM public_page_renders ORDER BY requested_at").all(),before);
+      const strictDb={
+        prepare(query){return {bind(...args){return {async all(){
+          reads++;return {success:true,results:sqlite.prepare(query).all(...args),meta:{changes:0}};
+        }}}}},
+        batch(){throw Error("unexpected recovery batch");},exec(){throw Error("unexpected recovery exec");},
+      };
+      reads=0;
+      const capture=await captureStrictPageRenderRecoveryDiagnostic({db:strictDb,kind,invoke:worker.runPageRenderRecoveryStage});
+      assert.equal(capture.verdict,"NOT_MEASURED");
+      assert.equal(reads,1);
+      assert.deepEqual(sqlite.prepare("SELECT * FROM public_page_renders ORDER BY requested_at").all(),before);
+      const replay=await replayStrictPageRenderRecoveryDiagnostic({capture,kind,invoke:worker.runPageRenderRecoveryStage});
+      assert.equal(replay.verdict,"NOT_MEASURED");
+      assert.equal(reads,1);
+      assert.deepEqual(replay.doorbells,result.doorbells);
       assert.deepEqual(sqlite.prepare("SELECT * FROM public_page_renders ORDER BY requested_at").all(),before);
       const response = d1 => JSON.stringify({ok:true,outbound:0,d1,d1CountSemantics:BACKGROUND_D1_COUNT_SEMANTICS,result});
       assert.equal(validateJobSample(job,kind,200,response(1)),true);
@@ -3191,7 +3318,7 @@ test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima
     }
   }
 
-  const options = { only, warmup: 1, samples: 50, coldSamples: 50 };
+  const options = { only, warmup: 10, samples: 50, coldSamples: 50 };
   const run = async (faultKind = null, value = 1, stage = "measured") => {
     let calls = 0, reloads = 0, seeds = 0;
     const results = [];
@@ -3200,11 +3327,11 @@ test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima
       async reload() { reloads++; },
       async run(spec) {
         const input = /kind=([^&]+)/.exec(spec.path)[1];
-        const kind = calls >= 153 ? "cold" : input;
-        const inKind = kind === "cold" ? calls - 153 : calls % 51;
+        const kind = calls >= 180 ? "cold" : input;
+        const inKind = kind === "cold" ? calls - 180 : calls % 60;
         calls++;
         const n = input === "invalid" ? 0 : input === "limit" ? 5 : 1;
-        const d1 = kind === faultKind && inKind === (stage === "warmup" || kind === "cold" ? 0 : 1)
+        const d1 = kind === faultKind && inKind === (stage === "warmup" || kind === "cold" ? 0 : options.warmup)
           ? value : 1;
         const result = { processed: n, skipped: n === 0 ? 1 : 0,
           doorbells: Array.from({ length: n }, (_, i) => ({
@@ -3214,7 +3341,7 @@ test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima
         return { status: 200, responseText, bytes: Buffer.byteLength(responseText, "utf8"), cpuMs: 1, resolutionMs: 0.1 };
       },
     }, { id: "fast" }, options, 0.1, 0.1, results);
-    assert.deepEqual([calls, seeds, reloads, results.length], [203, 203, 50, 1]);
+    assert.deepEqual([calls, seeds, reloads, results.length], [230, 230, 50, 1]);
     const report = campaignFixture(only);
     report.jobs = results;
     return report;
@@ -3235,4 +3362,621 @@ test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima
   assert.equal(warmup.jobs[0].summary.kinds.normal.minD1Statements, 1);
   assert.equal(warmup.jobs[0].firstInvalidSample.stage, "warmup");
   check(warmup, "INVALID", "INVALID");
+});
+
+
+test("MIG-0610: named-job campaign receipts require the exact fixture input cap", () => {
+  const check = (report, id, campaign, verdict) => {
+    const persisted = JSON.parse(JSON.stringify(report));
+    assert.equal(backgroundCampaignReceipt(persisted), campaign);
+    assert.equal(emitBackgroundReport(persisted, { only: persisted.campaign.only }, () => {}, () => {}),
+      campaign === "FULL" || campaign === "PARTIAL" ? 0 : 2);
+    const line = renderMarkdown(persisted).split("\n").find(line =>
+      line.startsWith("| `" + id + "` | " + persisted.jobs.find(row => row.id === id).worker + " |"));
+    assert.ok(line?.includes("**" + verdict + "**"), line);
+    if (verdict !== "PASS") assert.ok(line.endsWith(" | - |"), "unverified cap recommendation");
+  };
+  for (const job of JOBS.filter(j => !j.golden)) {
+    const only = [job.id];
+    check(campaignFixture(only), job.id, "PARTIAL", "PASS");
+    for (const value of [0, job.limit + 1, String(job.limit), null, -1, 1.5]) {
+      const report = campaignFixture(only);
+      report.jobs[0].limitItems = value;
+      check(report, job.id, "INVALID", "INVALID");
+    }
+    const missing = campaignFixture(only);
+    delete missing.jobs[0].limitItems;
+    check(missing, job.id, "INVALID", "NOT_MEASURED");
+  }
+});
+
+test("MIG-0610: idle scheduled trigger receipts cannot claim a named-job input cap", () => {
+  const report = campaignFixture();
+  assert.equal(backgroundCampaignReceipt(report), "FULL");
+  const trigger = report.triggers[0];
+  trigger.limitItems = 100;
+  assert.equal(backgroundCampaignReceipt(report), "INVALID");
+  assert.equal(emitBackgroundReport(report, { only: null }, () => {}, () => {}), 2);
+  const line = renderMarkdown(report).split("\n").find(line =>
+    line.startsWith("| `" + trigger.id + "` | " + trigger.worker + " |"));
+  assert.ok(line?.includes("**INVALID**"), line);
+});
+
+
+test("MIG-0610: persisted campaign requires completed standard warmup receipts for every worker and kind", () => {
+  for (const only of JOBS.filter(j => !j.golden).map(j => [j.id])) {
+    const check = (report, expected, rowVerdict) => {
+      const persisted = JSON.parse(JSON.stringify(report));
+      assert.equal(backgroundCampaignReceipt(persisted), expected);
+      assert.equal(emitBackgroundReport(persisted, {only}, () => {}, () => {}),
+        expected === "PARTIAL" ? 0 : 2);
+      if (rowVerdict) {
+        const line = renderMarkdown(persisted).split("\n").find(line => line.startsWith("| " + "\x60" + only[0] + "\x60 | " + report.jobs[0].worker + " |"));
+        assert.ok(line?.includes("**"+rowVerdict+"**"), line);
+        if (rowVerdict !== "PASS") assert.ok(line.endsWith(" | - |"), line);
+      }
+    };
+    check(campaignFixture(only),"PARTIAL","PASS");
+    const legacy = campaignFixture(only); delete legacy.warmupDiscarded;
+    delete legacy.jobs[0].warmupCounts; delete legacy.baselineReceipts[0].warmupDiscarded;
+    check(legacy,"LEGACY","NOT_MEASURED");
+    for (const n of [0,1,9,501,10.5,"10",null]) {
+      const report = campaignFixture(only);
+      report.warmupDiscarded = n; report.baselineReceipts[0].warmupDiscarded = n;
+      report.jobs[0].warmupCounts = {normal:n,limit:n,invalid:n};
+      check(report,"INVALID","INVALID");
+    }
+    for (const counts of [null,[],{}, {normal:10,limit:10}, {normal:9,limit:10,invalid:10},
+      {normal:10,limit:11,invalid:10},{normal:10,limit:10,invalid:"10"},
+      {normal:10,limit:10,invalid:10,cold:10}]) {
+      const report=campaignFixture(only); report.jobs[0].warmupCounts=counts;
+      check(report,"INVALID","INVALID");
+    }
+    const missing=campaignFixture(only);delete missing.jobs[0].warmupCounts;
+    check(missing,"INVALID","NOT_MEASURED");
+    for (const n of [undefined,0,9,11,"10",null]) {
+      const report=campaignFixture(only); report.baselineReceipts[0].warmupDiscarded=n;
+      check(report,"INVALID");
+    }
+    for (const n of [11,500]) {
+      const report=campaignFixture(only);report.warmupDiscarded=n;
+      report.baselineReceipts[0].warmupDiscarded=n;
+      report.jobs[0].warmupCounts={normal:n,limit:n,invalid:n};
+      for(const row of report.calibrationReceipts) row.warmupDiscarded=n;
+      check(report,"PARTIAL","PASS");
+    }
+  }
+});
+
+test("MIG-0610: idle scheduled rows also retain actual validated warmups", async () => {
+  const opts = {warmup:10,samples:50,coldSamples:50};
+  for(const bad of [null,0,60,120]){
+    const rows=[];let calls=0,reloads=0;
+    const worker=WORKERS[0];
+    const target={async reload(){reloads++;},async run(){
+      const ok=calls++!==bad;
+      const responseText=JSON.stringify({ok,outbound:0,d1:1,d1CountSemantics:BACKGROUND_D1_COUNT_SEMANTICS});
+      return {status:200,responseText,bytes:Buffer.byteLength(responseText,"utf8"),cpuMs:1,resolutionMs:0.1};
+    }};
+    await measureScheduledTriggers(target,worker,plan(),opts,0.1,0.1,rows);
+    assert.deepEqual([calls,reloads,rows.length],[230,50,1]);
+    const expected={normal:10,limit:10,invalid:10};
+    if(bad!==null)expected[["normal","limit","invalid"][bad/60]]=9;
+    assert.deepEqual(rows[0].warmupCounts,expected);
+    assert.equal(rows[0].validMeasure,bad===null);
+    const report=campaignFixture();
+    report.triggers=report.triggers.map(row=>row.worker===worker.id?rows[0]:row);
+    assert.equal(backgroundCampaignReceipt(report),bad===null?"FULL":"INVALID");
+  }
+});
+
+
+test("MIG-0610: persisted D1 calibration must reconcile every worker and both measured workloads", () => {
+  const check=(r,expected)=>{
+    const persisted=JSON.parse(JSON.stringify(r));
+    assert.equal(backgroundCampaignReceipt(persisted),expected);
+    assert.equal(emitBackgroundReport(persisted,{only:persisted.campaign.only},()=>{},()=>{}),
+      ["FULL","PARTIAL"].includes(expected)?0:2);
+    const md=renderMarkdown(persisted);
+    assert.equal(md.includes("Local D1 simulator calibration:"),["FULL","PARTIAL"].includes(expected));
+    assert.equal(md.includes("**PASS**"),["FULL","PARTIAL"].includes(expected));
+  };
+  for(const scope of [null,["score-recalc"],["cache-cleanup"],["score-recalc","cache-cleanup"]]){
+    const valid=scope===null?"FULL":"PARTIAL";
+    check(campaignFixture(scope),valid);
+    const legacy=campaignFixture(scope);delete legacy.calibrationReceipts;
+    check(legacy,"LEGACY");
+    const faults=[
+      r=>r.calibrationReceipts=null,r=>r.calibrationReceipts={},r=>r.calibrationReceipts=[],
+      r=>r.calibrationReceipts.pop(),r=>r.calibrationReceipts.push(r.calibrationReceipts[0]),
+      r=>r.calibrationReceipts[1]=r.calibrationReceipts[0],
+      r=>r.calibrationReceipts[0].worker="unknown",r=>r.calibrationReceipts[0].n=2,
+      r=>r.calibrationReceipts[0].n="1",r=>r.calibrationReceipts[0].route="other",
+      r=>r.calibrationReceipts[0].warmupDiscarded=9,r=>delete r.calibrationReceipts[0].warmupDiscarded,
+      r=>r.calibrationReceipts[0].samples=null,r=>r.calibrationReceipts[0].samples.pop(),
+      r=>r.calibrationReceipts[0].samples.push(r.calibrationReceipts[0].samples[0]),
+      r=>delete r.calibrationReceipts[0].samples[0],
+      r=>r.calibrationReceipts[0].samples[0]=null,
+      r=>r.calibrationReceipts[0].samples[0].status=503,
+      r=>r.calibrationReceipts[0].samples[0].responseText="no",
+      r=>r.calibrationReceipts[0].samples[0].bytes=3,
+      r=>r.calibrationReceipts[0].samples[0].cpuMs=-1,
+      r=>r.calibrationReceipts[0].samples[0].resolutionMs=0.01,
+      r=>r.calibrationReceipts[0].samples[0].cpuMs=99,
+      r=>delete r.calibration,r=>r.calibration=null,r=>r.calibration.pop(),
+      r=>r.calibration[1]=r.calibration[0],r=>r.calibration[0].worker="unknown",
+      r=>r.calibration[0].n=2,r=>r.calibration[0].route="other",
+      r=>r.calibration[0].p50=0,r=>r.calibration[0].max=0,
+    ];
+    for(const mutate of faults){const r=campaignFixture(scope);mutate(r);check(r,"INVALID");}
+    const reordered=campaignFixture(scope);reordered.calibration.reverse();reordered.calibrationReceipts.reverse();
+    check(reordered,valid);
+  }
+  const samples=Array.from({length:30},(_,i)=>({status:200,responseText:"ok",bytes:2,
+    cpuMs:i/1000,resolutionMs:0.1,privateField:"not exported"}));
+  const captured=captureBackgroundCalibration("sync",1,samples,10);
+  assert.deepEqual(captured.summary,{worker:"sync",route:"d1-trivial-reads",n:1,p50:0.014,max:0.029});
+  samples[0].cpuMs=999;samples[29].status=503;
+  assert.equal(captured.receipt.samples[0].cpuMs,0);
+  assert.equal(captured.receipt.samples[29].status,200);
+  assert.equal(Object.hasOwn(captured.receipt.samples[0],"privateField"),false);
+});
+
+
+test("MIG-0610: offline rendering cannot promote an ineligible scoped campaign or recommend its cap", () => {
+  const verify = (report, expected, eligible) => {
+    const persisted = JSON.parse(JSON.stringify(report));
+    const logs = [];
+    const before = JSON.stringify(persisted);
+    assert.equal(backgroundCampaignReceipt(persisted), expected);
+    assert.equal(emitBackgroundMarkdown(persisted, value => logs.push(value)), eligible ? 0 : 2);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0], renderMarkdown(persisted));
+    assert.equal(JSON.stringify(persisted), before);
+    assert.ok(logs[0].startsWith("Campaign receipt: " + expected + " "));
+    if (!eligible) {
+      assert.ok(!logs[0].includes("**PASS**"));
+      assert.ok(!logs[0].includes("Local D1 simulator calibration:"));
+    }
+    return logs[0];
+  };
+  for (const scope of [null, ["score-recalc"], ["score-recalc", "cache-cleanup"]]) {
+    const complete = scope === null ? "FULL" : "PARTIAL";
+    assert.ok(verify(campaignFixture(scope), complete, true).includes("**PASS**"));
+    for (const [mutate, expected] of [
+      [r => { delete r.baselineReceipts; }, "LEGACY"],
+      [r => { delete r.d1CountSemantics; }, "LEGACY"],
+      [r => { delete r.warmupDiscarded; }, "LEGACY"],
+      [r => { delete r.calibrationReceipts; }, "LEGACY"],
+      [r => { r.baselineReceipts[0].samples[0].cpuMs = 5; }, "INVALID"],
+      [r => { r.baselineReceipts[0].samples[0].resolutionMs = 1; }, "INVALID"],
+      [r => { r.baselineReceipts[0].warmupDiscarded = 9; }, "INVALID"],
+      [r => { r.jobs[0].worker = "foreign"; }, "INVALID"],
+      [r => { r.jobs.push(r.jobs[0]); }, "INVALID"],
+      [r => { r.campaign.only = ["unknown"]; }, "INVALID"],
+      [r => { r.g18 = {deterministic:true,matchesBaseline:true}; }, "INVALID"],
+      [r => { r.jobs = "not an array"; }, "INVALID"],
+      [r => { r.jobs[0] = null; }, "INVALID"],
+    ]) {
+      const report = campaignFixture(scope);
+      mutate(report);
+      verify(report, expected, false);
+    }
+    // Preserve an adverse diagnostic but never recommend changing a
+    // production job's cap from a campaign lacking same-run evidence.
+    const slow = campaignFixture(scope);
+    const row = slow.jobs[0];
+    row.summary.kinds.limit.max = 20;
+    row.summary.overallMax = 20;
+    row.summary.verdict = "FAIL";
+    const prefix = "| `" + row.id + "` | " + row.worker + " |";
+    assert.ok(verify(slow, complete, true).split("\n").find(l => l.startsWith(prefix)).endsWith(" | 7 |"));
+    delete slow.baselineReceipts;
+    const line = verify(slow, "LEGACY", false).split("\n").find(l => l.startsWith(prefix));
+    assert.ok(line.includes("**FAIL**"));
+    assert.ok(line.endsWith(" | - |"));
+  }
+  for (const invalid of [null, [], 7, "report"]) verify(invalid, "INVALID", false);
+  const historical = campaignFixture(["score-recalc"]);
+  delete historical.campaign;
+  const logs = [];
+  assert.equal(emitBackgroundMarkdown(historical, value => logs.push(value)), 0);
+  assert.ok(logs[0].startsWith("Campaign receipt: LEGACY "));
+  assert.ok(logs[0].includes("diagnostic, not acceptance"));
+});
+
+
+test("MIG-0610 T00b2: restricted replay diagnostic responses require the live invocation tag before bounded decode", async () => {
+  const tag="diagnostic-1",base="http://127.0.0.1:8789";
+  for(const route of ["/__bench/score-seed","/__bench/score-state","/__bench/score-diagnostic",
+    "/__bench/audit-seed","/__bench/audit-state","/__bench/audit-diagnostic"]){
+    for(const mode of ["exact","foreign","missing","combined","redirected","redirect-error",
+      "accepted-201","partial-206","error-422","ok-false","exited-before","exited-headers",
+      "exited-body","invalid-json","invalid-value","body-error","oversize"]){
+      let live=mode!=="exited-before",calls=0,reads=0,cancels=0,releases=0;
+      const fetchImpl=async(url,options)=>{
+        calls++;
+        assert.equal(url,base+route);
+        assert.equal(options.method,"POST");
+        assert.equal(options.redirect,"error");
+        assert.equal(options.body,"{}");
+        assert.equal(options.headers["content-type"],"application/json");
+        assert.ok(options.signal instanceof AbortSignal);
+        if(mode==="redirect-error")throw Error("redirect blocked");
+        if(mode==="exited-headers")live=false;
+        const status=mode==="accepted-201"?201:mode==="partial-206"?206:mode==="error-422"?422:200;
+        const build=mode==="foreign"?"diagnostic-0":mode==="missing"?null:mode==="combined"?tag+", "+tag:tag;
+        const value=mode==="invalid-json"?"{":mode==="invalid-value"?'{"ok":false}':'{"ok":true,"value":17}';
+        return {status,ok:status<300&&mode!=="ok-false",redirected:mode==="redirected",
+          headers:{get(name){assert.equal(name,"X-FlameNode-Bench-Build");return build;}},
+          body:{
+            cancel(){cancels++;return new Promise(()=>{});},
+            getReader(){
+              return {
+                async read(){
+                  if(mode==="body-error")throw Error("body failure");
+                  if(mode==="exited-body")live=false;
+                  reads++;
+                  if(reads>1)return {done:true};
+                  return {done:false,value:mode==="oversize"?new Uint8Array(2*1024*1024+1):
+                    Uint8Array.from(value,c=>c.charCodeAt(0))};
+                },
+                cancel(){cancels++;return Promise.resolve();},
+                releaseLock(){releases++;},
+              };
+            },
+          },
+        };
+      };
+      const pending=readBackgroundDiagnosticResponse({url:base+route,tag,isAlive:()=>live,body:"{}",fetchImpl});
+      const readable=["exact","exited-body","invalid-json","invalid-value","body-error","oversize"].includes(mode);
+      if(mode==="exact")assert.deepEqual(await pending,{ok:true,value:17});
+      else await assert.rejects(pending,/target exited|build\/status mismatch|redirect blocked|body failure|wire budget exceeded|JSON|response failed|Unexpected|Expected property/);
+      assert.equal(calls,mode==="exited-before"?0:1,mode);
+      assert.equal(reads,readable&&mode!=="body-error"?(mode==="oversize"?1:2):0,mode);
+      assert.equal(releases,readable?1:0,mode);
+      assert.equal(cancels,["foreign","missing","combined","redirected","accepted-201","partial-206",
+        "error-422","ok-false","exited-headers","body-error","oversize"].includes(mode)?1:0,mode);
+    }
+  }
+});
+
+
+test("MIG-0610 T00b2: D1 request replay rejects JSON-equivalent but structurally different receipts", async () => {
+  const sql="SELECT ?",write="UPDATE q SET n = ?",exec="PRAGMA foreign_keys=ON";
+  const cases=[
+    {request:{op:"first",sql,binds:[["num",0]],args:[]},result:{x:1},
+      invoke:db=>db.prepare(sql).bind(0).first(),
+      mutations:[r=>{r.extra=undefined;},r=>{r.binds[0][1]=-0;},r=>{r.toJSON=undefined;}]},
+    {request:{op:"first",sql,binds:[["num",-0]],args:[]},result:{x:1},
+      invoke:db=>db.prepare(sql).bind(-0).first(),mutations:[r=>{r.binds[0][1]=0;}]},
+    {request:{op:"raw",sql,binds:[],args:[{}]},result:[[1]],
+      invoke:db=>db.prepare(sql).raw({}),mutations:[r=>{r.args[0].columnNames=undefined;},r=>{r.args[0].extra=undefined;}]},
+    {request:{op:"batch",statements:[{sql:write,binds:[["num",0]]},{sql:write,binds:[["bytes",[0,255]]]}]},
+      result:[{success:true},{success:true}],
+      invoke:db=>db.batch([db.prepare(write).bind(0),db.prepare(write).bind(new Uint8Array([0,255]))]),
+      mutations:[r=>{r.statements[0].extra=undefined;},r=>{r.statements[0].binds[0][1]=-0;},
+        r=>{r.statements[1].binds[0][1][0]=-0;}]},
+    {request:{op:"exec",sql:exec},result:{count:0,duration:0},invoke:db=>db.exec(exec),
+      mutations:[r=>{r.extra=undefined;}]},
+  ];
+  for(const settlementMode of ["serial-v1","causal-v2"]) for(const item of cases){
+    const entry={settlement:settlementMode,request:item.request,result:item.result,
+      ...(settlementMode==="causal-v2"?{dispatchOrder:0,settlementOrder:1}:{})};
+    const good=createStrictD1TraceReplay([entry],{settlementMode});
+    assert.deepEqual(await item.invoke(good.db),item.result);
+    good.seal();good.assertSealed();assert.equal(good.consumed(),1);
+    for(const mutate of item.mutations){
+      const bad=structuredClone(entry);mutate(bad.request);
+      assert.equal(JSON.stringify(bad.request),JSON.stringify(entry.request),"reproduce former equality");
+      const replay=createStrictD1TraceReplay([bad],{settlementMode});
+      await assert.rejects(async()=>item.invoke(replay.db),/D1 replay trace mismatch/);
+      assert.equal(replay.consumed(),0);
+      await assert.rejects(async()=>item.invoke(replay.db),/invalidated/);
+      assert.throws(()=>replay.seal(),/invalidated/);
+      assert.throws(()=>replay.assertSealed(),/invalidated/);
+    }
+  }
+});
+
+
+test("MIG-0610 T00b2: exact D1 and local doorbell capture/replay for page-render recovery", async () => {
+  const {runPageRenderRecoveryStage:invoke}=await import("../workers/fast-jobs/index.ts");
+  const sql="SELECT entity, entity_id FROM public_page_renders WHERE request_version > rendered_version ORDER BY requested_at ASC LIMIT ?";
+  const kinds=[["normal",1],["limit",5],["invalid",0]];
+  for(const [kind,n] of kinds){
+    const rows=Array.from({length:n},(_,i)=>({entity:["video","user","event"][i%3],entity_id:"pr-bench-"+(i+1)}));
+    let calls=0;
+    const db={prepare(query){assert.equal(query,sql);return {bind(...args){assert.deepEqual(args,[5]);return {async all(){
+      calls++;return {success:true,results:structuredClone(rows),meta:{changes:0}};
+    }}}}},batch(){throw Error("unexpected batch");},exec(){throw Error("unexpected exec");}};
+    const capture=await captureStrictPageRenderRecoveryDiagnostic({db,kind,invoke});
+    assert.equal(capture.verdict,"NOT_MEASURED");
+    assert.equal(capture.trace.length,1);
+    assert.deepEqual(capture.trace[0].request,{op:"all",sql,binds:[["num",5]],args:[]});
+    assert.deepEqual(capture.trace[0].result.results,rows);
+    assert.deepEqual(capture.result,{processed:n,skipped:n===0?1:0});
+    assert.deepEqual(capture.doorbells,rows.map(r=>({type:"render-page",kind:r.entity,id:r.entity_id})));
+    const replay=await replayStrictPageRenderRecoveryDiagnostic({capture,kind,invoke});
+    assert.deepEqual(replay,{verdict:"NOT_MEASURED",result:capture.result,doorbells:capture.doorbells});
+    assert.equal(calls,1);
+    const faults=[
+      c=>{c.verdict="PASS";},c=>{c.kind="foreign";},c=>{c.trace[0].request.sql+=" ";},
+      c=>{c.trace[0].request.binds[0][1]=6;},c=>{c.trace[0].request.extra=undefined;},
+      c=>{c.trace.push(c.trace[0]);},c=>{c.trace[0].result.success=false;},
+      c=>{c.trace[0].result.results.push({entity:"video",entity_id:"pr-complete"});},
+      c=>{c.result.processed++;},c=>{c.doorbells.push({type:"render-page",kind:"video",id:"pr-complete"});},
+    ];
+    if(n)faults.push(c=>{c.trace[0].result.results[0].entity_id="wrong";},
+      c=>{c.doorbells[0].id="wrong";},c=>{c.doorbells[0].extra=undefined;},
+      c=>{c.trace[0].result.results[0].extra=undefined;});
+    if(n>1)faults.push(c=>{c.trace[0].result.results.reverse();},c=>{c.doorbells.reverse();});
+    for(const fault of faults){
+      const bad=structuredClone(capture);fault(bad);
+      let invocations=0;
+      await assert.rejects(replayStrictPageRenderRecoveryDiagnostic({capture:bad,kind,invoke:async env=>{
+        invocations++;return invoke(env);
+      }}),/page render diagnostic|invalid or unsuccessful D1 trace result/);
+      assert.equal(invocations,0);
+    }
+    const badJobs=[
+      async env=>{try{await env.PAGE_RENDER_QUEUE.send({type:"render-page",kind:"video",id:"pr-bench-1"});}catch{}return invoke(env);},
+      async env=>{try{env.DB.prepare("SELECT 1");}catch{}return invoke(env);},
+      async env=>{try{void env.R2;}catch{}return invoke(env);},
+      async env=>{const result=await invoke(env);try{await env.PAGE_RENDER_QUEUE.send({type:"render-page",kind:"video",id:"extra"});}catch{}return result;},
+      async env=>{const result=await invoke(env);return {...result,extra:true};},
+      async()=>({processed:n,skipped:n===0?1:0}),
+    ];
+    for(const bad of badJobs)await assert.rejects(
+      replayStrictPageRenderRecoveryDiagnostic({capture,kind,invoke:bad}),/page render diagnostic/);
+    assert.equal(calls,1,"replay and rejected receipts must not use the capture database");
+  }
+});
+
+
+test("MIG-0610 T00b2: page-render diagnostic CLI is exclusive and local only",()=>{
+  const flag="--page-render-diagnostic";
+  assert.equal(parseArgs([flag]).pageRenderDiagnostic,true);
+  assert.equal(parseArgs([flag,"--port","8811","--out","page-render.json"]).port,8811);
+  for(const args of [["--score-diagnostic"],["--audit-cleanup-diagnostic"],["--run"],["--dry-run"],
+    ["--probe"],["--render","other.json"],["--only","page-render-recovery"],["--samples","50"],
+    ["--inspector-port","9241"],["--remote"],["--port","9240"],["--port","65536"],["--port","2.5"]])
+    assert.throws(()=>parseArgs([flag,...args]),/diagnostic|Unsupported|invalid local port/);
+});
+
+test("MIG-0610 T00b2: generated page-render route and isolated pair verify tracker state",async()=>{
+  const {runPageRenderRecoveryStage:invoke}=await import("../workers/fast-jobs/index.ts");
+  const generated=pageRenderDiagnosticWrapperSource("/repo","page-build");
+  assert.equal(generated.includes("/__bench/job"),false);
+  assert.equal(generated.includes("/__bench/scheduled"),false);
+  assert.equal(generated.includes("await import("),true);
+  // Substitute only the module loader; execute the actual stage and route.
+  const moduleLine='await import("/repo/workers/fast-jobs/index.ts")';
+  assert.equal(generated.split(moduleLine).length,2);
+  const factory=new Function("stageImpl","globalThis",generated.replace(moduleLine,"({runPageRenderRecoveryStage:stageImpl})")
+    .replace("export default {","return {"));
+  const columns=["entity","entity_id","requested_at","rendered_at","request_version","rendered_version"];
+  const counts=[],closed=[];
+  let generation=0;
+  const createTarget=async(mode)=>{
+    const targetId=++generation,rows=[];
+    let reads=0,queries=0,inserts=0;
+    const DB={prepare(sql){
+      const state=sql.startsWith("SELECT entity, entity_id, requested_at");
+      const pending=sql.startsWith("SELECT entity, entity_id FROM");
+      if(!state&&!pending&&!sql.startsWith("INSERT INTO public_page_renders"))throw Error("unexpected SQL");
+      return {async all(){
+        if(!state)throw Error("unbound SELECT");
+        reads++;return {success:true,results:structuredClone(rows)};
+      },bind(...values){
+        return {values,async all(){
+          if(!pending||values.length!==1||values[0]!==5)throw Error("unexpected D1 call");
+          queries++;return {success:true,results:rows.filter(r=>r.request_version>r.rendered_version)
+            .slice(0,5).map(r=>({entity:r.entity,entity_id:r.entity_id})),meta:{changes:0}};
+        }};
+      }};
+    },async batch(stmts){inserts+=stmts.length;for(const stmt of stmts)rows.push(Object.fromEntries(columns.map((c,i)=>[c,stmt.values[i]])));
+      return stmts.map(()=>({success:true}));},exec(){throw Error("unexpected exec");}};
+    const worker=factory(invoke,{});
+    const send=async(route,body,env={DB},method="POST")=>{
+      const response=await worker.fetch(new Request("http://localhost"+route,{method,...(method==="POST"?{body}:{})}),env);
+      assert.equal(response.headers.get("X-FlameNode-Bench-Build"),"page-build");
+      return response;
+    };
+    const request=async(route,body,env)=>{
+      const response=await send(route,body,env);
+      assert.equal(response.status,200);
+      return response.json();
+    };
+    assert.equal((await send("/__bench/job","{}")).status,404);
+    assert.equal((await send("/__bench/page-render-state","normal")).status,422);
+    assert.equal((await send("/__bench/page-render-diagnostic",'{"mode":"capture","kind":"normal"}')).status,422);
+    return {
+      pageRenderSeed:async kind=>{
+        await request("/__bench/page-render-seed",kind);
+        assert.equal((await send("/__bench/page-render-seed",kind)).status,422);
+      },
+      pageRenderState:async kind=>(await request("/__bench/page-render-state",kind)).rows,
+      pageRenderRequest:async input=>{
+        assert.equal((await send("/__bench/page-render-diagnostic",JSON.stringify({...input,extra:1}))).status,422);
+        const reply=await request("/__bench/page-render-diagnostic",JSON.stringify(input),
+          mode==="replay"?{get DB(){throw Error("replay must not access D1");}}:{DB});
+        assert.equal((await send("/__bench/page-render-diagnostic",JSON.stringify(input))).status,422);
+        return reply;
+      },
+      cleanup:async()=>{closed.push(targetId);counts.push({mode,reads,queries,inserts});},
+    };
+  };
+  for(const [kind,n,seeded] of [["normal",1,2],["limit",5,7],["invalid",0,1]]){
+    const result=await runPageRenderRecoveryDiagnosticPair({kind,createTarget});
+    assert.equal(result.verdict,"NOT_MEASURED");
+    assert.equal(result.stateVerified,true);
+    assert.equal(result.captureStateUnchanged,true);
+    assert.equal(result.replayStateUnchanged,true);
+    assert.equal(result.capture.result.processed,n);
+    assert.deepEqual(result.replay.doorbells,result.capture.doorbells);
+    assert.deepEqual(counts.slice(-2),[
+      {mode:"capture",reads:3,queries:1,inserts:seeded},{mode:"replay",reads:3,queries:0,inserts:seeded}]);
+  }
+  assert.deepEqual(closed,[1,2,3,4,5,6]);
+  let cleaned=0;
+  const good=await createTarget("capture");
+  let observations=0;
+  await assert.rejects(runPageRenderRecoveryDiagnosticPair({kind:"normal",createTarget:async()=>({
+    ...good,pageRenderState:async kind=>{const rows=await good.pageRenderState(kind);if(++observations===2)rows[0].request_version++;return rows;},
+    cleanup:async()=>{cleaned++;await good.cleanup();},
+  })}),/state row mismatch/);
+  assert.equal(cleaned,1);
+});
+
+
+test("MIG-0610 T00b2: opt-in page-render replay profiling cannot join standard campaigns",()=>{
+  const flag="--page-render-diagnostic",profile="--profile-replay";
+  const opts=parseArgs([flag,profile,"--port","8811","--inspector-port","9241","--out","replay.json"]);
+  assert.equal(opts.profileReplay,true);assert.equal(opts.port,8811);assert.equal(opts.inspectorPort,9241);
+  for(const args of [[],["--run"],["--dry-run"],["--score-diagnostic"],["--audit-cleanup-diagnostic"],["--render","a.json"]])
+    assert.throws(()=>parseArgs([...args,profile]),/requires --page-render-diagnostic/);
+  for(const args of [["--run"],["--remote"],["--samples","50"],["--inspector-port","8789"],
+    ["--inspector-port","0"],["--inspector-port","65536"],["--inspector-port","9241.5"]])
+    assert.throws(()=>parseArgs([flag,profile,...args]),/diagnostic|Unsupported|invalid local port/);
+  assert.throws(()=>parseArgs([flag,"--inspector-port","9241"]),/diagnostic/);
+});
+
+test("MIG-0610 T00b2: local replay profiler closes on failure and retains raw receipt only",async()=>{
+  const input={mode:"replay",kind:"normal"};
+  const profile={startTime:0,endTime:300,nodes:[
+    {id:1,callFrame:{functionName:"work"}},{id:2,callFrame:{functionName:"(idle)"}}],
+    samples:[1,2],timeDeltas:[100,100]};
+  const reply={ok:true,mode:"replay",verdict:"NOT_MEASURED",value:{}};
+  for(const fault of ["none","capture","dead-before","start-error","dead-after-start","request-error",
+    "wrong-reply","stop-error","bad-profile","dead-after-stop"]){
+    let live=fault!=="dead-before";const log=[];
+    const pending=profilePageRenderReplay({
+      input:fault==="capture"?{mode:"capture"}:input,isAlive:()=>live,
+      call:async method=>{
+        log.push(method);
+        if(method==="Profiler.start"){
+          if(fault==="dead-after-start")live=false;
+          return fault==="start-error"?{id:1,error:{message:"error"}}:{id:1,result:{}};
+        }
+        if(fault==="dead-after-stop")live=false;
+        return fault==="stop-error"?{id:2,error:{message:"error"}}:
+          {id:2,result:{profile:fault==="bad-profile"?{...profile,samples:[]}:profile}};
+      },
+      request:async value=>{
+        log.push("request");assert.equal(value,input);
+        if(fault==="request-error")throw Error("request failed");
+        return fault==="wrong-reply"?{...reply,verdict:"PASS"}:reply;
+      },
+    });
+    if(fault==="none"){
+      const result=await pending;
+      assert.equal(result.reply,reply);assert.equal(result.profile,profile);
+      assert.deepEqual(cpuFromProfile(result.profile),{cpuMs:0.1,resolutionMs:0.2});
+    }else await assert.rejects(pending,/requires replay|target exited|invalid inspector receipt|request failed|response mismatch|malformed CPU profile/);
+    const expected=["capture","dead-before"].includes(fault)?[]:fault==="start-error"?["Profiler.start"]:
+      fault==="dead-after-start"?["Profiler.start","Profiler.stop"]:["Profiler.start","request","Profiler.stop"];
+    assert.deepEqual(log,expected,fault);
+  }
+});
+
+test("MIG-0610 T00b2: profiled pair isolates replay from seed capture and state checks",async()=>{
+  const state=[{entity:"video",entity_id:"pr-complete",requested_at:0,rendered_at:-1,request_version:2,rendered_version:2}];
+  const capture={kind:"invalid",verdict:"NOT_MEASURED",result:{processed:0,skipped:1},doorbells:[],
+    trace:[{settlement:"serial-v1",request:{op:"all",sql:"SELECT entity, entity_id FROM public_page_renders WHERE request_version > rendered_version ORDER BY requested_at ASC LIMIT ?",binds:[["num",5]],args:[]},result:{success:true,results:[]}}]};
+  const replay={verdict:"NOT_MEASURED",result:{processed:0,skipped:1},doorbells:[]};
+  const profile={startTime:0,endTime:300,nodes:[{id:1,callFrame:{functionName:"replay"}}],samples:[1],timeDeltas:[100]};
+  for(const fault of ["none","missing-profile","bad-profile","bad-reply","changed-state"]){
+    const events=[];
+    const createTarget=async mode=>{
+      events.push(mode+":open");let states=0;
+      return {
+        pageRenderSeed:async kind=>{assert.equal(kind,"invalid");events.push(mode+":seed");},
+        pageRenderState:async()=>{events.push(mode+":state");states++;const rows=structuredClone(state);
+          if(fault==="changed-state"&&mode==="replay"&&states===2)rows[0].requested_at++;
+          return rows;},
+        pageRenderRequest:async input=>{events.push(mode+":request");assert.deepEqual(input,{mode:"capture",kind:"invalid"});
+          return {ok:true,verdict:"NOT_MEASURED",mode,value:capture};},
+        pageRenderProfile:async input=>{events.push(mode+":profile");assert.deepEqual(input,{mode:"replay",kind:"invalid",capture});
+          return {reply:{ok:true,mode,verdict:"NOT_MEASURED",value:fault==="bad-reply"?{...replay,result:{processed:1,skipped:0}}:replay},
+            profile:fault==="missing-profile"?undefined:fault==="bad-profile"?{}:profile,cpuMs:0};},
+        cleanup:async()=>events.push(mode+":close"),
+      };
+    };
+    const pending=runPageRenderRecoveryDiagnosticPair({kind:"invalid",createTarget,profileReplay:true});
+    if(fault==="none"){
+      const result=await pending;
+      assert.equal(result.verdict,"NOT_MEASURED");
+      assert.deepEqual(result.measurement,{scope:"LOCAL_CDP_COLD_REPLAY_HTTP",samples:1,baseline:"NOT_MEASURED",
+        inspectorAssociation:"NOT_VERIFIED",cpuMs:0.1,resolutionMs:0.3,profile});
+      assert.deepEqual(result.capture,capture);assert.deepEqual(result.replay,replay);
+      assert.equal(result.stateVerified,true);
+    }else await assert.rejects(pending,/malformed CPU profile|result mismatch|state row mismatch/);
+    assert.deepEqual(events,["capture:open","capture:seed","capture:state","capture:request","capture:state","capture:close",
+      "replay:open","replay:seed","replay:state","replay:profile",
+      ...(["none","changed-state"].includes(fault)?["replay:state"]:[]),"replay:close"]);
+  }
+});
+
+test("MIG-0610: D1 calibration requires coherent complete paired observations", () => {
+  const pair = (worker, one = 2, many = 18) => [
+    {worker, route: "d1-trivial-reads", n: 1, p50: one, max: one + 1},
+    {worker, route: "d1-trivial-reads", n: 17, p50: many, max: many + 1},
+  ];
+  const a = pair("content"), b = pair("fast", 4, 36);
+  const expected = {perStatementMs: 1.5, requestOverheadMs: 1.5};
+  assert.deepEqual(d1SimulatorCost([...a, ...b]), expected);
+  assert.deepEqual(d1SimulatorCost([...b, ...a].reverse()), expected);
+  assert.deepEqual(d1SimulatorCost(a), {perStatementMs: 1, requestOverheadMs: 1});
+  assert.deepEqual(d1SimulatorCost(pair("sync", 0, 0)), {perStatementMs: 0, requestOverheadMs: 0});
+  assert.deepEqual(d1SimulatorCost(pair("sync", 2, 34)), {perStatementMs: 2, requestOverheadMs: 0});
+  const workers = new Set(["content", "fast"]);
+  assert.deepEqual(d1SimulatorCost([...a, ...b], workers), expected);
+  assert.equal(d1SimulatorCost(a, workers), null);
+  assert.equal(d1SimulatorCost([...a, ...b, ...pair("sync")], workers), null);
+  for (const invalid of [
+    undefined, null, {}, "bad", [], [null], [a[0]], [...a, a[0]], [...a, ...b, b[1]],
+    [...a, b[0]], [...a, ...pair("unknown")], [...a, ...pair("fast", 2, 1)],
+    [...a, ...pair("fast", 1, 18)],
+    ...["p50", "max"].flatMap(field => [undefined, null, "2", -1, Infinity, NaN].map(value =>
+      [...a, {...b[0], [field]: value}, b[1]])),
+    [...a, {...b[0], max: 1}, b[1]],
+    [...a, {...b[0], route: "other"}, b[1]],
+    [...a, {...b[0], n: 2}, b[1]],
+    [...a, {...b[0], n: "1"}, b[1]],
+    [...a, {...b[0], worker: ""}, b[1]],
+  ]) {
+    assert.equal(d1SimulatorCost(invalid), null);
+  }
+});
+
+test("MIG-0610: reconciled calibration fit preserves scoped campaign eligibility", () => {
+  const report = campaignFixture(["score-recalc", "cache-cleanup"]);
+  assert.equal(backgroundCampaignReceipt(report), "PARTIAL");
+  const md = renderMarkdown(report);
+  assert.match(md, /Local D1 simulator calibration:/);
+  assert.match(md, /not a CPU acceptance result or a value to subtract/);
+  const missing = structuredClone(report);
+  missing.calibration.pop();
+  assert.equal(backgroundCampaignReceipt(missing), "INVALID");
+  assert.match(renderMarkdown(missing), /Local D1 simulator fit: NOT_VERIFIED/);
+  assert.doesNotMatch(renderMarkdown(missing), /\*\*PASS\*\*|ms CPU per trivial/);
+  const noisy = structuredClone(report);
+  const index = noisy.calibrationReceipts.findIndex(r => r.n === 17);
+  const entry = noisy.calibrationReceipts[index];
+  const captured = captureBackgroundCalibration(entry.worker,17,
+    entry.samples.map(sample => ({...sample, cpuMs: 0})),10);
+  noisy.calibrationReceipts[index] = captured.receipt;
+  const summaryIndex = noisy.calibration.findIndex(r => r.worker === entry.worker && r.n === 17);
+  noisy.calibration[summaryIndex] = captured.summary;
+  assert.equal(backgroundCampaignReceipt(noisy), "PARTIAL", "coherent measurements can have a nonphysical fit");
+  assert.match(renderMarkdown(noisy), /Local D1 simulator fit: NOT_VERIFIED/);
+  assert.doesNotMatch(renderMarkdown(noisy), /ms CPU per trivial/);
+  assert.match(renderMarkdown(noisy), /\*\*PASS\*\*/, "fit is diagnostic, not the scoped campaign gate");
+  const historical = structuredClone(report);
+  delete historical.campaign;
+  historical.calibration.push(historical.calibration[0]);
+  assert.equal(backgroundCampaignReceipt(historical), "LEGACY");
+  assert.match(renderMarkdown(historical), /Local D1 simulator fit: NOT_VERIFIED/);
+  assert.doesNotMatch(renderMarkdown(historical), /ms CPU per trivial/);
 });
