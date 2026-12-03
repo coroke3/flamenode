@@ -167,27 +167,58 @@ export async function prepareAdminVideoMemberCandidateWrite(
     typeof input.readMeasuredCallerQueries !== "function"
   ) invalid();
 
+  // Capture the validated request-owned values before the first async D1
+  // read. The shared planner and subsequent metadata/audit/Queue assembly
+  // must operate on the same admitted snapshot, even if a caller retains
+  // and later mutates its input objects while a provider read is pending.
+  // Shared authorization/audit preloads and the real read meter are owned
+  // by the calling host; do not synthesize those receipts here.
+  const capturedTarget: AuthorizedTarget = {
+    id: target.id,
+    collaboration_type: target.collaboration_type,
+    creator_x_user_id: target.creator_x_user_id,
+    visibility_status: target.visibility_status,
+    updated_at: target.updated_at,
+  };
+  const captured: ValidatedMemberSubmission = {
+    members: validated.members.map(member => ({
+      name: member.name, x_user_id: member.x_user_id,
+      role: member.role, comment: member.comment,
+      chapters: member.chapters.map(chapter => ({
+        time: chapter.time, label: chapter.label, note: chapter.note,
+      })),
+    })),
+    chaptersByIndex: new Map(validated.members.map((_, index) => [
+      index, validated.chaptersByIndex.get(index)!.map(chapter => ({
+        time_seconds: chapter.time_seconds, label: chapter.label,
+        note: chapter.note, order_index: chapter.order_index,
+      })),
+    ])),
+  };
+  const capturedEventIds = [...eventIds];
+  const readMeasuredCallerQueries = input.readMeasuredCallerQueries;
+
   // A future Hono caller must pass ONLY validateVideoMemberSubmission output.
   // The shared planner performs canonical X resolution and authoritative D1
   // reads, not untrusted body-provided member rows or audit snapshots.
   const membersPlan = await buildReplaceVideoMembersPlan(db, {
     videoId,
-    members: validated.members,
-    chaptersByIndex: validated.chaptersByIndex,
+    members: captured.members,
+    chaptersByIndex: captured.chaptersByIndex,
     actorUserId,
   });
   const assembly = await assembleAdminVideoMemberAtomicPlan(db, {
-    target,
+    target: capturedTarget,
     membersPlan,
-    members: validated.members,
+    members: captured.members,
     isCollab,
-    eventIds,
+    eventIds: capturedEventIds,
     actorUserId,
     now,
   });
   // Collect this value AFTER all planning D1 reads. Do not use the budget's
   // conservative 18-read estimate as if it were measured evidence.
-  const callerQueryCount = input.readMeasuredCallerQueries();
+  const callerQueryCount = readMeasuredCallerQueries.call(input);
   const executionInput: AdminMemberAtomicExecutionInput = {
     assembly, videoId, actorUserId, callerQueryCount, preloaded,
   };

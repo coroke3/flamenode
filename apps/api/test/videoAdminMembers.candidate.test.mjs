@@ -1559,6 +1559,77 @@ test("MIG-0650 U03bk real validated member and chapter values produce strict ato
   } finally { s.sqlite.close(); }
 });
 
+test("MIG-0650 SA-085: admitted member, chapter, target and event snapshots survive pending D1 reads", async () => {
+  const { drizzle } = await import("drizzle-orm/d1");
+  const schema = await import("@flamenode/db/schema");
+  const { mapAuditSettings } = await import("@flamenode/server-core/audit/settings");
+  const { prepareAdminVideoMemberCandidateWrite } =
+    await import("@flamenode/server-core/video/adminMemberCandidatePrepare");
+  const s = realGuardFixture();
+  try {
+    const authorized = await createDefaultVideoAdminMembersPreflightHost()
+      .loadAuthorizedVideo({ env: { DB: s.d1 } }, "v_two");
+    assert.ok(authorized);
+    const target = { ...authorized };
+    const form = new FormData();
+    form.set("members_json", JSON.stringify([{
+      name: "Owner", x_user_id: "x_owner", role: "", comment: "",
+      chapters: [{ time: "0:12", label: "Owner", note: "Checked" }],
+    }]));
+    const result = validateVideoMemberSubmission(form, true);
+    assert.equal(result.ok, true);
+    const validated = result.value;
+    const eventIds = ["ev2"];
+    const input = {
+      target, videoId: "v_two", actorUserId: "u_admin",
+      validated, isCollab: true, eventIds, now: 12345,
+      preloaded: {
+        settings: mapAuditSettings(s.sqlite.prepare(
+          "SELECT * FROM system_settings WHERE id = 'default'"
+        ).get()),
+        actorSnapshotJsonById: {
+          u_admin: JSON.stringify({
+            discord_id: null, discord_name: null, x_user_id: null,
+            x_name: null, icon_url: null,
+          }),
+        },
+      },
+      readMeasuredCallerQueries: () => s.d1.stats.reads,
+    };
+    const pending = prepareAdminVideoMemberCandidateWrite(drizzle(s.d1, { schema }), input);
+    // The first provider await has not resumed. Mutate the caller's original
+    // references, not the candidate's private normalized snapshot.
+    validated.members[0].name = "x".repeat(81);
+    validated.members[0].x_user_id = "forged";
+    validated.members[0].chapters[0].note = "forged";
+    validated.chaptersByIndex.get(0)[0].time_seconds = 999;
+    validated.chaptersByIndex.get(0)[0].note = "";
+    validated.members.push({ ...validated.members[0] });
+    target.id = "other-video";
+    target.visibility_status = "private";
+    eventIds[0] = "other-event";
+    input.readMeasuredCallerQueries = () => 0;
+    const prepared = await pending;
+    assert.ok(prepared.atomic);
+    const memberAudit = prepared.assembly.plan.audits.find(a =>
+      a.table_name === "video_members_set");
+    const chapterAudit = prepared.assembly.plan.audits.find(a =>
+      a.table_name === "video_chapters_member_set");
+    assert.equal(memberAudit.target_id, "v_two");
+    assert.deepEqual(memberAudit.after.rows.map(row => [row.name, row.x_user_id]),
+      [["Owner", "x_owner"]]);
+    assert.equal(chapterAudit.after.row_count, 1);
+    assert.equal(chapterAudit.after.note_count, 1);
+    assert.equal(chapterAudit.after.min_time, 12);
+    assert.ok(prepared.assembly.targets.some(t => t.targetType === "event_release" && t.targetId === "ev2"));
+    assert.equal(prepared.assembly.targets.some(t => t.targetId === "other-event"), false);
+    assert.equal(prepared.atomic.callerQueryCount, s.d1.stats.reads);
+    assert.equal(s.d1.stats.batches, 0);
+    assert.equal(s.count("audit_logs"), 0);
+    assert.equal(s.count("static_rebuild_queue"), 0);
+  } finally { s.sqlite.close(); }
+});
+
 /** U03bl: exercise the fully canonicalized but UNMOUNTED Hono write pipeline against SQLite. */
 async function preparedSqliteMemberSave(s) {
   const { drizzle } = await import("drizzle-orm/d1");
