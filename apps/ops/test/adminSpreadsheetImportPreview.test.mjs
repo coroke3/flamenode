@@ -17,11 +17,11 @@ const { createRoot } = await import("react-dom/client");
 const json = (status, body) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const preview = {
-  rowCount: 1, mappedColumns: ["id", "title"], warnings: [],
+  ok: true, dryRun: true, rowCount: 1, mappedColumns: ["id", "title"], warnings: [],
   preview: [{ id: "1", title: "<PRIVATE>" }],
   previewToken: "SECRET_PREVIEW_TOKEN_12345", applyMaxRows: 7,
 };
-const result = { inserted: 0, updated: 1, skipped: 0 };
+const result = { ok: true, inserted: 0, updated: 1, skipped: 0, errors: [], mappedColumns: ["id", "title"], warnings: [] };
 
 async function flush() {
   await React.act(async () => { await new Promise((resolve) => setImmediate(resolve)); });
@@ -243,3 +243,53 @@ test("MIG-0737 U01: table or API transport switch clears preview immediately and
     assert.doesNotMatch(pendingUi.host.innerHTML, /SECRET_PREVIEW_TOKEN|&lt;PRIVATE&gt;/);
   } finally { await pendingUi.cleanup(); }
 });
+
+test("MIG-0737 RH-008: validation denial retains input and consumes local preview without claiming a write", async () => {
+  const requests = [];
+  let imported = 0;
+  const text = "id,title\n1,alpha";
+  const ui = await mount({table:"videos",tableLabel:"動画",confirmApply:()=>true,onImported:()=>{imported++;},
+    fetchFn:async(_,init)=>{
+      const body=JSON.parse(init.body);requests.push(body);
+      return json(200,body.dryRun?preview:{...result,updated:0,errors:[{index:0,message:"private-provider-error"}]});
+    }});
+  try {
+    await typeText(ui,text);
+    await click(ui,"サーバーで確認");
+    await click(ui,"確認後に反映");
+    assert.equal(requests.length,2);
+    assert.equal(imported,0);
+    assert.equal(ui.host.querySelector("textarea").value,text);
+    assert.match(ui.host.querySelector('[role="alert"]').textContent,/反映されませんでした.*検証エラー 1 件.*対象行: 1/);
+    assert.doesNotMatch(ui.host.textContent,/反映完了|private-provider-error|サーバーで確認しました/);
+    assert.equal(ui.host.querySelectorAll("button")[1].disabled,true);
+    assert.doesNotMatch(ui.host.innerHTML,/SECRET_PREVIEW_TOKEN/);
+    await click(ui,"サーバーで確認");
+    assert.equal(requests.length,3);
+    assert.equal(requests[2].dryRun,true);
+  } finally {await ui.cleanup();}
+});
+
+test("MIG-0737 RH-008: validated apply exposes CURRENT public-reflection delay; contradictory receipt does not clear text", async () => {
+  for(const [receipt,accepted] of [[{...result,pendingPublicReflection:true},true],[{...result,updated:2},false]]){
+    let imported=0,calls=0;
+    const text="id,title\n1,alpha";
+    const ui=await mount({table:"videos",tableLabel:"動画",confirmApply:()=>true,onImported:()=>{imported++;},
+      fetchFn:async(_,init)=>{calls++;return json(200,JSON.parse(init.body).dryRun?preview:receipt);}});
+    try{
+      await typeText(ui,text);
+      await click(ui,"サーバーで確認");
+      await click(ui,"確認後に反映");
+      assert.equal(calls,2);
+      assert.equal(imported,accepted?1:0);
+      assert.equal(ui.host.querySelector("textarea").value,accepted?"":text);
+      assert.equal(ui.host.querySelectorAll("button")[1].disabled,true);
+      if(accepted)assert.match(ui.host.textContent,/反映完了.*公開ページへの反映は、静的データの再生成/);
+      else{
+        assert.match(ui.host.querySelector('[role="alert"]').textContent,/反映結果を確認できませんでした/);
+        assert.doesNotMatch(ui.host.textContent,/反映完了|公開ページへの反映は/);
+      }
+    }finally{await ui.cleanup();}
+  }
+});
+

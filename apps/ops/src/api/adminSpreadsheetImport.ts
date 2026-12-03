@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import type { OpsFetch, OpsResult } from "./read.js";
+import { isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
 
 export const MAX_IMPORT_TEXT_CHARS = 2_000_000;
 export const MAX_IMPORT_APPLY_ROWS = 7;
@@ -17,20 +18,24 @@ export type SpreadsheetImportDraft = {
 };
 
 const previewSchema = z.object({
+  ok: z.literal(true),
+  dryRun: z.literal(true),
   rowCount: z.number().int().nonnegative(),
   mappedColumns: z.array(z.string()),
   warnings: z.array(z.string()),
   preview: z.array(z.record(z.string().nullable())),
   previewToken: z.string().min(1),
-  applyMaxRows: z.number().int().positive().optional(),
+  applyMaxRows: z.number().int().positive(),
 });
 
 const applySchema = z.object({
+  ok: z.literal(true),
   inserted: z.number().int().nonnegative(),
   updated: z.number().int().nonnegative(),
   skipped: z.number().int().nonnegative(),
-  errors: z.array(z.object({ index: z.number().int().nonnegative(), message: z.string() })).optional(),
-  warnings: z.array(z.string()).optional(),
+  errors: z.array(z.object({ index: z.number().int().nonnegative(), message: z.string() })),
+  mappedColumns: z.array(z.string()),
+  warnings: z.array(z.string()),
   pendingPublicReflection: z.boolean().optional(),
 });
 
@@ -64,11 +69,12 @@ async function submitImport<T>(
       method: "POST",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(body),
       signal,
     });
-    if (signal?.aborted) return { status: "unavailable" };
+    if (signal?.aborted || !isDirectSpreadsheetResponse(res)) return { status: "unavailable" };
     if (res.status === 401) return { status: "anonymous" };
     if (res.status === 403) return { status: "forbidden" };
     if (res.status === 404) {
@@ -82,6 +88,12 @@ async function submitImport<T>(
     if (res.status !== 200) return { status: "unavailable" };
     const payload: unknown = await res.json();
     if (signal?.aborted) return { status: "unavailable" };
+    // The canonical preview carries dryRun:true; an apply never carries
+    // a dryRun marker. Check the raw envelope before Zod strips unknown keys.
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload) ||
+        (body.dryRun === true
+          ? !("dryRun" in payload) || payload.dryRun !== true
+          : "dryRun" in payload)) return { status: "unavailable" };
     const checked = schema.safeParse(payload);
     return checked.success ? { status: "ok", data: checked.data } : { status: "unavailable" };
   } catch {
@@ -107,6 +119,29 @@ export function previewSpreadsheetImport(
   });
 }
 
+/** CURRENT and staged Hono validate all rows before their atomic batch.
+ * A 200 with row errors is a known no-write result, not a successful import.
+ * A clean result must account for every row in the single-use preview.
+ */
+export function validSpreadsheetImportSettlement(
+  result: SpreadsheetImportApplyResult,
+  rowCount: number,
+  mode: SpreadsheetImportDraft["mode"],
+): boolean {
+  if (!Number.isSafeInteger(rowCount) || rowCount < 1 || rowCount > MAX_IMPORT_APPLY_ROWS) return false;
+  const { inserted, updated, skipped, errors, pendingPublicReflection } = result;
+  const counts = [inserted, updated, skipped];
+  if (counts.some(count => !Number.isSafeInteger(count) || count < 0 || count > rowCount)) return false;
+  const total = inserted + updated + skipped;
+  if (errors.length > 0) {
+    const indices = errors.map(error => error.index);
+    return total === 0 && pendingPublicReflection !== true &&
+      indices.length <= rowCount && new Set(indices).size === indices.length &&
+      indices.every(index => Number.isSafeInteger(index) && index >= 0 && index < rowCount);
+  }
+  return total === rowCount && (mode === "upsert" || (updated === 0 && skipped === 0));
+}
+
 /** Caller must provide a token bound to the identical draft; UI must re-confirm. */
 export function applySpreadsheetImport(
   fetchFn: OpsFetch,
@@ -117,9 +152,14 @@ export function applySpreadsheetImport(
 ): Promise<SpreadsheetImportResponse<SpreadsheetImportApplyResult>> {
   if (!validDraft(draft) || spreadsheetImportFingerprint(draft) !== previewFingerprint ||
     !preview.previewToken ||
-    preview.rowCount < 1 || preview.rowCount > MAX_IMPORT_APPLY_ROWS ||
+    !Number.isSafeInteger(preview.rowCount) || preview.rowCount < 1 || preview.rowCount > MAX_IMPORT_APPLY_ROWS ||
     (preview.applyMaxRows != null && preview.rowCount > Math.min(preview.applyMaxRows, MAX_IMPORT_APPLY_ROWS))) {
     return Promise.resolve({ status: "unavailable" });
   }
-  return submitImport(fetchFn, { ...draft, previewToken: preview.previewToken }, applySchema, signal);
+  const rowCount = preview.rowCount;
+  const mode = draft.mode;
+  return submitImport(fetchFn, { ...draft, previewToken: preview.previewToken }, applySchema, signal).then(result =>
+    result.status !== "ok" || validSpreadsheetImportSettlement(result.data, rowCount, mode)
+      ? result : { status: "unavailable" });
+
 }

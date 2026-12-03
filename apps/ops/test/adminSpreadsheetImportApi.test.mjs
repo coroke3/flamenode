@@ -6,14 +6,15 @@ import {
   previewSpreadsheetImport,
   applySpreadsheetImport,
   spreadsheetImportFingerprint,
+  validSpreadsheetImportSettlement,
 } from "../.test-dist/apps/ops/src/api/adminSpreadsheetImport.js";
 
 const draft = { table: "videos", text: "id,title\n1,alpha", hasHeader: true, delimiter: "csv", mode: "upsert" };
 const preview = {
-  rowCount: 1, mappedColumns: ["id", "title"], warnings: [], preview: [{ id: "1", title: "alpha" }],
+  ok: true, dryRun: true, rowCount: 1, mappedColumns: ["id", "title"], warnings: [], preview: [{ id: "1", title: "alpha" }],
   previewToken: "opaque-server-preview-token", applyMaxRows: 7,
 };
-const applied = { inserted: 0, updated: 1, skipped: 0, pendingPublicReflection: true };
+const applied = { ok: true, inserted: 0, updated: 1, skipped: 0, errors: [], mappedColumns: ["id", "title"], warnings: [], pendingPublicReflection: true };
 const json = (status, body) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -30,6 +31,7 @@ test("MIG-0737 RH-008 dryRun true posts CURRENT JSON with no previewToken", asyn
   assert.equal(init.method, "POST");
   assert.equal(init.credentials, "same-origin");
   assert.equal(init.cache, "no-store");
+  assert.equal(init.redirect, "error");
   assert.equal(init.headers["content-type"], "application/json");
   assert.deepEqual(JSON.parse(init.body), { ...draft, dryRun: true });
   assert.equal("previewToken" in JSON.parse(init.body), false);
@@ -143,3 +145,56 @@ test("MIG-0737 RH-008 aborted and offline requests return unavailable", async ()
   assert.deepEqual(await applySpreadsheetImport(async () => { throw Error("offline"); }, draft,
     preview, spreadsheetImportFingerprint(draft)), { status: "unavailable" });
 });
+
+test("MIG-0737 RH-008 direct receipt and stage are required before issuing a preview or settling apply", async () => {
+  const fingerprint = spreadsheetImportFingerprint(draft);
+  for (const [phase, invoke, valid] of [
+    ["preview", fn => previewSpreadsheetImport(fn, draft), preview],
+    ["apply", fn => applySpreadsheetImport(fn, draft, preview, fingerprint), applied],
+  ]) {
+    for (const metadata of [
+      {status:200,redirected:true}, {status:401,redirected:true}, {status:404,redirected:true},
+      {status:200,type:"opaque"}, {status:200,type:"opaqueredirect"}, {status:200,type:"error"},
+      {status:0,type:"basic"}, {status:302,type:"basic"}, {status:307,type:"basic"},
+    ]) {
+      let calls = 0, reads = 0;
+      assert.deepEqual(await invoke(async (_,init) => {
+        calls++;
+        assert.equal(init.redirect,"error");
+        return {...metadata,json:async()=>{reads++;return valid;}};
+      }), {status:"unavailable"}, phase);
+      assert.equal(calls,1);
+      assert.equal(reads,0,"untrusted metadata must not be parsed");
+    }
+    for (const invalid of [
+      {...valid,ok:false}, {...valid,ok:undefined},
+      {...valid,dryRun:phase==="preview"?false:true},
+      ...(phase==="preview"?[{...valid,dryRun:undefined}]:[{...valid,dryRun:false}]),
+    ]) {
+      assert.deepEqual(await invoke(async()=>json(200,invalid)), {status:"unavailable"});
+    }
+  }
+});
+
+test("MIG-0737 RH-008 apply receipt accounts for the exact submitted preview or an atomic validation denial", async () => {
+  const fingerprint = spreadsheetImportFingerprint(draft);
+  const rejected = {...applied,inserted:0,updated:0,skipped:0,errors:[{index:0,message:"invalid_row"}],pendingPublicReflection:undefined};
+  const cases = [
+    [applied,true], [{...applied,updated:0,skipped:1},true], [rejected,true],
+    [{...applied,updated:0},false], [{...applied,updated:2},false],
+    [{...applied,errors:undefined},false],
+    [{...rejected,updated:1},false], [{...rejected,pendingPublicReflection:true},false],
+    [{...rejected,errors:[{index:1,message:"invalid_row"}]},false],
+    [{...rejected,errors:[...rejected.errors,...rejected.errors]},false],
+  ];
+  for (const [receipt,accepted] of cases) {
+    let calls = 0;
+    const result = await applySpreadsheetImport(async()=>{calls++;return json(200,receipt);},draft,preview,fingerprint);
+    assert.equal(calls,1);
+    assert.equal(result.status,accepted?"ok":"unavailable");
+  }
+  const insertion = {...draft,mode:"insert"};
+  assert.equal((await applySpreadsheetImport(async()=>json(200,applied),insertion,preview,spreadsheetImportFingerprint(insertion))).status,"unavailable");
+  assert.equal((await applySpreadsheetImport(async()=>json(200,{...applied,inserted:1,updated:0}),insertion,preview,spreadsheetImportFingerprint(insertion))).status,"ok");
+});
+

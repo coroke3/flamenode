@@ -115,6 +115,7 @@ export function AdminSpreadsheetImportPreview({
     const id = ++requestId.current;
     setBusy(true);
     setError(null);
+    setMessage(null);
     setPreview(null);
     try {
       const result = await previewSpreadsheetImport(fetchFn, draft, controller.signal);
@@ -149,16 +150,27 @@ export function AdminSpreadsheetImportPreview({
     const id = ++requestId.current;
     setBusy(true);
     setError(null);
+    setMessage(null);
     // Single-use preview token. Never enable a second submit, even on error.
     setPreview(null);
     try {
       const result = await applySpreadsheetImport(fetchFn, draft, issued.data, issued.draftFingerprint, controller.signal);
       if (id !== requestId.current) return;
       if (result.status !== "ok") {
-        setError("反映に失敗しました。再度サーバーで確認してください。");
+        setError("反映結果を確認できませんでした。現在のデータを確認してから再操作してください。");
         return;
       }
-      setMessage(`反映完了: 追加 ${result.data.inserted} / 更新 ${result.data.updated} / スキップ ${result.data.skipped}`);
+      const { inserted, updated, skipped, errors, pendingPublicReflection } = result.data;
+      if (errors.length > 0) {
+        // Both producers return zero writes on validation failure. Preserve
+        // the text for correction, but consume the local preview credential.
+        setError(`反映されませんでした: 行の検証エラー ${errors.length} 件（対象行: ${errors.map(error => error.index + 1).join(", ")}）。入力内容を修正して再確認してください。`);
+        return;
+      }
+      const summary = `反映完了: 追加 ${inserted} / 更新 ${updated} / スキップ ${skipped}`;
+      setMessage(pendingPublicReflection
+        ? summary + "。公開ページへの反映は、静的データの再生成が完了するまでしばらく時間がかかることがあります。"
+        : summary);
       setText("");
       await onImported?.();
     } finally {
