@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { sitemapVideosOrEmpty, sitemapRowsForEmittedVideoPages, sitemapRowsForEmittedCreatorPages, loadSitemapCanonicalVideoPages } from "../apps/site/src/pages/sitemap.xml.ts";
+import { sitemapVideosOrEmpty, sitemapRowsForEmittedVideoPages, sitemapRowsForEmittedCreatorPages, loadSitemapCanonicalVideoPages, loadSitemapVideoProjection } from "../apps/site/src/pages/sitemap.xml.ts";
 import { FIXTURE_VIDEO_DETAIL_PAYLOADS } from "../apps/site/src/lib/videoFixtures.ts";
 import { fixturePayloadSource, loadUserBuildDataFrom } from "../apps/site/src/lib/userData.ts";
 import { buildSitemapEntries } from "../apps/site/src/lib/sitemap.ts";
@@ -720,4 +720,84 @@ test("MIG-0627 U02a: mixed-case index aliases cannot advertise non-emitted creat
   assert.equal(build.generatedAt,1760000000);
   const target=await readFile(new URL("apps/site/src/pages/sitemap.xml.ts",root),"utf8");
   assert.match(target,/creators:\s*sitemapRowsForEmittedCreatorPages\(users\.index\s*\?\?\s*\[\],\s*users\.users\)/);
+});
+
+
+test("MIG-0627 U02a: sitemap index and detail reads share the original access receipt", async () => {
+  const ids = ["vid-aaa", "vid-bbb"];
+  const keys = ids.map(id => "snapshot/video-detail/" + id + ".json");
+  const payload = { generated_at: 1760000000, videos: ids.map(id =>
+    ({id, youtube_video_id:null, scheduled_time:null})) };
+  const modes = ["stable", "generation", "source", "read-method", "options", "manifest",
+    "block-append", "allow-in-place", "block-in-place", "byte-limit", "metric-sink"];
+  for (const mode of modes) {
+    const fixture = accessWith();
+    const { access } = fixture;
+    access.options.manifest.allowedKeys.push(...keys);
+    access.options.manifest.blockedKeys.push("snapshot/video-detail/unrelated.json");
+    let release, entered, replacementReads = 0;
+    const paused = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    const originalSource = access.source;
+    const otherRead = async key => {
+      replacementReads++;
+      const id = key.slice("snapshot/video-detail/".length, -".json".length);
+      return buildEnvelope(FIXTURE_VIDEO_DETAIL_PAYLOADS[id], {key});
+    };
+    access.source.read = async function(key) {
+      assert.equal(this, originalSource, "index/detail source receiver must stay pinned");
+      fixture.reads.push(key);
+      if (key === SITEMAP_VIDEOS_KEY) {
+        entered();
+        await paused;
+        return buildEnvelope(payload, {generationId: mode === "generation" ? access.options.generation : generation});
+      }
+      const id = key.slice("snapshot/video-detail/".length, -".json".length);
+      return buildEnvelope(FIXTURE_VIDEO_DETAIL_PAYLOADS[id], {key});
+    };
+    const pending = loadSitemapVideoProjection(access, () => {});
+    await started;
+    try {
+      switch (mode) {
+        case "generation": access.options.generation = "another-generation"; access.options.manifest.generation = "another-generation"; break;
+        case "source": access.source = {read:otherRead}; break;
+        case "read-method": access.source.read = otherRead; break;
+        case "options": access.options = {...access.options}; break;
+        case "manifest": access.options.manifest = {...access.options.manifest}; break;
+        case "block-append": access.options.manifest.blockedKeys.push(keys[0]); break;
+        case "allow-in-place": access.options.manifest.allowedKeys[1] = "snapshot/video-detail/changed.json"; break;
+        case "block-in-place": access.options.manifest.blockedKeys[0] = keys[0]; break;
+        case "byte-limit": access.options.maxBytes = 1; break;
+        case "metric-sink": access.options.metrics = newSnapshotBuildMetrics(); break;
+      }
+    } finally { release(); }
+    if (mode === "stable") {
+      const result = await pending;
+      assert.deepEqual(result.videos, payload);
+      assert.deepEqual(result.videoPages.map(page=>page.videoId), ids);
+      assert.deepEqual(fixture.reads, [SITEMAP_VIDEOS_KEY,...keys]);
+      assert.equal(fixture.metrics.accepted,3);
+    } else {
+      await assert.rejects(pending, /generation|schema or key mismatch|snapshot access changed during detail projection/i);
+      assert.deepEqual(fixture.reads,[SITEMAP_VIDEOS_KEY],mode);
+      assert.equal(replacementReads,0,mode);
+    }
+  }
+  // Missing/denied index still omits all details. The optional warning
+  // path must not create a gap in the access capture either.
+  for (const missing of [false,true]) {
+    for (const mutate of [false,true]) {
+      const fixture = accessWith({manifestAllowed:missing,bytes:null});
+      fixture.access.options.manifest.allowedKeys.push(...keys);
+      let warnings = 0;
+      const pending = loadSitemapVideoProjection(fixture.access, () => {
+        warnings++;
+        if (mutate) fixture.access.options.manifest.allowedKeys.push("snapshot/video-detail/late.json");
+      });
+      if (mutate) await assert.rejects(pending,/snapshot access changed during detail projection/);
+      else assert.deepEqual(await pending,{videos:{generated_at:null,videos:[]},videoPages:[]});
+      assert.deepEqual(fixture.reads,missing?[SITEMAP_VIDEOS_KEY]:[]);
+      assert.equal(warnings,1);
+    }
+  }
 });

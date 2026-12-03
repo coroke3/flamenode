@@ -92,38 +92,10 @@ function canonicalVideoPage(id: string, raw: unknown, sourceLabel: string): Emit
   return { videoId: id, slug: canonicalSlug, canonicalSlug, youtubeId };
 }
 
-export async function loadSitemapCanonicalVideoPages(
-  access: SnapshotAccess | null,
-  candidateVideoIds?: ReadonlySet<string>,
-): Promise<EmittedCanonicalVideoPage[]> {
-  // The verified sitemap index accepts at most 500 videos. Enforce the same
-  // read budget here so direct/future callers cannot trigger unbounded detail
-  // reads by supplying an unchecked candidate set.
-  if (candidateVideoIds && candidateVideoIds.size > 500) {
-    throw new RangeError("[sitemap] video candidate limit exceeded (500)");
-  }
-  // ReadonlySet is a type-level contract. Capture the admitted candidates
-  // before the first awaited detail read; a retained caller Set can otherwise
-  // grow, lose entries or change iteration order during source I/O.
-  const candidates = candidateVideoIds ? new Set<string>() : undefined;
-  if (candidateVideoIds && candidates) {
-    let count = 0;
-    for (const id of candidateVideoIds) {
-      if (++count > 500) throw new RangeError("[sitemap] video candidate limit exceeded (500)");
-      candidates.add(id);
-    }
-  }
-  // A configured build must never silently scan every manifest detail when
-  // a caller forgets to pass the verified sitemap index's candidate set.
-  if (access && !candidates) {
-    throw new TypeError("[sitemap] verified video candidate set is required");
-  }
-  if (!access) {
-    return Object.entries(FIXTURE_VIDEO_DETAIL_PAYLOADS)
-      .filter(([id]) => !candidates || candidates.has(id))
-      .map(([id, raw]) => canonicalVideoPage(id, raw, `fixture:${id}`));
-  }
-  // Bind all detail reads to the same build-time admission policy and source.
+// Capture once for the entire index/detail projection. The index is itself
+// a snapshot read: waiting until the first detail leaves a generation gap.
+function pinSitemapAccess(access: SnapshotAccess) {
+  // Bind the snapshot reads to the same build-time admission policy and source.
   // A readonly TypeScript view cannot prevent a caller from replacing these
   // fields while the first asynchronous read is pending.
   const source = access.source;
@@ -158,6 +130,45 @@ export async function loadSitemapCanonicalVideoPages(
       throw new Error("[sitemap] snapshot access changed during detail projection");
     }
   };
+
+  return { access: { source: pinnedSource, options: pinnedOptions }, assertStableAccess };
+}
+
+async function projectSitemapCanonicalVideoPages(
+  access: SnapshotAccess | null,
+  candidateVideoIds?: ReadonlySet<string>,
+  pinned?: ReturnType<typeof pinSitemapAccess>,
+): Promise<EmittedCanonicalVideoPage[]> {
+  // The verified sitemap index accepts at most 500 videos. Enforce the same
+  // read budget here so direct/future callers cannot trigger unbounded detail
+  // reads by supplying an unchecked candidate set.
+  if (candidateVideoIds && candidateVideoIds.size > 500) {
+    throw new RangeError("[sitemap] video candidate limit exceeded (500)");
+  }
+  // ReadonlySet is a type-level contract. Capture the admitted candidates
+  // before the first awaited detail read; a retained caller Set can otherwise
+  // grow, lose entries or change iteration order during source I/O.
+  const candidates = candidateVideoIds ? new Set<string>() : undefined;
+  if (candidateVideoIds && candidates) {
+    let count = 0;
+    for (const id of candidateVideoIds) {
+      if (++count > 500) throw new RangeError("[sitemap] video candidate limit exceeded (500)");
+      candidates.add(id);
+    }
+  }
+  // A configured build must never silently scan every manifest detail when
+  // a caller forgets to pass the verified sitemap index's candidate set.
+  if (access && !candidates) {
+    throw new TypeError("[sitemap] verified video candidate set is required");
+  }
+  if (!access) {
+    return Object.entries(FIXTURE_VIDEO_DETAIL_PAYLOADS)
+      .filter(([id]) => !candidates || candidates.has(id))
+      .map(([id, raw]) => canonicalVideoPage(id, raw, `fixture:${id}`));
+  }
+  const captured = pinned ?? pinSitemapAccess(access);
+  const { access: { source: pinnedSource, options: pinnedOptions }, assertStableAccess } = captured;
+  const { allowedKeys, blockedKeys } = pinnedOptions.manifest;
   const pages: EmittedCanonicalVideoPage[] = [];
   // This build verified at most 500 index candidates. Drive detail lookup by
   // those IDs instead of scanning every allowed key and repeatedly searching
@@ -178,6 +189,31 @@ export async function loadSitemapCanonicalVideoPages(
   // every detail. Persistent in-place edits must not yield a sitemap result.
   assertStableAccess(true);
   return pages;
+}
+
+export async function loadSitemapCanonicalVideoPages(
+  access: SnapshotAccess | null,
+  candidateVideoIds?: ReadonlySet<string>,
+): Promise<EmittedCanonicalVideoPage[]> {
+  return projectSitemapCanonicalVideoPages(access, candidateVideoIds);
+}
+
+/** The index and its selected details must be verified against one pinned
+ * generation and admission policy. Optional index omission remains valid,
+ * but a changed access receipt never yields a composed sitemap. */
+export async function loadSitemapVideoProjection(
+  access: SnapshotAccess | null,
+  warn: (message: string) => void = console.warn,
+): Promise<{ videos: SitemapVideoSnapshot; videoPages: EmittedCanonicalVideoPage[] }> {
+  const pinned = access ? pinSitemapAccess(access) : undefined;
+  const videos = await sitemapVideosOrEmpty(pinned?.access ?? null, warn);
+  // Catch persistent mutation during the index read (including on omission)
+  // before any detail is touched. The same capture is reused for all details.
+  pinned?.assertStableAccess(true);
+  const videoPages = await projectSitemapCanonicalVideoPages(
+    access, new Set(videos.videos.map((video) => video.id)), pinned,
+  );
+  return { videos, videoPages };
 }
 
 export function sitemapRowsForEmittedVideoPages(
@@ -213,15 +249,7 @@ export function sitemapRowsForEmittedCreatorPages(
 export async function GET(): Promise<Response> {
   const access = snapshotAccessFromEnv();
   const [videoBuild, events, users] = await Promise.all([
-    (async () => {
-      const videos = await sitemapVideosOrEmpty(access);
-      // Only snapshot-listed candidates can contribute sitemap URLs. A denied
-      // optional index must cause zero video-detail reads, not a full scan.
-      const videoPages = await loadSitemapCanonicalVideoPages(
-        access, new Set(videos.videos.map((video) => video.id)),
-      );
-      return { videos, videoPages };
-    })(),
+    loadSitemapVideoProjection(access),
     getEventBuildData(),
     loadUserBuildData(),
   ]);
