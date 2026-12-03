@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEventVisibilityFenceHost } from "../src/visibility/eventTransitionHost.ts";
+import { runEventWriteBehindVisibilityFence } from "../src/visibility/eventPrecommitGuard.ts";
 import {
   preCommitEventVisibilityTransition,
   preCommitEventVisibilityFenceRename,
@@ -126,4 +127,71 @@ test("MIG-0652 U02 T06: lost CAS fails closed without reporting a successful pre
   }, host), /public_visibility_manifest_put_failed|public_visibility_manifest_precondition_failed/);
   assert.equal(r2.saved.entities.length, 0);
   assert.ok(r2.calls.some(x=>x.op === "put"));
+});
+
+
+test("MIG-0652 U02 T07: request-local R2 binding stays pinned through precommit and compensation", async () => {
+  const primary = fakeR2();
+  const secondary = fakeR2();
+  let reads = 0;
+  const env = Object.defineProperty({}, "BUCKET", {
+    get() {
+      reads++;
+      return reads === 1 ? primary : secondary;
+    },
+  });
+  const host = createEventVisibilityFenceHost(env);
+  await assert.rejects(runEventWriteBehindVisibilityFence({
+    eventId: "event1",
+    fenceToken: "vf5",
+    visibilityHost: host,
+    commit: async () => { throw new Error("synthetic_d1_failure"); },
+    compensateOnFailure: async () => {
+      const snapshot = await host.manifest.read();
+      const restored = {
+        ...snapshot.manifest,
+        entities: snapshot.manifest.entities.filter(
+          (entry) => !(entry.entity_type === "event" &&
+            entry.entity_id === "event1" && entry.fence_token === "vf5"),
+        ),
+      };
+      await host.manifest.write(restored, { ifMatchEtag: snapshot.etag });
+    },
+  }), /synthetic_d1_failure/);
+  assert.equal(reads, 1);
+  assert.deepEqual(primary.calls.map((x) => x.op), ["get", "put", "get", "get", "put"]);
+  assert.equal(secondary.calls.length, 0);
+  assert.equal(primary.saved.entities.some(
+    (entry) => entry.entity_type === "event" && entry.entity_id === "event1",
+  ), false);
+});
+
+test("MIG-0652 U02 T08: absent and throwing R2 binding resolution is sticky per host", async () => {
+  let absentReads = 0;
+  const absentEnv = Object.defineProperty({}, "BUCKET", {
+    get() { absentReads++; return undefined; },
+  });
+  const absentHost = createEventVisibilityFenceHost(absentEnv);
+  await assert.rejects(absentHost.manifest.read(), /public_visibility_manifest_bucket_missing/);
+  await assert.rejects(absentHost.manifest.write(manifest(), { ifMatchEtag: null }), /public_visibility_manifest_bucket_missing/);
+  assert.equal(absentReads, 1);
+
+  let throwingReads = 0;
+  const throwingEnv = Object.defineProperty({}, "BUCKET", {
+    get() { throwingReads++; throw new Error("provider secret must not escape"); },
+  });
+  const throwingHost = createEventVisibilityFenceHost(throwingEnv);
+  await assert.rejects(throwingHost.manifest.read(), /public_visibility_manifest_bucket_missing/);
+  await assert.rejects(throwingHost.manifest.write(manifest(), { ifMatchEtag: null }), /public_visibility_manifest_bucket_missing/);
+  assert.equal(throwingReads, 1);
+
+  const independentBucket = fakeR2();
+  let independentReads = 0;
+  const independentEnv = Object.defineProperty({}, "BUCKET", {
+    get() { independentReads++; return independentBucket; },
+  });
+  const independentHost = createEventVisibilityFenceHost(independentEnv);
+  await independentHost.manifest.read();
+  assert.equal(independentReads, 1);
+  assert.equal(independentBucket.calls.length, 1);
 });

@@ -21,9 +21,19 @@ export const EVENT_VISIBILITY_MANIFEST_MISSING_BUCKET =
 export function createEventVisibilityFenceHost(
   env: Pick<Bindings, "BUCKET">,
 ): VisibilityFenceHost {
+  let bucketResolved = false;
+  let bucket: R2Bucket | undefined;
   function requireBucket(): R2Bucket {
-    if (!env.BUCKET) throw new Error(EVENT_VISIBILITY_MANIFEST_MISSING_BUCKET);
-    return env.BUCKET;
+    if (!bucketResolved) {
+      bucketResolved = true;
+      try {
+        bucket = env.BUCKET;
+      } catch {
+        throw new Error(EVENT_VISIBILITY_MANIFEST_MISSING_BUCKET);
+      }
+    }
+    if (!bucket) throw new Error(EVENT_VISIBILITY_MANIFEST_MISSING_BUCKET);
+    return bucket;
   }
   return {
     manifest: {
