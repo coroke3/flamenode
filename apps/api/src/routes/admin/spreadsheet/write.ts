@@ -4425,14 +4425,20 @@ export function countingRawDb(rawDb: D1Database, counter: { reads: number }): D1
       counter.reads += 1;
       try {
         const receipt = await stmt.all<T>();
-        const success = receipt.success;
-        const results = receipt.results;
-        // Missing or unsuccessful read receipts cannot establish absence of
-        // rows, a missing FK, an empty catalog or a new UPSERT identity.
-        // Snapshot the envelope once before exposing it to the planners.
-        if (success !== true || !Array.isArray(results)) {
+        // Validate the original provider envelope before creating a plain
+        // receipt. Reading getters here would erase the evidence that the
+        // downstream strict member decoders intentionally refuse.
+        if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
           throw new Error("invalid_snapshot");
         }
+        const success = Object.getOwnPropertyDescriptor(receipt, "success");
+        const resultsField = Object.getOwnPropertyDescriptor(receipt, "results");
+        if (!success || !Object.hasOwn(success, "value") || success.value !== true ||
+            !resultsField || !Object.hasOwn(resultsField, "value") ||
+            !Array.isArray(resultsField.value)) {
+          throw new Error("invalid_snapshot");
+        }
+        const results: T[] = resultsField.value;
         return { success: true, results, meta: receipt.meta };
       } catch {
         throw new Error("spreadsheet_preflight_read_failed");

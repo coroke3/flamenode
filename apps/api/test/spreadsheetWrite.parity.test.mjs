@@ -1907,7 +1907,7 @@ if (runUnderRootTsx(import.meta.url)) {
           .prepare('PRAGMA foreign_key_list("video_members")')
           .all()
           .map(row => row.from);
-        for (const fault of methodFaults) {
+        for (const [faultIndex, fault] of methodFaults.entries()) {
           resetAllCaches();
           const prior = injected;
           let actualReadError = null;
@@ -1960,8 +1960,9 @@ if (runUnderRootTsx(import.meta.url)) {
           if (fault.stage === "all" && !fault.error) {
             assert.equal(actualReadError, null, method + " " + path + " underlying snapshot CTE read");
           }
-          assert.equal(response.status, 500);
-          assert.deepEqual(response.body, { error: "internal_error" });
+          const diagnostic = method + " " + path + " fault " + faultIndex + " (" + fault.stage + ")";
+          assert.equal(response.status, 500, diagnostic);
+          assert.deepEqual(response.body, { error: "internal_error" }, diagnostic);
           assert.match(response.headers.get("cache-control"), /private.*no-store/);
         }
       }
@@ -2048,7 +2049,18 @@ if (runUnderRootTsx(import.meta.url)) {
     const beforeBatches = honoD1.stats.batches;
     const originalPrepare = honoD1.prepare;
     const originalError = console.error;
+    let getterCalls = 0;
     const faults = [
+      // A counted provider envelope must not sanitize accessor-backed or
+      // inherited data into an apparently successful downstream receipt.
+      ...["success", "results"].map(key => receipt =>
+        Object.defineProperty({ ...receipt }, key, {
+          get() { getterCalls++; return receipt[key]; },
+        })),
+      receipt => Object.assign(Object.create(receipt), { meta: receipt.meta }),
+      receipt => new Proxy(receipt, {
+        getOwnPropertyDescriptor() { throw new Error("PRIVATE_DESCRIPTOR_CANARY"); },
+      }),
       receipt => ({ ...receipt, success: false }),
       receipt => ({ ...receipt, success: false, results: [] }),
       receipt => ({ results: receipt.results, meta: receipt.meta }),
@@ -2063,7 +2075,7 @@ if (runUnderRootTsx(import.meta.url)) {
     try {
       console.error = (...args) => logs.push(args);
       for (const [method, path, body, matches] of cases) {
-        for (const fault of faults) {
+        for (const [faultIndex, fault] of faults.entries()) {
           resetAllCaches();
           const prior = injected;
           honoD1.prepare = sql => {
@@ -2079,12 +2091,13 @@ if (runUnderRootTsx(import.meta.url)) {
           };
           const result = await callHono(method, path, body);
           assert.equal(injected, prior + 1, method + " " + path);
-          assert.equal(result.status, 500);
+          assert.equal(result.status, 500, method + " " + path + " fault " + faultIndex);
           assert.deepEqual(result.body, { error: "internal_error" });
           assert.match(result.headers.get("cache-control"), /private.*no-store/);
         }
       }
       assert.equal(injected, cases.length * faults.length);
+      assert.equal(getterCalls, 0, "provider accessors must not execute");
       assert.deepEqual(logs, Array.from({ length: injected }, () => ["[spreadsheet] WRITE_FAILED"]));
     } finally {
       honoD1.prepare = originalPrepare;
@@ -2094,36 +2107,13 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honoD1.stats.batches, beforeBatches);
     assert.deepEqual(snapshot(), before);
 
-    // A stable successful receipt with accessors must be captured once.
-    // Re-reading its result field could substitute the audited before-image.
-    const upsertRead = cases[3][3];
-    let successReads = 0;
-    let resultReads = 0;
-    try {
-      honoD1.prepare = sql => {
-        const stmt = originalPrepare(sql);
-        if (!upsertRead(sql)) return stmt;
-        return { ...stmt, bind(...params) {
-          const bound = stmt.bind(...params);
-          return { ...bound, async all() {
-            const receipt = await bound.all();
-            return {
-              get success() { assert.equal(++successReads, 1); return true; },
-              get results() { assert.equal(++resultReads, 1); return receipt.results; },
-              meta: receipt.meta,
-            };
-          } };
-        } };
-      };
-      const recovered = await callHono("POST", "/import", apply);
-      assert.equal(recovered.status, 200);
-      contracts.AdminSpreadsheetImportApplyResponseSchema.parse(recovered.body);
-      assert.equal(recovered.body.updated, 1);
-    } finally {
-      honoD1.prepare = originalPrepare;
-    }
-    assert.equal(successReads, 1);
-    assert.equal(resultReads, 1);
+    // A legitimate retry with the same signed token and a plain D1 receipt
+    // must still succeed after all malformed-envelope refusals.
+    resetAllCaches();
+    const recovered = await callHono("POST", "/import", apply);
+    assert.equal(recovered.status, 200);
+    contracts.AdminSpreadsheetImportApplyResponseSchema.parse(recovered.body);
+    assert.equal(recovered.body.updated, 1);
     assert.equal(honoD1.stats.batches, beforeBatches + 1);
     assert.equal(honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-base'").get().name, "After receipt check");
     const missing = await callHono("PATCH", "/data", { ...patch, primaryKey: { id: "not-present" } });
