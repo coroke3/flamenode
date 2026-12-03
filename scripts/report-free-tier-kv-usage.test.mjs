@@ -8,12 +8,12 @@ import {
   runCli,
   validateCompletedUtcDate,
 } from "./report-free-tier-kv-usage.mjs";
-test("GraphQL query uses the case-sensitive built-in String scalar", () => {
+test("Cloudflare KV analytics query uses its case-sensitive lowercase string scalar", () => {
   assert.match(
     KV_ANALYTICS_QUERY,
-    /query FlameNodeKvBudget\(\$accountTag: String!, \$start: Date!, \$end: Date!\)/,
+    /query FlameNodeKvBudget\(\$accountTag: string!, \$start: Date!, \$end: Date!\)/,
   );
-  assert.doesNotMatch(KV_ANALYTICS_QUERY, /\$accountTag: string!/);
+  assert.doesNotMatch(KV_ANALYTICS_QUERY, /\$accountTag: String!/);
 });
 
 
@@ -227,9 +227,9 @@ test("GraphQL success with errors:null is read-only and never echoes the API tok
   assert.equal(request.options.headers.Authorization, "Bearer sensitive-token");
   assert.match(request.url, /\/graphql$/);
   const requestBody = JSON.parse(request.options.body);
-  assert.match(requestBody.query, /\$accountTag:\s*String!/);
+  assert.match(requestBody.query, /\$accountTag:\s*string!/);
   assert.match(requestBody.query, /\$start:\s*Date!,\s*\$end:\s*Date!/);
-  assert.doesNotMatch(requestBody.query, /\$accountTag:\s*string!/);
+  assert.doesNotMatch(requestBody.query, /\$accountTag:\s*String!/);
   assert.deepEqual(requestBody.variables, { accountTag: "account-id", start: DATE, end: DATE });
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.reason, "dashboard_billing_reconciliation_required");
