@@ -2226,6 +2226,25 @@ function captureXIdSlotBindReceiptRows<T>(receipt: unknown, maxRows: number): T[
   return rows;
 }
 
+/** Project only own data fields from the bounded D1 receipt. The vector
+ * guard rejects inherited/accessor indices; row fields need the same rule
+ * before normalization, authority decisions or construction of CAS fences.
+ */
+function captureXIdSlotBindReceiptFields<const K extends readonly string[]>(
+  row: unknown, keys: K,
+): Record<K[number], unknown> {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error("invalid_slot_bind_receipt_row");
+  }
+  return Object.fromEntries(keys.map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(row, key);
+    if (!descriptor || !("value" in descriptor)) {
+      throw new Error("invalid_slot_bind_receipt_field");
+    }
+    return [key, descriptor.value];
+  })) as Record<K[number], unknown>;
+}
+
 async function readXIdSlotBindAuthority(
   db: ServerCoreDb,
   request: XIdSlotBindAuthorityRequest,
@@ -2286,14 +2305,14 @@ async function readXIdSlotBindAuthority(
     for (const row of capturedAuthority) {
       // Both SQL branches select non-NULL TEXT identity fields. Never
       // coerce a malformed receipt or silently drop it as empty authority.
-      const { kind, identity_id: rawIdentity } = row;
+      const { kind, identity_id: rawIdentity } = captureXIdSlotBindReceiptFields(
+        row, ["kind", "identity_id"],
+      );
       if ((kind !== "approved" && kind !== "pending") || typeof rawIdentity !== "string") {
         throw new Error("invalid_slot_bind_authority_receipt");
       }
       // Use one captured scalar pair for both domain decisions and the fence.
       authorityReceipt.push([kind, rawIdentity]);
-      const identity = normalizeXId(rawIdentity);
-      if (identity) (kind === "approved" ? approved : pending).push(identity);
     }
     // Staged callers must be able to fence this receipt. Reject oversized
     // or undecodable authority before binding its normalized IDs into the
@@ -2302,6 +2321,12 @@ async function readXIdSlotBindAuthority(
       ? encodeXIdSlotBindFenceReceipt(authorityReceipt, XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES)
       : null;
     if (authorityFence?.kind === "deferred") return authorityFence;
+    // Do not normalize oversized legacy identities before the staged fence
+    // byte admission. The read-only path still normalizes every captured pair.
+    for (const [kind, rawIdentity] of authorityReceipt) {
+      const identity = normalizeXId(rawIdentity);
+      if (identity) (kind === "approved" ? approved : pending).push(identity);
+    }
     // CURRENT canonicalizes approved and pending lists independently.
     // Keep their once-normalized lookup keys (for fallback) separate from
     // the resolver's twice-normalized SQL/map keys.
@@ -2350,7 +2375,9 @@ async function readXIdSlotBindAuthority(
     const directRows: Array<{ id: string; approval_status: string; lookup_id: string }> = [];
     const resolutionReceipt: [string, string, string | null, string | null, string][] = [];
     for (const row of capturedResolution) {
-      const { kind, identity_id, target_id, approval_status, lookup_id } = row;
+      const { kind, identity_id, target_id, approval_status, lookup_id } = captureXIdSlotBindReceiptFields(
+        row, ["kind", "identity_id", "target_id", "approval_status", "lookup_id"],
+      );
       if (typeof lookup_id !== "string" || !candidateKeys.has(lookup_id)) {
         throw new Error("invalid_slot_bind_resolution_lookup");
       }
@@ -2416,12 +2443,13 @@ async function readXIdSlotBindAuthority(
     const capturedTargets = captureXIdSlotBindReceiptRows<(typeof targets)[number]>(targets, 1);
     if (!capturedTargets) throw new Error("invalid_slot_bind_target_receipt");
     if (capturedTargets.length === 0) return { kind: "no_target" };
-    const [target] = capturedTargets;
-    if (!target || target.id !== bindTargetXUserId ||
-        typeof target.approval_status !== "string") {
+    const { id: targetId, approval_status: targetApproval } = captureXIdSlotBindReceiptFields(
+      capturedTargets[0], ["id", "approval_status"],
+    );
+    if (targetId !== bindTargetXUserId || typeof targetApproval !== "string") {
       throw new Error("invalid_slot_bind_target_receipt");
     }
-    if (target.approval_status !== "approved") return { kind: "no_target" };
+    if (targetApproval !== "approved") return { kind: "no_target" };
     if (captureAssertions) {
       if (!authorityFence || !resolutionFence) return { kind: "deferred", reason: "read_failed" };
       captureAssertions([

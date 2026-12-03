@@ -2522,7 +2522,7 @@ test("U05x-C2n staged guarded attempt uses complete request CAS, bounded token a
 
 test("SA-090 staged D1 vectors are bounded, dense own data before slot binding or completion", async () => {
   const { prepareXIdSlotBindCandidatePage, prepareXIdSlotBindGuardedCompletion,
-    prepareXIdSlotBindGuardedAttempt, prepareXIdSlotBindAuthorityWithAssertions } =
+    prepareXIdSlotBindGuardedAttempt, prepareXIdSlotBindAuthority, prepareXIdSlotBindAuthorityWithAssertions } =
     await import("../src/xid/linkRequestReview.ts");
   const requestRow = {
     ...Object.fromEntries(Object.keys(getTableColumns(xIdentityRequests)).map(key => [key, null])),
@@ -2599,7 +2599,6 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
     }
   }
   // Both fence arrays share 64 KiB; stop before the next read on refusal.
-  const { prepareXIdSlotBindAuthority } = await import("../src/xid/linkRequestReview.ts");
   const large = "字".repeat(24000);
   const extraAuthority = identity_id => [...authorityRows, {kind:"pending",identity_id}];
   const extraResolution = identity_id => [...resolutionRows,
@@ -2631,6 +2630,53 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
   assert.equal(admitted.preMutationAssertions.length,2);
   assert.equal(reads,3); assert.equal(runs,2);
 
+  // Dense own indices alone do not establish the row projection. An
+  // inherited field or accessor must not participate in authority or CAS.
+  const rowFields = [
+    ["kind", "identity_id"],
+    ["kind", "identity_id", "target_id", "approval_status", "lookup_id"],
+    ["id", "approval_status"],
+  ];
+  const invalidRows = (value, fields) => {
+    const results = [null, 1, [], "row"];
+    for (const key of fields) {
+      const missing = { ...value };
+      delete missing[key];
+      const inherited = Object.assign(Object.create({ [key]: value[key] }), missing);
+      const accessor = { ...missing };
+      Object.defineProperty(accessor, key, { enumerable: true,
+        get() { getterCalls++; return value[key]; },
+      });
+      const throwing = { ...missing };
+      Object.defineProperty(throwing, key, { enumerable: true,
+        get() { getterCalls++; throw Error("PRIVATE_RECEIPT_GETTER"); },
+      });
+      results.push(missing, inherited, accessor, throwing);
+    }
+    return results;
+  };
+  for (let at = 0; at < authorityInputs.length; at++) {
+    for (const value of invalidRows(authorityInputs[at][0], rowFields[at])) {
+      const receipts = [...authorityInputs];
+      receipts[at] = [value, ...authorityInputs[at].slice(1)];
+      for (const prepare of [prepareXIdSlotBindAuthority, prepareXIdSlotBindAuthorityWithAssertions]) {
+        assert.deepEqual(await prepare(host(receipts), requestRow),
+          { kind: "deferred", reason: "read_failed" });
+        assert.equal(reads, at + 1);
+        assert.equal(runs, 0);
+      }
+    }
+  }
+  const plain = await prepareXIdSlotBindAuthorityWithAssertions(host(authorityInputs), requestRow);
+  const nullPrototype = await prepareXIdSlotBindAuthorityWithAssertions(host(
+    authorityInputs.map(rows => rows.map(row => Object.assign(Object.create(null), row))),
+  ), requestRow);
+  assert.equal(plain.kind, "ready");
+  assert.equal(nullPrototype.kind, "ready");
+  assert.deepEqual(nullPrototype.authority, plain.authority);
+  assert.equal(nullPrototype.preMutationAssertions.length, 2);
+  assert.equal(reads, 3);
+  assert.equal(runs, 2);
   const absenceRows = [
     ...invalid({id:"s"}), [Object.create({id:"s"})],
     [Object.defineProperty({},"id",{get(){getterCalls++;return "s";}})],
