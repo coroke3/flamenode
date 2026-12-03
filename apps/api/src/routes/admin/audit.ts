@@ -137,12 +137,13 @@ async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
 // Unicode/UTF-8. Apply the FormData conversion before schema validation
 // so the requested ID, confirmation and audit reason share exact semantics.
 // This object was just produced by JSON.parse and is local to this request.
+// Unicode-mode matching treats a valid surrogate pair as one code point,
+// so only unpaired surrogate code units match, with no per-pair callback.
 function normalizeAuditRestoreFormText(value: Record<string, unknown>): Record<string, unknown> {
   for (const key of ["audit_id", "reason", "confirm_text"] as const) {
     const field = value[key];
     if (typeof field === "string") {
-      value[key] = field.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g,
-        part => part.length === 2 ? part : "\uFFFD");
+      value[key] = field.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
     }
   }
   return value;

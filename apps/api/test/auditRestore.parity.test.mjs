@@ -1261,6 +1261,11 @@ test("MIG-0662 SA-010/011 scalar audit restore text follows native CURRENT FormD
     ["😀", "日本語😀"],
     ["a\u0000b", "before\u0000after"],
     ["normal", "x".repeat(499) + "\uD800"],
+    ["paired-max", "😀".repeat(250)],
+    ["\uDBFF\uDFFF\uD800", "\uD800\uDC00".repeat(249) + "\uD800\uD800"],
+    ["\uDC00\uD800\uDC00", "\uDC00😀\uD800".repeat(125)],
+    ["\uD7FF\uE000", "\uD7FF\uE000".repeat(250)],
+    ["\uD800\uD800\uDC00", "\uD800\uD800\uDC00\uDC00".repeat(125)],
   ]) {
     const ctx = setup({ useRealSessionMiddleware: true });
     try {
