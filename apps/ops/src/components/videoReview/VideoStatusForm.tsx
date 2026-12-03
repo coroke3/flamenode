@@ -1,7 +1,9 @@
 import * as React from "react";
 import {
   COMMUNICATION_ERROR_MESSAGE, PUBLIC_REFLECTION_DELAY_MESSAGE,
-  VIDEO_STATUS_LABELS, VOID_REASON_LABELS, reviewMutationScopeKey,
+  REVIEW_MUTATION_PENDING_MESSAGE, VIDEO_STATUS_LABELS, VOID_REASON_LABELS,
+  acquireReviewMutationLease, reviewMutationLeaseKey, reviewMutationScopeKey,
+  useReviewMutationInFlight,
   type ReviewAction, type ReviewActionResult, type VideoVisibilityStatus,
 } from "./shared.js";
 
@@ -214,8 +216,8 @@ function ScopedVideoStatusForm({
         {openVoidCaseId ? `voided解除に case_id=${openVoidCaseId} を送信します。`
           : "voided解除には open な moderation case が必要です。先にモデレーション画面で case を確認してください。"}
       </p> : null}
-      <button type="submit" className="fn-btn fn-btn-primary" aria-busy={submitting}
-        disabled={busy || status === currentStatus || (requiresCaseId && !openVoidCaseId?.trim())} aria-busy={busy}>
+      <button type="submit" className="fn-btn fn-btn-primary" aria-busy={busy}
+        disabled={busy || status === currentStatus || (requiresCaseId && !openVoidCaseId?.trim())}>
         {submitLabel}
       </button>
       {waitingForOtherView ? <p role="status" className="fn-muted">{REVIEW_MUTATION_PENDING_MESSAGE}</p> : null}
