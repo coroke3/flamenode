@@ -210,7 +210,9 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
   const fixture = {
     pending: [
       pending,
-      { ...pending, id: "request-2", discord_name: "With image", discord_image: "https://cdn.example.test/avatar.png" },
+      { ...pending, id: "request-2", discord_name: "With image", discord_image: "https://cdn.example.test/avatar.png",
+        requested_x_id: "long_" + "x".repeat(128), requested_x_name: "長い表示名".repeat(32),
+        requested_by_auth_user_id: "auth-" + "z".repeat(128), target_x_user_id: "target_".repeat(20) },
       { ...pending, id: "request-legacy", requested_x_id: "a\ud800b", target_x_user_id: ".." },
     ],
     recentRejected: [{
@@ -294,15 +296,46 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
     assert.equal(applicants[0].cells[3].querySelector("svg[aria-hidden='true']")?.getAttribute("width"), "14");
     assert.equal(applicants[1].cells[3].querySelector("img")?.getAttribute("src"), "https://cdn.example.test/avatar.png");
     assert.equal(applicants.length, 3);
+    // The CURRENT flex layout must retain both profile links and keep the avatar
+    // from shrinking. JSDOM checks the DOM/style contract, not browser geometry.
+    for (const cell of [applicants[1].cells[1], applicants[1].cells[2]]) {
+      const links = [...cell.querySelectorAll("a")];
+      assert.equal(links.length, 2);
+      const linkRow = links[0].parentElement;
+      assert.equal(linkRow.style.flexWrap, "wrap");
+      assert.equal(linkRow.style.marginTop, "3px");
+      assert.equal(linkRow.parentElement.style.minWidth, "0");
+      assert.equal(linkRow.parentElement.style.overflowWrap, "anywhere");
+      assert.equal(linkRow.parentElement.querySelector("strong").style.display, "block");
+      const preview = linkRow.parentElement.parentElement;
+      assert.equal(preview.style.minWidth, "0");
+      const avatar = preview.querySelector(".x-link-request-avatar, .x-link-request-avatar-fallback");
+      assert.ok(avatar);
+      assert.equal(avatar.style.flexShrink, "0");
+    }
+    const applicant = applicants[1].cells[3];
+    assert.equal(applicant.querySelector("img").style.flexShrink, "0");
+    assert.match(applicant.textContent, /auth-z+/);
+    assert.equal(applicant.querySelector("strong").parentElement.style.overflowWrap, "anywhere");
+    assert.equal(applicants[1].cells[4].style.fontSize, "12px");
     assert.equal(applicants[2].cells[0].textContent, "request-legacy");
     assert.equal(applicants[2].querySelectorAll("a").length, 0);
     assert.match(applicants[2].cells[1].textContent, /プロフィールリンクを表示できません/);
     assert.match(applicants[2].cells[2].textContent, /プロフィールリンクを表示できません/);
+    const historyHeadings = [...target.querySelectorAll("h2")];
+    const rejectedHeading = historyHeadings.find(h => h.textContent === "直近の却下申請");
+    const auditHeading = historyHeadings.find(h => h.textContent === "直近の処理履歴");
+    assert.equal(rejectedHeading.style.fontSize, "13px");
+    assert.equal(rejectedHeading.style.marginBottom, "8px");
+    assert.equal(auditHeading.style.fontSize, "14px");
+    assert.equal(tables[2].style.marginTop, "8px");
+    assert.equal(tables[1].querySelector("tbody tr").cells[2].style.fontFamily, "monospace");
     assert.equal(tables[1].querySelector("tbody tr").cells[3].textContent, "5分前");
     const auditTime = tables[2].querySelector("tbody tr").cells[0];
     assert.equal(auditTime.children[0].textContent, formatRequestTime(now - 3600));
     assert.equal(auditTime.children[1].textContent, "1時間前");
     assert.match(tables[2].textContent, /status, decision_reason/);
+    assert.equal(tables[2].querySelector("tbody tr").cells[4].style.fontSize, "11px");
     assert.ok([...target.querySelectorAll("button")].every(button =>
       !["承認", "却下", "理由を添えて却下"].includes(button.textContent.trim())));
   } finally {

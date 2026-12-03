@@ -44,28 +44,28 @@ export function AdminXLinkRequests(): React.ReactElement {
     </nav>
     <XLinkRequestTable rows={data.pending} api={api} onChanged={() => setRefreshKey(n => n + 1)} allowMutations={false} />
     {data.recentRejected.length > 0 ? <section style={{ marginTop: 28 }}>
-      <h2>直近の却下申請</h2>
+      <h2 style={{ fontSize: 13, fontWeight: 700, letterSpacing: "0.18em", color: "var(--text-muted)", textTransform: "uppercase", marginBottom: 8 }}>直近の却下申請</h2>
       <FnTable><thead><tr><th>申請 X ID</th><th>種別</th><th>申請者ユーザー ID</th><th>申請日時</th></tr></thead>
         <tbody>{data.recentRejected.map(row => <tr key={row.id}>
           <td>@{row.requested_x_id ?? "—"}</td>
           <td><span className="fn-badge fn-badge-soft">{requestTypeLabel(row.request_type)}</span></td>
-          <td className="fn-mono">{row.requested_by_auth_user_id}</td>
+          <td style={{ fontFamily: "monospace", fontSize: 11, overflowWrap: "anywhere" }}>{row.requested_by_auth_user_id}</td>
           <td className="fn-muted">{formatRelative(row.requested_at)}</td>
         </tr>)}</tbody></FnTable>
     </section> : null}
     <section style={{ marginTop: 28 }}>
-      <h2>直近の処理履歴</h2>
-      <p className="fn-muted fn-text-sm">
+      <h2 style={{ fontSize: 14, fontWeight: 700, letterSpacing: "0.18em", color: "var(--text-muted)", textTransform: "uppercase" }}>直近の処理履歴</h2>
+      <p className="fn-muted fn-text-sm" style={{ marginTop: 4 }}>
         詳細は <OpsLink href="/admin/audit?table=x_identity_requests">監査ログ</OpsLink> で確認できます。
       </p>
-      {data.recentAudit.length > 0 ? <FnTable>
+      {data.recentAudit.length > 0 ? <FnTable style={{ marginTop: 8 }}>
         <thead><tr><th>日時</th><th>テーブル</th><th>操作</th><th>対象 ID</th><th>差分</th></tr></thead>
         <tbody>{data.recentAudit.map(log => <tr key={log.id}>
           <td><div>{formatUnix(log.created_at)}</div><div className="fn-muted" style={{ fontSize: 11 }}>{formatRelative(log.created_at)}</div></td>
-          <td className="fn-mono">{log.table_name}</td>
+          <td style={{ fontFamily: "monospace", fontSize: 11 }}>{log.table_name}</td>
           <td>{log.operation}</td>
-          <td className="fn-mono">{log.target_id ?? "—"}</td>
-          <td>{log.changedKeys.slice(0, 6).join(", ")}</td>
+          <td style={{ fontFamily: "monospace", fontSize: 11, overflowWrap: "anywhere" }}>{log.target_id ?? "—"}</td>
+          <td style={{ fontSize: 11, overflowWrap: "anywhere" }}>{log.changedKeys.slice(0, 6).join(", ")}</td>
         </tr>)}</tbody>
       </FnTable> : <p className="fn-muted fn-text-sm">履歴はまだありません。</p>}
     </section>

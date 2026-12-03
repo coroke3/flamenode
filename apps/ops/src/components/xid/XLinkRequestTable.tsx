@@ -38,12 +38,13 @@ function XIdPreview({ xId, name, iconUrl, compact = false }: {
 }): React.ReactElement {
   const segment = xIdProfileSegment(xId);
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: compact ? 6 : 10 }}>
+    <div style={{ display: "flex", alignItems: "center", gap: compact ? 6 : 10, minWidth: 0 }}>
       <ManageXIcon iconUrl={iconUrl} label={name ?? xId} size={compact ? 24 : 36}
-        className="x-link-request-avatar" fallbackClassName="x-link-request-avatar-fallback" />
-      <span>
-        <strong>{name ? name + " " : ""}@{xId}</strong>
-        <span style={{ display: "flex", gap: 8, fontSize: 11 }}>
+        className="x-link-request-avatar" fallbackClassName="x-link-request-avatar-fallback"
+        style={{ border: "1px solid var(--border-subtle)", background: "var(--bg-elevated)", flexShrink: 0 }} />
+      <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+        <strong style={{ display: "block" }}>{name ? name + " " : ""}@{xId}</strong>
+        <span style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 3, fontSize: 11 }}>
           {segment !== undefined ? <>
             <a href={"https://x.com/" + segment} target="_blank" rel="noreferrer">Xで確認</a>
             <a href={"/user/" + segment} target="_blank" rel="noreferrer">FlameNode</a>
@@ -95,15 +96,15 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
     }
   }
 
-  if (rows.length === 0) return <p className="fn-muted fn-text-sm">承認待ちの X ID 連携申請はありません。</p>;
+  if (rows.length === 0) return <p className="fn-muted fn-text-sm" style={{ margin: 0 }}>承認待ちの X ID 連携申請はありません。</p>;
   return <div>
-    {message ? <p role="status" className="fn-muted fn-text-sm">{message}</p> : null}
+    {message ? <p role="status" style={{ marginBottom: 12, fontSize: 13, color: "var(--text-secondary)" }}>{message}</p> : null}
     <FnTable className="approval-queue-table approval-queue-table-xid">
       <thead><tr>
         <th>申請 ID</th><th>X ID</th><th>種別</th><th>申請者</th><th>申請日時</th><th></th>
       </tr></thead>
       <tbody>{rows.map(row => <tr key={row.id}>
-        <td className="fn-text-sm">{row.id}</td>
+        <td style={{ fontSize: 11, color: "var(--text-muted)", overflowWrap: "anywhere" }}>{row.id}</td>
         <td><XIdPreview xId={row.requested_x_id} name={row.requested_x_name} iconUrl={row.requested_icon_url} /></td>
         <td>
           <span className={"fn-badge " + (row.request_type === "merge" ? "fn-badge-danger" :
@@ -117,17 +118,17 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
         <td>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             {row.discord_image ? <img src={row.discord_image} alt="" width={32} height={32}
-              style={{ borderRadius: 999, objectFit: "cover" }} /> : (
+              style={{ borderRadius: 999, objectFit: "cover", flexShrink: 0 }} /> : (
               <span style={{ width: 32, height: 32, borderRadius: 999, display: "grid",
-                placeItems: "center", background: "var(--bg-elevated)", color: "var(--text-muted)" }}>
+                placeItems: "center", background: "var(--bg-elevated)", color: "var(--text-muted)", flexShrink: 0 }}>
                 <Icon name="discord" size={14} aria-hidden />
               </span>
             )}
-            <span><strong>{row.discord_name ?? "Discord user"}</strong><br />
-              <small>{row.requested_by_auth_user_id}</small></span>
+            <span style={{ minWidth: 0, overflowWrap: "anywhere" }}><strong>{row.discord_name ?? "Discord user"}</strong>
+              <span style={{ display: "block", fontSize: 11, color: "var(--text-muted)" }}>{row.requested_by_auth_user_id}</span></span>
           </div>
         </td>
-        <td>{formatRequestTime(row.requested_at)}</td>
+        <td style={{ fontSize: 12 }}>{formatRequestTime(row.requested_at)}</td>
         <td>
           {allowMutations ? <>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -136,7 +137,7 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
               onClick={() => { setRejectingId(x => x === row.id ? null : row.id); setRejectReason(""); }}>却下</button>
           </div>
-          {rejectingId === row.id ? <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+          {rejectingId === row.id ? <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6, maxWidth: 280 }}>
             <textarea className="fn-input" placeholder="却下理由 (任意・履歴に残る)" rows={2}
               maxLength={500} value={rejectReason} onChange={e => setRejectReason(e.target.value)} />
             <div style={{ display: "flex", gap: 6 }}>
