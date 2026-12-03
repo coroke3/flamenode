@@ -357,6 +357,12 @@ function hasInvalidEntries(rows: readonly unknown[]): boolean {
 // total persisted-row limit with the four submitted stage questions.
 const EVENT_QUESTION_SNAPSHOT_ROW_LIMIT = 18;
 
+/** One invocation-local, memoized final count assertion for the event. */
+type EventQuestionCap = Readonly<{
+  eventId: string;
+  assertion: () => BatchItem<"sqlite">;
+}>;
+
 export function buildStageQuestionD1MutationBatch(input: {
   db: ServerCoreDb;
   eventId: string;
@@ -373,6 +379,7 @@ export function buildStageQuestionD1MutationBatch(input: {
       mutationStatements: BatchItem<"sqlite">[];
       expectedMutationChanges: number[];
       postMutationAssertions: BatchItem<"sqlite">[];
+      questionCap: EventQuestionCap;
       audits: WriteAuditLogInput[];
       budget: ReturnType<typeof planAtomicAuditMutationBudget>;
     } {
@@ -427,12 +434,16 @@ export function buildStageQuestionD1MutationBatch(input: {
   }
   const mutationStatements: BatchItem<"sqlite">[] = [];
   const audits: WriteAuditLogInput[] = [];
+  // CAS/INSERT SQL and strict audit must describe the same captured
+  // scalar rows, even if the caller later edits its request-local snapshots
+  // before combining the subplan with the event/queue batch.
   for (const step of stage.operations) {
     if (step.kind === "delete_answers") {
+      const rows = step.rows.map(row => Object.freeze({ ...row }));
       mutationStatements.push(buildBoundedSnapshotDelete(
-        input.db, videoCustomAnswers, step.rows, ["video_id", "event_id", "question_id"],
+        input.db, videoCustomAnswers, rows, ["video_id", "event_id", "question_id"],
       ));
-      audits.push(...step.rows.map(row => ({
+      audits.push(...rows.map(row => ({
         table_name: "video_custom_answers",
         target_id: `${row.video_id}:${row.event_id}:${row.question_id}`,
         operation: "DELETE" as const, before: row, after: null,
@@ -441,14 +452,15 @@ export function buildStageQuestionD1MutationBatch(input: {
         retention_class: "normal" as const, strict: true,
       })));
     } else if (step.kind === "delete_questions") {
+      const rows = step.rows.map(row => Object.freeze({ ...row }));
       mutationStatements.push(buildBoundedSnapshotDelete(
-        input.db, eventCustomQuestions, step.rows, ["id"],
+        input.db, eventCustomQuestions, rows, ["id"],
         // Retain the late-answer guard after every planned answer DELETE.
         notExists(input.db.select({ question_id: videoCustomAnswers.question_id })
           .from(videoCustomAnswers)
           .where(eq(videoCustomAnswers.question_id, eventCustomQuestions.id))),
       ));
-      audits.push(...step.rows.map(row => ({
+      audits.push(...rows.map(row => ({
         table_name: "event_custom_questions", target_id: row.id,
         operation: "DELETE" as const, before: row, after: null,
         actor_user_id: input.actorUserId,
@@ -456,22 +468,25 @@ export function buildStageQuestionD1MutationBatch(input: {
         retention_class: "normal" as const, strict: true,
       })));
     } else if (step.kind === "update_question") {
-      const projected = projectStageQuestionUpdate(step.before, step.replacement);
+      const before = Object.freeze({ ...step.before });
+      const replacement = Object.freeze({ ...step.replacement });
+      const projected = projectStageQuestionUpdate(before, replacement);
       mutationStatements.push(input.db.update(eventCustomQuestions)
         .set(projected.updateValues).where(and(
           eq(eventCustomQuestions.id, projected.cas.id),
-          fullSnapshotPredicate(eventCustomQuestions, step.before),
+          fullSnapshotPredicate(eventCustomQuestions, before),
         )));
       audits.push({
-        table_name: "event_custom_questions", target_id: step.before.id,
-        operation: "UPDATE", before: step.before, after: projected.after,
+        table_name: "event_custom_questions", target_id: before.id,
+        operation: "UPDATE", before, after: Object.freeze(projected.after),
         actor_user_id: input.actorUserId,
         context: "event-update:stage-question",
         retention_class: "normal", strict: true,
       });
     } else {
-      mutationStatements.push(input.db.insert(eventCustomQuestions).values(step.rows));
-      audits.push(...step.rows.map(row => ({
+      const rows = step.rows.map(row => Object.freeze({ ...row }));
+      mutationStatements.push(input.db.insert(eventCustomQuestions).values(rows));
+      audits.push(...rows.map(row => ({
         table_name: "event_custom_questions", target_id: row.id,
         operation: "CREATE" as const, before: null, after: row,
         actor_user_id: input.actorUserId,
@@ -485,12 +500,20 @@ export function buildStageQuestionD1MutationBatch(input: {
   // after all mutations and before strict audit insertion in the same batch.
   // An index walk can stop at the 19th matching row; no extra pre-read.
   // Deletion-only/update-only legacy overcap events are not made uneditable.
-  const postMutationAssertions: BatchItem<"sqlite">[] = newIds.size > 0
-    ? [input.db.run(assertCondition(sql`NOT EXISTS (
+  // Capture the event and DB now, but build the statement lazily so a
+  // deletion/update-only plan does not acquire an unnecessary assertion.
+  const { db, eventId } = input;
+  let capAssertion: BatchItem<"sqlite"> | undefined;
+  const questionCap: EventQuestionCap = Object.freeze({
+    eventId,
+    assertion: () => (capAssertion ??= db.run(assertCondition(sql`NOT EXISTS (
         SELECT 1 FROM ${eventCustomQuestions}
-        WHERE ${eventCustomQuestions.event_id} = ${input.eventId}
+        WHERE ${eventCustomQuestions.event_id} = ${eventId}
         LIMIT 1 OFFSET ${EVENT_QUESTION_SNAPSHOT_ROW_LIMIT}
-      )`))]
+      )`))),
+  });
+  const postMutationAssertions: BatchItem<"sqlite">[] = newIds.size > 0
+    ? [questionCap.assertion()]
     : [];
   const budget = planAtomicAuditMutationBudget({
     mutationStatements,
@@ -505,6 +528,7 @@ export function buildStageQuestionD1MutationBatch(input: {
     mutationStatements,
     expectedMutationChanges: stage.expectedMutationChanges,
     postMutationAssertions,
+    questionCap,
     audits,
     budget,
   };
@@ -524,6 +548,7 @@ export function combineEventStageD1MutationBatch(input: {
     mutationStatements: BatchItem<"sqlite">[];
     expectedMutationChanges: number[];
     postMutationAssertions: readonly BatchItem<"sqlite">[];
+    questionCap: EventQuestionCap;
     audits: WriteAuditLogInput[];
   };
   callerQueryCount: number;
@@ -549,14 +574,35 @@ export function combineEventStageD1MutationBatch(input: {
       !Number.isSafeInteger(input.callerQueryCount) || input.callerQueryCount < 0) {
     return { ok: false, reason: "invalid_base" };
   }
+  // The base also owns general-question DML. Its strict CREATE receipts
+  // are part of the caller's required one-to-one mutation/audit contract.
+  // Event revision CAS alone cannot detect a concurrent legacy import.
+  const questionCreates = [...input.base.audits, ...input.stage.audits].filter(
+    audit => audit.table_name === "event_custom_questions" && audit.operation === "CREATE",
+  );
+  if (questionCreates.some(audit => !audit.target_id ||
+      audit.after?.event_id !== input.stage.questionCap.eventId ||
+      audit.after?.id !== audit.target_id)) {
+    return { ok: false, reason: "invalid_base" };
+  }
+  let postMutationAssertions = input.stage.postMutationAssertions.length === 0
+    ? input.base.postMutationAssertions
+    : [...(input.base.postMutationAssertions ?? []), ...input.stage.postMutationAssertions];
+  if (questionCreates.length > 0) {
+    const cap = input.stage.questionCap.assertion();
+    const assertions = postMutationAssertions ?? [];
+    const first = assertions.indexOf(cap);
+    // Reuse the stage assertion when both families insert. Never deduplicate
+    // unrelated caller assertions by inspecting SQL or its string rendering.
+    postMutationAssertions = first < 0 ? [...assertions, cap]
+      : assertions.filter((assertion, index) => assertion !== cap || index === first);
+  }
   const plan = {
     mutationStatements: [...input.base.mutationStatements, ...input.stage.mutationStatements],
     expectedMutationChanges: [...baseExpected, ...input.stage.expectedMutationChanges],
     audits: [...input.base.audits, ...input.stage.audits],
     preMutationAssertions: input.base.preMutationAssertions,
-    postMutationAssertions: input.stage.postMutationAssertions.length === 0
-      ? input.base.postMutationAssertions
-      : [...(input.base.postMutationAssertions ?? []), ...input.stage.postMutationAssertions],
+    postMutationAssertions,
     postAuditStatements: input.base.postAuditStatements,
     preloaded: input.base.preloaded,
     callerQueryCount: input.callerQueryCount,

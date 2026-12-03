@@ -2184,6 +2184,48 @@ test("MIG-0652 U03l SQLite: mixed answer delete/question delete/update/insert an
   assert.ok(f.d1.stats.maxBinds <= 100);
 });
 
+test("MIG-0652 U03t SQLite: stage DML and strict audits keep captured images after caller edits", async () => {
+  const f = await stageMixedSqliteFixture();
+  const captured = JSON.parse(JSON.stringify(f.mutationPlan.audits));
+  for (const step of f.stage.operations) {
+    if (step.kind === "update_question") {
+      step.before.label = "caller changed old label";
+      step.before.id = "caller-changed-old-id";
+      step.replacement.label = "caller changed next label";
+    } else {
+      for (const row of step.rows) {
+        if (step.kind === "delete_answers") row.answer_text = "caller changed old answer";
+        else {
+          row.id = "caller-changed-" + row.id;
+          row.label = "caller changed question";
+        }
+      }
+    }
+  }
+  assert.deepEqual(f.mutationPlan.audits, captured,
+    "audits must not alias caller-owned SELECT/form rows");
+  const ids = await mutateWithAudit(f.db, f.mutationPlan);
+  assert.equal(ids.length, 6);
+  assert.equal(f.d1.stats.batches, 1);
+  assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM video_custom_answers").get().n, 0);
+  const questions = f.sqlite.prepare("SELECT id, label FROM event_custom_questions ORDER BY id").all();
+  assert.deepEqual(questions.map(row => [row.id, row.label]), [
+    ["stage_insert_0", "Added 0"],
+    ["stage_insert_1", "Added 1"],
+    ["stage_question_keep", "After update"],
+  ]);
+  const auditRows = f.sqlite.prepare(
+    "SELECT target_id, operation, before_json, after_json FROM audit_logs ORDER BY rowid"
+  ).all();
+  assert.deepEqual(auditRows.map(row => [row.target_id, row.operation]),
+    captured.map(row => [row.target_id, row.operation]));
+  assert.equal(JSON.parse(auditRows[0].before_json).answer_text, "stage answer 0");
+  assert.equal(JSON.parse(auditRows[3].before_json).label, "Before update");
+  assert.equal(JSON.parse(auditRows[3].after_json).label, "After update");
+  assert.equal(JSON.parse(auditRows[4].after_json).label, "Added 0");
+  assert.ok(f.d1.stats.maxBinds <= 100);
+});
+
 test("MIG-0652 U03l SQLite: stale mixed question update aborts earlier answer/question deletes and later inserts", async () => {
   const f = await stageMixedSqliteFixture();
   f.sqlite.prepare("UPDATE event_custom_questions SET updated_at = updated_at + 1 WHERE id = ?")
@@ -2522,6 +2564,107 @@ test("MIG-0652 U03t SQLite: final aggregate question cap is atomic across concur
       }
       assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions WHERE event_id=?").get(event.id).n,
         scenario.final, scenario.name);
+      assert.equal(f.d1.stats.batches, 1);
+      assert.ok(f.d1.stats.maxBinds <= 100);
+    } finally {
+      f.sqlite.close();
+    }
+  }
+});
+
+test("MIG-0652 U03t SQLite: general-only and mixed inserts share one final event question cap", async () => {
+  const { sql } = await import("drizzle-orm");
+  const { buildStageQuestionD1MutationBatch, combineEventStageD1MutationBatch } =
+    await import("@flamenode/server-core/event/updatePayload");
+  const { assertAtomicAuditMutationBindLimits } = await import("@flamenode/server-core/audit/mutate");
+  for (const scenario of [
+    { stages: 4, late: 10, general: true, stage: false, ok: true },
+    { stages: 4, late: 11, general: true, stage: false, ok: false },
+    { stages: 3, late: 10, general: true, stage: true, ok: true },
+    { stages: 3, late: 11, general: true, stage: true, ok: false },
+    { stages: 4, late: 11, general: false, stage: false, ok: true },
+  ]) {
+    const f = await eventStageCombinedSqliteFixture();
+    try {
+      const makeGeneral = i => ({ ...f.before, id: "general_cap2_" + i,
+        question_key: "general_cap2_" + i, label: "General " + i });
+      const makeStage = i => ({ ...f.before, id: "stage_cap2_" + i,
+        question_key: "stage_permission_cap2_" + i, label: "Stage " + i });
+      const existing = [f.before, ...Array.from({ length: scenario.stages - 1 }, (_, i) => makeStage(i))];
+      for (const row of existing.slice(1)) insert(f.sqlite, "event_custom_questions", row);
+      for (let i = 0; i < 3; i++) insert(f.sqlite, "event_custom_questions", makeGeneral(i));
+      const newStage = makeStage(10);
+      const newGeneral = makeGeneral(100);
+      const stage = buildStageQuestionD1MutationBatch({
+        db: f.db, eventId: event.id, actorUserId: "u_admin", callerQueryCount: 18,
+        existing, next: scenario.stage ? [...existing, newStage] : existing, deletedAnswers: [],
+      });
+      assert.equal(stage.ok, true);
+      assert.equal(stage.postMutationAssertions.length, scenario.stage ? 1 : 0);
+      const baseAssertion = f.db.run(sql`SELECT 1`);
+      const base = { ...f.base, postMutationAssertions: [baseAssertion],
+        mutationStatements: [...f.base.mutationStatements],
+        expectedMutationChanges: [...f.base.expectedMutationChanges],
+        audits: [...f.base.audits],
+      };
+      if (scenario.general) {
+        base.mutationStatements.push(f.db.insert(schema.eventCustomQuestions).values(newGeneral));
+        base.expectedMutationChanges.push(1);
+        base.audits.push({ table_name: "event_custom_questions", target_id: newGeneral.id,
+          operation: "CREATE", before: null, after: newGeneral, actor_user_id: "u_admin",
+          context: "event-update:general-question", retention_class: "normal", strict: true });
+      }
+      const beforePlanning = f.d1.stats.statements;
+      const combine = (b, count = 18) => combineEventStageD1MutationBatch({
+        base: b, stage, callerQueryCount: count,
+      });
+      const combined = combine(base);
+      assert.equal(combined.ok, true);
+      const hasInsert = scenario.general || scenario.stage;
+      assert.equal(combined.plan.postMutationAssertions.length, hasInsert ? 2 : 1);
+      assert.equal(combined.plan.postMutationAssertions[0], baseAssertion);
+      assert.equal(combined.budget.postMutationAssertionCount, hasInsert ? 2 : 1);
+      if (hasInsert) {
+        const cap = stage.questionCap.assertion();
+        assert.equal(combined.plan.postMutationAssertions[1], cap);
+        if (scenario.stage) assert.equal(stage.postMutationAssertions[0], cap);
+        const sameCap = combine({ ...base, postMutationAssertions: [baseAssertion, cap] });
+        assert.equal(sameCap.ok, true);
+        assert.deepEqual(sameCap.plan.postMutationAssertions, [baseAssertion, cap]);
+      }
+      if (scenario.general) {
+        for (const after of [null, { ...newGeneral, event_id: "foreign" }, { ...newGeneral, id: "wrong" }]) {
+          assert.deepEqual(combine({ ...base, audits: [...base.audits.slice(0, -1),
+            { ...base.audits.at(-1), after }] }), { ok: false, reason: "invalid_base" });
+        }
+      }
+      assert.doesNotThrow(() => assertAtomicAuditMutationBindLimits(f.db, combined.plan));
+      const callerAtLimit = 18 + combined.budget.limit - combined.budget.totalQueryCount;
+      assert.equal(combine(base, callerAtLimit).ok, true);
+      assert.deepEqual(combine(base, callerAtLimit + 1), { ok: false, reason: "query_budget" });
+      assert.equal(f.d1.stats.statements, beforePlanning);
+      assert.equal(f.d1.stats.batches, 0);
+      // Concurrent legacy import inserts rows without moving the event revision.
+      for (let i = 0; i < scenario.late; i++) insert(f.sqlite, "event_custom_questions", makeGeneral(10 + i));
+      const state = () => [
+        f.sqlite.prepare("SELECT * FROM events WHERE id=?").get(event.id),
+        f.sqlite.prepare("SELECT * FROM event_custom_questions ORDER BY id").all(),
+        f.sqlite.prepare("SELECT * FROM audit_logs ORDER BY rowid").all(),
+      ];
+      const before = state();
+      if (scenario.ok) {
+        const ids = await mutateWithAudit(f.db, combined.plan);
+        assert.equal(ids.length, combined.plan.audits.length);
+        assert.equal(state()[0].title, f.eventAfter.title);
+        assert.equal(Boolean(state()[1].find(row => row.id === newGeneral.id)), scenario.general);
+        assert.equal(Boolean(state()[1].find(row => row.id === newStage.id)), scenario.stage);
+      } else {
+        await assert.rejects(mutateWithAudit(f.db, combined.plan));
+        assert.deepEqual(state(), before);
+      }
+      const expectedCount = 3 + scenario.stages + scenario.late +
+        (scenario.ok ? Number(scenario.general) + Number(scenario.stage) : 0);
+      assert.equal(state()[1].length, expectedCount);
       assert.equal(f.d1.stats.batches, 1);
       assert.ok(f.d1.stats.maxBinds <= 100);
     } finally {
