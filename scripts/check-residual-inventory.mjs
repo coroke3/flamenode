@@ -606,6 +606,7 @@ export function checkResidualInventory({root,markdown,sources}={}) {
   // A Queue can have only one attached consumer Worker at a time. Multiple
   // producers remain valid. A staged handoff requires separate review.
   const consumerOwners=new Map();
+  const deadLetterDestinations=new Map();
   for(const row of code) {
     if(row.kind!=="queue.consumer") continue;
     const previous=consumerOwners.get(row.setting);
@@ -613,6 +614,28 @@ export function checkResidualInventory({root,markdown,sources}={}) {
       throw Error("duplicate Queue consumer across tracked templates (MIG-0908; review required): "+row.setting+
         " ("+previous+" and "+row.config+")");
     consumerOwners.set(row.setting,row.config);
+    // extractConfigRows emits this exact suffix from bounded integers.
+    // Anchor the suffix instead of matching a prefix of a resource name.
+    const receipt=/^DLQ ([\s\S]+); batch \d+; timeout \d+; retry \d+; delay \d+; concurrency \d+$/.exec(row.value);
+    if(!receipt) throw Error("invalid Queue dead-letter receipt (MIG-0908)");
+    deadLetterDestinations.set(row.setting,receipt[1]);
+  }
+  // A dead-letter destination is allowed to be another tracked Queue only
+  // when the resulting source graph is acyclic. A self-loop or cycle can
+  // return failed doorbells to the same delivery path during a handoff.
+  // Ledger edits do not change this topology. Unknown external targets
+  // terminate the source-only walk; account topology still needs evidence.
+  const checkedQueues=new Set();
+  for(const start of deadLetterDestinations.keys()) {
+    const visiting=new Set();
+    let current=start;
+    while(deadLetterDestinations.has(current)&&!checkedQueues.has(current)) {
+      if(visiting.has(current))
+        throw Error("cyclic Queue dead-letter topology (MIG-0908; review required)");
+      visiting.add(current);
+      current=deadLetterDestinations.get(current);
+    }
+    for(const name of visiting) checkedQueues.add(name);
   }
   const documentation=new Set(docs.map(signature)), declaration=new Set(code.map(signature));
   // A target template is not necessarily independent of CURRENT. Derive
@@ -626,12 +649,12 @@ export function checkResidualInventory({root,markdown,sources}={}) {
   // The legacy static rebuild pair must remain a retirement dependency
   // even if a ledger cell says retired or DONE. Inspect all tracked producers
   // and consumers, including a consumer whose DLQ is the historical resource.
-  // The consumer value is constructed above with the exact DLQ prefix.
+  // Use the exact parsed dead-letter resource rather than a name prefix.
   const legacyQueueNames=new Set(["flamenode-static-rebuild-wake","flamenode-static-rebuild-dlq"]);
   const legacyQueueDependencies=code.filter(r=>
     (r.kind==="queue.producer" && legacyQueueNames.has(r.value)) ||
     (r.kind==="queue.consumer" && (legacyQueueNames.has(r.setting) ||
-      [...legacyQueueNames].some(name=>r.value.startsWith("DLQ "+name+"; batch ")))));
+      legacyQueueNames.has(deadLetterDestinations.get(r.setting)))));
   const legacyDependencySignatures=new Set([...legacyServiceDependencies,...legacyQueueDependencies].map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),

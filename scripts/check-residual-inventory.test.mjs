@@ -1415,3 +1415,60 @@ test("T90: retained Worker deployment names and entrypoints cannot drift with ma
   assert.deepEqual(report.stale,[]);
   assert.equal(report.declaredCount,51);
 });
+
+test("T91: matching inventory edits cannot hide a cyclic Queue dead-letter topology",()=>{
+  const configs=[
+    [fastPath,fast,"flamenode-notification-wake","flamenode-notification-dlq"],
+    [contentPath,content,"flamenode-static-rebuild-wake","flamenode-static-rebuild-dlq"],
+    [syncPath,sync,"flamenode-youtube-sync-wake","flamenode-youtube-sync-dlq"]
+  ];
+  function change(edges){
+    const sources={};
+    let markdown=docs;
+    for(const [from,to] of edges){
+      const [path,source,queue,dlq]=configs[from];
+      const destination=typeof to==="number"?configs[to][2]:to;
+      const changed=source.replace('dead_letter_queue = "'+dlq+'"','dead_letter_queue = "'+destination+'"');
+      const line=docs.split("\n").find(l=>l.includes(path)&&l.includes("| queue.consumer |")&&l.includes(queue));
+      assert.ok(line,path);
+      assert.notEqual(changed,source);
+      sources[path]=changed;
+      markdown=markdown.replace(line,line.replace(dlq,destination));
+    }
+    return {sources,markdown};
+  }
+  // Three self-loops, all three two-node cycles and both directed
+  // three-node cycles. Matching ledger rows must not waive topology.
+  for(const edges of [
+    [[0,0]],[[1,1]],[[2,2]],
+    [[0,1],[1,0]],[[0,2],[2,0]],[[1,2],[2,1]],
+    [[0,1],[1,2],[2,0]],[[0,2],[2,1],[1,0]]
+  ]){
+    const {sources,markdown}=change(edges);
+    for(const ledger of [docs,markdown]){
+      assert.throws(()=>checkResidualInventory({sources,markdown:ledger}),/cyclic Queue dead-letter topology/);
+    }
+  }
+  // Single hop, longer acyclic path, shared terminal and untracked
+  // destination remain structurally representable, not provider approval.
+  for(const edges of [
+    [[0,1]],[[0,1],[1,2]],[[0,"reviewed-terminal"],[1,"reviewed-terminal"]],
+    [[2,"flamenode-static-rebuild-dlq-replacement"]]
+  ]){
+    const {sources,markdown}=change(edges);
+    const report=checkResidualInventory({sources,markdown});
+    assert.deepEqual(report.missing,[]);
+    assert.deepEqual(report.stale,[]);
+    assert.equal(report.declaredCount,51);
+    assert.equal(report.documentedCount,51);
+  }
+  const chain=checkResidualInventory(change([[0,1],[1,2]]));
+  assert.ok(chain.legacyQueueDependencies.some(r=>r.kind==="queue.consumer"&&r.setting===configs[0][2]));
+  const distinct=checkResidualInventory(change([[0,"flamenode-static-rebuild-dlq-replacement"]]));
+  assert.equal(distinct.legacyQueueDependencies.some(r=>r.kind==="queue.consumer"&&r.setting===configs[0][2]),false);
+  const baseline=checkResidualInventory();
+  assert.deepEqual(baseline.missing,[]);
+  assert.deepEqual(baseline.stale,[]);
+  assert.equal(baseline.declaredCount,51);
+  assert.equal(baseline.legacyQueueDependencies.length,4);
+});
