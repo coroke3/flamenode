@@ -169,15 +169,23 @@ function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
     if (!shard) {
       let response: Response;
       try {
-        response = await assets.fetch(new Request(new URL(shardAssetPath(index), origin)));
+        response = await assets.fetch(new Request(new URL(shardAssetPath(index), origin), { redirect: "manual" }));
       } catch {
         return undefined;
       }
-      if (response.status !== 200) {
+      // Only a direct, complete response can establish route authority.
+      // A followed redirect can read another route or escape the one-read budget.
+      if (response.status !== 200 || response.redirected || response.headers.has("content-range")) {
         discardAssetBody(response);
         return undefined;
       }
-      const parsed = parseRouteShard(await response.text(), index);
+      let parsed: RouteShard | null;
+      try {
+        parsed = parseRouteShard(await response.text(), index);
+      } catch {
+        discardAssetBody(response);
+        return undefined;
+      }
       if (!parsed) return undefined;
       shard = parsed;
       rememberShard(index, shard);

@@ -1654,3 +1654,62 @@ test("MIG-0405/0512: discarded Assets bodies never delay fallback and forwarded 
     assert.equal(canceled,shouldCancel?1:0);
   }
 });
+
+test("MIG-0405/0411: shard admission rejects redirects and partial receipts without caching or reaching public data", async () => {
+  const key="video-public-1";
+  const shardPath=shardAssetPath(shardIndexForKey(key));
+  const files=new Map(buildRouteShards(sampleManifest()).map(s=>[s.path,s.body]));
+  const shard=files.get(shardPath);
+  assert.ok(shard);
+  for(const method of ["GET","HEAD"]) {
+    for(const mode of [301,302,303,307,308,206,"followed","partial","read-failure"]) {
+      resetGatewayCaches();
+      resetRebuildMemory();
+      let shardReads=0,bodyReads=0,cancels=0,kvReads=0,r2Reads=0,sends=0,pageReads=0;
+      const env={
+        ASSETS:{async fetch(req){
+          const p=new URL(req.url).pathname;
+          if(p===shardPath){
+            shardReads++;
+            assert.equal(req.redirect,"manual");
+            if(shardReads===1){
+              return {
+                status:typeof mode==="number"?mode:200,
+                redirected:mode==="followed",
+                headers:new Headers(mode==="partial"?{"Content-Range":"bytes 0-9/100"}:
+                  typeof mode==="number"&&mode!==206?{Location:"/alternate-shard"}:{}),
+                body:{cancel(){cancels++;return new Promise(()=>{});}},
+                async text(){bodyReads++;if(mode==="read-failure")throw new Error("shard read failed");return shard;},
+              };
+            }
+            return new Response(shard,{status:200});
+          }
+          if(p==="/503/")return new Response(null,{status:404});
+          if(p==="/"+key+"/"){
+            pageReads++;
+            return new Response(method==="HEAD"?null:"<html>valid</html>",{status:200,headers:{"Content-Type":"text/html"}});
+          }
+          assert.fail("unexpected Assets request "+p);
+        }},
+        VISIBILITY_KV:{async get(){kvReads++;return null;}},
+        R2_STORAGE:{async get(){r2Reads++;return null;}},
+        REBUILD_QUEUE:{async send(){sends++;}},
+      };
+      const request=()=>new Request("https://flamenode.net/"+key,{method});
+      const denied=await gateway.fetch(request(),env);
+      assert.equal(denied.status,503,method+" "+mode);
+      assert.equal(denied.headers.get("cache-control"),"no-store, private");
+      assert.deepEqual([shardReads,bodyReads,cancels,kvReads,r2Reads,sends,pageReads],
+        [1,mode==="read-failure"?1:0,1,0,0,0,0]);
+      if(method==="HEAD")assert.equal(await denied.text(),"");
+      const recovered=await gateway.fetch(request(),env);
+      assert.equal(recovered.status,200);
+      assert.equal(await recovered.text(),method==="HEAD"?"":"<html>valid</html>");
+      const cached=await gateway.fetch(request(),env);
+      assert.equal(cached.status,200);
+      assert.deepEqual([shardReads,bodyReads,cancels,kvReads,r2Reads,sends,pageReads],
+        [2,mode==="read-failure"?1:0,1,2,0,0,2]);
+      await cached.text();
+    }
+  }
+});
