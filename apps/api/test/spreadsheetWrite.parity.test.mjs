@@ -2197,6 +2197,72 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honoD1.stats.batches, beforeBatches);
   });
 
+  test("MIG-0638 U01: general CRUD snapshot FK receipt rejects accessors and inherited rows before mutation", async () => {
+    resetAllCaches();
+    const { honoSqlite, honoD1, callHono } = createFixture();
+    const snapshot = () => ({
+      slots: honoSqlite.prepare("SELECT * FROM slots ORDER BY id").all(),
+      audits: allAudits(honoSqlite), queue: allQueueRows(honoSqlite),
+    });
+    const before = snapshot();
+    const beforeWrites = honoD1.stats.writes;
+    const beforeBatches = honoD1.stats.batches;
+    const originalPrepare = honoD1.prepare;
+    const body = { table: "slots", primaryKey: { id: "slot-base" }, column: "event_id", value: "a-open" };
+    let getterCalls = 0, injected = 0;
+    const accessor = (object, key) => Object.defineProperty({ ...object }, key, {
+      get() { getterCalls++; return object[key]; },
+    });
+    const faults = [
+      ...["id", "event_id", "__mig0638_snapshot_count", "__mig0638_fk_0_expected",
+        "__mig0638_fk_0_count", "__mig0638_fk_0_found"].map(key => rows => {
+        assert.ok(Object.hasOwn(rows[0], key), key);
+        return [accessor(rows[0], key)];
+      }),
+      rows => Object.defineProperty([...rows], "0", {
+        get() { getterCalls++; return rows[0]; },
+      }),
+      rows => Object.setPrototypeOf(new Array(1), Object.assign(Object.create(Array.prototype), { 0: rows[0] })),
+      rows => [Object.create(rows[0])],
+      rows => [new Proxy(rows[0], {
+        getOwnPropertyDescriptor() { throw new Error("PRIVATE_DESCRIPTOR_CANARY"); },
+      })],
+    ];
+    try {
+      for (const [index, fault] of faults.entries()) {
+        resetAllCaches();
+        honoD1.prepare = sql => {
+          const stmt = originalPrepare(sql);
+          if (!sql.startsWith("WITH snapshot AS (") || !sql.includes('FROM "slots"')) return stmt;
+          return { ...stmt, bind(...params) {
+            const bound = stmt.bind(...params);
+            return { ...bound, async all() {
+              const receipt = await bound.all();
+              injected++;
+              assert.equal(receipt.results.length, 1);
+              return { ...receipt, results: fault(receipt.results) };
+            } };
+          } };
+        };
+        const r = await callHono("PATCH", "/data", body);
+        assert.equal(injected, index + 1);
+        assert.equal(r.status, 500, "fault " + index);
+        assert.deepEqual(r.body, { error: "internal_error" });
+        assert.match(r.headers.get("cache-control"), /private.*no-store/);
+        assert.equal(honoD1.stats.writes, beforeWrites);
+        assert.equal(honoD1.stats.batches, beforeBatches);
+        assert.deepEqual(snapshot(), before);
+      }
+    } finally {
+      honoD1.prepare = originalPrepare;
+    }
+    assert.equal(getterCalls, 0);
+    resetAllCaches();
+    const healthy = await callHono("PATCH", "/data", body);
+    assert.equal(healthy.status, 200);
+    assert.equal(honoD1.stats.batches, beforeBatches + 1);
+  });
+
   test("MIG-0638 U01/U02: migrated editable catalog preserves real PRAGMA column and explicit FK facts", async () => {
     resetAllCaches();
     const sqlite = createSqlite();

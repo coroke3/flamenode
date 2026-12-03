@@ -2962,28 +2962,28 @@ export function validateSpreadsheetSnapshotFkLookupReceipt(
   let snapshotValues: Record<string, unknown> | null = null;
 
   try {
-    if (!result || result.success !== true || !Array.isArray(result.results) ||
-        result.results.length !== 1) {
+    // Do not normalize provider getters or inherited fields into a valid
+    // snapshot. Capture each required data descriptor exactly once.
+    const own = (object: object, key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(object, key);
+      if (!descriptor || !Object.hasOwn(descriptor, "value")) {
+        throw new Error("invalid_snapshot");
+      }
+      return descriptor.value;
+    };
+    if (!result || typeof result !== "object" || Array.isArray(result) ||
+        own(result, "success") !== true) {
       throw new Error("invalid_snapshot");
     }
-    const candidate = result.results[0];
+    const rows = own(result, "results");
+    if (!Array.isArray(rows) || own(rows, "length") !== 1) {
+      throw new Error("invalid_snapshot");
+    }
+    const candidate = own(rows, "0");
     if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
       throw new Error("invalid_snapshot");
     }
-    const row = candidate as Record<string, unknown>;
-    const required = [
-      ...ctx.columns.map(column => column.name),
-      snapshotCountAlias,
-      ...foreignKeys.flatMap((_, index) => [
-        prefix + "fk_" + index + "_expected",
-        prefix + "fk_" + index + "_count",
-        prefix + "fk_" + index + "_found",
-      ]),
-    ];
-    if (!required.every(key => Object.hasOwn(row, key))) {
-      throw new Error("invalid_snapshot");
-    }
-    const count = row[snapshotCountAlias];
+    const count = own(candidate, snapshotCountAlias);
     if (!Number.isSafeInteger(count) || (count as number) < 0 || (count as number) > 2) {
       throw new Error("invalid_snapshot");
     }
@@ -2991,7 +2991,7 @@ export function validateSpreadsheetSnapshotFkLookupReceipt(
 
     const cells: Array<[string, string | number | null]> = [];
     for (const column of ctx.columns) {
-      const value = row[column.name];
+      const value = own(candidate, column.name);
       if (value !== null && typeof value !== "string" && typeof value !== "number") {
         throw new Error("invalid_snapshot");
       }
@@ -3006,9 +3006,9 @@ export function validateSpreadsheetSnapshotFkLookupReceipt(
     snapshotValues = Object.fromEntries(cells);
 
     for (let index = 0; index < foreignKeys.length; index++) {
-      const expected = row[prefix + "fk_" + index + "_expected"];
-      const countValue = row[prefix + "fk_" + index + "_count"];
-      const found = row[prefix + "fk_" + index + "_found"];
+      const expected = own(candidate, prefix + "fk_" + index + "_expected");
+      const countValue = own(candidate, prefix + "fk_" + index + "_count");
+      const found = own(candidate, prefix + "fk_" + index + "_found");
       if ((expected !== null && typeof expected !== "string" && typeof expected !== "number") ||
           (typeof expected === "number" && !Number.isFinite(expected)) ||
           !Number.isSafeInteger(countValue) || (countValue as number) < 0 || (countValue as number) > 2 ||
