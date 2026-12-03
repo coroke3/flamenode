@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   MAX_R2_ANALYTICS_ROWS,
+  R2_ANALYTICS_TIMEOUT_MS,
   R2_ANALYTICS_QUERY,
   R2_FREE_TIER_LIMITS,
   buildR2UsageReport,
@@ -38,6 +39,7 @@ test("query uses account-wide R2 datasets, Time scalars and a hard row cap", () 
   assert.match(R2_ANALYTICS_QUERY, /responseStatusCode/);
   assert.match(R2_ANALYTICS_QUERY, /datetime_leq/);
   assert.equal((R2_ANALYTICS_QUERY.match(new RegExp("limit: " + MAX_R2_ANALYTICS_ROWS, "g")) ?? []).length, 2);
+  assert.equal(R2_ANALYTICS_TIMEOUT_MS, 15_000);
   assert.equal(R2_FREE_TIER_LIMITS.classAOperationsPerMonth, 1_000_000);
   assert.equal(R2_FREE_TIER_LIMITS.classBOperationsPerMonth, 10_000_000);
   assert.equal(R2_FREE_TIER_LIMITS.storageBillingPeriodDays, 30);
@@ -174,6 +176,8 @@ test("GraphQL request is read-only, redirect-safe and does not leak token into e
   assert.equal(request.url, "https://api.cloudflare.com/client/v4/graphql");
   assert.equal(request.init.method, "POST");
   assert.equal(request.init.redirect, "error");
+  assert.ok(request.init.signal instanceof AbortSignal, "GraphQL request is bounded by an abort signal");
+  assert.equal(request.init.signal.aborted, false);
   assert.equal(request.init.headers.Authorization, "Bearer secret-token");
   assert.deepEqual(JSON.parse(request.init.body).variables, {
     accountTag: "account-id", start: window.start, end: window.end,
@@ -187,4 +191,33 @@ test("CLI rejects arguments and missing credentials without network access", asy
   assert.equal(unsupported.reason, "unsupported_argument");
   const missing = await runCli({ env: {}, argv: [], now: new Date("2026-12-03T12:00:00Z"), fetchImpl: async () => { throw new Error("must not fetch"); } });
   assert.equal(missing.reason, "missing_account_id_or_api_token");
+});
+
+
+test("GraphQL analytics request times out and remains a sanitized NOT_VERIFIED result", async () => {
+  const report = await fetchR2Analytics({
+    accountId: "account-id",
+    apiToken: "secret-token",
+    window,
+    timeoutMs: 1,
+    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout secret-token")), { once: true });
+    }),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "analytics_request_failed");
+  assert.doesNotMatch(JSON.stringify(report), /secret-token|synthetic timeout/);
+});
+
+test("GraphQL analytics timeout configuration is bounded", async () => {
+  for (const timeoutMs of [0, -1, 60_001, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const report = await fetchR2Analytics({
+      accountId: "account-id",
+      apiToken: "secret-token",
+      window,
+      timeoutMs,
+      fetchImpl: async () => { throw new Error("must not fetch"); },
+    });
+    assert.equal(report.reason, "invalid_timeout");
+  }
 });

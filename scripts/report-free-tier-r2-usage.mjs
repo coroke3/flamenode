@@ -12,6 +12,7 @@ export const R2_FREE_TIER_LIMITS = Object.freeze({
 });
 
 export const MAX_R2_ANALYTICS_ROWS = 10_000;
+export const R2_ANALYTICS_TIMEOUT_MS = 15_000;
 
 export const R2_ANALYTICS_QUERY = [
   "query FlameNodeR2Budget($accountTag: string!, $start: Time!, $end: Time!) {",
@@ -251,7 +252,7 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
   };
 }
 
-export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl = globalThis.fetch }) {
+export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl = globalThis.fetch, timeoutMs = R2_ANALYTICS_TIMEOUT_MS }) {
   if (!window || typeof window.month !== "string" || typeof window.start !== "string" || typeof window.end !== "string") {
     return baseReport(window?.month ?? null, "invalid_month_window");
   }
@@ -260,6 +261,9 @@ export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl 
     return baseReport(window?.month ?? null, "missing_account_id_or_api_token");
   }
   if (typeof fetchImpl !== "function") return baseReport(window?.month ?? null, "fetch_unavailable");
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
+    return baseReport(window?.month ?? null, "invalid_timeout");
+  }
 
   let response;
   try {
@@ -274,6 +278,7 @@ export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl 
         query: R2_ANALYTICS_QUERY,
         variables: { accountTag: accountId.trim(), start: window.start, end: window.end },
       }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return baseReport(window?.month ?? null, "analytics_request_failed");
