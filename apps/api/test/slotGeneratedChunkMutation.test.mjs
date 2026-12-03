@@ -228,6 +228,39 @@ test("SA-058 time collision checks use both canonical index keys without ANALYZE
   }finally{db.close();}
 });
 
+test("SA-058 count collision checks materialize the bounded candidate set once",()=>{
+  const {db,add}=setup();
+  try{
+    db.exec("CREATE INDEX slots_event_idx ON slots(event_id,start_time)");
+    db.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+      INSERT INTO slots(id,event_id,start_time,sort_order,status)
+      SELECT 'existing-'||n,'ev',n,n,CASE n%3 WHEN 0 THEN 'available' WHEN 1 THEN 'reserved' ELSE 'submitted' END FROM seq`);
+    db.exec("INSERT INTO slots(id,event_id,sort_order,status) VALUES ('other','foreign',9000,'submitted'),('nullable','ev',NULL,'available'),('legacy','ev','unknown','reserved')");
+    const rows=materialize("count",3).map((row,i)=>({...row,sort_order:9000+i,slot_label:"No."+(9000+i)}));
+    const plan=buildGeneratedSlotChunkAtomicPlan({eventId:"ev",mode:"count",rows});
+    const q=dialect.sqlToQuery(plan.preMutationAssertions[0]);
+    assert.equal(q.params.length,3);
+    assert.deepEqual(q.params.slice(0,2),["ev","$.sort_order"]);
+    assert.deepEqual(JSON.parse(q.params[2]),rows);
+    assert.match(q.sql,/s\.sort_order IN \(SELECT json_extract/);
+    const details=db.prepare("EXPLAIN QUERY PLAN "+q.sql).all(...q.params).map(row=>row.detail);
+    assert.ok(details.some(detail=>/LIST SUBQUERY/i.test(detail)),details.join("\n"));
+    const before=count(db);
+    assert.equal(execute(db,plan),3,"foreign order and nullable legacy rows are not collisions");
+    assert.equal(count(db),before+3);
+    for(const [i,status] of ["available","reserved","submitted"].entries()){
+      const candidate={...materialize("count",1)[0],id:"late-candidate-"+i,sort_order:10000+i};
+      const blocked=buildGeneratedSlotChunkAtomicPlan({eventId:"ev",mode:"count",rows:[candidate]});
+      add({...candidate,id:"late-occupied-"+i,status});
+      const beforeRetry=count(db);
+      assert.throws(()=>execute(db,blocked),/malformed JSON|invalid-generated-slot-collision/i);
+      assert.equal(count(db),beforeRetry);
+      assert.equal(read(db,candidate.id),undefined);
+      assert.equal(read(db,"late-occupied-"+i).status,status);
+    }
+  }finally{db.close();}
+});
+
 test("SA-058 D1 SQL remains bounded, prepared and helper is not imported directly in index",async()=>{
   const p=buildGeneratedSlotChunkAtomicPlan({
     eventId:"ev",mode:"count",rows:materialize("count",3),
