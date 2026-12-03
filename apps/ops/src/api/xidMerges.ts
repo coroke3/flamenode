@@ -123,6 +123,12 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
       }
       previewIds.add(item.id);
     }
+    // Every creator match is an existing videos row, and the same-statement
+    // affected-video CTE includes it. A short preview is exhaustive; unlike
+    // slots or other references, no creator match can be unassociated.
+    // At the 51-row sentinel the list may be truncated, so only the existing
+    // upper-bound check applies.
+    if (row.preview.length < X_MERGE_LIMITS.preview && remaining[0] !== 0) return false;
   }
   if (new Set(data.reverts.map(row => row.id)).size !== data.reverts.length) return false;
   return data.reverts.every(row => !!row.id);
