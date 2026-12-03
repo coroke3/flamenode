@@ -212,6 +212,16 @@ export function adminResourceHref(
   return encoded === null ? undefined : prefix + encoded;
 }
 
+/** Only the registered Ops user-detail route uses React Router. Its path
+ * decoder converts a literal %2F in an ID into a slash. Do not navigate to
+ * a different user for that ambiguous legacy identifier. The direct API
+ * path and other document links retain their existing encoding contract.
+ */
+export function adminUserDetailRouteHref(id: string): string | undefined {
+  if (/%2f/i.test(id)) return undefined;
+  return adminResourceHref("/admin/users/", id);
+}
+
 /** Query IDs do not have the browser's dot-segment semantics. Keep their exact
  * original encoding; a malformed UTF-16 value has no lossless URL encoding.
  */

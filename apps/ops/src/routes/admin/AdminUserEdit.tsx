@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useParams } from "react-router-dom";
 import type { AdminUserEditResponse } from "@flamenode/contracts";
-import { createAdminUsersApi } from "../../api/adminUsers.js";
+import { adminUserDetailRouteHref, createAdminUsersApi } from "../../api/adminUsers.js";
 import { createAdminUserEditMutations, encodeAdminWriteId, type UserEditResult } from "../../api/adminUserEdits.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
@@ -9,6 +9,7 @@ import { ConfirmDialog } from "../../components/shared/ConfirmDialog.js";
 import { AdminUserTabs } from "../../components/admin/AdminUserTabs.js";
 import { SaveSuccessNotice } from "../../components/shared/SaveSuccessNotice.js";
 import { Icon } from "../../components/shared/Icon.js";
+import { OpsLink } from "../../components/shared/OpsLink.js";
 
 const readApi = createAdminUsersApi();
 const writes = createAdminUserEditMutations();
@@ -32,6 +33,7 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
   onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
 }): React.ReactElement {
   const { user, xUserIds, truncated } = data;
+  const detailHref = adminUserDetailRouteHref(user.id);
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
   const [unverified, setUnverified] = React.useState(false);
@@ -85,7 +87,8 @@ export function AdminUserEditContent({ data, onSaved, onAccessRevoked }: {
   const helpStyle = { fontSize: 12, color: "var(--text-muted)" };
   return <div className="fn-public-container fn-page">
     <header className="fn-page-head">
-      <a href={"/admin/users/" + encodeURIComponent(user.id)}>ユーザー詳細へ</a>
+      {detailHref ? <OpsLink href={detailHref}>ユーザー詳細へ</OpsLink>
+        : <a aria-disabled="true">ユーザー詳細へ</a>}
       <h1 className="fn-page-title">{user.name ?? user.id} を編集</h1>
       <p>ID: {user.id}</p>
     </header>

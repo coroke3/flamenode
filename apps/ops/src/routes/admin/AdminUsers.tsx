@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminUserRow, AdminUsersResponse, AdminXUserRow } from "@flamenode/contracts";
-import { adminAuditHref, adminResourceHref, createAdminUsersApi, normalizeUsersTab, usersPageHref, usersQueryFromSearchParams } from "../../api/adminUsers.js";
+import { adminAuditHref, adminResourceHref, adminUserDetailRouteHref, createAdminUsersApi, normalizeUsersTab, usersPageHref, usersQueryFromSearchParams } from "../../api/adminUsers.js";
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
@@ -31,6 +31,16 @@ export function formatAdminUserCreatedRelative(value: number, nowSeconds = Date.
   if (diff < 31536000) return `${Math.floor(diff / 2592000)}か月前`;
   return `${Math.floor(diff / 31536000)}年前`;
 }
+/** Only the registered user-detail route changes to SPA navigation.
+ * Keep audit/profile and not-yet-registered destinations as document links.
+ */
+function UserDetailLink({ id }: { id: string }): React.ReactElement {
+  const href = adminUserDetailRouteHref(id);
+  const className = "fn-btn fn-btn-ghost fn-btn-sm";
+  return href ? <OpsLink href={href} className={className}>詳細</OpsLink>
+    : <a className={className} aria-disabled="true">詳細</a>;
+}
+
 export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElement {
   return (
     <FnTable style={{ width: "100%", marginTop: 18 }}>
@@ -64,7 +74,7 @@ export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElem
             </td>
             <td>{formatAdminUserCreatedRelative(user.created_at)}</td>
             <td>
-              <a className="fn-btn fn-btn-ghost fn-btn-sm" href={adminResourceHref("/admin/users/", user.id)}>詳細</a>
+              <UserDetailLink id={user.id} />
               <a className="fn-btn fn-btn-ghost fn-btn-sm"
                 title="このユーザーが実行した管理操作の監査ログ"
                 href={adminAuditHref("actor", user.id)}>監査</a>
@@ -106,12 +116,9 @@ export function XIdRows({ rows }: { rows: AdminXUserRow[] }): React.ReactElement
               ? <span className="fn-badge fn-badge-soft" style={{ marginLeft: 6 }}>active</span>
               : null}
           </td>
-          <td><a className="fn-btn fn-btn-ghost fn-btn-sm"
-            href={x.primary_auth_user_id
-              ? adminResourceHref("/admin/users/", x.primary_auth_user_id)
-              : "/admin/x-link-requests"}>
-            {x.primary_auth_user_id ? "詳細" : "申請を見る"}
-          </a></td>
+          <td>{x.primary_auth_user_id
+            ? <UserDetailLink id={x.primary_auth_user_id} />
+            : <a className="fn-btn fn-btn-ghost fn-btn-sm" href="/admin/x-link-requests">申請を見る</a>}</td>
         </tr>)}
         {rows.length === 0 ? <tr><td colSpan={4}>対象 X ID が見つかりません。</td></tr> : null}
       </tbody>
@@ -173,7 +180,7 @@ export function UserListContent({ data, onSaved, onAccessRevoked }: {
               </select>
             ) : null}
             <button className="fn-btn fn-btn-primary" type="submit">検索</button>
-            {q || status ? <a className="fn-btn fn-btn-ghost" href={"/admin/users?view=" + view}>解除</a> : null}
+            {q || status ? <OpsLink className="fn-btn fn-btn-ghost" href={"/admin/users?view=" + view}>解除</OpsLink> : null}
           </form>
           {view === "xid" ? <XIdRows rows={data.xUsers} /> : <DiscordRows rows={data.users} />}
           {page > totalPages ? (

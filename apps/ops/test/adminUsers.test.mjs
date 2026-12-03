@@ -4,9 +4,9 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation, useParams, matchRoutes } from "react-router-dom";
 import {
-  normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams,
+  normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams, adminUserDetailRouteHref,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
@@ -19,6 +19,8 @@ import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isVali
 const adminPageElement = (Component, props) => React.createElement(MemoryRouter, {
   initialEntries: ["/admin/users/u1"],
 }, React.createElement(Component, props));
+
+const renderUserRows = element => renderToStaticMarkup(React.createElement(MemoryRouter, null, element));
 
 const response = (status, body) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -839,12 +841,12 @@ test("MIG-0731 U04: permission save receipts require the complete success DTO", 
 
 
 test("MIG-0731 U04: CURRENT Discord and X-ID list avatar parity (icon, fallback, untrusted label)", () => {
-  const discordWithImage = renderToStaticMarkup(React.createElement(DiscordRows, {
+  const discordWithImage = renderUserRows(React.createElement(DiscordRows, {
     rows: [{ ...fixture.users[0], image: "https://cdn.discordapp.com/avatars/u1/avatar.png" }],
   }));
   assert.match(discordWithImage, /<img[^>]*src="https:\/\/cdn\.discordapp\.com\/avatars\/u1\/avatar\.png"/);
   assert.match(discordWithImage, /Tester/);
-  const discordFallback = renderToStaticMarkup(React.createElement(DiscordRows, {
+  const discordFallback = renderUserRows(React.createElement(DiscordRows, {
     rows: [{ ...fixture.users[0], name: "<admin>", image: null }],
   }));
   assert.doesNotMatch(discordFallback, /<img/);
@@ -856,10 +858,10 @@ test("MIG-0731 U04: CURRENT Discord and X-ID list avatar parity (icon, fallback,
     approval_status: "approved", primary_auth_user_id: null,
     primary_auth_user_name: null, linked_auth_user_count: 0, active_holder_count: 0,
   };
-  const xImage = renderToStaticMarkup(React.createElement(XIdRows, { rows: [x] }));
+  const xImage = renderUserRows(React.createElement(XIdRows, { rows: [x] }));
   assert.match(xImage, /<img[^>]*src="\/api\/google-drive-image\/abcDEF123"/);
   assert.match(xImage, /X Persona/);
-  const xFallback = renderToStaticMarkup(React.createElement(XIdRows, {
+  const xFallback = renderUserRows(React.createElement(XIdRows, {
     rows: [{ ...x, icon_url: null, x_name: "<private>" }],
   }));
   assert.doesNotMatch(xFallback, /<img/);
@@ -869,8 +871,8 @@ test("MIG-0731 U04: CURRENT Discord and X-ID list avatar parity (icon, fallback,
 
 
 test("MIG-0731 U04: both admin user tables preserve CURRENT keyboard-accessible horizontal scroll", () => {
-  const discord = renderToStaticMarkup(React.createElement(DiscordRows, { rows: fixture.users }));
-  const xId = renderToStaticMarkup(React.createElement(XIdRows, { rows: [] }));
+  const discord = renderUserRows(React.createElement(DiscordRows, { rows: fixture.users }));
+  const xId = renderUserRows(React.createElement(XIdRows, { rows: [] }));
   for (const html of [discord, xId]) {
     assert.match(html, /class="fn-hscroll-surface"/);
     assert.match(html, /class="fn-table-scroll fn-scroll-affordance"/);
@@ -896,13 +898,13 @@ test("MIG-0731 U04: CURRENT X-ID approval badge semantics survive Ops migration"
     [null, "warning", "未設定"],
     ["imported", "warning", "未設定"],
   ]) {
-    const html = renderToStaticMarkup(React.createElement(XIdRows, {
+    const html = renderUserRows(React.createElement(XIdRows, {
       rows: [{ ...base, approval_status: status }],
     }));
     assert.ok(html.includes('class="fn-badge fn-badge-' + tone + '">' + label + "</span>"),
       "incorrect approval status badge for " + String(status));
   }
-  const active = renderToStaticMarkup(React.createElement(XIdRows, {
+  const active = renderUserRows(React.createElement(XIdRows, {
     rows: [{ ...base, approval_status: "approved", active_holder_count: 2 }],
   }));
   assert.match(active, /class="fn-badge fn-badge-soft"[^>]*>active<\/span>/);
@@ -934,7 +936,7 @@ test("MIG-0731 U04: CURRENT Discord role badges and audit link semantics", () =>
     [{ role: "admin", is_banned: 1 }, "fn-badge-danger", "BAN"],
   ];
   for (const [fields, tone, label] of cases) {
-    const html = renderToStaticMarkup(React.createElement(DiscordRows, {
+    const html = renderUserRows(React.createElement(DiscordRows, {
       rows: [{ ...base, ...fields }],
     }));
     assert.ok(html.includes('class="fn-badge ' + tone + '">' + label + '</span>'),
@@ -942,7 +944,7 @@ test("MIG-0731 U04: CURRENT Discord role badges and audit link semantics", () =>
     assert.match(html, /title="このユーザーが実行した管理操作の監査ログ"/);
     assert.match(html, /href="\/admin\/audit\?actor=u1"/);
   }
-  const hosted = renderToStaticMarkup(React.createElement(DiscordRows, {
+  const hosted = renderUserRows(React.createElement(DiscordRows, {
     rows: [{ ...base, can_create_events: 1 }],
   }));
   assert.match(hosted, /fn-badge fn-badge-accent" style="margin-left:4px">開催可/);
@@ -1504,7 +1506,7 @@ test("MIG-0731 U02/U04: unaddressable legacy IDs remain visible without unsafe n
     linked_auth_user_count: 1, active_holder_count: 0 };
   const audit = { id: "a1", created_at: 1700000000, table_name: "users",
     operation: "UPDATE", actor_user_id: "u1", target_id: invalid };
-  const list = renderToStaticMarkup(React.createElement(React.Fragment, null,
+  const list = renderUserRows(React.createElement(React.Fragment, null,
     React.createElement(DiscordRows, { rows: [
       { ...fixture.users[0], id: "..", name: "Legacy user", active_x_user_id: invalid },
       { ...fixture.users[0], id: safe, name: "Valid user", active_x_user_id: safe },
@@ -1959,5 +1961,102 @@ test("MIG-0731 U04: SA-049 success receipt must equal both submitted canonical s
     assert.equal(result.status, wanted);
     assert.equal(calls, 1);
     if (wanted === "ok") assert.deepEqual(result.data, receipt);
+  }
+});
+
+test("MIG-0731 U04: Ops user detail links preserve exact router identity", () => {
+  const cases = [
+    ["u1", true], ["u/a &?#😀", true], ["u 1", true], ["u\\1", true],
+    ["日本語", true], ["%2e", true], ["%2e%2e", true],
+    ["u%2F1", false], ["u%2f1", false], ["%2F", false],
+    ["", false], [".", false], ["..", false], ["u\u0000", false],
+    ["u\n1", false], ["\ud800", false],
+  ];
+  for (const [id, valid] of cases) {
+    const href = adminUserDetailRouteHref(id);
+    assert.equal(href, valid ? "/admin/users/" + encodeURIComponent(id) : undefined);
+    if (valid) assert.equal(matchRoutes([{ path: "/admin/users/:id" }], href)?.[0].params.id, id);
+  }
+  const discord = renderUserRows(React.createElement(DiscordRows, { rows: [
+    { ...fixture.users[0], id: "u%2F1", name: "Ambiguous route" },
+    { ...fixture.users[0], id: "u/1", name: "Literal slash" },
+  ] }));
+  const xid = renderUserRows(React.createElement(XIdRows, { rows: [{
+    id: "x1", x_name: "Linked user", icon_url: null, approval_status: "approved",
+    primary_auth_user_id: "u%2F1", primary_auth_user_name: "Ambiguous route",
+    linked_auth_user_count: 1, active_holder_count: 0,
+  }] }));
+  const dom = new JSDOM(discord + xid);
+  try {
+    const links = [...dom.window.document.querySelectorAll("a")].filter(a => a.textContent === "詳細");
+    assert.equal(links.length, 3);
+    assert.deepEqual(links.map(a => [a.getAttribute("href"), a.getAttribute("aria-disabled")]), [
+      [null, "true"], ["/admin/users/u%2F1", null], [null, "true"],
+    ]);
+    assert.match(dom.window.document.body.textContent, /Ambiguous route/);
+  } finally { dom.window.close(); }
+});
+
+test("MIG-0731 U04: registered list/detail navigation stays in the Ops router", async () => {
+  const oldWindow = globalThis.window, oldDocument = globalThis.document, oldActEnv = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users" });
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const target = dom.window.document.getElementById("root");
+  const id = "u/a &?#😀";
+  const path = "/admin/users/" + encodeURIComponent(id);
+  function List() {
+    const location = useLocation();
+    const view = new URLSearchParams(location.search).get("view") === "xid" ? "xid" : "discord";
+    const data = { ...fixture, view, q: new URLSearchParams(location.search).get("q") ?? "",
+      users: view === "discord" ? [{ ...fixture.users[0], id }] : [],
+      xUsers: view === "xid" ? [{ id: "x1", x_name: "Linked X", icon_url: null, approval_status: "approved",
+        primary_auth_user_id: id, primary_auth_user_name: "Tester", linked_auth_user_count: 1, active_holder_count: 0 }] : [] };
+    return React.createElement(UserListContent, { data, onSaved() {}, onAccessRevoked() {} });
+  }
+  function Detail() {
+    const params = useParams();
+    return React.createElement(React.Fragment, null,
+      React.createElement("output", { id: "decoded-id" }, params.id),
+      React.createElement(AdminUserDetailContent, { data: { ...detailFixture, user: { ...detailFixture.user, id } } }));
+  }
+  function Probe() {
+    const location = useLocation();
+    return React.createElement("output", { id: "route" }, location.pathname + location.search);
+  }
+  const click = async label => {
+    const link = [...target.querySelectorAll("a")].find(a => a.textContent.trim() === label);
+    assert.ok(link, label);
+    await React.act(async () => {
+      link.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+  };
+  try {
+    for (const view of ["discord", "xid"]) {
+      const root = createRoot(target);
+      try {
+        await React.act(async () => root.render(React.createElement(MemoryRouter,
+          { initialEntries: ["/admin/users?view=" + view + "&q=A%26B"] },
+          React.createElement(Probe),
+          React.createElement(Routes, null,
+            React.createElement(Route, { path: "/admin/users", element: React.createElement(List) }),
+            React.createElement(Route, { path: "/admin/users/:id", element: React.createElement(Detail) })))));
+        await click("解除");
+        assert.equal(target.querySelector("#route").textContent, "/admin/users?view=" + view);
+        assert.equal(target.querySelector('input[name="q"]').value, "");
+        await click("詳細");
+        assert.equal(target.querySelector("#route").textContent, path);
+        assert.equal(target.querySelector("#decoded-id").textContent, id);
+        await click("ユーザー管理へ");
+        assert.equal(target.querySelector("#route").textContent, "/admin/users");
+        assert.equal(dom.window.location.href, "https://flamenode.invalid/admin/users");
+      } finally { await React.act(async () => root.unmount()); }
+    }
+  } finally {
+    dom.window.close();
+    if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+    if (oldActEnv === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnv;
   }
 });

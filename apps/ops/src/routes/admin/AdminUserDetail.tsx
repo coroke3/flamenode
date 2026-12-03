@@ -7,6 +7,7 @@ import { adminAuditHref, adminResourceHref, createAdminUsersApi, LINKED_X_LIMIT 
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { FnTable } from "../../components/shared/FnTable.js";
+import { OpsLink } from "../../components/shared/OpsLink.js";
 import { AdminUserTabs } from "../../components/admin/AdminUserTabs.js";
 import { formatAdminUserCreatedRelative } from "./AdminUsers.js";
 
@@ -70,7 +71,7 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
   const linkedX = linkedXCountPresentation(xIds.length);
   return <div className="fn-public-container fn-page">
     <header className="fn-page-head">
-      <a href="/admin/users">ユーザー管理へ</a>
+      <OpsLink href="/admin/users">ユーザー管理へ</OpsLink>
       <h1 className="fn-page-title">{user.name ?? user.id}</h1>
       <p>ID: {user.id} / {user.email ?? "email 未取得"} / 登録 {formatAdminUserCreatedRelative(user.created_at)}</p>
     </header>
