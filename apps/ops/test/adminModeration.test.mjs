@@ -43,6 +43,24 @@ test("MIG-0731 U03a: CURRENT filters and overdue=1 query semantics", () => {
   assert.equal(moderationReadPath({ type: "rights", status: "open", overdue: true }),
     "/api/admin-read/moderation?type=rights&status=open&overdue=1");
 });
+test("MIG-0731 U03a-2: repeated search keys preserve CURRENT scalar fallback", () => {
+  const cases = [
+    ["type=rights&type=void", { type: "all", status: "open", overdue: false }],
+    ["type=rights&type=rights", { type: "all", status: "open", overdue: false }],
+    ["status=resolved&status=open", { type: "all", status: "open", overdue: false }],
+    ["status=resolved&status=resolved", { type: "all", status: "open", overdue: false }],
+    ["overdue=1&overdue=0", { type: "all", status: "open", overdue: false }],
+    ["overdue=1&overdue=1", { type: "all", status: "open", overdue: false }],
+    ["type=rights&status=resolved&overdue=1", { type: "rights", status: "resolved", overdue: true }],
+  ];
+  for (const [query, expected] of cases) {
+    const filters = moderationFilters(new URLSearchParams(query));
+    assert.deepEqual(filters, expected, query);
+    if (query !== "type=rights&status=resolved&overdue=1") {
+      assert.equal(moderationReadPath(filters), "/api/admin-read/moderation?type=all&status=open", query);
+    }
+  }
+});
 test("MIG-0731 U03a: protected GET/no-store, malformed and denied DTO fail closed", async () => {
   const calls = [];
   const api = createAdminModerationApi(async (path, init) => {

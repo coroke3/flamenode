@@ -12,12 +12,17 @@ const types = new Set(["x_reapply", "void", "duplicate", "rights", "operator"]);
 const statuses = new Set(["open", "resolved", "rejected", "expired", "cancelled"]);
 /** Match CURRENT fallback on absent/unsupported params. */
 export function moderationFilters(params: URLSearchParams): ModerationFilters {
-  const type = params.get("type") ?? "";
-  const status = params.get("status") ?? "";
+  // Next's CURRENT searchParams exposes repeated keys as string[]; none of
+  // those arrays match the scalar allowlists or the exact overdue marker.
+  const typeValues = params.getAll("type");
+  const statusValues = params.getAll("status");
+  const overdueValues = params.getAll("overdue");
+  const type = typeValues.length === 1 ? typeValues[0] : "";
+  const status = statusValues.length === 1 ? statusValues[0] : "";
   return {
     type: types.has(type) ? type : "all",
     status: statuses.has(status) ? status : "open",
-    overdue: params.get("overdue") === "1",
+    overdue: overdueValues.length === 1 && overdueValues[0] === "1",
   };
 }
 export function moderationReadPath(filters: ModerationFilters): string {
