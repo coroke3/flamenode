@@ -174,6 +174,52 @@ test("MIG-0651 identity CAS: existence probes preserve absent, duplicate and mix
   } finally { db.close(); }
 });
 
+
+test("MIG-0651 identity CAS: SQL-only whitespace after @ cannot establish a resolved identity", () => {
+  const db = createSqlite();
+  try {
+    // A canonical preflight must not be satisfied by a legacy direct key
+    // which matches the indexed SQL expression but not normalizeXId.
+    insert(db, "x_users", {id:"handle",x_name:"Original",approval_status:"approved"});
+    const direct = identity("handle");
+    assertGuard(db, direct, true);
+    db.prepare("DELETE FROM x_users WHERE id='handle'").run();
+    for (const raw of ["@ handle", "@@  handle", " @ HANDLE "]) {
+      insert(db, "x_users", {id:raw,x_name:"SQL-only",approval_status:"approved"});
+      assertGuard(db, direct, false, raw);
+      assertGuard(db, identity("handle","handle",true), false, "absence guard stays conservative");
+      db.prepare("DELETE FROM x_users WHERE id=?").run(raw);
+    }
+    insert(db, "x_users", {id:"@HANDLE",x_name:"Equivalent",approval_status:"approved"});
+    assertGuard(db, direct, true, "ordinary @ and ASCII case still normalize");
+    insert(db, "x_users", {id:"target",x_name:"Target",approval_status:"approved"});
+    insert(db, "x_user_aliases", {alias_x_id:"former",x_user_id:"target"});
+    const aliased = identity("former","target");
+    assertGuard(db, aliased, true);
+    db.prepare("UPDATE x_user_aliases SET alias_x_id='@ former' WHERE alias_x_id='former'").run();
+    assertGuard(db, aliased, false, "SQL-only alias cannot prove original candidate");
+    insert(db, "x_user_aliases", {alias_x_id:"FORMER",x_user_id:"target"});
+    assertGuard(db, aliased, true, "a real equivalent alias remains resolvable");
+    insert(db, "x_users", {id:"@ target",x_name:"SQL-only target",approval_status:"approved"});
+    assertGuard(db, aliased, false, "new normalized target with different JS key invalidates alias resolution");
+    db.prepare("DELETE FROM x_users WHERE id='@ target'").run();
+    assertGuard(db, aliased, true, "stable target recovers");
+    // A failure inside a transaction rolls back already staged work.
+    const compiled = dialect.sqlToQuery(buildFreeVideoMemberIdentityGuardSql(aliased));
+    assert.equal(compiled.params.length, 1);
+    db.exec("CREATE TEMP TABLE mig0651_cas_probe (id TEXT PRIMARY KEY)");
+    db.prepare("DELETE FROM x_user_aliases WHERE alias_x_id='FORMER'").run();
+    db.exec("BEGIN");
+    try {
+      db.exec("INSERT INTO mig0651_cas_probe VALUES ('staged')");
+      assert.throws(() => db.prepare(compiled.sql).get(...compiled.params), /malformed JSON/);
+    } finally {
+      db.exec("ROLLBACK");
+    }
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM mig0651_cas_probe").get().n, 0);
+  } finally { db.close(); }
+});
+
 test("MIG-0651 identity CAS: 100 mixed handles use normalized expression indexes instead of scans", () => {
   const db = createSqlite();
   try {

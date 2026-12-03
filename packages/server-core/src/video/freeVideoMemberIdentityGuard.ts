@@ -31,6 +31,12 @@ export function buildFreeVideoMemberIdentityGuardSql(
       new Set(identities.map(row => row.candidate)).size !== identities.length) {
     throw new Error("free_video_member_identity_guard_arguments_invalid");
   }
+  // Keep the indexed SQL key for lookup and the existing conservative
+  // collision/absence guards. For positive identity evidence, the extra
+  // trim after stripping @ is not equivalent to the domain normalizeXId:
+  // "@ handle" resolves to " handle", not "handle". Require a real alias
+  // candidate and the correct untrimmed-after-@ target/direct identity.
+  // This residual narrows admission without changing the shared resolver.
   const payload = JSON.stringify(identities);
   return sql`
     WITH incoming AS (
@@ -62,7 +68,11 @@ export function buildFreeVideoMemberIdentityGuardSql(
       WHEN EXISTS (
         SELECT 1 FROM x_user_aliases a
         WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
-      ) THEN EXISTS (
+      ) THEN NOT EXISTS (
+        SELECT 1 FROM x_user_aliases a
+        WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
+          AND lower(ltrim(trim(a.alias_x_id), '@')) = i.raw_id
+      ) OR EXISTS (
         SELECT 1 FROM x_user_aliases a
         LEFT JOIN x_users target
           ON lower(trim(ltrim(trim(target.id), '@'))) =
@@ -70,7 +80,7 @@ export function buildFreeVideoMemberIdentityGuardSql(
         WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
           AND (target.id IS NULL
             OR COALESCE(target.approval_status, '') NOT IN ('pending','approved','imported')
-            OR lower(trim(ltrim(trim(target.id), '@'))) <> i.target_id)
+            OR lower(ltrim(trim(target.id), '@')) <> i.target_id)
       ) OR EXISTS (
         SELECT 1 FROM x_users d
         WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
@@ -81,7 +91,7 @@ export function buildFreeVideoMemberIdentityGuardSql(
         SELECT 1 FROM x_users d
         WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
           AND COALESCE(d.approval_status, '') IN ('pending','approved','imported')
-          AND lower(trim(ltrim(trim(d.id), '@'))) = i.target_id
+          AND lower(ltrim(trim(d.id), '@')) = i.target_id
       ) END END
     ) THEN 1 ELSE json_extract('not-valid-json', '$') END
   `;
