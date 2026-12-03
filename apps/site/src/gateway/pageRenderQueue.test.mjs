@@ -517,3 +517,76 @@ test("MIG-0411: route identity conflicts cannot delete canonical HTML or close p
     assert.ok(lookups<=2);
   }
 });
+
+
+test("MIG-0411: invalid tracker/CAS receipts retry, and the admitted version is captured before route IO", async () => {
+  const invalidTrackers = [undefined, {}, [], "absent", 0,
+    {request_version:"2",rendered_version:2}, {request_version:2,rendered_version:"1"},
+    {request_version:0,rendered_version:0},{request_version:2,rendered_version:-1},
+    {request_version:2,rendered_version:3},{request_version:2.5,rendered_version:1},
+    {request_version:Infinity,rendered_version:0},{request_version:NaN,rendered_version:0},
+    {request_version:Number.MAX_SAFE_INTEGER+1,rendered_version:0},
+    {request_version:2},{rendered_version:1}];
+  const invalidUpdates = [undefined,null,{},[],{success:false,meta:{changes:1}},
+    {success:false,meta:{changes:0}},{success:"true",meta:{changes:1}},
+    {meta:null,changes:1},{meta:[],changes:1},{meta:"invalid",changes:1},
+    {meta:{changes:"1"}},{meta:{changes:null}},{meta:{changes:NaN}},
+    {meta:{changes:2}},{changes:-1},{changes:1.5},
+    {meta:{changes:0},changes:1},{meta:{changes:1},changes:0},
+    {meta:{changes:1},changes:"1"},{meta:{changes:"1"},changes:1}];
+  const retry = [{action:"retry",reason:"processing_failed"}];
+  const run = async ({tracker,update,source="doorbell",visibility="public",mutate=false}) => {
+    const counts={reads:0,writes:0,kv:0,lookups:0,deletes:0},callbacks=[],cas=[];
+    const id="ev-example",key="event/"+id;
+    const body=source==="doorbell"?doorbell("event",id):
+      {type:"rebuild-page",kind:"event",id,key,generation:"g",reason:"html_missing"};
+    const env={
+      DB:{prepare(sql){let bindings=[];const stmt={
+        bind(...values){bindings=values;return stmt;},
+        async first(){counts.reads++;return sql.includes("public_page_renders")?tracker:{id,visibility_status:visibility};},
+        async run(){counts.writes++;cas.push(bindings[3]);return update;},
+      };return stmt;}},
+      R2_STORAGE:{async delete(k){assert.equal(k,r2HtmlKey(key));counts.deletes++;}},
+      VISIBILITY_KV:{async get(){counts.kv++;return null;}},
+    };
+    const outcomes=await handlePageRenderQueue({messages:[{body,ack(){callbacks.push("ack");},retry(){callbacks.push("retry");}}]},
+      env,async()=>{counts.lookups++;if(mutate){tracker.request_version=99;tracker.rendered_version=99;}
+        return {generation:"g",resolution:{type:"canonical",kind:"event",id,canonicalPath:"/"+key}};});
+    return {outcomes,callbacks,counts,cas};
+  };
+  for(const source of ["doorbell","gateway"]){
+    for(const tracker of invalidTrackers){
+      const x=await run({tracker,update:{meta:{changes:1}},source});
+      assert.deepEqual(x.outcomes,retry);
+      assert.deepEqual(x.callbacks,["retry"]);
+      assert.deepEqual(x.counts,{reads:1,writes:0,kv:0,lookups:0,deletes:0});
+      assert.deepEqual(x.cas,[]);
+    }
+    for(const visibility of ["public","private"]){
+      for(const update of invalidUpdates){
+        const x=await run({tracker:{request_version:2,rendered_version:1},update,source,visibility});
+        assert.deepEqual(x.outcomes,retry);
+        assert.deepEqual(x.callbacks,["retry"]);
+        assert.deepEqual(x.counts,{reads:2,writes:1,kv:1,lookups:1,deletes:visibility==="private"?1:0});
+        assert.deepEqual(x.cas,[2]);
+      }
+      for(const update of [{meta:{changes:0}},{changes:0},{success:true,meta:{changes:0},changes:0},
+        {meta:{changes:1}},{changes:1},{success:true,meta:{changes:1},changes:1}]){
+        const x=await run({tracker:{request_version:2,rendered_version:1},update,source,visibility,mutate:true});
+        const changes=update.meta?.changes??update.changes;
+        assert.equal(x.outcomes[0].action,changes===0?"conflict_newer_request":visibility==="private"?"deleted":"excluded_kind");
+        assert.deepEqual(x.callbacks,["ack"]);
+        assert.deepEqual(x.cas,[2]);
+        assert.deepEqual(x.counts,{reads:2,writes:1,kv:1,lookups:1,deletes:visibility==="private"?1:0});
+      }
+      const absent=await run({tracker:null,update:undefined,source,visibility});
+      assert.equal(absent.outcomes[0].action,visibility==="private"?"deleted":"excluded_kind");
+      assert.deepEqual(absent.callbacks,["ack"]);
+      assert.deepEqual(absent.counts,{reads:2,writes:0,kv:1,lookups:1,deletes:visibility==="private"?1:0});
+    }
+  }
+  const duplicate=await run({tracker:{request_version:Number.MAX_SAFE_INTEGER,rendered_version:Number.MAX_SAFE_INTEGER},update:undefined});
+  assert.equal(duplicate.outcomes[0].action,"skipped_up_to_date");
+  assert.deepEqual(duplicate.callbacks,["ack"]);
+  assert.deepEqual(duplicate.counts,{reads:1,writes:0,kv:0,lookups:0,deletes:0});
+});

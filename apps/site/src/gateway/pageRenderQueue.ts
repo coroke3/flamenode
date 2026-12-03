@@ -52,7 +52,7 @@ export interface D1PreparedStatementLike {
   bind: (...values: unknown[]) => D1PreparedStatementLike;
   first: <T = unknown>(colName?: string) => Promise<T | null>;
   all: <T = unknown>() => Promise<{ results?: T[] }>;
-  run: () => Promise<{ meta?: { changes?: number }; changes?: number }>;
+  run: () => Promise<{ success?: boolean; meta?: { changes?: number }; changes?: number }>;
 }
 
 export interface D1DatabaseLike {
@@ -157,8 +157,38 @@ function isPublicRow(kind: PageRenderEntityKind, row: Record<string, unknown> | 
   }
 }
 
-function changesOf(result: { meta?: { changes?: number }; changes?: number }): number {
-  return result.meta?.changes ?? result.changes ?? 0;
+// D1 returns null for no row. An invalid or imprecise version receipt is
+// neither a duplicate nor proof of a missing tracker. Capture the CAS version
+// before any route/KV/R2 await; never coerce strings or retain a mutable row.
+function checkedTracker(row: Tracker | null): Tracker | null {
+  if (row === null) return null;
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error("page render: invalid tracker receipt");
+  }
+  const { request_version, rendered_version } = row;
+  if (!Number.isSafeInteger(request_version) || request_version < 1 ||
+      !Number.isSafeInteger(rendered_version) || rendered_version < 0 ||
+      rendered_version > request_version) {
+    throw new Error("page render: invalid tracker receipt");
+  }
+  return { request_version, rendered_version };
+}
+
+// Only an explicit successful zero-change CAS is a newer-request conflict.
+// An absent, failed or contradictory update receipt must retry instead of ack.
+function changesOf(result: { success?: boolean; meta?: { changes?: number }; changes?: number }): number {
+  const invalid = () => new Error("page render: invalid tracker update receipt");
+  if (!result || typeof result !== "object" || Array.isArray(result) ||
+      (result.success !== undefined && result.success !== true)) throw invalid();
+  const { meta, changes } = result;
+  if (meta !== undefined && (!meta || typeof meta !== "object" || Array.isArray(meta))) throw invalid();
+  const metaChanges = meta?.changes;
+  if ((metaChanges !== undefined && metaChanges !== 0 && metaChanges !== 1) ||
+      (changes !== undefined && changes !== 0 && changes !== 1) ||
+      (metaChanges !== undefined && changes !== undefined && metaChanges !== changes)) throw invalid();
+  const count = metaChanges ?? changes;
+  if (count !== 0 && count !== 1) throw invalid();
+  return count;
 }
 
 /**
@@ -180,15 +210,15 @@ export async function processPageRender(
   let key = message.key;
   const entityId = canonicalEntityId(kind, message.id);
 
-  const tracker = await db
+  const tracker = checkedTracker(await db
     .prepare(
       "SELECT request_version, rendered_version FROM public_page_renders WHERE entity = ? AND entity_id = ? LIMIT 1",
     )
     .bind(kind, entityId)
-    .first<Tracker>();
+    .first<Tracker>());
   // A doorbell with nothing newer than the last render is a duplicate (T04). A gateway
   // request is not: the HTML can be missing or from an older build although rendered.
-  if (message.source === "doorbell" && tracker && Number(tracker.request_version) <= Number(tracker.rendered_version)) {
+  if (message.source === "doorbell" && tracker && tracker.request_version === tracker.rendered_version) {
     return { action: "skipped_up_to_date", kind, id: entityId };
   }
 
