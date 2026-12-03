@@ -36,7 +36,7 @@ import {
 } from "../../../../src/lib/publicData/visibility.ts";
 import { PUBLIC_LISTABLE_X_APPROVAL_STATUSES } from "../../../../src/lib/utils/publicXUser.ts";
 import { r2HtmlKey, type RebuildRequest } from "./r2Html.ts";
-import type { PageRenderEntityKind } from "./pageRenderRecovery.ts";
+import { isPageRenderEntityId, type PageRenderEntityKind } from "./pageRenderRecovery.ts";
 export { MAX_RECOVERY_DOORBELLS, recoverPendingPageRenders } from "./pageRenderRecovery.ts";
 export type { PageRenderEntityKind, PageRenderQueueSender } from "./pageRenderRecovery.ts";
 import { canonicalEntityId, isValidResolution, revocationKey, routeKeyFromPath } from "./routeShards.ts";
@@ -84,7 +84,7 @@ const KINDS: ReadonlySet<string> = new Set(["video", "user", "event"]);
 
 /** Route key the build gives an entity (routeMap.ts entityKey + gateway normalisation). */
 export function canonicalRouteKey(kind: PageRenderEntityKind, id: string): string | null {
-  if (typeof id !== "string" || id.length === 0 || id.length > 128 || id.includes("/") || id.includes("%")) {
+  if (!isPageRenderEntityId(id)) {
     return null;
   }
   return routeKeyFromPath(kind === "video" ? `/${id}` : `/${kind}/${id}`);

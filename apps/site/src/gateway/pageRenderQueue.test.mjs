@@ -663,3 +663,22 @@ test("MIG-0411: malformed visibility receipts retry without deleting HTML or clo
     }
   }
 });
+
+
+test("MIG-0411: shared recovery identity grammar preserves accepted doorbell routes and rejects unrouteable IDs", () => {
+  for(const kind of ["video","event","user"]){
+    for(const id of ["abc","Mixed_Case","vid-01","é","x".repeat(128),"a:b","a.b"]){
+      const key=kind==="video"?id:kind+"/"+(kind==="user"?id.toLowerCase():id);
+      assert.equal(canonicalRouteKey(kind,id),key);
+      assert.deepEqual(parsePageRenderMessage({type:"render-page",kind,id}),{source:"doorbell",kind,id,key});
+    }
+    for(const id of ["","x".repeat(129),"a/b","a\\b","a%20b","a..b"," ","a b","a\tb","a\nb","a\0b","a\u007fb",null,1,{}]){
+      assert.equal(canonicalRouteKey(kind,id),null);
+      assert.equal(parsePageRenderMessage({type:"render-page",kind,id}),null);
+    }
+  }
+  // Incoming gateway aliases retain their established normalization; the
+  // recovery path specifically requires already-canonical stored user IDs.
+  assert.equal(canonicalRouteKey("user","@Mixed_Case"),"user/mixed_case");
+  assert.equal(parsePageRenderMessage({type:"render-page",kind:"user",id:"@Mixed_Case"}).key,"user/mixed_case");
+});

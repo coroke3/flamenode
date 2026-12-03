@@ -130,3 +130,44 @@ test("MIG-0411: recovery captures the bounded doorbell batch before the first se
     }), {processed:0,skipped:1});
   }
 });
+
+
+test("MIG-0411: recovery refuses unroutable or noncanonical tracker identities and duplicate SELECT rows", async () => {
+  const make = (entity,entity_id) => ({entity,entity_id});
+  const good=[make("event","e1"),make("video","Shared"),make("user","shared"),make("video","x".repeat(128)),make("event","e1:2")];
+  const invalid=["","x".repeat(129),"a/b","a\\b","a%20b","a..b",".."," ","a b","a\tb","a\nb","a\0b","a\u007fb",null,1,{}];
+  const faults=[];
+  for(const kind of ["event","video","user"]){
+    for(const id of invalid)faults.push([good[0],make(kind,id)]);
+  }
+  for(const id of ["@","@@","@name","Mixed_Case","UPPER","İ"])faults.push([good[0],make("user",id)]);
+  faults.push([good[0],{...good[0]}],[good[1],good[0],{...good[1]}],
+    [good[0],Object.assign([],{entity:"event",entity_id:"array"})]);
+  for(const rows of faults){
+    let queries=0,sends=0;
+    const db={prepare(){queries++;return {bind(limit){
+      assert.equal(limit,5);
+      return {all:async()=>({success:true,results:rows})};
+    }}}};
+    await assert.rejects(recoverPendingPageRenders(db,{async send(){sends++;}}),/invalid D1 result/);
+    assert.deepEqual([queries,sends],[1,0]);
+  }
+  // A result array carrying a results property is not a valid D1 receipt.
+  const malformed=Object.assign([],{success:true,results:good});
+  let sends=0;
+  await assert.rejects(recoverPendingPageRenders({prepare(){return{bind(){return{all:async()=>malformed}}}}},
+    {async send(){sends++;}}),/invalid D1 result/);
+  assert.equal(sends,0);
+  // Equal IDs in different namespaces remain separate; preserve order,
+  // case-sensitive event/video identities, and the inclusive length cap.
+  const valid=[good,[make("video","Same"),make("video","same"),make("event","same"),make("user","same")]];
+  for(const rows of valid){
+    const sent=[];let queries=0;
+    const count=await recoverPendingPageRenders({prepare(){queries++;return{bind(limit){
+      assert.equal(limit,5);return{all:async()=>({results:rows})};
+    }}}},{async send(m){sent.push(m);}});
+    assert.equal(count,rows.length);
+    assert.equal(queries,1);
+    assert.deepEqual(sent,rows.map(row=>({type:"render-page",kind:row.entity,id:row.entity_id})));
+  }
+});

@@ -7,6 +7,14 @@ export type PageRenderDoorbell = Readonly<{ type: "render-page"; kind: PageRende
 export type PageRenderQueueSender = { send: (message: PageRenderDoorbell) => Promise<unknown> };
 export const MAX_RECOVERY_DOORBELLS = 5;
 
+// Shared lexical doorbell identity contract. Keep Cron independent of the
+// gateway/shard loader while rejecting IDs the consumer cannot route.
+export function isPageRenderEntityId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 &&
+    !id.includes("..") && !/[/\\%\x00-\x20\x7f]/.test(id);
+}
+
+
 export interface PendingPageRenderDb {
   prepare: (query: string) => {
     bind: (...values: unknown[]) => {
@@ -32,7 +40,8 @@ export async function recoverPendingPageRenders(
   // The SQL LIMIT is necessary but not sufficient for the invocation budget.
   // A failed or malformed receipt is not proof that no trackers are pending.
   const rows = result?.results;
-  if (!result || (result.success !== undefined && result.success !== true) ||
+  if (!result || typeof result !== "object" || Array.isArray(result) ||
+      (result.success !== undefined && result.success !== true) ||
       !Array.isArray(rows) || rows.length > bounded) {
     throw new Error("page render recovery: invalid D1 result");
   }
@@ -40,13 +49,26 @@ export async function recoverPendingPageRenders(
   // A changing adapter result must not expand the batch or rewrite doorbells.
   const count = rows.length;
   const messages: PageRenderDoorbell[] = [];
+  const seen = new Set<string>();
   for (let i = 0; i < count; i++) {
     const row = rows[i];
-    if (!row || (row.entity !== "video" && row.entity !== "user" && row.entity !== "event") ||
-        typeof row.entity_id !== "string" || row.entity_id.length === 0) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
       throw new Error("page render recovery: invalid D1 result");
     }
-    messages.push({ type: "render-page", kind: row.entity, id: row.entity_id });
+    const { entity: kind, entity_id: id } = row;
+    if ((kind !== "video" && kind !== "user" && kind !== "event") ||
+        !isPageRenderEntityId(id) ||
+        // Producers store user IDs normalized. A noncanonical tracker would
+        // otherwise be sent under a different identity and never be closed.
+        (kind === "user" && id !== id.trim().replace(/^@+/, "").toLowerCase())) {
+      throw new Error("page render recovery: invalid D1 result");
+    }
+    const identity = kind + ":" + id;
+    // The table's primary key makes duplicate rows impossible in a valid
+    // SELECT receipt. Do not waste the bounded sends on a malformed batch.
+    if (seen.has(identity)) throw new Error("page render recovery: invalid D1 result");
+    seen.add(identity);
+    messages.push({ type: "render-page", kind, id });
   }
   for (const message of messages) await queue.send(message);
   return messages.length;
