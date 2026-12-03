@@ -14,7 +14,7 @@
  */
 import { MAX_SLOTS_PER_VIDEO } from "@flamenode/domain/slots/limits";
 import { SUBMITTED_VIDEO_AUDIT_JSON_FIELDS, parseSubmittedVideoAuditBefore } from "./slotSubmittedVideoAudit.ts";
-import { canUpdateEventLabels, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
+import { canUpdateEventLabels, isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 import {
   selectSubmittedDangerSnapshot,
@@ -94,18 +94,8 @@ const CHANGED = "提出グループの状態が変わりました。画面を更
 const FORBIDDEN = "Not Found";
 
 function isSlotRow(value: unknown, eventId: string): value is SlotLabelWriteRow {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const row = value as Record<string, unknown>;
-  return typeof row.id === "string" && !!row.id.trim() &&
-    row.id === row.id.trim() && row.event_id === eventId &&
-    typeof row.status === "string" &&
-    Number.isSafeInteger(row.version) && (row.version as number) >= 0 &&
-    Number.isSafeInteger(row.updated_at) &&
-    (row.sort_order === null || Number.isSafeInteger(row.sort_order)) &&
-    (row.start_time === null || Number.isSafeInteger(row.start_time)) &&
-    ["reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
-      "display_name", "slot_label", "reservation_group_id", "video_id"]
-      .every(k => row[k] === null || typeof row[k] === "string");
+  return isCompleteSlotAuditRow(value) && value.id === value.id.trim() &&
+    value.id.length > 0 && value.event_id === eventId;
 }
 
 function parseJson(raw: string | null): unknown {

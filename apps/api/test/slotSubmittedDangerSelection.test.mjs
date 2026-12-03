@@ -125,3 +125,36 @@ test("SA-056/057: expected event, legal kind and snapshot shape, no route mount"
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotSubmittedDangerSelection/);
 });
+
+test("SA-056/057: complete audit rows and identical anchor images required across reads",()=>{
+  const fields=["id","event_id","reserved_by_user_id","x_user_id","reserved_x_id_snapshot",
+    "display_name","slot_label","start_time","sort_order","reservation_group_id",
+    "video_id","status","updated_at","version"];
+  for(const kind of ["force-release","keep-reservation"]){
+    const base=input(kind),a=base.anchor,b=base.groupedRows[1];
+    assert.equal(selectSubmittedDangerSnapshot(base).ok,true);
+    for(const [key,value] of [["slot_label","Changed"],["start_time",123],["sort_order",null]]){
+      const result=selectSubmittedDangerSnapshot({...base,groupedRows:[{...a,[key]:value},b]});
+      assert.equal(result.ok,false,kind+" same-revision "+key);
+    }
+    for(const target of ["anchor","member"]){
+      for(const key of fields){
+        const source=target==="anchor"?a:b;
+        const malformed={...source};
+        delete malformed[key];
+        const updates=target==="anchor"?{anchor:malformed}:{groupedRows:[a,malformed]};
+        assert.equal(selectSubmittedDangerSnapshot({...base,...updates}).ok,false,kind+" missing "+target+" "+key);
+      }
+      for(const patch of [{unexpected:"not a column"},{slot_label:"\ud800"},{display_name:"\udc00"}]){
+        const malformed={...(target==="anchor"?a:b),...patch};
+        const updates=target==="anchor"?{anchor:malformed}:{groupedRows:[a,malformed]};
+        assert.equal(selectSubmittedDangerSnapshot({...base,...updates}).ok,false,kind+" malformed "+target);
+      }
+    }
+    assert.equal(selectSubmittedDangerSnapshot({...base,groupedRows:[null,b]}).ok,false);
+    const valid=slot("a",{slot_label:"\u0000\u3000😀�",start_time:null,sort_order:null});
+    const keep=selectSubmittedDangerSnapshot(input(kind,[valid,b]));
+    assert.equal(keep.ok,true,kind+" valid legacy text");
+    assert.equal(keep.rows[0].slot_label,valid.slot_label);
+  }
+});

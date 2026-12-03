@@ -292,3 +292,40 @@ test("SA-056/057: scoped SQL decoder preserves nullable sort_order in the comple
     }
   } finally {db.close();}
 });
+
+test("SA-056/057: real sequential SELECTs reject same-revision anchor changes and invalid audit projections",()=>{
+  for(const kind of ["force-release","keep-reservation"]){
+    const db=setup();
+    try{
+      const a=db.prepare(SLOT_SUBMITTED_DANGER_ANCHOR_SQL).get("ev","ev","staff","ev","s0");
+      const authorize=read=>selectAuthorizedSubmittedDangerAnchor({eventId:"ev",slotId:"s0",actorRole:"user",read});
+      const authorized=authorize(a);
+      assert.equal(authorized.ok,true);
+      const videoRead=db.prepare(SLOT_SUBMITTED_DANGER_VIDEO_REFS_SQL).get("vid","vid");
+      const group=()=>db.prepare(SLOT_SUBMITTED_DANGER_RAW_GROUP_SQL).get("ev","raw  ");
+      const decode=groupRead=>decodeSubmittedDangerReads({kind,eventId:"ev",slotId:"s0",authorized,groupRead,videoRead});
+      const baseline=group();
+      assert.equal(decode(baseline).ok,true);
+      for(const [column,changed,previous] of [["slot_label","Changed","Keep"],["start_time",123,null],["sort_order",null,0]]){
+        db.prepare("UPDATE slots SET "+column+"=? WHERE id='s0'").run(changed);
+        const current=db.prepare("SELECT version,updated_at FROM slots WHERE id='s0'").get();
+        assert.equal(current.version,authorized.anchor.version);
+        assert.equal(current.updated_at,authorized.anchor.updated_at);
+        assert.equal(decode(group()).ok,false,kind+" "+column);
+        db.prepare("UPDATE slots SET "+column+"=? WHERE id='s0'").run(previous);
+        assert.equal(decode(group()).ok,true);
+      }
+      for(const patch of [{extra:1},{slot_label:"\ud800"},{display_name:"\udc00"}]){
+        const anchor={...JSON.parse(a.anchor_json),...patch};
+        assert.equal(authorize({...a,anchor_json:JSON.stringify(anchor)}).ok,false);
+        const rows=JSON.parse(baseline.group_json);
+        Object.assign(rows.find(row=>row.id==="s1"),patch);
+        assert.equal(decode({group_json:JSON.stringify(rows)}).ok,false);
+      }
+      const denied=selectAuthorizedSubmittedDangerAnchor({eventId:"ev",slotId:"s0",actorRole:"user",
+        read:{...a,staff_json:"[]",anchor_json:"{invalid"}});
+      assert.deepEqual(denied,{ok:false,message:"Not Found"});
+      assert.equal(decode(group()).ok,true,"intact receipt remains eligible");
+    }finally{db.close();}
+  }
+});

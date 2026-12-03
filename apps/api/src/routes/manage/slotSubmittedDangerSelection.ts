@@ -14,7 +14,7 @@
  */
 import { MAX_SLOTS_PER_VIDEO } from "@flamenode/domain/slots/limits";
 import { resolveSlotReservationSubject } from "@flamenode/domain/slots/reservationGroups";
-import type { SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
+import { isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import type { SubmittedVideoAuditBefore } from "./slotSubmittedVideoAudit.ts";
 
 export type SubmittedDangerKind = "force-release" | "keep-reservation";
@@ -42,19 +42,8 @@ const CHANGED = "提出グループの状態が変わりました。画面を更
 const MIXED = "提出グループの予約情報または作品が一致しないため中止しました。";
 
 function completeRow(row: unknown, eventId: string): row is SlotLabelWriteRow {
-  if (!row || typeof row !== "object" || Array.isArray(row)) return false;
-  const r = row as Record<string, unknown>;
-  const nullableText = [
-    "reserved_by_user_id", "x_user_id", "reserved_x_id_snapshot",
-    "display_name", "slot_label", "reservation_group_id", "video_id",
-  ];
-  return typeof r.id === "string" && !!r.id.trim() && r.id === r.id.trim() &&
-    r.event_id === eventId && r.status === "submitted" &&
-    Number.isSafeInteger(r.version) && (r.version as number) >= 0 &&
-    Number.isSafeInteger(r.updated_at) &&
-    (r.sort_order === null || Number.isSafeInteger(r.sort_order)) &&
-    (r.start_time === null || Number.isSafeInteger(r.start_time)) &&
-    nullableText.every(key => r[key] === null || typeof r[key] === "string");
+  return isCompleteSlotAuditRow(row) && row.id === row.id.trim() &&
+    row.id.length > 0 && row.event_id === eventId && row.status === "submitted";
 }
 
 export function selectSubmittedDangerSnapshot(input: {
@@ -87,8 +76,7 @@ export function selectSubmittedDangerSnapshot(input: {
   // to select its members. SQLite trim() is NOT Unicode-equivalent.
   const groupId = rawGroup?.trim() || null;
   const rows = groupId ? [...input.groupedRows] : [anchor];
-  if (rows.length < 1 || rows.length > MAX_SLOTS_PER_VIDEO ||
-      (groupId && !rows.some(row => row.id === slotId))) {
+  if (rows.length < 1 || rows.length > MAX_SLOTS_PER_VIDEO) {
     return { ok: false, message: CHANGED };
   }
   const seen = new Set<string>();
@@ -107,10 +95,11 @@ export function selectSubmittedDangerSnapshot(input: {
     }
   }
   const matchedAnchor = rows.find(row => row.id === slotId);
-  if (!matchedAnchor || matchedAnchor.version !== anchor.version ||
-      matchedAnchor.updated_at !== anchor.updated_at ||
-      matchedAnchor.reserved_by_user_id !== anchor.reserved_by_user_id ||
-      matchedAnchor.video_id !== anchor.video_id) {
+  // The two reads must agree on every canonical audit column, even if
+  // a legacy writer changed a label or timestamp without bumping version.
+  // Both rows have already passed the exact fourteen-column validator.
+  if (!matchedAnchor || Object.keys(anchor).some(key =>
+    matchedAnchor[key as keyof SlotLabelWriteRow] !== anchor[key as keyof SlotLabelWriteRow])) {
     return { ok: false, message: CHANGED };
   }
 
