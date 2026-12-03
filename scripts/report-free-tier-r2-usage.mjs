@@ -166,10 +166,10 @@ function summarizeStorage(rows, window) {
     return { error: "invalid_month_window" };
   }
 
-  // R2 storage analytics can return multiple datetime samples for the same
-  // bucket on one UTC day. Billing uses each day's peak storage, so retain
-  // the maximum observed bucket/day sample instead of summing snapshots.
-  const bucketDays = new Map();
+  // R2 billing uses the account's daily peak. Sum buckets only at the same
+  // observed datetime, then take the maximum account total for that UTC day.
+  // Different bucket sample coverage is incomplete evidence, never zero.
+  const byDayAndTimestamp = new Map();
   const seenSamples = new Set();
   const buckets = new Set();
   for (const row of rows) {
@@ -180,8 +180,8 @@ function summarizeStorage(rows, window) {
         instant.timestamp < startMs || instant.timestamp > endMs) {
       return { error: "malformed_storage_dimension" };
     }
-    const bucketDayKey = `${instant.day}\u0000${bucket}`;
-    const sampleKey = `${bucketDayKey}\u0000${instant.timestamp}`;
+    const timestampKey = `${instant.day}\\u0000${instant.timestamp}`;
+    const sampleKey = `${timestampKey}\\u0000${bucket}`;
     if (seenSamples.has(sampleKey)) {
       return { error: "duplicate_bucket_timestamp_storage_row", details: { bucketName: bucket, date: instant.day } };
     }
@@ -197,39 +197,49 @@ function summarizeStorage(rows, window) {
     const bytes = payload + metadata;
     if (!Number.isSafeInteger(bytes)) return { error: "storage_count_overflow" };
 
-    const prior = bucketDays.get(bucketDayKey) ?? {
-      day: instant.day, bucket, bytes: 0, objects: 0, uploads: 0, sampleCount: 0,
+    const sample = byDayAndTimestamp.get(timestampKey) ?? {
+      day: instant.day, timestamp: instant.timestamp, buckets: new Set(),
+      bytes: 0, objects: 0, uploads: 0, sampleCount: 0,
     };
-    prior.bytes = Math.max(prior.bytes, bytes);
-    prior.objects = Math.max(prior.objects, objects);
-    prior.uploads = Math.max(prior.uploads, uploads);
-    prior.sampleCount += 1;
-    if (!Number.isSafeInteger(prior.sampleCount)) return { error: "storage_count_overflow" };
-    bucketDays.set(bucketDayKey, prior);
+    sample.bytes += bytes;
+    sample.objects += objects;
+    sample.uploads += uploads;
+    sample.sampleCount += 1;
+    if (!Number.isSafeInteger(sample.bytes) || !Number.isSafeInteger(sample.objects) ||
+        !Number.isSafeInteger(sample.uploads) || !Number.isSafeInteger(sample.sampleCount)) {
+      return { error: "storage_count_overflow" };
+    }
+    sample.buckets.add(bucket);
+    byDayAndTimestamp.set(timestampKey, sample);
     buckets.add(bucket);
   }
 
-  // Sum each bucket's observed daily peak once. Missing bucket/day samples
-  // remain absent evidence; they are never filled with zero.
-  const daily = new Map();
-  for (const bucketDay of bucketDays.values()) {
-    const prior = daily.get(bucketDay.day) ?? {
-      bytes: 0, objects: 0, uploads: 0, bucketCount: 0, sampleCount: 0,
-    };
-    prior.bytes += bucketDay.bytes;
-    prior.objects += bucketDay.objects;
-    prior.uploads += bucketDay.uploads;
-    prior.bucketCount += 1;
-    prior.sampleCount += bucketDay.sampleCount;
-    if (!Number.isSafeInteger(prior.bytes) || !Number.isSafeInteger(prior.objects) ||
-        !Number.isSafeInteger(prior.uploads) || !Number.isSafeInteger(prior.bucketCount) ||
-        !Number.isSafeInteger(prior.sampleCount)) {
-      return { error: "storage_count_overflow" };
-    }
-    daily.set(bucketDay.day, prior);
+  const timestampsByDay = new Map();
+  for (const sample of byDayAndTimestamp.values()) {
+    const daySamples = timestampsByDay.get(sample.day) ?? [];
+    daySamples.push(sample);
+    timestampsByDay.set(sample.day, daySamples);
   }
 
-  const dailyRows = [...daily.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, ...value }));
+  const dailyRows = [];
+  for (const [date, samples] of [...timestampsByDay.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const expectedBuckets = samples[0].buckets;
+    for (const sample of samples) {
+      if (sample.buckets.size !== expectedBuckets.size ||
+          [...expectedBuckets].some(bucket => !sample.buckets.has(bucket))) {
+        return { error: "incomplete_storage_timestamp_coverage", details: { date } };
+      }
+    }
+    dailyRows.push({
+      date,
+      bytes: samples.reduce((max, sample) => Math.max(max, sample.bytes), 0),
+      objects: samples.reduce((max, sample) => Math.max(max, sample.objects), 0),
+      uploads: samples.reduce((max, sample) => Math.max(max, sample.uploads), 0),
+      bucketCount: expectedBuckets.size,
+      sampleCount: samples.reduce((sum, sample) => sum + sample.sampleCount, 0),
+    });
+  }
+
   const byteDays = dailyRows.reduce((sum, row) => sum + row.bytes, 0);
   if (!Number.isSafeInteger(byteDays)) return { error: "storage_count_overflow" };
   const lowerBoundGbMonth = Number((byteDays / R2_FREE_TIER_LIMITS.storageBillingPeriodDays / 1_000_000_000).toFixed(6));
@@ -248,7 +258,7 @@ function summarizeStorage(rows, window) {
     billingPeriodDays: R2_FREE_TIER_LIMITS.storageBillingPeriodDays,
     comparisonStatus: "NOT_VERIFIED",
     daily: dailyRows,
-    reason: "For each bucket/day, the report uses the maximum observed payload plus metadata across datetime samples, then sums those bucket/day peaks. Missing bucket/day samples remain absent evidence, not zero. Analytics sampling may omit the true daily peak; storage-class attribution is not verified by the documented dataset, and incomplete multipart upload bytes are not exposed. The result is a lower-bound estimate, not a billing measurement.",
+    reason: "For each UTC day, the report sums bucket values only when they share the same datetime, then takes the maximum observed account-wide total. It fails closed when bucket coverage differs between timestamps. Missing buckets/days are not zero-filled; analytics sampling may omit the true daily peak, so the GB-month estimate is a lower bound, not a billing measurement. Storage-class attribution is not verified by the documented dataset, and incomplete multipart upload bytes are not exposed.",
   };
 }
 

@@ -101,24 +101,38 @@ test("storage aggregates bucket/day lower bounds and does not claim storage-clas
   assert.match(storageReport.reason, /storage-class attribution is not verified/);
 });
 
-test("storage uses the maximum observed sample per bucket/day, not the sum of snapshots", () => {
+test("storage computes the account-wide daily peak from same-datetime bucket totals", () => {
   const rows = storage([
     ["bucket-a", "2026-12-01T00:00:00Z", 1_000_000_000, 10_000_000, 10, 0],
+    ["bucket-b", "2026-12-01T00:00:00Z", 2_000_000_000, 0, 20, 0],
     ["bucket-a", "2026-12-01T12:00:00Z", 1_200_000_000, 11_000_000, 12, 1],
+    ["bucket-b", "2026-12-01T12:00:00Z", 2_050_000_000, 0, 21, 0],
     ["bucket-a", "2026-12-01T23:00:00Z", 1_100_000_000, 12_000_000, 11, 0],
-    ["bucket-b", "2026-12-01T06:00:00Z", 2_000_000_000, 0, 20, 0],
+    ["bucket-b", "2026-12-01T23:00:00Z", 2_000_000_000, 0, 20, 0],
   ]);
   const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: rows });
   const [day] = report.analytics.storage.daily;
   assert.equal(day.date, "2026-12-01");
-  assert.equal(day.bytes, 3_211_000_000);
-  assert.equal(day.objects, 32);
+  assert.equal(day.bytes, 3_261_000_000);
+  assert.equal(day.objects, 33);
   assert.equal(day.uploads, 1);
   assert.equal(day.bucketCount, 2);
-  assert.equal(day.sampleCount, 4);
+  assert.equal(day.sampleCount, 6);
   assert.equal(report.analytics.storage.lowerBoundGbMonth,
-    Number((3_211_000_000 / 30 / 1_000_000_000).toFixed(6)));
+    Number((3_261_000_000 / 30 / 1_000_000_000).toFixed(6)));
   assert.equal(report.status, "NOT_VERIFIED");
+});
+
+test("storage fails closed when bucket coverage differs between datetime samples", () => {
+  const rows = storage([
+    ["bucket-a", "2026-12-01T00:00:00Z", 1_000_000_000, 0, 1, 0],
+    ["bucket-b", "2026-12-01T00:00:00Z", 2_000_000_000, 0, 2, 0],
+    ["bucket-a", "2026-12-01T12:00:00Z", 1_100_000_000, 0, 1, 0],
+  ]);
+  const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: rows });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "incomplete_storage_timestamp_coverage");
+  assert.equal(report.analytics, null);
 });
 
 test("storage rejects timestamps outside the exact UTC query window even on an included day", () => {
