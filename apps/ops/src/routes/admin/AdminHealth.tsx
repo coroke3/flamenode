@@ -11,12 +11,13 @@ import type { OpsDataState } from "../useApiResult.js";
 import { DiagnosticErrorNotice, DiagnosticRefreshNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, useDiagnosticResult, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
 
 export function AdminHealthView({
-  data, fullRun, initialFilter, onRefresh, retained = false, refreshing = false,
+  data, fullRun, initialFilter, onRefresh, onRetry = onRefresh, retained = false, refreshing = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminHealthResponse>>;
   fullRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
+  onRetry?: () => void;
   retained?: boolean;
   refreshing?: boolean;
 }): React.ReactElement {
@@ -56,12 +57,12 @@ export function AdminHealthView({
               : data.status === "forbidden" || data.status === "notFound" ? "閲覧権限がありません。"
               : "診断結果を取得できませんでした。"}
           </DiagnosticErrorNotice>
-          {/* A schema-valid but incomplete 200 is also a rejected receipt.
+          {/* A failed diagnostic may arrive as a valid 200 error envelope.
               Keep the staged empty deep catalog distinct from a failed run. */}
           {(data.status === "unavailable" ||
             (data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) ||
-              (data.data.error === null && (!fullRun || data.data.results.length > 0))))) ? (
-            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRefresh}>
+              data.data.error !== null || !fullRun || data.data.results.length > 0))) ? (
+            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRetry}>
               最新状態を再チェック
             </button>
           ) : null}
@@ -74,6 +75,9 @@ export function AdminHealthView({
 function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candidateDeep: boolean }): React.ReactElement {
   const [params] = useSearchParams();
   const [refreshKey, setRefreshKey] = React.useState(0);
+  // A retry of a rejected or failed receipt is not a silent refresh of
+  // an admitted result. Give it a fresh key so the error becomes loading.
+  const [retryKey, setRetryKey] = React.useState(0);
   // CURRENT Next searchParams supplies arrays for duplicate keys; only a
   // single scalar "1" requests the expensive diagnostic for each alias.
   const deep = params.getAll("deep");
@@ -89,12 +93,13 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
     (signal) => stagedDeep
       ? getAdminDeepHealthCandidate(fetchFn, signal)
       : getAdminHealth(fetchFn, fullRun, signal),
-    stagedDeep ? `admin-health:candidate-deep:${refreshKey}`
-      : fullRun ? "admin-health:deep" : "admin-health:operational",
+    JSON.stringify([stagedDeep ? `admin-health:candidate-deep:${refreshKey}`
+      : fullRun ? "admin-health:deep" : "admin-health:operational", retryKey]),
     fetchFn, stagedDeep ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
-    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)}
+    onRetry={() => setRetryKey(key => key + 1)} />;
 }
 
 export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {

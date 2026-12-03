@@ -65,12 +65,13 @@ function hasCompleteSecurityResults(results: AdminSecurityResponse["results"]): 
 }
 
 export function AdminSecurityView({
-  data, shouldRun, initialFilter, onRefresh, retained = false, refreshing = false,
+  data, shouldRun, initialFilter, onRefresh, onRetry = onRefresh, retained = false, refreshing = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminSecurityResponse>>;
   shouldRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
+  onRetry?: () => void;
   retained?: boolean;
   refreshing?: boolean;
 }): React.ReactElement {
@@ -101,10 +102,10 @@ export function AdminSecurityView({
             : data.status === "forbidden" || data.status === "notFound" ? "閲覧権限がありません。"
             : "診断結果を取得できませんでした。"}
         </DiagnosticErrorNotice>
-          {/* Missing, duplicate or contradictory rows in a successful response
-              are rejected receipts too; recover only by explicit user retry. */}
-          {(data.status === "unavailable" || (data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) || data.data.error === null))) ? (
-            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRefresh}>
+          {/* Failed 200 error envelopes and incomplete/contradictory rows
+              all permit an explicit retry, never an automatic extra scan. */}
+          {(data.status === "unavailable" || data.status === "ok") ? (
+            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRetry}>
               最新状態を再チェック
             </button>
           ) : null}
@@ -116,6 +117,9 @@ export function AdminSecurityView({
 export function AdminSecurity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [params] = useSearchParams();
   const [refreshKey, setRefreshKey] = React.useState(0);
+  // A retry of a rejected or failed receipt is not a silent refresh of
+  // an admitted result. Give it a fresh key so the error becomes loading.
+  const [retryKey, setRetryKey] = React.useState(0);
   // Match CURRENT scalar searchParams; duplicate keys do not opt in.
   const run = params.getAll("run");
   const status = params.getAll("status");
@@ -123,9 +127,10 @@ export function AdminSecurity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Reac
   const initialFilter = normalizeDiagnosticFilter(status.length === 1 ? status[0] : null);
   const { data, retained, refreshing } = useDiagnosticResult(
     (signal) => getAdminSecurity(fetchFn, shouldRun, signal),
-    shouldRun ? "admin-security:run" : "admin-security:idle",
+    JSON.stringify([shouldRun ? "admin-security:run" : "admin-security:idle", retryKey]),
     fetchFn, refreshKey,
   );
   return <AdminSecurityView data={data} shouldRun={shouldRun} initialFilter={initialFilter}
-    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)}
+    onRetry={() => setRetryKey(key => key + 1)} />;
 }

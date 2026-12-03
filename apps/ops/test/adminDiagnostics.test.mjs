@@ -295,10 +295,94 @@ test("MIG-0736 health and security errors retain CURRENT error panel without res
         assert.equal(doc.querySelectorAll("table").length, 0);
         assert.equal(doc.querySelectorAll('nav[aria-label="状態フィルタ"]').length, 0);
         assert.doesNotMatch(html, /query_failed/);
+        const retry = [...doc.querySelectorAll("button")].find(b => b.textContent.trim() === "最新状態を再チェック");
+        assert.equal(Boolean(retry), data.status === "unavailable" || data === failedReceipt, path);
       } finally {
         dom.window.close();
       }
     }
+  }
+});
+
+
+test("MIG-0736 U01: producer failure envelopes can be explicitly retried without reusing a rejected diagnosis", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  try {
+    for (const key of keys) Object.defineProperty(globalThis,key,{configurable:true,value:
+      key==="IS_REACT_ACT_ENVIRONMENT"?true:key==="ResizeObserver"?class { observe() {} disconnect() {} }:dom.window[key]});
+    for (const [Component,path,endpoint,rows] of [
+      [AdminHealth,"/admin/health","/api/admin-read/ops/health",operationalResults],
+      [AdminHealth,"/admin/health?deep=1","/api/admin-read/ops/health?deep=1",deepResults],
+      [AdminSecurity,"/admin/security?run=1","/api/admin-read/ops/security?run=1",securityResults],
+    ]) {
+      const target=dom.window.document.createElement("div");
+      dom.window.document.body.append(target);
+      const root=createRoot(target);
+      const pending=[];
+      const fetchFn=(url,init)=>new Promise(resolve=>pending.push({url,init,resolve}));
+      const healthy={status:"all",ran:true,error:null,results:rows};
+      const failed={...healthy,results:[],error:"PRIVATE_PROVIDER_ERROR"};
+      const settle=(index,status,value)=>React.act(async()=>pending[index].resolve(response(status,value)));
+      const retryButton=()=>[...target.querySelectorAll("button")].find(b=>b.textContent.trim()==="最新状態を再チェック");
+      const assertFailed=()=>{
+        assert.match(target.textContent,/診断結果を取得できませんでした/);
+        assert.doesNotMatch(target.textContent,/PRIVATE_PROVIDER_ERROR|WARN はありません|前回取得した結果/);
+        assert.equal(target.querySelector("table"),null);
+        assert.ok(retryButton());
+      };
+      const retry=async()=>{
+        const button=retryButton(),count=pending.length;
+        assert.ok(button);
+        await React.act(async()=>button.click());
+        assert.equal(pending.length,count+1,path);
+        assert.match(target.textContent,/読み込み中/);
+        assert.equal(target.querySelector('[role="alert"],table'),null);
+        assert.equal(retryButton(),undefined);
+        assert.equal(pending[count-1].init.signal.aborted,true);
+      };
+      try {
+        await React.act(async()=>root.render(h(MemoryRouter,{initialEntries:[path]},h(Component,{fetchFn}))));
+        assert.equal(pending.length,1);
+        await settle(0,200,failed);
+        assertFailed();
+        await retry();
+        await settle(1,503,{});
+        assertFailed();
+        await retry();
+        await settle(2,200,healthy);
+        assert.ok(target.querySelector("table"));
+        assert.doesNotMatch(target.textContent,/PRIVATE_PROVIDER_ERROR|診断結果を取得できませんでした/);
+        // Refreshing an admitted result retains its existing freshness policy.
+        await React.act(async()=>retryButton().click());
+        assert.equal(pending.length,4);
+        assert.ok(target.querySelector("table"));
+        await settle(3,200,{...failed,results:rows});
+        assertFailed();
+        await retry();
+        await settle(4,403,{});
+        assert.match(target.textContent,/閲覧権限がありません/);
+        assert.equal(target.querySelector("table"),null);
+        assert.equal(retryButton(),undefined);
+        assert.equal(pending.length,5);
+        for(const {url,init} of pending){
+          assert.equal(url,endpoint);
+          assert.equal(init.method,"GET");
+          assert.equal(init.cache,"no-store");
+          assert.equal(init.credentials,"same-origin");
+          assert.equal(init.redirect,"manual");
+        }
+      }finally{
+        await React.act(async()=>root.unmount());
+        target.remove();
+      }
+    }
+  }finally{
+    for(const [key,descriptor] of previous){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];
+    }
+    dom.window.close();
   }
 });
 
