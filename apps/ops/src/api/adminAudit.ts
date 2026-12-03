@@ -23,6 +23,13 @@ export interface AuditMutations {
   restore(auditId: string, reason: string, confirm: string, force: boolean): Promise<OpsWriteResult<RestoreAuditResult>>;
   saveSettings(patch: AdminAuditSettingsResponse["settings"]): Promise<OpsWriteResult<UpdateAuditLogSettingsResult>>;
 }
+// Staged SA-011 can return this domain failure after an ambiguous D1
+// acknowledgement. Preserve its message and run ID for reconciliation.
+const UNKNOWN_RESTORE_MESSAGE = "復元状態を確定できませんでした。監査ログを再取得してください。";
+export function auditRestoreNeedsReadback(result: OpsWriteResult<RestoreAuditResult>): boolean {
+  return result.status === "unavailable" ||
+    (result.status === "ok" && (result.data.ok || result.data.message === UNKNOWN_RESTORE_MESSAGE));
+}
 function auditMutationResult<T extends {ok:boolean;message?:string}>(result: OpsWriteResult<T>): OpsWriteResult<T> {
   if (result.status !== "ok") return result;
   if (typeof result.data.ok !== "boolean" ||
@@ -298,11 +305,24 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       if (!reason.trim() || reason.trim().length>500 || confirm !== "RESTORE "+auditId || !auditId.trim()) {
         return {status:"ok",data:{ok:false,message:"確認テキストと理由を確認してください。"}};
       }
-      const result = auditMutationResult(await send<RestoreAuditResult>(fetchFn,"POST","/api/admin/audit/restore",{
+      // Do not follow a redirect with this destructive body, including 307/308.
+      const directFetch: OpsFetch = async (input, init) => {
+        const response = await fetchFn(input, { ...init, redirect: "error" });
+        if (response.redirected || response.type === "opaque" ||
+            response.type === "opaqueredirect" || response.type === "error" ||
+            ![200,400,401,403,409,413].includes(response.status) ||
+            response.ok !== (response.status === 200)) {
+          throw new Error("unexpected audit restore receipt");
+        }
+        return response;
+      };
+      const result = auditMutationResult(await send<RestoreAuditResult>(directFetch,"POST","/api/admin/audit/restore",{
         audit_id:auditId,reason,confirm_text:confirm,force_overwrite:force?"1":"0",
       }));
       if (result.status === "ok" && (!validAuditDiff(result.data.diff) ||
-          (result.data.restore_run_id !== undefined && typeof result.data.restore_run_id !== "string"))) {
+          (result.data.restore_run_id !== undefined &&
+            (typeof result.data.restore_run_id !== "string" || !result.data.restore_run_id.trim())) ||
+          (result.data.ok && !result.data.restore_run_id))) {
         return {status:"unavailable"};
       }
       return result;

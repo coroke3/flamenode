@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { AuditAuditApi } from "../../api/adminAudit.js";
+import { auditRestoreNeedsReadback, type AuditAuditApi } from "../../api/adminAudit.js";
 
 type Submission = {ok:boolean;message?:string;restore_run_id?:string;diff?:{
   current: Record<string,unknown>|null;target:Record<string,unknown>|null;conflicts:string[];
@@ -11,6 +11,7 @@ export type AuditRestoreActivity = {
   dryBusy:boolean;restoreBusy:boolean;
   setDryBusy:(value:boolean)=>void;setRestoreBusy:(value:boolean)=>void;
   dryInFlight:{current:boolean};restoreInFlight:{current:boolean};
+  needsReadback:boolean;readbackRequired:{current:boolean};requireReadback:()=>void;
 };
 // Keep only operation-lifecycle state in a stable parent. Form contents and
 // results remain in the keyed child; the caller may retire that child without
@@ -20,7 +21,14 @@ export function useAuditRestoreActivity():AuditRestoreActivity {
   const [restoreBusy,setRestoreBusy]=React.useState(false);
   const dryInFlight=React.useRef(false);
   const restoreInFlight=React.useRef(false);
-  return {dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight};
+  const [needsReadback,setNeedsReadback]=React.useState(false);
+  const readbackRequired=React.useRef(false);
+  function requireReadback():void {
+    readbackRequired.current=true;
+    setNeedsReadback(true);
+  }
+  return {dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight,
+    needsReadback,readbackRequired,requireReadback};
 }
 export function AuditRestoreForm(props:AuditRestoreFormProps & {activity?:AuditRestoreActivity}):React.ReactElement {
   const {auditId,restoreStatus,api}=props;
@@ -40,7 +48,8 @@ export function AuditRestoreForm(props:AuditRestoreFormProps & {activity?:AuditR
 }
 function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reasonCode,api,activity}:
   AuditRestoreFormProps & {activity:AuditRestoreActivity}):React.ReactElement {
-  const {dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight}=activity;
+  const {dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight,
+    needsReadback,readbackRequired,requireReadback}=activity;
   const [reason,setReason]=React.useState("");
   const [confirm,setConfirm]=React.useState("");
   const [force,setForce]=React.useState(false);
@@ -49,7 +58,7 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
   const [error,setError]=React.useState("");
   const canRestore=restoreStatus==="restorable";
   const required="RESTORE "+auditId;
-  const busy=dryBusy||restoreBusy;
+  const busy=dryBusy||restoreBusy||needsReadback;
   // SA-010 and SA-011 accept a nonempty trimmed reason of at most 500 chars.
   // The DOM maxLength is not a guard against a synthetic form submission.
   const validReason=reason.trim().length>0 && reason.trim().length<=500;
@@ -60,7 +69,7 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
     return ()=>{if(lifetimeRef.current===lifetime)lifetimeRef.current=null;};
   },[]);
   function changeReason(value:string) {
-    if(!lifetimeRef.current || dryInFlight.current || restoreInFlight.current)return;
+    if(!lifetimeRef.current || readbackRequired.current || dryInFlight.current || restoreInFlight.current)return;
     if(value!==reason){
       setReason(value);
       // A previous dry run describes its submitted reason and DB snapshot,
@@ -71,7 +80,7 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
   async function dryRun(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const lifetime=lifetimeRef.current;
-    if(!lifetime || !canRestore || !validReason || dryInFlight.current || restoreInFlight.current)return;
+    if(!lifetime || !canRestore || !validReason || readbackRequired.current || dryInFlight.current || restoreInFlight.current)return;
     dryInFlight.current=true;
     setDryBusy(true);setError("");setDry(null);
     try {
@@ -85,17 +94,23 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
   async function execute(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const lifetime=lifetimeRef.current;
-    if(!lifetime || !canRestore || !validReason || confirm!==required || dryInFlight.current || restoreInFlight.current)return;
+    if(!lifetime || !canRestore || !validReason || confirm!==required || readbackRequired.current || dryInFlight.current || restoreInFlight.current)return;
     restoreInFlight.current=true;
     // A restore may change the very record a dry run inspected. Retire the
     // preview on submission, including unknown and rejected outcomes.
     setRestoreBusy(true);setError("");setRestored(null);setDry(null);
     try {
       const result=await api.restore(auditId,reason,confirm,force);
+      // The retired form may have committed a restore. Keep its parent
+      // locked, but do not publish that form's feedback in a successor.
+      if(auditRestoreNeedsReadback(result))requireReadback();
       if(lifetimeRef.current!==lifetime)return;
       if(result.status==="ok")setRestored(result.data);
-      else setError(result.status==="anonymous"?"セッションが期限切れです。":"リストアに失敗しました。");
-    }catch{if(lifetimeRef.current===lifetime)setError("リストアに失敗しました。");}
+      else setError(result.status==="anonymous"?"セッションが期限切れです。":"復元結果を確認できません。");
+    }catch{
+      requireReadback();
+      if(lifetimeRef.current===lifetime)setError("復元結果を確認できません。");
+    }
     finally{restoreInFlight.current=false;setRestoreBusy(false);}
   }
   return <section aria-label="リストア" className="fn-panel">
@@ -103,6 +118,7 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
     <p role="note" className="fn-entry-status fn-entry-status--warn">
       <strong>注意:</strong> アプリDB上の状態のみ復元します。YouTube / Discord / 外部APIの状態は復元されません。
     </p>
+    {needsReadback&&<p role="alert">復元後の状態確認が必要です。再実行せず、ページを再読み込みして監査ログと復元履歴を確認してください。</p>}
     {!canRestore ? <div role="status"><strong>このログは復元できません。</strong>
       <p>{unavailableMessage||"復元状態: "+restoreStatus}</p>
       {reasonCode&&<code>{reasonCode}</code>}
@@ -130,12 +146,12 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
         <h3>リストア実行</h3>
         <label>確認テキスト: <code>{required}</code> と入力してください
           <input className="fn-input" value={confirm} disabled={busy} onChange={e=>{
-            if(!dryInFlight.current&&!restoreInFlight.current)setConfirm(e.target.value);
+            if(!readbackRequired.current&&!dryInFlight.current&&!restoreInFlight.current)setConfirm(e.target.value);
           }}
             placeholder={required} autoComplete="off" />
         </label>
         <label><input type="checkbox" checked={force} disabled={busy} onChange={e=>{
-          if(!dryInFlight.current&&!restoreInFlight.current)setForce(e.target.checked);
+          if(!readbackRequired.current&&!dryInFlight.current&&!restoreInFlight.current)setForce(e.target.checked);
         }}/>
           競合を強制上書き (force_overwrite) ― 現行レコードと競合しても上書きします
         </label>

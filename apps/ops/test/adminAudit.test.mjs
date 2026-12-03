@@ -13,7 +13,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
-import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk } from "../.test-dist/apps/ops/src/api/adminAudit.js";
+import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditList, AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
@@ -1282,7 +1282,7 @@ test("MIG-0733 U02: dry-run validates nested diff without changing valid error e
   assert.deepEqual(await read({ok:false,message:42}),{status:"unavailable"});
 });
 
-test("MIG-0733 U04: restore validates provisional result fields without changing HTTP or domain outcomes",async()=>{
+test("MIG-0733 U04: restore validates final producer receipts and known domain outcomes",async()=>{
   const diff={current:null,target:{title:"new"},conflicts:["title"]};
   const invalidDiff=[null,[],"bad",false,1,{},
     {target:null,conflicts:[]},{current:null,conflicts:[]},{current:null,target:null},
@@ -1293,17 +1293,18 @@ test("MIG-0733 U04: restore validates provisional result fields without changing
   const read=(body,status=200)=>createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status}))
     .restore("aud-1","reason","RESTORE aud-1",false);
   for(const ok of [true,false]){
-    for(const value of [null,0,true,[],{}]){
+    for(const value of [null,0,true,[],{},"","  "]){
       assert.deepEqual(await read({ok,restore_run_id:value}),{status:"unavailable"});
     }
     for(const value of invalidDiff){
       assert.deepEqual(await read({ok,diff:value}),{status:"unavailable"});
     }
   }
-  for(const body of [{ok:true},{ok:false,message:"error"},{ok:true,restore_run_id:"run-1"},
-    {ok:true,restore_run_id:"",diff},{ok:false,restore_run_id:"failed-run",message:"conflict",diff},
-    {ok:true,diff:{current:{nested:[1,null]},target:null,conflicts:[]}},
-    {ok:true,diff:{current:JSON.parse('{"__proto__":1}'),target:{},conflicts:["", "constructor"]}}]){
+  assert.deepEqual(await read({ok:true}),{status:"unavailable"});
+  for(const body of [{ok:false,message:"error"},{ok:true,restore_run_id:"run-1"},
+    {ok:false,restore_run_id:"failed-run",message:"conflict",diff},
+    {ok:true,restore_run_id:"run-1",diff:{current:{nested:[1,null]},target:null,conflicts:[]}},
+    {ok:true,restore_run_id:"run-1",diff:{current:JSON.parse('{"__proto__":1}'),target:{},conflicts:["", "constructor"]}}]){
     assert.deepEqual(await read(body),{status:"ok",data:body});
   }
   const conflict={ok:false,message:"conflict",restore_run_id:"failed-run",diff};
@@ -1313,6 +1314,43 @@ test("MIG-0733 U04: restore validates provisional result fields without changing
   assert.deepEqual(await read({ok:true,restore_run_id:"run-1"},503),{status:"unavailable"});
   assert.deepEqual(await read({ok:true,diff:null,restore_run_id:{}},401),{status:"anonymous"});
   assert.deepEqual(await read({ok:false,message:42}),{status:"unavailable"});
+});
+
+test("MIG-0733 U02: destructive restore receipts reject redirects and non-final status",async()=>{
+  const body={ok:true,restore_run_id:"run-1"};
+  const unknown={ok:false,message:"復元状態を確定できませんでした。監査ログを再取得してください。",restore_run_id:"failed-run"};
+  for(const [meta,expected] of [
+    [{status:200,ok:true},"ok"],[{status:200,ok:false},"unavailable"],
+    [{status:202,ok:true},"unavailable"],[{status:204,ok:true},"unavailable"],
+    [{status:307,ok:false},"unavailable"],[{status:308,ok:false},"unavailable"],
+    [{status:200,ok:true,redirected:true},"unavailable"],
+    [{status:200,ok:true,type:"opaque"},"unavailable"],
+    [{status:401,ok:false,type:"opaqueredirect"},"unavailable"],
+    [{status:403,ok:false,type:"error"},"unavailable"],
+    [{status:401,ok:false},"anonymous"],[{status:401,ok:true},"unavailable"],
+    [{status:500,ok:false},"unavailable"],[{status:0,ok:false},"unavailable"],
+  ]){
+    let calls=0,reads=0;
+    const api=createAdminAuditApi(async(path,init)=>{
+      calls++;assert.equal(path,"/api/admin/audit/restore");assert.equal(init.redirect,"error");
+      return {...meta,json:async()=>{reads++;return body;}};
+    });
+    const actual=await api.restore("aud-1","reason","RESTORE aud-1",false);
+    assert.equal(actual.status,expected);assert.equal(calls,1);assert.equal(reads,expected==="ok"?1:0);
+    assert.equal(auditRestoreNeedsReadback(actual),expected!=="anonymous");
+  }
+  for(const [status,body,requires] of [
+    [200,unknown,true],[200,{ok:true,restore_run_id:"run-1"},true],
+    [200,{ok:false,message:"conflict",restore_run_id:"failed-run"},false],
+    [409,{ok:false,message:"conflict"},false],[400,{ok:false,message:"invalid"},false],
+    [403,{ok:false,message:"denied"},false],[413,{ok:false,message:"large"},false],
+    [500,{ok:false,message:"failure"},true],[503,{ok:false,message:"failure"},true],
+  ]){
+    const actual=await createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status}))
+      .restore("aud-1","reason","RESTORE aud-1",false);
+    assert.equal(auditRestoreNeedsReadback(actual),requires);
+    if(status===200)assert.deepEqual(actual,{status:"ok",data:body});
+  }
 });
 
 test("MIG-0733 T05: non-restorable log never renders restore inputs or action",()=>{
@@ -2175,13 +2213,20 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     assert.ok(target.querySelector('input[type="checkbox"]').disabled);
     await React.act(async()=>{submit(restore);submit(dry);});
     assert.equal(calls.length,2,"restore excludes dry-run even for synthetic submits");
-    await React.act(async()=>pending[1].reject(new Error("synthetic transport failure")));
-    assert.match(target.textContent,/リストアに失敗しました/);
+    await React.act(async()=>pending[1].resolve({status:"ok",data:{ok:false,message:"conflict"}}));
+    assert.match(target.textContent,/conflict/);
     await React.act(async()=>submit(restore));
     assert.equal(calls.length,3);
     await React.act(async()=>pending[2].resolve({status:"ok",data:{ok:true,restore_run_id:"run1"}}));
     assert.match(target.textContent,/リストア完了/);
     assert.match(target.textContent,/run1/);
+    assert.match(target.textContent,/復元後の状態確認が必要/);
+    await React.act(async()=>{submit(dry);submit(restore);});
+    assert.equal(calls.length,3,"confirmed restore cannot replay on old snapshot");
+    assert.ok(target.querySelector("textarea").disabled);
+    // A full owner remount models the documented reload boundary.
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded",auditId:"aud-1",restoreStatus:"restorable",api})));
+    await React.act(async()=>setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"reason"));
 
     // A pending completion must not populate a different API/row scope,
     // even when a previously used ID returns. Keep the shared operation lock
@@ -2189,7 +2234,7 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     const api2={dryRun:(...args)=>request("new-dry",args),restore:(...args)=>request("new-restore",args)};
     await React.act(async()=>submit(target.querySelectorAll("form")[0]));
     assert.equal(calls.length,4);
-    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api:api2})));
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded",auditId:"aud-1",restoreStatus:"restorable",api:api2})));
     assert.equal(target.querySelector("textarea").value,"");
     assert.equal(target.querySelector('input:not([type="checkbox"])').value,"");
     assert.doesNotMatch(target.textContent,/run1|ドライラン成功|リストア完了/);
@@ -2205,8 +2250,8 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     });
     await React.act(async()=>submit(target.querySelectorAll("form")[1]));
     assert.deepEqual(calls[4],["new-restore","aud-1","new reason","RESTORE aud-1",false]);
-    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-2",restoreStatus:"restorable",api:api2})));
-    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api:api2})));
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded",auditId:"aud-2",restoreStatus:"restorable",api:api2})));
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded",auditId:"aud-1",restoreStatus:"restorable",api:api2})));
     assert.equal(target.querySelector("textarea").value,"");
     assert.equal(target.querySelector('input:not([type="checkbox"])').value,"");
     assert.ok(target.querySelector("textarea").disabled);
@@ -2215,18 +2260,27 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     assert.equal(calls.length,5,"A -> B -> A does not release the pending restore lock");
     await React.act(async()=>pending[4].resolve({status:"ok",data:{ok:true,restore_run_id:"OLD_RESTORE_CANARY"}}));
     assert.doesNotMatch(target.textContent,/OLD_RESTORE_CANARY|リストア完了/);
+    assert.match(target.textContent,/復元後の状態確認が必要/);
+    await React.act(async()=>{submit(target.querySelectorAll("form")[0]);submit(target.querySelectorAll("form")[1]);});
+    assert.equal(calls.length,5,"retired success retains readback fence");
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded-again",auditId:"aud-1",restoreStatus:"restorable",api:api2})));
     await React.act(async()=>{
       setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"fresh reason");
       setValue(target.querySelector('input:not([type="checkbox"])'),dom.window.HTMLInputElement.prototype,"RESTORE aud-1");
     });
     await React.act(async()=>submit(target.querySelectorAll("form")[1]));
     assert.equal(calls.length,6);
-    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"blocked",api:api2})));
-    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api:api2})));
-    await React.act(async()=>pending[5].reject(new Error("old failure")));
-    assert.doesNotMatch(target.textContent,/リストアに失敗しました/);
+    await React.act(async()=>pending[5].reject(new Error("unknown transport failure")));
+    assert.match(target.textContent,/復元結果を確認できません/);
+    assert.match(target.textContent,/復元後の状態確認が必要/);
+    assert.equal(target.querySelector("textarea").value,"fresh reason");
+    await React.act(async()=>{submit(target.querySelectorAll("form")[0]);submit(target.querySelectorAll("form")[1]);});
+    assert.equal(calls.length,6,"no replay of unknown restore");
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded-again",auditId:"aud-1",restoreStatus:"blocked",api:api2})));
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{key:"reloaded-again",auditId:"aud-1",restoreStatus:"restorable",api:api2})));
     assert.equal(target.querySelector("textarea").value,"");
-    assert.equal(calls.length,6,"no automatic replay");
+    assert.match(target.textContent,/復元後の状態確認が必要/);
+    assert.ok(target.querySelector("textarea").disabled);
   } finally {
     if(root)await React.act(async()=>root.unmount());
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
@@ -2313,6 +2367,16 @@ test("MIG-0733 U04: detail loading and payload retirement preserve unresolved op
           });
           assert.doesNotMatch(target.textContent,/OLD_RESTORE_CANARY|OLD_DRY_CANARY|リストアに失敗しました|競合チェックに失敗しました|ドライラン成功|リストア完了/,label);
           assert.equal(calls.length,1,label+" no automatic replay");
+          if(kind==="restore"){
+            assert.match(target.textContent,/復元後の状態確認が必要/,label);
+            assert.ok(target.querySelector("textarea").disabled,label);
+            assert.equal(forms()[0].querySelector("button").disabled,true,label);
+            assert.equal(forms()[1].querySelector("button").disabled,true,label);
+            await React.act(async()=>{submit(forms()[0]);submit(forms()[1]);});
+            assert.equal(calls.length,1,label+" readback fence survives retirement");
+            await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
+            continue;
+          }
           await fill("fresh");
           assert.equal(forms()[1].querySelector("button").disabled,false,label);
           await React.act(async()=>{submit(forms()[1]);submit(forms()[1]);});
