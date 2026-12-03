@@ -832,14 +832,34 @@ export function createFreeVideoSubmitRoutes(
     const { youtubeId, eventId, requiredFieldsSnapshot, customAnswerDrafts, questionSnapshot, eventTitle } =
       preflight.value;
 
-    let siteOrigin: string;
+    let videoId: string;
+    let notifications: ReturnType<typeof buildFreeVideoNotifications>;
+    // Finish pure, fallible notification preparation before the R2 upload.
+    // A malformed trusted configuration/actor receipt must return a fixed
+    // temporary failure without leaving an object or starting the D1 batch.
+    // The mounted write guard still owns origin and loopback authorization.
     try {
-      siteOrigin = new URL((c.env?.NEXT_PUBLIC_SITE_URL ?? "").trim()).origin;
+      const url = new URL((c.env?.NEXT_PUBLIC_SITE_URL ?? "").trim());
+      if ((url.protocol !== "https:" && url.protocol !== "http:") ||
+          url.username || url.password ||
+          (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash) {
+        throw new Error("video_notification_origin_invalid");
+      }
+      const siteOrigin = url.origin;
+      videoId = generateId("v");
+      notifications = buildFreeVideoNotifications({
+        siteOrigin,
+        actor: notificationActorFromContext(c, userId, activeX),
+        videoId,
+        videoTitle: videoForm.title,
+        youtubeVideoId: youtubeId,
+        eventId,
+        eventTitle,
+        creatorDisplayName: videoForm.display_name,
+      });
     } catch {
       return failSubmit(c, 503, UNEXPECTED_SUBMIT_ERROR_MESSAGE);
     }
-
-    const videoId = generateId("v");
     const iconResolved = await resolveHonoVideoCreatorIcon({
       c,
       formData,
@@ -864,17 +884,6 @@ export function createFreeVideoSubmitRoutes(
       youtubeId,
       scheduledTime,
       now: nowSec,
-    });
-
-    const notifications = buildFreeVideoNotifications({
-      siteOrigin,
-      actor: notificationActorFromContext(c, userId, activeX),
-      videoId,
-      videoTitle: videoForm.title,
-      youtubeVideoId: youtubeId,
-      eventId,
-      eventTitle,
-      creatorDisplayName: videoForm.display_name,
     });
 
     const hasCollab = videoAfter.collaboration_type === "collab";

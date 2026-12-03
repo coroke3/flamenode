@@ -31,7 +31,7 @@ if (runUnderRootTsx(import.meta.url)) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { Hono } = await import("hono");
   const { createVideosRoutes } = await import("../src/routes/videos/index.ts");
-  const { NOOP_SA086_WAKE_HOST, validateFreeVideoDbReadPreflight } = await import("../src/routes/videos/submit.ts");
+  const { NOOP_SA086_WAKE_HOST, validateFreeVideoDbReadPreflight, createFreeVideoSubmitRoutes } = await import("../src/routes/videos/submit.ts");
   const { UnslottedEventSyncError } = await import("@flamenode/domain/video");
   const { atomicD1, SITE, SESSION_USER } = await import("./support/chapterSeed.mjs");
   const { createFreeVideo } = await import("../../../src/lib/actions/video/createFreeVideo.ts");
@@ -704,6 +704,52 @@ if (runUnderRootTsx(import.meta.url)) {
     } finally {
       wCurrent.sqlite.close();
       wHono.sqlite.close();
+    }
+  });
+
+
+  test("T04 PREP: notification preparation failure retires submission before R2 upload or D1 batch", async () => {
+    // Isolated handler harness: intentionally inject malformed host receipts
+    // after an admitted guard. The production guard is not replaced by this
+    // test or by the candidate.
+    const validActor={discord_id:"disc_owner",discord_name:"Owner User",x_name:"Owner X"};
+    const cases=[
+      ...["file:///tmp/video","data:text/plain,fixture","ftp://example.invalid",
+        "blob:https://example.invalid/id","https://user:pass@example.invalid",
+        "https://example.invalid/path","https://example.invalid/?q=1",
+        "https://example.invalid/#section","not a URL",""].map(site=>({site,actor:validActor})),
+      ...[{discord_id:123},{discord_name:false},{x_name:{private:"PRIVATE_ACTOR"}}].map(fields=>
+        ({site:SITE,actor:{...validActor,...fields}})),
+    ];
+    for(const {site,actor} of cases) {
+      const w=seedWorld();
+      const before=snapshotDb(w.sqlite);
+      try {
+        const routes=createFreeVideoSubmitRoutes(async(c,next)=>{
+          c.set("user",SESSION_USER("u_owner"));
+          c.set("db",drizzle(w.d1));
+          c.set("activeX",{activeXId:"x_owner",approvedXIds:["x_owner"]});
+          c.set("actorSnapshotJsonById",{u_owner:JSON.stringify(actor)});
+          await next();
+        },{nowSec:()=>1_800_000_000});
+        const app=new Hono();
+        app.route("/api/videos",routes);
+        const fd=baseForm();
+        fd.set("icon_mode","upload");
+        fd.set("icon_file",new File([buildPng()],"icon.png",{type:"image/png"}));
+        const res=await app.fetch(new Request(`${SITE}/api/videos/free`,{
+          method:"POST",headers:{Origin:SITE},body:fd,
+        }),{DB:w.d1,BUCKET:w.bucket,NEXT_PUBLIC_SITE_URL:site});
+        assert.equal(res.status,503);
+        assert.match(res.headers.get("cache-control"),/private, no-store/);
+        assert.deepEqual(await res.json(),{ok:false,message:"投稿処理中に一時的なエラーが発生しました。入力内容を確認して、もう一度お試しください。"});
+        assert.equal(w.d1.stats.reads,1,"isolated guard contributes zero reads; only duplicate probe");
+        assert.equal(w.d1.stats.batches,0);
+        assert.equal(w.bucket.puts.length,0);
+        assert.equal(w.bucket.deletes.length,0);
+        assert.equal(w.bucket.objects.size,0);
+        assert.deepEqual(snapshotDb(w.sqlite),before);
+      } finally {w.sqlite.close();}
     }
   });
 
