@@ -130,12 +130,12 @@ function readTableLabels(sql) {
   )].map((match) => match[1]))].slice(0, 12);
 }
 
-function setup({
-  user = ADMIN, role = "admin", disabled = [], enableRestoreCandidate = true,
-  useRealSessionMiddleware = false, sessionExpired = false,
-} = {}) {
-  const { sqlite, db, stats } = createAdminD1();
+// Instrument only this restore fixture, not the shared D1 adapter. Count
+// attempted standalone run() calls separately: the shared fake does not
+// include them in stats.reads. Batch members are counted by batchStatements.
+function instrumentRestoreD1(db, stats) {
   const readTrace = [];
+  stats.standaloneRuns = 0;
   const originalPrepare = db.prepare.bind(db);
   db.prepare = (sql) => {
     const prepared = originalPrepare(sql);
@@ -143,7 +143,11 @@ function setup({
       bind(...params) {
         const statement = prepared.bind(...params);
         const instrumentRead = (method) => (...args) => {
-          readTrace.push({ method, referenced_tables: readTableLabels(sql) });
+          readTrace.push({
+            method,
+            phase: stats.batches === 0 ? "pre_batch" : "at_or_after_batch_start",
+            referenced_tables: readTableLabels(sql),
+          });
           return statement[method](...args);
         };
         return {
@@ -151,10 +155,47 @@ function setup({
           first: instrumentRead("first"),
           all: instrumentRead("all"),
           raw: instrumentRead("raw"),
+          run: (...args) => {
+            stats.standaloneRuns++;
+            return statement.run(...args);
+          },
         };
       },
     };
   };
+  return readTrace;
+}
+
+function restoreD1BudgetCounters(stats, readTrace) {
+  assert.equal(readTrace.length, stats.reads,
+    "trace must account for every fake D1 first/all/raw read");
+  for (const value of [stats.reads, stats.batches, stats.batchStatements, stats.standaloneRuns]) {
+    assert.ok(Number.isSafeInteger(value) && value >= 0, "invalid fixture counter");
+  }
+  const preReads = readTrace.filter(row => row.phase === "pre_batch").length;
+  const laterReads = readTrace.filter(row => row.phase === "at_or_after_batch_start").length;
+  assert.equal(preReads + laterReads, stats.reads, "every read must have an observed phase");
+  return {
+    d1_reads: stats.reads,
+    d1_pre_batch_reads: preReads,
+    d1_at_or_after_batch_start_reads: laterReads,
+    d1_standalone_runs: stats.standaloneRuns,
+    d1_batches: stats.batches,
+    d1_submitted_batch_members: stats.batchStatements,
+    // A rejected batch may not actually execute all its submitted members.
+    d1_logical_statement_upper_bound: stats.reads + stats.standaloneRuns + stats.batchStatements,
+    // Do not weaken the existing conservative all-read gate. Any standalone
+    // run is an unclassified non-batch execution requiring owner disposition.
+    over_s3_budget: stats.reads > 3 || stats.batches > 1 || stats.standaloneRuns > 0,
+  };
+}
+
+function setup({
+  user = ADMIN, role = "admin", disabled = [], enableRestoreCandidate = true,
+  useRealSessionMiddleware = false, sessionExpired = false,
+} = {}) {
+  const { sqlite, db, stats } = createAdminD1();
+  const readTrace = instrumentRestoreD1(db, stats);
   seedBase(sqlite, { role });
   if (useRealSessionMiddleware) {
     // Use the real Hono Auth.js-cookie/D1 resolver against a synthetic SQLite
@@ -2588,11 +2629,13 @@ async function assertS3PreReadGate(t, scenario, stats) {
   assert.ok(Number.isSafeInteger(stats.reads) && stats.reads >= 1,
     "real Auth.js session path must perform a traceable D1 read");
   await t.test(`#691 S3 <=3 D1 pre-reads: ${scenario}`, (subtest) => {
-    if (stats.reads > 3) {
-      subtest.todo(`#691 STOP: authenticated ${scenario} uses ${stats.reads} D1 pre-reads (S3 max 3); never merge as accepted`);
+    if (stats.reads > 3 || stats.batches > 1 || stats.standaloneRuns > 0) {
+      subtest.todo(`#691 STOP: authenticated ${scenario} has ${stats.reads} standalone reads, ${stats.standaloneRuns} standalone runs and ${stats.batches} batches; never merge as accepted`);
       return;
     }
     assert.ok(stats.reads <= 3, "approved S3 budget must be met on the full request");
+    assert.equal(stats.standaloneRuns, 0, "no unclassified standalone execution");
+    assert.ok(stats.batches <= 1, "at most one atomic batch");
   });
 }
 
@@ -2600,19 +2643,55 @@ async function assertS3PreReadGate(t, scenario, stats) {
 // These counts therefore form a *lower bound*, not a production D1 profile.
 // Reports remain observational until the approved S3 <=3 pre-read gate is met.
 function recordRestoreD1Budget(scenario, stats, readTrace, sessionSource = "injected_mock") {
-  assert.equal(readTrace.length, stats.reads,
-    "trace must account for every fake D1 first/all/raw read");
+  const counters = restoreD1BudgetCounters(stats, readTrace);
   // Bounded, sanitized read order is more actionable than totals alone.
   const record = {
     read_trace: readTrace.slice(0, 20),
     scenario, mocked_session: sessionSource === "injected_mock",
     session_source: sessionSource, actual_workerd: false,
-    d1_reads: stats.reads, d1_batches: stats.batches,
+    ...counters,
     s3_max_pre_reads: 3, s3_max_batches: 1,
-    over_s3_budget: stats.reads > 3 || stats.batches > 1,
   };
   assert.ok(Number.isInteger(record.d1_reads));
   assert.ok(Number.isInteger(record.d1_batches));
   console.info("MIG-0662_S3_BUDGET " + JSON.stringify(record));
   return record;
 }
+
+test("MIG-0662 restore budget receipt separates read phases, submitted members and standalone runs", async () => {
+  const { sqlite, db, stats } = createAdminD1();
+  try {
+    const trace = instrumentRestoreD1(db, stats);
+    const select = db.prepare("SELECT ? AS probe").bind("fixture-bind-not-for-trace");
+    assert.equal(stats.reads, 0, "preparation alone does not execute D1");
+    assert.equal(stats.standaloneRuns, 0);
+    await select.first();
+    await select.all();
+    await select.raw();
+    assert.deepEqual(restoreD1BudgetCounters(stats, trace), {
+      d1_reads: 3, d1_pre_batch_reads: 3, d1_at_or_after_batch_start_reads: 0,
+      d1_standalone_runs: 0, d1_batches: 0, d1_submitted_batch_members: 0,
+      d1_logical_statement_upper_bound: 3, over_s3_budget: false,
+    });
+    await db.batch([select, select]);
+    assert.equal(stats.reads, 3, "batch does not re-count individual member reads");
+    assert.equal(restoreD1BudgetCounters(stats, trace).over_s3_budget, false);
+    await select.run();
+    assert.equal(restoreD1BudgetCounters(stats, trace).over_s3_budget, true,
+      "standalone run is not silently admitted even with only three reads");
+    await select.first();
+    const invalid = db.prepare("SELECT * FROM missing_fixture_table").bind();
+    await assert.rejects(invalid.run());
+    assert.deepEqual(restoreD1BudgetCounters(stats, trace), {
+      d1_reads: 4, d1_pre_batch_reads: 3, d1_at_or_after_batch_start_reads: 1,
+      d1_standalone_runs: 2, d1_batches: 1, d1_submitted_batch_members: 2,
+      d1_logical_statement_upper_bound: 8, over_s3_budget: true,
+    });
+    assert.deepEqual(trace.map(row => row.phase),
+      ["pre_batch", "pre_batch", "pre_batch", "at_or_after_batch_start"]);
+    assert.doesNotMatch(JSON.stringify(trace), /fixture-bind-not-for-trace/);
+    assert.throws(() => restoreD1BudgetCounters(stats, trace.slice(1)), /trace must account/);
+    assert.throws(() => restoreD1BudgetCounters(stats, trace.map(row => ({...row, phase: "unknown"}))),
+      /every read must have an observed phase/);
+  } finally { sqlite.close(); }
+});
