@@ -2466,8 +2466,12 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
   try {
     for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
     const target=document.getElementById("root");
-    for(const refreshStatus of [200,503,403]){
+    for(const [writeStatus,refreshStatus] of [
+      [200,200],[200,503],[200,403],
+      [500,200],[500,503],[500,403],[403,200],[401,403],
+    ]){
       const calls=[],frames=[];
+      const acknowledged=writeStatus===200;
       const fresh={...settingsFixture,normal_retention_days:311};
       const fetchFn=(url,init)=>new Promise(resolve=>calls.push({url,init,resolve}));
       const settle=(i,status,body)=>React.act(async()=>calls[i].resolve(new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}})));
@@ -2491,13 +2495,14 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
       assert.equal(calls[1].init.method,"POST");
       assert.deepEqual(JSON.parse(calls[1].init.body),{...settingsFixture,normal_retention_days:312});
       const from=frames.length;
-      await settle(1,200,{ok:true});
+      await settle(1,writeStatus,acknowledged?{ok:true}:{ok:false,message:"PRIVATE_PROVIDER"});
       assert.equal(calls.length,3);
       assert.equal(calls[2].url,"/api/admin-read/audit-settings");
       assert.equal(calls[0].init.signal.aborted,true);
       assert.equal(target.querySelector("form"),null);
       assert.match(target.textContent,/読み込み中/);
-      assert.match(target.textContent,/保存応答を受領/);
+      assert.match(target.textContent,acknowledged?/保存応答を受領/:/保存結果を確認できませんでした/);
+      if(!acknowledged)assert.doesNotMatch(target.textContent,/保存応答を受領|保存しました|PRIVATE_PROVIDER/);
       await React.act(async()=>submit(old));
       assert.equal(calls.length,3);
       await settle(2,refreshStatus,refreshStatus===200?{settings:fresh}:{});
@@ -2506,7 +2511,7 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
         assert.ok(frames.slice(from).every(frame=>!frame.form),"consumed receipt must not reappear in a committed frame");
         if(refreshStatus===403){
           assert.match(target.textContent,/権限がありません/);
-          assert.doesNotMatch(target.textContent,/保存応答を受領/);
+          assert.doesNotMatch(target.textContent,/保存応答を受領|保存結果を確認できませんでした|保存結果は未確定|PRIVATE_PROVIDER/);
           assert.equal(target.querySelector("button"),null);
         }else{
           assert.match(target.textContent,/監査設定の取得に失敗/);
@@ -2524,7 +2529,8 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
         const form=target.querySelector("form");
         assert.ok(form&&form!==old);
         assert.equal(form.querySelector('input[type="number"]').value,"311","use actual readback, not the submitted value");
-        assert.match(target.textContent,/現在の設定を再取得しました/);
+        assert.match(target.textContent,acknowledged?/現在の設定を再取得しました/:/保存結果は未確定.*再取得した現在の設定/);
+        if(!acknowledged)assert.doesNotMatch(target.textContent,/保存応答を受領|保存しました|PRIVATE_PROVIDER/);
         assert.equal(form.querySelector('button[type="submit"]').disabled,false);
       }
       assert.equal(calls.filter(c=>c.init.method==="POST").length,1);
@@ -3007,6 +3013,42 @@ test("MIG-0733 U02: dry-run requires a direct final receipt and a complete succe
         assert.deepEqual(await api.dryRun("aud-1"," reason "),expected);
         assert.equal(calls,1);
         assert.equal(reads,direct&&status!==401?1:0);
+      }
+    }
+  }
+});
+
+test("MIG-0733 U03: SA-009 direct final receipt must prove success or preflight rejection", async()=>{
+  for(const status of [0,200,202,206,301,400,401,403,409,413,429,500,503]){
+    for(const ok of [true,false,"true",undefined]){
+      for(const type of ["basic","opaque","error"]){
+        for(const redirected of [false,true]){
+          for(const range of [null,"","bytes 0-1/2"]){
+            for(const bodyOk of [true,false]){
+              let calls=0,reads=0;
+              const adapter=createAdminAuditApi(async(path,init)=>{
+                calls++;
+                assert.equal(path,"/api/admin/audit/settings");
+                assert.equal(init.method,"POST");
+                assert.equal(init.redirect,"error");
+                assert.equal(init.credentials,"same-origin");
+                assert.equal(init.cache,"no-store");
+                assert.deepEqual(JSON.parse(init.body),settingsFixture);
+                return {status,ok,type,redirected,headers:{get:()=>range},
+                  json:async()=>{reads++;return {ok:bodyOk,message:"fixture"}}};
+              });
+              const direct=!redirected&&type==="basic"&&[200,400,401,413].includes(status)&&
+                ok===(status===200)&&(status===401||range===null);
+              const expected=!direct?"unavailable":status===401?"anonymous":
+                bodyOk===(status===200)?"ok":"unavailable";
+              const result=await adapter.saveSettings(settingsFixture);
+              assert.equal(result.status,expected);
+              assert.equal(calls,1);
+              assert.equal(reads,direct&&status!==401?1:0);
+              if(expected==="ok")assert.equal(result.data.ok,bodyOk);
+            }
+          }
+        }
       }
     }
   }

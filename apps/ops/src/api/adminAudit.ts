@@ -377,7 +377,28 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       if (!data.success || Object.keys(data.data).length!==5) {
         return {status:"ok",data:{ok:false,message:"入力エラー"}};
       }
-      return auditMutationResult(await send<UpdateAuditLogSettingsResult>(fetchFn,"POST","/api/admin/audit/settings",data.data));
+      // SA-009 acknowledges only a completed 200. A 500, lost response
+      // or incomplete/contradictory receipt does not prove rollback of the
+      // audited settings mutation. Do not follow redirects or retry the POST.
+      let status = 0;
+      const directFetch: OpsFetch = async (input, init) => {
+        const response = await fetchFn(input, { ...init, redirect: "error" });
+        if (response.redirected || response.type === "opaque" ||
+            response.type === "opaqueredirect" || response.type === "error" ||
+            ![200, 400, 401, 413].includes(response.status) ||
+            response.ok !== (response.status === 200) ||
+            (response.status !== 401 && response.headers?.get("content-range") != null)) {
+          throw new Error("unverified audit settings receipt");
+        }
+        status = response.status;
+        return response;
+      };
+      const result = auditMutationResult(await send<UpdateAuditLogSettingsResult>(
+        directFetch,"POST","/api/admin/audit/settings",data.data));
+      if (result.status === "ok" && result.data.ok !== (status === 200)) {
+        return { status: "unavailable" };
+      }
+      return result;
     },
     async list(query, signal) {
       const result = await getJson<unknown>(readFetch, auditListApiPath(query), signal);
