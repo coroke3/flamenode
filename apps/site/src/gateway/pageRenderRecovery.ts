@@ -10,7 +10,7 @@ export const MAX_RECOVERY_DOORBELLS = 5;
 export interface PendingPageRenderDb {
   prepare: (query: string) => {
     bind: (...values: unknown[]) => {
-      all: <T = unknown>() => Promise<{ results?: T[] }>;
+      all: <T = unknown>() => Promise<{ results?: T[]; success?: boolean }>;
     };
   };
 }
@@ -21,6 +21,7 @@ export async function recoverPendingPageRenders(
   queue: PageRenderQueueSender,
   limit = MAX_RECOVERY_DOORBELLS,
 ): Promise<number> {
+  if (!Number.isFinite(limit)) throw new Error("page render recovery: invalid limit");
   const bounded = Math.min(Math.max(1, Math.floor(limit)), MAX_RECOVERY_DOORBELLS);
   const result = await db
     .prepare(
@@ -28,9 +29,25 @@ export async function recoverPendingPageRenders(
     )
     .bind(bounded)
     .all<{ entity: PageRenderEntityKind; entity_id: string }>();
-  const rows = result.results ?? [];
-  for (const row of rows) {
-    await queue.send({ type: "render-page", kind: row.entity, id: row.entity_id });
+  // The SQL LIMIT is necessary but not sufficient for the invocation budget.
+  // A failed or malformed receipt is not proof that no trackers are pending.
+  const rows = result?.results;
+  if (!result || (result.success !== undefined && result.success !== true) ||
+      !Array.isArray(rows) || rows.length > bounded) {
+    throw new Error("page render recovery: invalid D1 result");
   }
-  return rows.length;
+  // Capture at most the admitted count before any asynchronous Queue sends.
+  // A changing adapter result must not expand the batch or rewrite doorbells.
+  const count = rows.length;
+  const messages: PageRenderDoorbell[] = [];
+  for (let i = 0; i < count; i++) {
+    const row = rows[i];
+    if (!row || (row.entity !== "video" && row.entity !== "user" && row.entity !== "event") ||
+        typeof row.entity_id !== "string" || row.entity_id.length === 0) {
+      throw new Error("page render recovery: invalid D1 result");
+    }
+    messages.push({ type: "render-page", kind: row.entity, id: row.entity_id });
+  }
+  for (const message of messages) await queue.send(message);
+  return messages.length;
 }

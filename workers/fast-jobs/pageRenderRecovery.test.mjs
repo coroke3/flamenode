@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runPageRenderRecoveryStage } from "./index.ts";
-import { MAX_RECOVERY_DOORBELLS } from "../../apps/site/src/gateway/pageRenderRecovery.ts";
+import { MAX_RECOVERY_DOORBELLS, recoverPendingPageRenders } from "../../apps/site/src/gateway/pageRenderRecovery.ts";
 
 test("MIG-0411 T07: optional producer absent -> skipped without any D1 statement", async () => {
   const db = { prepare() { throw new Error("DB must not be queried without Queue binding"); } };
@@ -50,4 +50,83 @@ test("MIG-0411 T07: send failure stays retryable (Cron reports failure on this i
     DB: db,
     PAGE_RENDER_QUEUE: { send: async () => { throw new Error("queue unavailable"); } },
   }), /queue unavailable/);
+});
+
+
+test("MIG-0411: invalid recovery limits never query or send", async () => {
+  for (const limit of [NaN, Infinity, -Infinity, null, "5", {}]) {
+    let queries = 0, sends = 0;
+    const db = { prepare() { queries++; throw Error("unexpected query"); } };
+    const queue = { async send() { sends++; } };
+    await assert.rejects(recoverPendingPageRenders(db, queue, limit), /invalid limit/);
+    assert.deepEqual([queries, sends], [0, 0]);
+  }
+});
+
+test("MIG-0411: recovery rejects incomplete, failed and over-limit D1 receipts before sending", async () => {
+  const row = id => ({ entity: "video", entity_id: id });
+  const valid = [row("v1"), row("v2")];
+  const faults = [null, undefined, {}, { results: null }, { results: {} }, { results: "rows" },
+    { success: false, results: [] }, { success: false, results: valid },
+    { success: "true", results: valid },
+    { results: Array.from({length: 6}, (_, i) => row("v" + i)) },
+    { results: [row("v1"), null] }, { results: [row("v1"), ,] },
+    { results: [row("v1"), { entity: "group", entity_id: "g" }] },
+    { results: [row("v1"), { entity: "user", entity_id: 42 }] },
+    { results: [row("v1"), { entity: "event", entity_id: "" }] }];
+  for (const result of faults) {
+    let queries = 0, sends = 0;
+    const db = { prepare(sql) {
+      queries++;
+      assert.match(sql, /request_version > rendered_version/);
+      return { bind(limit) {
+        assert.equal(limit, MAX_RECOVERY_DOORBELLS);
+        return { all: async () => result };
+      } };
+    } };
+    await assert.rejects(runPageRenderRecoveryStage({
+      DB: db, PAGE_RENDER_QUEUE: { async send() { sends++; } },
+    }), /invalid D1 result/);
+    assert.deepEqual([queries, sends], [1, 0]);
+  }
+  // A receipt must respect the requested smaller bound, not merely the global 5.
+  let sends = 0;
+  const db = { prepare() { return { bind(limit) {
+    assert.equal(limit, 1);
+    return { all: async () => ({ results: valid }) };
+  } }; } };
+  await assert.rejects(recoverPendingPageRenders(db, { async send() { sends++; } }, 1),
+    /invalid D1 result/);
+  assert.equal(sends, 0);
+});
+
+test("MIG-0411: recovery captures the bounded doorbell batch before the first send", async () => {
+  for (const [requested, expected] of [[-4, 1], [0, 1], [2.9, 2], [5, 5], [100, 5]]) {
+    for (const mutation of ["none", "append", "replace", "clear"]) {
+      const rows = Array.from({length: expected}, (_, i) => ({ entity: "video", entity_id: "v" + i }));
+      const admitted = rows.map(row => ({type: "render-page", kind: row.entity, id: row.entity_id}));
+      let queries = 0;
+      const sent = [];
+      const db = { prepare() { queries++; return { bind(limit) {
+        assert.equal(limit, expected);
+        return { all: async () => ({ success: true, results: rows }) };
+      } }; } };
+      const count = await recoverPendingPageRenders(db, { async send(message) {
+        sent.push(message);
+        if (sent.length !== 1) return;
+        if (mutation === "append") rows.push(...Array.from({length: 10}, () => ({entity:"event",entity_id:"extra"})));
+        if (mutation === "replace" && rows[1]) { rows[1].entity = "user"; rows[1].entity_id = "changed"; }
+        if (mutation === "clear") rows.length = 0;
+      } }, requested);
+      assert.equal(queries, 1);
+      assert.equal(count, expected);
+      assert.deepEqual(sent, admitted);
+    }
+  }
+  for (const success of [undefined, true]) {
+    const db = { prepare() { return { bind() { return { all: async () => ({success,results:[]}) }; } }; } };
+    assert.deepEqual(await runPageRenderRecoveryStage({
+      DB: db, PAGE_RENDER_QUEUE: { async send() { throw Error("unexpected send"); } },
+    }), {processed:0,skipped:1});
+  }
 });
