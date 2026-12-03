@@ -2754,6 +2754,10 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
   },
 ): { chunks: T[][]; deferred: number } {
   const accepted: T[][] = [];
+  // The candidate loop stops at the first over-budget chunk. Consequently
+  // this union can be extended in place; it never needs rollback or a scan
+  // of the already admitted prefix.
+  const eventIds = new Set<string>();
   let acceptedSlotCount = 0;
   const totalSlotCount = chunks.reduce((sum, rows) => sum + rows.length, 0);
 
@@ -2761,11 +2765,9 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     if (chunk.length === 0) {
       throw new Error("Invalid empty X ID slot-bind chunk");
     }
-    const candidateChunks = [...accepted, [...chunk]];
+    const candidate = [...chunk];
     const slotCount = acceptedSlotCount + chunk.length;
-    const eventIds = new Set(
-      candidateChunks.flatMap((rows) => rows.map((row) => row.event_id)),
-    );
+    for (const row of candidate) eventIds.add(row.event_id);
     // buildStaticRebuildQueueBatch emits one JSON UPSERT per 100 targets
     // AND one public_build_state generation UPDATE for every non-empty batch.
     const queueStatementCount = eventIds.size > 0
@@ -2774,7 +2776,7 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     // Each queue statement has its own changes() assertion in mutateWithAudit.
     // The audit planner also needs the strict actor-X validation query when
     // the authorizing operator's X identity is present.
-    const mutationStatementCount = candidateChunks.length + queueStatementCount;
+    const mutationStatementCount = accepted.length + 1 + queueStatementCount;
     const budget = planD1AuditMutationBudget({
       mutationStatementCount,
       mutationAssertionCount: mutationStatementCount,
@@ -2790,7 +2792,7 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
       break;
     }
-    accepted.push([...chunk]);
+    accepted.push(candidate);
     acceptedSlotCount = slotCount;
   }
 

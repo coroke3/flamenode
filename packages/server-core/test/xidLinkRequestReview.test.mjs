@@ -1643,6 +1643,90 @@ test("U05x-C slot-bind budget includes queue state invalidation and strict actor
   assert.equal(adminNextCandidate.withinLimit, false);
 });
 
+test("U05x-C slot-bind budget preserves the maximal ordered prefix across event and audit boundaries", () => {
+  // Frozen previous prefix-based oracle: count every accepted row and
+  // distinct event from scratch, using the actual common budget planner.
+  const previous = (chunks, options) => {
+    const accepted = [];
+    let acceptedCount = 0;
+    const total = chunks.reduce((n, rows) => n + rows.length, 0);
+    for (const chunk of chunks) {
+      if (!chunk.length) throw new Error("Invalid empty X ID slot-bind chunk");
+      const candidate = [...accepted, [...chunk]];
+      const slotCount = acceptedCount + chunk.length;
+      const events = new Set(candidate.flatMap(rows => rows.map(row => row.event_id)));
+      const statements = candidate.length + Math.ceil(events.size / 100) + 1;
+      const budget = planD1AuditMutationBudget({
+        mutationStatementCount: statements, mutationAssertionCount: statements,
+        preMutationAssertionCount: options.preMutationAssertionCount,
+        auditEntryCount: slotCount, postAuditStatementCount: 0,
+        distinctActorCount: 1,
+        actorXValidationQueryCount: options.actorXValidationQueryCount,
+        preloadedSettings: false, preloadedActorCount: 0,
+        callerQueryCount: options.callerQueryCount ?? D1_RESERVED_CALLER_QUERIES,
+      });
+      if (!budget.withinLimit || budget.totalQueryCount > 50) break;
+      accepted.push([...chunk]);
+      acceptedCount = slotCount;
+    }
+    return { chunks: accepted, deferred: total - acceptedCount };
+  };
+  for (const size of [0, 1, 4, 5, 18, 21, 29, 30]) {
+    for (const eventCount of [1, 2, 7, 30]) {
+      const rows = Array.from({ length: size }, (_, index) => Object.freeze({
+        event_id: "e" + (index % eventCount), id: "slot-" + index,
+      }));
+      for (const maxRows of [1, 2, 3]) {
+        const chunks = groupXIdSlotBindChunks(rows, maxRows).map(Object.freeze);
+        for (const actorXValidationQueryCount of [0, 1]) {
+          for (const callerQueryCount of [undefined, 0, 3, 18, 25, 39, 49, 50]) {
+            for (const preMutationAssertionCount of [0, 1, 3]) {
+              const options = { actorXValidationQueryCount, callerQueryCount, preMutationAssertionCount };
+              const actual = planXIdSlotBindBatchBudget(chunks, options);
+              assert.deepEqual(actual, previous(chunks, options));
+              assert.equal(actual.chunks.flat().length + actual.deferred, rows.length);
+              actual.chunks.forEach((chunk, i) => {
+                assert.notEqual(chunk, chunks[i]);
+                assert.ok(chunk.every((row, j) => row === chunks[i][j]));
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  const row = { event_id: "e", id: "slot" };
+  assert.throws(() => planXIdSlotBindBatchBudget([[row], []], {
+    actorXValidationQueryCount: 0, callerQueryCount: 0,
+  }), /Invalid empty X ID slot-bind chunk/);
+  assert.deepEqual(planXIdSlotBindBatchBudget([[row], []], {
+    actorXValidationQueryCount: 0, callerQueryCount: 50,
+  }), { chunks: [], deferred: 1 });
+});
+
+test("U05x-C slot-bind budget accounts for the exact 50-query boundary", () => {
+  // Four audit rows occupy one INSERT/assertion chunk; the fifth adds a
+  // second. Both event targets fit in a single queue UPSERT plus generation.
+  const rows = Array.from({ length: 5 }, (_, i) =>
+    Object.freeze({ event_id: i === 4 ? "e2" : "e1", id: "slot-" + i }));
+  const chunks = [Object.freeze(rows.slice(0, 4)), Object.freeze(rows.slice(4))];
+  for (const actorXValidationQueryCount of [0, 1]) {
+    for (const preMutationAssertionCount of [0, 1, 3]) {
+      const fixed = actorXValidationQueryCount + preMutationAssertionCount;
+      for (const [callerQueryCount, accepted, deferred] of [
+        [35 - fixed, 2, 0], [36 - fixed, 2, 0], [37 - fixed, 1, 1],
+        [39 - fixed, 1, 1], [40 - fixed, 1, 1], [41 - fixed, 0, 5],
+      ]) {
+        const actual = planXIdSlotBindBatchBudget(chunks, {
+          actorXValidationQueryCount, preMutationAssertionCount, callerQueryCount,
+        });
+        assert.deepEqual(actual, { chunks: chunks.slice(0, accepted), deferred });
+        assert.equal(actual.chunks.flat().length + deferred, rows.length);
+      }
+    }
+  }
+});
+
 test("U05x-C2c SA-090 shared candidate read retains CURRENT exact SQL, row cap, order and raw snapshot matching", () => {
   const sqlite = new DatabaseSync(":memory:");
   try {
