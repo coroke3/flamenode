@@ -454,6 +454,16 @@ test("MIG-0411: route identity conflicts cannot delete canonical HTML or close p
   const bell = {type:"render-page",kind:"video",id:"old-id"};
   const cases = [
     [direct, [receipt(canonical("video","new-id","/slug"))]],
+    // Even a matching kind/id does not authorize cleanup for a different
+    // canonical path. Reject inconsistent receipts before KV, DELETE or CAS.
+    [direct, [receipt(canonical("video","old-id","/other"))]],
+    [direct, [receipt(canonical("video","old-id","/slug?view=1"))]],
+    [direct, [receipt(canonical("video","old-id","/slug#fragment"))]],
+    [bell, [receipt(canonical("video","old-id","/other"))]],
+    [bell, [receipt(alias("/slug")),receipt(canonical("video","old-id","/other"))]],
+    [bell, [receipt(alias("/slug")),receipt(canonical("video","old-id","/slug?view=1"))]],
+    [{type:"render-page",kind:"event",id:"old-id"}, [receipt(canonical("event","old-id","/old-id"))]],
+    [{type:"render-page",kind:"user",id:"Old-ID"}, [receipt(canonical("user","old-id","/user/other"))]],
     [direct, [receipt(canonical("event","old-id","/event/old-id"))]],
     [direct, [receipt({type:"unknown"})]],
     [direct, [receipt({type:"canonical",kind:"video",id:"old-id"})]],
@@ -497,20 +507,21 @@ test("MIG-0411: route identity conflicts cannot delete canonical HTML or close p
     [direct,[receipt(null)],"slug","not_routed"],
     [direct,[receipt(canonical("video","old-id","/slug"))],"slug","not_public"],
     [bell,[receipt(alias("/slug")),receipt(canonical("video","old-id","/slug"))],"slug","not_public"],
+    [{type:"render-page",kind:"user",id:"Old-ID"},[receipt(canonical("user","old-id","/user/Old-ID"))],"user/old-id","not_public"],
     [bell,[receipt({type:"redirect",reason:"legacy",status:301,targetPath:"/new"})],"old-id","not_routed"],
   ]) {
     let reads=0,writes=0,kv=0,lookups=0;
     const deleted=[],callbacks=[];
     const env={
       DB:{prepare(sql){const stmt={bind:()=>stmt,first:async()=>{reads++;return sql.includes("public_page_renders")?
-        {request_version:2,rendered_version:1}:{id:"old-id",visibility_status:"private"};},
+        {request_version:2,rendered_version:1}:{id:"old-id",visibility_status:"private",approval_status:"rejected"};},
         run:async()=>{writes++;return {meta:{changes:1}};}};return stmt;}},
       R2_STORAGE:{async delete(key){deleted.push(key);}},
       VISIBILITY_KV:{async get(){kv++;return null;}},
     };
     const outcomes=await handlePageRenderQueue({messages:[{body,ack(){callbacks.push("ack");},retry(){callbacks.push("retry");}}]},
       env,async()=>routes[lookups++]);
-    assert.deepEqual(outcomes,[{action:"deleted",kind:"video",id:"old-id",key,reason}]);
+    assert.deepEqual(outcomes,[{action:"deleted",kind:body.kind,id:"old-id",key,reason}]);
     assert.deepEqual(callbacks,["ack"]);
     assert.deepEqual(deleted,[r2HtmlKey(key)]);
     assert.deepEqual([reads,writes,kv],reason==="not_routed"?[1,1,0]:[2,1,1]);

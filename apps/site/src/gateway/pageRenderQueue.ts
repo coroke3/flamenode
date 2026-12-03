@@ -297,11 +297,20 @@ export async function processPageRender(
     route = target;
   }
   const resolution = route.resolution;
-  if (resolution?.type === "canonical" &&
-      (resolution.kind !== kind || canonicalEntityId(kind, resolution.id) !== entityId)) {
-    // A stale gateway message or a reassigned key is not proof of an orphan.
-    // Keep the tracker pending; retry/recovery must not remove the new owner.
-    throw new Error("page render: canonical route identity mismatch");
+  if (resolution?.type === "canonical") {
+    if (resolution.kind !== kind || canonicalEntityId(kind, resolution.id) !== entityId) {
+      // A stale gateway message or a reassigned key is not proof of an orphan.
+      // Keep the tracker pending; retry/recovery must not remove the new owner.
+      throw new Error("page render: canonical route identity mismatch");
+    }
+    // A canonical entry must name the key that was actually looked up,
+    // including after a video alias hop. A different path is an inconsistent
+    // manifest receipt, not authority to delete HTML or close a tracker.
+    // Normalize user casing as the shard builder does, without extra reads.
+    if (/[?#]/.test(resolution.canonicalPath) ||
+        routeKeyFromPath(resolution.canonicalPath) !== key) {
+      throw new Error("page render: canonical route path mismatch");
+    }
   }
   if (!resolution || resolution.type !== "canonical") {
     // A valid absent or redirect entry is not served as HTML at this key.
