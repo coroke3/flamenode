@@ -1,0 +1,263 @@
+import { AdminVideosResponseSchema, type AdminVideosResponse } from "@flamenode/contracts";
+import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+
+/** Preserve the displayed row even if a persisted identifier cannot round-trip.
+ * Keep query-only audit IDs distinct from path-segment IDs: the audit reader
+ * trims its record filter, while the video readers use the exact path ID.
+ */
+export function adminVideoRowLinks(videoId: string, event: string, isReview: boolean): {
+  detail?: string;
+  content?: string;
+  members?: string;
+  audit?: string;
+} {
+  const links: { detail?: string; content?: string; members?: string; audit?: string } = {};
+  if (!videoId || /[\u0000-\u001f\u007f]/.test(videoId)) return links;
+  let encoded: string;
+  try { encoded = encodeURIComponent(videoId); }
+  catch { return links; }
+
+  if (videoId === videoId.trim()) {
+    links.audit = "/admin/audit?table=videos&record=" + encoded;
+  }
+  // Browser dot-segment normalization and React Router's decoded %2F
+  // handling can map a persisted ID to another route. Do not guess its ID.
+  if (videoId.length > 256 || videoId === "." || videoId === ".." || /%2f/i.test(videoId)) {
+    return links;
+  }
+  const path = "/admin/videos/" + encoded;
+  // CURRENT review queue contentHref enters the Personal SPA in normal
+  // privilege mode, independently of the review-event context. Keep the
+  // same exact router-safe ID and let the Personal host authorize the read.
+  if (isReview) links.content = "/dashboard/edit/" + encoded;
+  // MIG-0730's current staged member client has a narrower ID admission
+  // contract. Keep its links separate until the two owner lanes integrate.
+  if (videoId.length <= 64 && videoId === videoId.trim() && !/[\/\\]/.test(videoId)) {
+    links.members = path + "/members";
+  }
+  try {
+    links.detail = isReview && event ? path + "?event=" + encodeURIComponent(event) : path;
+  } catch {
+    // An unencodable review context must not silently become unscoped.
+  }
+  return links;
+}
+
+/** MIG-0729 U01: preserve CURRENT /admin/videos query keys and first-value semantics. */
+export type AdminVideoFilters = {
+  q: string;
+  status: string;
+  event: string;
+  page: number;
+};
+const FILTERS = new Set(["review", "public", "private", "closed", "pending", "voided"]);
+export const ADMIN_VIDEO_PAGE_SIZE = 50;
+
+export function parseAdminVideoFilters(search: string): AdminVideoFilters {
+  const params = new URLSearchParams(search);
+  const rawPage = params.get("page") ?? "1";
+  // Match apps/api/src/routes/adminRead/shared.ts#clampPage. CURRENT accepts
+  // numeric page representations such as "0003" and "3.8"; reject unsafe D1 offsets.
+  const raw = Number(rawPage);
+  const candidate = Math.floor(raw);
+  const offset = (candidate - 1) * ADMIN_VIDEO_PAGE_SIZE;
+  const valid = Number.isFinite(raw) && raw >= 1 &&
+    Number.isSafeInteger(candidate) && Number.isSafeInteger(offset) &&
+    offset >= 0;
+  const page = valid ? candidate : 1;
+  const rawStatus = params.get("status") ?? "";
+  return {
+    q: params.get("q") ?? "",
+    status: FILTERS.has(rawStatus) ? rawStatus : "",
+    event: params.get("event") ?? "",
+    page,
+  };
+}
+
+export function buildAdminVideoHref(
+  filters: Pick<AdminVideoFilters, "q" | "status" | "event">,
+  page?: number,
+): string {
+  const params = new URLSearchParams();
+  if (filters.q) params.set("q", filters.q);
+  if (filters.status) params.set("status", filters.status);
+  if (filters.event) params.set("event", filters.event);
+  if (page !== undefined) params.set("page", String(page));
+  const query = params.toString();
+  return query ? `/admin/videos?${query}` : "/admin/videos";
+}
+
+/** React Router GET form navigation: only q/status/event survive a filter change; page resets to 1. */
+export function adminVideoFilterHref(fields: Pick<FormData, "get">): string {
+  const value = (key: string) => String(fields.get(key) ?? "");
+  const status = value("status");
+  return buildAdminVideoHref({
+    q: value("q"),
+    status: FILTERS.has(status) ? status : "",
+    event: value("event"),
+  });
+}
+
+export function adminVideoTotalPages(paging: AdminVideosResponse["paging"]): number {
+  if (!Number.isSafeInteger(paging.total) || paging.total <= 0) return 1;
+  if (!Number.isSafeInteger(paging.pageSize) || paging.pageSize <= 0) return 1;
+  return Math.ceil(paging.total / paging.pageSize);
+}
+
+/** The read producer can explicitly report a failed/partial result at HTTP
+ * 200. Never present that as an authoritative empty result or as a usable
+ * page. For a healthy stale page number, offer a bounded recovery link
+ * instead of displaying an inverted range or making automatic extra GETs.
+ */
+export function adminVideoListRecovery(data: Pick<AdminVideosResponse, "degraded" | "paging">):
+  { kind: "degraded" } | { kind: "outOfRange"; lastPage: number } | null {
+  if (data.degraded) return { kind: "degraded" };
+  const lastPage = adminVideoTotalPages(data.paging);
+  return data.paging.page > lastPage ? { kind: "outOfRange", lastPage } : null;
+}
+
+/** Both pages of the private list must be direct receipts from the requested
+ * endpoint. The shared getJson adapter still owns direct HTTP/error mapping.
+ * Do not follow a redirect, decode its body, or start an already-aborted read.
+ */
+function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
+  return async (path, init) => {
+    if (init?.signal?.aborted) throw new Error("Aborted admin video list read");
+    const response = await fetchFn(path, { ...init, redirect: "manual" });
+    if (response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || response.status === 0 ||
+        (response.status >= 300 && response.status < 400)) {
+      throw new Error("Unexpected admin video list redirect or opaque receipt");
+    }
+    return response;
+  };
+}
+
+/** Validates the complete DTO instead of trusting arbitrary JSON from a privileged read. */
+export async function loadAdminVideos(
+  fetchFn: OpsFetch,
+  search: string,
+  signal?: AbortSignal,
+): Promise<OpsResult<AdminVideosResponse>> {
+  const filters = parseAdminVideoFilters(search);
+  const href = buildAdminVideoHref(filters, filters.page);
+  const readFetch = adminVideoListFetch(fetchFn);
+  const result = await getJson<unknown>(
+    readFetch,
+    `/api/admin-read/videos${href.slice("/admin/videos".length)}`,
+    signal,
+  );
+  if (result.status !== "ok") return result;
+  const parsed = AdminVideosResponseSchema.safeParse(result.data);
+  if (!parsed.success) return { status: "unavailable" };
+  const data = parsed.data;
+  // Privileged lists must belong to the exact search scope. The event offset
+  // changes only option rows, NEVER the private video result or its paging.
+  // Match adminRead/videos.ts GROUPS and STATUSES: a response echo alone
+  // cannot establish that each row belongs to the requested status group.
+  // Unfiltered legacy status values and optional review metadata stay valid.
+  const expectedRowStatus = filters.status === "review" ? "pending"
+    : filters.status === "closed" ? "voided" : filters.status;
+  const isReview = filters.status === "review" || filters.status === "pending";
+  const validScope = (value: AdminVideosResponse): boolean =>
+    value.q === filters.q && value.status === filters.status &&
+    value.event === filters.event && value.paging.page === filters.page &&
+    value.paging.pageSize === ADMIN_VIDEO_PAGE_SIZE &&
+    Number.isSafeInteger(value.paging.total) && value.paging.total >= 0 &&
+    value.videos.length <= ADMIN_VIDEO_PAGE_SIZE &&
+    // COUNT and LIMIT/OFFSET are from the same Hono page statement.
+    // A late or out-of-range page cannot contain more than its remaining rows.
+    value.videos.length <= Math.max(0, value.paging.total -
+      (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE) &&
+    // The current producer always sends event-option paging metadata and
+    // reads total and LIMIT/OFFSET rows in a single SQL statement. A healthy
+    // current receipt must include the complete requested page. Keep the
+    // intentionally permissive legacy and degraded receipt compatibility.
+    (value.eventOptionsPaging === undefined || value.degraded ||
+      value.videos.length === Math.min(ADMIN_VIDEO_PAGE_SIZE, Math.max(0,
+        value.paging.total - (filters.page - 1) * ADMIN_VIDEO_PAGE_SIZE))) &&
+    // Current Hono receipts always include per-row review summaries for
+    // review/pending and never for other filters. Legacy receipts without
+    // eventOptionsPaging may still have missing summary metadata. Degraded
+    // receipts are handled by the existing explicit recovery screen.
+    (value.eventOptionsPaging === undefined || value.degraded ||
+      (value.reviewSummaries === (isReview ? "included" : "not_requested") &&
+        value.videos.every(video => (video.review !== undefined) === isReview))) &&
+    new Set(value.videos.map(video => video.id)).size === value.videos.length &&
+    value.videos.every(video =>
+      (!expectedRowStatus || video.status === expectedRowStatus) &&
+      (video.review === undefined ||
+        (Number.isSafeInteger(video.review.required_unanswered_count) &&
+          video.review.required_unanswered_count >= 0)));
+  const firstPaging = data.eventOptionsPaging;
+  if (!validScope(data) || data.events.length > 100 ||
+      new Set(data.events.map(event => event.id)).size !== data.events.length ||
+      (firstPaging && (firstPaging.offset !== 0 ||
+        (firstPaging.hasMore && (data.degraded || data.events.length !== 100))))) {
+    return { status: "unavailable" };
+  }
+
+  // FIX-507 (PR #509): offset applies only to event options. The current
+  // server echoes offset and whether another supported page exists. Keep the
+  // bounded count fallback for legacy receipts without paging metadata.
+  // At most two calls; exactly 100 options with hasMore=false need only one.
+  if (!data.degraded && (firstPaging?.hasMore ?? (data.events.length === 100))) {
+    const next = await getJson<unknown>(
+      readFetch,
+      `/api/admin-read/videos${href.slice("/admin/videos".length) || "?"}${href.includes("?") ? "&" : ""}offset=100`,
+      signal,
+    );
+    if (next.status !== "ok") return next;
+    const second = AdminVideosResponseSchema.safeParse(next.data);
+    if (!second.success) return { status: "unavailable" };
+    const secondPaging = second.data.eventOptionsPaging;
+    if (!validScope(second.data) || second.data.degraded ||
+        (firstPaging !== undefined && (secondPaging === undefined || second.data.events.length === 0)) ||
+        (secondPaging && (secondPaging.offset !== 100 || secondPaging.hasMore)) ||
+        second.data.events.length > 100 ||
+        JSON.stringify(second.data.videos) !== JSON.stringify(data.videos) ||
+        JSON.stringify(second.data.paging) !== JSON.stringify(data.paging) ||
+        second.data.reviewSummaries !== data.reviewSummaries) {
+      return { status: "unavailable" };
+    }
+    const events = [...data.events, ...second.data.events];
+    if (new Set(events.map(e => e.id)).size !== events.length) {
+      return { status: "unavailable" };
+    }
+    return { status: "ok", data: { ...data, events } };
+  }
+
+  return { status: "ok", data };
+}
+
+/** CURRENT Pagination: current +/- 2, first/last page and compact ellipses. */
+export function adminVideoPageNumbers(current: number, total: number): (number | "…")[] {
+  const pages: (number | "…")[] = [];
+  const start = Math.max(1, current - 2);
+  const end = Math.min(total, current + 2);
+  if (start > 1) {
+    pages.push(1);
+    if (start > 2) pages.push("…");
+  }
+  for (let page = start; page <= end; page++) pages.push(page);
+  if (end < total) {
+    if (end < total - 1) pages.push("…");
+    pages.push(total);
+  }
+  return pages;
+}
+
+/**
+ * CURRENT src/lib/utils/format.ts#formatRelative parity: 0 and future Unix
+ * seconds are valid timestamps. Caller supplies the same rendering clock.
+ */
+export function adminVideoRelativeLabel(unixSec: number, nowUnixSec = Date.now() / 1000): string {
+  if (!Number.isFinite(unixSec)) return "";
+  const diff = nowUnixSec - unixSec;
+  if (diff < 60) return "今";
+  if (diff < 3600) return `${Math.floor(diff / 60)}分前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}時間前`;
+  if (diff < 2592000) return `${Math.floor(diff / 86400)}日前`;
+  if (diff < 31536000) return `${Math.floor(diff / 2592000)}か月前`;
+  return `${Math.floor(diff / 31536000)}年前`;
+}
