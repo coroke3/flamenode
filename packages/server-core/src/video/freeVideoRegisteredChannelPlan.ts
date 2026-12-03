@@ -13,7 +13,7 @@ import type { UnslottedVideoAtomicPlan } from "./unslottedEventPlans.ts";
  * eventual authenticated Hono route must append this plan to the SAME
  * audited D1 transaction as the video and user DM, and only wake after commit.
  */
-export async function buildFreeVideoRegisteredChannelPlan(
+export function prepareFreeVideoRegisteredChannelPlan(
   db: ServerCoreDb,
   args: {
     videoId: string;
@@ -25,7 +25,7 @@ export async function buildFreeVideoRegisteredChannelPlan(
     threadName: string;
     now: number;
   },
-): Promise<UnslottedVideoAtomicPlan> {
+): () => UnslottedVideoAtomicPlan {
   const { videoId, actorUserId, eventId, payload, threadName, now } = args;
   const invalid = () => new Error("free_video_registered_channel_invalid");
   if (!videoId?.trim() || !actorUserId?.trim() ||
@@ -101,39 +101,50 @@ export async function buildFreeVideoRegisteredChannelPlan(
        "avatar_url", "applied_tags"].some((key) => Object.hasOwn(serialized, key))) {
     throw invalid();
   }
-  // CURRENT force=true allows a NULL recipient and ignores DM preferences.
-  // Resolve the existing user *inside the eventual audited INSERT*, not in a
-  // standalone D1 read. This saves one scarce S3 pre-batch SELECT and is
-  // race-safe if an actor disappears between plan creation and the write.
-  const recipientAtWrite = sql<string | null>`(
-    SELECT ${users.id} FROM ${users} WHERE ${users.id} = ${actorUserId} LIMIT 1
-  )`;
-  const row: Omit<typeof notificationOutbox.$inferSelect, "recipient_user_id"> & {
-    recipient_user_id: SQL;
-  } = {
-    id: generateId(),
-    recipient_user_id: recipientAtWrite,
-    type: "discord_webhook",
-    payload_json: payloadJson,
-    delivery_route: "channel",
-    correlation_id: null,
-    status: "pending",
-    attempt_count: 0,
-    processing_started_at: null,
-    lease_token: null,
-    lease_expires_at: null,
-    next_attempt_at: null,
-    last_error: null,
-    processed_at: null,
-    event_id: eventId,
-    dedupe_key: `channel_video_registered:${videoId}`,
-    created_at: now,
+  // The exact serialized payload is captured before any asynchronous caller work.
+  // Defer statement preparation/ID allocation until the original plan position.
+  return () => {
+    // CURRENT force=true allows a NULL recipient and ignores DM preferences.
+    // Resolve the existing user *inside the eventual audited INSERT*, not in a
+    // standalone D1 read. This saves one scarce S3 pre-batch SELECT and is
+    // race-safe if an actor disappears between plan creation and the write.
+    const recipientAtWrite = sql<string | null>`(
+      SELECT ${users.id} FROM ${users} WHERE ${users.id} = ${actorUserId} LIMIT 1
+    )`;
+    const row: Omit<typeof notificationOutbox.$inferSelect, "recipient_user_id"> & {
+      recipient_user_id: SQL;
+    } = {
+      id: generateId(),
+      recipient_user_id: recipientAtWrite,
+      type: "discord_webhook",
+      payload_json: payloadJson,
+      delivery_route: "channel",
+      correlation_id: null,
+      status: "pending",
+      attempt_count: 0,
+      processing_started_at: null,
+      lease_token: null,
+      lease_expires_at: null,
+      next_attempt_at: null,
+      last_error: null,
+      processed_at: null,
+      event_id: eventId,
+      dedupe_key: `channel_video_registered:${videoId}`,
+      created_at: now,
+    };
+    // The active partial UNIQUE index serializes duplicate ops notifications;
+    // CURRENT force=true skips dedupe pre-read and uses ON CONFLICT DO NOTHING.
+    return {
+      statements: [db.insert(notificationOutbox).values(row).onConflictDoNothing()],
+      expectedChanges: [null],
+      audits: [],
+    };
   };
-  // The active partial UNIQUE index serializes duplicate ops notifications;
-  // CURRENT force=true skips dedupe pre-read and uses ON CONFLICT DO NOTHING.
-  return {
-    statements: [db.insert(notificationOutbox).values(row).onConflictDoNothing()],
-    expectedChanges: [null],
-    audits: [],
-  };
+}
+
+export async function buildFreeVideoRegisteredChannelPlan(
+  db: ServerCoreDb,
+  args: Parameters<typeof prepareFreeVideoRegisteredChannelPlan>[1],
+): Promise<UnslottedVideoAtomicPlan> {
+  return prepareFreeVideoRegisteredChannelPlan(db, args)();
 }
