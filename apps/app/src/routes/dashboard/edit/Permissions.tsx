@@ -367,8 +367,13 @@ export function PermissionsReadView({
                 ) : null}
                 {refreshFailed ? (
                   <p role="alert">
-                    最新の編集権限を取得できませんでした。安全のため変更操作を停止しました。ページを再読み込みして確認してください。
+                    最新の編集権限を取得できませんでした。安全のため変更操作を停止しました。最新の一覧を再取得するか、ページを再読み込みして確認してください。
                   </p>
+                ) : null}
+                {refreshFailed && !refreshing && managerHost ? (
+                  <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={managerHost.onRefresh}>
+                    再取得
+                  </button>
                 ) : null}
                 <h2>共同編集者</h2>
                 <ul>

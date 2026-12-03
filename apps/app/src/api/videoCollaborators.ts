@@ -50,7 +50,13 @@ export function validEditPermissionsReceipt(
   if (data.video.collaboration_type !== "collab" && data.subjects.length === 0 && !data.truncated) return false;
   const seen = new Set<string>();
   for (const subject of data.subjects) {
-    if (!subject.x_user_id || seen.has(subject.x_user_id) ||
+    // CURRENT/Hono aggregate the output of normalizeXId, not raw input.
+    // Prefixing @ tests whether this value could be a producer output,
+    // while preserving legacy leading whitespace exposed by removing @.
+    // Do not require a canonical writable handle at this read boundary.
+    if (!subject.x_user_id || normalizeXId("@" + subject.x_user_id) !== subject.x_user_id ||
+        seen.has(subject.x_user_id) || subject.user_id !== null ||
+        (subject.can_notify && !subject.has_discord_link) ||
         (subject.can_edit !== 0 && subject.can_edit !== 1) ||
         (subject.is_public_member !== 0 && subject.is_public_member !== 1) ||
         (subject.can_edit !== 1 && subject.is_public_member !== 1)) return false;
@@ -134,7 +140,7 @@ export async function getEditPermissions({
  * claim route parity until MIG-0650 supplies the canonical Hono contracts.
  * CURRENT: upsertVideoCollaborator / applyVideoCollaboratorPermissionsBatch.
  */
-import { parseCanonicalXId } from "@flamenode/domain/xid";
+import { normalizeXId, parseCanonicalXId } from "@flamenode/domain/xid";
 import { send, type WriteResult } from "./write.js";
 
 export type CollaboratorPrivilegeMode = "normal" | "admin" | "event";

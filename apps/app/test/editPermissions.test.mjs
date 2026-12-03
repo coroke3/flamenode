@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { dom, flush, ok } from "./helpers.mjs";
 
-const { getEditPermissions, encodeCollaboratorVideoId } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
+const { getEditPermissions, encodeCollaboratorVideoId, validEditPermissionsReceipt } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
 const { Permissions, permissionsReadScopeKey, createPermissionDocumentRetirement, permissionDocumentRetirementFor } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
 const { getVideoPermissionNotificationUrlEnv } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
@@ -976,16 +976,19 @@ test("MIG-0715 U03b post-write refresh keeps the read view visible without LOADI
 
 test("MIG-0715 U03b failed post-write refresh keeps only a read-only stale inventory", async () => {
   const previousFetch = globalThis.fetch;
-  let loads = 0;
-  const load = async () => {
+  let loads = 0, writes = 0, resolveRetry;
+  const requests = [];
+  const load = async ({videoId, privilegeModes, signal}) => {
+    requests.push({videoId,privilegeModes,signal});
     loads += 1;
-    return loads === 1 ? ok(permissionReceipt("A", "stale")) : { status: "unavailable" };
+    if (loads === 1) return ok(permissionReceipt("A", "stale"));
+    if (loads <= 3) return { status: "unavailable" };
+    return new Promise(resolve => { resolveRetry = resolve; });
   };
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    ok: true,
-    videoId: "A",
-    message: "解除しました。",
-  }), { status: 200 });
+  globalThis.fetch = async () => {
+    writes++;
+    return new Response(JSON.stringify({ ok: true, videoId: "A", message: "解除しました。" }), { status: 200 });
+  };
   const m = await mountPermissions("/dashboard/edit/A/permissions", load, undefined, managerHostForTest);
   try {
     assert.ok(m.container.querySelector("#video-collab-perms"));
@@ -996,7 +999,31 @@ test("MIG-0715 U03b failed post-write refresh keeps only a read-only stale inven
     assert.match(m.container.textContent, /最新の編集権限を取得できませんでした/);
     assert.match(m.container.textContent, /private-stale/);
     assert.doesNotMatch(m.container.textContent, /読み込み中/);
+    const onlyRetry = () => {
+      assert.deepEqual([...m.container.querySelectorAll("button")].map(b => b.textContent.trim()), ["再取得"]);
+      assert.equal(m.container.querySelectorAll("input,form").length, 0);
+      assert.equal(m.container.querySelector("#video-collab-perms"), null);
+    };
+    onlyRetry();
+    await press(m.container, "再取得");
+    assert.equal(loads, 3);
+    assert.equal(writes, 1);
+    assert.match(m.container.textContent, /private-stale/);
+    onlyRetry();
+    await press(m.container, "再取得");
+    assert.equal(loads, 4);
+    assert.equal(writes, 1);
+    assert.match(m.container.textContent, /最新の一覧を確認しています/);
     assert.equal(m.container.querySelectorAll("button,input,form").length, 0);
+    assert.equal(m.container.querySelector("#video-collab-perms"), null);
+    await act(async () => resolveRetry(ok(permissionReceipt("A", "fresh"))));
+    await flush();
+    assert.match(m.container.textContent, /private-fresh/);
+    assert.doesNotMatch(m.container.textContent, /private-stale/);
+    assert.ok(m.container.querySelector("#video-collab-perms"));
+    assert.equal(loads, 4);
+    assert.equal(writes, 1);
+    assert.deepEqual(requests.map(({videoId,privilegeModes})=>[videoId,privilegeModes]),Array(4).fill(["A",[]]));
   } finally {
     await m.unmount();
     globalThis.fetch = previousFetch;
@@ -1391,6 +1418,8 @@ test("MIG-0715 U01: GET enforces producer list bounds and subject identity invar
     { ...base, subjects: many(100), publicMembers: Array(100).fill(member), truncated: true },
     { ...base, publicMembers: [member, member, { ...member, x_user_id: null }, { ...member, can_edit: 7 }] },
     { ...base, subjects: [{ ...subject, x_user_id: "legacy/handle" }, { ...subject, x_user_id: " foo" }] },
+    { ...base, subjects: [{ ...subject, x_user_id: " @foo", has_discord_link: true, can_notify: true }] },
+    { ...base, subjects: [{ ...subject, has_discord_link: true, can_notify: false }] },
     { ...base, subjects: [{ ...subject, can_edit: 0, is_public_member: 1 }] },
     solo, { ...solo, subjects: [], truncated: true },
   ];
@@ -1400,6 +1429,12 @@ test("MIG-0715 U01: GET enforces producer list bounds and subject identity invar
     { ...base, subjects: [subject, subject] },
     { ...base, subjects: [subject, { ...subject, display_name: "other", can_edit: 0, is_public_member: 1 }] },
     { ...base, subjects: [{ ...subject, x_user_id: "" }] },
+    { ...base, subjects: [{ ...subject, x_user_id: "CoAuthor" }] },
+    { ...base, subjects: [subject, { ...subject, x_user_id: "@coauthor" }] },
+    { ...base, subjects: [{ ...subject, x_user_id: "coauthor " }] },
+    { ...base, subjects: [{ ...subject, x_user_id: " " }] },
+    { ...base, subjects: [{ ...subject, can_notify: true, has_discord_link: false }] },
+    { ...base, subjects: [{ ...subject, user_id: "unexpected-auth-user" }] },
     { ...base, subjects: [{ ...subject, can_edit: 2 }] },
     { ...base, subjects: [{ ...subject, can_edit: -1 }] },
     { ...base, subjects: [{ ...subject, is_public_member: 2 }] },
@@ -1431,6 +1466,28 @@ test("MIG-0715 U01: GET enforces producer list bounds and subject identity invar
   }
 });
 
+
+test("MIG-0715 U01: subject projection preserves legacy producer values without accepting impossible receipts", () => {
+  const base = permissionReceipt("A", "projection");
+  const subject = base.subjects[0];
+  const values = [
+    ["coauthor",true],["x_1",true],["legacy/handle",true],["日本語",true],
+    [" foo",true],[" @foo",true],["a b",true],["é",true],["a\u0000b",true],
+    ["",false],[" ",false],["COAUTHOR",false],["@coauthor",false],["@@coauthor",false],
+    ["coauthor ",false],[" coauthor\t",false],["É",false],["A b",false],
+  ];
+  for (const [x_user_id,valid] of values) for (const has_discord_link of [false,true]) {
+    for (const can_notify of [false,true]) for (const user_id of [null,"unexpected-auth-user"]) {
+      for (const truncated of [false,true]) {
+        const data={...base,truncated,subjects:[{...subject,x_user_id,has_discord_link,can_notify,user_id}]};
+        const expected=valid && user_id===null && (!can_notify||has_discord_link);
+        assert.equal(validEditPermissionsReceipt(data,"A",[]),expected);
+        assert.equal(data.subjects[0].x_user_id,x_user_id);
+      }
+    }
+  }
+});
+
 test("MIG-0715 U03b: contradictory list refresh evicts old permission data and recovers only by GET", async () => {
   const previousFetch = globalThis.fetch;
   let loads = 0, writes = 0;
@@ -1443,10 +1500,12 @@ test("MIG-0715 U03b: contradictory list refresh evicts old permission data and r
       x_user_id: "member" + i, display_name: "Member", role: null, can_edit: 0,
     })) },
     { ...before, showCollabSection: false },
+    { ...before, subjects: [row, { ...row, x_user_id: "COAUTHOR" }] },
+    { ...before, subjects: [{ ...row, can_notify: true, has_discord_link: false }] },
   ];
   const load = async () => {
     loads++;
-    return ok(loads === 1 ? before : loads <= 4 ? broken[loads - 2] : fresh);
+    return ok(loads === 1 ? before : loads <= broken.length + 1 ? broken[loads - 2] : fresh);
   };
   globalThis.fetch = async () => {
     writes++;
@@ -1466,7 +1525,7 @@ test("MIG-0715 U03b: contradictory list refresh evicts old permission data and r
       assert.deepEqual([...m.container.querySelectorAll("button")].map(b => b.textContent.trim()), ["再取得"]);
       await press(m.container, "再取得");
     }
-    assert.equal(loads, 5);
+    assert.equal(loads, broken.length + 2);
     assert.equal(writes, 1);
     assert.match(m.container.textContent, /private-recovered/);
     assert.ok(m.container.querySelector("#video-collab-perms"));
