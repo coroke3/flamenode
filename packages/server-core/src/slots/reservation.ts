@@ -24,7 +24,7 @@ import {
   resolveReservationXIdentityFromPending,
   SLOT_RESERVATION_X_REQUEST_TYPES,
 } from "@flamenode/domain/slots/reservationIdentity";
-import { normalizeSlotReservationLimit, slotReservationLimitMessage } from "@flamenode/domain/slots/reservationLimit";
+import { MAX_SLOT_RESERVATIONS_PER_XID, normalizeSlotReservationLimit, slotReservationLimitMessage } from "@flamenode/domain/slots/reservationLimit";
 import {
   canActAsSlotActor,
   resolveSlotGroupIdentity,
@@ -677,18 +677,27 @@ async function loadOrderedNeighborFallback(
 }
 
 function logicalCountSubquerySql(eventIdExpr: string, xIdExpr: string): string {
-  return `(SELECT COUNT(DISTINCT CASE
-    WHEN m.reservation_group_id IS NOT NULL AND TRIM(m.reservation_group_id) <> '' THEN 'group:' || TRIM(m.reservation_group_id)
-    ELSE 'slot:' || m.id
-  END) FROM (
-    SELECT id, reservation_group_id FROM slots
-    WHERE event_id = ${eventIdExpr} AND reserved_x_id_snapshot = ${xIdExpr} AND status IN ('reserved', 'submitted')
-    UNION ALL
-    SELECT id, reservation_group_id FROM slots
-    WHERE event_id = ${eventIdExpr} AND reserved_x_id_snapshot IS NOT NULL AND reserved_x_id_snapshot <> ${xIdExpr}
-      AND lower(trim(ltrim(trim(reserved_x_id_snapshot), '@'))) = ${xIdExpr}
-      AND status IN ('reserved', 'submitted')
-  ) m)`;
+  // The snapshot consumer only compares this count against the normalized
+  // cap, which never exceeds MAX_SLOT_RESERVATIONS_PER_XID. Bound distinct
+  // key accumulation rather than collecting every over-limit logical group.
+  // DISTINCT can include one NULL legacy key; reserve one extra entry and
+  // count non-NULL keys, retaining COUNT(DISTINCT)'s exact NULL semantics.
+  // This is a saturating decision receipt, not an exact total or a bound
+  // on source-row visits. The fallback/reconciliation reader stays exact.
+  return `(SELECT MIN(${MAX_SLOT_RESERVATIONS_PER_XID}, COUNT(reservation_key)) FROM (
+    SELECT DISTINCT CASE
+      WHEN m.reservation_group_id IS NOT NULL AND TRIM(m.reservation_group_id) <> '' THEN 'group:' || TRIM(m.reservation_group_id)
+      ELSE 'slot:' || m.id
+    END AS reservation_key FROM (
+      SELECT id, reservation_group_id FROM slots
+      WHERE event_id = ${eventIdExpr} AND reserved_x_id_snapshot = ${xIdExpr} AND status IN ('reserved', 'submitted')
+      UNION ALL
+      SELECT id, reservation_group_id FROM slots
+      WHERE event_id = ${eventIdExpr} AND reserved_x_id_snapshot IS NOT NULL AND reserved_x_id_snapshot <> ${xIdExpr}
+        AND lower(trim(ltrim(trim(reserved_x_id_snapshot), '@'))) = ${xIdExpr}
+        AND status IN ('reserved', 'submitted')
+    ) m LIMIT ${MAX_SLOT_RESERVATIONS_PER_XID + 1}
+  ))`;
 }
 
 // normalizeXId trims ECMAScript whitespace, removes leading @, then

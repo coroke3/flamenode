@@ -1591,6 +1591,90 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0657 U03: bounded snapshot counts preserve CURRENT at the maximum reservation limit", async () => {
+    const { MAX_SLOT_RESERVATIONS_PER_XID: cap } = await import("@flamenode/domain/slots/reservationLimit");
+    assert.equal(cap, 100);
+    for (const [user, key, field] of [
+      ["u_owner", "x_owner", "active_x_count"],
+      ["u_pend", "x_cap_pending", "pending_x_count"],
+    ]) {
+      for (const total of [cap - 1, cap, cap + 1]) {
+        const a = world();
+        const b = world();
+        try {
+          for (const w of [a,b]) {
+            w.sqlite.prepare("UPDATE events SET max_slot_reservation_groups_per_xid=? WHERE id='ev_limit'").run(cap);
+            if (user === "u_pend") {
+              w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id=? WHERE id='xreq_pend_1'").run(key);
+            }
+            // Count logical groups, not physical rows, including exact and
+            // legacy snapshots of the same group.
+            for (let i=0;i<total;i++) {
+              insert(w.sqlite,"slots",{
+                id:"cap-"+i,event_id:"ev_limit",reserved_by_user_id:user,
+                x_user_id:user==="u_owner"?key:null,
+                reserved_x_id_snapshot:i%2===0?key:" @"+key.toUpperCase()+" ",
+                display_name:"Historical",start_time:NOW_SEC+20000+i*600,
+                sort_order:i,reservation_group_id:"cap-group-"+i,
+                status:"reserved",updated_at:100,version:1,
+              });
+            }
+            insert(w.sqlite,"slots",{
+              id:"cap-duplicate",event_id:"ev_limit",reserved_by_user_id:user,
+              x_user_id:user==="u_owner"?key:null,reserved_x_id_snapshot:"@"+key.toUpperCase(),
+              display_name:"Historical",start_time:NOW_SEC+100000,sort_order:total,
+              reservation_group_id:" cap-group-0 ",status:"reserved",updated_at:100,version:1,
+            });
+          }
+          let snapshots=0;
+          const prepare=b.d1.prepare.bind(b.d1);
+          b.d1.prepare=query=>{
+            const stmt=prepare(query);
+            if (!query.includes("AS active_x_count")) return stmt;
+            const bind=stmt.bind.bind(stmt);
+            stmt.bind=(...params)=>{
+              assert.equal(params.length,(query.match(/\?/g)??[]).length);
+              const bound=bind(...params);
+              const first=bound.first.bind(bound);
+              bound.first=async()=>{
+                const row=await first();
+                snapshots++;
+                assert.equal(row.invalid_snapshot,0);
+                assert.equal(row[field],Math.min(total,cap),"bounded decision receipt");
+                if (field==="pending_x_count") assert.equal(row.single_pending_count_key,key);
+                return row;
+              };
+              return bound;
+            };
+            return stmt;
+          };
+          const token="s3-cap-saturated-"+user+"-"+total;
+          insert(b.sqlite,"session",{sessionToken:token,userId:user,expires:NOW_SEC*1000+60000});
+          const args={eventId:"ev_limit",slot_id:"lim_2",display_name:"Saturated cap",consecutive_count:1};
+          let expected;
+          const thawA=freeze();
+          try { expected=await runCurrent(a,user,"reserve",args); }
+          finally { thawA(); }
+          const beforeReads=b.d1.stats.reads,beforeBatches=b.d1.stats.batches;
+          const thawB=freeze();
+          try {
+            const res=await app.request(SITE+"/api/events/ev_limit/slots/lim_2/reserve",{
+              method:"POST",headers:{Origin:SITE,cookie:"__Secure-authjs.session-token="+token,"content-type":"application/json"},
+              body:JSON.stringify({display_name:args.display_name,consecutive_count:1}),
+            },{DB:b.d1,NEXT_PUBLIC_SITE_URL:SITE});
+            assert.equal(res.status,total<cap?200:409);
+            assert.equal(res.headers.get("cache-control"),"private, no-store");
+            assert.deepEqual(await res.json(),expected.result);
+            assert.deepEqual(state(b),state(a),"CURRENT slot/audit/outbox/queue parity");
+            assert.equal(snapshots,1);
+            assert.equal(b.d1.stats.reads-beforeReads,3);
+            assert.equal(b.d1.stats.batches-beforeBatches,total<cap?1:0);
+          } finally { thawB(); }
+        } finally { a.sqlite.close();b.sqlite.close(); }
+      }
+    }
+  });
+
   test("MIG-0657 U03: fallback count consumes exactly one numeric SQL aggregate row", async () => {
     const { loadLogicalReservationCountForXId, decodeLogicalReservationCountRows } =
       await import("../../../packages/server-core/src/slots/reservationLimitGuard.ts");
