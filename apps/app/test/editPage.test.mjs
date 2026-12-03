@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { act } from "react";
 import { dom, user } from "./helpers.mjs";
-import { createVideoEditApi, validEditPickerOptions, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
+import { createVideoEditApi, validEditCustomAnswers, validEditPickerOptions, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
 import { Edit, readEditSnapshot, buildEditFormInput } from "../.test-dist/apps/app/src/routes/dashboard/edit/Edit.js";
 
 const { flushSync } = await import("react-dom");
@@ -1474,4 +1474,83 @@ test("MIG-0717 U01b: malformed creator pickers suppress private shell and fresh 
   assert.equal(container.querySelector("h1").textContent,"PRIVATE_EDIT_TITLE");
   assert.equal(container.querySelector("form"),null);
   assert.deepEqual(requests.filter(isOptions).map(offsetOf),[0,1]);
+});
+
+test("MIG-0717 U01b: custom answer receipts enforce per-page bounds and CURRENT normalization without repairing keys", async()=>{
+  const keys=["e:q","constructor","toString","__proto__","e:legacy:key",""];
+  const values=[["a",true],["日本語",true],["a b",true],["",false],[" ",false],[" a",false],["a\u3000",false],
+    [[],true],[["a","a","b"],true],[["日本語","a b"],true],[["a",""],false],[[" a"],false],[["a","b "],false]];
+  for(const key of keys)for(const [value,valid] of values){
+    const data=Object.fromEntries([[key,value]]);
+    assert.equal(validEditCustomAnswers(data,true),valid);
+    assert.equal(validEditCustomAnswers(data),valid);
+    for(const badPage of [0,1]){
+      const calls=[];
+      const first=options({truncated:true,nextOffset:1,eventOptions:[eventOption("first")]});
+      const terminal=options({eventOptions:[eventOption("last")]});
+      const api=createVideoEditApi(async(path)=>{
+        const offset=offsetOf(path);calls.push(offset);
+        return json({...offset===0?first:terminal,customAnswers:offset===badPage?data:{}});
+      });
+      const result=await api.getFormOptions("video-1","normal",READ_SCOPE,new AbortController().signal,NO_ATTACHMENTS);
+      assert.equal(result.status,valid?"ok":"unavailable");
+      assert.deepEqual(calls,valid||badPage===1?[0,1]:[0]);
+      if(valid)assert.deepEqual(result.data.customAnswers,data);
+    }
+  }
+  for(const count of [0,1,99,100,101]){
+    for(const badPage of [0,1]){
+      const answers=Object.fromEntries(Array.from({length:count},(_,i)=>["e:q"+i,"answer"]));
+      const other=Object.fromEntries(Array.from({length:100},(_,i)=>["other:q"+i,"other"]));
+      const calls=[];
+      const api=createVideoEditApi(async(path)=>{
+        const offset=offsetOf(path);calls.push(offset);
+        return json(options({customAnswers:offset===badPage?answers:other,
+          ...(offset===0?{truncated:true,nextOffset:1}:{} )}));
+      });
+      const r=await api.getFormOptions("video-1","normal",READ_SCOPE,new AbortController().signal,NO_ATTACHMENTS);
+      assert.equal(r.status,count<=100?"ok":"unavailable");
+      assert.deepEqual(calls,count<=100||badPage===1?[0,1]:[0]);
+      if(count<=100){
+        assert.equal(Object.keys(r.data.customAnswers).length,count+100);
+        assert.equal(validEditCustomAnswers(r.data.customAnswers),true);
+      }
+    }
+  }
+});
+
+test("MIG-0717 U02c: joined and projected edit receipts preserve normalized custom answers only",async()=>{
+  for(const [data,valid] of [[{},true],[{"e:q":[]},true],[{"e:q":["a","a"]},true],
+      [Object.fromEntries(Array.from({length:200},(_,i)=>["e:q"+i,"answer"])),true],
+      [{"e:q":""},false],[{"e:q":[" a"]},false],[{"e:q":null},false],[{"e:q":false},false],
+      [null,false],[[],false]]){
+    const page=editPage(),opts=options({customAnswers:data});
+    const api={getPage:async()=>({status:"ok",data:page}),getFormOptions:async()=>({status:"ok",data:opts})};
+    const result=await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal});
+    assert.equal(result.status,valid?"ok":"unavailable");
+    const projected=buildEditFormInput({kind:"editable",page,options:opts},"https://public.example.invalid");
+    if(valid)assert.deepEqual(projected.initial.custom_answers,data);
+    else assert.equal(projected,null);
+  }
+});
+test("MIG-0717 U01b: invalid answer page suppresses the private shell and fresh read recovers",async(t)=>{
+  const calls=[];
+  const make=valid=>createVideoEditApi(async(path)=>{
+    calls.push(path);
+    if(!isOptions(path))return json(editPage({video:{...editPage().video,title:"PRIVATE_EDIT_TITLE"}}));
+    const offset=offsetOf(path);
+    return json(offset===0?options({truncated:true,nextOffset:1,eventOptions:[eventOption("first")]}):
+      options({customAnswers:{"legacy:key":valid?["a","a"]:[" a"]}}));
+  });
+  const {container,render}=await mountEdit(t,make(false));
+  assert.match(container.textContent,/画面の表示中に問題が発生しました/);
+  assert.doesNotMatch(container.textContent,/PRIVATE_EDIT_TITLE/);
+  assert.equal(overview(container),null);
+  assert.equal(container.querySelector("form"),null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
+  calls.length=0;
+  await render({api:make(true)});
+  assert.equal(container.querySelector("h1").textContent,"PRIVATE_EDIT_TITLE");
+  assert.equal(container.querySelector("form"),null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
 });

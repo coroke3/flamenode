@@ -84,6 +84,20 @@ async function read<T>(
   }
 }
 
+// CURRENT and Hono's customAnswersOf trim text and remove blank entries.
+// Preserve empty arrays, repeated selections, raw output keys (including
+// legacy collisions) and selection order; no inference of question membership.
+// The producer's 100-row limit is per response, not per joined traversal.
+export function validEditCustomAnswers(answers: unknown, singlePage = false): boolean {
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) return false;
+  const entries = Object.entries(answers);
+  if (singlePage && entries.length > 100) return false;
+  const validText = (value: unknown): boolean =>
+    typeof value === "string" && value.length > 0 && value.trim() === value;
+  return entries.every(([, answer]) =>
+    Array.isArray(answer) ? answer.every(validText) : validText(answer));
+}
+
 function sameAnswer(previous: CustomAnswer, next: CustomAnswer): boolean {
   if (typeof previous === "string" || typeof next === "string") return previous === next;
   return previous.length === next.length && previous.every((value, index) => value === next[index]);
@@ -186,6 +200,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     if (result.status !== "ok") return result;
     const page = result.data;
     if (page.kind !== "ready" || page.customAnswersTruncated || page.attachedOptionsTruncated ||
+        !validEditCustomAnswers(page.customAnswers, true) ||
         page.readScope !== scope.readScope ||
         (firstPage !== undefined && (page.optionsSnapshotAt !== firstPage.optionsSnapshotAt ||
           page.stagePermissionAnswers !== firstPage.stagePermissionAnswers))) return UNAVAILABLE;
