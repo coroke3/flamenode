@@ -8,10 +8,10 @@ import { dom, flush, ok } from "./helpers.mjs";
 const { getEditPermissions, encodeCollaboratorVideoId, validEditPermissionsReceipt } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
 const { Permissions, permissionsReadScopeKey, createPermissionDocumentRetirement, permissionDocumentRetirementFor } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
-const { getVideoPermissionNotificationUrlEnv } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
+const { notificationUrlEnvFromBuild } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
 const managerHostForTest = {
   authorityKey: "document-test-epoch-1",
-  notificationUrlEnv: getVideoPermissionNotificationUrlEnv(),
+  notificationUrlEnv: notificationUrlEnvFromBuild({ publicSiteUrl: "https://flamenode.test", runtimeMode: "test" }),
 };
 
 const res = (status, body = null) => new Response(JSON.stringify(body), {
