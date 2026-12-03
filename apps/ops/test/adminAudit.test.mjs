@@ -13,7 +13,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
-import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback } from "../.test-dist/apps/ops/src/api/adminAudit.js";
+import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback, validAuditMutationId } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditList, AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
@@ -2777,6 +2777,100 @@ test("MIG-0733 U02/U03: mounted audit navigation and explicit recovery use fresh
     assert.equal(pending.length,12);
     assert.equal(dom.window.location.href,"https://flamenode.test/admin/audit/restore");
     assert.ok(pending.every(({init})=>init.method==="GET"&&init.cache==="no-store"&&init.credentials==="same-origin"&&init.redirect==="error"));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
+
+
+test("MIG-0733 U02: audit dry run and restore cannot normalize to another stored audit ID",async()=>{
+  const invalid=[""," "," aud-1","aud-1 ","\u00a0aud-1","aud-1\ufeff","\u3000aud-1","\ud800","a\udc00","a\ud800b",null,undefined,1];
+  const exact=["aud-1","a/b","a b","日本語😀","literal%2F","a?b#c",".","..","UPPER","a\uFFFD","a@b"];
+  let calls=0;
+  const api=createAdminAuditApi(async(path,init)=>{
+    calls++;
+    const body=JSON.parse(init.body);
+    assert.ok(exact.includes(body.audit_id));
+    assert.equal(init.method,"POST");
+    if(path==="/api/admin/audit/dry-run"){
+      assert.deepEqual(body,{audit_id:body.audit_id,reason:"reason"});
+      return new Response(JSON.stringify({ok:true,diff:{current:null,target:{id:"fixture"},conflicts:[]}}),{status:200});
+    }
+    assert.equal(path,"/api/admin/audit/restore");
+    assert.equal(init.redirect,"error");
+    assert.deepEqual(body,{audit_id:body.audit_id,reason:"reason",confirm_text:"RESTORE "+body.audit_id,force_overwrite:"0"});
+    return new Response(JSON.stringify({ok:true,restore_run_id:"run-1"}),{status:200});
+  });
+  for(const id of invalid){
+    assert.equal(validAuditMutationId(id),false);
+    for(const result of [await api.dryRun(id,"reason"),await api.restore(id,"reason","RESTORE "+id,false)]){
+      assert.deepEqual(result,{status:"ok",data:{ok:false,message:"操作できない監査ログIDです。"}});
+    }
+  }
+  assert.equal(calls,0);
+  for(const id of exact){
+    assert.equal(validAuditMutationId(id),true);
+    assert.equal((await api.dryRun(id," reason ")).data.ok,true);
+    assert.equal((await api.restore(id,"reason","RESTORE "+id,false)).data.ok,true);
+  }
+  assert.equal(calls,exact.length*2);
+  for(const force of ["0","1",0,1,null,undefined,{},[]]){
+    const result=await api.restore("aud-1","reason","RESTORE aud-1",force);
+    assert.equal(result.status,"ok");
+    assert.equal(result.data.ok,false);
+  }
+  assert.equal(calls,exact.length*2,"truthy values are not explicit force confirmation");
+  for(const reason of [null,undefined,1]){
+    assert.equal((await api.restore("aud-1",reason,"RESTORE aud-1",false)).data.ok,false);
+  }
+  assert.equal(calls,exact.length*2);
+});
+
+test("MIG-0733 U02: unaddressable audit IDs retain read-only form notice without dry run or restore",()=>{
+  const api={dryRun(){assert.fail("SSR must not call dry run")},restore(){assert.fail("SSR must not restore")}};
+  for(const auditId of [""," "," aud-1","aud-1 ","\u00a0aud-1","aud-1\ufeff","\ud800","a\udc00"]){
+    const html=renderToStaticMarkup(React.createElement(AuditRestoreForm,{auditId,restoreStatus:"restorable",api}));
+    assert.match(html,/操作できない監査ログIDです/);
+    assert.doesNotMatch(html,/<form\b|<textarea\b|<input\b|競合チェック実行|リストア実行/);
+  }
+  for(const auditId of ["aud-1","a b","日本語😀","a/b","literal%2F"]){
+    const html=renderToStaticMarkup(React.createElement(AuditRestoreForm,{auditId,restoreStatus:"restorable",api}));
+    assert.match(html,/<form\b/);
+    assert.match(html,/競合チェック実行/);
+  }
+});
+
+test("MIG-0733 U02: direct detail presenter rejects foreign metadata before starting payload or restore",async()=>{
+  const dom=new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target=document.getElementById("root");
+    root=createRoot(target);
+    let reads=0,retries=0;
+    const api={payload:async()=>{reads++;return {status:"ok",data:"{}"}},dryRun(){assert.fail("unexpected dry run")},restore(){assert.fail("unexpected restore")}};
+    const base={...detailFixture,payload:{before:2,after:null,inverse:null}};
+    const render=(id,data)=>React.act(async()=>root.render(React.createElement(AuditDetailContent,{id,state:{status:"ok",data},api,allowRestore:true,onRetry:()=>retries++})));
+    await render("aud-1",{...base,row:{...base.row,id:"FOREIGN_AUDIT",reason:"FOREIGN_REASON"}});
+    assert.match(target.textContent,/監査ログの詳細を取得できません/);
+    assert.doesNotMatch(target.textContent,/FOREIGN_AUDIT|FOREIGN_REASON|リストア実行/);
+    assert.equal(reads,0);assert.equal(target.querySelector("form"),null);
+    await React.act(async()=>target.querySelector("button").click());
+    assert.equal(retries,1);
+    await render("aud-1",base);
+    assert.equal(reads,1);assert.match(target.textContent,/監査ログ aud-1/);
+    assert.equal(target.querySelectorAll('section[aria-label="リストア"] form').length,2);
+    await render(" aud-1",{...base,row:{...base.row,id:" aud-1"}});
+    assert.equal(reads,2);
+    assert.match(target.textContent,/操作できない監査ログIDです/);
+    assert.equal(target.querySelector("form"),null);
+    await render("aud-1",{...base,row:{...base.row,id:"FOREIGN_AUDIT"}});
+    assert.equal(reads,2);assert.doesNotMatch(target.textContent,/FOREIGN_AUDIT|操作できない監査ログID/);
   }finally{
     if(root)await React.act(async()=>root.unmount());
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}

@@ -108,8 +108,10 @@ export function AuditDetailContent({id,state,api,allowRestore=false,onRetry}:{
       :state.status==="notFound"?<p role="alert">監査ログが見つかりません。</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">閲覧権限がありません。</p>
-      :state.status!=="ok"?<div role="alert">監査ログの詳細を取得できません。
-        {state.status==="unavailable"&&onRetry&&<button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>監査ログを再取得</button>}</div>
+      // Keep the direct presenter boundary tied to the requested identity,
+      // even if a future caller bypasses the adapter's detail scope check.
+      :state.status!=="ok"||!id||state.data.row.id!==id?<div role="alert">監査ログの詳細を取得できません。
+        {(state.status==="unavailable"||state.status==="ok")&&onRetry&&<button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>監査ログを再取得</button>}</div>
       :<AuditDetailBody id={id} detail={state.data} api={api} allowRestore={allowRestore} restoreActivity={restoreActivity} onRetry={onRetry}/>}
   </section>;
 }

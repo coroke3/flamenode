@@ -30,6 +30,15 @@ export function auditRestoreNeedsReadback(result: OpsWriteResult<RestoreAuditRes
   return result.status === "unavailable" ||
     (result.status === "ok" && (result.data.ok || result.data.message === UNKNOWN_RESTORE_MESSAGE));
 }
+/** SA-010/011 normalize audit_id as FormData USVString, then trim it.
+ * Never send a persisted ID if that changes which audit record is selected.
+ * This is a JSON-body identity guard, not a new database ID format.
+ */
+export function validAuditMutationId(id: string): boolean {
+  if (typeof id !== "string" || !id || id.trim() !== id) return false;
+  try { encodeURIComponent(id); return true; }
+  catch { return false; }
+}
 function auditMutationResult<T extends {ok:boolean;message?:string}>(result: OpsWriteResult<T>): OpsWriteResult<T> {
   if (result.status !== "ok") return result;
   if (typeof result.data.ok !== "boolean" ||
@@ -294,6 +303,9 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       return getValidated(readFetch,"/api/admin-read/audit-settings",AdminAuditSettingsResponseSchema,signal);
     },
     async dryRun(auditId,reason) {
+      if (!validAuditMutationId(auditId)) {
+        return {status:"ok",data:{ok:false,message:"操作できない監査ログIDです。"}};
+      }
       const body = AuditDryRunSchema.safeParse({audit_id:auditId,reason});
       if (!body.success) return {status:"ok",data:{ok:false,message:"理由を入力してください。"}};
       const result = auditMutationResult(await send<AuditLogDryRunResult>(fetchFn,"POST","/api/admin/audit/dry-run",body.data));
@@ -302,7 +314,11 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
     },
     async restore(auditId,reason,confirm,force) {
       // Client-side guard supplements (never replaces) server-side restore confirmation.
-      if (!reason.trim() || reason.trim().length>500 || confirm !== "RESTORE "+auditId || !auditId.trim()) {
+      if (!validAuditMutationId(auditId)) {
+        return {status:"ok",data:{ok:false,message:"操作できない監査ログIDです。"}};
+      }
+      if (typeof reason !== "string" || !reason.trim() || reason.trim().length>500 ||
+          confirm !== "RESTORE "+auditId || typeof force !== "boolean") {
         return {status:"ok",data:{ok:false,message:"確認テキストと理由を確認してください。"}};
       }
       // Do not follow a redirect with this destructive body, including 307/308.

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { auditRestoreNeedsReadback, type AuditAuditApi } from "../../api/adminAudit.js";
+import { auditRestoreNeedsReadback, validAuditMutationId, type AuditAuditApi } from "../../api/adminAudit.js";
 
 type Submission = {ok:boolean;message?:string;restore_run_id?:string;diff?:{
   current: Record<string,unknown>|null;target:Record<string,unknown>|null;conflicts:string[];
@@ -56,7 +56,8 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
   const [dry,setDry]=React.useState<Submission|null>(null);
   const [restored,setRestored]=React.useState<Submission|null>(null);
   const [error,setError]=React.useState("");
-  const canRestore=restoreStatus==="restorable";
+  const addressable=validAuditMutationId(auditId);
+  const canRestore=restoreStatus==="restorable" && addressable;
   const required="RESTORE "+auditId;
   const busy=dryBusy||restoreBusy||needsReadback;
   // SA-010 and SA-011 accept a nonempty trimmed reason of at most 500 chars.
@@ -120,7 +121,9 @@ function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reason
     </p>
     {needsReadback&&<p role="alert">復元後の状態確認が必要です。再実行せず、ページを再読み込みして監査ログと復元履歴を確認してください。</p>}
     {!canRestore ? <div role="status"><strong>このログは復元できません。</strong>
-      <p>{unavailableMessage||"復元状態: "+restoreStatus}</p>
+      <p>{restoreStatus==="restorable"&&!addressable
+        ? "操作できない監査ログIDです。履歴の閲覧のみ利用できます。"
+        : unavailableMessage||"復元状態: "+restoreStatus}</p>
       {reasonCode&&<code>{reasonCode}</code>}
     </div> : <>
       <label>理由 <span aria-hidden="true">*</span>
