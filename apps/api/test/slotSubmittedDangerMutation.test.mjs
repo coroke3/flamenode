@@ -159,6 +159,48 @@ test("SA-056/057: raw-group phantom after read aborts ALL mutations",()=>{
   }
 });
 
+test("SA-056/057: selected group CAS uses primary keys and refuses any-status and NULL-id phantoms",()=>{
+  for(const kind of ["force-release","keep-reservation"]){
+    const rows=Array.from({length:20},(_,i)=>slot("selected-"+i,{sort_order:i}));
+    const {db,add}=fixture(rows);
+    try{
+      db.exec("CREATE INDEX slots_event_idx ON slots(event_id,start_time); CREATE INDEX slots_reservation_group_idx ON slots(reservation_group_id); CREATE INDEX slots_video_idx ON slots(video_id);");
+      for(let i=0;i<4096;i++){
+        add(slot("noise-"+i,{status:"available",video_id:null,reservation_group_id:"other"}));
+        add(slot("foreign-"+i,{event_id:"foreign",status:"available",video_id:null}));
+      }
+      const p=buildSubmittedDangerAtomicPlan({
+        kind,eventId:"ev",selection:selection(kind,rows,rows.map(row=>row.id)),updatedAt:250,
+      });
+      const compiled=q(p.preMutationAssertions[0]);
+      assert.equal(compiled.params.length,4);
+      const plan=db.prepare("EXPLAIN QUERY PLAN "+compiled.sql).all(...compiled.params);
+      assert.ok(plan.some(r=>/SEARCH s USING INDEX sqlite_autoindex_slots_1 \(id=\?\)/.test(r.detail)),JSON.stringify(plan));
+      assert.equal(Object.values(db.prepare(compiled.sql).get(...compiled.params))[0],1);
+      for(const phantom of [
+        slot("phantom-a",{status:"available",video_id:null}),
+        slot("phantom-r",{status:"reserved",video_id:null}),
+        slot("phantom-s",{status:"submitted"}),
+        slot(null,{status:"available",video_id:null}),
+      ]){
+        db.exec("SAVEPOINT phantom");
+        try{
+          add(phantom);
+          // Execute the membership assertion alone: the separate video-ref
+          // guard must not be responsible for the rejection.
+          assert.throws(()=>db.prepare(compiled.sql).get(...compiled.params),/malformed JSON/i);
+          assert.equal(getSlot(db,rows[0].id).status,"submitted");
+        }finally{db.exec("ROLLBACK TO phantom; RELEASE phantom");}
+      }
+      assert.deepEqual(execute(db,p),[20,1]);
+      assert.equal(getSlot(db,"foreign-0").status,"available");
+      assert.equal(getSlot(db,"noise-0").status,"available");
+      assert.equal(getSlot(db,rows[0].id).status,kind==="force-release"?"available":"reserved");
+      assert.equal(getVideo(db).scheduling_type,"manual");
+    }finally{db.close();}
+  }
+});
+
 test("SA-056/057: stale status, full slot field, version and video snapshot fail closed",()=>{
   const rows=[slot("a"),slot("b")];
   for(const [column,value] of [
@@ -275,7 +317,7 @@ test("SA-056/057: malformed selection rejects before SQL and mutation helper is 
   const p=buildSubmittedDangerAtomicPlan({
     kind:"force-release",eventId:"ev",selection:good,updatedAt:250,
   });
-  assert.deepEqual(p.preMutationAssertions.map(x=>q(x).params.length),[5,8]);
+  assert.deepEqual(p.preMutationAssertions.map(x=>q(x).params.length),[4,8]);
   assert.ok(p.mutationStatements.every(x=>q(x).params.length<=5));
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotSubmittedDangerMutation/);

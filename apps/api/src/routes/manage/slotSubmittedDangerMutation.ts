@@ -114,25 +114,20 @@ export function buildSubmittedDangerAtomicPlan(input: {
   const expected = JSON.stringify(rows.map(row =>
     Object.fromEntries(FIELDS.map(key => [key, row[key]]))));
   const groupKeys = JSON.stringify(activeRawGroup ? [activeRawGroup] : []);
-  // Same-D1-batch phantom guard: no other row with the exact raw group may
-  // exist, including other statuses or a newly inserted member.
+  // Validate the bounded selected IDs by primary key, then reject the first
+  // unselected member of the exact raw group in this event (any status).
+  // All selected images include event_id, so the count also fences event scope.
+  // Keep this assertion inside the same audited batch; NULL-id phantoms fail.
   const membership = sql`
     WITH expected AS (
       SELECT
         json_extract(j.value,'$.id') AS id,
         j.value AS value
       FROM json_each(${expected}) AS j
-    ),
-    actual AS (
-      SELECT s.* FROM slots AS s WHERE s.event_id = ${eventId}
-        AND (s.id IN (SELECT id FROM expected)
-          OR s.reservation_group_id IN
-            (SELECT value FROM json_each(${groupKeys})))
     )
     SELECT CASE WHEN
-      (SELECT COUNT(*) FROM actual) = ${rows.length}
-      AND (SELECT COUNT(*) FROM actual AS s
-        JOIN expected AS e ON s.id = e.id
+      (SELECT COUNT(*) FROM expected AS e
+        CROSS JOIN slots AS s ON s.id = e.id
         WHERE
           s.event_id IS json_extract(e.value,'$.event_id')
           AND s.status IS json_extract(e.value,'$.status')
@@ -148,6 +143,12 @@ export function buildSubmittedDangerAtomicPlan(input: {
           AND s.sort_order IS json_extract(e.value,'$.sort_order')
           AND s.video_id IS json_extract(e.value,'$.video_id')
       ) = ${rows.length}
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(${groupKeys}) AS g
+        CROSS JOIN slots AS s ON s.reservation_group_id = g.value
+        WHERE s.event_id = ${eventId}
+          AND NOT EXISTS (SELECT 1 FROM expected AS e WHERE s.id = e.id)
+      )
     THEN 1 ELSE json_extract('invalid-submitted-group-snapshot','$') END
   `;
   const preMutationAssertions: SQL[] = [membership];
