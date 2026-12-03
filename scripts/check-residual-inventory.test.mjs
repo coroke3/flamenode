@@ -1091,9 +1091,23 @@ test("T85: documented Queue consumer upper limits cannot be waived by matching i
       assert.ok(receipt.test(line),field);
       const maxLedger=docs.replace(line,line.replace(receipt,label+" "+max));
       const rejectedLedger=docs.replace(line,line.replace(receipt,label+" "+(max+1)));
-      const valid=checkResidualInventory({sources:{[path]:atMax},markdown:maxLedger});
-      assert.deepEqual(valid.missing,[],path+" "+field+" inclusive maximum");
-      assert.deepEqual(valid.stale,[],path+" "+field+" inclusive maximum");
+      if(field==="max_concurrency"||field==="max_batch_timeout") {
+        // Existing consumers have a tighter operational contract. The
+        // generic provider upper bound still admits a different resource.
+        assert.throws(()=>checkResidualInventory({sources:{[path]:atMax},markdown:maxLedger}),
+          /existing doorbell consumer requires concurrency 1 and timeout 1/);
+        const generic=atMax.replace(/(\[\[queues\.consumers\]\]\r?\nqueue = )"[^"]+"/,
+          '$1"audit-test-new-consumer"');
+        // Use the content template, which does not pin the consumer name,
+        // to exercise a distinct candidate queue at the provider maximum.
+        if(path===contentPath) assert.ok(extractConfigRows(generic,path)
+          .some(row=>row.kind==="queue.consumer"&&row.setting==="audit-test-new-consumer"&&
+            row.value.includes(label+" "+max)));
+      } else {
+        const valid=checkResidualInventory({sources:{[path]:atMax},markdown:maxLedger});
+        assert.deepEqual(valid.missing,[],path+" "+field+" inclusive maximum");
+        assert.deepEqual(valid.stale,[],path+" "+field+" inclusive maximum");
+      }
       assert.throws(()=>checkResidualInventory({sources:{[path]:above},markdown:rejectedLedger}),
         /consumer limit exceeds documented maximum/,path+" "+field+" above maximum");
     }
@@ -1657,4 +1671,52 @@ test("T94: Queue rollout flags cannot silently enable dispatch or move to anothe
   assert.equal(r.indirectLegacyQueueDependencies.length,0);
   assert.equal(r.legacyServiceDependencies.length,1);
   assert.equal(r.indirectLegacyServiceDependencies.length,0);
+});
+
+test("T95: existing doorbell concurrency and batch timeout require an operational review independently of matching inventory",()=>{
+  for(const [path,source,name] of [[fastPath,fast,"flamenode-notification-wake"],
+    [contentPath,content,"flamenode-static-rebuild-wake"],
+    [syncPath,sync,"flamenode-youtube-sync-wake"]]) {
+    const baseline=extractConfigRows(source,path);
+    const row=docs.split("\n").find(line=>line.includes(path)&&line.includes("| queue.consumer |"));
+    assert.ok(row&&row.includes(name));
+    for(const [key,label,values] of [
+      ["max_concurrency","concurrency",[2,10,250]],
+      ["max_batch_timeout","timeout",[0,2,60]]
+    ]) {
+      for(const value of values) {
+        const changed=source.replace(key+" = 1",key+" = "+value);
+        const ledger=docs.replace(row,row.replace(new RegExp("\\b"+label+" 1(?=;| \\|)"),label+" "+value));
+        assert.notEqual(changed,source);
+        assert.notEqual(ledger,docs);
+        assert.throws(()=>extractConfigRows(changed,path),
+          /existing doorbell consumer requires concurrency 1 and timeout 1/);
+        for(const markdown of [docs,ledger]) assert.throws(
+          ()=>checkResidualInventory({sources:{[path]:changed},markdown}),
+          /existing doorbell consumer requires concurrency 1 and timeout 1/);
+      }
+      const unchanged=source.replace(key+" = 1",key+" = 1 # equivalent setting");
+      assert.deepEqual(extractConfigRows(unchanged,path),baseline);
+    }
+    // Preserve other audited delivery fields, e.g. a separately documented
+    // retry policy change, rather than silently freezing every option.
+    const other=source.replace("max_retries = 3","max_retries = 2");
+    const ledger=docs.replace(row,row.replace("retry 3;","retry 2;"));
+    const matched=checkResidualInventory({sources:{[path]:other},markdown:ledger});
+    assert.deepEqual(matched.missing,[]);
+    assert.deepEqual(matched.stale,[]);
+  }
+  // Source-only analysis of a legacy consumer removal remains representable.
+  const block=content.match(/\[\[queues\.consumers\]\][\s\S]*?(?=\n\[|$)/)?.[0];
+  const line=docs.split("\n").find(l=>l.includes(contentPath)&&l.includes("| queue.consumer |"));
+  assert.ok(block&&line);
+  const removed=checkResidualInventory({sources:{[contentPath]:content.replace(block,"")},markdown:docs.replace(line,"")});
+  assert.deepEqual(removed.missing,[]);
+  assert.deepEqual(removed.stale,[]);
+  assert.equal(removed.legacyQueueDependencies.length,3);
+  const r=checkResidualInventory();
+  assert.deepEqual(r.missing,[]);
+  assert.deepEqual(r.stale,[]);
+  assert.equal(r.declaredCount,51);
+  assert.equal(r.unknown.length,31);
 });
