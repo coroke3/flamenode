@@ -28,7 +28,9 @@ export async function recoverPendingPageRenders(
   db: PendingPageRenderDb,
   queue: PageRenderQueueSender,
   limit = MAX_RECOVERY_DOORBELLS,
+  signal?: AbortSignal,
 ): Promise<number> {
+  signal?.throwIfAborted();
   if (!Number.isFinite(limit)) throw new Error("page render recovery: invalid limit");
   const bounded = Math.min(Math.max(1, Math.floor(limit)), MAX_RECOVERY_DOORBELLS);
   const result = await db
@@ -37,6 +39,9 @@ export async function recoverPendingPageRenders(
     )
     .bind(bounded)
     .all<{ entity: PageRenderEntityKind; entity_id: string }>();
+  // Do not dispatch recovered work after the Cron lease/deadline was lost
+  // while D1 was in flight. Trackers remain pending for the next recovery.
+  signal?.throwIfAborted();
   // The SQL LIMIT is necessary but not sufficient for the invocation budget.
   // A failed or malformed receipt is not proof that no trackers are pending.
   const rows = result?.results;
@@ -70,6 +75,13 @@ export async function recoverPendingPageRenders(
     seen.add(identity);
     messages.push({ type: "render-page", kind, id });
   }
-  for (const message of messages) await queue.send(message);
+  for (const message of messages) {
+    signal?.throwIfAborted();
+    await queue.send(message);
+    // A send already accepted by Queue cannot be undone. Check after it
+    // settles as well, including the final send, and do not report success
+    // or issue the remaining doorbells after cancellation.
+    signal?.throwIfAborted();
+  }
   return messages.length;
 }

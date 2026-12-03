@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import { runPageRenderRecoveryStage } from "./index.ts";
 import { MAX_RECOVERY_DOORBELLS, recoverPendingPageRenders } from "../../apps/site/src/gateway/pageRenderRecovery.ts";
 
@@ -170,4 +171,63 @@ test("MIG-0411: recovery refuses unroutable or noncanonical tracker identities a
     assert.equal(queries,1);
     assert.deepEqual(sent,rows.map(row=>({type:"render-page",kind:row.entity,id:row.entity_id})));
   }
+});
+
+
+test("MIG-0411: Cron recovery stops dispatch at every cancellation boundary", async () => {
+  const rows = Array.from({length:5},(_,i)=>({entity:"video",entity_id:"v"+i}));
+  const expected = rows.map(row=>({type:"render-page",kind:row.entity,id:row.entity_id}));
+  for (const point of ["none","before","query","empty-query","send-1","send-2","send-3","send-4","send-5"]) {
+    for (const entry of ["stage","helper"]) {
+      const controller = new AbortController();
+      // A Cron lease may use a custom Error reason rather than AbortError.
+      const cancellation = new Error("cron lease lost: recovery test");
+      const sent = [];
+      let queries = 0;
+      if(point==="before")controller.abort(cancellation);
+      const db={prepare(sql){
+        queries++;
+        assert.match(sql,/ORDER BY requested_at ASC LIMIT \?/);
+        return {bind(limit){
+          assert.equal(limit,5);
+          return {async all(){
+            if(point==="query"||point==="empty-query")controller.abort(cancellation);
+            return {success:true,results:point==="empty-query"?[]:rows};
+          }};
+        }};
+      }};
+      const queue={async send(message){
+        sent.push(message);
+        if(point==="send-"+sent.length)controller.abort(cancellation);
+      }};
+      const pending=entry==="stage"
+        ?runPageRenderRecoveryStage({DB:db,PAGE_RENDER_QUEUE:queue},controller.signal)
+        :recoverPendingPageRenders(db,queue,5,controller.signal);
+      if(point==="none"){
+        assert.deepEqual(await pending,entry==="stage"?{processed:5,skipped:0}:5);
+      }else{
+        await assert.rejects(pending,error=>error===cancellation);
+      }
+      const count=point==="none"?5:point.startsWith("send-")?Number(point.slice(5)):0;
+      assert.deepEqual(sent,expected.slice(0,count));
+      assert.equal(queries,point==="before"?0:1);
+      // D1 was read only. Previously accepted sends cannot be recalled.
+      assert.equal(controller.signal.aborted,point!=="none");
+    }
+  }
+  const controller=new AbortController();
+  const reason=new Error("cron wall-clock deadline exceeded: recovery test");
+  controller.abort(reason);
+  await assert.rejects(runPageRenderRecoveryStage({
+    DB:{prepare(){throw Error("unexpected D1 query");}},
+  },controller.signal),error=>error===reason);
+});
+
+test("MIG-0411: Cron passes its lease signal into the page render recovery stage",()=>{
+  const source=readFileSync(new URL("./index.ts",import.meta.url),"utf8");
+  const start=source.indexOf('"page-render-recovery",');
+  assert.ok(start>=0);
+  const call=source.slice(start,start+500);
+  assert.match(call,/signal\?\.throwIfAborted\(\)/);
+  assert.match(call,/runPageRenderRecoveryStage\(budgetEnv, signal\)/);
 });
