@@ -3,7 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { EmptyState } from "../../components/shared/EmptyState.js";
 import { ManageEventPageShell, manageEventAccentStyle } from "../../components/manage/ManageEventPageShell.js";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { listSlots, normalizeSlotFilter, type ManageSlotsList } from "../../api/manageSlots.js";
+import { listSlots, normalizeSlotFilter, validCombinedManageSlots, type ManageSlotsList } from "../../api/manageSlots.js";
 import { SlotList, type SlotListOperation, type SlotListActionResult } from "./SlotList.js";
 import { SlotBatchForm, slotBatchSuccessMessage, type SlotGenerateRequest, type SlotMutationResult } from "./SlotBatchForm.js";
 import { planSlotGenerate, planSlotClearAvailable, planSlotListAction, type SlotWriteIntent } from "../../api/slotWriteIntent.js";
@@ -45,6 +45,10 @@ function slotListOperationFromIntent(intent: SlotWriteIntent): SlotListOperation
  * it does not construct URLs or dispatch HTTP requests.
  */
 export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions): SlotWriteActions {
+  // A typed/injected port is not server authorization. Require explicit
+  // true capability at the same dispatch boundary as the staged HTTP client.
+  const submittedCapability = actions.canManageSubmittedSlots;
+  const allowSubmitted = submittedCapability === true;
   return {
     onGenerate: request => {
       const intent = planSlotGenerate(eventId, request);
@@ -62,12 +66,16 @@ export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions)
       // Operations originate from confirmed row identities, not free-form IDs.
       const intent = planSlotListAction(eventId, operation, true);
       const normalized = intent ? slotListOperationFromIntent(intent) : null;
+      if (normalized && (normalized.kind === "force-release-submitted" ||
+          normalized.kind === "release-submitted-video") && !allowSubmitted) {
+        return Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
+      }
       return normalized
         ? actions.onAction(normalized)
         : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
     },
-    ...(actions.canManageSubmittedSlots === undefined
-      ? {} : { canManageSubmittedSlots: actions.canManageSubmittedSlots }),
+    ...(submittedCapability === undefined
+      ? {} : { canManageSubmittedSlots: allowSubmitted }),
   };
 }
 
@@ -115,6 +123,9 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
       ...(canManageSubmittedSlots === undefined ? {} : { canManageSubmittedSlots }),
     });
   }, [eventId, writeGenerate, writeClearAvailable, writeAction, canManageSubmittedSlots]);
+  if (!validCombinedManageSlots(data, eventId, status)) {
+    return <p role="alert">枠一覧を取得できませんでした。権限と通信状態を確認してください。</p>;
+  }
   // CURRENT permits global admins AND event.slots staff to use submitted-slot
   // operations. Authorized GET grants event access; every future Hono write
   // still requires independent server-side authorization and audit.
@@ -150,7 +161,7 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
           partGapMinutes={data.event.slot_part_gap_minutes} parts={data.event.parts}
           onAction={preparedWrites?.onAction} onChanged={onChanged} onClearFailure={onClearFailure}
           writeBlocked={writeBlocked} canStartWrite={canStartWrite}
-          canManageSubmittedSlots={Boolean(preparedWrites?.canManageSubmittedSlots)} />}
+          canManageSubmittedSlots={preparedWrites?.canManageSubmittedSlots === true} />}
     </section>
   </ManageEventPageShell>;
 }

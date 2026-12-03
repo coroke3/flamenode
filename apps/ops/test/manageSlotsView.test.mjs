@@ -200,7 +200,7 @@ test("MIG-0722 U02a: safe read-only slot table renders CURRENT holder fields, st
 });
 
 test("MIG-0722 U02a: filter nav, counts, encoded URLs, CURRENT cap description and XSS-safe title", () => {
-  const current = data();
+  const current = data({statusFilter:"reserved",slots:data().slots.filter(row=>row.status==="reserved")});
   const html = render(React.createElement(EventSlotsView, {
     eventId: "ev id", status: "reserved", data: current,
   }));
@@ -212,7 +212,7 @@ test("MIG-0722 U02a: filter nav, counts, encoded URLs, CURRENT cap description a
   assert.match(html, /空き/);
   assert.match(html, /確保済/);
   assert.match(html, /提出済/);
-  assert.match(html, /枠一覧 \(3\)/);
+  assert.match(html, /枠一覧 \(1\)/);
   const filterCount = (html.match(/manage-slot-stat-value/g) ?? []).length;
   assert.equal(filterCount, 4);
   const noSlots = render(React.createElement(EventSlotsView, {
@@ -228,7 +228,8 @@ test("MIG-0722 U02a: event shell restores CURRENT tabs, pending count, accent an
   for (const isAdmin of [false,true]) for (const pendingCount of [0,4]) {
     for (const accent_color of [null,"#AbC"," #123456 ","url(https://example.invalid)"]) {
       for (const status of ["all","available","reserved","submitted"]) {
-        const current = data({isAdmin,pendingCount,statusFilter:status,event:{...data().event,accent_color}});
+        const current = data({isAdmin,pendingCount,statusFilter:status,event:{...data().event,accent_color},
+          slots:data().slots.filter(row=>status==="all"||row.status===status)});
         const base="/manage/events/ev%20id";
         const location=base+"/slots"+(status==="all"?"":"?status="+status);
         const html=renderToStaticMarkup(React.createElement(MemoryRouter,{initialEntries:[location]},
@@ -1618,4 +1619,49 @@ test("MIG-0722 U02b: display-only legacy slot IDs cannot select or dispatch a di
     await React.act(async () => findButton("実行する").click());
     assert.deepEqual(calls, [{ kind: "batch-delete", slotIds: ["a"] }]);
   });
+});
+
+test("MIG-0722 U02: malformed combined receipt never renders private shell, rows or edit controls", () => {
+  const original=data();
+  const invalid=[
+    {...original,event:{...original.event,id:"foreign"}},
+    {...original,statusFilter:"reserved"},
+    {...original,pendingCount:-1},
+    {...original,total:4},
+    {...original,slots:original.slots.slice(1)},
+    {...original,slots:original.slots.slice().reverse()},
+    {...original,slots:[original.slots[0],original.slots[1],original.slots[1]]},
+    {...original,slots:original.slots.map((r,i)=>i===1?{...r,event_id:"foreign"}:r)},
+    {...original,atLimit:true},
+  ];
+  let calls=0;const port=async()=>{calls++;return {ok:true}};
+  for(const dto of invalid){
+    const html=render(React.createElement(EventSlotsView,{eventId:"ev id",status:"all",data:dto,
+      writeActions:{onAction:port,onGenerate:port,onClearAvailable:port,canManageSubmittedSlots:true}}));
+    assert.match(html,/枠一覧を取得できませんでした/);
+    assert.doesNotMatch(html,/Example|User|Discord Name|manage-event-page-shell|<table|<form|<nav|<button/);
+  }
+  assert.equal(calls,0);
+});
+
+test("MIG-0722 U03a: submitted row intent requires literal true at both view and callback boundaries", async () => {
+  const rows=[slot("sub",{event_id:"ev1",status:"submitted"})];
+  for(const capability of [undefined,null,false,0,1,"true","false",{},[],true]){
+    const calls=[];
+    const actions={onGenerate:async()=>({ok:true}),onClearAvailable:async()=>({ok:true}),
+      onAction:async op=>{calls.push(op);return {ok:true}},canManageSubmittedSlots:capability};
+    const bound=bindSlotWriteIntents("ev1",actions);
+    assert.equal(bound.canManageSubmittedSlots,capability===undefined?undefined:capability===true);
+    for(const kind of ["force-release-submitted","release-submitted-video"]){
+      const operation={kind,slotId:"sub"};
+      assert.equal(validateSlotListOperation(rows,"ev1",operation,capability),capability===true);
+      const result=await bound.onAction(operation);
+      assert.equal(result.ok,capability===true);
+    }
+    assert.equal(calls.length,capability===true?2:0);
+    const ordinary=await bound.onAction({kind:"delete",slotId:"available"});
+    assert.equal(ordinary.ok,true);
+    const html=render(React.createElement(EventSlotsView,{eventId:"ev id",status:"all",data:data(),writeActions:actions}));
+    assert.equal(/強制解放|作品のみ解放/.test(html),capability===true);
+  }
 });

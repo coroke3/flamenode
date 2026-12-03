@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { listSlots, normalizeSlotFilter } from "../.test-dist/apps/ops/src/api/manageSlots.js";
+import { listSlots, normalizeSlotFilter, validCombinedManageSlots } from "../.test-dist/apps/ops/src/api/manageSlots.js";
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -488,6 +488,55 @@ test("MIG-0722 U01: exact Hono slot ID tie order inside and across bounded pages
         assert.deepEqual(result.data.slots,rows);
         assert.equal(result.data.atLimit,rows.length===500);
       }else assert.deepEqual(result,{status:"unavailable"});
+    }
+  }
+});
+
+test("MIG-0722 U01: combined receipt admission and GET agree on safe counts, identity, filter and order", async () => {
+  for (const filter of ["all","available","reserved","submitted"]) {
+    const kind=filter==="all"?"available":filter;
+    const rows=[slot(0,{status:kind}),slot(1,{status:kind})];
+    const base={...page(0,rows,{statusFilter:filter,total:2,counts:{[kind]:2}}),atLimit:false};
+    const cases=[
+      [base,true],
+      ...[0,1,Number.MAX_SAFE_INTEGER].map(pendingCount=>[{...base,pendingCount},true]),
+      ...[-1,0.5,Number.MAX_SAFE_INTEGER+1].map(pendingCount=>[{...base,pendingCount},false]),
+      [{...base,event:{...base.event,id:"foreign"}},false],
+      [{...base,statusFilter:filter==="all"?"reserved":"all"},false],
+      [{...base,offset:100},false],
+      [{...base,pageSize:101},false],
+      [{...base,slots:[rows[0],{...rows[1],event_id:"foreign"}]},false],
+      [{...base,slots:[rows[0],rows[0]]},false],
+      [{...base,slots:rows.slice().reverse()},false],
+      [{...base,slots:[{...rows[0],start_time:null,sort_order:null,id:"😀"},{...rows[1],start_time:null,sort_order:null,id:"\uE000"}]},false],
+      [{...base,slots:[{...rows[0],start_time:null,sort_order:null,id:"\uE000"},{...rows[1],start_time:null,sort_order:null,id:"😀"}]},true],
+      [{...base,slots:[rows[0],{...rows[1],status:"foreign-status"}]},false],
+      [{...base,slots:rows.slice(0,1)},false],
+      [{...base,total:3,counts:{[kind]:3}},false],
+      [{...base,counts:{[kind]:2,legacy:-1},total:1},false],
+    ];
+    for(const [body,wanted] of cases){
+      assert.equal(validCombinedManageSlots(body,"ev1",filter),wanted);
+      let calls=0;
+      const actual=await listSlots("ev1",filter,async()=>{calls++;return json(200,body)});
+      assert.equal(actual.status,wanted?"ok":"unavailable");
+      assert.equal(calls,1);
+    }
+    assert.equal(validCombinedManageSlots({...base,atLimit:true},"ev1",filter),false);
+  }
+});
+
+test("MIG-0722 U01: combined cap, empty filter and legacy count buckets preserve producer bounds", () => {
+  for(const filter of ["all","available","reserved","submitted"]){
+    const kind=filter==="all"?"legacy":filter;
+    for(const count of [0,1,99,100,101,499,500,501,700]){
+      const rows=Array.from({length:Math.min(count,500)},(_,i)=>slot(i,{status:kind}));
+      const counts=filter==="all"?{[kind]:count}:{[kind]:count,legacy:9};
+      const base={...page(0,rows,{statusFilter:filter,counts,total:Object.values(counts).reduce((a,b)=>a+b,0)}),atLimit:rows.length===500};
+      assert.equal(validCombinedManageSlots(base,"ev1",filter),true);
+      assert.equal(validCombinedManageSlots({...base,atLimit:!base.atLimit},"ev1",filter),false);
+      if(rows.length)assert.equal(validCombinedManageSlots({...base,slots:rows.slice(1)},"ev1",filter),false);
+      assert.equal(validCombinedManageSlots({...base,slots:[...rows,slot(900,{status:kind})]},"ev1",filter),false);
     }
   }
 });

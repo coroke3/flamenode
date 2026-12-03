@@ -38,6 +38,61 @@ function slotIdOrderReversed(previous: string, next: string): boolean {
   return i < previous.length && j === next.length;
 }
 
+function validSlotCounts(data: ManageSlotsResponse): boolean {
+  const counts = Object.values(data.counts);
+  return Number.isSafeInteger(data.pendingCount) && data.pendingCount >= 0 &&
+    Number.isSafeInteger(data.total) && data.total >= 0 &&
+    counts.every(count => Number.isSafeInteger(count) && count >= 0) &&
+    counts.reduce((sum, count) => sum + count, 0) === data.total;
+}
+function slotCount(data: ManageSlotsResponse, status: string): number {
+  return Object.hasOwn(data.counts, status) ? data.counts[status] ?? 0 : 0;
+}
+function slotOrderReversed(previous: ManageSlotRow, next: ManageSlotRow): boolean {
+  const previousStart = previous.start_time ?? Number.NEGATIVE_INFINITY;
+  const nextStart = next.start_time ?? Number.NEGATIVE_INFINITY;
+  const previousOrder = previous.sort_order ?? Number.NEGATIVE_INFINITY;
+  const nextOrder = next.sort_order ?? Number.NEGATIVE_INFINITY;
+  return previousStart > nextStart || (previousStart === nextStart &&
+    (previousOrder > nextOrder || (previousOrder === nextOrder &&
+      slotIdOrderReversed(previous.id, next.id))));
+}
+
+/** Re-admit a combined typed receipt before the view consumes private rows.
+ * The Hono page contract has no array max; the aggregate has its own cap.
+ * Preserve admitted row values and order rather than repairing a receipt.
+ */
+export function validCombinedManageSlots(data: ManageSlotsList, eventId: string, status: string): boolean {
+  if (!data || typeof data !== "object" || !Array.isArray(data.slots) ||
+      data.slots.length > PAGE_SIZE * MAX_PAGES) return false;
+  const parsed = ManageSlotsResponseSchema.safeParse(data);
+  if (!parsed.success) return false;
+  const receipt = parsed.data;
+  const filter = normalizeSlotFilter(status);
+  if (!eventId || eventId === "." || eventId === ".." || /[\/\\\x00]/.test(eventId) ||
+      receipt.event.id !== eventId || receipt.statusFilter !== filter ||
+      receipt.offset !== 0 || receipt.pageSize !== PAGE_SIZE || !validSlotCounts(receipt)) return false;
+  try { encodeURIComponent(eventId); } catch { return false; }
+  const cap = PAGE_SIZE * MAX_PAGES;
+  const expected = filter === "all" ? receipt.total : slotCount(receipt, filter);
+  if (receipt.slots.length !== Math.min(expected, cap) ||
+      data.atLimit !== (receipt.slots.length === cap)) return false;
+  const seen = new Set<string>();
+  const observed = new Map<string, number>();
+  let previous: ManageSlotRow | undefined;
+  for (const row of receipt.slots) {
+    if (row.event_id !== eventId || seen.has(row.id) ||
+        (filter !== "all" && row.status !== filter) ||
+        (previous && slotOrderReversed(previous, row))) return false;
+    const count = (observed.get(row.status) ?? 0) + 1;
+    if (count > slotCount(receipt, row.status)) return false;
+    observed.set(row.status, count);
+    seen.add(row.id);
+    previous = row;
+  }
+  return true;
+}
+
 /**
  * Read at most five sequential 100-row pages. Every page must describe the
  * requested event, filter, and offset; a mid-stream error discards ALL rows.
@@ -94,10 +149,7 @@ export async function listSlots(
     const data = parsed.data;
     // The API derives total from the three status counts. A conflicting or
     // unsafe snapshot must not be shown as authoritative management totals.
-    const countValues = Object.values(data.counts);
-    if (!Number.isSafeInteger(data.total) || data.total < 0 ||
-        countValues.some(count => !Number.isSafeInteger(count) || count < 0) ||
-        countValues.reduce((sum, count) => sum + count, 0) !== data.total) {
+    if (!validSlotCounts(data)) {
       return { status: "unavailable" };
     }
     if (data.event.id !== eventId || data.offset !== offset || data.pageSize !== PAGE_SIZE ||
@@ -124,24 +176,13 @@ export async function listSlots(
       // re-sorting, which could hide an inconsistent offset snapshot. Hono
       // also orders equal numeric keys by id ASC; check provable text ties.
       const previous = rows[rows.length - 1];
-      if (previous) {
-        const previousStart = previous.start_time ?? Number.NEGATIVE_INFINITY;
-        const nextStart = slot.start_time ?? Number.NEGATIVE_INFINITY;
-        const previousOrder = previous.sort_order ?? Number.NEGATIVE_INFINITY;
-        const nextOrder = slot.sort_order ?? Number.NEGATIVE_INFINITY;
-        if (previousStart > nextStart || (previousStart === nextStart &&
-            (previousOrder > nextOrder || (previousOrder === nextOrder &&
-              slotIdOrderReversed(previous.id, slot.id))))) {
-          return { status: "unavailable" };
-        }
-      }
+      if (previous && slotOrderReversed(previous, slot)) return { status: "unavailable" };
       // A stable total can hide status drift between pages. Every delivered
       // status bucket must be a subset of the first snapshot's counts, even
       // for a capped all-status list. Keep unknown legacy status keys when
       // explicitly present; never read an inherited object property.
       const observed = (observedCounts.get(slot.status) ?? 0) + 1;
-      const expected = Object.prototype.hasOwnProperty.call(first.counts, slot.status)
-        ? first.counts[slot.status] ?? 0 : 0;
+      const expected = slotCount(first, slot.status);
       if (observed > expected) return { status: "unavailable" };
       observedCounts.set(slot.status, observed);
       seen.add(slot.id);
@@ -152,7 +193,7 @@ export async function listSlots(
     // page that reaches that count is also terminal: requesting the next
     // empty page adds no rows or completeness evidence for that snapshot.
     // At the 500-row cap, additional records are intentionally omitted.
-    const expectedMatches = filter === "all" ? first.total : (first.counts[filter] ?? 0);
+    const expectedMatches = filter === "all" ? first.total : slotCount(first, filter);
     if (!Number.isSafeInteger(expectedMatches) || expectedMatches < 0 ||
         rows.length > expectedMatches ||
         (data.slots.length < PAGE_SIZE && rows.length !== expectedMatches)) {

@@ -84,7 +84,7 @@ export function validateSlotListOperation(
     if (operation.kind === "release") return slot.status === "reserved";
     if (operation.kind === "force-release-submitted" ||
         operation.kind === "release-submitted-video") {
-      return canManageSubmittedSlots && slot.status === "submitted";
+      return canManageSubmittedSlots === true && slot.status === "submitted";
     }
     return false;
   }
@@ -313,14 +313,14 @@ export function SlotList({ eventId, slots, partGapMinutes, parts, onAction,
             <td>{videoHref
               ? <Link to={videoHref}>作品を見る</Link> : "—"}</td>
             {onAction && <td>
-              {slot.status === "submitted" && canManageSubmittedSlots &&
+              {slot.status === "submitted" && canManageSubmittedSlots === true &&
                 <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
                   disabled={busy || !selectable}
                   onClick={() => confirm({ kind: "release-submitted-video", slotId: slot.id })}>
                   作品のみ解放
                 </button>}
               {(slot.status === "available" || slot.status === "reserved" ||
-                (slot.status === "submitted" && canManageSubmittedSlots)) &&
+                (slot.status === "submitted" && canManageSubmittedSlots === true)) &&
                 <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
                   disabled={busy || !selectable}
                   onClick={() => confirm({
