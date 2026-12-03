@@ -499,7 +499,6 @@ test("MIG-0715 U03: authorized admin receipt renders CURRENT six management tabs
 test("MIG-0715 U03: admin query does not grant menu access and denied receipts never show it", async () => {
   for (const data of [
     { ...permissionReceipt("video-1", "normal"), privilegeMode: "normal" },
-    { ...permissionReceipt("video-1", "event"), privilegeMode: "event" },
     { kind: "no_access", privilegeMode: "admin" },
   ]) {
     const m = await mountPermissions("/dashboard/edit/video-1/permissions?privileged=admin", async () => ok(data));
@@ -1319,6 +1318,77 @@ test("MIG-0715 U03b: contradictory list refresh evicts old permission data and r
     assert.equal(loads, 5);
     assert.equal(writes, 1);
     assert.match(m.container.textContent, /private-recovered/);
+    assert.ok(m.container.querySelector("#video-collab-perms"));
+  } finally {
+    await m.unmount();
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("MIG-0715 U01: private permission receipts cannot switch an explicit privilege mode", async () => {
+  for (const [modes, allowed] of [
+    [[], ["normal", "admin", "event"]],
+    [[""], ["normal", "admin", "event"]],
+    [["  "], ["normal", "admin", "event"]],
+    [["admin", "event"], ["normal", "admin", "event"]],
+    [["admin", "admin"], ["normal", "admin", "event"]],
+    [["admin"], ["normal", "admin"]],
+    [["  admin  "], ["normal", "admin"]],
+    [["event"], ["normal", "event"]],
+    [["\tevent\n"], ["normal", "event"]],
+    [["normal"], ["normal"]],
+    [["unknown"], ["normal"]],
+    [["ADMIN"], ["normal"]],
+    [["admin\u0000event"], ["normal"]],
+  ]) {
+    for (const privilegeMode of ["normal", "admin", "event"]) {
+      for (const kind of ["ok", "no_access"]) {
+        const data = kind === "ok" ? { ...permissionReceipt("A", "mode"), privilegeMode }
+          : { kind, privilegeMode };
+        let calls = 0;
+        const result = await getEditPermissions({
+          videoId: "A", privilegeModes: modes,
+          fetchFn: async (path, init) => {
+            calls++;
+            assert.equal(init.redirect, "error");
+            return res(200, data);
+          },
+        });
+        assert.equal(calls, 1);
+        assert.deepEqual(result, allowed.includes(privilegeMode) ? ok(data) : { status: "invalid" });
+      }
+    }
+  }
+});
+
+test("MIG-0715 U03b: wrong explicit mode on refresh retires private inventory and write controls", async () => {
+  const previousFetch = globalThis.fetch;
+  let loads = 0, writes = 0;
+  const before = { ...permissionReceipt("A", "old-admin"), privilegeMode: "admin" };
+  const wrong = { ...permissionReceipt("A", "wrong-event"), privilegeMode: "event" };
+  const fresh = { ...permissionReceipt("A", "fresh-admin"), privilegeMode: "admin" };
+  globalThis.fetch = async () => {
+    writes++;
+    return res(200, { ok: true, videoId: "A", message: "解除しました。" });
+  };
+  const m = await mountPermissions("/dashboard/edit/A/permissions?privileged=admin", async () => {
+    loads++;
+    return ok(loads === 1 ? before : loads === 2 ? wrong : fresh);
+  }, undefined, managerHostForTest);
+  try {
+    assert.ok(m.container.querySelector("#video-collab-perms"));
+    await press(m.container, "変更");
+    await press(m.container, "解除する");
+    assert.equal(writes, 1);
+    assert.equal(loads, 2);
+    assert.match(m.container.textContent, /編集権限情報を確認できません/);
+    assert.doesNotMatch(m.container.textContent, /private-old-admin|private-wrong-event/);
+    assert.equal(m.container.querySelector("#video-collab-perms"), null);
+    assert.equal(m.container.querySelector('nav[aria-label="作品管理メニュー"]'), null);
+    await press(m.container, "再取得");
+    assert.equal(loads, 3);
+    assert.equal(writes, 1);
+    assert.match(m.container.textContent, /private-fresh-admin/);
     assert.ok(m.container.querySelector("#video-collab-perms"));
   } finally {
     await m.unmount();

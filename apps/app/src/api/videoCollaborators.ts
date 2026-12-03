@@ -29,7 +29,16 @@ export function encodeCollaboratorVideoId(videoId: string): string | null {
  * legitimately repeat an X ID or have no X ID. Never infer write authority
  * from this consistency check; the server remains authoritative.
  */
-export function validEditPermissionsReceipt(data: EditPermissionsResponse, videoId: string): boolean {
+export function validEditPermissionsReceipt(
+  data: EditPermissionsResponse, videoId: string, privilegeModes: readonly string[],
+): boolean {
+  // CURRENT and Hono choose normal or the explicitly requested privileged
+  // mode. Auto-fallback to another privileged mode is allowed only when
+  // there is no single nonblank query value. This checks receipt coherence,
+  // not the caller's entitlement; the server still decides authorization.
+  const explicitMode = privilegeModes.length === 1 ? privilegeModes[0]?.trim() : "";
+  if (explicitMode && data.privilegeMode !== "normal" &&
+      data.privilegeMode !== explicitMode) return false;
   if (data.kind === "no_access") return true;
   if (data.video.id !== videoId || data.subjects.length > 100 || data.publicMembers.length > 100) return false;
   if (!data.showCollabSection) {
@@ -100,7 +109,7 @@ export async function getEditPermissions({
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = EditPermissionsResponseSchema.safeParse(body);
     if (signal?.aborted) return { status: "unavailable" };
-    if (!parsed.success || !validEditPermissionsReceipt(parsed.data, videoId)) {
+    if (!parsed.success || !validEditPermissionsReceipt(parsed.data, videoId, privilegeModes)) {
       return { status: "invalid" };
     }
     return { status: "ok", data: parsed.data };

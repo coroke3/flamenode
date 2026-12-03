@@ -189,7 +189,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
         (result) => {
           if (controller.signal.aborted) return;
           // Even an injected loader must supply the same bounded, coherent receipt.
-          const ownedResult = result.status === "ok" && !validEditPermissionsReceipt(result.data, id)
+          const ownedResult = result.status === "ok" && !validEditPermissionsReceipt(result.data, id, modes)
             ? { status: "invalid" as const }
             : result;
           if (preservePrevious && ownedResult.status === "unavailable") {
