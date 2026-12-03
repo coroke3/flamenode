@@ -4076,31 +4076,43 @@ test("MIG-0509 regression: reused snapshot output clears stale rules and rejects
 });
 
 
-test("D1 HTTP reader reports decoded response bytes by fixed build scope", async () => {
+test("D1 HTTP reader reports total and maximum decoded response bytes by fixed build scope", async () => {
   const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
-  const body = JSON.stringify({
+  const makeBody = (value, padding = "") => JSON.stringify({
     success: true,
-    result: [{ success: true, results: [{ value: 1 }] }],
+    result: [{ success: true, results: [{ value, padding }] }],
     errors: [],
   });
-  const bytes = Buffer.byteLength(body);
+  const bodies = [makeBody(1), makeBody(2, "x".repeat(32)), makeBody(3, "y")];
+  const sizes = bodies.map((body) => Buffer.byteLength(body));
   const reader = openD1HttpReader({
     accountId: "a".repeat(32),
     databaseId: "b".repeat(32),
     token: "fixture-token",
-    maxStatements: 2,
-    fetchFn: async () => new Response(body, { status: 200 }),
+    maxStatements: 3,
+    fetchFn: async () => new Response(bodies.shift(), { status: 200 }),
   });
   reader.setScope("generator:top");
   await reader.db.prepare("SELECT 1").bind().all();
-  reader.setScope("mirror:videos");
   await reader.db.prepare("SELECT 2").bind().all();
+  reader.setScope("mirror:videos");
+  await reader.db.prepare("SELECT 3").bind().all();
   reader.setScope("unscoped");
-  assert.equal(reader.statements(), 2);
-  assert.equal(reader.responseBytes(), bytes * 2);
+  assert.equal(reader.statements(), 3);
+  assert.equal(reader.responseBytes(), sizes.reduce((total, size) => total + size, 0));
   assert.deepEqual(reader.readReceipts(), [
-    { scope: "generator:top", statements: 1, responseBytes: bytes },
-    { scope: "mirror:videos", statements: 1, responseBytes: bytes },
+    {
+      scope: "generator:top",
+      statements: 2,
+      responseBytes: sizes[0] + sizes[1],
+      maxResponseBytes: Math.max(sizes[0], sizes[1]),
+    },
+    {
+      scope: "mirror:videos",
+      statements: 1,
+      responseBytes: sizes[2],
+      maxResponseBytes: sizes[2],
+    },
   ]);
 });
 
@@ -4128,7 +4140,7 @@ test("batched snapshot report carries scoped D1 receipts and per-table mirror pa
   const sqlite = migrated();
   seed(sqlite);
   const scopes = [];
-  const receipt = { scope: "generator:top", statements: 1, responseBytes: 42 };
+  const receipt = { scope: "generator:top", statements: 1, responseBytes: 42, maxResponseBytes: 42 };
   const result = await produceSnapshots({
     db: d1(sqlite, []),
     mode: "batched",
@@ -4141,6 +4153,21 @@ test("batched snapshot report carries scoped D1 receipts and per-table mirror pa
   });
   assert.equal(result.report.d1ResponseBytes, 1234);
   assert.deepEqual(result.report.d1ReadReceipts, [receipt]);
+  const inventory = result.report.inventory;
+  assert.equal(inventory.publicEvents, result.publicEventIds.length);
+  assert.equal(inventory.builtCreators, result.report.creators);
+  assert.equal(inventory.skippedCreators, result.report.skippedCreators.length);
+  assert.equal(inventory.indexedCreators, inventory.builtCreators + inventory.skippedCreators);
+  assert.equal(inventory.blockedKeys, result.report.blockedKeys);
+  assert.equal(inventory.mirroredRows, result.report.mirroredRows);
+  assert.equal(inventory.blockedKeys, inventory.blockedCreators + (inventory.hiddenEvents * 2) + inventory.hiddenVideos);
+  for (const [name, value] of Object.entries(inventory)) {
+    assert.ok(Number.isSafeInteger(value) && value >= 0, name);
+  }
+  const expectedPublicVideos = sqlite.prepare(
+    "SELECT id FROM videos WHERE visibility_status = 'public' ORDER BY id ASC LIMIT 5001",
+  ).all().filter(({ id }) => typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id)).length;
+  assert.equal(inventory.publicVideos, expectedPublicVideos);
   assert.ok(result.report.mirrorTables.videos.statements > 0);
   assert.ok(result.report.mirrorTables.videos.rows > 0);
   assert.ok(result.report.mirrorTables.videos.pageRows.length > 0);

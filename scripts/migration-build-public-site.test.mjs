@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {readR2Json,MAX_R2_JSON_BYTES} from "../apps/site/scripts/readR2Object.ts";
-import {buildPublicSiteArgs,safeBuildEnv} from "../apps/site/scripts/buildPublicSite.ts";
+import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv} from "../apps/site/scripts/buildPublicSite.ts";
 import {parseSnapshotCliArgs} from "../apps/site/scripts/produceSnapshots.ts";
 
 const opts={accountId:"a".repeat(32),bucket:"flamenode-storage",
@@ -268,4 +268,67 @@ test("MIG-0509 U02: R2 accepts only a direct complete 200 or direct 404",async()
     assert.equal(init.redirect,"error");
     throw new Error("redirect refused: "+opts.token);
   }}),{message:"R2 read failed (network or timeout)"});
+});
+
+
+test("MIG-0509 U02: build report carries maximum D1 response bytes and exact snapshot inventory", async () => {
+  const inventory = {
+    publicEvents: 4,
+    publicVideos: 6,
+    indexedCreators: 3,
+    builtCreators: 2,
+    skippedCreators: 1,
+    blockedCreators: 1,
+    hiddenEvents: 1,
+    hiddenVideos: 0,
+    blockedKeys: 3,
+    mirroredRows: 5,
+  };
+  const receipts = [{
+    scope: "mirror:videos",
+    statements: 2,
+    responseBytes: 99,
+    maxResponseBytes: 70,
+  }];
+  const commands = [];
+  const logged = [];
+  const originalLog = console.log;
+  console.log = (value) => logged.push(value);
+  try {
+    const report = await buildPublicSite(["--sqlite", "fixture.sqlite"], {
+      env: { ...process.env },
+      produce: async () => ({
+        snapshots: [],
+        manifest: { schemaVersion: 1, generation: "fixture-generation", allowedKeys: [], blockedKeys: [] },
+        publicEventIds: ["event-1"],
+        rules: null,
+        report: {
+          generation: "fixture-generation",
+          keys: 2,
+          bytes: 100,
+          d1Statements: 3,
+          d1ResponseBytes: 99,
+          d1ReadReceipts: receipts,
+          mirrorTables: { videos: { statements: 2, rows: 5, pageRows: [5, 0] } },
+          inventory,
+          creators: 2,
+          mirroredRows: 5,
+          skippedCreators: ["creator-missing"],
+          blockedKeys: 3,
+          trending: "produced",
+          rules: true,
+          elapsedMs: 12,
+        },
+      }),
+      run: async (command) => { commands.push(command); },
+    });
+    assert.deepEqual(report.inventory, inventory);
+    assert.deepEqual(report.d1ReadReceipts, receipts);
+    assert.equal(commands.length, 2);
+    assert.equal(logged.length, 1);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.inventory, inventory);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, receipts);
+  } finally {
+    console.log = originalLog;
+  }
 });

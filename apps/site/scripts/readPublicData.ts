@@ -726,6 +726,8 @@ export interface D1ReadReceipt {
   statements: number;
   /** Decoded response-body bytes consumed by Fetch; excludes HTTP headers. */
   responseBytes: number;
+  /** Largest single decoded response body consumed by a request in this scope. */
+  maxResponseBytes: number;
 }
 
 export function openD1HttpReader(options: {
@@ -777,7 +779,7 @@ export function openD1HttpReader(options: {
       if (count >= max) throw new Error(`D1 API mode exceeded ${max} statements`);
       count += 1;
       const scope = currentScope;
-      const receipt = scopedReceipts.get(scope) ?? { scope, statements: 0, responseBytes: 0 };
+      const receipt = scopedReceipts.get(scope) ?? { scope, statements: 0, responseBytes: 0, maxResponseBytes: 0 };
       receipt.statements += 1;
       scopedReceipts.set(scope, receipt);
       let response: Response;
@@ -802,6 +804,7 @@ export function openD1HttpReader(options: {
       const body = await readD1HttpJsonResponse(response, MAX_D1_HTTP_RESPONSE_BYTES, (bytes) => {
         totalResponseBytes += bytes;
         receipt.responseBytes += bytes;
+        receipt.maxResponseBytes = Math.max(receipt.maxResponseBytes, bytes);
       }) as {
         success?: boolean;
         result?: { success?: boolean; results?: T[] }[];

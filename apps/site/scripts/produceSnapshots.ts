@@ -311,6 +311,20 @@ function assertSafeSnapshotWriteTargets(
   }
 }
 
+export interface SnapshotInventoryReport {
+  /** Route-safe, admitted public source IDs after bounded inventory validation. */
+  publicEvents: number;
+  publicVideos: number;
+  indexedCreators: number;
+  builtCreators: number;
+  skippedCreators: number;
+  blockedCreators: number;
+  hiddenEvents: number;
+  hiddenVideos: number;
+  blockedKeys: number;
+  mirroredRows: number;
+}
+
 export interface ProduceReport {
   generation: string;
   keys: number;
@@ -322,6 +336,8 @@ export interface ProduceReport {
   d1ReadReceipts: D1ReadReceipt[];
   /** Per-table/page mirror receipts, including the terminal empty page. */
   mirrorTables: Record<string, MirrorTableReport>;
+  /** Exact bounded inventory counts used to assemble the public/blocked manifest. */
+  inventory: SnapshotInventoryReport;
   creators: number;
   /** batched: rows copied by the event/video table mirror. */
   mirroredRows: number;
@@ -862,6 +878,18 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         d1ResponseBytes: input.getD1ResponseBytes?.() ?? null,
         d1ReadReceipts: input.getD1ReadReceipts?.() ?? [],
         mirrorTables: mirrorTableStats,
+        inventory: {
+          publicEvents: eventIds.length,
+          publicVideos: videoIds.length,
+          indexedCreators: creatorIds.length,
+          builtCreators: creatorIds.length - skippedCreators.length,
+          skippedCreators: skippedCreators.length,
+          blockedCreators: blocked.length,
+          hiddenEvents: hiddenEvents.length,
+          hiddenVideos: hiddenVideos.length,
+          blockedKeys: manifest.blockedKeys.length,
+          mirroredRows: mirrorRows,
+        },
         creators: creatorIds.length - skippedCreators.length,
         mirroredRows: mirrorRows,
         skippedCreators,

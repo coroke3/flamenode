@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {fileURLToPath} from "node:url";
-import {main as produceMain} from "./produceSnapshots.ts";
+import {main as produceMain, type SnapshotInventoryReport} from "./produceSnapshots.ts";
+import type {D1ReadReceipt} from "./readPublicData.ts";
 import {publishApiArtifacts, type ApiArtifactBucket, type ApiArtifactPublishReport} from "./publishApiArtifacts.ts";
 
 const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
@@ -18,7 +19,8 @@ export interface BuildCommand {
 }
 export interface BuildReport {
   keys:number; bytes:number; d1Statements:number; d1ResponseBytes:number|null;
-  d1ReadReceipts:{scope:string;statements:number;responseBytes:number}[];
+  d1ReadReceipts:D1ReadReceipt[];
+  inventory:SnapshotInventoryReport;
   mirrorTables:Record<string,{statements:number;rows:number;pageRows:number[]}>;
   elapsedMs:number;
   buildElapsedMs:number; generation:string; snapshotDir?:string;
@@ -99,6 +101,7 @@ export async function buildPublicSite(
     const report={keys:result.report.keys,bytes:result.report.bytes,d1Statements:result.report.d1Statements,
       d1ResponseBytes:result.report.d1ResponseBytes??null,
       d1ReadReceipts:result.report.d1ReadReceipts??[],
+      inventory:result.report.inventory,
       mirrorTables:result.report.mirrorTables??{},
       elapsedMs:Math.round(performance.now()-started),
       buildElapsedMs:Math.round(performance.now()-started-result.report.elapsedMs),
