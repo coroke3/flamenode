@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  KV_ANALYTICS_QUERY,
   buildKvUsageReport,
   fetchKvAnalytics,
   getPreviousUtcDate,
   runCli,
   validateCompletedUtcDate,
 } from "./report-free-tier-kv-usage.mjs";
+test("GraphQL query uses the case-sensitive built-in String scalar", () => {
+  assert.match(
+    KV_ANALYTICS_QUERY,
+    /query FlameNodeKvBudget\(\$accountTag: String!, \$start: Date!, \$end: Date!\)/,
+  );
+  assert.doesNotMatch(KV_ANALYTICS_QUERY, /\$accountTag: string!/);
+});
+
 
 const DATE = "2026-12-02";
 const operations = (overrides = {}) => [
