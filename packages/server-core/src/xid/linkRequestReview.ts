@@ -515,6 +515,7 @@ export async function prepareXIdLinkApprovalMutation(
   }
 
   const statements: BatchItem<"sqlite">[] = [];
+  const preMutationAssertions: BatchItem<"sqlite">[] = [];
   const expected: Array<number | null> = [];
   const audits: AtomicAuditMutationInput["audits"][number][] = [];
   let notificationXUserId: string | null = null;
@@ -541,6 +542,20 @@ export async function prepareXIdLinkApprovalMutation(
           : "@" + submittedXUserId + " の既存aliasまたは正本が不整合のため、別名を安全に追加できません。",
       };
     }
+    // The applicant's approved link was read before asynchronous
+    // preparation. A concurrent unlink must not grant an alias to an
+    // identity the applicant no longer controls. Check the same pair
+    // inside the atomic approval batch; the existing conditional INSERT
+    // still independently checks target approval and alias collisions.
+    // CURRENT accepts both owner and manager links here: do not narrow
+    // the link-role policy or replace it with a reviewer/Active X check.
+    preMutationAssertions.push(db.run(assertCondition(sql`
+      EXISTS (
+        SELECT 1 FROM ${xUserAccountLinks}
+        WHERE ${xUserAccountLinks.auth_user_id} = ${requestedAuthUserId}
+          AND ${xUserAccountLinks.x_user_id} = ${targetXUserId}
+      )
+    `)));
     const aliasPlan = planXIdAliasApproval(db, {
       targetXUserId,
       submittedXUserId,
@@ -576,6 +591,32 @@ export async function prepareXIdLinkApprovalMutation(
         eq(xUserAccountLinks.auth_user_id, requestedAuthUserId),
       )!).limit(1)
     )[0];
+    // Skipping writes because the approved X or account link already
+    // exists also skips those mutations' CAS/unique constraints. Recheck
+    // the precise facts relied on, once inside the same atomic batch.
+    // A retained link can change role/provenance without blocking approval.
+    const retainedConditions: SQL[] = [];
+    if (xUser?.approval_status === "approved") {
+      retainedConditions.push(sql`
+        EXISTS (
+          SELECT 1 FROM ${xUsers}
+          WHERE ${xUsers.id} = ${effectiveXUserId}
+            AND ${xUsers.approval_status} = 'approved'
+        )
+      `);
+    }
+    if (duplicateLink) {
+      retainedConditions.push(sql`
+        EXISTS (
+          SELECT 1 FROM ${xUserAccountLinks}
+          WHERE ${xUserAccountLinks.auth_user_id} = ${requestedAuthUserId}
+            AND ${xUserAccountLinks.x_user_id} = ${effectiveXUserId}
+        )
+      `);
+    }
+    if (retainedConditions.length > 0) {
+      preMutationAssertions.push(db.run(assertCondition(and(...retainedConditions)!)));
+    }
     const xUserPlan = planXIdCanonicalApproval(db, {
       effectiveXUserId,
       xUser,
@@ -761,6 +802,7 @@ export async function prepareXIdLinkApprovalMutation(
     notificationXUserId,
     requesterPostApprovalActiveX,
     mutation: {
+      ...(preMutationAssertions.length > 0 ? { preMutationAssertions } : {}),
       mutationStatements: statements,
       expectedMutationChanges: expected,
       audits,
