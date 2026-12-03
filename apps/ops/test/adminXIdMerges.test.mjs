@@ -2,11 +2,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
-import { MemoryRouter, matchRoutes } from "react-router-dom";
+import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM, VirtualConsole } from "jsdom";
-import { createXIdMergesApi, xMergeReadPath } from "../.test-dist/apps/ops/src/api/xidMerges.js";
+import { createXIdMergesApi, xMergeReadPath, xMergeQueryFromSearchParams } from "../.test-dist/apps/ops/src/api/xidMerges.js";
 import { AdminXIdMerges, AdminXIdMergesContent, formatMergeTime, mergeStatusTone, isMergeRevertExpired } from "../.test-dist/apps/ops/src/routes/admin/AdminXIdMerges.js";
 import { useApiResult } from "../.test-dist/apps/ops/src/routes/useApiResult.js";
 
@@ -608,6 +608,72 @@ test("MIG-0732 U02a: explicit authorization loss clears mounted X merge data on 
     assert.doesNotMatch(target.textContent, /PRIVATE_MERGE_PREVIEW|vid\/1|@alice/);
     assert.equal(target.querySelector("table"), null);
     assert.match(target.textContent, /読み込み中/);
+
+    // Real route: an ambiguous impact must retire private data immediately,
+    // perform no GET, and never use first-value routing for repeated views.
+    const queryCalls=[];
+    let navigate, settleLate;
+    const publicList={...requests,selectedImpactId:"",requests:[{...merge,impact:[],preview:[]}]};
+    globalThis.fetch=(path,init)=>{
+      queryCalls.push({path,method:init.method,signal:init.signal});
+      if(queryCalls.length===1)return Promise.resolve(json(200,privateSnapshot));
+      if(queryCalls.length===2)return new Promise(resolve=>{settleLate=resolve});
+      if(path.endsWith("?view=reverts"))return Promise.resolve(json(200,reverts));
+      if(path.endsWith("?impact=mg1"))return Promise.resolve(json(200,privateSnapshot));
+      return Promise.resolve(json(200,publicList));
+    };
+    function QueryHarness(){
+      navigate=useNavigate();
+      return React.createElement(AdminXIdMerges);
+    }
+    const go=path=>actWithDiagnostics(async()=>navigate("/admin/x-id-merges"+path));
+    await actWithDiagnostics(async()=>root.render(React.createElement(MemoryRouter,{
+      key:"scalar-query-route",initialEntries:["/admin/x-id-merges?impact=mg1"],
+    },React.createElement(QueryHarness))));
+    assert.match(target.textContent,/PRIVATE_MERGE_PREVIEW_VIDEO/);
+    assert.equal(queryCalls.length,1);
+    await go("?impact=other");
+    assert.equal(queryCalls.length,2);
+    assert.match(target.textContent,/読み込み中/);
+    await go("?impact=mg1&impact=other");
+    assert.equal(queryCalls.length,2);
+    assert.equal(queryCalls[1].signal.aborted,true);
+    assert.match(target.textContent,/条件が重複/);
+    assert.equal(target.querySelector("table,form"),null);
+    assert.doesNotMatch(target.textContent,/PRIVATE_MERGE_PREVIEW|@alice/);
+    await actWithDiagnostics(async()=>settleLate(json(200,{...privateSnapshot,selectedImpactId:"other",
+      requests:privateSnapshot.requests.map(row=>({...row,id:"other"}))})));
+    assert.match(target.textContent,/条件が重複/);
+    assert.doesNotMatch(target.textContent,/PRIVATE_MERGE_PREVIEW|@alice/);
+    assert.equal(queryCalls.length,2);
+    const clear=target.querySelector('a[href="/admin/x-id-merges"]');
+    assert.ok(clear);
+    await actWithDiagnostics(async()=>clear.dispatchEvent(new dom.window.MouseEvent("click",{
+      bubbles:true,cancelable:true,button:0})));
+    assert.equal(queryCalls.length,3);
+    assert.equal(queryCalls[2].path,"/api/admin-read/x-id-merges");
+    assert.equal(target.querySelector('[aria-label="統合前の確認"]'),null);
+    await go("?view=reverts&view=reverts&impact=mg1");
+    assert.equal(queryCalls.length,4);
+    assert.equal(queryCalls[3].path,"/api/admin-read/x-id-merges?impact=mg1");
+    assert.match(target.textContent,/PRIVATE_MERGE_PREVIEW_VIDEO/);
+    await go("?view=reverts&impact=mg1&impact=mg1");
+    assert.equal(queryCalls.length,4);
+    assert.match(target.textContent,/条件が重複/);
+    assert.equal(target.querySelector("table,form"),null);
+    const revertClear=target.querySelector('a[href="/admin/x-id-merges?view=reverts"]');
+    assert.ok(revertClear);
+    await actWithDiagnostics(async()=>revertClear.dispatchEvent(new dom.window.MouseEvent("click",{
+      bubbles:true,cancelable:true,button:0})));
+    assert.deepEqual(queryCalls.map(({path,method})=>[path,method]),[
+      ["/api/admin-read/x-id-merges?impact=mg1","GET"],
+      ["/api/admin-read/x-id-merges?impact=other","GET"],
+      ["/api/admin-read/x-id-merges","GET"],
+      ["/api/admin-read/x-id-merges?impact=mg1","GET"],
+      ["/api/admin-read/x-id-merges?view=reverts","GET"],
+    ]);
+    assert.doesNotMatch(target.textContent,/PRIVATE_MERGE_PREVIEW|@alice/);
+    assert.equal(target.querySelector("form"),null);
   } finally {
     try {
       if (root) await actWithDiagnostics(async () => { root.unmount(); });
@@ -722,4 +788,33 @@ test("MIG-0732 U02a: only coherent final readable GET receipts reach schema or a
       }
     }
   }
+});
+
+test("MIG-0732 U02a: scalar merge query matches CURRENT and aborts before transport", async()=>{
+  const inputs=[
+    ["","requests","",false],
+    ["view=reverts","reverts","",false],
+    ["view=unknown&impact=mg1","requests","mg1",false],
+    ["view=reverts&view=reverts&impact=mg1","requests","mg1",false],
+    ["view=reverts&view=requests&impact=mg1","requests","mg1",false],
+    ["view=requests&view=reverts&impact=mg1","requests","mg1",false],
+    ["view=reverts&impact=mg1","reverts","",false],
+    ["impact=mg1&impact=mg1","requests","",true],
+    ["impact=mg1&impact=other","requests","",true],
+    ["impact=&impact=","requests","",true],
+    ["view=reverts&impact=mg1&impact=other","reverts","",true],
+    ["view=reverts&view=reverts&impact=mg1&impact=other","requests","",true],
+    ["impact="+encodeURIComponent(" 日本語/ +% "),"requests"," 日本語/ +% ",false],
+    ["impact="+encodeURIComponent("a".repeat(127)+"😀"),"requests","a".repeat(127)+"😀",false],
+  ];
+  for(const [query,view,impact,ambiguousImpact] of inputs){
+    assert.deepEqual(xMergeQueryFromSearchParams(new URLSearchParams(query)),{view,impact,ambiguousImpact});
+  }
+  const controller=new AbortController();controller.abort();
+  let calls=0;
+  const api=createXIdMergesApi(async()=>{calls++;throw Error("aborted fetch")});
+  for(const view of ["requests","reverts"])for(const impact of ["","mg1","a".repeat(129),"\ud800"]){
+    assert.deepEqual(await api.get(view,impact,controller.signal),{status:"unavailable"});
+  }
+  assert.equal(calls,0);
 });

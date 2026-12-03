@@ -2,7 +2,7 @@
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminXIdMergesResponse, AdminXMergeRequestRow } from "@flamenode/contracts";
-import { createXIdMergesApi, xMergeReadPath, type XMergeView } from "../../api/xidMerges.js";
+import { createXIdMergesApi, xMergeReadPath, xMergeQueryFromSearchParams, type XMergeView } from "../../api/xidMerges.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
@@ -62,16 +62,26 @@ function MergeAuditLink({ id }: { id: string }): React.ReactElement {
 }
 export function AdminXIdMerges(): React.ReactElement {
   const [params] = useSearchParams();
-  const view: XMergeView = params.get("view") === "reverts" ? "reverts" : "requests";
-  const impact = view === "requests" ? params.get("impact") ?? "" : "";
+  const { view, impact, ambiguousImpact } = xMergeQueryFromSearchParams(params);
   const [refreshKey, setRefreshKey] = React.useState(0);
   const api = React.useMemo(() => createXIdMergesApi((input, init) => fetch(input, init)), []);
-  const read = React.useCallback((signal: AbortSignal) => api.get(view, impact, signal), [api, view, impact]);
-  const result = useApiResult(read, xMergeReadPath(view, impact) ?? "invalid-x-merge-impact", refreshKey);
+  // A distinct invalid key retires any previously admitted private preview.
+  // The hook still runs unconditionally, but the ambiguous input makes no GET.
+  const read = React.useCallback((signal: AbortSignal) => ambiguousImpact
+    ? Promise.resolve({ status: "unavailable" as const })
+    : api.get(view, impact, signal), [api, view, impact, ambiguousImpact]);
+  const readKey = ambiguousImpact ? "ambiguous-x-merge-impact" :
+    xMergeReadPath(view, impact) ?? "invalid-x-merge-impact";
+  const result = useApiResult(read, readKey, refreshKey);
   React.useEffect(() => {
     if (result.status === "anonymous") window.location.assign("/entry");
     if (result.status === "forbidden") window.location.assign("/dashboard");
   }, [result.status]);
+  if (ambiguousImpact) return <div role="alert">
+    <p>影響確認の条件が重複しています。条件を解除してから再選択してください。</p>
+    <OpsLink href={view === "reverts" ? "/admin/x-id-merges?view=reverts" : "/admin/x-id-merges"}
+      className="fn-btn" prefetch={false}>影響確認の条件を解除</OpsLink>
+  </div>;
   if (result.status === "loading" || result.status === "anonymous" || result.status === "forbidden") {
     return <p role="status" aria-busy="true">読み込み中...</p>;
   }

@@ -25,6 +25,23 @@ const X_MERGE_IMPACT_LABELS = new Map([
   ["user.active_x_user_id", "利用中のActive X"],
 ]);
 
+/** CURRENT receives repeated Next searchParams as arrays, not first values.
+ * A repeated view cannot match "reverts"; a repeated impact cannot be
+ * trimmed as a scalar. Do not silently select or broaden an impact read.
+ */
+export function xMergeQueryFromSearchParams(params: URLSearchParams): {
+  view: XMergeView; impact: string; ambiguousImpact: boolean;
+} {
+  const views = params.getAll("view");
+  const impacts = params.getAll("impact");
+  const view = views.length === 1 && views[0] === "reverts" ? "reverts" : "requests";
+  return {
+    view,
+    impact: view === "requests" && impacts.length === 1 ? impacts[0]! : "",
+    ambiguousImpact: impacts.length > 1,
+  };
+}
+
 type XMergeReadPlan = { path: string; selected: string };
 
 /** Preserve CURRENT trim-before-slice while transporting only well-formed UTF-16. */
@@ -138,7 +155,7 @@ export function createXIdMergesApi(fetchFn: OpsFetch) {
   return {
     async get(view: XMergeView, impact = "", signal?: AbortSignal): Promise<OpsResult<AdminXIdMergesResponse>> {
       const path = xMergeReadPath(view, impact);
-      if (path === null) return { status: "unavailable" };
+      if (path === null || signal?.aborted) return { status: "unavailable" };
       // Do not classify or parse data from a followed admin-read redirect.
       const response = await getJson<unknown>(async (input, init) => {
         const receipt = await fetchFn(input, { ...init, redirect: "error" });
