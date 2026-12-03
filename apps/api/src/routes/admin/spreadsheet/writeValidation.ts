@@ -120,6 +120,14 @@ export function parseSpreadsheetCrudBody(
 }
 
 
+/** Reject text which cannot round-trip through a SQLite UTF-8 TEXT bind.
+ * The Unicode flag treats valid surrogate pairs as one scalar; it does not
+ * reject supplementary characters or an actual U+FFFD replacement character.
+ */
+function invalidSpreadsheetBindText(value: string): boolean {
+  return /[\u0000\uD800-\uDFFF]/u.test(value);
+}
+
 /** CURRENT error messages are stable, machine-readable API error codes. */
 export function validateSpreadsheetInputValues(
   ctx: SpreadsheetWriteValidationContext,
@@ -131,9 +139,9 @@ export function validateSpreadsheetInputValues(
       throw new Error("column_not_editable");
     }
     const value = row[key];
-    // A NUL in a JS string is silently truncated by node:sqlite TEXT bind.
-    // Never validate/audit one value and store another (also applies to PKs).
-    if (typeof value === "string" && value.includes("\0")) throw new Error("invalid_row");
+    // NUL may truncate on read, and lone surrogates replacement-decode on
+    // UTF-8 bind. Never validate/audit one value and store another.
+    if (typeof value === "string" && invalidSpreadsheetBindText(value)) throw new Error("invalid_row");
     const meta = ctx.columns.find((column) => column.name === key)!;
     if (value == null && meta.notNull) throw new Error("not_null_violation");
     const policy = getSpreadsheetColumnPolicy(ctx.def.table, key, meta.enumValues);
@@ -229,8 +237,8 @@ export function normalizeSpreadsheetPrimaryKey(
     if (value === undefined) throw new Error("missing_primary_key");
     const text = String(value);
     if (text.trim() === "") throw new Error("missing_primary_key");
-    // Some SQLite bindings truncate embedded NUL bytes at write/read time.
-    if (text.includes("\0")) throw new Error("invalid_row");
+    // Never let two different JS primary keys bind to the same TEXT value.
+    if (invalidSpreadsheetBindText(text)) throw new Error("invalid_row");
     normalized.push([key, text]);
   }
   return Object.fromEntries(normalized);
@@ -384,7 +392,7 @@ export function spreadsheetMutationToBoundSql(
       throw new Error("invalid_row");
     }
     if ((typeof value === "number" && !Number.isFinite(value)) ||
-        (typeof value === "string" && value.includes("\0"))) {
+        (typeof value === "string" && invalidSpreadsheetBindText(value))) {
       throw new Error("invalid_row");
     }
     queryChunks.push(sql.raw(pieces[index]), sql`${value}`);
@@ -529,8 +537,8 @@ export function buildSpreadsheetForeignKeyLookups(
       // Never coerce an object, number, or boolean into a different D1 bind
       // and potentially authorize a different row than the user's JSON.
       if (value != null && typeof value !== "string") throw new Error("invalid_row");
-      // SQLite TEXT bindings may truncate NUL; forbid that ambiguity.
-      if (typeof value === "string" && value.includes("\0")) throw new Error("invalid_row");
+      // A malformed JS string cannot prove the identity of a bound FK.
+      if (typeof value === "string" && invalidSpreadsheetBindText(value)) throw new Error("invalid_row");
       if (value == null || value === "" || seen.has(value)) continue;
       if (seen.size >= remainingValues) throw new Error("batch_too_large");
       seen.add(value);
@@ -585,7 +593,7 @@ export function assertSpreadsheetForeignKeyLookup(
     if (typeof cell === "number" && Number.isInteger(cell) &&
         !Number.isSafeInteger(cell)) throw new Error("invalid_snapshot");
     const value = String(cell);
-    if (value.includes("\0") || !requested.has(value) || found.has(value)) {
+    if (invalidSpreadsheetBindText(value) || !requested.has(value) || found.has(value)) {
       // The SQL WHERE clause cannot return unrequested or duplicate values
       // under the referenced-key uniqueness assumption.
       throw new Error("invalid_snapshot");

@@ -708,10 +708,76 @@ test("U02 preview token binds operator, table, schema and payload and rejects ex
   assert.equal(await verifySpreadsheetImportPreviewTokenEnvelope(token, secret, binding,
     { now: claims.expiresAt }), null);
   assert.equal(await verifySpreadsheetImportPreviewTokenEnvelope(corrupted, secret, binding, { now }), null);
+  // CURRENT verifies at the live-binding boundary, not the earlier
+  // request-entry clock. Exact expiration is invalid for verification;
+  // the later nonce SQL has its own inclusive expiry boundary.
+  const current = await import("../../../src/lib/admin/spreadsheet/importPreviewToken.ts");
+  const { isAuthenticatedSpreadsheetImportPreviewTimeValid } =
+    await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
+  for (const offset of [-31, -30, -1, 0, 1, 299, 300, 301]) {
+    const clock = claims.issuedAt + offset;
+    const expectedValid = offset >= -30 && offset < 300;
+    assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(verified, clock), expectedValid, "time " + offset);
+    assert.equal(Boolean(await current.verifySpreadsheetImportPreviewToken(token, secret, binding, { now: clock })), expectedValid);
+    assert.equal(Boolean(await verifySpreadsheetImportPreviewToken(token, secret, binding, { now: clock })), expectedValid);
+    assert.equal(Boolean(await verifySpreadsheetImportPreviewTokenEnvelope(token, secret, binding, { now: clock })), expectedValid);
+  }
+  for (const clock of [NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(isAuthenticatedSpreadsheetImportPreviewTimeValid(verified, clock), false);
+  }
   assert.throws(() => requireSpreadsheetImportPreviewSecret("short"), /preview_unavailable/);
   await assert.rejects(() => issueSpreadsheetImportPreviewToken(binding, secret, { now: 1800000000, nonce: "invalid" }), /preview_unavailable/);
 });
 
+
+
+test("MIG-0638 U02: preview issuer never signs a token beyond the verifier length cap", async () => {
+  const current = await import("../../../src/lib/admin/spreadsheet/importPreviewToken.ts");
+  const hono = await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
+  const secret = "this-is-a-valid-test-preview-secret-of-40-chars";
+  const options = { now: 1800000000, nonce: "12345678-1234-4234-8234-123456789abc" };
+  const base = {
+    operatorUserId: "operator-1", table: "video_events", mode: "upsert",
+    columns: ["video_id", "event_id", "notes"], primaryKeys: ["video_id", "event_id"],
+    payloadHash: "a".repeat(64), schemaFingerprint: "b".repeat(64),
+  };
+  const expectedLength = binding => {
+    const claims = { version: 1, ...binding, nonce: options.nonce,
+      issuedAt: options.now, expiresAt: options.now + 300 };
+    return "fn-spreadsheet-preview.v1".length + 2 +
+      Buffer.from(JSON.stringify(claims), "utf8").toString("base64url").length + 43;
+  };
+  let exactCap = false;
+  for (const unit of ["a", "あ", "🌀", '"', "\\", "\u0001", "\ud800"]) {
+    const bindingFor = n => ({ ...base, operatorUserId: unit.repeat(n) });
+    let lo = 0, hi = 20000;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (expectedLength(bindingFor(mid)) <= 16384) lo = mid;
+      else hi = mid;
+    }
+    for (const n of [1, lo - 1, lo, hi, hi + 1, 20000]) {
+      const binding = bindingFor(n);
+      const size = expectedLength(binding);
+      const previous = await current.issueSpreadsheetImportPreviewToken(binding, secret, options);
+      assert.equal(previous.token.length, size, "exact serialized UTF-8/base64url length");
+      const expected = { operatorUserId: binding.operatorUserId, table: binding.table, mode: binding.mode };
+      if (size <= 16384) {
+        const next = await hono.issueSpreadsheetImportPreviewToken(binding, secret, options);
+        assert.deepEqual(next, previous, "valid token bytes and claims remain CURRENT-compatible");
+        assert.deepEqual(await hono.verifySpreadsheetImportPreviewToken(next.token, secret, binding, options), next.claims);
+        assert.deepEqual(await hono.verifySpreadsheetImportPreviewTokenEnvelope(next.token, secret, expected, options), next.claims);
+        assert.deepEqual(await current.verifySpreadsheetImportPreviewToken(next.token, secret, binding, options), next.claims);
+        if (size === 16384) exactCap = true;
+      } else {
+        assert.equal(await hono.verifySpreadsheetImportPreviewToken(previous.token, secret, binding, options), null);
+        assert.equal(await hono.verifySpreadsheetImportPreviewTokenEnvelope(previous.token, secret, expected, options), null);
+        await assert.rejects(() => hono.issueSpreadsheetImportPreviewToken(binding, secret, options), /^Error: preview_unavailable$/);
+      }
+    }
+  }
+  assert.equal(exactCap, true, "the exact cap must remain accepted");
+});
 
 test("U02 verified import payload hash is reused only for its immutable exact row snapshot and domain", async (t) => {
   const { buildSpreadsheetImportPreviewBinding, issueSpreadsheetImportPreviewToken,
@@ -779,6 +845,27 @@ test("U02 verified import payload hash is reused only for its immutable exact ro
   assert.equal(payloadDigests, beforeForged + 1);
   assert.equal(await verifySpreadsheetImportPreviewPayloadForBinding(envelope, originalRows), null);
   assert.equal(await verifySpreadsheetImportPreviewPayloadForBinding(envelope, [{ id: "one", label: {} }]), null);
+
+  // Both digests are serialized synchronously before WebCrypto completes.
+  // A mutable caller object must not change the identity/domain associated
+  // with those already captured digest inputs, with or without proof reuse.
+  for (const verified of [undefined, proof]) {
+    const mutable = { ...verifiedInput, columns: [...verifiedInput.columns],
+      primaryKeys: [...verifiedInput.primaryKeys] };
+    const beforePayload = payloadDigests, beforeSchema = schemaDigests;
+    const pending = buildSpreadsheetImportPreviewBinding(mutable, verified);
+    mutable.operatorUserId = "different_operator";
+    mutable.table = "announcements";
+    mutable.mode = "insert";
+    mutable.rows = [{ id: "unrelated" }];
+    mutable.columns[0] = "other_column";
+    mutable.primaryKeys.push("extra");
+    const captured = await pending;
+    assert.deepEqual(captured, binding);
+    assert.equal(payloadDigests, beforePayload + (verified ? 0 : 1));
+    assert.equal(schemaDigests, beforeSchema + 1);
+    assert.deepEqual(await verifySpreadsheetImportPreviewToken(token, secret, captured, { now: 1800000001 }), envelope);
+  }
 });
 
 test("U02 nonce SQL enforces one-time, exact preview claims and expiry on real SQLite", async () => {
@@ -3766,4 +3853,118 @@ test("U02 RH-008 import preserves CR-delimited rows and enforces the logical 500
     assert.equal(prepareSpreadsheetImportRows({ text: makeText(500), columnNames, hasHeader: true, delimiter: "auto" }).rows.length, 500);
     assert.throws(() => prepareSpreadsheetImportRows({ text: makeText(501), columnNames, hasHeader: true, delimiter: "auto" }), /too_many_rows/);
   }
+});
+
+test("MIG-0638: TEXT bind admission rejects lone UTF-16 surrogates without rejecting Unicode scalars", async () => {
+  const {
+    normalizeSpreadsheetPrimaryKey, buildSpreadsheetForeignKeyLookups,
+    assertSpreadsheetForeignKeyLookup, prepareSpreadsheetImportMutationRows,
+    spreadsheetMutationToBoundSql, buildSpreadsheetAuditedInsert,
+    planSpreadsheetGuardedCrud,
+  } = await import("../src/routes/admin/spreadsheet/writeValidation.ts");
+  const columns = [
+    { name: "video_id", type: "TEXT", notNull: true, pk: 1 },
+    { name: "event_id", type: "TEXT", notNull: true, pk: 2 },
+    { name: "notes", type: "TEXT", notNull: false, pk: 0 },
+  ];
+  const ctx = {
+    def: resolveSpreadsheetTableDef("video_events", true),
+    columns, columnNames: columns.map(c => c.name), primaryKeys: ["video_id", "event_id"],
+  };
+  const foreignKeys = [{ column: "event_id", referencedTable: "events", referencedColumn: "id" }];
+  const row = (notes, event_id = "event-a") => ({ video_id: "video-a", event_id, notes });
+  const forgedSql = notes => ({
+    statement: 'INSERT INTO "video_events" ("video_id", "event_id", "notes") VALUES (?, ?, ?)',
+    binds: ["video-a", "event-a", notes],
+  });
+  let reads = 0;
+  const db = { prepare() { reads++; throw new Error("unexpected pre-read"); } };
+  const invalid = ["\ud800", "\udfff", "x\ud800", "\udc00x", "😀\ud800", "\ud800\ud800", "\udc00\udc00", "\udc00\ud800", "x\0y"];
+  for (const value of invalid) {
+    fails(ctx, { notes: value }, "invalid_row");
+    assert.throws(() => normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, row("ok", value)), /invalid_row/);
+    assert.throws(() => buildSpreadsheetForeignKeyLookups(foreignKeys, [row("ok", value)], 1), /invalid_row/);
+    assert.throws(() => spreadsheetMutationToBoundSql(ctx, forgedSql(value)), /invalid_row/);
+    assert.throws(() => assertSpreadsheetForeignKeyLookup(
+      { values: [value] }, [{ value }]), /invalid_snapshot/);
+    assert.deepEqual(prepareSpreadsheetImportMutationRows(ctx, [row(value), row("ok", value)]).errors,
+      [{ index: 0, message: "invalid_row" }, { index: 1, message: "invalid_row" }]);
+    await assert.rejects(() => planSpreadsheetGuardedCrud(db, ctx, {
+      method: "PATCH", table: "video_events", primaryKey: { video_id: "video-a", event_id: "event-a" },
+      column: "notes", value,
+    }, [], "actor", 1), /invalid_row/);
+  }
+  assert.equal(reads, 0);
+  for (const value of ["日本語", "😀", "\ud800\udc00", "\ufffd", "e\u0301", "é", " x "]) {
+    assert.equal(validateSpreadsheetInputValues(ctx, { notes: value }), undefined);
+    assert.deepEqual(normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, row("ok", value)),
+      { video_id: "video-a", event_id: value });
+    assert.deepEqual(buildSpreadsheetForeignKeyLookups(foreignKeys, [row("ok", value)], 1)[0].values, [value]);
+    assert.doesNotThrow(() => assertSpreadsheetForeignKeyLookup({ values: [value] }, [{ value }]));
+    const plan = buildSpreadsheetAuditedInsert(ctx, row(value), "actor");
+    assert.equal(plan.audit.after.notes, value);
+    assert.ok(plan.binds.includes(value));
+    assert.doesNotThrow(() => spreadsheetMutationToBoundSql(ctx, plan));
+  }
+  // Preserve unknown/readonly column errors before inspecting string bytes.
+  fails(ctx, { unknown: "\ud800" }, "unknown_column");
+});
+
+test("MIG-0638 U02: preview issuer validates signed claim shape and returns a detached nonce receipt", async (t) => {
+  const {
+    issueSpreadsheetImportPreviewToken,
+    verifySpreadsheetImportPreviewTokenEnvelope,
+    verifySpreadsheetImportPreviewToken,
+  } = await import("../src/routes/admin/spreadsheet/importPreviewToken.ts");
+  const secret = "test-preview-claim-receipt-0123456789abcdef";
+  const nonce = "44444444-4444-4444-8444-444444444444";
+  const now = 1800000000;
+  const make = () => ({
+    operatorUserId: "u_root", table: "video_events", mode: "upsert",
+    columns: ["video_id", "event_id"], primaryKeys: ["video_id", "event_id"],
+    payloadHash: "a".repeat(64), schemaFingerprint: "b".repeat(64),
+  });
+  const subtle = globalThis.crypto.subtle;
+  const original = subtle.sign;
+  let signs = 0;
+  t.mock.method(subtle, "sign", function (...args) {
+    signs++;
+    return original.apply(this, args);
+  });
+  for (const patch of [
+    { operatorUserId: "" }, { table: "bad-table" }, { mode: "replace" },
+    { columns: [] }, { columns: Array(1) }, { columns: ["id", null] },
+    { columns: Array(201).fill("id") }, { primaryKeys: [] },
+    { primaryKeys: Array(1) }, { primaryKeys: [""] },
+    { payloadHash: "A".repeat(64) }, { schemaFingerprint: "b".repeat(63) },
+    { version: 2 }, { toJSON() { return null; } },
+    { toJSON() { throw Error("private"); } },
+  ]) {
+    await assert.rejects(() => issueSpreadsheetImportPreviewToken({ ...make(), ...patch }, secret, { now, nonce }),
+      /preview_unavailable/);
+  }
+  for (const invalidNow of [NaN, Infinity, -Infinity, 1.5, Number.MAX_SAFE_INTEGER - 299, "1800000000"]) {
+    await assert.rejects(() => issueSpreadsheetImportPreviewToken(make(), secret, { now: invalidNow, nonce }),
+      /preview_unavailable/);
+  }
+  assert.equal(signs, 0, "no HMAC signing for impossible claim receipts");
+
+  for (const clock of [now, Number.MAX_SAFE_INTEGER - 300]) {
+    const binding = make();
+    const expected = make();
+    const pending = issueSpreadsheetImportPreviewToken(binding, secret, { now: clock, nonce });
+    binding.columns[0] = "other_column";
+    binding.primaryKeys.push("extra");
+    const issued = await pending;
+    const signedClaims = JSON.parse(Buffer.from(issued.token.split(".")[2], "base64url").toString("utf8"));
+    assert.deepEqual(issued.claims, signedClaims);
+    assert.deepEqual(issued.claims.columns, expected.columns);
+    assert.deepEqual(issued.claims.primaryKeys, expected.primaryKeys);
+    assert.equal(issued.claims.expiresAt, clock + 300);
+    for (const verify of [verifySpreadsheetImportPreviewTokenEnvelope, verifySpreadsheetImportPreviewToken]) {
+      assert.deepEqual(await verify(issued.token, secret, expected, { now: clock }), signedClaims);
+      assert.equal(await verify(issued.token, secret, expected, { now: clock + 300 }), null);
+    }
+  }
+  assert.equal(signs, 2);
 });

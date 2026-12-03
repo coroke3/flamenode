@@ -32,6 +32,7 @@ import { assertSpreadsheetImportColumns, collectSpreadsheetImportColumns, prepar
 import {
   buildSpreadsheetImportPreviewBinding,
   issueSpreadsheetImportPreviewToken,
+  isAuthenticatedSpreadsheetImportPreviewTimeValid,
   matchesAuthenticatedSpreadsheetImportPreviewBinding,
   requireSpreadsheetImportPreviewSecret,
   verifySpreadsheetImportPreviewToken,
@@ -217,7 +218,6 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     const readCounter = { reads: 0 };
     const countedDb = countingRawDb(rawDb, readCounter);
     const previewToken = typeof rawBody.previewToken === "string" ? rawBody.previewToken : "";
-    const nowSeconds = Math.floor(Date.now() / 1000);
     let secret: string | null = null;
     let authenticatedEnvelope: SpreadsheetImportPreviewClaims | null = null;
     let verifiedPayload: Awaited<ReturnType<typeof verifySpreadsheetImportPreviewPayloadForBinding>> = null;
@@ -247,7 +247,6 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         previewToken,
         secret,
         { operatorUserId: user.id, table, mode },
-        { now: nowSeconds },
       );
       if (!envelope) {
         return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
@@ -417,16 +416,14 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
     if (!previewToken) {
       return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
     }
-    // The allowlisted early path already verified the exact immutable token
-    // with signingSecret and the same nowSeconds. Reuse only that request's
-    // authenticated claims, but still compare every live binding field
-    // (including schema fingerprint, column/PK order and payload digest).
+    // Reuse only this request's authenticated envelope. CURRENT verifies
+    // after the live binding is built, so repeat the cheap time predicate
+    // at this boundary without repeating HMAC or reading D1.
     const claims = authenticatedEnvelope
-      ? (matchesAuthenticatedSpreadsheetImportPreviewBinding(authenticatedEnvelope, previewBinding)
+      ? (matchesAuthenticatedSpreadsheetImportPreviewBinding(authenticatedEnvelope, previewBinding) &&
+          isAuthenticatedSpreadsheetImportPreviewTimeValid(authenticatedEnvelope)
           ? authenticatedEnvelope : null)
-      : await verifySpreadsheetImportPreviewToken(previewToken, signingSecret, previewBinding, {
-          now: nowSeconds,
-        });
+      : await verifySpreadsheetImportPreviewToken(previewToken, signingSecret, previewBinding);
     if (!claims) {
       return c.json({ error: "preview_required" }, 409, PRIVATE_HEADERS);
     }
@@ -604,9 +601,17 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
         : [];
     const callerQueryCount = 3 + readCounter.reads + videoReads;
 
+    // CURRENT samples consumption after preparation and its nonce CAS
+    // permits equality at expiration. Do not impose an issuedAt lower
+    // bound here: the verifier intentionally allows 30 seconds of skew,
+    // and CURRENT's CAS has no such lower bound.
+    const consumedAt = Math.floor(Date.now() / 1000);
+    if (!Number.isSafeInteger(consumedAt) || consumedAt > claims.expiresAt) {
+      throw new Error("preview_required");
+    }
     const atomic = await buildImportAtomicBatch(db, ctx, planned, claims, {
       authorizedActorId: user.id,
-      consumedAt: nowSeconds,
+      consumedAt,
       callerQueryCount,
       queueTargets,
       preloaded,

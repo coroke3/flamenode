@@ -29,7 +29,13 @@ function assertSpreadsheetContentLength(req: Request): void {
   if (raw === null) return;
   const normalized = raw.trim();
   if (!/^\d+$/.test(normalized)) throw invalidJson();
-  if (BigInt(normalized) > BigInt(SPREADSHEET_JSON_BODY_MAX_BYTES)) {
+  // Compare the decimal spelling after stripping leading zeroes. The header
+  // can be far longer than the seven-digit bound; no arbitrary-precision
+  // integer allocation is needed to reject it.
+  const significant = normalized.replace(/^0+/, "");
+  const max = String(SPREADSHEET_JSON_BODY_MAX_BYTES);
+  if (significant.length > max.length ||
+      (significant.length === max.length && significant > max)) {
     throw new Error("payload_too_large");
   }
 }

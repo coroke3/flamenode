@@ -17,12 +17,16 @@ function request(body, headers = {}) {
   });
 }
 
-test("U01b body reader matches CURRENT outside the explicit incomplete-body cleanup delta", () => {
+test("U01b body reader matches CURRENT outside the explicit cleanup and decimal-comparison deltas", () => {
   assert.ok(current.includes(marker));
   assert.ok(target.includes(marker));
   let expected = current.slice(current.indexOf(marker)).trimEnd();
-  // The only deliberate divergence is the four stream-cleanup substitutions.
+  // Explicit TARGET cleanup and equivalent bounded decimal comparison.
   const edits = [
+    [
+      "  if (BigInt(normalized) > BigInt(SPREADSHEET_JSON_BODY_MAX_BYTES)) {",
+      "  // Compare the decimal spelling after stripping leading zeroes. The header\n  // can be far longer than the seven-digit bound; no arbitrary-precision\n  // integer allocation is needed to reject it.\n  const significant = normalized.replace(/^0+/, \"\");\n  const max = String(SPREADSHEET_JSON_BODY_MAX_BYTES);\n  if (significant.length > max.length ||\n      (significant.length === max.length && significant > max)) {"
+    ],
     [
       "  let text = \"\";",
       "  let text = \"\";\n  let reachedEof = false;"
@@ -76,6 +80,36 @@ test("rejects Content-Length overflow and malformed length before body read", as
     await assert.rejects(() => readSpreadsheetJsonBody(fake),
       new RegExp(length === String(SPREADSHEET_JSON_BODY_MAX_BYTES + 1) ? "payload_too_large" : "invalid_json"));
     assert.equal(accessed, false);
+  }
+});
+
+test("U01b: decimal Content-Length bound preserves leading zeroes and malformed precedence", async () => {
+  const cap = SPREADSHEET_JSON_BODY_MAX_BYTES;
+  const longZeros = "0".repeat(65536);
+  for (const length of ["0", "000", String(cap - 1), String(cap), "000" + cap,
+    longZeros, longZeros + cap, "  " + cap + "  "]) {
+    assert.deepEqual(await readSpreadsheetJsonBody(request("{}", {
+      "content-length": length,
+    })), {}, "bounded decimal header");
+  }
+  for (const [length, expected] of [
+    [String(cap + 1), "payload_too_large"],
+    [longZeros + (cap + 1), "payload_too_large"],
+    ["9".repeat(65536), "payload_too_large"],
+    ["9".repeat(65536) + "x", "invalid_json"],
+    ["+1", "invalid_json"], ["1e7", "invalid_json"],
+    ["１２", "invalid_json"], ["", "invalid_json"], ["0 1", "invalid_json"],
+  ]) {
+    let accessed = false;
+    const fake = {
+      // The synthetic header port also exercises malformed non-ByteString
+      // input, which the native Headers constructor rejects before parsing.
+      headers: { get(name) { return name === "content-type" ? "application/json"
+        : name === "content-length" ? length : null; } },
+      body: { getReader() { accessed = true; throw new Error("must not read"); } },
+    };
+    await assert.rejects(() => readSpreadsheetJsonBody(fake), { message: expected });
+    assert.equal(accessed, false, "invalid header never opens body");
   }
 });
 

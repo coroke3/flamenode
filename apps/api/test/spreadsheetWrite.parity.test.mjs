@@ -4092,4 +4092,95 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 RH-008: live-binding preview TTL and CURRENT clock skew after async preflight", async () => {
+    const cases = [
+      { table: "software_catalog", rows: [{ id: "sw-base", name: "After preflight" }], updated: 1, inserted: 0, skipped: 0 },
+      { table: "software_catalog", rows: [{ id: "sw-base" }], updated: 0, inserted: 0, skipped: 1 },
+      { table: "video_chapters", rows: [{ id: "chapter-ttl", video_id: "av-pending-1", chapter_time: "12.5", chapter_label: "TTL", created_at: "101", updated_at: "101" }], updated: 0, inserted: 1, skipped: 0 },
+    ];
+    for (const scenario of cases) {
+      for (const boundary of ["before-expiry", "at-expiry", "after-expiry", "before-issued", "skew-limit", "outside-skew"]) {
+        resetAllCaches();
+        const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+        const originalNow = Date.now;
+        const originalPrepare = honoD1.prepare;
+        try {
+          const body = { table: scenario.table, mode: "upsert", rows: scenario.rows };
+          const preview = await callHono("POST", "/import", { ...body, dryRun: true });
+          assert.equal(preview.status, 200);
+          const nonce = honoSqlite.prepare(
+            "SELECT nonce, created_at, expires_at FROM spreadsheet_import_runs ORDER BY rowid DESC LIMIT 1",
+          ).get();
+          const targetSeconds = boundary === "before-issued" ? nonce.created_at - 1
+            : boundary === "skew-limit" ? nonce.created_at - 30
+            : boundary === "outside-skew" ? nonce.created_at - 31
+            : nonce.expires_at + (boundary === "before-expiry" ? -1 : boundary === "after-expiry" ? 1 : 0);
+          let clockMs = (nonce.created_at + 1) * 1000;
+          Date.now = () => clockMs;
+          let preflights = 0;
+          honoD1.prepare = (sql) => {
+            const statement = originalPrepare(sql);
+            const combined = sql.startsWith("WITH catalog AS (") &&
+              (scenario.table === "software_catalog"
+                ? sql.includes('SELECT * FROM "software_catalog"')
+                : sql.includes('JOIN "video_chapters"'));
+            if (!combined) return statement;
+            return {
+              ...statement,
+              bind(...params) {
+                const bound = statement.bind(...params);
+                return {
+                  ...bound,
+                  async all() {
+                    const receipt = await bound.all();
+                    preflights++;
+                    clockMs = targetSeconds * 1000;
+                    return receipt;
+                  },
+                };
+              },
+            };
+          };
+          const snapshot = () => ({
+            rows: honoSqlite.prepare('SELECT * FROM "' + scenario.table + '" ORDER BY id').all(),
+            nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
+            audits: allAudits(honoSqlite),
+            queue: allQueueRows(honoSqlite),
+          });
+          resetAllCaches();
+          const before = snapshot();
+          const stats = { ...honoD1.stats };
+          const result = await callHono("POST", "/import", { ...body, previewToken: preview.body.previewToken });
+          assert.equal(preflights, 1, boundary);
+          assert.match(result.headers.get("cache-control"), /private.*no-store/);
+          assert.equal(honoD1.stats.reads - stats.reads, 4, "no additional D1 reads; known S3 overrun remains");
+          const saved = honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?").get(nonce.nonce);
+          if (boundary === "at-expiry" || boundary === "after-expiry" || boundary === "outside-skew") {
+            assert.equal(result.status, 409, boundary);
+            assert.deepEqual(result.body, { error: "preview_required" });
+            assert.equal(saved.consumed_at, null);
+            assert.equal(honoD1.stats.writes, stats.writes);
+            assert.equal(honoD1.stats.batches, stats.batches);
+            assert.deepEqual(snapshot(), before, "expired or outside-skew token cannot mutate any state");
+          } else {
+            assert.equal(result.status, 200, JSON.stringify(result.body));
+            contracts.AdminSpreadsheetImportApplyResponseSchema.parse(result.body);
+            assert.deepEqual([result.body.updated, result.body.inserted, result.body.skipped],
+              [scenario.updated, scenario.inserted, scenario.skipped]);
+            assert.equal(saved.consumed_at, targetSeconds);
+            assert.equal(honoD1.stats.batches - stats.batches, 1);
+            assert.equal(allAudits(honoSqlite).length - before.audits.length, 1 + scenario.updated + scenario.inserted);
+          }
+        } finally {
+          Date.now = originalNow;
+          honoD1.prepare = originalPrepare;
+          resetAllCaches();
+          curSqlite.close();
+          honoSqlite.close();
+        }
+      }
+    }
+  });
+
 }

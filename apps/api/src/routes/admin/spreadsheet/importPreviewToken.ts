@@ -151,7 +151,7 @@ class VerifiedSpreadsheetImportPayload {
   get rows() { return this.#rows; }
 
   static hashFor(proof: VerifiedSpreadsheetImportPayload | null | undefined,
-    input: SpreadsheetImportPreviewBindingInput): string | null {
+    input: Pick<SpreadsheetImportPreviewBindingInput, "rows" | "table" | "mode">): string | null {
     if (typeof proof !== "object" || proof === null || !(#rows in proof)) return null;
     return proof.#rows === input.rows && proof.#table === input.table &&
       proof.#mode === input.mode ? proof.#hash : null;
@@ -162,16 +162,19 @@ export async function buildSpreadsheetImportPreviewBinding(
   input: SpreadsheetImportPreviewBindingInput,
   verifiedPayload?: VerifiedSpreadsheetImportPayload | null,
 ): Promise<SpreadsheetImportPreviewBinding> {
+  // Use one captured identity/domain for both digest inputs, proof lookup,
+  // and the binding returned after asynchronous WebCrypto completion.
+  const { operatorUserId, table, mode, rows } = input;
   const columns = [...input.columns];
   const primaryKeys = [...input.primaryKeys];
   const [payloadHash, schemaFingerprint] = await Promise.all([
-    VerifiedSpreadsheetImportPayload.hashFor(verifiedPayload, input) ?? buildStableSha256Token({
-      table: input.table,
-      mode: input.mode,
-      rows: input.rows,
+    VerifiedSpreadsheetImportPayload.hashFor(verifiedPayload, { rows, table, mode }) ?? buildStableSha256Token({
+      table,
+      mode,
+      rows,
     }),
     buildStableSha256Token({
-      table: input.table,
+      table,
       columns: input.schemaColumns.map((column) => ({
         name: column.name,
         type: column.type,
@@ -185,9 +188,9 @@ export async function buildSpreadsheetImportPreviewBinding(
     }),
   ]);
   return {
-    operatorUserId: input.operatorUserId,
-    table: input.table,
-    mode: input.mode,
+    operatorUserId,
+    table,
+    mode,
     columns,
     primaryKeys,
     payloadHash,
@@ -211,11 +214,39 @@ export async function issueSpreadsheetImportPreviewToken(
     issuedAt: now,
     expiresAt: now + SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS,
   };
-  const encodedClaims = toBase64Url(
-    new TextEncoder().encode(JSON.stringify(claims)),
-  );
+  // Do not issue a token that either verifier will reject solely because
+  // of its length. Check before base64 allocation and HMAC signing; the
+  // caller can then fail before persisting an unusable preview nonce.
+  let claimText: string;
+  let wireClaims: unknown;
+  try {
+    claimText = JSON.stringify(claims);
+    if (typeof claimText !== "string" || claimText.length > MAX_TOKEN_LENGTH) {
+      throw new Error("preview_unavailable");
+    }
+    // Validate the actual signed representation. JSON serialization can
+    // turn sparse arrays into null elements and nonfinite times into null.
+    // Retain an independent snapshot for the nonce receipt returned after
+    // asynchronous signing, instead of sharing the caller's mutable arrays.
+    wireClaims = JSON.parse(claimText);
+  } catch {
+    throw new Error("preview_unavailable");
+  }
+  if (!isClaims(wireClaims) || !Number.isSafeInteger(now) ||
+      wireClaims.nonce !== nonce || wireClaims.issuedAt !== now ||
+      wireClaims.expiresAt !== now + SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS ||
+      wireClaims.expiresAt - wireClaims.issuedAt !== SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS) {
+    throw new Error("preview_unavailable");
+  }
+  const claimBytes = new TextEncoder().encode(claimText);
+  const encodedClaimsLength = Math.ceil(claimBytes.byteLength * 4 / 3);
+  // Unpadded base64url of the fixed 32-byte HMAC-SHA256 is 43 characters.
+  if (TOKEN_PREFIX.length + 2 + encodedClaimsLength + 43 > MAX_TOKEN_LENGTH) {
+    throw new Error("preview_unavailable");
+  }
+  const encodedClaims = toBase64Url(claimBytes);
   const signature = toBase64Url(await sign(signingSecret, encodedClaims));
-  return { token: `${TOKEN_PREFIX}.${encodedClaims}.${signature}`, claims };
+  return { token: `${TOKEN_PREFIX}.${encodedClaims}.${signature}`, claims: wireClaims };
 }
 
 function stringArray(value: unknown): value is string[] {
@@ -245,8 +276,23 @@ function isClaims(value: unknown): value is SpreadsheetImportPreviewClaims {
   );
 }
 
+/** Time validation for already authenticated, shape-checked preview claims.
+ * The live-binding checkpoint must sample the clock again after async reads.
+ * This does not authenticate claims or replace the atomic nonce CAS.
+ */
+export function isAuthenticatedSpreadsheetImportPreviewTimeValid(
+  claims: SpreadsheetImportPreviewClaims,
+  now = Math.floor(Date.now() / 1000),
+): boolean {
+  return Number.isSafeInteger(now) &&
+    claims.issuedAt <= now + CLOCK_SKEW_SECONDS &&
+    claims.expiresAt > now &&
+    claims.expiresAt - claims.issuedAt === SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS;
+}
+
 /** Compare all live binding fields only; callers MUST already have authenticated
- * the claims with the same secret, request identity and fixed request clock.
+ * the claims with the same secret and request identity. Check the live clock
+ * separately when reusing an envelope after asynchronous preparation.
  * This is not a token verifier or a substitute for nonce/CAS admission. */
 export function matchesAuthenticatedSpreadsheetImportPreviewBinding(
   claims: SpreadsheetImportPreviewClaims,
@@ -305,9 +351,7 @@ export async function verifySpreadsheetImportPreviewTokenEnvelope(
     const now = options.now ?? Math.floor(Date.now() / 1000);
     if (claims.operatorUserId !== expected.operatorUserId ||
         claims.table !== expected.table || claims.mode !== expected.mode ||
-        claims.issuedAt > now + CLOCK_SKEW_SECONDS ||
-        claims.expiresAt <= now ||
-        claims.expiresAt - claims.issuedAt !== SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS) {
+        !isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, now)) {
       return null;
     }
     return claims;
@@ -380,14 +424,7 @@ export async function verifySpreadsheetImportPreviewToken(
     const claims = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;
     if (!isClaims(claims) || !matchesAuthenticatedSpreadsheetImportPreviewBinding(claims, expected)) return null;
     const now = options.now ?? Math.floor(Date.now() / 1000);
-    if (claims.issuedAt > now + CLOCK_SKEW_SECONDS) return null;
-    if (claims.expiresAt <= now) return null;
-    if (
-      claims.expiresAt - claims.issuedAt !==
-      SPREADSHEET_IMPORT_PREVIEW_TTL_SECONDS
-    ) {
-      return null;
-    }
+    if (!isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, now)) return null;
     return claims;
   } catch {
     return null;
