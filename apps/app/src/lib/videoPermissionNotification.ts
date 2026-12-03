@@ -83,6 +83,11 @@ function notificationSiteOrigin(
   ) {
     throw new Error("NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN");
   }
+  // The staged Hono notification writer only permits HTTP with an
+  // explicit local-preview flag. Production preview must not promise it.
+  if (env.NODE_ENV === "production" && url.protocol !== "https:") {
+    throw new Error("NEXT_PUBLIC_SITE_URL_HTTPS_REQUIRED");
+  }
   return url.origin;
 }
 
@@ -121,14 +126,6 @@ function buildNotificationBlocks(blocks: DiscordBlock[]): string {
   return sections.join("\n\n");
 }
 
-function linkLine(
-  label: string,
-  path: string,
-  env: NotificationUrlEnv,
-): string {
-  return `${label}\n${appUrl(path, env)}`;
-}
-
 function escapeDiscordMention(text: string): string {
   return text
     .replace(/@/g, "@\u200b")
@@ -141,7 +138,16 @@ export function buildVideoEditPermissionGrantedNotification(args: {
   videoId: string;
   videoTitle: string;
 }, env: NotificationUrlEnv): VideoEditPermissionGrantedNotification {
-  const editUrl = appUrl(`/dashboard/edit/${args.videoId}`, env);
+  // Match the canonical Hono writer's encoded single resource segment.
+  // Empty/dot IDs cannot address an edit resource; they are also rejected
+  // by the permission write adapter. Never normalize them to another path.
+  if (!args.videoId || args.videoId === "." || args.videoId === "..") {
+    throw new Error("NOTIFICATION_VIDEO_ID_INVALID");
+  }
+  let segment: string;
+  try { segment = encodeURIComponent(args.videoId); }
+  catch { throw new Error("NOTIFICATION_VIDEO_ID_INVALID"); }
+  const editUrl = appUrl(`/dashboard/edit/${segment}`, env);
   const title = escapeDiscordMention(args.videoTitle);
   const content = buildNotificationBlocks([
     {
@@ -155,7 +161,7 @@ export function buildVideoEditPermissionGrantedNotification(args: {
       heading: "■ 次に行うこと",
       lines: [
         "編集画面を開き、担当範囲の修正を行ってください。",
-        linkLine("編集画面を開く", `/dashboard/edit/${args.videoId}`, env),
+        `編集画面を開く\n${editUrl}`,
       ],
     },
   ]);

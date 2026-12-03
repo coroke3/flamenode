@@ -38,15 +38,34 @@ test("MIG-0715 U03 uses supplied canonical origin, not browser or process origin
   }
 });
 
-test("MIG-0715 U03 neutralizes mentions and preserves CURRENT URL path semantics", () => {
+test("MIG-0715 U03 neutralizes mentions and uses the exact Hono edit resource segment", () => {
   const title = "@everyone <@123> @here";
-  for (const [videoId, expected] of [["vid 1", "vid%201"], ["a/b", "a/b"], ["a%2Fb", "a%2Fb"], ["", ""]]) {
+  for (const videoId of [
+    "v1", "vid 1", "a/b", "a%2Fb", "%2e", "%2e%2e", "a?b#c", "a\\b",
+    "a/../b", "a\n\tb", "日本語😀", " a ", "...", "/", "?", "#", "a%", "a\0b", "a+b", "a&b",
+  ]) {
     const result = build({ videoId, videoTitle: title }, production);
-    assert.equal(result.url, `https://canonical.example/dashboard/edit/${expected}`);
-    assert.ok(result.content.endsWith(result.url));
+    const url = new URL(result.url);
+    assert.equal(result.url, "https://canonical.example/dashboard/edit/" + encodeURIComponent(videoId));
+    assert.ok(result.content.endsWith("\n" + result.url));
     assert.ok(result.content.includes("@\u200beveryone \\<@\u200b123\\> @\u200bhere"));
-    if (videoId) assert.equal(result.video_id, videoId);
-    else assert.equal(Object.hasOwn(result, "video_id"), false);
+    assert.equal(result.video_id, videoId);
+    assert.equal(url.search, "");
+    assert.equal(url.hash, "");
+    assert.equal(url.pathname.split("/").length, 4);
+    assert.equal(decodeURIComponent(url.pathname.slice("/dashboard/edit/".length)), videoId);
+  }
+  for (const videoId of ["", ".", "..", "\ud800", "\udfff", "a\ud800b", "\udc00a"]) {
+    assert.throws(() => build({ videoId, videoTitle: title }, production), { message: "NOTIFICATION_VIDEO_ID_INVALID" });
+  }
+});
+
+test("MIG-0715 U03 production notification previews require HTTPS, not merely a non-loopback origin", () => {
+  for (const origin of ["http://canonical.example", "http://canonical.example:8080", "http://192.0.2.1"]) {
+    assert.throws(() => build(args, { ...production, NEXT_PUBLIC_SITE_URL: origin }), { message: "NEXT_PUBLIC_SITE_URL_HTTPS_REQUIRED" });
+    for (const NODE_ENV of ["development", "test"]) {
+      assert.equal(build(args, { NEXT_PUBLIC_SITE_URL: origin, NODE_ENV }).url, origin + "/dashboard/edit/v1");
+    }
   }
 });
 

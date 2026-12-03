@@ -397,6 +397,7 @@ test("MIG-0715 U03 absent or invalid preview configuration blocks grant but not 
       { NEXT_PUBLIC_SITE_URL: "https://canonical.example/path", NODE_ENV: "production" },
       { NEXT_PUBLIC_SITE_URL: "https://user:pass@canonical.example", NODE_ENV: "production" },
       { NEXT_PUBLIC_SITE_URL: "http://localhost:3000", NODE_ENV: "production" },
+      { NEXT_PUBLIC_SITE_URL: "http://canonical.example", NODE_ENV: "production" },
     ]) {
       const before = sent.length;
       const m = await mount({ notificationUrlEnv });
@@ -446,5 +447,38 @@ test("MIG-0715 U03 preview authority rotation retires stale grant confirmation",
     assert.equal(sent.length, 1);
     assert.equal(JSON.parse(sent[0].init.body).notify, false);
     assert.equal(m.refreshed, 1);
+  } finally { await m.unmount(); globalThis.fetch = priorFetch; }
+});
+
+
+test("MIG-0715 U03 grant preview and write address share the exact encoded video resource", async () => {
+  const priorFetch = globalThis.fetch;
+  const videoId = "a/b?c#d%2F";
+  const encoded = encodeURIComponent(videoId);
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, videoId }), { status: 200 });
+  };
+  const m = await mount({ videoId });
+  try {
+    await press(button(m.container, "公開メンバー @second"));
+    const preview = m.container.querySelector(".vcollab-previewBox");
+    assert.ok(preview.textContent.endsWith("https://canonical.example/dashboard/edit/" + encoded));
+    assert.equal(sent.length, 0);
+    await press(button(m.container, "付与して通知する"));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].url, "/api/videos/" + encoded + "/collaborators/second");
+    assert.equal(JSON.parse(sent[0].init.body).notify, true);
+    assert.equal(m.refreshed, 1);
+
+    for (const invalid of ["", ".", "..", "\ud800"]) {
+      await m.rerender({ videoId: invalid });
+      await press(button(m.container, "公開メンバー @second"));
+      assert.equal(m.container.querySelector('[role="alertdialog"]'), null);
+      assert.equal(m.container.querySelector(".vcollab-previewBox"), null);
+      assert.match(m.container.textContent, /通知内容を確認できません/);
+      assert.equal(sent.length, 1, "invalid edit ID must not open a grant confirmation or write");
+    }
   } finally { await m.unmount(); globalThis.fetch = priorFetch; }
 });
