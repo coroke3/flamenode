@@ -608,7 +608,9 @@ test("fetchLiveSlots: ok, non-ok and thrown reads", async () => {
   const ok = await fetchLiveSlots("a b", undefined, async (url, init) => {
     assert.equal(url, "/api/live/events/a%20b/slots");
     assert.equal(init.credentials, "omit");
-    return { ok: true, json: async () => ({ slots: [{ id: "x", status: "available" }] }) };
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "error");
+    return { ok: true, status: 200, json: async () => ({ event_id: "a b", truncated: false, slots: [{ id: "x", status: "available" }] }) };
   });
   assert.equal(ok.slots.length, 1);
   assert.equal(await fetchLiveSlots("a", undefined, async () => ({ ok: false })), null);
@@ -855,7 +857,7 @@ test("Island /event/[id]: live slots fill the counts; a failed read keeps the st
     await act(async () => r.unmount());
     return out;
   };
-  const ok = await run(async () => ({ ok: true, json: async () => ({ slots: [{ id: "s1", status: "reserved" }, { id: "s2", status: "available" }, { id: "s3", status: "submitted" }, { id: "s4", status: "available" }] }) }));
+  const ok = await run(async () => ({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [{ id: "s1", status: "reserved" }, { id: "s2", status: "available" }, { id: "s3", status: "submitted" }, { id: "s4", status: "available" }] }) }));
   assert.ok(ok.includes("2 / 4"), ok);
   assert.ok(ok.includes("模範囚"));
   const bad = await run(async () => ({ ok: false, status: 503 }));
@@ -880,7 +882,7 @@ test("Island /event/[id]: live slots fill the counts; a failed read keeps the st
 test("Island /event/[id]/slots: pending -> live names; failure notice; never a button", { skip: skipUi }, async () => {
   const detail = detailOf("autumn-collab-2026");
   const props = { detail, builtAt: NOW };
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ slots: [{ id: "s1", status: "reserved", display_name: "おたこ" }, { id: "s2", status: "available" }, { id: "s3", status: "available" }, { id: "s4", status: "available" }] }) });
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [{ id: "s1", status: "reserved", display_name: "おたこ" }, { id: "s2", status: "available" }, { id: "s3", status: "available" }, { id: "s4", status: "available" }] }) });
   document.body.innerHTML = "";
   let c = mount();
   c.innerHTML = renderToString(h(EventSlotsIsland, props));
@@ -932,7 +934,7 @@ test("MIG-0514 U03a read-only viewer notice hydrates privately and never replace
     }) };
     assert.ok(String(url).startsWith("/api/live/events/"), "public slots use RH-020");
     assert.equal(init.credentials, "omit");
-    return { ok: true, json: async () => ({ slots: [
+    return { ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
       { id: "s1", status: "reserved", display_name: "公開枠の名前" },
       { id: "s2", status: "available" }, { id: "s3", status: "available" },
       { id: "s4", status: "available" },
@@ -976,7 +978,7 @@ test("MIG-0514 U03a RH-014 outage preserves public grid and denies actions", { s
   const detail = { ...fixture, event: { ...fixture.event, entry_start_time: 0, entry_end_time: 4_102_444_800 } };
   globalThis.fetch = async (url) => String(url).endsWith("/viewer-overlay")
     ? { ok: false, status: 503 }
-    : { ok: true, json: async () => ({ slots: [
+    : { ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
         { id: "s1", status: "reserved", display_name: "公開枠の名前" },
         { id: "s2", status: "available" }, { id: "s3", status: "available" },
         { id: "s4", status: "available" },
@@ -1006,7 +1008,7 @@ test("MIG-0514 U03a contradictory RH-014 actor relation cannot paint a public ow
         slots: [{ id: "s1", viewer_relation: "account_other", is_owned_by_viewer: true,
           display_name: "秘密の予約名", group_key: "secret", x_user_id: "other-x" }],
       }) }
-    : { ok: true, json: async () => ({ slots: [
+    : { ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
         { id: "s1", status: "reserved", display_name: "正しい公開名" },
         { id: "s2", status: "available" }, { id: "s3", status: "available" },
         { id: "s4", status: "available" },
@@ -1077,7 +1079,7 @@ test("MIG-0514 U03b9: an unresponsive RH-020 read times out, recovers and ignore
       // resolve the grid's read to unavailable, independently of fetch.
       return new Promise((resolve) => { resolveOld = resolve; });
     }
-    return Promise.resolve({ ok: true, json: async () => ({ slots: [
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
       { id: "s1", status: "available" },
       { id: "s2", status: "available" },
       { id: "s3", status: "available" },
@@ -1113,7 +1115,7 @@ test("MIG-0514 U03b9: an unresponsive RH-020 read times out, recovers and ignore
     assert.ok(!text(container).includes("枠の最新状況を取得できませんでした。"));
 
     await act(async () => {
-      resolveOld({ ok: true, json: async () => ({ slots: [
+      resolveOld({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
         { id: "s1", status: "reserved", display_name: "古い失効レスポンス" },
       ] }) });
     });
@@ -1156,7 +1158,7 @@ test("MIG-0514 U03b: RH-020 refresh outage shows a stale-data notice without dro
     if (String(url).endsWith("/viewer-overlay")) return { ok: false, status: 503 };
     assert.ok(String(url).startsWith("/api/live/events/"), "only RH-020 public status is refreshed");
     if (publicFail) return { ok: false, status: 503 };
-    return { ok: true, json: async () => ({ slots: [
+    return { ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
       { id: "s1", status: publicStatus, display_name: "前回の公開枠" },
       { id: "s2", status: "available" }, { id: "s3", status: "available" },
       { id: "s4", status: "available" },
@@ -1246,7 +1248,14 @@ test("MIG-0514 U03b: RH-014 mounts only after the first successful RH-020 baseli
     }
     publicCalls++;
     if (publicCalls === 1) return Promise.resolve({ ok: false, status: 503 });
-    return Promise.resolve({ ok: true, json: async () => ({ slots: [
+    if (publicCalls === 2) return Promise.resolve({ ok: true, status: 200, json: async () => ({
+      event_id: "other-event", truncated: false, slots: [
+        { id: "s1", status: "reserved", display_name: "別イベントの名前" },
+        { id: "s2", status: "available" }, { id: "s3", status: "available" },
+        { id: "s4", status: "available" },
+      ],
+    }) });
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
       { id: "s1", status: "reserved", display_name: "別利用者の公開予約" },
       { id: "s2", status: "available" },
       { id: "s3", status: "available" },
@@ -1263,6 +1272,13 @@ test("MIG-0514 U03b: RH-014 mounts only after the first successful RH-020 baseli
     await settle();
     assert.equal(privateCalls, 0,
       "RH-014 must not start while the first RH-020 read is unavailable");
+    assert.equal(container.querySelectorAll(".sl.mine").length, 0);
+    assert.ok(text(container).includes("枠の最新状況を取得できませんでした。"));
+
+    await act(async () => poll());
+    await settle();
+    assert.equal(privateCalls, 0, "wrong-event HTTP 200 must not admit RH-014");
+    assert.ok(!text(container).includes("別イベントの名前"));
     assert.equal(container.querySelectorAll(".sl.mine").length, 0);
     assert.ok(text(container).includes("枠の最新状況を取得できませんでした。"));
 
@@ -1326,7 +1342,7 @@ test("MIG-0514 U03b: RH-020 revalidation clears previous viewer ownership for th
     publicReads++;
     if (publicReads === 2) return Promise.resolve({ ok: false, status: 503 });
     const name = publicReads === 1 ? "旧利用者の公開枠" : "新利用者の公開枠";
-    return Promise.resolve({ ok: true, json: async () => ({ slots: [
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
       { id: "s1", status: "reserved", display_name: name },
       { id: "s2", status: "available" }, { id: "s3", status: "available" },
       { id: "s4", status: "available" },
@@ -1411,6 +1427,7 @@ test("MIG-0514 U03b: out-of-order RH-020 refresh cannot roll back newer public s
   const container = mount();
   let root;
   const payload = (status, name) => ({
+    event_id: "autumn-collab-2026", truncated: false,
     slots: [{ id: "s1", status, display_name: name },
       { id: "s2", status: "available" },
       { id: "s3", status: "available" },
@@ -1428,7 +1445,7 @@ test("MIG-0514 U03b: out-of-order RH-020 refresh cannot roll back newer public s
 
     // Newer response arrives first: its occupied slot is now canonical.
     await act(async () => pendingPublic[1]({
-      ok: true, json: async () => payload("reserved", "最新の確保"),
+      ok: true, status: 200, json: async () => payload("reserved", "最新の確保"),
     }));
     await settle();
     assert.equal(container.querySelectorAll(".sl.taken").length, 1);
@@ -1437,7 +1454,7 @@ test("MIG-0514 U03b: out-of-order RH-020 refresh cannot roll back newer public s
     // The older request ignores cancellation and replies after the newest.
     // It must not change the visible public slot back to available.
     await act(async () => pendingPublic[0]({
-      ok: true, json: async () => payload("available", null),
+      ok: true, status: 200, json: async () => payload("available", null),
     }));
     await settle();
     assert.equal(container.querySelectorAll(".sl.taken").length, 1,
@@ -1483,7 +1500,7 @@ test("MIG-0514 U03b: reused Island never leaks previous event slots or private o
     if (u.includes("different-event")) {
       return new Promise((resolve) => pendingNewPublic.push(resolve));
     }
-    return Promise.resolve({ ok: true, json: async () => ({ slots: [
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
       { id: "s1", status: "reserved", display_name: "旧イベントの公開名" },
       { id: "s2", status: "available" }, { id: "s3", status: "available" },
       { id: "s4", status: "available" },
@@ -1512,8 +1529,7 @@ test("MIG-0514 U03b: reused Island never leaks previous event slots or private o
     assert.ok(!text(container).includes("旧イベントの公開名"));
     assert.ok(!text(container).includes("秘密の所有者名"));
 
-    await act(async () => pendingNewPublic[0]({ ok: true, json: async () => ({
-      slots: [{ id: "s1", status: "available" },
+    await act(async () => pendingNewPublic[0]({ ok: true, status: 200, json: async () => ({ event_id: "different-event", truncated: false, slots: [{ id: "s1", status: "available" },
         { id: "s2", status: "available" }, { id: "s3", status: "available" },
         { id: "s4", status: "available" }],
     }) }));
@@ -1553,7 +1569,7 @@ test("MIG-0514 U03n: BFCache parent requires a fresh public baseline before remo
     Object.defineProperty(event, "persisted", {value:persisted});
     dom.window.dispatchEvent(event);
   };
-  const resolvePublic = (request, name) => request.resolve({ok:true,json:async()=>({slots:[
+  const resolvePublic = (request, name) => request.resolve({ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
     {id:"s1",status:"reserved",display_name:name},
     {id:"s2",status:"available"},{id:"s3",status:"available"},{id:"s4",status:"available"}
   ]})});
@@ -1651,7 +1667,7 @@ test("MIG-0514 U03z: same-event visibility replacement masks old public and priv
     const request = { resolve, signal: init.signal };
     (String(url).endsWith("/viewer-overlay") ? privateReads : publicReads).push(request);
   });
-  const publicResult = (request, name) => request.resolve({ ok: true, json: async () => ({ slots: [
+  const publicResult = (request, name) => request.resolve({ ok: true, status: 200, json: async () => ({ event_id: "autumn-collab-2026", truncated: false, slots: [
     { id: "s1", status: "reserved", display_name: name },
     { id: "s2", status: "available" }, { id: "s3", status: "available" }, { id: "s4", status: "available" },
   ] }) });
@@ -1787,4 +1803,66 @@ test("Island /event/[id]/release: list on the server, mode follows the URL hash 
 test("mobile fixed-header offset for /slots and /release back links is in events.css", () => {
   const css = read("packages/ui/src/styles/events.css");
   assert.match(css, /@media \(max-width:640px\)\{\.ev-slots\{padding-top:calc\(52px \+ 40px\)\}\.ev-release\{padding-top:calc\(52px \+ 48px\)\}\}/);
+});
+
+test("MIG-0514 RH-020 requires a matching explicit public receipt before admitting private viewer data", async () => {
+  const slots = [{ id: "same-slot", status: "reserved", display_name: "public" }];
+  const good = { event_id: "event-a", truncated: false, slots };
+  const cases = [
+    [good, {}, true, 1],
+    [{ ...good, truncated: true }, {}, true, 1],
+    [{ ...good, slots: [] }, {}, true, 1],
+    [{ ...good, event_id: "event-b" }, {}, false, 1],
+    [{ truncated: false, slots }, {}, false, 1],
+    [{ event_id: "event-a", slots }, {}, false, 1],
+    [{ ...good, truncated: "false" }, {}, false, 1],
+    [{ ...good, truncated: null }, {}, false, 1],
+    [{ ...good, slots: [...slots, { ...slots[0], status: "available" }] }, {}, false, 1],
+    [{ ...good, slots: [{ id: "", status: "available" }] }, {}, false, 1],
+    [{ ...good, slots: [{ id: "same-slot", status: "archived" }] }, {}, false, 1],
+    [good, { status: 206 }, false, 0],
+    [good, { status: 202 }, false, 0],
+    [good, { redirected: true }, false, 0],
+    [good, { type: "opaque" }, false, 0],
+    [good, { type: "opaqueredirect" }, false, 0],
+    [good, { ok: false, status: 503 }, false, 0],
+  ];
+  for (const [payload, overrides, accepted, expectedJsonReads] of cases) {
+    let calls = 0, jsonReads = 0;
+    const result = await fetchLiveSlots("event-a", undefined, async (url, init) => {
+      calls++;
+      assert.equal(url, "/api/live/events/event-a/slots");
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.redirect, "error");
+      return { status: 200, ok: true, ...overrides,
+        json: async () => { jsonReads++; return payload; } };
+    });
+    assert.equal(calls, 1);
+    assert.equal(jsonReads, expectedJsonReads);
+    assert.equal(result !== null, accepted);
+    if (accepted) assert.equal(result.truncated, payload.truncated);
+  }
+  for (const id of ["", ".", "..", " event-a", "event-a ", "x".repeat(129), "\ud800"]) {
+    let calls = 0;
+    assert.equal(await fetchLiveSlots(id, undefined, async () => { calls++; throw new Error("unexpected"); }), null);
+    assert.equal(calls, 0);
+  }
+  const controller = new AbortController();
+  controller.abort();
+  let calls = 0;
+  assert.equal(await fetchLiveSlots("event-a", controller.signal, async () => { calls++; }), null);
+  assert.equal(calls, 0);
+  for (const during of ["fetch", "json"]) {
+    const ctrl = new AbortController();
+    let jsonReads = 0;
+    const result = await fetchLiveSlots("event-a", ctrl.signal, async () => {
+      if (during === "fetch") ctrl.abort();
+      return { status: 200, ok: true, json: async () => {
+        jsonReads++; ctrl.abort(); return good;
+      } };
+    });
+    assert.equal(result, null);
+    assert.equal(jsonReads, during === "fetch" ? 0 : 1);
+  }
 });
