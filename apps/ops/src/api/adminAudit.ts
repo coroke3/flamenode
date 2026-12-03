@@ -97,17 +97,24 @@ function parseAuditDiffSummary(value: unknown): AuditDiffSummary | null {
     return descriptor && "value" in descriptor ? descriptor.value : undefined;
   };
   const status = read("status");
-  if (status === "unavailable") return { status: "unavailable" };
-  if (status !== "known") return null;
+  // Match the staged producer's discriminated receipt. An unavailable
+  // summary must never carry a conflicting known count or key list.
+  if (status === "unavailable") {
+    return Object.keys(value).length === 1 ? { status: "unavailable" } : null;
+  }
+  if (status !== "known" || Object.keys(value).length !== 3) return null;
   const count = read("count");
   const keys = read("keys");
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 ||
-      !Array.isArray(keys) || keys.length !== Math.min(count, 6) ||
-      !keys.every(key => typeof key === "string")) return null;
-  for (let index = 1; index < keys.length; index += 1) {
-    if (keys[index - 1] >= keys[index]) return null;
+      !Array.isArray(keys) || keys.length !== Math.min(count, 6)) return null;
+  const parsedKeys: string[] = [];
+  for (let index = 0; index < keys.length; index += 1) {
+    const slot = Object.getOwnPropertyDescriptor(keys, String(index));
+    if (!slot || !("value" in slot) || typeof slot.value !== "string" ||
+        (index > 0 && parsedKeys[index - 1] >= slot.value)) return null;
+    parsedKeys.push(slot.value);
   }
-  return { status: "known", count, keys: [...keys] };
+  return { status: "known", count, keys: parsedKeys };
 }
 
 function parseAuditActorSnapshotReceipt(value: unknown): AuditActorSnapshotReceipt | null {
@@ -216,6 +223,11 @@ const MAX_PAYLOAD_CHUNKS = 100;
 export function validAuditListScope(data: AdminAuditListResponse, query: AuditListQuery): boolean {
   if (data.limit !== query.limit || data.rows.length > query.limit ||
       new Set(data.rows.map(row => row.id)).size !== data.rows.length) return false;
+  // Both producers select newest first; the current list has no specified
+  // same-second ID tie-breaker. Preserve any order among equal timestamps.
+  for (let index = 1; index < data.rows.length; index += 1) {
+    if (data.rows[index - 1].created_at < data.rows[index].created_at) return false;
+  }
   const actors = new Set(data.rows.map(row => row.actor_user_id).filter(Boolean));
   if (data.operators.some(operator => !actors.has(operator.id))) return false;
   const boundary = (raw: string, end: boolean): number | null => {

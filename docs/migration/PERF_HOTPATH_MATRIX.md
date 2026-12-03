@@ -17,6 +17,34 @@
 | P1 | static rebuild Queue | `workers/json-generator/queue.ts`, `rebuild.ts` | queue p95 107ms, exceededCpu observed | bounded enqueue/dedupe/chunked rebuild; **not** web SSR fallback | OPT-008/015; MIG-0406 validates, later owner PR changes jobs. MIG-0409 local Node figures (not workerd/production; synthetic 3,000 works / 20 events / 120 slots, `apps/site/scripts/measurePublicData.mjs`, 50 runs, max): CURRENT `list_recent` 49–58ms, `list_popular` 32–34ms, `search_index` 1.3–1.6s whole; 100-item list shard proxy 4.9ms; video page JSON 29ms, user 11ms, event release section 19–28ms. Site build with synthetic data, 5 local runs: 14.3–22.7s plus `npm ci` 62.4s (details `static-delivery/BUILD_TIME_DATA.md` §2/§4); MIG-0411 per-page consumer (local Node, not workerd CPU): end to end with mocked I/O (`pageRenderQueue.test.mjs` T06, n=200 fastest of 5) video 0.08 ms / event 0.05 ms (Island shell) and user 0.49 ms (server-rendered, row-only data); upper-bound `renderToString` of the shared screens (`renderPublicPage.measure.mjs`, NODE_ENV=production, max of 300, 6 runs): video 25.3–48.8 ms, event 5.4–8.7 ms, user 4.4–5.8 ms → user server-rendered, video / event excluded (Island-shell fallback has no loader yet); first render on a fresh isolate adds 8.7–12.0 ms module evaluation (bundled). Per message D1 ≤ 3, KV 1, R2 write 1 |
 | P2 | `/about`, `/rules`, robots | fixed pages and web Worker | CPU is avoidable; route count not established | Astro direct/static assets | MIG-0501; first cutover safety canary |
 
+
+### MIG-0410 — public-build-trigger Cron (B-add)
+
+**Source receipt:** `docs/migration/work-items/MIG-0410.md`, 2026-10-23 non-production Cron CPU checkpoint (C1–C7). This is the existing measurement, transcribed here; no new Cloudflare invocation was performed for this checkpoint.
+
+**Environment and method**
+- Worker: `flamenode-fast-jobs-nonprod` on workers.dev; no Cron, Queue, or Discord binding; outbound fetch restricted to synthetic `hook-sink.invalid`.
+- Non-production D1: `aa995111` with migrations 0001–0066; non-production KV. The non-production Worker and KV were deleted after the measurement; the non-production D1 was retained for MIG-0411.
+- The real `scheduled` handler was invoked through a fetch wrapper. CPU is `cpuTime` from `wrangler tail` (integer milliseconds), with at least 4 seconds between samples because faster sampling dropped tail events. Warm cases n=50 (C3 captured 49); cold n=20 using a new version before each sample. All captured outcomes were `ok`.
+
+| Case | n | CPU p50 / p95 / max (ms) | D1 statements | rows read / written (max) |
+| --- | ---: | ---: | ---: | ---: |
+| C1 hook URL unset | 50 | 10 / 13 / 15 | 11 | 15 / 8 |
+| C2 URL set, no request | 50 | 11 / 14 / 15 | 12 | 16 / 8 |
+| C3 trigger OK (hook 200) | 49 | 12 / 14 / 17 | 13 | 17 / 9 |
+| C4 trigger fails (hook 500, claim restored) | 50 | 13 / 16 / 17 | 14 | 18 / 10 |
+| C5 steady state (leases kept) | 50 | 8 / 11 / 14 | 9 | 14 / 3 |
+| C6 cold (new version) | 20 | 24 / 28 / 30 (min 18) | 13 | 17 / 9 |
+| C7 6 due outbox rows (unconfigured webhook, no network) | 50 | 26 / 32 / 33 | 30 (1 sample lease-skipped) | 74 / 69 |
+
+**Interpretation and acceptance boundary**
+- Historical B-add stage disposition: C1→C3 observed maximum 15→17 ms, increment **+2 ms**, at the numerical increment limit (≤2 ms). This records the historical stage-only PASS; it does not newly establish the full `ZERO_1102.md` §3 B-add gate. Captured sample counts are unequal (50 vs 49) and this receipt does not compare the whole Worker against a matched production baseline.
+- Whole `flamenode-fast-jobs` Worker: warm maxima across C1–C5/C7 are 14–33 ms; cold maximum is 30 ms. The whole Worker does **not** meet B-new <8 ms in these observations. This is not a B-new PASS; overall job decomposition remains with MIG-0609/MIG-0610.
+- The baseline (leases, expired-lease recovery, reminders, and wrapper D1 accounting) was already about 10 ms warm and 24 ms cold. C1→C3 adds approximately 1–2 ms; the observed +2 ms max increment is the bounded stage comparison.
+- The wrapper includes overhead (double D1 budget proxy and JSON response). Scheduled-event overhead and Cron cold start were **NOT MEASURED**. These figures are non-production, not a production Worker baseline or billing/quota evidence.
+- One C3 sample was not captured (49/50); one C7 sample was lease-skipped. Preserve these denominators; do not extrapolate missing samples as zero.
+- No fresh production migration read, Deploy Hook/secret registration, fast-jobs production deploy, or first-Cron T08 receipt is established by this section. MIG-0410 remains BLOCKED pending the owner-only U05b steps and T08. The historical MIG-0407 Phase 4 Gate DONE in `STATUS.md` is unchanged.
+
 ## Evidence required to mark a row complete
 
 Record **route family; old/new Worker; code/source file#export; static HTML/R2 key/DTO; route-map and privacy fence; cache hit/miss; CPU p50/p95/p99/max; outcome counts; sample interval; test URL/log or CI; version; rollback**. Do not mark done solely because a file exists or a build is green. `exceededCpu`, `exceededMemory` and `canceled` are distinct. CPU p95/p99 must be compared in matched windows, preferably ≥7 days per stage.
