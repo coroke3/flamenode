@@ -3310,6 +3310,60 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(response.body.truncated, false);
         assert.doesNotMatch(response.text, /PRIVATE_COUNT_CANARY/);
       }
+      // List receipts are an explicit projection, not an arbitrary provider
+      // object spread. Unknown properties must not reach the HTTP body.
+      const requestList = async (mutate) => {
+        const d1 = createD1(fixture);
+        const prepare = d1.prepare;
+        let calls = 0;
+        d1.prepare = sql => {
+          const stmt = prepare(sql);
+          if (!sql.includes("AS __payload_admitted")) return stmt;
+          const wrap = bound => ({
+            ...bound,
+            bind: (...args) => wrap(bound.bind(...args)),
+            async all() {
+              const receipt = await bound.all();
+              calls++;
+              return { ...receipt, results: mutate(receipt.results) };
+            },
+          });
+          return wrap(stmt);
+        };
+        const response = await get("/ops/notifications", { d1 });
+        assert.equal(calls, 1);
+        assert.equal(response.stats.statements, 3);
+        assert.equal(response.stats.writes, 0);
+        assert.equal(response.stats.batches, 0);
+        return response;
+      };
+      const projected = await requestList(rows => rows.map(row => Object.defineProperty({
+        ...row, PRIVATE_LIST_CANARY: "PRIVATE_LIST_CANARY",
+        toJSON() { getterCalls++; return { leak: "PRIVATE_LIST_CANARY" }; },
+      }, "extra", { enumerable: true, get() { getterCalls++; throw new Error("PRIVATE_LIST_CANARY"); } })));
+      assert.deepEqual(projected.body, baseline.response.body);
+      assert.doesNotMatch(projected.text, /PRIVATE_LIST_CANARY/);
+      const nullPrototype = await requestList(rows => rows.map(row => Object.assign(Object.create(null), row)));
+      assert.deepEqual(nullPrototype.body, baseline.response.body);
+      for (const mutate of [
+        row => Object.create(row),
+        row => { const copy = { ...row }; delete copy.payload_json; return copy; },
+        row => Object.defineProperty({ ...row }, "payload_json", {
+          enumerable: true, get() { getterCalls++; return "PRIVATE_LIST_CANARY"; },
+        }),
+        row => Object.defineProperty({ ...row }, "__payload_admitted", {
+          get() { getterCalls++; return 1; },
+        }),
+        row => new Proxy(row, { getOwnPropertyDescriptor() { throw new Error("PRIVATE_LIST_CANARY"); } }),
+        () => null, () => [],
+      ]) {
+        const refused = await requestList(rows => [rows[0], mutate(rows[1]), ...rows.slice(2)]);
+        assert.equal(refused.body.error, "query_failed");
+        assert.deepEqual(refused.body.rows, []);
+        assert.deepEqual(refused.body.counts, baseline.response.body.counts);
+        assert.equal(refused.body.truncated, false);
+        assert.doesNotMatch(refused.text, /PRIVATE_LIST_CANARY/);
+      }
       // Diagnostic output is best effort: a broken sink must not turn the
       // established private query_failed response into a framework error.
       const originalError = console.error;

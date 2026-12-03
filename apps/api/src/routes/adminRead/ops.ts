@@ -194,6 +194,30 @@ interface NotificationJoinRow {
   r_notifications_enabled: number | null;
 }
 
+/** Project only SQL-owned columns. An unexpected provider property (including
+ * toJSON) must never become an admin DTO field or execute a getter. Keep
+ * existing legacy scalar/BLOB sizing semantics; do not coerce field values.
+ */
+function projectNotificationListReceipt(row: unknown): NotificationJoinRow {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error("invalid notification list receipt");
+  }
+  const own = (key: string) => {
+    const field = Object.getOwnPropertyDescriptor(row, key);
+    if (!field || !Object.hasOwn(field, "value")) {
+      throw new Error("invalid notification list receipt");
+    }
+    return field.value;
+  };
+  const admitted = own("__payload_admitted");
+  if (admitted === 0) return { __payload_admitted: 0 } as NotificationJoinRow;
+  if (admitted !== 1) throw new Error("invalid notification payload admission receipt");
+  return {
+    ...Object.fromEntries(NOTIFICATION_LIST_COLUMNS.map(key => [key, own(key)])),
+    __payload_admitted: 1,
+  } as NotificationJoinRow;
+}
+
 /** The aggregate SELECT always returns one row. Only four NULL sums
  * plus COUNT = 0 establish an empty operational set. Missing or coercible
  * provider fields cannot establish healthy notification counts.
@@ -328,8 +352,9 @@ adminOpsRoutes.get("/notifications", async (c) => {
     ]);
     counts = decodeNotificationOperationalCounts(operational);
     let used = 0;
-    for (const row of list.results) {
-      const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
+    for (const rawRow of list.results) {
+      const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } =
+        projectNotificationListReceipt(rawRow);
       if (__payload_admitted === 0) {
         // Exactly the first proven excluded row; no raw fields cross the D1 boundary.
         truncated = true;
