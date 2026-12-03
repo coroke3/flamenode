@@ -76,6 +76,13 @@ test("Class A over-limit observations are warnings, never a billing PASS or defi
   });
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION");
+  const classB = buildR2UsageReport({
+    window,
+    operationsRows: operations([["GetObject", 200, 10_000_001]]),
+    storageRows: storage(),
+  });
+  assert.equal(classB.status, "NOT_VERIFIED");
+  assert.equal(classB.observedStatus, "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION");
 });
 
 test("storage aggregates bucket/day lower bounds and does not claim storage-class acceptance", () => {
@@ -86,7 +93,7 @@ test("storage aggregates bucket/day lower bounds and does not claim storage-clas
   assert.equal(storageReport.bucketAllowance.includedPerAccount, 100_000);
   assert.equal(storageReport.observedDays, 2);
   assert.equal(storageReport.maxObservedDailyBytes, 3_510_000_000);
-  assert.equal(storageReport.lowerBoundGbMonth, Number((6_520_000_000 / 31 / 1_000_000_000).toFixed(6)));
+  assert.equal(storageReport.lowerBoundGbMonth, Number((6_520_000_000 / 30 / 1_000_000_000).toFixed(6)));
   assert.equal(storageReport.comparisonStatus, "NOT_VERIFIED");
   assert.equal(storageReport.billingPeriodDays, 30);
   assert.match(storageReport.reason, /Standard-vs-Infrequent-Access/);

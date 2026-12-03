@@ -218,7 +218,7 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
 
   const observedStatus = operations.totals.classA > R2_FREE_TIER_LIMITS.classAOperationsPerMonth ||
     operations.totals.classB > R2_FREE_TIER_LIMITS.classBOperationsPerMonth
-    ? "POTENTIAL_OVER_LIMIT"
+    ? "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION"
     : "NOT_VERIFIED_STORAGE_CLASS_ATTRIBUTION";
   return {
     service: "report-free-tier-r2-usage",
@@ -263,7 +263,7 @@ export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl 
 
   let response;
   try {
-    response = await fetchImpl(GRAPHIEL_ENDPOINT, {
+    response = await fetchImpl(GRAPHQL_ENDPOINT, {
       method: "POST",
       redirect: "error",
       headers: {
