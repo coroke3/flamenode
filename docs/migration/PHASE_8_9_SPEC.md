@@ -335,9 +335,9 @@ Gate のPRをrevert。
 - **Recipe:** R-EVIDENCE
 - **Runtime:** N
 - **Depends on:** — / **Decisions:** D-09 DECIDED, D-15-14
-- **Verified against:** `0a0f62a` (2026-10-26)
+- **Verified against:** `a3d4faf` (2026-12-03 source-side follow-up; no production account access)
 #### Source snapshot
-- wrangler 設定: `wrangler.toml`（`flamenode-web`、`.open-next/worker.js`）, `workers/content-jobs/wrangler.toml`, `workers/fast-jobs/wrangler.toml`（crons `:12`）, `workers/sync-jobs/wrangler.toml`（crons `7,52 * * * *` `:12`、queue producer / consumer `:30-48`）。Worker の source: `workers/{cleanup,content-jobs,fast-jobs,ga-analytics,json-generator,notification-dispatcher,score-recalc,shared,sync-jobs,youtube-playlist-sync,youtube-sync}`。
+- Wrangler 設定は8つのdeployment template: legacy root `wrangler.toml`、`apps/site/wrangler.toml` / `apps/api/wrangler.toml` / `apps/app/wrangler.toml` / `apps/ops/wrangler.toml`（MIG-0628 / MIG-0719、全て非本番テンプレート）、background `workers/content-jobs/wrangler.toml` / `workers/fast-jobs/wrangler.toml` / `workers/sync-jobs/wrangler.toml`。Personal / Ops は static-only（`main` と asset binding なし）。別枠の `apps/site/scripts/queue-cpu-probe/wrangler.jsonc` はMIG-0409 U07の非本番計測プローブ。Worker の source: `workers/{cleanup,content-jobs,fast-jobs,ga-analytics,json-generator,notification-dispatcher,score-recalc,shared,sync-jobs,youtube-playlist-sync,youtube-sync}`。
 - 退役の計画: MIG-0907（json-generator / static rebuild queue）、MIG-0904（OpenNext / Next）。Cron Triggers は Free で 5 個まで。
 - page / route / helper の行き先は `FILE_MIGRATION_MATRIX.md` が持つ（MIG-0622 の検査で全 tracked file に行がある）。`/maintenance`（MIG-0619 で PARITY_VERIFIED）、`app/robots.ts` / `app/sitemap.ts`（MIG-0621）、`/dev/ui-surfaces`（`FILE_MIGRATION_MATRIX.md:96`、RETAIN/REVIEW in MIG-0901）。
 #### Owned paths
@@ -345,15 +345,18 @@ Gate のPRをrevert。
 - 変更: `package.json`（`check:residual-inventory` 1 行）, `.github/workflows/migration-docs-check.yml`（1 行）
 - 触らない: 全ての `wrangler.toml`、`workers/**`、`app/**`
 #### Micro-units
-- **U01 表**: `RESIDUAL_INVENTORY.md` §1 に、各 `wrangler.toml` の Worker 名・`main`・crons・`[[queues.producers]]` / `[[queues.consumers]]`・D1 / R2 / KV binding を 1 行ずつ書き、列「移行後の担当（Worker / MIG）」「退役 MIG」を埋める。担当が無いものは「未定」と書き、推測で埋めない。
-- **U02 検査**: `check-residual-inventory.mjs` が 4 つの `wrangler.toml` を読み、crons・queue・binding の全項目が §1 の表にあることを確かめる（無ければ exit 1）。TOML は依存を足さず、使っている key だけを読む小さな parser（test で固定）。
+- **U01 表**: `RESIDUAL_INVENTORY.md` §1 に、8つ全ての deployment template の Worker 名・存在する `main`・crons・`[[queues.producers]]` / `[[queues.consumers]]`・D1 / R2 / KV / asset / service binding を 1 行ずつ書き、列「移行後の担当（Worker / MIG）」「退役 MIG」を埋める。static-only Personal / Ops の `main`・asset binding 欠如も明記し、担当が無いものは「未定」と書き推測で埋めない。
+- **U02 検査**: `check-residual-inventory.mjs` が8つの `wrangler.toml` を読み、crons・queue・binding・static-only shape・asset routing options が §1 と一致することを確かめる（無ければ exit 1）。追加の `wrangler.toml/json/jsonc` は `apps/**` と `workers/**` の両方で検出する。U07 local probe のみ明示allowlist。TOML は依存を足さず、使っている key だけを読む小さな parser（test で固定）。
 - **U03 orphan の案**: `/dev/ui-surfaces` の行き先の案（移行しない / Astro に写す）を §1 に書く。決定は MIG-0901 の Gate で人間がする。
 #### Test cases
 | ID | 入力/操作 | 期待 |
 | --- | --- | --- |
-| T01 | 現在の 4 file | PASS |
+| T01 | 現在の8 deployment template | PASS |
 | T02 | fixture の wrangler.toml に表に無い cron を足す | exit 1、その cron を名指し |
 | T03 | 表の「未定」 | PASS（警告として出す。MIG-0901 で 0 件にする） |
+| T04 | apps/** に未登録 Wrangler config を追加 | exit 1、path を名指し |
+| T05 | U07 local probe allowlist と apps root symlink | allowlist のみ除外、symlink は fail closed |
+| T06 | Personal / Ops static-only shape、gateway Worker-first / SPA fallback | exact template semantics を検証し drift を拒否 |
 #### Commands
 ```bash
 node --test scripts/check-residual-inventory.test.mjs

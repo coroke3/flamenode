@@ -12,18 +12,26 @@ const docs=readFileSync(resolve(root,"docs/migration/RESIDUAL_INVENTORY.md"),"ut
 const fastPath="workers/fast-jobs/wrangler.toml";
 const syncPath="workers/sync-jobs/wrangler.toml";
 const contentPath="workers/content-jobs/wrangler.toml";
+const sitePath="apps/site/wrangler.toml";
+const apiPath="apps/api/wrangler.toml";
+const appPath="apps/app/wrangler.toml";
+const opsPath="apps/ops/wrangler.toml";
 const fast=readFileSync(resolve(root,fastPath),"utf8");
 const sync=readFileSync(resolve(root,syncPath),"utf8");
 const content=readFileSync(resolve(root,contentPath),"utf8");
+const site=readFileSync(resolve(root,sitePath),"utf8");
+const api=readFileSync(resolve(root,apiPath),"utf8");
+const app=readFileSync(resolve(root,appPath),"utf8");
+const ops=readFileSync(resolve(root,opsPath),"utf8");
 const web=readFileSync(resolve(root,"wrangler.toml"),"utf8");
 const tick=String.fromCharCode(96);
 
-test("T01: actual four Wrangler configs match the checked-in inventory",()=>{
+test("T01: all eight deployment templates match the checked-in inventory",()=>{
   const r=checkResidualInventory();
   assert.deepEqual(r.missing,[]);
   assert.deepEqual(r.stale,[]);
-  assert.equal(r.declaredCount,36);
-  assert.equal(r.documentedCount,36);
+  assert.equal(r.declaredCount,51);
+  assert.equal(r.documentedCount,51);
 });
 
 test("T02: adding a second cron identifies the missing expression",()=>{
@@ -66,7 +74,7 @@ test("T06: adding an unknown R2 binding is detected",()=>{
 
 test("T07: duplicate and stale table rows fail",()=>{
   const rows=readInventoryRows(docs);
-  assert.equal(rows.length,36);
+  assert.equal(rows.length,51);
   const entry='| '+tick+'wrangler.toml'+tick+' | worker.name | '+tick+'name'+tick+' | '+tick+'flamenode-web'+tick+' | CURRENT | 未定 |\n';
   assert.throws(()=>readInventoryRows(docs.replace("\n### U03", "\n"+entry+"### U03")),/duplicate inventory row/);
   const orig='| '+tick+'wrangler.toml'+tick+' | worker.name | '+tick+'name'+tick+' | '+tick+'flamenode-web'+tick+' |';
@@ -141,10 +149,10 @@ test("T15: a missing D1 database identifier fails closed",()=>{
 
 test("T16: U03 proposal table is not mistaken for the audited configuration table",()=>{
   const rows=readInventoryRows(docs);
-  assert.equal(rows.length,36);
+  assert.equal(rows.length,51);
   assert.ok(docs.includes("### U03 — DEV_ONLY"));
   const extended=docs.replace("\n## 2.", "\n| supplementary | proposal | not a config |\n## 2.");
-  assert.equal(readInventoryRows(extended).length,36);
+  assert.equal(readInventoryRows(extended).length,51);
 });
 
 test("T17: changing asset routing to Worker-first requires explicit review",()=>{
@@ -209,13 +217,13 @@ test("T23: malformed assignment never prints a credential-like value",()=>{
 test("T24: CRLF ledger keeps U03 proposal table outside audited inventory",()=>{
   const crlf=docs.replace(/\n/g,"\r\n");
   const parsed=readInventoryRows(crlf);
-  assert.equal(parsed.length,36);
+  assert.equal(parsed.length,51);
   assert.deepEqual(checkResidualInventory({markdown:crlf}).missing,[]);
   assert.deepEqual(checkResidualInventory({markdown:crlf}).stale,[]);
 });
 
 
-test("T25: a newly added Worker Wrangler TOML cannot bypass the fixed four-file list",()=>{
+test("T25: a newly added Worker Wrangler TOML cannot bypass the tracked config list",()=>{
   const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-"));
   try {
     const newDir=resolve(temp,"workers","experimental");
@@ -224,6 +232,10 @@ test("T25: a newly added Worker Wrangler TOML cannot bypass the fixed four-file 
     assert.deepEqual(findUntrackedWorkerConfigs(temp),["workers/experimental/wrangler.toml"]);
     const sources={
       "wrangler.toml":web,
+      [sitePath]:site,
+      [apiPath]:api,
+      [appPath]:app,
+      [opsPath]:ops,
       [fastPath]:fast,
       [contentPath]:content,
       [syncPath]:sync
@@ -251,7 +263,7 @@ test("T26: nested Worker JSONC and JSON deployment configs also require inventor
   }
 });
 
-test("T27: existing four tracked Wrangler files have no untracked workers",()=>{
+test("T27: all eight tracked deployment templates have no untracked configs",()=>{
   assert.deepEqual(findUntrackedWorkerConfigs(root),[]);
 });
 
@@ -548,7 +560,7 @@ test("T57: valid vars values remain outside the resource inventory",()=>{
   const r=checkResidualInventory({sources:{"wrangler.toml":changed}});
   assert.deepEqual(r.missing,[]);
   assert.deepEqual(r.stale,[]);
-  assert.equal(r.declaredCount,36);
+  assert.equal(r.declaredCount,51);
 });
 
 test("T58: valid vars trailing comments and escaped TOML strings still parse",()=>{
@@ -592,7 +604,7 @@ test("T61: legitimate TOML basic escapes parse while invalid Unicode is rejected
   const result=checkResidualInventory({sources:{[syncPath]:changed}});
   assert.deepEqual(result.missing,[]);
   assert.deepEqual(result.stale,[]);
-  assert.equal(result.declaredCount,36);
+  assert.equal(result.declaredCount,51);
   for(const invalid of ["\\uD800","\\U00110000","\\x41"]) {
     const source=sync.replace('GA4_SYNC_ENABLED = "0"',
       'GA4_SYNC_ENABLED = "'+invalid+'"');
@@ -650,7 +662,7 @@ test("T66: unreviewed observability/placement fields fail closed",()=>{
 
 test("T67: tracked observability and placement semantics cannot silently drift",()=>{
   const baseline=checkResidualInventory();
-  assert.equal(baseline.declaredCount,36);
+  assert.equal(baseline.declaredCount,51);
   assert.deepEqual(baseline.missing,[]);
   assert.deepEqual(baseline.stale,[]);
   const obsOff=web.replace("enabled = true","enabled = false");
@@ -687,7 +699,7 @@ test("T68: damaged inventory rows cannot disappear when pipe delimiters are lost
 });
 
 test("T69: inventory table count marker is required to delimit audited rows",()=>{
-  assert.equal(readInventoryRows(docs).length,36);
+  assert.equal(readInventoryRows(docs).length,51);
   assert.throws(()=>readInventoryRows(docs.replace(
     "**Counts (tracked source only):**","**Unverified counts:**")),
     /inventory table boundaries missing/);
@@ -710,7 +722,7 @@ test("T70: duplicate or early count markers cannot hide a damaged row",()=>{
 
 
 test("T71: prototype-named TOML vars are ordinary keys and duplicates fail closed",()=>{
-  for(const [path,source] of [["wrangler.toml",web],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+  for(const [path,source] of [["wrangler.toml",web],[sitePath,site],[apiPath,api],[appPath,app],[opsPath,ops],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
     const addVars=(lines)=>source.includes("\n[vars]\n")
       ? source.replace("\n[vars]\n","\n[vars]\n"+lines+"\n")
       : source+"\n[vars]\n"+lines+"\n";
@@ -725,7 +737,7 @@ test("T71: prototype-named TOML vars are ordinary keys and duplicates fail close
 });
 
 test("T72: prototype-named vars participate in Worker Env binding collision checks",()=>{
-  for(const [path,source] of [["wrangler.toml",web],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+  for(const [path,source] of [["wrangler.toml",web],[sitePath,site],[apiPath,api],[appPath,app],[opsPath,ops],[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
     for(const key of ["__proto__","constructor","toString","hasOwnProperty","__defineGetter__"]) {
       const extra='\n[[r2_buckets]]\nbinding = "'+key+'"\nbucket_name = "audit-test-bucket"\n';
       const bindingOnly=source+extra;
@@ -759,7 +771,7 @@ test("T73: tracked Cron design budget cannot be bypassed by matching ledger edit
   const five=checkResidualInventory({sources:sourceByPath,markdown:ledger});
   assert.deepEqual(five.missing,[]);
   assert.deepEqual(five.stale,[]);
-  assert.equal(five.declaredCount,38);
+  assert.equal(five.declaredCount,53);
   assert.equal(readInventoryRows(ledger).filter(row=>row.kind==="cron").length,5);
   const six={...sourceByPath,[syncPath]:withCron(sync,"59 * * * *")};
   const ledgerSix=append(ledger,syncPath,"59 * * * *");
@@ -773,7 +785,9 @@ test("T73: tracked Cron design budget cannot be bypassed by matching ledger edit
 
 test("T74: two tracked templates cannot deploy the same named Worker even with matching inventory",()=>{
   for(const [path,source,name] of [[fastPath,fast,"flamenode-fast-jobs"],
-    [contentPath,content,"flamenode-content-jobs"],[syncPath,sync,"flamenode-sync-jobs"]]) {
+    [contentPath,content,"flamenode-content-jobs"],[syncPath,sync,"flamenode-sync-jobs"],
+    [sitePath,site,"flamenode-public-gateway"],[apiPath,api,"flamenode-hono-api"],
+    [appPath,app,"flamenode-personal"],[opsPath,ops,"flamenode-ops"]]) {
     const changed=source.replace('name = "'+name+'"','name = "flamenode-web"');
     assert.notEqual(changed,source);
     const row=docs.split("\n").find(line=>line.includes(path)&&line.includes("| worker.name |"));
@@ -783,4 +797,78 @@ test("T74: two tracked templates cannot deploy the same named Worker even with m
     assert.throws(()=>checkResidualInventory({sources:{[path]:changed},markdown:ledger}),
       /duplicate Worker deployment name/);
   }
+});
+
+
+test("T75: apps configs are scanned, U07 probe is allowlisted, and dependency trees are skipped",()=>{
+  const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-apps-"));
+  try {
+    const probe=resolve(temp,"apps/site/scripts/queue-cpu-probe");
+    mkdirSync(probe,{recursive:true});
+    writeFileSync(resolve(probe,"wrangler.jsonc"),'{"name":"local-u07-probe"}');
+    if(process.platform!=="win32") {
+      const nodeModules=resolve(temp,"apps/site/node_modules");
+      const external=resolve(temp,"external-node-modules");
+      mkdirSync(external,{recursive:true});
+      writeFileSync(resolve(external,"wrangler.toml"),'name = "package-fixture"\\n');
+      symlinkSync(external,nodeModules,"dir");
+    }
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),[]);
+    const extra=resolve(temp,"apps/experimental");
+    mkdirSync(extra,{recursive:true});
+    writeFileSync(resolve(extra,"wrangler.toml"),'name = "experimental"\\nmain = "index.ts"\\n');
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),["apps/experimental/wrangler.toml"]);
+  } finally {
+    rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+test("T76: a symlinked apps root is rejected without traversing an external directory",
+  {skip:process.platform==="win32"},()=>{
+    const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-apps-root-"));
+    try {
+      const external=resolve(temp,"external-apps");
+      mkdirSync(external,{recursive:true});
+      writeFileSync(resolve(external,"wrangler.toml"),'name = "unexpected"\\n');
+      symlinkSync(external,resolve(temp,"apps"),"dir");
+      assert.deepEqual(findUntrackedWorkerConfigs(temp),["apps"]);
+    } finally {
+      rmSync(temp,{recursive:true,force:true});
+    }
+  });
+
+test("T77: gateway Worker-first and static-only SPA fallback settings are pinned",()=>{
+  const gatewayWorkerFirst=site.replace("run_worker_first = true","run_worker_first = false");
+  assert.notEqual(gatewayWorkerFirst,site);
+  assert.throws(()=>extractConfigRows(gatewayWorkerFirst,sitePath),
+    /unexpected assets.run_worker_first/);
+  const gatewayFallback=site.replace('not_found_handling = "404-page"',
+    'not_found_handling = "single-page-application"');
+  assert.throws(()=>extractConfigRows(gatewayFallback,sitePath),
+    /unexpected assets.not_found_handling/);
+  const personalWorkerFirst=app.replace("run_worker_first = false","run_worker_first = true");
+  assert.throws(()=>extractConfigRows(personalWorkerFirst,appPath),
+    /unexpected assets.run_worker_first/);
+  const personalFallback=app.replace('not_found_handling = "single-page-application"',
+    'not_found_handling = "404-page"');
+  assert.throws(()=>extractConfigRows(personalFallback,appPath),
+    /unexpected assets.not_found_handling/);
+});
+
+test("T78: app template Worker exposure, migration paths and static-only shape fail closed",()=>{
+  const exposed=site.replace("workers_dev = false","workers_dev = true");
+  assert.throws(()=>extractConfigRows(exposed,sitePath),
+    /expected app-template workers_dev = false/);
+  const wrongMigrations=api.replace('migrations_dir = "../../migrations"',
+    'migrations_dir = "migrations"');
+  assert.throws(()=>extractConfigRows(wrongMigrations,apiPath),
+    /unexpected D1 migrations_dir/);
+  const personalMain=app.replace('name = "flamenode-personal"',
+    'name = "flamenode-personal"\\nmain = "./index.ts"');
+  assert.throws(()=>extractConfigRows(personalMain,appPath),
+    /expected one worker name and 0 main declarations/);
+  const personalBinding=app.replace('directory = "./dist"',
+    'directory = "./dist"\\nbinding = "ASSETS"');
+  assert.throws(()=>extractConfigRows(personalBinding,appPath),
+    /static-only assets must not declare a binding/);
 });

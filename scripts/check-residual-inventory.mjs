@@ -9,10 +9,65 @@ import {fileURLToPath} from "node:url";
 
 export const CONFIGS = [
   "wrangler.toml",
+  "apps/site/wrangler.toml",
+  "apps/api/wrangler.toml",
+  "apps/app/wrangler.toml",
+  "apps/ops/wrangler.toml",
   "workers/fast-jobs/wrangler.toml",
   "workers/content-jobs/wrangler.toml",
   "workers/sync-jobs/wrangler.toml"
 ];
+const APP_CONFIGS = new Set([
+  "apps/site/wrangler.toml",
+  "apps/api/wrangler.toml",
+  "apps/app/wrangler.toml",
+  "apps/ops/wrangler.toml"
+]);
+const STATIC_ONLY_CONFIGS = new Set([
+  "apps/app/wrangler.toml",
+  "apps/ops/wrangler.toml"
+]);
+const OBSERVABILITY_CONFIGS = new Set([
+  "wrangler.toml",
+  "workers/fast-jobs/wrangler.toml",
+  "workers/content-jobs/wrangler.toml",
+  "workers/sync-jobs/wrangler.toml"
+]);
+const KV_PREVIEW_CONFIGS = new Set([
+  "workers/fast-jobs/wrangler.toml",
+  "workers/content-jobs/wrangler.toml",
+  "workers/sync-jobs/wrangler.toml"
+]);
+const EXPECTED_MIGRATIONS_DIR = {
+  "wrangler.toml": "migrations",
+  "apps/site/wrangler.toml": "../../migrations",
+  "apps/api/wrangler.toml": "../../migrations"
+};
+const EXPECTED_ASSETS = {
+  "wrangler.toml": {
+    directory: ".open-next/assets", binding: "ASSETS",
+    runWorkerFirst: false, notFoundHandling: null
+  },
+  "apps/site/wrangler.toml": {
+    directory: "./dist", binding: "ASSETS",
+    runWorkerFirst: true, notFoundHandling: "404-page"
+  },
+  "apps/app/wrangler.toml": {
+    directory: "./dist", binding: null,
+    runWorkerFirst: false, notFoundHandling: "single-page-application"
+  },
+  "apps/ops/wrangler.toml": {
+    directory: "./dist", binding: null,
+    runWorkerFirst: false, notFoundHandling: "single-page-application"
+  }
+};
+const LOCAL_PROBE_CONFIGS = new Set([
+  "apps/site/scripts/queue-cpu-probe/wrangler.jsonc"
+]);
+const IGNORED_SCAN_DIRS = new Set([
+  "node_modules", ".git", ".wrangler", ".astro", ".next", ".open-next",
+  "dist", "coverage"
+]);
 const KNOWN = new Set(["","build","observability","placement","triggers","assets","services","queues.producers",
   "queues.consumers","d1_databases","r2_buckets","kv_namespaces"]);
 const ARRAY_SECTIONS = new Set(["services","queues.producers","queues.consumers",
@@ -25,7 +80,7 @@ const ALLOWED_KEYS = {
   observability: ["enabled"],
   placement: ["mode"],
   triggers: ["crons"],
-  assets: ["directory","binding","run_worker_first"],
+  assets: ["directory","binding","run_worker_first","not_found_handling"],
   services: ["binding","service"],
   "queues.producers": ["binding","queue"],
   "queues.consumers": ["queue","dead_letter_queue","max_batch_size",
@@ -48,39 +103,46 @@ const record = (config,kind,setting,value) => ({config,kind,setting,value});
 // complete when workers/** adds a new TOML/JSON/JSONC deployment config.
 // Local dev-only probes outside workers/ are intentionally excluded.
 export function findUntrackedWorkerConfigs(root) {
-  const workerDir=resolve(root,"workers"), files=[];
-  // A root JSON/JSONC variant can supersede the tracked root TOML and
-  // invalidate the 36-row audit without changing any of the four sources.
-  for(const item of readdirSync(root,{withFileTypes:true})) {
-    if(item.name==="workers" && item.isSymbolicLink()) files.push(item.name);
-    if(item.name==="wrangler.toml" && item.isSymbolicLink()) files.push(item.name);
-    if((item.name==="wrangler.json" || item.name==="wrangler.jsonc") &&
-       (item.isFile() || item.isSymbolicLink())) files.push(item.name);
+  const files=[];
+  const scanRoots=["workers","apps"];
+  const rootEntries=readdirSync(root,{withFileTypes:true});
+  const rootByName=new Map(rootEntries.map(item=>[item.name,item]));
+  // Root JSON/JSONC can shadow the legacy TOML. Both apps/ and workers/ are
+  // deployment-config namespaces, so neither root may be a symlink.
+  for(const item of rootEntries) {
+    if(scanRoots.includes(item.name)&&item.isSymbolicLink()) files.push(item.name);
+    if(item.name==="wrangler.toml"&&item.isSymbolicLink()) files.push(item.name);
+    if((item.name==="wrangler.json"||item.name==="wrangler.jsonc")&&
+       (item.isFile()||item.isSymbolicLink())) files.push(item.name);
   }
   function visit(dir,relative) {
     for(const item of readdirSync(dir,{withFileTypes:true})) {
       const local=relative+"/"+item.name;
+      if(IGNORED_SCAN_DIRS.has(item.name)) continue;
       if(item.isDirectory()) visit(resolve(dir,item.name),local);
       else if(item.isSymbolicLink()) {
-        // Following a directory link can hide external Wrangler configs or
-        // recurse forever through a cycle. Flag it for explicit review.
+        // Never follow links: they can hide external configs or create cycles.
+        // Even the explicitly allowlisted U07 probe is not allowed as a link.
         if(/^wrangler\.(?:toml|json|jsonc)$/.test(item.name)) files.push(local);
         else {
           try {
             if(statSync(resolve(dir,item.name)).isDirectory()) files.push(local);
           } catch {
-            // A broken or inaccessible link is also unreviewed.
             files.push(local);
           }
         }
       }
-      else if(item.isFile() && /^wrangler\.(?:toml|json|jsonc)$/.test(item.name) &&
-              !CONFIGS.includes(local)) files.push(local);
+      else if(item.isFile()&&/^wrangler\.(?:toml|json|jsonc)$/.test(item.name)&&
+              !CONFIGS.includes(local)&&!LOCAL_PROBE_CONFIGS.has(local)) {
+        files.push(local);
+      }
     }
   }
-  // Never descend into a linked workers/ root: it may point outside the repo.
-  if(!files.includes("workers")) visit(workerDir,"workers");
-  return files.sort();
+  for(const top of scanRoots) {
+    const entry=rootByName.get(top);
+    if(entry?.isDirectory()) visit(resolve(root,top),top);
+  }
+  return [...new Set(files)].sort();
 }
 
 function removeComment(line) {
@@ -220,10 +282,15 @@ export function extractConfigRows(source,config) {
       // `workers_dev` controls Worker preview-host exposure. Even though it
       // is not one of the 36 binding records, silently changing its presence
       // or value during migration must require explicit route review.
-      if(config==="wrangler.toml" && d.workers_dev!==true)
-        throw Error(where+": expected root workers_dev = true (review required)");
-      if(config!=="wrangler.toml" && Object.hasOwn(d,"workers_dev"))
+      if(config==="wrangler.toml") {
+        if(d.workers_dev!==true)
+          throw Error(where+": expected root workers_dev = true (review required)");
+      } else if(APP_CONFIGS.has(config)) {
+        if(d.workers_dev!==false)
+          throw Error(where+": expected app-template workers_dev = false (review required)");
+      } else if(Object.hasOwn(d,"workers_dev")) {
         throw Error(where+": unexpected background workers_dev (review required)");
+      }
       if("name" in d) add("worker.name","name",req("name"));
       if("main" in d) add("worker.main","main",req("main"));
     } else if(section==="build") {
@@ -236,8 +303,8 @@ export function extractConfigRows(source,config) {
     } else if(section==="observability") {
       // Source-side observability should not be disabled or made syntactically
       // invalid without a dedicated Worker operations review.
-      if(d.enabled!==true)
-        throw Error(where+": expected observability.enabled = true (review required)");
+      if(!OBSERVABILITY_CONFIGS.has(config)||d.enabled!==true)
+        throw Error(where+": unexpected or disabled observability section (review required)");
     } else if(section==="placement") {
       // Only the existing web template has Smart Placement. Adding or changing
       // background placement requires a separate CPU/latency review.
@@ -250,12 +317,25 @@ export function extractConfigRows(source,config) {
         add("cron","triggers.crons",v);
       });
     } else if(section==="assets") {
-      // A true run_worker_first sends every asset request through the Worker.
-      // This can change public 404/visibility behavior; review via its own MIG
-      // before enabling it on the tracked legacy Worker template.
-      if(d.run_worker_first!==false)
-        throw Error(where+": expected explicit assets.run_worker_first = false");
-      add("asset.binding",req("binding"),req("directory"));
+      const expected=EXPECTED_ASSETS[config];
+      if(!expected) throw Error(where+": unexpected assets section (review required)");
+      if(d.directory!==expected.directory)
+        throw Error(where+": unexpected assets.directory (review required)");
+      if(d.run_worker_first!==expected.runWorkerFirst)
+        throw Error(where+": unexpected assets.run_worker_first (review required)");
+      if(expected.notFoundHandling===null) {
+        if(Object.hasOwn(d,"not_found_handling"))
+          throw Error(where+": unexpected assets.not_found_handling (review required)");
+      } else if(d.not_found_handling!==expected.notFoundHandling) {
+        throw Error(where+": unexpected assets.not_found_handling (review required)");
+      }
+      if(expected.binding!==null) {
+        if(req("binding")!==expected.binding)
+          throw Error(where+": unexpected assets.binding (review required)");
+        add("asset.binding",req("binding"),req("directory"));
+      } else if(Object.hasOwn(d,"binding")) {
+        throw Error(where+": static-only assets must not declare a binding (review required)");
+      }
     }
     else if(section==="services") add("service.binding",req("binding"),req("service"));
     else if(section==="queues.producers") add("queue.producer",req("binding"),req("queue"));
@@ -276,9 +356,11 @@ export function extractConfigRows(source,config) {
       // Production uses separately generated config, never printed here.
       if(req("database_id")!==D1_PLACEHOLDER_ID)
         throw Error(where+": non-placeholder D1 identifier in tracked config (redacted)");
-      // The web Worker owns the schema migration path; other tracked Workers
-      // currently omit it. Preserve both states until an explicit review.
-      if(config==="wrangler.toml" ? d.migrations_dir!=="migrations" : "migrations_dir" in d)
+      const expectedMigrationsDir=Object.hasOwn(EXPECTED_MIGRATIONS_DIR,config)
+        ? EXPECTED_MIGRATIONS_DIR[config] : null;
+      if(expectedMigrationsDir===null
+          ? Object.hasOwn(d,"migrations_dir")
+          : d.migrations_dir!==expectedMigrationsDir)
         throw Error(where+": unexpected D1 migrations_dir (review required)");
       add("d1.binding",req("binding"),req("database_name"));
     }
@@ -287,9 +369,9 @@ export function extractConfigRows(source,config) {
       if(req("id")!==KV_PLACEHOLDER_ID ||
           ("preview_id" in d && d.preview_id!==KV_PLACEHOLDER_ID))
         throw Error(where+": non-placeholder KV identifier in tracked config (redacted)");
-      // The web template has no preview_id; all three background templates
-      // explicitly do. A removal/addition must not silently pass parity.
-      if(("preview_id" in d)!==(config!=="wrangler.toml"))
+      // Only the three background Worker templates explicitly declare a
+      // placeholder preview_id. Legacy web and app templates omit it.
+      if(Object.hasOwn(d,"preview_id")!==KV_PREVIEW_CONFIGS.has(config))
         throw Error(where+": unexpected KV preview_id presence (review required)");
       add("kv.binding",req("binding"),"checked-in placeholder ID");
     }
@@ -323,12 +405,18 @@ export function extractConfigRows(source,config) {
   });
   if(config==="wrangler.toml" && !blocks.some(x=>x.section==="build"))
     throw Error(config+": missing guarded [build] section");
-  if(!blocks.some(x=>x.section==="observability"))
-    throw Error(config+": missing [observability] section (review required)");
+  const hasObservability=blocks.some(x=>x.section==="observability");
+  if(hasObservability!==OBSERVABILITY_CONFIGS.has(config))
+    throw Error(config+": missing or unexpected [observability] section (review required)");
+  const hasAssets=blocks.some(x=>x.section==="assets");
+  if(hasAssets!==Object.hasOwn(EXPECTED_ASSETS,config))
+    throw Error(config+": missing or unexpected [assets] section (review required)");
   if(config==="wrangler.toml" && !blocks.some(x=>x.section==="placement"))
     throw Error(config+": missing [placement] section (review required)");
-  if(rows.filter(x=>x.kind==="worker.name").length!==1||rows.filter(x=>x.kind==="worker.main").length!==1)
-    throw Error(config+": expected exactly one worker name and main");
+  const expectedMainCount=STATIC_ONLY_CONFIGS.has(config)?0:1;
+  if(rows.filter(x=>x.kind==="worker.name").length!==1||
+     rows.filter(x=>x.kind==="worker.main").length!==expectedMainCount)
+    throw Error(config+": expected one worker name and "+expectedMainCount+" main declarations");
   return rows;
 }
 export function readInventoryRows(markdown) {
