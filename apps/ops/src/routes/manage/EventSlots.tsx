@@ -96,7 +96,23 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
     typeof writeActions.onGenerate === "function" &&
     typeof writeActions.onClearAvailable === "function" &&
     typeof writeActions.onAction === "function" ? writeActions : null;
-  const preparedWrites = writes ? bindSlotWriteIntents(eventId, writes) : null;
+  // Preserve callback identity while the parent toggles its busy/receipt
+  // state. SlotList and SlotBatchForm use these callbacks as a committed
+  // operation-generation fence; recreating them here suppresses transport
+  // errors from the still-current request.
+  const writeGenerate = writes?.onGenerate;
+  const writeClearAvailable = writes?.onClearAvailable;
+  const writeAction = writes?.onAction;
+  const canManageSubmittedSlots = writes?.canManageSubmittedSlots;
+  const preparedWrites = React.useMemo(() => {
+    if (!writeGenerate || !writeClearAvailable || !writeAction) return null;
+    return bindSlotWriteIntents(eventId, {
+      onGenerate: writeGenerate,
+      onClearAvailable: writeClearAvailable,
+      onAction: writeAction,
+      ...(canManageSubmittedSlots === undefined ? {} : { canManageSubmittedSlots }),
+    });
+  }, [eventId, writeGenerate, writeClearAvailable, writeAction, canManageSubmittedSlots]);
   // CURRENT permits global admins AND event.slots staff to use submitted-slot
   // operations. Authorized GET grants event access; every future Hono write
   // still requires independent server-side authorization and audit.
