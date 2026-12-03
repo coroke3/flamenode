@@ -470,7 +470,7 @@ test("MIG-0731 U03: SA-044 rejects unsafe target IDs and redirect/opaque receipt
   const body = { status: "resolved", video_status: "", private_note: "PRIVATE_NOTE_CANARY" };
   let calls = 0;
   const invalid = createAdminModerationApi(async () => { calls++; return resp(200, { ok: true }); });
-  for (const id of ["", " ", ".", "..", "c\u0000x", "c\nx", "c\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
+  for (const id of ["", " ", " case", "case ", "\u3000case", ".", "..", "c\u0000x", "c\nx", "c\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
     assert.deepEqual(await invalid.resolveCase(id, body), { status: "unavailable" }, String(id));
   }
   assert.equal(calls, 0);
@@ -739,8 +739,8 @@ test("MIG-0731 U03 SEC: same-key GET authority loss fences concurrently pending 
 
 
 test("MIG-0731 U03: unaddressable case IDs never expose a mutation form", () => {
-  const invalid = ["", ".", "..", " \t ", "  ", "\u0000", "c\n1", "\u007f", "\ud800"];
-  const valid = ["c1", "case/1", "%2e", " 日本語😀 "];
+  const invalid = ["", ".", "..", " \t ", "  ", "\u0000", "c\n1", "\u007f", "\ud800", " 日本語😀 ", "c1 ", " c1"];
+  const valid = ["c1", "case/1", "%2e", "日本語😀", "case 1"];
   const client = { resolveCase() { assert.fail("SSR must not call client"); } };
   const render = caseId => renderToStaticMarkup(React.createElement(ModerationCaseStatusForm, {
     caseId, client, onSaved() { assert.fail("SSR must not save"); },

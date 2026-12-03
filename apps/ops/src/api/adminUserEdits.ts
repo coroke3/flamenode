@@ -1,5 +1,6 @@
 /** MIG-0731 U02b: JSON-only Ops adapter to existing atomic admin user writes. */
 import { AdminOpsResultSchema, type AdminOpsResult } from "@flamenode/contracts";
+import { normalizeXId } from "@flamenode/domain/xid";
 import { send, type OpsWriteResult } from "./write.js";
 import type { OpsFetch } from "./read.js";
 
@@ -56,14 +57,24 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
 }
 
 /** Encode an exact persisted ID, never a browser-normalized dot segment.
- * Retain existing slash/space encoding and server-authoritative ID semantics.
+ * User commands trim IDs and the staged moderation parser requires exact
+ * trimmed IDs. Preserve internal spaces, but never address a different row.
  * An invalid UTF-16 value or unsafe control must not reject the save promise.
  */
 export function encodeAdminWriteId(id: string): string | null {
-  if (typeof id !== "string" || !id || id === "." || id === ".." ||
+  if (typeof id !== "string" || !id || id !== id.trim() || id === "." || id === ".." ||
       /[\u0000-\u001f\u007f]/.test(id)) return null;
   try { return encodeURIComponent(id); }
   catch { return null; }
+}
+
+/** SA-081 normalizes the path to a lowercase X ID without leading @.
+ * A persisted legacy ID that changes under that normalization is not the
+ * address of the selected row. Keep it readable, not mutable.
+ */
+export function encodeAdminXIconId(id: string): string | null {
+  const encoded = encodeAdminWriteId(id);
+  return encoded !== null && normalizeXId(id) === id ? encoded : null;
 }
 
 export function createAdminUserEditMutations(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
@@ -94,8 +105,9 @@ export function createAdminUserEditMutations(fetchFn: OpsFetch = (path, init) =>
     setCanCreateEvents: (id: string, can_create_events: 0 | 1) =>
       id ? write(userPath(id, "can-create-events"), { can_create_events })
         : Promise.resolve({ status: "unavailable" } as const),
-    refreshXIcon: (xId: string) =>
-      xId ? write(targetPath("/api/admin/x-users/", xId, "icon-refresh"), {})
-        : Promise.resolve({ status: "unavailable" } as const),
+    refreshXIcon: (xId: string) => {
+      const encoded = encodeAdminXIconId(xId);
+      return write(encoded === null ? null : "/api/admin/x-users/" + encoded + "/icon-refresh", {});
+    },
   };
 }

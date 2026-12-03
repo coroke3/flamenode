@@ -2,7 +2,7 @@ import * as React from "react";
 import { useParams } from "react-router-dom";
 import type { AdminUserEditResponse } from "@flamenode/contracts";
 import { adminUserDetailRouteHref, createAdminUsersApi } from "../../api/adminUsers.js";
-import { createAdminUserEditMutations, encodeAdminWriteId, type UserEditResult } from "../../api/adminUserEdits.js";
+import { createAdminUserEditMutations, encodeAdminWriteId, encodeAdminXIconId, type UserEditResult } from "../../api/adminUserEdits.js";
 import { useApiResult } from "../useApiResult.js";
 import type { OpsResult } from "../../api/read.js";
 import { NotFoundView } from "../NotFoundView.js";
@@ -54,7 +54,8 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
     lifetimeRef.current = lifetime;
     return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
   }, []);
-  const locked = busy || unverified || refreshFailed;
+  const addressable = encodeAdminWriteId(user.id) !== null;
+  const locked = !addressable || busy || unverified || refreshFailed;
   const [banReason, setBanReason] = React.useState("");
   const [banConfirmReason, setBanConfirmReason] = React.useState<string | null>(null);
   React.useEffect(() => { setBanConfirmReason(null); }, [user.id, user.is_banned]);
@@ -86,7 +87,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
   }
   async function run(action: () => Promise<UserEditResult>, message: string): Promise<void> {
     const lifetime = lifetimeRef.current;
-    if (!lifetime || unverifiedRef.current || refreshFailedRef.current ||
+    if (!lifetime || !addressable || unverifiedRef.current || refreshFailedRef.current ||
         !acquireAdminUserWriteLock(busyRef)) return;
     setBusy(true);
     setError("");
@@ -140,6 +141,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
     </header>
     <AdminUserTabs userId={user.id} active="edit" />
     <div className="fn-card" style={{ padding: 20, marginTop: 16, display: "flex", flexDirection: "column", gap: 18 }}>
+      {!addressable ? <p role="alert">操作できないユーザーIDです。表示のみ利用できます。</p> : null}
       {error ? <p role="alert" style={{ color: "var(--accent-danger)", fontSize: 12 }}>
         <Icon name="warning" size={12} aria-hidden /> {error}
       </p> : null}
@@ -211,7 +213,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
         {truncated ? <p role="alert">連携 X ID が取得上限を超えています。一覧には一部のみ表示されます。</p> : null}
         {xUserIds.length === 0 ? <p className="fn-muted fn-text-sm" style={{ marginTop: 6 }}>連携済 X ID がありません。</p> :
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {xUserIds.map((id) => encodeAdminWriteId(id) === null
+            {xUserIds.map((id) => encodeAdminXIconId(id) === null
               ? <span key={id} className="fn-muted fn-text-sm">
                   @{id}（操作できないID）
                 </span>

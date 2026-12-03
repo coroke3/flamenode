@@ -12,7 +12,7 @@ import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/a
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
 import { AdminUsers, DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
 import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
-import { createAdminUserEditMutations } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
+import { createAdminUserEditMutations, encodeAdminWriteId, encodeAdminXIconId } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
 import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
 
 // Admin detail/edit now use shared SPA resource tabs, so render with a real router.
@@ -1068,7 +1068,7 @@ test("MIG-0731 U04: malformed write target IDs settle without transport or retar
     calls++;
     return response(200, { ok: true });
   });
-  for (const id of ["", ".", "..", "u\u0000x", "u\nx", "u\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
+  for (const id of ["", ".", "..", " ", " u1", "u1 ", "\u3000u1", "u\u0000x", "u\nx", "u\u007fx", "\uD800", "\uDC00", null, undefined, 1]) {
     for (const action of [
       () => writes.setRole(id, "moderator"),
       () => writes.setBanned(id, 1, "reason"),
@@ -1732,8 +1732,8 @@ test("MIG-0731 U04: permission editor preserves selected scope payload and CURRE
 
 
 test("MIG-0731 U02: invalid legacy linked IDs are visible but cannot request icon refresh", () => {
-  const invalid = [".", "..", "\u0000", "x\n1", "\u007f", "\ud800"];
-  const valid = ["x1", "x/1", "%2e", "日本語😀", " x "];
+  const invalid = [".", "..", "\u0000", "x\n1", "\u007f", "\ud800", " x ", "x ", "X1", "@x1", "@@x1", "Ä"];
+  const valid = ["x1", "x/1", "%2e", "日本語😀", "x y"];
   const html = renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
     data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
       can_create_events: 1, is_notification_enabled: 1 },
@@ -2283,5 +2283,62 @@ test("MIG-0731 U04: global permission write fence survives query-tab retirement 
       await React.act(async()=>root.unmount());dom.window.close();
       for(const name of names){if(previous[name])Object.defineProperty(globalThis,name,previous[name]);else delete globalThis[name];}
     }
+  }
+});
+
+
+test("MIG-0731 U02: user and X-icon writes preserve exact persisted IDs under producer normalization", async()=>{
+  for(const id of ["u/1","u 1","UPPER","@legacy","日本語😀","%2F","a?b#c","Ä","u.1"]){
+    const seen=[];
+    const writes=createAdminUserEditMutations(async(path,init)=>{
+      seen.push({path,init});return response(200,{ok:true});
+    });
+    assert.equal(encodeAdminWriteId(id),encodeURIComponent(id));
+    for(const [action,suffix] of [
+      [()=>writes.setRole(id,"moderator"),"role"],
+      [()=>writes.setBanned(id,1,"reason"),"banned"],
+      [()=>writes.setBanned(id,0),"banned"],
+      [()=>writes.setNotifications(id,0),"notifications"],
+      [()=>writes.setCanCreateEvents(id,1),"can-create-events"],
+    ]){
+      assert.deepEqual(await action(),{status:"ok",data:{ok:true}});
+      assert.equal(seen.at(-1).path,"/api/admin/users/"+encodeURIComponent(id)+"/"+suffix);
+    }
+    assert.equal(seen.length,5);
+  }
+  for(const [id,allowed] of [
+    ["x1",true],["x/1",true],["x y",true],["日本語😀",true],["%2e",true],["ä",true],
+    ["X1",false],["@x1",false],["@@x1",false],["Ä",false],["%2E",false],["X/1",false],
+    [" x1",false],["x1 ",false],["@",false],["",false],[".",false],["..",false],
+    ["\ud800",false],["x\n1",false],["x\u0000",false],
+  ]){
+    let calls=0;
+    const writes=createAdminUserEditMutations(async(path,init)=>{
+      calls++;assert.equal(path,"/api/admin/x-users/"+encodeURIComponent(id)+"/icon-refresh");
+      assert.deepEqual(JSON.parse(init.body),{});return response(200,{ok:true});
+    });
+    assert.equal(encodeAdminXIconId(id),allowed?encodeURIComponent(id):null);
+    assert.deepEqual(await writes.refreshXIcon(id),allowed?{status:"ok",data:{ok:true}}:{status:"unavailable"});
+    assert.equal(calls,allowed?1:0);
+  }
+});
+
+test("MIG-0731 U02: a legacy user ID that trims to another row remains visible but no write control is enabled",()=>{
+  for(const id of [" u1","u1 ","\u3000u1"]){
+    const html=renderToStaticMarkup(adminPageElement(AdminUserEditContent,{
+      data:{user:{id,name:"Legacy user",role:"user",is_banned:0,can_create_events:1,is_notification_enabled:1},
+        xUserIds:["x1"],truncated:false},
+      onSaved(){assert.fail("SSR must not save")},onAccessRevoked(){assert.fail("SSR must not revoke")},
+    }));
+    const dom=new JSDOM(html);
+    try{
+      const doc=dom.window.document;
+      assert.match(doc.body.textContent,/Legacy user/);
+      assert.match(doc.body.textContent,/操作できないユーザーID/);
+      const controls=[...doc.querySelectorAll("button,input")];
+      assert.ok(controls.length>=7);
+      assert.ok(controls.every(control=>control.disabled));
+      assert.ok([...doc.querySelectorAll("a")].some(a=>a.getAttribute("href")==="/admin/users/"+encodeURIComponent(id)));
+    }finally{dom.window.close()}
   }
 });
