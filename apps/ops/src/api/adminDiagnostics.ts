@@ -37,14 +37,17 @@ async function validatedDiagnosticRead<T>(
     // Only 200 is a complete diagnostic receipt: other 2xx responses must
     // invalidate the previous receipt, not be retained as transport failures.
     const response = await fetchFn(input, { ...init, redirect: "manual" });
-    received200 = response.status === 200;
-    const mime = received200
-      ? response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
-      : undefined;
+    const status = response.status;
+    received200 = status === 200;
+    // Only direct final HTTP responses can establish a verdict or denial.
+    // A returned opaque/error response is not a pre-header fetch rejection:
+    // retire the previous diagnosis instead of silently retaining it.
     if (response.redirected || response.type === "opaqueredirect" ||
-        (response.status >= 300 && response.status < 400) ||
-        (response.status > 200 && response.status < 300) ||
-        (received200 && mime !== "application/json")) {
+        response.type === "opaque" || response.type === "error" ||
+        !Number.isInteger(status) ||
+        (status !== 200 && (status < 400 || status > 599)) ||
+        response.ok !== (status === 200) ||
+        (received200 && response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
       untrustedReceipt = true;
       throw new Error("untrusted diagnostic receipt");
     }

@@ -2014,6 +2014,10 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
           () => ({ status: 0, type: "opaqueredirect", headers: new Headers(), json: async () => healthy("invalid-private") }),
           () => ({ status: 200, redirected: true, headers: new Headers({ "content-type": "application/json" }), json: async () => healthy("invalid-private") }),
           () => ({ status: 403, redirected: true, headers: new Headers(), json: async () => ({ redirect: "/dashboard" }) }),
+          () => ({ status: 0, ok: false, type: "opaque", headers: new Headers(), json: async () => healthy("invalid-private") }),
+          () => ({ status: 401, ok: false, type: "error", headers: new Headers(), json: async () => ({ redirect: "/dashboard" }) }),
+          () => ({ status: 200, ok: false, type: "basic", headers: new Headers({"content-type":"application/json"}), json: async () => healthy("invalid-private") }),
+          () => ({ status: 503, ok: true, type: "basic", headers: new Headers(), json: async () => healthy("invalid-private") }),
           () => new Response("{", { status: 200 }),
           () => new Response(new ReadableStream({ start(controller) {
             controller.error(new Error("provider-only-marker"));
@@ -2175,6 +2179,22 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
       });
       assert.deepEqual(result, invalid);
       assert.deepEqual(called, paths.slice(0, index + 1), "no later fetch after malformed receipt");
+    }
+  }
+  for (const index of [0, 1, 12, 22]) {
+    for (const bad of [{type:"opaque",status:200,ok:true},{type:"error",status:401,ok:false},
+      {type:"basic",status:200,ok:false},{type:"basic",status:503,ok:true}]) {
+      let reads=0;
+      const called=[];
+      const actual=await getAdminDeepHealthCandidate(async path=>{
+        const i=called.length;called.push(path);
+        return i===index?{...bad,redirected:false,headers:new Headers({"content-type":"application/json"}),
+          json:async()=>{reads++;return i===0?catalog:valid(deepResults[i-1])}}
+          :response(200,i===0?catalog:valid(deepResults[i-1]));
+      });
+      assert.deepEqual(actual,invalid);
+      assert.deepEqual(called,paths.slice(0,index+1));
+      assert.equal(reads,0);
     }
   }
   for (const stopAt of [-1, 0, 1, 12, 22]) {
@@ -2456,6 +2476,15 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
     }
   }
   for (const step of [0, 1, 19, 36]) {
+    for (const bad of [{type:"opaque",status:200,ok:true},{type:"error",status:401,ok:false},
+      {type:"basic",status:200,ok:false},{type:"basic",status:503,ok:true}]) {
+      let reads=0;
+      assert.deepEqual(await run(i=>i===step?{...bad,redirected:false,headers:new Headers({"content-type":"application/json"}),
+        json:async()=>{reads++;return i===0?catalog:receipt(dirtyRows[i-1])}}:undefined),{
+        called:paths.slice(0,step+1),result:invalid,
+      });
+      assert.equal(reads,0);
+    }
     assert.deepEqual(await run(i => i === step ? new Response("{", { status: 200 }) : undefined), {
       called: paths.slice(0, step + 1), result: invalid,
     });
@@ -3336,5 +3365,46 @@ test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and can
       else delete globalThis[key];
     }
     dom.window.close();
+  }
+});
+
+test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body and auth mapping", async () => {
+  const invalid={status:"ok",data:{diagnosticError:"invalid_receipt"}};
+  const cases=[
+    [(fn)=>getAdminHealth(fn,false),"/api/admin-read/ops/health",{status:"all",results:operationalResults,error:null}],
+    [(fn)=>getAdminHealth(fn,true),"/api/admin-read/ops/health?deep=1",{status:"all",results:deepResults,error:null}],
+    [(fn)=>getAdminSecurity(fn,true),"/api/admin-read/ops/security?run=1",{status:"all",ran:true,results:securityResults,error:null}],
+    [(fn)=>getAdminWorkers(fn),"/api/admin-read/ops/workers",{snapshot:workerMonitoringFixture(),error:null}],
+    [(fn)=>getAdminIntegrity(fn,true),"/api/admin-read/ops/integrity?run=1",{ran:false,results:[]}],
+  ];
+  for(const [invoke,path,dto] of cases){
+    for(const type of ["basic","cors","default","opaque","opaqueredirect","error"]){
+      for(const status of [0,200,201,204,299,300,302,399,400,401,403,404,409,500,501,503,599,600,401.5]){
+        for(const redirected of [false,true])for(const ok of [false,true]){
+          let calls=0,bodyReads=0,headerReads=0;
+          const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
+            (status===200||(status>=400&&status<=599))&&ok===(status===200);
+          const actual=await invoke(async(url,init)=>{
+            calls++;
+            assert.equal(url,path);
+            assert.equal(init.method,"GET");
+            assert.equal(init.redirect,"manual");
+            assert.equal(init.cache,"no-store");
+            assert.equal(init.credentials,"same-origin");
+            return {status,type,redirected,ok,headers:{get(){headerReads++;return "application/json"}},
+              json:async()=>{bodyReads++;return status===403?{redirect:"/dashboard"}:dto}};
+          });
+          if(!direct)assert.deepEqual(actual,invalid);
+          else if(status===200){
+            assert.equal(actual.status,"ok");
+            assert.equal(actual.data.diagnosticError,undefined);
+          }else assert.deepEqual(actual,status===401?{status:"anonymous"}:status===403?{status:"forbidden",redirect:"/dashboard"}:
+            status===404?{status:"notFound"}:status===501?{status:"unsupported"}:{status:"unavailable"});
+          assert.equal(calls,1);
+          assert.equal(bodyReads,direct&&(status===200||status===403)?1:0);
+          assert.equal(headerReads,direct&&status===200?1:0);
+        }
+      }
+    }
   }
 });
