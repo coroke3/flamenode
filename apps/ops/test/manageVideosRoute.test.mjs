@@ -332,3 +332,33 @@ test("MIG-0724 U02: wrong all-filter count or label hides queue until explicit f
     }finally{await ui.cleanup()}
   }
 });
+
+test("MIG-0724 U02: URL whitespace and first repeated status preserve CURRENT queue selection", async () => {
+  for(const [suffix,filter,label,selected] of [
+    ["","review","審査待ち","審査待ち"],
+    ["?status=%20public%20","public","公開","公開"],
+    ["?status=%E3%80%80voided%09","voided","無効化","無効"],
+    ["?status=+%09+","", "すべて","すべて"],
+    ["?status=%20all%20&status=pending","","すべて","すべて"],
+    ["?status=%20private%20&status=public","private","非公開","非公開"],
+    ["?status=&status=pending","","すべて","すべて"],
+    ["?status=PUBLIC","review","審査待ち","審査待ち"],
+  ]){
+    const data={...listFixture(),statusFilter:filter,filterLabel:label,
+      isReviewFilter:filter==="review"||filter==="pending",pendingCount:0,rows:[]};
+    const calls=[];
+    const fetchFn=async(path,init)=>{calls.push({path,init});return response(200,data)};
+    const ui=await renderRoute("/manage/events/event%2F1/videos"+suffix,{
+      list:React.createElement(ManageVideosRoute,{fetchFn}),detail:React.createElement(ManageVideoDetailRoute,{fetchFn}),
+    });
+    try{
+      assert.equal(calls.length,1);
+      assert.equal(calls[0].path,"/api/manage/events/event%2F1/videos?status="+filter+"&offset=0");
+      assert.equal(calls[0].init.method,"GET");
+      assert.ok(ui.target.querySelector(".manage-event-page-shell"));
+      assert.equal(ui.target.querySelector('nav[aria-label="公開状態フィルタ"] [aria-current="page"]')?.textContent,selected);
+      assert.ok(ui.target.textContent.includes("0 件（"+label+"）"));
+      assert.equal(ui.target.querySelectorAll("form,button").length,0);
+    }finally{await ui.cleanup()}
+  }
+});

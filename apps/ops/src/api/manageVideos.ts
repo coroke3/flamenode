@@ -13,9 +13,12 @@ export const VIDEO_FILTERS = [
 ] as const;
 const STATUSES = ["pending", "public", "private", "voided"] as const;
 export function normalizeVideoFilter(raw: string | null | undefined): string {
-  if (raw === "" || raw === "all") return "";
   if (raw === undefined || raw === null) return "review";
-  if (VIDEO_FILTERS.some(f => f.value === raw) || STATUSES.some(s => s === raw)) return raw;
+  // CURRENT firstSearchParamValue trims the first query value. Omitted
+  // status still defaults to review; explicit whitespace means all.
+  const value = raw.trim();
+  if (value === "" || value === "all") return "";
+  if (VIDEO_FILTERS.some(f => f.value === value) || STATUSES.some(s => s === value)) return value;
   return "review";
 }
 /** Admit an exact route segment before a read or protected queue link.
@@ -82,8 +85,13 @@ export function validManageVideosReceipt(page: ManageVideosResponse, eventId: st
   if (!validQueueRows(page, eventId, filter, 0, MAX_ROWS)) return false;
   const seen = new Set<string>();
   let pending = 0;
+  const encoder = new TextEncoder();
+  let previous: QueueOrderKey | null = null;
   for (const row of page.rows) {
     if (seen.has(row.id)) return false;
+    const current = { createdAt: row.created_at, id: encoder.encode(row.id) };
+    if (!queueOrderFollows(previous, current)) return false;
+    previous = current;
     seen.add(row.id);
     if (row.visibility_status === "pending") pending += 1;
   }
@@ -116,6 +124,12 @@ function descendingBinaryId(previous: Uint8Array, next: Uint8Array): boolean {
   }
   return previous.length > next.length;
 }
+type QueueOrderKey = { createdAt: number; id: Uint8Array };
+function queueOrderFollows(previous: QueueOrderKey | null, next: QueueOrderKey): boolean {
+  return previous === null || next.createdAt < previous.createdAt ||
+    (next.createdAt === previous.createdAt && descendingBinaryId(previous.id, next.id));
+}
+
 export function createManageVideosApi(fetchFn: OpsFetch) {
   return {
     async getList(eventId: string, rawFilter: string | null | undefined, signal?: AbortSignal):
@@ -129,7 +143,7 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
       const combined: ManageVideosResponse["rows"] = [];
       const encoder = new TextEncoder();
       let visiblePending = 0;
-      let previous: { createdAt: number; id: Uint8Array } | null = null;
+      let previous: QueueOrderKey | null = null;
       for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
         if (signal?.aborted) return { status: "unavailable" };
         const url = `/api/manage/events/${eventPath}/videos?status=${encodeURIComponent(filter)}&offset=${offset}`;
@@ -140,12 +154,9 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
         if (!first) first = page;
         for (const row of page.rows) {
           if (seen.has(row.id)) return { status: "unavailable" };
-          const id = encoder.encode(row.id);
-          if (previous && (row.created_at > previous.createdAt ||
-              (row.created_at === previous.createdAt && !descendingBinaryId(previous.id, id)))) {
-            return { status: "unavailable" };
-          }
-          previous = { createdAt: row.created_at, id };
+          const current = { createdAt: row.created_at, id: encoder.encode(row.id) };
+          if (!queueOrderFollows(previous, current)) return { status: "unavailable" };
+          previous = current;
           seen.add(row.id);
           combined.push(row);
           if (row.visibility_status === "pending") visiblePending += 1;

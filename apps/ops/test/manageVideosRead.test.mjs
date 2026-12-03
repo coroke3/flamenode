@@ -4,7 +4,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { createManageVideosApi, normalizeVideoFilter } from "../.test-dist/apps/ops/src/api/manageVideos.js";
+import { createManageVideosApi, normalizeVideoFilter, validManageVideosReceipt } from "../.test-dist/apps/ops/src/api/manageVideos.js";
 import { EventVideosContent } from "../.test-dist/apps/ops/src/routes/manage/EventVideos.js";
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
 const response = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -367,6 +367,8 @@ test("MIG-0724 U02: direct combined receipt rejects wrong filter, incomplete cou
     [{...good,isReviewFilter:false},"review"],
     [{...good,rows:[{...row("one"),visibility_status:"public"}]},"review"],
     [{...good,rows:[row("one"),row("one")],pendingCount:2},"review"],
+    [{...good,rows:[orderedRow(1,"PRIVATE_OLD"),orderedRow(0,"PRIVATE_NEW")],pendingCount:2},"review"],
+    [{...good,rows:[row("\uE000"),row("😀")],pendingCount:2},"review"],
     [{...good,rows:[{...row("one"),required_unanswered_count:-1}]},"review"],
     [{...good,offset:100},"review"],
     [{...good,pageSize:200},"review"],
@@ -387,5 +389,59 @@ test("MIG-0724 U02: direct combined receipt rejects wrong filter, incomplete cou
     assert.ok(doc.querySelector(".manage-event-page-shell"));
     assert.equal(doc.querySelector('[role="alert"]'),null);
     doc.defaultView.close();
+  }
+});
+
+test("MIG-0724 U02: CURRENT trims explicit status without changing omitted default", async () => {
+  const spaces = ["", " ", "\t\n", "\u3000", "\u00a0", "\ufeff"];
+  const choices = [["",""],["all",""],["review","review"],["pending","pending"],
+    ["public","public"],["private","private"],["closed","closed"],["voided","voided"],
+    ["PUBLIC","review"],["toString","review"],["public private","review"]];
+  for (const raw of [null,undefined]) assert.equal(normalizeVideoFilter(raw),"review");
+  for (const [raw,expected] of choices) for(const left of spaces) for(const right of spaces){
+    const supplied=left+raw+right;
+    assert.equal(normalizeVideoFilter(supplied),expected);
+    const calls=[];
+    const receipt=page(0,[],{statusFilter:expected,isReviewFilter:expected==="pending"||expected==="review",pendingCount:0});
+    const result=await create(async(path,init)=>{
+      calls.push(path);
+      assert.equal(init.method,"GET");
+      return response(200,receipt);
+    }).getList("event/1",supplied);
+    assert.deepEqual(calls,["/api/manage/events/event%2F1/videos?status="+expected+"&offset=0"]);
+    assert.deepEqual(result,{status:"ok",data:receipt});
+  }
+});
+
+test("MIG-0724 U02: injected combined queue and real traversal share descending SQLite order", async () => {
+  const ids=["😀","\uE000","日本","z","v9","v10","aa","a","A","0"];
+  for (const filter of ["review","pending","","public","private","closed","voided"]) {
+    const status=filter==="review"||filter==="pending"||filter===""?"pending":filter==="closed"?"voided":filter;
+    const make=(id,stamp)=>({...row(id),created_at:stamp,visibility_status:status});
+    for(const [i,a] of ids.entries()) for(const [j,b] of ids.entries()) for(const delta of [-1,0,1]){
+      const rows=[make(a,100),make(b,100+delta)];
+      const accepted=a!==b&&(delta<0||(delta===0&&i<j));
+      const receipt=page(0,rows,{statusFilter:filter,isReviewFilter:filter==="review"||filter==="pending",
+        pendingCount:status==="pending"?2:0});
+      assert.equal(validManageVideosReceipt(receipt,"event/1",filter),accepted);
+      let calls=0;
+      const result=await create(async()=>{calls++;return response(200,receipt)}).getList("event/1",filter);
+      assert.equal(result.status,accepted?"ok":"unavailable");
+      assert.equal(calls,1);
+      if(accepted)assert.deepEqual(result.data.rows,rows);
+    }
+  }
+  const first=Array.from({length:100},(_,i)=>orderedRow(i));
+  const good=[...first,orderedRow(100)], bad=[...first,orderedRow(98,"late")];
+  for(const [rows,accepted] of [[good,true],[bad,false]]){
+    const receipt=page(0,rows,{pendingCount:101});
+    assert.equal(validManageVideosReceipt(receipt,"event/1","review"),accepted);
+    let calls=0;
+    const result=await create(async()=>{
+      const offset=calls++*100;
+      return response(200,page(offset,rows.slice(offset,offset+100),{pendingCount:101}));
+    }).getList("event/1","review");
+    assert.equal(result.status,accepted?"ok":"unavailable");
+    assert.equal(calls,2);
   }
 });
