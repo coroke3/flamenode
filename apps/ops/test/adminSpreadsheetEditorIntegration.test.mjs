@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as React from "react";
 import { JSDOM } from "jsdom";
 import { AdminSpreadsheetReadView } from "../.test-dist/apps/ops/src/routes/admin/AdminSpreadsheetReadView.js";
+import { canEditSpreadsheetPage } from "../.test-dist/apps/ops/src/api/adminSpreadsheet.js";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "https://flamenode.test/admin/spreadsheet",
@@ -512,4 +513,119 @@ test("MIG-0737 U01: followed PATCH acknowledgement cannot create history, refres
       assert.equal(bodyReads, 0);
     } finally { await ui.cleanup(); }
   }
+});
+
+test("MIG-0737 RH-003/004..006: the catalog, page and PK ranks must jointly permit editing", () => {
+  const base=page("videos");
+  const col=(name,pk,generated=false)=>({name,pk,generated,type:"TEXT",editable:true,notNull:true});
+  // Unsorted physical column order is valid: PK rank, not index, defines a
+  // composite key. Ordinary columns can precede or follow either key.
+  const metadata=[
+    {columns:[col("id",1),col("title",0)],primaryKeys:["id"],valid:true},
+    {columns:[col("k2",2),col("title",0),col("k1",1)],primaryKeys:["k1","k2"],valid:true},
+    {columns:[col("k1",1),col("k2",2)],primaryKeys:["k2","k1"],valid:false},
+    {columns:[col("id",1),col("id",0)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",1),col("other",1)],primaryKeys:["id","other"],valid:false},
+    {columns:[col("id",2)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",1),col("k2",3)],primaryKeys:["id","k2"],valid:false},
+    {columns:[col("id",1)],primaryKeys:["other"],valid:false},
+    {columns:[col("id",1)],primaryKeys:[],valid:false},
+    {columns:[col("id",1)],primaryKeys:["id","id"],valid:false},
+    {columns:[],primaryKeys:["id"],valid:false},
+    {columns:[col("title",0)],primaryKeys:[],valid:false},
+    {columns:[col("id",1),col("title",0,true)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",1,true)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",1),col("title",-1)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",1),col("title",0.5)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",Number.MAX_SAFE_INTEGER+1)],primaryKeys:["id"],valid:false},
+    {columns:[col("id",1),col("",0)],primaryKeys:["id"],valid:false},
+    {columns:[col(" id",1)],primaryKeys:[" id"],valid:false},
+    {columns:[col("id",1),col("title ",0)],primaryKeys:["id"],valid:false},
+  ];
+  const editable={...base.def,mode:"editable"},readonly={...base.def,mode:"readonly"};
+  const catalogs=[
+    [[],false],[[editable],true],[[readonly],false],[[editable,editable],false],
+    [[editable,readonly],false],[[{...editable,table:"events"}],false],
+    [[{...editable,table:"events"},editable],true],
+  ];
+  for(const enabled of [true,false,undefined,null,1,"true",{}])for(const mode of ["editable","readonly"]){
+    for(const [defs,allowed] of catalogs)for(const {valid,...meta} of metadata){
+      const data={...base,...meta,def:{...base.def,mode}};
+      const before=JSON.stringify(data);
+      assert.equal(canEditSpreadsheetPage(enabled,defs,data),enabled===true&&mode==="editable"&&allowed&&valid);
+      assert.equal(JSON.stringify(data),before,"must not normalize column order or metadata");
+    }
+  }
+});
+
+test("MIG-0737 RH-003/004..006: conflicting table definitions or malformed PK metadata cannot enable mutation controls", async () => {
+  for(const [catalogMode,pageMode,metadata] of [
+    ["readonly","editable","valid"],["editable","readonly","valid"],
+    ["editable","editable","duplicate"],["editable","editable","rank"],
+    ["editable","editable","missing"],["editable","editable","generated"],
+  ]){
+    const def={...tables[0],mode:catalogMode};
+    const local={...catalog,tables:[def],groups:{コンテンツ:[def]}};
+    const dto={...page("videos","READ_ONLY_EVIDENCE"),def:{...def,mode:pageMode}};
+    if(metadata==="duplicate")dto.columns=[...dto.columns,{...dto.columns[1]}];
+    if(metadata==="rank")dto.columns=dto.columns.map(c=>c.pk?{...c,pk:2}:c);
+    if(metadata==="missing")dto.primaryKeys=["foreign"];
+    if(metadata==="generated")dto.columns=dto.columns.map(c=>({...c,generated:c.name==="title"}));
+    const calls=[];
+    const fn=async(path,init)=>{
+      calls.push({path,method:init.method});
+      return path.includes("/tables")?json(200,local):json(200,dto);
+    };
+    const ui=await mount({fetchFn:fn,initialTable:"videos",enableMutations:true});
+    try{
+      assert.match(ui.host.textContent,/READ_ONLY_EVIDENCE/);
+      assert.match(ui.host.textContent,/編集を停止しました/);
+      assert.match(ui.host.textContent,/読み取り専用（編集は無効/);
+      assert.doesNotMatch(ui.host.textContent,/編集可能列のみ操作可/);
+      assert.equal(ui.host.querySelector('button[aria-label="1行 title を編集"]'),null);
+      assert.equal(ui.host.querySelector('button[aria-label="1行を削除"]').disabled,true);
+      assert.equal(ui.host.querySelector('button[aria-label="1行を複製"]'),null);
+      const add=[...ui.host.querySelectorAll("button")].find(b=>b.textContent==="行を追加");
+      assert.equal(add.disabled,true);
+      const cell=ui.host.querySelector('[data-grid-cell="0:1"]');
+      assert.ok(cell);
+      await React.act(async()=>{
+        cell.dispatchEvent(new dom.window.KeyboardEvent("keydown",{key:"F2",bubbles:true,cancelable:true}));
+        cell.dispatchEvent(new dom.window.MouseEvent("dblclick",{bubbles:true,cancelable:true,button:0}));
+      });
+      assert.equal(ui.host.querySelector("label input[type=text]"),null);
+      await click(ui,"再読込");
+      assert.deepEqual(calls.map(c=>c.method),["GET","GET","GET"]);
+    }finally{await ui.cleanup()}
+  }
+});
+
+test("MIG-0737 RH-003/004: post-save metadata downgrade retires editing and history", async () => {
+  const calls=[];let saved=false;
+  const fn=async(path,init)=>{
+    calls.push({path,method:init.method});
+    if(path.includes("/tables"))return json(200,catalog);
+    if(init.method==="PATCH"){saved=true;return json(200,{ok:true})}
+    const dto=page("videos",saved?"new-authorized-readonly":"before");
+    if(saved)dto.def={...dto.def,mode:"readonly"};
+    return json(200,dto);
+  };
+  const ui=await mount({fetchFn:fn,initialTable:"videos",enableMutations:true});
+  try{
+    await click(ui,"1行 title を編集");
+    const editor=ui.host.querySelector("label input[type=text]");
+    const setter=Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,"value").set;
+    await React.act(async()=>{
+      setter.call(editor,"after");editor.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
+    });
+    await click(ui,"セルを保存");
+    assert.match(ui.host.textContent,/new-authorized-readonly/);
+    assert.match(ui.host.textContent,/編集を停止しました/);
+    assert.equal(ui.host.querySelector('button[aria-label="1行 title を編集"]'),null);
+    assert.equal(ui.host.querySelector('button[aria-label="1行を削除"]').disabled,true);
+    assert.equal([...ui.host.querySelectorAll("button")].find(b=>b.textContent==="元に戻す").disabled,true);
+    assert.deepEqual(calls.map(c=>c.method),["GET","GET","PATCH","GET"]);
+    await click(ui,"再読込");
+    assert.deepEqual(calls.map(c=>c.method),["GET","GET","PATCH","GET","GET"]);
+  }finally{await ui.cleanup()}
 });

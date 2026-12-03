@@ -3,6 +3,7 @@ import type { AdminSpreadsheetPageResponse, AdminSpreadsheetTableDef } from "@fl
 import type { OpsFetch } from "../../api/read.js";
 import {
   isDirectSpreadsheetResponse,
+  canEditSpreadsheetPage,
   loadSpreadsheetCatalog,
   loadSpreadsheetExport,
   loadSpreadsheetPage,
@@ -280,10 +281,11 @@ export function AdminSpreadsheetReadView({
   }
   const active = catalog.tables.find((t) => t.table === selectedTable);
   const data = rows.status === "ready" && rows.data.def.table === selectedTable && rows.data.page === page ? rows.data : null;
+  const canEditPage = data !== null && canEditSpreadsheetPage(enableMutations, catalog.tables, data);
   return (
     <section aria-labelledby="ops-spreadsheet-title">
       <h1 id="ops-spreadsheet-title">DB スプレッドシート</h1>
-      <p>{enableMutations ? "編集機能は移行検証中です。管理者権限と機能設定が必要です。" : "データの確認専用です。編集・インポート操作は移行準備中です。"}</p>
+      <p>{enableMutations === true ? "編集機能は移行検証中です。管理者権限と機能設定が必要です。" : "データの確認専用です。編集・インポート操作は移行準備中です。"}</p>
       <nav aria-label="テーブル一覧">
         {catalog.tables.map((item) => (
           <button type="button" key={item.table} aria-pressed={item.table === selectedTable}
@@ -311,7 +313,7 @@ export function AdminSpreadsheetReadView({
           {/* Explicit read retry uses the same committed page lease. A ready
               editable grid must not be unmounted by a reload until its draft
               and mutation lifecycle is reconciled with CURRENT. */}
-          {!enableMutations || !data || active.mode === "readonly" ? (
+          {!canEditPage ? (
             <button type="button" disabled={rows.status === "loading"}
               onClick={() => { setRows({ status: "loading" }); setReloadVersion(n => n + 1); }}>
               再読込
@@ -319,14 +321,18 @@ export function AdminSpreadsheetReadView({
           ) : null}
           {data ? (
             <>
-              <p>ページ {data.page} ・ {data.limit} 件/ページ ・ {enableMutations ? "編集可能列のみ操作可" : "読み取り専用"}</p>
+              <p>ページ {data.page} ・ {data.limit} 件/ページ ・ {canEditPage ? "編集可能列のみ操作可" : "読み取り専用"}</p>
+              {enableMutations === true && !canEditPage &&
+                (active.mode !== data.def.mode || active.mode === "editable") ? (
+                <p role="alert">テーブル定義または主キー情報を確認できないため、編集を停止しました。再読込してください。</p>
+              ) : null}
               {data.truncated ? <p role="status">
                 {data.rows.length === 0 ? "表示上限により、このページの行を表示できません。" : "一部の行が表示上限により省略されました。"}
                 {" 次のページに進んでも、このページで省略された行は取得できません。"}
               </p> : null}
-              {enableMutations ? (
+              {enableMutations === true ? (
                 <AdminSpreadsheetEditableGrid data={data} fetchFn={fetchFn}
-                  onRefresh={refreshAfterMutation} allowMutations={true} />
+                  onRefresh={refreshAfterMutation} allowMutations={canEditPage} />
               ) : (
               <div style={{ overflowX: "auto" }}>
                 <table>

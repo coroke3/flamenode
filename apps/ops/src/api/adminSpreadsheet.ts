@@ -2,6 +2,7 @@ import {
   AdminSpreadsheetPageResponseSchema,
   AdminSpreadsheetTablesResponseSchema,
   type AdminSpreadsheetPageResponse,
+  type AdminSpreadsheetTableDef,
   type AdminSpreadsheetTablesResponse,
 } from "@flamenode/contracts";
 import type { ZodType } from "zod";
@@ -112,6 +113,30 @@ export function validSpreadsheetPageWindow(data: AdminSpreadsheetPageResponse): 
       data.rows.length > data.limit) return false;
   if (data.truncated === true) return data.hasMore && data.rows.length < data.limit;
   return !data.hasMore || data.rows.length === data.limit;
+}
+
+/** The same registry supplies catalog and page definitions. A divergent
+ * receipt is still inspectable, but must not activate the staged write UI.
+ * D1 table_xinfo supplies unique columns and contiguous PK ranks; the
+ * producer excludes generated and PK-less tables. The server remains the
+ * authority for allowed columns, identity, authorization and mutations.
+ */
+export function canEditSpreadsheetPage(
+  enabled: boolean,
+  tables: readonly AdminSpreadsheetTableDef[],
+  data: AdminSpreadsheetPageResponse,
+): boolean {
+  if (enabled !== true || data.def.mode !== "editable") return false;
+  const selected = tables.filter(table => table.table === data.def.table);
+  if (selected.length !== 1 || selected[0].mode !== "editable") return false;
+  const { columns, primaryKeys } = data;
+  if (!columns.length || !primaryKeys.length ||
+      new Set(columns.map(column => column.name)).size !== columns.length ||
+      columns.some(column => !column.name || column.name !== column.name.trim() ||
+        column.generated === true || !Number.isSafeInteger(column.pk) || column.pk < 0)) return false;
+  const ranked = columns.filter(column => column.pk > 0).sort((a, b) => a.pk - b.pk);
+  return ranked.length === primaryKeys.length &&
+    ranked.every((column, index) => column.pk === index + 1 && column.name === primaryKeys[index]);
 }
 
 export async function loadSpreadsheetPage(
