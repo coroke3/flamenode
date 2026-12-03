@@ -38,36 +38,55 @@ export function parseGeneralQuestionType(value: unknown): GeneralQuestionPlanner
 function questionTypeNeedsOptions(type: GeneralQuestionPlannerType): boolean {
   return type === "select" || type === "radio" || type === "checkbox";
 }
+function normalizeParsedOptions(parsed: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let index = 0; index < parsed.length; index++) {
+    const item = parsed[index];
+    if (typeof item !== "string") continue;
+    const clipped = item.trim().slice(0, 200);
+    // CURRENT drops a high surrogate left orphaned by UTF-16 truncation.
+    const trimmed = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
 function parseOptionsJson(raw: string | null | undefined): string[] {
   if (!raw || !raw.trim()) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of parsed) {
-      if (typeof item !== "string") continue;
-      const clipped = item.trim().slice(0, 200);
-      // CURRENT drops a high surrogate left orphaned by UTF-16 truncation.
-      const trimmed = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      out.push(trimmed);
-      if (out.length >= 50) break;
-    }
-    return out;
+    return Array.isArray(parsed) ? normalizeParsedOptions(parsed) : [];
   } catch {
     return [];
   }
 }
-function serializeOptionsJson(options: readonly string[] | null | undefined): string | null {
-  const normalized = parseOptionsJson(JSON.stringify(options ?? []));
-  return normalized.length > 0 ? JSON.stringify(normalized) : null;
-}
 
 /** Same normalization used by CURRENT's FormData reader before row planning. */
 export function normalizeGeneralQuestionOptions(options: readonly string[]): string[] {
+  // FormData supplies ordinary dense string arrays. Avoid serializing and
+  // reparsing every option (including the tail beyond the 50-choice cap).
+  // Preserve historical JSON behavior for malformed or custom arrays:
+  // JSON.stringify can coerce values or invoke serialization hooks.
+  if (Array.isArray(options) && Object.getPrototypeOf(options) === Array.prototype &&
+      !("toJSON" in options)) {
+    let plain = true;
+    for (let index = 0; index < options.length; index++) {
+      const slot = Object.getOwnPropertyDescriptor(options, index);
+      if (!slot || !("value" in slot) || typeof slot.value !== "string") {
+        plain = false;
+        break;
+      }
+    }
+    if (plain) return normalizeParsedOptions(options);
+  }
   return parseOptionsJson(JSON.stringify(options));
+}
+function serializeOptionsJson(options: readonly string[] | null | undefined): string | null {
+  const normalized = normalizeGeneralQuestionOptions(options ?? []);
+  return normalized.length > 0 ? JSON.stringify(normalized) : null;
 }
 
 export function plannedGeneralQuestionsFromDraftsCore(args: {

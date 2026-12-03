@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
-import { plannedGeneralQuestionsFromDraftsCore } from "@flamenode/domain/event";
+import { plannedGeneralQuestionsFromDraftsCore, normalizeGeneralQuestionOptions } from "@flamenode/domain/event";
 
 function draft(overrides = {}) {
   return {
@@ -106,4 +106,36 @@ test("MIG-0652 U01: CURRENT wrapper remains ID-injected Drizzle adapter", async 
   assert.ok(source.includes("plannedGeneralQuestionsFromDraftsCore"));
   assert.ok(source.includes('generateId("ecq")'));
   assert.ok(source.includes("typeof eventCustomQuestions.$inferInsert"));
+});
+
+test("MIG-0652 U01: general option normalization retains bounded CURRENT output without changing legacy JSON behavior", () => {
+  const options = [
+    " ", " a ", "a", "A", "日本語", "x\u0000y",
+    "b".repeat(199) + "😀", "c".repeat(198) + "😀",
+    "\ud800", "\udc00", "\ufffd", ...Array.from({ length: 10000 }, (_, i) => "choice-" + i),
+  ];
+  const first = normalizeGeneralQuestionOptions(options);
+  assert.equal(first.length, 50);
+  assert.deepEqual(first.slice(0, 9), ["a", "A", "日本語", "x\u0000y", "b".repeat(199),
+    "c".repeat(198) + "😀", "\udc00", "\ufffd", "choice-0"]);
+  assert.equal(first.at(-1), "choice-41");
+  assert.equal(plan([draft({type:"checkbox", options})]).result.rows[0].options_json,
+    JSON.stringify(first));
+  assert.equal(options[1], " a ", "caller-owned input must not be modified");
+  const sparse = new Array(3);
+  sparse[1] = " x ";
+  assert.deepEqual(normalizeGeneralQuestionOptions(sparse), ["x"]);
+  assert.deepEqual(normalizeGeneralQuestionOptions([undefined, 42, null, " a ", "a"]), ["a"]);
+  const hooked = ["unused"];
+  Object.defineProperty(hooked, "toJSON", { value: () => [" hook ", "hook"] });
+  assert.deepEqual(normalizeGeneralQuestionOptions(hooked), ["hook"]);
+  const accessor = ["unused"];
+  Object.defineProperty(accessor, "0", { get: () => " getter " });
+  assert.deepEqual(normalizeGeneralQuestionOptions(accessor), ["getter"]);
+  const customIterator = ["real"];
+  customIterator[Symbol.iterator] = function* () { yield "not serialized"; };
+  assert.deepEqual(normalizeGeneralQuestionOptions(customIterator), ["real"]);
+  // Even a malformed value after the retained 50 options must preserve the
+  // original JSON.stringify failure, not be silently ignored by a fast path.
+  assert.throws(() => normalizeGeneralQuestionOptions([...options, 1n]), TypeError);
 });

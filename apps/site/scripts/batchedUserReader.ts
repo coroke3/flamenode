@@ -23,6 +23,8 @@ export interface ReadOnlyDb {
 /** Creators per set-based query. 25 creators x at most 120 rows keeps a response near 1 MB. */
 export const DEFAULT_CREATORS_PER_QUERY = 25;
 const PROFILE_CHUNK = 90;
+// D1 permits 100 bound parameters per statement. Each ranked query also binds its row limit.
+const MAX_CREATORS_PER_QUERY = 99;
 
 // Copied from workers/json-generator/rebuild.ts (STATIC_USER_PROFILE_VIDEO_SELECT / STATIC_USER_COLLAB_VIDEO_SELECT).
 const PROFILE_VIDEO_SELECT = `
@@ -62,7 +64,14 @@ type Row = Record<string, unknown>;
 
 async function all(db: ReadOnlyDb, sql: string, ...values: unknown[]): Promise<Row[]> {
   const statement = db.prepare(sql).bind(...values) as { all(): Promise<{ results?: Row[] }> };
-  return (await statement.all()).results ?? [];
+  const receipt = await statement.all();
+  if (!Array.isArray(receipt?.results)) throw new Error("creator reader: invalid query result receipt");
+  for (const row of receipt.results) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw new Error("creator reader: invalid row receipt");
+    }
+  }
+  return receipt.results;
 }
 
 const placeholders = (n: number): string => Array.from({ length: n }, () => "?").join(",");
@@ -75,19 +84,69 @@ function chunks<T>(items: readonly T[], size: number): T[][] {
 
 type Section = { total: number; items: Row[] };
 
-/** Groups by `keyColumn` and removes the helper columns; the remaining key order is the SELECT order, as in CURRENT. */
-function groupBy(rows: Row[], keyColumn: string): Map<string, Section> {
-  const groups = new Map<string, Section>();
+const PROFILE_COLUMNS = ["id", "x_name", "icon_url", "profile_text", "portfolio_contact",
+  "youtube_channel_url", "other_social_links"] as const;
+const VIDEO_COLUMNS = ["id", "title", "youtube_video_id", "display_name", "creator_display_name",
+  "creator_x_user_id", "icon_url", "creator_icon_url", "primary_event_id",
+  "scheduled_time", "status", "part"] as const;
+
+function hasExactColumns(row: Row, columns: readonly string[]): boolean {
+  return Object.keys(row).length === columns.length &&
+    columns.every(column => Object.hasOwn(row, column) && row[column] !== undefined);
+}
+
+function collectProfiles(rows: Row[], requested: readonly string[], profiles: Map<string, Row>): void {
+  const allowed = new Set(requested);
+  if (rows.length > allowed.size) throw new Error("creator reader: profile receipt exceeds requested IDs");
   for (const row of rows) {
-    const key = String(row[keyColumn]);
+    if (!hasExactColumns(row, PROFILE_COLUMNS) || typeof row.id !== "string" ||
+        !allowed.has(row.id) || profiles.has(row.id)) {
+      throw new Error("creator reader: invalid profile identity receipt");
+    }
+    profiles.set(row.id, row);
+  }
+}
+
+/** Validate the ranked result before constructing any profile payload. */
+function groupBy(rows: Row[], keyColumn: string, requested: readonly string[]): Map<string, Section> {
+  const allowed = new Set(requested);
+  const columns = [...VIDEO_COLUMNS, "fn_rank", "total_count",
+    ...(keyColumn === "fn_member" ? ["fn_member"] : [])];
+  if (rows.length > allowed.size * STATIC_USER_MAX_STATIC_ITEMS) {
+    throw new Error("creator reader: ranked receipt exceeds row limit");
+  }
+  const groups = new Map<string, Section>();
+  const seen = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const key = row[keyColumn];
+    const rank = row.fn_rank;
+    const total = row.total_count;
+    if (!hasExactColumns(row, columns) || typeof key !== "string" || !allowed.has(key) ||
+        typeof row.id !== "string" || row.status !== "public" ||
+        typeof rank !== "number" || !Number.isSafeInteger(rank) || rank < 1 ||
+        typeof total !== "number" || !Number.isSafeInteger(total) || total < rank ||
+        rank > STATIC_USER_MAX_STATIC_ITEMS) {
+      throw new Error("creator reader: invalid ranked row receipt");
+    }
+    const group = groups.get(key) ?? { total, items: [] };
+    const ids = seen.get(key) ?? new Set<string>();
+    if (group.total !== total || rank !== group.items.length + 1 || ids.has(row.id)) {
+      throw new Error("creator reader: inconsistent ranked receipt");
+    }
     const item: Row = {};
     for (const [column, value] of Object.entries(row)) {
       if (column === "fn_rank" || column === "total_count" || column === "fn_member") continue;
       item[column] = value;
     }
-    const group = groups.get(key) ?? { total: Number(row.total_count ?? 0), items: [] };
+    ids.add(row.id);
+    seen.set(key, ids);
     group.items.push(item);
     groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    if (group.items.length !== Math.min(group.total, STATIC_USER_MAX_STATIC_ITEMS)) {
+      throw new Error("creator reader: incomplete ranked receipt");
+    }
   }
   return groups;
 }
@@ -102,6 +161,9 @@ export async function readUserObjects(
   generatedAt: number,
   creatorsPerQuery: number = DEFAULT_CREATORS_PER_QUERY,
 ): Promise<Map<string, unknown>> {
+  if (!Number.isSafeInteger(creatorsPerQuery) || creatorsPerQuery < 1) {
+    throw new RangeError("creatorsPerQuery must be a positive safe integer");
+  }
   const objects = new Map<string, unknown>();
 
   const profiles = new Map<string, Row>();
@@ -113,11 +175,11 @@ export async function readUserObjects(
        FROM x_users WHERE id IN (${placeholders(chunk.length)}) AND approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})`,
       ...chunk,
     );
-    for (const row of rows) profiles.set(String(row.id), row);
+    collectProfiles(rows, chunk, profiles);
   }
   const listable = ids.filter((id) => profiles.has(id));
 
-  for (const chunk of chunks(listable, creatorsPerQuery)) {
+  for (const chunk of chunks(listable, Math.min(creatorsPerQuery, MAX_CREATORS_PER_QUERY))) {
     const own = groupBy(
       await all(
         db,
@@ -133,7 +195,7 @@ export async function readUserObjects(
         ...chunk,
         STATIC_USER_MAX_STATIC_ITEMS,
       ),
-      "creator_x_user_id",
+      "creator_x_user_id", chunk,
     );
     const collabs = groupBy(
       await all(
@@ -156,7 +218,7 @@ export async function readUserObjects(
         ...chunk.map((id) => id.toLowerCase()),
         STATIC_USER_MAX_STATIC_ITEMS,
       ),
-      "fn_member",
+      "fn_member", chunk.map(id => id.toLowerCase()),
     );
 
     for (const id of chunk) {

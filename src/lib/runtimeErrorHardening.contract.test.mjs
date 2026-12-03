@@ -94,9 +94,25 @@ test("oversize R2 early returnはpublic/media/autocompleteでbodyを解放する
 });
 
 test("visibility manifestは既知R2 sizeなら本文を再encodeしない", () => {
-  assert.match(visibilityManifestSource, /const hasKnownSize = typeof object\.size === "number"/);
-  assert.match(visibilityManifestSource, /!hasKnownSize && utf8ByteLength\(text\)/);
-  assert.match(visibilityManifestSource, /cancelR2BodyBestEffort\(object\)/);
+  const start = visibilityManifestSource.indexOf("export async function readVisibilityManifestObject(");
+  const end = visibilityManifestSource.indexOf("\nfunction entityKey(", start);
+  assert.ok(start >= 0 && end > start);
+  const reader = visibilityManifestSource.slice(start, end);
+  // Read native R2 metadata only once; all subsequent checks must use
+  // that same value rather than invoke a changing provider getter.
+  assert.match(reader, /const size = object\.size;\s*const hasKnownSize = typeof size === "number";/);
+  assert.equal((reader.match(/\bobject\.size\b/g) ?? []).length, 1);
+  assert.match(reader, /typeof size === "number" &&\s*\(!Number\.isSafeInteger\(size\) \|\|\s*size < 0 \|\|\s*size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES\)/);
+  const guard = reader.indexOf("size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES");
+  const cancel = reader.indexOf("await cancelR2BodyBestEffort(object)", guard);
+  const text = reader.indexOf("const text = await object.text()");
+  const fallback = reader.indexOf("!hasKnownSize && utf8ByteLength(text)");
+  assert.ok(guard >= 0 && cancel > guard && text > cancel && fallback > text);
+  // Metadata-less adapters still require the UTF-8 bound before parsing;
+  // known-size objects never repeat a full UTF-8 encoding pass.
+  assert.match(reader, /if \(!hasKnownSize && utf8ByteLength\(text\) > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES\)/);
+  assert.equal((reader.match(/\butf8ByteLength\(text\)/g) ?? []).length, 1);
+  assert.ok(reader.indexOf("JSON.parse(text)") > fallback);
 });
 
 test("pickup creators workerは既存1MiB上限をparse前に適用する", () => {
