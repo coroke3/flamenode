@@ -11,7 +11,9 @@ import { youtubeThumbUrl } from "../../components/videoReview/shared.js";
 import { VideoReviewDetailPanel } from "../../components/videoReview/VideoReviewDetailPanel.js";
 import { VideoApproveActions } from "../../components/videoReview/VideoApproveActions.js";
 import { ManageVideoStatusForm } from "../../components/videoReview/VideoStatusForm.js";
-import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
+import { ManageEventPageShell, manageEventAccentStyle } from "../../components/manage/ManageEventPageShell.js";
+import { Icon } from "../../components/shared/Icon.js";
+import { encodeManageVideoSegment } from "../../api/manageVideos.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { useApiResult } from "../useApiResult.js";
@@ -70,8 +72,13 @@ export function EventVideoDetailContent({
   if (event.id !== eventId || video.id !== videoId || !video.event_ids.includes(eventId)) {
     return <p role="status" aria-busy="true">読み込み中...</p>;
   }
-  const encodedEvent = encodeURIComponent(eventId);
-  const encodedVideo = encodeURIComponent(videoId);
+  const encodedEvent = encodeManageVideoSegment(eventId);
+  const encodedVideo = encodeManageVideoSegment(videoId);
+  if (encodedEvent === null || encodedVideo === null) return (
+    <section role="alert" className="fn-public-container fn-page">
+      イベントIDまたは作品IDが不正です。
+    </section>
+  );
   const quickStatusReady = Boolean(approveAction && approveAndNextAction);
   const navigateSafe = (href: string) => {
     const destination = safeReviewNextHref(eventId, href);
@@ -111,10 +118,12 @@ export function EventVideoDetailContent({
   );
 
   return <div className="fn-public-container fn-page" data-fn-video-detail>
-    <ConsolePageHeader title={event.title}
+    <ManageEventPageShell eventId={eventId} title={event.title}
       description={`作品審査 — ${video.title}`}
       backHref={`/manage/events/${encodedEvent}/videos?status=pending`}
-      backLabel="審査キューへ" />
+      backLabel="審査キューへ"
+      isAdmin={isAdmin} pendingCount={result.data.pendingCount}
+      accentStyle={manageEventAccentStyle(event.accent_color)}>
     {truncated ? <p role="alert" className="fn-muted fn-text-sm">
       回答・メンバー・チャプターの一部はAPIの上限により省略されています。
       全件確認が必要な場合は旧管理画面で確認してください。
@@ -123,13 +132,14 @@ export function EventVideoDetailContent({
       video={video} statusForm={statusForm}
       footerLinks={<>
         <OpsLink href={`/dashboard/edit/${encodedVideo}?privileged=event`}
-          className="fn-btn fn-btn-primary fn-btn-sm">作品内容を確認</OpsLink>
+          className="fn-btn fn-btn-primary fn-btn-sm"><Icon name="edit" size={11} aria-hidden /> 作品内容を確認</OpsLink>
         <OpsLink href={`/${encodeURIComponent(externalVideoId ?? video.id)}`}
           className="fn-btn fn-btn-ghost fn-btn-sm">公開ページ</OpsLink>
         {isAdmin ? <OpsLink href={`/admin/videos/${encodedVideo}`}
           className="fn-btn fn-btn-ghost fn-btn-sm">管理者用詳細</OpsLink> : null}
       </>}
     />
+    </ManageEventPageShell>
   </div>;
 }
 

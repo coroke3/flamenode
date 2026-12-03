@@ -115,6 +115,7 @@ test("MIG-0724 U03b: invalid review read receipts never display private rows or 
       assert.ok(ui.target.querySelector('[role="alert"]'));
       assert.doesNotMatch(ui.target.textContent, /READ_ONLY_VIDEO|PRIVATE_REVIEW_DETAIL|審査待ちはありません/);
       assert.equal(ui.target.querySelectorAll("form").length, 0);
+      assert.equal(ui.target.querySelector(".manage-event-page-shell"), null);
       assert.equal(calls, 1);
     } finally { await ui.cleanup(); }
   }
@@ -199,5 +200,65 @@ test("MIG-0724 U03b: same-scope provider rotation and explicit retry retire revi
       assert.ok(pending.every(c=>c.path===scenario.path&&c.init.method==="GET"&&c.init.cache==="no-store"&&
         c.init.credentials==="same-origin"&&c.init.redirect==="error"));
     } finally { await React.act(async()=>root.unmount());target.remove(); }
+  }
+});
+
+test("MIG-0724 U02/U03: CURRENT event shell uses admitted title, pending count, accent and role without another GET", async () => {
+  for (const scenario of [
+    {suffix:"?status=pending",filter:"pending",count:1,admin:false,accent:"#123456",active:"pending"},
+    {suffix:"?status=pending",filter:"pending",count:0,admin:true,accent:null,active:"pending"},
+    {suffix:"?status=all",filter:"",count:27,admin:true,accent:" #AbC ",active:"content"},
+    {suffix:"/vid%2F1",count:0,admin:false,accent:"red; color: blue",active:"content"},
+    {suffix:"/vid%2F1",count:12,admin:true,accent:"#12345678",active:"content"},
+  ]) {
+    const isDetail=scenario.filter===undefined;
+    const data=isDetail?detailFixture():listFixture();
+    data.event={...data.event,title:"実APIイベント",accent_color:scenario.accent};
+    data.isAdmin=scenario.admin;
+    data.pendingCount=scenario.count;
+    if(isDetail)data.canReview=false;
+    else {
+      data.statusFilter=scenario.filter;
+      data.isReviewFilter=scenario.filter==="pending";
+      data.filterLabel=data.isReviewFilter?"審査待ち":"すべて";
+      if(!scenario.count)data.rows=[];
+      data.canApproveVideoStatus=false;
+    }
+    const calls=[];
+    const fetchFn=async(path,init)=>{calls.push({path,init});return response(200,data)};
+    const ui=await renderRoute("/manage/events/event%2F1/videos"+scenario.suffix,{
+      list:React.createElement(ManageVideosRoute,{fetchFn}),
+      detail:React.createElement(ManageVideoDetailRoute,{fetchFn}),
+    });
+    try{
+      const shell=ui.target.querySelector(".manage-event-page-shell");
+      assert.ok(shell);
+      assert.equal(shell.querySelector("h1").textContent,"実APIイベント");
+      assert.equal(shell.querySelectorAll("h1").length,1);
+      const nav=shell.querySelector('nav[aria-label="イベント運営メニュー"]');
+      assert.ok(nav);
+      assert.equal(nav.querySelectorAll("a").length,4);
+      const pending=nav.querySelector('a[href="/manage/events/event%2F1/videos?status=pending"]');
+      const content=nav.querySelector('a[href="/manage/events/event%2F1/videos?status=all"]');
+      assert.ok(pending);
+      assert.ok(content);
+      assert.equal(pending.querySelector(".fn-console-event-tab-count")?.textContent,
+        scenario.count?String(scenario.count):undefined);
+      assert.equal(pending.getAttribute("aria-current"),scenario.active==="pending"?"page":null);
+      assert.equal(content.getAttribute("aria-current"),scenario.active==="content"?"page":null);
+      assert.equal(Boolean(shell.querySelector('nav[aria-label="参加者・作品"]')),scenario.active==="content");
+      assert.equal(shell.style.getPropertyValue("--manage-event-accent"),
+        scenario.accent?.trim().startsWith("#")?scenario.accent.trim():"");
+      assert.ok(shell.querySelector('a[href="/event/event%2F1"]'));
+      assert.equal(Boolean(shell.querySelector('a[href="/admin/audit?table=events&record=event%2F1"]')),scenario.admin);
+      assert.equal(shell.querySelectorAll("form,button").length,0);
+      assert.equal(calls.length,1,"shell must consume existing authorized receipt");
+      assert.equal(calls[0].path,isDetail?"/api/manage/events/event%2F1/videos/vid%2F1":
+        "/api/manage/events/event%2F1/videos?status="+scenario.filter+"&offset=0");
+      assert.equal(calls[0].init.method,"GET");
+      assert.equal(calls[0].init.cache,"no-store");
+      assert.equal(calls[0].init.credentials,"same-origin");
+      assert.equal(calls[0].init.redirect,"error");
+    }finally{await ui.cleanup()}
   }
 });

@@ -6,7 +6,7 @@ import type { OpsResult } from "../../api/read.js";
 import { createManageVideosApi, encodeManageVideoSegment, normalizeVideoFilter, VIDEO_FILTERS } from "../../api/manageVideos.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
-import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
+import { ManageEventPageShell, manageEventAccentStyle } from "../../components/manage/ManageEventPageShell.js";
 import { EmptyState } from "../../components/shared/EmptyState.js";
 import { VideoReviewQueueTable } from "../../components/videoReview/VideoReviewQueueTable.js";
 import type { ReviewAction } from "../../components/videoReview/shared.js";
@@ -63,9 +63,11 @@ export function EventVideosContent({
   }
   const backHref = `/manage/events/${encodedId}`;
   return <div className="fn-public-container fn-page" data-fn-video-queue>
-    <ConsolePageHeader title={data.event.title}
+    <ManageEventPageShell eventId={eventId} title={data.event.title}
       description={`作品・審査 — ${data.rows.length} 件（${data.filterLabel}）`}
-      backHref={backHref} backLabel="イベント概要へ" />
+      backHref={backHref} backLabel="イベント概要へ"
+      isAdmin={data.isAdmin} pendingCount={data.pendingCount}
+      accentStyle={manageEventAccentStyle(data.event.accent_color)}>
     <nav aria-label="公開状態フィルタ" className="manage-filter-compact">
       {VIDEO_FILTERS.map(item => {
         const selected = item.value === "all"
@@ -99,6 +101,7 @@ export function EventVideosContent({
         quickApproveHiddenFields={{ event_id: eventId }}
         onRefresh={refresh}
       />}
+    </ManageEventPageShell>
   </div>;
 }
 export function EventVideos({ eventId, api, quickApproveAction }: VideosProps): React.ReactElement {

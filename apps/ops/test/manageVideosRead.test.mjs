@@ -110,7 +110,7 @@ test("MIG-0724 U02 T05: deny approve UI when staff lacks video.status; no previo
   assert.doesNotMatch(staleFilter.body.textContent, /secret/);
   const empty = render({ status: "ok", data: page(0, []) });
   assert.match(empty.body.textContent, /審査待ちはありません/);
-  assert.equal(empty.querySelector('[aria-current="page"]')?.textContent, "審査待ち");
+  assert.equal(empty.querySelector('nav[aria-label="公開状態フィルタ"] [aria-current="page"]')?.textContent, "審査待ち");
   const forbidden = render({ status: "forbidden" });
   assert.doesNotMatch(forbidden.body.textContent, /作品・審査/);
 });
@@ -184,7 +184,9 @@ test("MIG-0724 U02: invalid event and video segments fail closed before requests
     }
     const malformedRow = render("event/1", { status: "ok", data: page(0, [row(id)]) });
     assert.ok(malformedRow.querySelector('[role="alert"]'));
-    assert.equal(malformedRow.querySelectorAll("a,button").length, 0);
+    assert.equal(malformedRow.querySelectorAll("a").length, 0);
+    assert.equal(malformedRow.querySelectorAll("button").length, 1);
+    assert.equal(malformedRow.querySelector("button").textContent, "再取得");
     assert.doesNotMatch(malformedRow.body.textContent, /作品・審査/);
   }
   const controller = new AbortController();
