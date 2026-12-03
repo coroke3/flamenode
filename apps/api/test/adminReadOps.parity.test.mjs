@@ -3174,6 +3174,103 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(r.body.error, "query_failed");
     assert.deepEqual(r.body.rows, []);
     assert.doesNotMatch(r.text, /secret-internal/);
+
+    // The aggregate SELECT has one row even with no matching records.
+    // An incomplete provider success must not masquerade as a healthy zero.
+    const fixture = createSqlite();
+    seed(fixture);
+    let getterCalls = 0;
+    try {
+      fixture.exec("DELETE FROM notification_outbox");
+      const request = async (mutate = row => row) => {
+        const d1 = createD1(fixture);
+        const prepare = d1.prepare;
+        let captured, calls = 0;
+        d1.prepare = sql => {
+          const stmt = prepare(sql);
+          if (!sql.includes("AS unhealthy") || !sql.includes("SUM(CASE WHEN status = 'pending'")) return stmt;
+          const wrap = bound => ({
+            ...bound,
+            bind: (...args) => wrap(bound.bind(...args)),
+            async first() {
+              captured = await bound.first();
+              calls++;
+              return mutate(captured);
+            },
+          });
+          return wrap(stmt);
+        };
+        const response = await get("/ops/notifications", { d1 });
+        assert.equal(calls, 1);
+        assert.equal(response.stats.statements, 3);
+        assert.equal(response.stats.batches, 0);
+        return { response, captured };
+      };
+      const zeros = { pending: 0, processing: 0, failed: 0, deadLetter: 0, unhealthyLease: 0 };
+      const empty = await request();
+      assert.deepEqual(empty.captured, {
+        pending: null, processing: null, failed: null, dead_letter: null, unhealthy: 0,
+      });
+      assert.equal(empty.response.body.error, null);
+      assert.deepEqual(empty.response.body.counts, zeros);
+      assert.deepEqual(empty.response.body.rows, []);
+      // Historical sent/cancelled rows remain visible but do not contribute
+      // to the operational aggregate. The WHERE-filtered set is still empty.
+      for (const status of ["sent", "cancelled"]) insert(fixture, "notification_outbox", {
+        id: "count-" + status, status, type: "video_bulk", payload_json: "{}", recipient_user_id: "u_alice",
+        created_at: T0,
+      });
+      const historical = await request();
+      assert.deepEqual(historical.captured, empty.captured);
+      assert.equal(historical.response.body.error, null);
+      assert.deepEqual(historical.response.body.counts, zeros);
+      assert.equal(historical.response.body.rows.length, 2);
+      fixture.exec("DELETE FROM notification_outbox");
+      for (const [id, status, lease] of [
+        ["count-pending", "pending", null],
+        ["count-processing", "processing", null],
+        ["count-failed", "failed", null],
+        ["count-dead", "dead_letter", null],
+      ]) insert(fixture, "notification_outbox", {
+        id, status, type: "video_bulk", payload_json: "{}", recipient_user_id: "u_alice",
+        created_at: T0, lease_expires_at: lease,
+      });
+      const baseline = await request();
+      assert.equal(baseline.response.body.error, null);
+      assert.deepEqual(baseline.response.body.counts, {
+        pending: 1, processing: 1, failed: 1, deadLetter: 1, unhealthyLease: 1,
+      });
+      assert.equal(baseline.response.body.rows.length, 4);
+      const fields = ["pending", "processing", "failed", "dead_letter", "unhealthy"];
+      const bad = [
+        () => null, () => ({}), () => [], row => Object.create(row),
+        row => ({ ...row, unhealthy: row.processing + 1 }),
+        row => ({ ...row, pending: null }),
+        () => ({ pending: null, processing: null, failed: null, dead_letter: null, unhealthy: 1 }),
+        () => ({ pending: 0, processing: 0, failed: 0, dead_letter: 0, unhealthy: 0 }),
+        ...fields.map(key => row => { const copy = { ...row }; delete copy[key]; return copy; }),
+        ...fields.map(key => row => Object.defineProperty({ ...row }, key, {
+          get() { getterCalls++; return row[key]; },
+        })),
+        ...["0", true, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map(value =>
+          row => ({ ...row, pending: value })),
+        row => ({ ...row, unhealthy: { valueOf() { getterCalls++; return 0; } } }),
+        row => new Proxy(row, { getOwnPropertyDescriptor() { throw new Error("PRIVATE_COUNT_CANARY"); } }),
+      ];
+      for (const [index, mutate] of bad.entries()) {
+        const { response } = await request(mutate);
+        assert.equal(response.body.error, "query_failed", "fault " + index);
+        assert.deepEqual(response.body.counts, zeros);
+        assert.deepEqual(response.body.rows, []);
+        assert.equal(response.body.truncated, false);
+        assert.doesNotMatch(response.text, /PRIVATE_COUNT_CANARY/);
+      }
+      assert.equal(getterCalls, 0);
+      const healthy = await request(row => Object.assign(Object.create(null), row));
+      assert.deepEqual(healthy.response.body, baseline.response.body);
+    } finally {
+      fixture.close();
+    }
   });
 
   test("T02 admin top counts equal CURRENT fetchAdminTopSnapshot (one statement); failure -> empty counts (200)", async () => {

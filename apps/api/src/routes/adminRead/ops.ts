@@ -194,6 +194,38 @@ interface NotificationJoinRow {
   r_notifications_enabled: number | null;
 }
 
+/** The aggregate SELECT always returns one row. Only four NULL sums
+ * plus COUNT = 0 establish an empty operational set. Missing or coercible
+ * provider fields cannot establish healthy notification counts.
+ */
+function decodeNotificationOperationalCounts(receipt: unknown): AdminNotificationsResponse["counts"] {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new Error("invalid notification aggregate receipt");
+  }
+  const own = (key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(receipt, key);
+    if (!field || !Object.hasOwn(field, "value")) {
+      throw new Error("invalid notification aggregate receipt");
+    }
+    return field.value;
+  };
+  const values = [own("pending"), own("processing"), own("failed"), own("dead_letter")];
+  const unhealthy = own("unhealthy");
+  const count = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (unhealthy === 0 && values.every(value => value === null)) {
+    return { pending: 0, processing: 0, failed: 0, deadLetter: 0, unhealthyLease: 0 };
+  }
+  if (!count(unhealthy) || !values.every(count) || !values.some(value => value > 0) ||
+      unhealthy > values[1]!) {
+    throw new Error("invalid notification aggregate receipt");
+  }
+  return {
+    pending: values[0]!, processing: values[1]!, failed: values[2]!,
+    deadLetter: values[3]!, unhealthyLease: unhealthy,
+  };
+}
+
 export const adminOpsRoutes = new Hono<AppEnv>();
 
 // ---- /ops/notifications (notifications/page.tsx) ----
@@ -294,13 +326,7 @@ adminOpsRoutes.get("/notifications", async (c) => {
           unhealthy: number | null;
         }>(),
     ]);
-    counts = {
-      pending: Number(operational?.pending ?? 0),
-      processing: Number(operational?.processing ?? 0),
-      failed: Number(operational?.failed ?? 0),
-      deadLetter: Number(operational?.dead_letter ?? 0),
-      unhealthyLease: Number(operational?.unhealthy ?? 0),
-    };
+    counts = decodeNotificationOperationalCounts(operational);
     let used = 0;
     for (const row of list.results) {
       const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
