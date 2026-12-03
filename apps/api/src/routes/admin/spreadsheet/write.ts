@@ -2628,10 +2628,12 @@ function spreadsheetFallbackVideoReleaseSelectSql(count: number): string {
            LEFT JOIN "video_events" ve ON ve."video_id" = v."id"
            WHERE v."id" IN (SELECT videoId FROM requested)
            LIMIT ${SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1}
-         )
-         SELECT videoId, eventId, primaryEventId, 1 AS present FROM selected
+         ),
+         selected_count AS MATERIALIZED (SELECT COUNT(*) AS selectedCount FROM selected)
+         SELECT videoId, eventId, primaryEventId, 1 AS present,
+           (SELECT selectedCount FROM selected_count) AS selectedCount FROM selected
          UNION ALL
-         SELECT r.videoId, NULL, NULL, 0 FROM requested r
+         SELECT r.videoId, NULL, NULL, 0, (SELECT selectedCount FROM selected_count) FROM requested r
          WHERE NOT EXISTS (SELECT 1 FROM "videos" v WHERE v."id" = r.videoId)`;
 }
 
@@ -4258,6 +4260,7 @@ export async function loadSpreadsheetVideoReleaseEvents(
         return field.value;
       };
       let presentRows = 0;
+      let selectedCount: number | null = null;
       for (let i = 0; i < rows.length; i++) {
         const row = ownValue(rows, i);
         if (!row || typeof row !== "object" || Array.isArray(row)) {
@@ -4267,6 +4270,16 @@ export async function loadSpreadsheetVideoReleaseEvents(
         const eventId = ownValue(row, "eventId");
         const primaryEventId = ownValue(row, "primaryEventId");
         const present = ownValue(row, "present");
+        // Count the bounded materialized SELECT, not the unbounded join.
+        // A dropped event link or LIMIT+1 sentinel must not look complete
+        // merely because another row for the same video still arrived.
+        const count = ownValue(row, "selectedCount");
+        if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 ||
+            count > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1 ||
+            (selectedCount !== null && selectedCount !== count)) {
+          throw new Error("invalid_snapshot");
+        }
+        selectedCount = count;
         if (typeof videoId !== "string" || !requested.has(videoId) ||
             (eventId !== null && typeof eventId !== "string") ||
             (primaryEventId !== null && typeof primaryEventId !== "string") ||
@@ -4301,6 +4314,7 @@ export async function loadSpreadsheetVideoReleaseEvents(
         }
         eventIdsByVideo.set(videoId, eventIds);
       }
+      if (selectedCount === null || selectedCount !== presentRows) throw new Error("invalid_snapshot");
       overflow = presentRows > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT ||
         linkedEventIds.size > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT;
       // A real LIMIT+1 overflow can legitimately omit later requested IDs.

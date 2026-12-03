@@ -1628,11 +1628,25 @@ if (runUnderRootTsx(import.meta.url)) {
       const validReads = reads;
       const faults = [
         () => [],
+        // Keep another row for this video: ID coverage alone cannot detect
+        // the loss of one event link.
+        rows => {
+          assert.ok(rows.some(row => row.videoId === "av-pending-1" && row.eventId === "a-open"));
+          assert.ok(rows.some(row => row.videoId === "av-pending-1" && row.eventId === "a-ended"));
+          return rows.filter(row => !(row.videoId === "av-pending-1" && row.eventId === "a-open"));
+        },
+        rows => rows.map((row,i) => i === 0 ? {...row,selectedCount:row.selectedCount + 1} : row),
+        ...[undefined, null, "3", -1, 1.5, 258, Infinity, true].map(selectedCount =>
+          rows => rows.map(row => ({...row,selectedCount}))),
+        rows => rows.map((row,i) => i === 0 ? Object.defineProperty({...row},"selectedCount",{
+          get(){getters++;return row.selectedCount},
+        }) : row),
+        rows => rows.map(row => ({...row, selectedCount:0})),
         rows => rows.filter(row => row.videoId !== "av-pending-1"),
         rows => rows.filter(row => row.present !== 0),
         rows => [...rows,rows[0]],
         rows => [...rows,rows.find(row => row.present === 0)],
-        rows => [...rows,{videoId:"av-pending-1",eventId:null,primaryEventId:null,present:0}],
+        rows => [...rows,{videoId:"av-pending-1",eventId:null,primaryEventId:null,present:0,selectedCount:rows[0].selectedCount}],
         rows => rows.map(row => row.present === 0 ? {...row,eventId:"wrong"} : row),
         rows => rows.map((row,i) => i === 0 ? {...row,present:true} : row),
         rows => rows.map((row,i) => i === 0 ? {...row,videoId:"unrequested"} : row),
@@ -1667,11 +1681,12 @@ if (runUnderRootTsx(import.meta.url)) {
       await import("../src/routes/admin/spreadsheet/write.ts");
     const ids = Array.from({length:80},(_,i) => "cap-video-" + i);
     const audits = ids.map(id => ({table_name:"videos",before:null,after:{id}}));
-    const absent = ids.slice(1).map(videoId => ({videoId,eventId:null,primaryEventId:null,present:0}));
-    for (const n of [255,256,257]) {
+    for (const n of [0,255,256,257]) {
       let reads = 0;
+      const absent = (n === 0 ? ids : ids.slice(1)).map(videoId =>
+        ({videoId,eventId:null,primaryEventId:null,present:0,selectedCount:n}));
       const present = Array.from({length:n},(_,i) =>
-        ({videoId:ids[0],eventId:"event-"+i,primaryEventId:null,present:1}));
+        ({videoId:ids[0],eventId:"event-"+i,primaryEventId:null,present:1,selectedCount:n}));
       const d1 = {prepare(sql) {
         assert.match(sql,/LIMIT 257\b/);
         return {bind(...params) {
@@ -1685,12 +1700,22 @@ if (runUnderRootTsx(import.meta.url)) {
       if (n <= 256) {
         const result = await loadSpreadsheetVideoReleaseEvents(d1,audits);
         assert.equal(result.reads,1);
-        assert.deepEqual(result.eventIdsByVideo,new Map([[ids[0],present.map(row=>row.eventId)]]));
+        assert.deepEqual(result.eventIdsByVideo,n === 0 ? new Map() : new Map([[ids[0],present.map(row=>row.eventId)]]));
       } else {
         await assert.rejects(loadSpreadsheetVideoReleaseEvents(d1,audits),
           {message:SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED});
       }
       assert.equal(reads,1);
+      // A lost overflow sentinel must not look like a complete 256-row receipt.
+      if (n === 257) {
+        const truncated = {prepare() {
+          return {bind() {return {all:async () => ({
+            success:true,results:[...present.slice(0,256),...absent],
+          })}}};
+        }};
+        await assert.rejects(loadSpreadsheetVideoReleaseEvents(truncated,audits),
+          /spreadsheet_release_lookup_failed/);
+      }
     }
   });
 
