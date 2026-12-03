@@ -569,7 +569,7 @@ adminOpsRoutes.get("/health", async (c) => {
     const of = (id: string) => rows.filter((row) => row.check_id === id);
     // The validator proved a nonempty receipt for each fixed check.
     const count = (id: string) => of(id)[0].total_count;
-    const samples = (id: string, fn: (r: (typeof rows)[number]) => string) =>
+    const samples = (id: string, fn: (r: NonNullable<typeof rows>[number]) => string) =>
       of(id).filter(row => row.total_count > 0).map(fn);
     const stuck = count("notification_processing_stuck");
     const failed = count("notification_failed_volume");
