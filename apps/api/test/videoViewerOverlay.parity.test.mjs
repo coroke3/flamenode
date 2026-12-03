@@ -2044,6 +2044,17 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+  function seedStaffViewerInteractions(sqlite) {
+    for (const interactionType of ["like", "bookmark"]) {
+      insert(sqlite, "video_interactions_auth", {
+        auth_user_id: "u_staff",
+        video_id: "vid-pub",
+        interaction_type: interactionType,
+        created_at: 1000,
+      });
+    }
+  }
+
   test("RH-031 statement 2 revalidates current chapter authorization after concurrent revocation", async () => {
     const malformedCustomPermissionScenario = (name, customJson) => ({
       name,
@@ -2180,6 +2191,9 @@ if (runUnderRootTsx(import.meta.url)) {
 
     const runRace = async (scenario, query, receiptMode = "raw") => {
       const { env, sqlite, d1 } = setupTestEnv();
+      // A denial must remove real previously available interactions, not just
+      // return the empty fixture for a user who never liked/bookmarked the video.
+      if (scenario.noCapabilities) seedStaffViewerInteractions(sqlite);
       let injected = 0;
       let receiptChecks = 0;
       let transportFailure = null;
@@ -2274,6 +2288,9 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(body.isTosAccepted, scenario.tos, scenario.name + ": current TOS state");
       assert.equal(body.activeXId, scenario.activeXId, scenario.name + ": current Active X receipt");
       if (scenario.noCapabilities) {
+        assert.equal(body.authUnavailable, false, scenario.name + ": no degraded-response false pass");
+        assert.equal(d1.stats.writes, 0, scenario.name + ": no D1 writes");
+        assert.equal(d1.stats.batches, 0, scenario.name + ": no D1 batches");
         assert.equal(body.likeActive, false, scenario.name + ": no like capability");
         assert.equal(body.bookmarkActive, false, scenario.name + ": no bookmark capability");
         if (query.includes("playlist=lib-like")) {
@@ -2289,6 +2306,22 @@ if (runUnderRootTsx(import.meta.url)) {
       return { body, status: response.status, cache: response.headers.get("Cache-Control"),
         statements: d1.stats.statements };
     };
+
+    // A separate fresh fixture proves the same seed grants real interaction
+    // and library data before revocation, without warming any race fixture.
+    {
+      const { env, sqlite } = setupTestEnv();
+      seedStaffViewerInteractions(sqlite);
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay?playlist=lib-like", {
+        headers: { cookie: "authjs.session-token=tok-staff" },
+      }, env);
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.equal(body.authUnavailable, false);
+      assert.equal(body.likeActive, true);
+      assert.equal(body.bookmarkActive, true);
+      assert.ok(body.playlistItems.some(video => video.id === "vid-pub"));
+    }
 
     for (const scenario of scenarios) {
       await runRace(scenario, "");
@@ -2377,14 +2410,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("RH-031 NULL BAN fails closed for private, editor, interaction and library capabilities", async () => {
     const { env, sqlite, d1 } = setupTestEnv();
-    for (const interactionType of ["like", "bookmark"]) {
-      insert(sqlite, "video_interactions_auth", {
-        auth_user_id: "u_staff",
-        video_id: "vid-pub",
-        interaction_type: interactionType,
-        created_at: 1000,
-      });
-    }
+    seedStaffViewerInteractions(sqlite);
     const request = (query) => app.request(
       "/api/videos/vid-pub/viewer-overlay" + query,
       { headers: { cookie: "authjs.session-token=tok-staff" } },
