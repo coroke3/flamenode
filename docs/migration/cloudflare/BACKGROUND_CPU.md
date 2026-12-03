@@ -14,8 +14,6 @@ Each named job runs the CURRENT job function directly inside the wrapper (no job
 
 ### What these numbers mean (read before using the caps)
 
-**Historical counter clarification (MIG-0610, 2026-12-02):** the D1 values in the original tables below counted `prepare`, `batch` and `exec` calls, not executed SQL statements or execution requests. A prepare-only call could count as one; repeated execution of a prepared statement could be undercounted; a batch could count both preparation and submission. Read the original prose's “statements” and historical counts as that legacy counter, not provider-billed usage or a comparable execution-request metric. CPU measurements and numerical table cells are preserved as historical simulator-inclusive diagnostics. New reports identify `d1CountSemantics: execution-requests-v1` (attempted terminal calls plus batch members, excluding prepare/bind); reports lacking that marker cannot establish complete new-format execution evidence. The revised simulator counter does not establish T00 replay/CPU acceptance. Do not recompute caps or infer provider transfer from these historical counts.
-
 * **The local D1 simulator is inside the numbers.** A trivial `SELECT 1` costs about **3.9 ms CPU** locally (calibration at the bottom), and the bench route itself costs about 2.8 ms. A production D1 call is a remote round trip whose wait is not Worker CPU. So every statement-heavy job is overstated here; the numbers are an **upper bound** and `cap = floor(7 ms / 1-item max)` collapses to `0` for every job, which is the literal Work Order formula and **not** a usable cap.
 * **Host noise is large.** The same-run BASELINE (a no-op request, 10 warm-up runs discarded, 50 samples) has a max of 5.8–8.1 ms per Worker, i.e. the profiler / shared host alone nearly consumes the 8 ms budget (D-14-1 rule: BASELINE max >= 4 ms and job max 4–12 ms => INCONCLUSIVE). `score-recalc` is INCONCLUSIVE for the other reason: its max (15.77 ms) is outside the 4–12 ms band, but `judge()` subtracts the same-run noise (15.77 - 8.07 = 7.70 ms < 8 ms), so the local number cannot tell pass from fail.
 * Jobs that are over budget by a wide margin **regardless of the simulator** (few D1 statements, large CPU): `static-rebuild-queue` limit (16 statements, p50 561 ms, heaviest probed target `search_index` over 300 videos), `queue-consumer-content` limit (same drain, 10 duplicate wakes coalesce into one), `ga4-ranking` (1 statement, p50 34 ms: 4,000 report rows parsed + ranked + RSA JWT signed), `playlist-sync` limit (5,000-row source diff).
@@ -69,7 +67,7 @@ Not measured (stated, not hidden): `static-rebuild-queue` targets that need extr
 
 Verdict = the benchmark API's `judge(max, 8, {lt, noise, resolution})` plus the D-14-1 noise rule; p50 / p95 are recorded only. `cap` is the Work Order formula `floor(7 / 1-item max)` and is printed only for rows over 8 ms; **a `0` means "even the 1-item run is over budget on this host", not a recommendation**.
 
-| Job | kind | n | p50 (ms) | p95 (ms) | max (ms) | unexpected | max D1 legacy counter |
+| Job | kind | n | p50 (ms) | p95 (ms) | max (ms) | unexpected | max D1 stmts |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `cache-cleanup` | normal | 50 | 11.79 | 18.95 | 19.85 | 0 | 0 |
 | `cache-cleanup` | limit | 50 | 26.82 | 39.99 | 44.15 | 0 | 0 |
@@ -188,36 +186,3 @@ Budget = **max CPU < 8 ms** (not p95) with `judge(maxMs, 8, {kind:'lt', resoluti
 ## Rollback
 
 Revert PR #455. Only local scripts and docs changed; no Worker, `wrangler.toml`, Cron, Queue, D1, R2, secret or Cloudflare configuration was touched.
-
-
-## 2026-12-03 T00b2 — fixture and report integrity corrections (not CPU acceptance)
-
-The local background benchmark harness now fails closed on unsuccessful D1 fixture DELETE/batch receipts, validates every `SELECT 1 AS x` calibration result for the only supported counts (1 and 17), and requires the host seed request to receive HTTP 200 with the exact `{ok:true}` JSON acknowledgement. Persisted campaign completeness now includes per-worker baseline receipts; the report gate recomputes noise and profiler resolution from those receipts instead of trusting summary fields. Missing baseline receipts in historical campaign-shaped reports remain LEGACY/diagnostic; malformed supplied receipts are INVALID. The D1 trace recorder rejects non-enumerable data fields on admitted plain records/arrays before `structuredClone`, so replay cannot silently omit fields observed during capture.
-
-Bounded evidence from the prepared source/test candidate: isolated V8 seed/calibration/baseline checks 51 + 63 + 126 assertions PASS; reduced native Node 22.16.0 helper/structuredClone tests 2,084 cases / 8,333 assertions PASS. These do not represent the full repository test module, a live D1 provider, Workerd, G18 or a CPU measurement. Historical MIG-0609 simulator-inclusive numbers above remain historical and are not upgraded by this harness work. The actual MIG-0610 T00 D1-replay campaign, every-job 50+ sample measurement and strict max <8ms acceptance remain NOT_RUN.
-
-
-## 2026-12-03 — page-render recovery named-job fixture (functional only)
-
-The named-job harness now includes `page-render-recovery` on the fast-jobs Worker. It imports the real `runPageRenderRecoveryStage` from `workers/fast-jobs/index.ts`, executes it against local SQLite using migration 0066, and records doorbells in a bounded in-memory Queue sender. It does not provision a Cloudflare Queue or use remote D1.
-
-The fixture checks:
-- no pending rows: one bounded SELECT, zero doorbells, completed rows excluded by version comparison even if timestamps appear pending;
-- one pending row: one correctly ordered `render-page` doorbell;
-- six pending rows: exactly five doorbells (the recovery cap);
-- exact five-row boundary;
-- exact entity kind / ID / message shape and no extra or missing messages;
-- one D1 execution request when the optional queue sender exists, and zero D1 requests when the optional binding is absent;
-- malformed D1 count receipts are rejected by the sample validator.
-
-The command for a local diagnostic after exact-head CI passes is:
-
-```sh
-node scripts/benchmark-background-cpu.mjs --dry-run
-node scripts/benchmark-background-cpu.mjs --run --only page-render-recovery --samples 50 --cold-samples 50 --warmup 10 --out /tmp/mig-0411-page-render-recovery.json
-node scripts/benchmark-background-cpu.mjs --render /tmp/mig-0411-page-render-recovery.json
-```
-
-This local named-job profiler is diagnostic only. It is not the formal ZERO_1102 B-add receipt and cannot be used to claim CPU PASS. Formal B-add still requires the same non-production fast-jobs build and fixtures with the recovery Queue binding absent (baseline) and present (after), at least 10 discarded warmups and 50 matched samples per condition, exact Worker version, raw `wrangler tail` integer `cpuTime` events, at least 4 seconds between samples, no dropped tail events, and `max(after - before) <= 2 ms`. The whole-worker B-new warm max <8 ms is a separate gate. Any missing, mismatched, truncated or failed sample is NOT_MEASURED / INVALID, never zero.
-
-No production Queue binding, Cron, Worker config, D1, R2, KV, Secret, route or deployment was changed. This section records test coverage and the owner handoff, not a CPU measurement.
