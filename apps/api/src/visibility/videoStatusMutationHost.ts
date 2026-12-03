@@ -85,6 +85,7 @@ export function createVideoVisibilityStatusMutationHost(
         mutationStatements: payload.mutationStatements,
         expectedMutationChanges: payload.expectedMutationChanges,
         audits: payload.audits,
+        ...(payload.callerQueryCount === undefined ? {} : { callerQueryCount: payload.callerQueryCount }),
         // Intentionally no notificationWakeSource/staticRebuildWakeSource.
         // D1 outbox rows remain durable and are drained by recovery cron.
         preloaded: preloadedAuditContext(c),

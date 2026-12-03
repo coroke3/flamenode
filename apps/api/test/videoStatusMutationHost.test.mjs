@@ -36,6 +36,7 @@ test("Hono status mutation adapter keeps audit preloads and never wakes either q
   const db = { marker: "request-db" };
   await host.mutate(db, {
     preMutationAssertions: ["trusted-first-batch-authz"],
+    callerQueryCount: 3,
     mutationStatements: ["mutation"],
     expectedMutationChanges: [1],
     audits: [{ table_name: "videos", target_id: "v-1", operation: "UPDATE" }],
@@ -44,6 +45,7 @@ test("Hono status mutation adapter keeps audit preloads and never wakes either q
   });
 
   assert.equal(received.db, db);
+  assert.equal(received.input.callerQueryCount, 3);
   assert.deepEqual(received.input.preMutationAssertions, ["trusted-first-batch-authz"],
     "adapter forwards the server-owned authorization guard to mutateWithAudit");
   assert.deepEqual(received.input.mutationStatements, ["mutation"]);
@@ -117,6 +119,8 @@ test("Hono executor composes the shared status core with the durable-outbox zero
   assert.equal(Object.hasOwn(mutationInput, "notificationWakeSource"), false);
   assert.equal(Object.hasOwn(mutationInput, "staticRebuildWakeSource"), false);
   assert.equal(mutationInput.preloaded.settings.enabled, true);
+  assert.equal(Object.hasOwn(mutationInput, "callerQueryCount"), false,
+    "legacy caller keeps the existing conservative reservation");
 });
 
 
@@ -309,15 +313,30 @@ test("Hono status real mutateWithAudit keeps revoked reviewer writes and audit c
       fenceToken: null, depublicizedFromPublic: false,
       visibilityChanged: true, publicCacheKeys: [], exportEventIds: [],
     };
-    const execute = () => executeHonoVideoVisibilityStatusMutation({
+    const execute = (callerQueryCount) => executeHonoVideoVisibilityStatusMutation({
       db, videoId: "v1", requestedStatus: "public",
-      reason: "review", logTag: "real-audit-status",
+      reason: "review", logTag: "real-audit-status", callerQueryCount,
       preMutationAssertions: [
         planManageVideoStatusCommitAssertion(db, actor, "evA", "v1",
           "tok-mgr", "manage_video_status", snapshot.rebuildEventIds),
       ],
       transition,
     }, host);
+
+    // The existing exact seven-query batch plus an actual caller count of 44
+    // exceeds the invocation's 50-query budget. Keep the real audit planner
+    // authoritative; no D1 statement or batch may execute on this refusal.
+    const overStart = { statements: d1.stats.statements, batches: d1.stats.batches };
+    const over = await execute(44);
+    assert.equal(over.ok, false);
+    assert.equal(over.errorCode, "status_unverified");
+    assert.equal(over.retryable, false);
+    assert.equal(d1.stats.statements, overStart.statements);
+    assert.equal(d1.stats.batches, overStart.batches);
+    assert.equal(sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'")
+      .get().visibility_status, "pending");
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM audit_logs WHERE table_name='videos' AND target_id='v1'").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM notification_outbox WHERE id='real-audit-status-outbox'").get().n, 0);
 
     // Revocation after a legitimate read-only preload, before the audited
     // commit. This uses the REAL mutateWithAudit, not an injected writer.
@@ -339,7 +358,7 @@ test("Hono status real mutateWithAudit keeps revoked reviewer writes and audit c
 
     sqlite.exec("UPDATE x_users SET approval_status='approved' WHERE id='mgr_x'");
     const beforeAllow = d1.stats.statements;
-    const allowed = await execute();
+    const allowed = await execute(43); // 43 prior + seven in this batch = exact limit
     assert.equal(allowed.ok, true);
     assert.equal(d1.stats.statements - beforeAllow, 7,
       "guard + update/CAS assertion + notification/CAS assertion + audit insert/assertion");

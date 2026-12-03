@@ -2,6 +2,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import { SAME_VIDEO_STATUS_MESSAGE } from "@flamenode/domain/video";
 import type { WriteAuditLogInput } from "../audit/types.ts";
 import type { QueueWakeSource } from "../queues/wakeBudget.ts";
+import { D1_MAX_BATCH_QUERIES } from "../audit/mutateBudget.ts";
 import type { VideoVisibilityTransitionPlan } from "../visibility/videoTransition.ts";
 
 export type VideoStatusActionResult = {
@@ -26,6 +27,8 @@ export type ExecuteVideoVisibilityStatusMutationInput<DB> = {
   extraStatements?: BatchItem<"sqlite">[];
   extraExpected?: (number | null)[];
   extraAudits?: WriteAuditLogInput[];
+  /** Actual trusted D1 queries already spent; legacy CURRENT may omit. */
+  callerQueryCount?: number;
   notificationWakeSource?: QueueWakeSource;
   staticRebuildWakeSource?: QueueWakeSource;
 };
@@ -36,6 +39,7 @@ type MutationPayload = {
   mutationStatements: BatchItem<"sqlite">[];
   expectedMutationChanges: (number | null)[];
   audits: WriteAuditLogInput[];
+  callerQueryCount?: number;
   notificationWakeSource?: QueueWakeSource;
   staticRebuildWakeSource?: QueueWakeSource;
 };
@@ -98,6 +102,22 @@ export async function executeVideoVisibilityStatusMutation<DB>(
     return { ok: false, message: transition.validationError };
   }
 
+  // The count is a trusted, request-local server receipt, never body input.
+  // An omitted count preserves CURRENT's legacy conservative budget. An
+  // explicit invalid or exhausted count must not initiate an R2 precommit.
+  const callerQueryCount = input.callerQueryCount;
+  if (callerQueryCount !== undefined &&
+      (!Number.isSafeInteger(callerQueryCount) || callerQueryCount < 0 ||
+        callerQueryCount >= D1_MAX_BATCH_QUERIES)) {
+    return {
+      ok: false,
+      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified",
+      traceId,
+      retryable: false,
+    };
+  }
+
   // Capture the admitted execution plan before the first asynchronous fence
   // operation. Keep failure classification and compensation tied to that
   // same plan, even if an internal caller retains the input/transition arrays.
@@ -147,6 +167,7 @@ export async function executeVideoVisibilityStatusMutation<DB>(
       mutationStatements,
       expectedMutationChanges,
       audits,
+      ...(callerQueryCount === undefined ? {} : { callerQueryCount }),
       notificationWakeSource,
       staticRebuildWakeSource,
     });

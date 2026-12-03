@@ -107,6 +107,50 @@ test("validation errors stop before any external mutation", async () => {
   assert.deepEqual(calls, []);
 });
 
+test("MIG-0603 actual caller query receipt is captured before R2 and absent legacy count stays absent", async () => {
+  for (const count of [undefined, 0, 3, 18, 49]) {
+    const calls = [];
+    const input = {
+      db: {}, videoId: "v-1", requestedStatus: "private",
+      transition: transition(), reason: "review", logTag: "budget",
+      ...(count === undefined ? {} : { callerQueryCount: count }),
+      preMutationAssertions: ["trusted-guard"],
+    };
+    const result = await executeVideoVisibilityStatusMutation(input, host({
+      preCommit: async () => {
+        calls.push("precommit");
+        input.callerQueryCount = 1;
+      },
+    }, calls));
+    assert.equal(result.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0], "precommit");
+    assert.equal(calls[1][0], "mutate");
+    assert.equal(Object.hasOwn(calls[1][1], "callerQueryCount"), count !== undefined);
+    assert.equal(calls[1][1].callerQueryCount, count);
+    assert.deepEqual(calls[1][1].preMutationAssertions, ["trusted-guard"]);
+  }
+});
+
+test("MIG-0603 invalid or exhausted explicit query receipt stops before R2 or D1", async () => {
+  for (const count of [-1, 0.5, NaN, Infinity, -Infinity, 50, 51, Number.MAX_SAFE_INTEGER,
+    "3", null, false, {}, 1n, Symbol("count")]) {
+    for (const fenceToken of ["fence-1", null]) {
+      const calls = [];
+      const result = await executeVideoVisibilityStatusMutation({
+        db: {}, videoId: "v-1", requestedStatus: "private",
+        transition: transition({ fenceToken }), reason: "review", logTag: "budget",
+        callerQueryCount: count, preMutationAssertions: ["trusted-guard"],
+      }, host({}, calls));
+      assert.deepEqual(result, {
+        ok: false, message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+        errorCode: "status_unverified", traceId: "trace-1", retryable: false,
+      });
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
 test("audit CAS error compensates the fence and treats an already-applied status as idempotent", async () => {
   const calls = [];
   const result = await executeVideoVisibilityStatusMutation({
