@@ -2598,6 +2598,39 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
       assert.equal(reads,at+1); assert.equal(runs,0);
     }
   }
+  // Both fence arrays share 64 KiB; stop before the next read on refusal.
+  const { prepareXIdSlotBindAuthority } = await import("../src/xid/linkRequestReview.ts");
+  const large = "字".repeat(24000);
+  const extraAuthority = identity_id => [...authorityRows, {kind:"pending",identity_id}];
+  const extraResolution = identity_id => [...resolutionRows,
+    {kind:"alias",identity_id,target_id:"canonical",approval_status:"approved",lookup_id:"old"}];
+  for (const [receipts, count, reason] of [
+    [[extraAuthority(large), resolutionRows, targetRows], 1, "authority_overflow"],
+    [[extraAuthority("a\u0000b"), resolutionRows, targetRows], 1, "read_failed"],
+    [[authorityRows, extraResolution(large), targetRows], 2, "authority_overflow"],
+    [[authorityRows, extraResolution("a\u0000b"), targetRows], 2, "read_failed"],
+    [[extraAuthority("a".repeat(33000)), extraResolution("b".repeat(33000)), targetRows], 2, "authority_overflow"],
+    [[extraAuthority("\u0001".repeat(12000)), resolutionRows, targetRows], 1, "authority_overflow"],
+  ]) {
+    assert.deepEqual(await prepareXIdSlotBindAuthorityWithAssertions(host(receipts), requestRow),
+      {kind:"deferred",reason});
+    assert.equal(reads,count);
+    assert.equal(runs,0);
+  }
+  assert.deepEqual(await prepareXIdSlotBindAuthority(
+    host([extraAuthority(large),resolutionRows,targetRows]), requestRow),
+    { ...authority,allowNullSnapshot:false });
+  assert.equal(reads,3); assert.equal(runs,0);
+  assert.deepEqual(await prepareXIdSlotBindAuthority(
+    host([authorityRows,extraResolution(large),targetRows]), requestRow),authority);
+  assert.equal(reads,3); assert.equal(runs,0);
+  const admitted = await prepareXIdSlotBindAuthorityWithAssertions(
+    host([authorityRows,resolutionRows,targetRows]),requestRow);
+  assert.equal(admitted.kind,"ready");
+  assert.deepEqual(admitted.authority,authority);
+  assert.equal(admitted.preMutationAssertions.length,2);
+  assert.equal(reads,3); assert.equal(runs,2);
+
   const absenceRows = [
     ...invalid({id:"s"}), [Object.create({id:"s"})],
     [Object.defineProperty({},"id",{get(){getterCalls++;return "s";}})],

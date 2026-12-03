@@ -2146,6 +2146,31 @@ type XIdSlotBindReadyAuthority = Extract<XIdSlotBindAuthority, { kind: "ready" }
 // Conservative staged envelope; not a provider CPU or query scan bound.
 const XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES = 64 * 1024;
 
+// Serialize only an admitted scalar receipt; a code-unit lower bound avoids
+// allocating an arbitrarily large escaped JSON string. Charge both fences
+// against the same byte budget, including array punctuation and escaping.
+function encodeXIdSlotBindFenceReceipt(
+  rows: readonly (readonly (string | null)[])[],
+  maxBytes: number,
+): { kind: "ready"; json: string; bytes: number } |
+   { kind: "deferred"; reason: "read_failed" | "authority_overflow" } {
+  let rawUnits = 0;
+  for (const row of rows) {
+    for (const value of row) {
+      if (typeof value !== "string") continue;
+      if (value.includes("\u0000")) return { kind: "deferred", reason: "read_failed" };
+      rawUnits += value.length;
+      if (rawUnits > maxBytes) return { kind: "deferred", reason: "authority_overflow" };
+    }
+  }
+  const json = JSON.stringify(rows);
+  if (json.length > maxBytes) return { kind: "deferred", reason: "authority_overflow" };
+  const bytes = new TextEncoder().encode(json).byteLength;
+  return bytes <= maxBytes
+    ? { kind: "ready", json, bytes }
+    : { kind: "deferred", reason: "authority_overflow" };
+}
+
 /** Existing read-only result shape remains unchanged. */
 export function prepareXIdSlotBindAuthority(
   db: ServerCoreDb,
@@ -2270,6 +2295,13 @@ async function readXIdSlotBindAuthority(
       const identity = normalizeXId(rawIdentity);
       if (identity) (kind === "approved" ? approved : pending).push(identity);
     }
+    // Staged callers must be able to fence this receipt. Reject oversized
+    // or undecodable authority before binding its normalized IDs into the
+    // resolution query. Read-only CURRENT-compatible callers keep their path.
+    const authorityFence = captureAssertions
+      ? encodeXIdSlotBindFenceReceipt(authorityReceipt, XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES)
+      : null;
+    if (authorityFence?.kind === "deferred") return authorityFence;
     // CURRENT canonicalizes approved and pending lists independently.
     // Keep their once-normalized lookup keys (for fallback) separate from
     // the resolver's twice-normalized SQL/map keys.
@@ -2338,6 +2370,13 @@ async function readXIdSlotBindAuthority(
         throw new Error("invalid_slot_bind_resolution_receipt");
       }
     }
+    // Reserve the already charged authority JSON and stop before the exact
+    // target read if the resolution receipt cannot fit the remaining fence.
+    const resolutionFence = authorityFence
+      ? encodeXIdSlotBindFenceReceipt(resolutionReceipt,
+          XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES - authorityFence.bytes)
+      : null;
+    if (resolutionFence?.kind === "deferred") return resolutionFence;
     // Group only the validated receipt rows, retaining every duplicate and
     // their encounter order. The domain policy still decides collisions and
     // invalid targets; this request-local index does not deduplicate rows.
@@ -2384,25 +2423,10 @@ async function readXIdSlotBindAuthority(
     }
     if (target.approval_status !== "approved") return { kind: "no_target" };
     if (captureAssertions) {
-      const receipts = [authorityReceipt, resolutionReceipt];
-      // Reject ambiguous embedded NUL decoding and oversized JSON before
-      // constructing bound statements. Existing read-only callers retain
-      // their original domain outcomes; only the staged fence defers.
-      if (receipts.some(rows => rows.some(row => row.some(value =>
-        typeof value === "string" && value.includes("\u0000"))))) {
-        return { kind: "deferred", reason: "read_failed" };
-      }
-      const authorityJson = JSON.stringify(authorityReceipt);
-      const resolutionJson = JSON.stringify(resolutionReceipt);
-      const maxBytes = XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES;
-      if (authorityJson.length + resolutionJson.length > maxBytes ||
-          new TextEncoder().encode(authorityJson).byteLength +
-          new TextEncoder().encode(resolutionJson).byteLength > maxBytes) {
-        return { kind: "deferred", reason: "authority_overflow" };
-      }
+      if (!authorityFence || !resolutionFence) return { kind: "deferred", reason: "read_failed" };
       captureAssertions([
-        planXIdSlotBindAuthorityReceiptAssertion(db, authorityQuery, authorityJson, "authority"),
-        planXIdSlotBindAuthorityReceiptAssertion(db, resolutionQuery, resolutionJson, "resolution"),
+        planXIdSlotBindAuthorityReceiptAssertion(db, authorityQuery, authorityFence.json, "authority"),
+        planXIdSlotBindAuthorityReceiptAssertion(db, resolutionQuery, resolutionFence.json, "resolution"),
       ]);
     }
     // CURRENT keeps unresolved submitted identities as distinct authority.
