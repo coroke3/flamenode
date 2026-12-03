@@ -431,7 +431,7 @@ test("MIG-0725 U02: distinguish explicit access revocation from unknown 403 and 
 test("MIG-0725 U03: notification center consumes the shared summary safely", () => {
   const row = {
     id: "shared-summary", type: "video_voided", status: "dead_letter",
-    payload_json: JSON.stringify({ content: "<b>共有表示</b>\\nsecond line" }),
+    payload_json: JSON.stringify({ content: "<b>共有表示</b>\nsecond line" }),
     attempt_count: 3, last_error: "discord_recipient_missing",
     dedupe_key: "private-dedupe-secret", recipient_user_id: "user-1",
     event_id: "a/b", created_at: 1700000000,
@@ -440,11 +440,11 @@ test("MIG-0725 U03: notification center consumes the shared summary safely", () 
   const html = render({ ...fixture, failedCount: 1, notifications: [row] });
   assert.match(html, /作品について確認があります/);
   assert.match(html, /最終失敗/);
-  assert.match(html, /宛先: 投稿者 \\(123\\)/);
+  assert.match(html, /宛先: 投稿者 \(123\)/);
   assert.match(html, /discord_id: 123/);
   assert.match(html, /通知OFF/);
   assert.match(html, /notification-payload-preview/);
-  assert.match(html, /&lt;b&gt;共有表示&lt;\\/b&gt;/);
+  assert.match(html, /&lt;b&gt;共有表示&lt;\/b&gt;/);
   assert.match(html, /宛先ユーザーの Discord ID が未連携/);
   assert.doesNotMatch(html, /second line|private-dedupe-secret/);
 
