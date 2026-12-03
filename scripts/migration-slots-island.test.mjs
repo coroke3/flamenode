@@ -141,11 +141,12 @@ test("U03d SA-065..068 preserve complete success and guard/race DTOs through rea
   for (const [id, mutate] of slotMutationCalls) {
     for (const [status, payload] of cases) {
       let requests = 0;
+      const receipt = status === 200 && id === "SA-067" ? { ...payload, slotId: "neighbor" } : payload;
       const result = await mutate(async () => {
         requests++;
-        return Response.json(payload, { status });
+        return Response.json(receipt, { status });
       });
-      assert.deepEqual(result, { status, result: payload }, `${id} HTTP ${status}: preserve exact DTO and actual transport status`);
+      assert.deepEqual(result, { status, result: receipt }, `${id} HTTP ${status}: preserve exact DTO and actual transport status`);
       assert.equal(requests, 1, `${id}: never retry a mutation`);
     }
   }
@@ -199,6 +200,7 @@ test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a r
       { status: 409, ok: true },
       { status: 200, ok: true, type: "opaqueredirect" },
       { status: 200, ok: true, type: "opaque" },
+      { status: 200, ok: true, type: "error" },
     ]) {
       let bodyReads = 0;
       await assert.rejects(mutate(async () => ({
@@ -210,14 +212,15 @@ test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a r
     for (const [status, payload] of [[200, payloads[0]], [401, { ok: false, reason: "unauthenticated" }],
       [403, payloads[1]], [409, { ok: false, message: "競合" }],
       [503, { ok: false, reason: "db_unavailable" }]]) {
-      assert.deepEqual(await mutate(async () => Response.json(payload, { status })), { status, result: payload });
+      const receipt = status === 200 && id === "SA-067" ? { ...payload, slotId: "neighbor" } : payload;
+      assert.deepEqual(await mutate(async () => Response.json(receipt, { status })), { status, result: receipt });
     }
   }
 });
 
 test("U03y SA-065..068 malformed present feedback fields are ambiguous, not success or typed denial", async () => {
   const malformed = [];
-  for (const value of [null, 7, {}, []]) {
+  for (const value of [null, "", 7, {}, []]) {
     malformed.push([200, { ok: true, slotId: value }]);
   }
   for (const key of ["slotCount", "groupSize"]) {
@@ -268,7 +271,7 @@ test("U03y SA-065..068 malformed present feedback fields are ambiguous, not succ
 test("U03y provisional optional fields and unknown additive fields retain CURRENT compatibility", async () => {
   const cases = [
     [200, { ok: true }],
-    [200, { ok: true, slotId: "s", slotCount: 1, groupSize: 2, pendingPublicReflection: false }],
+    [200, { ok: true, slotId: "s", slotCount: 2, groupSize: 2, pendingPublicReflection: false }],
     [200, { ok: true, pendingPublicReflection: true, future_field: { version: 2 } }],
     [403, { ok: false }],
     [403, { ok: false, message: "", reason: "" }],
@@ -277,14 +280,70 @@ test("U03y provisional optional fields and unknown additive fields retain CURREN
   for (const [id, mutate] of slotMutationCalls) {
     for (const [status, body] of cases) {
       let requests = 0;
+      const receipt = status === 200 && id === "SA-067" && body.slotId !== undefined
+        ? { ...body, slotId: "neighbor" } : body;
       const actual = await mutate(async () => {
         requests++;
-        return Response.json(body, { status });
+        return Response.json(receipt, { status });
       });
-      assert.deepEqual(actual, { status, result: body }, id);
+      assert.deepEqual(actual, { status, result: receipt }, id);
       assert.equal(requests, 1);
     }
   }
+});
+
+test("MIG-0514 U03al: real mutation ports reject mismatched slot and group receipts without replay", async () => {
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const confirmed = id === "SA-067" ? "new-neighbor" : "s";
+    const wrong = id === "SA-067" ? "s" : "foreign-slot";
+    const valid = [
+      {ok:true}, {ok:true,slotId:confirmed},
+      {ok:true,slotCount:2}, {ok:true,groupSize:3},
+      {ok:true,slotId:confirmed,slotCount:3,groupSize:3,pendingPublicReflection:true},
+      // A reserve idempotent success or release can report an existing group.
+      {ok:true,slotId:confirmed,slotCount:1200,groupSize:1200},
+    ];
+    const invalid = [
+      {ok:true,slotId:wrong},
+      {ok:true,slotId:""},
+      {ok:true,slotCount:1,groupSize:2},
+      {ok:true,slotId:confirmed,slotCount:2,groupSize:1},
+      {ok:true,slotId:wrong,slotCount:2,groupSize:2},
+    ];
+    for(const body of valid){
+      let calls=0;
+      const outcome=await runSlotMutation(settlementPresentations[index],()=>mutate(async()=>{
+        calls++;return Response.json(body);
+      }),()=>{throw Error("success does not redirect");});
+      assert.equal(outcome.kind,"success",id);
+      assert.equal(outcome.slotId,body.slotId);
+      assert.equal(outcome.refresh,true);assert.equal(calls,1);
+    }
+    for(const body of invalid){
+      let calls=0;
+      const outcome=await runSlotMutation(settlementPresentations[index],()=>mutate(async()=>{
+        calls++;return Response.json(body);
+      }),()=>{throw Error("unknown result does not redirect");});
+      assert.equal(outcome.kind,"communication-error",id);
+      assert.equal(outcome.refresh,true);assert.equal(calls,1);
+      await assert.rejects(mutate(async()=>Response.json(body)),TypeError);
+    }
+    for(const [status,body] of [[401,{ok:false,reason:"unauthenticated"}],
+      [403,{ok:false,reason:"tos_required"}],[409,{ok:false,message:"競合"}]]){
+      let calls=0;
+      const result=await mutate(async()=>{calls++;return Response.json(body,{status});});
+      assert.deepEqual(result,{status,result:body});assert.equal(calls,1);
+    }
+  }
+  // Exact encoded IDs and captured gap identity, not the returned or mutated input.
+  const gap={gap_slot_id:"gap /日本",display_name:"Creator"};
+  const result=await mergeSlotGroup("event/1",gap,async(path,init)=>{
+    assert.equal(path,"/api/events/event%2F1/slot-groups/merge");
+    assert.equal(JSON.parse(init.body).gap_slot_id,"gap /日本");
+    gap.gap_slot_id="foreign";
+    return Response.json({ok:true,slotId:"gap /日本",slotCount:3,groupSize:3});
+  });
+  assert.equal(result.result.slotId,"gap /日本");
 });
 
 // A real loopback server is necessary: a fake fetch sees only one invocation
@@ -384,7 +443,7 @@ const settlementPath = "/event/e/slots?part=2";
 test("U03g SA-065..068 successful settlement requests one read refresh and preserves receipt", async () => {
   for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
     for (const flag of [undefined, false, true]) {
-      const payload = { ok: true, slotId: "confirmed-slot", slotCount: 2, groupSize: 2,
+      const payload = { ok: true, slotId: id === "SA-067" ? "confirmed-neighbor" : "s", slotCount: 2, groupSize: 2,
         ...(flag === undefined ? {} : { pendingPublicReflection: flag }) };
       let requests = 0;
       const result = await runSlotMutation(settlementPresentations[index],
@@ -392,7 +451,7 @@ test("U03g SA-065..068 successful settlement requests one read refresh and prese
         () => { throw new Error("success must not consult navigation"); });
       assert.deepEqual(result, {
         ...describeSlotMutationResult(settlementPresentations[index], payload),
-        slotId: "confirmed-slot", refresh: true,
+        slotId: payload.slotId, refresh: true,
       }, id);
       assert.equal(requests, 1);
     }

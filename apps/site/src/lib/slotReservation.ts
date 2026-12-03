@@ -59,7 +59,7 @@ function parseResult(value: unknown): SlotReservationResult {
   // into feedback, navigation or reconciliation. A corrupt response after
   // a possibly committed POST is a communication error, not a typed denial.
   if (result.ok) {
-    if (result.slotId !== undefined && typeof result.slotId !== "string") {
+    if (result.slotId !== undefined && (typeof result.slotId !== "string" || !result.slotId)) {
       throw new TypeError("Invalid slot reservation response: slotId");
     }
     for (const key of ["slotCount", "groupSize"] as const) {
@@ -68,6 +68,13 @@ function parseResult(value: unknown): SlotReservationResult {
           (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0)) {
         throw new TypeError(`Invalid slot reservation response: ${key}`);
       }
+    }
+    // CURRENT slotMutationOk and MIG-0657 okOutcome emit the same size
+    // in both fields, including historical oversized groups and idempotent
+    // reserve success. Do not compare with the requested reservation count.
+    if (result.slotCount !== undefined && result.groupSize !== undefined &&
+        result.slotCount !== result.groupSize) {
+      throw new TypeError("Invalid slot reservation response: inconsistent group size");
     }
     if (result.pendingPublicReflection !== undefined &&
         typeof result.pendingPublicReflection !== "boolean") {
@@ -83,10 +90,16 @@ function parseResult(value: unknown): SlotReservationResult {
   return value as SlotReservationResult;
 }
 
+type SlotReceiptTarget = {
+  operation: "reserve" | "release" | "extend" | "merge";
+  slotId: string;
+};
+
 async function post(
   path: string,
   body: Record<string, unknown> | undefined,
   fetcher: typeof fetch,
+  target: SlotReceiptTarget,
 ): Promise<SlotReservationResponse> {
   const response = await fetcher(path, {
     method: "POST",
@@ -103,6 +116,7 @@ async function post(
   // A custom fetch adapter can ignore redirect:error. Never treat a
   // redirected receipt (even a typed denial) as a response from this action.
   if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
+      response.type === "error" ||
       (response.status >= 300 && response.status < 400)) {
     throw new TypeError("Invalid slot reservation response: redirected");
   }
@@ -121,6 +135,14 @@ async function post(
   // Preserve legitimate 4xx/5xx guard and conflict receipts, including 409.
   if (response.ok !== result.ok) {
     throw new TypeError("Invalid slot reservation response: contradictory HTTP result");
+  }
+  // SA-065/066 return the anchor; SA-068 returns the gap; SA-067 returns
+  // the newly added neighbor (not the submitted edge). The port does not
+  // know that neighbor's identity yet, so only exclude the edge itself.
+  // Keep missing optional fields provisional until U04's schema adoption.
+  if (result.ok && result.slotId !== undefined &&
+      (target.operation === "extend" ? result.slotId === target.slotId : result.slotId !== target.slotId)) {
+    throw new TypeError("Invalid slot reservation response: slot identity mismatch");
   }
   return { status: response.status, result };
 }
@@ -164,7 +186,7 @@ export async function reserveSlot(
     display_name: input.display_name,
     consecutive_count: input.consecutive_count,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),
-  }, fetcher);
+  }, fetcher, { operation: "reserve", slotId });
 }
 
 export async function releaseSlot(
@@ -172,7 +194,7 @@ export async function releaseSlot(
   slotId: string,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
-  return post(`${slotPath(eventId, slotId)}/release`, undefined, fetcher);
+  return post(`${slotPath(eventId, slotId)}/release`, undefined, fetcher, { operation: "release", slotId });
 }
 
 export async function extendSlot(
@@ -184,7 +206,7 @@ export async function extendSlot(
   return post(`${slotPath(eventId, slotId)}/extend`, {
     direction: input.direction,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),
-  }, fetcher);
+  }, fetcher, { operation: "extend", slotId });
 }
 
 export async function mergeSlotGroup(
@@ -192,11 +214,12 @@ export async function mergeSlotGroup(
   input: MergeSlotGroupInput,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
+  const gapSlotId = exactSlotMutationId(input.gap_slot_id);
   return post(`/api/events/${encodeSlotMutationResourceSegment(eventId)}/slot-groups/merge`, {
-    gap_slot_id: exactSlotMutationId(input.gap_slot_id),
+    gap_slot_id: gapSlotId,
     display_name: input.display_name,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),
-  }, fetcher);
+  }, fetcher, { operation: "merge", slotId: gapSlotId });
 }
 
 /** U03p reservation-dialog selection; not an authority check or a mounted control.
