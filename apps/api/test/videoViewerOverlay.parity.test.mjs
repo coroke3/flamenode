@@ -74,6 +74,18 @@ if (runUnderRootTsx(import.meta.url)) {
   const { drizzle } = await import("drizzle-orm/sqlite-proxy");
   const { schema } = await import("@flamenode/db");
   const { app } = await import("../src/app.ts");
+  const { Hono } = await import("hono");
+  const { createVideoViewerOverlayRoutes } = await import("../src/routes/videos/viewerOverlay.ts");
+  // Isolate RH-031's D1 projection from the earlier Hono session guard. The
+  // authSession suite covers that guard; this app still executes the real Hono
+  // route and the real SQLite-backed first D1 JSON projection.
+  const viewerOverlayProjectionApp = new Hono();
+  viewerOverlayProjectionApp.route("/api/videos", createVideoViewerOverlayRoutes({
+    session: async (c, next) => {
+      c.set("user", { id: "u_alice", role: "user", is_banned: 0 });
+      await next();
+    },
+  }));
   const { GET: currentViewerOverlayGet } = await import("../../../app/api/videos/[id]/viewer-overlay/route.ts");
   const { VideoViewerOverlayResponseSchema } = await import("@flamenode/contracts");
   const { resetOperationModeCachesForTests } = await import("../src/routes/live/operationMode.ts");
@@ -1500,7 +1512,7 @@ if (runUnderRootTsx(import.meta.url)) {
     };
 
     d1.stats.statements = 0;
-    const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+    const response = await viewerOverlayProjectionApp.request("/api/videos/vid-pub/viewer-overlay", {
       headers: { cookie: "authjs.session-token=tok-alice" },
     }, env);
     assert.equal(checkedRealD1Row, true, "must execute real SQLite/Hono route");
@@ -1668,7 +1680,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(rawJson.includes(malformedId), false);
       });
       d1.stats.statements = 0;
-      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+      const response = await viewerOverlayProjectionApp.request("/api/videos/vid-pub/viewer-overlay", {
         headers: { cookie: "authjs.session-token=tok-alice" },
       }, env);
       inspected();
