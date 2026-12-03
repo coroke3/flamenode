@@ -155,3 +155,51 @@ test("SA-082..084 notification links: rejects oversized xids before JSON and D1 
     sqlite.close();
   }
 });
+
+test("SA-082..084 notification links: scoped own-data receipts preserve recipient order and all legitimate links", async () => {
+  const link=(x,auth)=>({x_user_id:x,auth_user_id:auth});
+  const select=async(rows,ids=["ALICE","bob"])=>{
+    let reads=0;
+    const chain={from:()=>chain,innerJoin:()=>chain,where:async()=>{reads++;return rows;}};
+    const db={select:()=>chain};
+    try{return await loadNotifiableRecipientLinks(db,ids);}
+    finally{assert.equal(reads,ids.length?1:0);}
+  };
+  const valid=[link("alice","one"),link("ALICE","two"),link("bob","one")];
+  assert.deepEqual(await select(valid),valid);
+  assert.deepEqual(await select([]),[]);
+  assert.deepEqual(await select([link("É","one")],["É"]),[link("É","one")]);
+  // Preserve the current downstream dedupe semantics instead of imposing a
+  // new per-X fanout cap or deduplicating raw recipient identities here.
+  assert.deepEqual(await select([valid[0],valid[0]]),[valid[0],valid[0]]);
+  const many=Array.from({length:201},(_,i)=>link("alice","user_"+i));
+  assert.deepEqual(await select(many),many);
+  let touched=0;
+  const getter={auth_user_id:"one",get x_user_id(){touched++;return "alice";}};
+  const indexGetter=[];
+  Object.defineProperty(indexGetter,"0",{get(){touched++;return valid[0];}});
+  const inherited=new Array(1);
+  Object.setPrototypeOf(inherited,Object.assign(Object.create(Array.prototype),{0:valid[0]}));
+  const sparse=[valid[0],,valid[1]];
+  for(const rows of [
+    null,{},[null],[[]],[{}],[link("carol","three")],
+    [link(" alice","one")],[link("@alice","one")],[link("é","one")],
+    [link("alice",null)],[link("alice",42)],[{x_user_id:"alice"}],
+    [Object.create(valid[0])],[getter],indexGetter,inherited,sparse,
+    [new Proxy(valid[0],{getOwnPropertyDescriptor(){throw Error("PRIVATE_RECEIPT");}})],
+  ]) {
+    await assert.rejects(select(rows),{message:"notification_recipient_invalid_receipt"});
+  }
+  assert.equal(touched,0);
+  const own=[{...valid[0],get unrelated(){touched++;throw Error("private");}}];
+  own[Symbol.iterator]=function*(){touched++;yield link("foreign","private");};
+  assert.deepEqual(await select(own),[valid[0]]);
+  assert.equal(touched,0);
+  const ids=["alice"];
+  let resolve;
+  const chain={from:()=>chain,innerJoin:()=>chain,where:()=>new Promise(r=>resolve=r)};
+  const pending=loadNotifiableRecipientLinks({select:()=>chain},ids);
+  ids[0]="foreign";
+  resolve([link("foreign","private")]);
+  await assert.rejects(pending,{message:"notification_recipient_invalid_receipt"});
+});

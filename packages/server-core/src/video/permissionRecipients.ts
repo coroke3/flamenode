@@ -24,8 +24,13 @@ export async function loadNotifiableRecipientLinks(
   if (xids.length > MAX_COLLABORATOR_PERMISSION_BATCH) {
     throw new Error("notification_recipient_batch_limit_exceeded");
   }
-  const payload = JSON.stringify(Array.from(new Set(xids)));
-  return db
+  // Snapshot the same requested identities used by SQL before awaiting D1.
+  // SQLite lower() folds ASCII only; do not trim or strip @ from a receipt.
+  const requested = Array.from(new Set(xids));
+  const sqliteLower = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
+  const selected = new Set(requested.map(sqliteLower));
+  const payload = JSON.stringify(requested);
+  const rows = await db
     .select({
       x_user_id: xUserAccountLinks.x_user_id,
       auth_user_id: xUserAccountLinks.auth_user_id,
@@ -42,4 +47,27 @@ export async function loadNotifiableRecipientLinks(
         eq(users.is_notification_enabled, 1),
       )!,
     );
+
+  // Reject a broken projection before an unrelated identity can become a
+  // notification envelope. Capture only the selected own scalar fields.
+  // Multiple linked accounts per X ID and legitimate empty results remain
+  // supported; do not silently truncate recipient fanout.
+  try {
+    if (!Array.isArray(rows)) throw new Error();
+    const length = Object.getOwnPropertyDescriptor(rows, "length")?.value;
+    if (!Number.isSafeInteger(length) || length < 0 || length > 0xffffffff) throw new Error();
+    const result: Array<{ x_user_id: string; auth_user_id: string }> = [];
+    for (let index = 0; index < length; index++) {
+      const row = Object.getOwnPropertyDescriptor(rows, String(index))?.value;
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error();
+      const xUserId = Object.getOwnPropertyDescriptor(row, "x_user_id")?.value;
+      const authUserId = Object.getOwnPropertyDescriptor(row, "auth_user_id")?.value;
+      if (typeof xUserId !== "string" || typeof authUserId !== "string" ||
+          !selected.has(sqliteLower(xUserId))) throw new Error();
+      result.push({ x_user_id: xUserId, auth_user_id: authUserId });
+    }
+    return result;
+  } catch {
+    throw new Error("notification_recipient_invalid_receipt");
+  }
 }

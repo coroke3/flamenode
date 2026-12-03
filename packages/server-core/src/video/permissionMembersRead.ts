@@ -42,6 +42,14 @@ export async function loadPermissionMembersRead(
   // case-folded selection. LIMIT 0 avoids profile evaluation on overflow.
   const grantProfileLimit = grantXids?.length ? grantXids.length + 1 : 0;
   const grantXidsPayload = JSON.stringify(grantXids ?? []);
+  // The staged fused path must only accept identities selected by its
+  // actual SQL predicates. SQLite's built-in lower() folds ASCII, not JS
+  // Unicode case mappings, trimming or leading @ removal. Capture the sets
+  // before the provider await; do not widen a malformed receipt by applying
+  // normalizeXId(), which is intentionally used later by the planner.
+  const sqliteLower = (value: string) => value.replace(/[A-Z]/g, char => char.toLowerCase());
+  const selectedXids = grantXids === undefined ? null : new Set(xids.map(sqliteLower));
+  const selectedGrantXids = grantXids === undefined ? null : new Set(grantXids.map(sqliteLower));
   // Tagged UNION reuses id/name for profile ID/status, not member snapshots.
   const profileProjection = grantProfileLimit === 0 ? sql`` : sql`
     UNION ALL
@@ -105,6 +113,7 @@ export async function loadPermissionMembersRead(
     } else if (receipt.row_kind === 2 && receipt.hidden_count === null) {
       if (grantProfiles.length >= grantProfileLimit ||
           typeof receipt.id !== "string" || profileIds.has(receipt.id) ||
+          !selectedGrantXids?.has(sqliteLower(receipt.id)) ||
           (receipt.name !== null && typeof receipt.name !== "string")) {
         throw new Error("permission_members_read_invalid_receipt");
       }
@@ -116,6 +125,7 @@ export async function loadPermissionMembersRead(
       // scalar schema before any permission plan can consume their before-image.
       if (typeof row.id !== "string" || row.video_id !== videoId ||
           typeof row.x_user_id !== "string" || selectedIds.has(row.id) ||
+          (selectedXids !== null && !selectedXids.has(sqliteLower(row.x_user_id))) ||
           typeof row.name !== "string" ||
           [row.role, row.comment, row.edit_granted_by_auth_user_id].some(
             (value) => value !== null && typeof value !== "string",
