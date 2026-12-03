@@ -3980,3 +3980,86 @@ test("MIG-0610: reconciled calibration fit preserves scoped campaign eligibility
   assert.match(renderMarkdown(historical), /Local D1 simulator fit: NOT_VERIFIED/);
   assert.doesNotMatch(renderMarkdown(historical), /ms CPU per trivial/);
 });
+
+test("MIG-0610: consolidated renderer separates reconciled calibration from physical fit and contradicted baseline", () => {
+  const ids=["score-recalc","cache-cleanup"];
+  const rowLine=(r,id)=>renderMarkdown(r).split("\n").find(line=>line.startsWith("| `"+id+"` | "+r.jobs.find(x=>x.id===id).worker+" |"));
+  const scope=new Set(campaignFixture(ids).jobs.map(r=>r.worker));
+  const pair=(worker,one,many)=>[{worker,route:"d1-trivial-reads",n:1,p50:one,max:one},
+    {worker,route:"d1-trivial-reads",n:17,p50:many,max:many}];
+  const valid=[...scope].flatMap(w=>pair(w,2,18));
+  assert.deepEqual(d1SimulatorCost(valid,scope),{perStatementMs:1,requestOverheadMs:1});
+  assert.equal(d1SimulatorCost(valid.slice(0,2),scope),null);
+  assert.equal(d1SimulatorCost([...valid,valid[0]]),null);
+  assert.equal(d1SimulatorCost([...valid,...pair("fast",2,18)],scope),null);
+  for(const field of ["p50","max","n","route","worker"])for(const value of [null,undefined,-1,"bad",Infinity]){
+    assert.equal(d1SimulatorCost([{...valid[0],[field]:value},...valid.slice(1)]),null);
+  }
+  for(const [one,many] of [[2,1],[1,18],[0,0],[2,34],[2,18]]){
+    const report=campaignFixture(ids);
+    const worker=report.jobs[0].worker;
+    for(const [n,cpu] of [[1,one],[17,many]]){
+      const captured=captureBackgroundCalibration(worker,n,Array.from({length:30},()=>({
+        status:200,responseText:"ok",bytes:2,cpuMs:cpu,resolutionMs:0.1
+      })),10);
+      report.calibration=report.calibration.map(r=>r.worker===worker&&r.n===n?captured.summary:r);
+      report.calibrationReceipts=report.calibrationReceipts.map(r=>r.worker===worker&&r.n===n?captured.receipt:r);
+    }
+    const physical=one<=many&&(many-one)/16<=one;
+    // Raw observations may reconcile even when a physical fit is impossible.
+    // Do not change CPU receipt completeness or subtract calibration.
+    assert.equal(backgroundCampaignReceipt(report),"PARTIAL");
+    assert.equal(emitBackgroundMarkdown(report,()=>{}),0);
+    assert.equal(renderMarkdown(report).includes("ms CPU per trivial"),physical);
+    assert.equal(renderMarkdown(report).includes("Local D1 simulator fit: NOT_VERIFIED"),!physical);
+    assert.ok(rowLine(report,ids[0]).includes("**PASS**"));
+    assert.equal(renderMarkdown(report).includes("not a CPU acceptance result or a value to subtract"),physical);
+  }
+  for(const [field,value] of [["cpuMs",0.2],["resolutionMs",1]]){
+    const report=campaignFixture(ids);
+    const row=report.jobs[0];
+    report.baselineReceipts.find(b=>b.worker===row.worker).samples[0][field]=value;
+    assert.equal(backgroundCampaignReceipt(report),"INVALID");
+    assert.equal(emitBackgroundMarkdown(report,()=>{}),2);
+    assert.ok(rowLine(report,row.id).includes("**INVALID**"));
+    assert.ok(rowLine(report,report.jobs[1].id).includes("**NOT_MEASURED**"));
+    assert.ok(!renderMarkdown(report).includes("ms CPU per trivial"));
+    assert.ok(rowLine(report,row.id).endsWith("| - |"));
+  }
+  const historical=campaignFixture(ids);
+  delete historical.campaign;
+  historical.calibration=valid;
+  assert.equal(emitBackgroundMarkdown(historical,()=>{}),0);
+  assert.match(renderMarkdown(historical),/not a CPU acceptance result or a value to subtract/);
+  historical.calibration=[...valid,valid[0]];
+  assert.match(renderMarkdown(historical),/Local D1 simulator fit: NOT_VERIFIED/);
+  const invalid=campaignFixture(ids);delete invalid.calibrationReceipts;
+  assert.equal(backgroundCampaignReceipt(invalid),"LEGACY");
+  assert.equal(emitBackgroundMarkdown(invalid,()=>{}),2);
+  assert.ok(!renderMarkdown(invalid).includes("**PASS**"));
+});
+
+test("MIG-0610: historical reports with present contradictory baseline cannot show a passing verdict or cap", () => {
+  const ids = ["score-recalc","cache-cleanup"];
+  for (const field of ["cpuMs","resolutionMs"]) {
+    for (const slow of [false,true]) {
+      const report = campaignFixture(ids);
+      delete report.campaign;
+      const row = report.jobs[0];
+      if (slow) {
+        row.summary.kinds.limit.max = 20;
+        row.summary.overallMax = 20;
+        row.summary.verdict = "FAIL";
+      }
+      const rowLine = () => renderMarkdown(report).split("\n").find(line =>
+        line.startsWith("| `"+row.id+"` | "+row.worker+" |"));
+      assert.ok(rowLine().includes(slow ? "**FAIL**" : "**PASS**"));
+      report.baselineReceipts.find(b => b.worker === row.worker).samples[0][field] =
+        field === "cpuMs" ? 0.2 : 1;
+      assert.equal(backgroundCampaignReceipt(report), "LEGACY");
+      assert.ok(rowLine().includes("**INVALID**"));
+      assert.ok(rowLine().endsWith("| - |"));
+      assert.equal(emitBackgroundMarkdown(report,()=>{}),0);
+    }
+  }
+});

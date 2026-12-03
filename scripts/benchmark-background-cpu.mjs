@@ -3095,6 +3095,12 @@ function backgroundBaselineByWorker(report, expectedWorkers) {
   return byWorker;
 }
 
+function backgroundRowMatchesBaseline(row, baseline) {
+  const reference = baseline?.get(row.worker);
+  return reference !== undefined && row.noiseMs === reference.noiseMs &&
+    row.summary.resolutionMs >= reference.resolutionMs;
+}
+
 const BACKGROUND_CALIBRATION_COUNTS = [1, 17];
 const BACKGROUND_CALIBRATION_SAMPLES = 30;
 
@@ -3176,9 +3182,7 @@ export function backgroundCampaignReceipt(report) {
   const baseline = backgroundBaselineByWorker(report, expectedWorkers);
   if (!baseline) return "INVALID";
   for (const row of [...report.jobs, ...report.triggers]) {
-    const reference = baseline.get(row.worker);
-    if (row.noiseMs !== reference.noiseMs ||
-        row.summary.resolutionMs < reference.resolutionMs) return "INVALID";
+    if (!backgroundRowMatchesBaseline(row, baseline)) return "INVALID";
   }
   if (report.calibrationReceipts !== undefined &&
       !validBackgroundCalibrationReceipts(report, expectedWorkers)) return "INVALID";
@@ -3209,6 +3213,8 @@ export function renderMarkdown(report) {
   const sim = (calibrationVerified || !scoped) && Array.isArray(report.calibration)
     && report.calibration.every(row => row && typeof row === "object")
     ? d1SimulatorCost(report.calibration, rows.length ? new Set(rows.map(r => r.worker)) : undefined) : null;
+  const baseline = report.baselineReceipts === undefined ? undefined :
+    backgroundBaselineByWorker(report, new Set(rows.map(row => row.worker)));
   const lines = [];
   lines.push(heading, "");
   if (scoped && !eligible) lines.push(
@@ -3238,7 +3244,10 @@ export function renderMarkdown(report) {
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |");
   for (const r of rows) {
     const one = r.summary?.kinds?.normal?.max, overall = r.summary?.overallMax;
-    const rowVerdict = backgroundReportRowVerdict(r, report);
+    const localVerdict = backgroundReportRowVerdict(r, report);
+    const rowVerdict = baseline !== undefined &&
+      !["INVALID", "NOT_MEASURED"].includes(localVerdict) &&
+      !backgroundRowMatchesBaseline(r, baseline) ? "INVALID" : localVerdict;
     // Even a locally consistent row cannot claim PASS when the scoped
     // campaign's baseline, inventory, golden result or other evidence is
     // incomplete. Preserve adverse diagnostics but withhold recommendations.
