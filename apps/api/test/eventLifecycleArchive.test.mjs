@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import {
@@ -153,3 +154,57 @@ test("MIG-0652 U04 SA-024 T08: legacy EXISTING IDs are not restricted by create/
   // encoded-path end-to-end test before migration parity can be signed off.
 });
 
+
+
+test("MIG-0652 U04 SA-024 T09: encoded legacy event IDs remain one route segment and decode once", async () => {
+  const app = new Hono();
+  let reads = 0;
+  const db = {
+    select() {
+      reads += 1;
+      const query = {
+        from() { return query; },
+        where() { return query; },
+        limit: async () => [],
+      };
+      return query;
+    },
+  };
+  // Test-only parent context: the real route remains unregistered. The
+  // parent has already performed the CostGuard read, so this wrapper skips
+  // that unrelated D1 dependency and exposes only the candidate's route
+  // parameter/body identity check.
+  app.use("*", async (c, next) => {
+    c.set("user", { id: "admin", role: "admin" });
+    c.set("db", db);
+    c.set("costGuardEvaluated", true);
+    await next();
+  });
+  app.route("/api/admin/events", eventLifecycleRoutes);
+
+  for (const id of [
+    "a/b",
+    "literal%2Fid",
+    "an event with spaces",
+    "旧イベント_2020",
+    "legacy.event.2019",
+  ]) {
+    const beforeReads = reads;
+    const response = await app.request(
+      `https://example.org/api/admin/events/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event_id: id, confirm: id }),
+      },
+    );
+    // A decoded-once matching path reaches the no-row D1 result. A route
+    // miss or a different/double-decoded ID returns a different response.
+    assert.equal(response.status, 404, id);
+    assert.deepEqual(await response.json(), {
+      ok: false,
+      message: "イベントが見つかりません。",
+    }, id);
+    assert.equal(reads, beforeReads + 1, id);
+  }
+});
