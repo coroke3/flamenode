@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import * as schema from "@flamenode/db/schema";
 
-import { loadVideoRebuildEventIds } from "../src/video/rebuildEventIds.ts";
+import { loadVideoRebuildEventIds, loadVideoRebuildEventSnapshot } from "../src/video/rebuildEventIds.ts";
 import { MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS } from "../src/staticRebuild/hooks.ts";
 
 function makeDb(eventIds, fail = false) {
@@ -138,4 +138,19 @@ test("rebuild events: SQLite D1 read is video-scoped and detects nine distinct t
   } finally {
     sqlite.close();
   }
+});
+
+test("permission rebuild event snapshot retains raw IDs with one bounded read", async () => {
+  for (const ids of [[], ["linked", "primary", ""], Array.from({ length: 8 }, (_, i) => "e" + i), ["", ...Array.from({ length: 8 }, (_, i) => "e" + i)]]) {
+    const { db, limits } = makeDb(ids);
+    const result = await loadVideoRebuildEventSnapshot(db, "v", null);
+    assert.deepEqual(result, { ok: true, eventIds: ids.filter(Boolean), linkedEventIds: ids });
+    assert.deepEqual(limits, [9]);
+  }
+  for (const ids of [["duplicate", "duplicate"], [null], [123]]) {
+    await assert.rejects(loadVideoRebuildEventSnapshot(makeDb(ids).db, "v", null),
+      /video_permission_event_receipt_invalid/);
+  }
+  assert.deepEqual(await loadVideoRebuildEventSnapshot(makeDb(Array.from({ length: 9 }, (_, i) => "e" + i)).db, "v", null),
+    { ok: false, message: "関連イベント数が処理上限を超えています。" });
 });

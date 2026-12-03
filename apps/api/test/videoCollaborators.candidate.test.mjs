@@ -628,3 +628,46 @@ test("SA-084 late video witness change refuses the entire permission/audit/outbo
     } finally { s.sqlite.close(); }
   }
 });
+
+test("SA-084 linked-event CAS rolls back permission, audit, outbox and queue on fanout drift", async () => {
+  for (const kind of ["add", "remove", "replace", "other-video", "unchanged"]) {
+    let injected = 0;
+    const s = integration({ queueEnabled: true, beforeBatch(sqlite) {
+      injected++;
+      if (kind === "add") sqlite.prepare("INSERT INTO video_events VALUES (?,?)").run("v_pub", "ev2");
+      if (kind === "remove" || kind === "replace") {
+        sqlite.prepare("DELETE FROM video_events WHERE video_id='v_pub' AND event_id='ev2'").run();
+      }
+      if (kind === "replace") sqlite.prepare("INSERT INTO video_events VALUES (?,?)").run("v_pub", "ev1");
+      if (kind === "other-video") sqlite.prepare("INSERT INTO video_events VALUES (?,?)").run("v_priv", "ev2");
+    } });
+    try {
+      if (kind === "remove" || kind === "replace" || kind === "unchanged") {
+        s.sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES (?,?)").run("v_pub", "ev2");
+      }
+      const res = await s.send("POST", "/api/videos/v_pub/collaborators/batch", {
+        video_id: "v_pub", edit_privilege_mode: "admin", notify: true,
+        intents: [{ x_user_id: "x_other", display_name: "Other", intent: "on" }],
+      });
+      assert.equal(injected, 1, kind);
+      assert.equal(s.d1.stats.batches, 1, kind);
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      const conflict = ["add", "remove", "replace"].includes(kind);
+      assert.equal(res.status, conflict ? 500 : 200, kind + " " + await res.clone().text());
+      assert.equal((await res.json()).ok, !conflict);
+      if (conflict) {
+        for (const table of ["video_members","audit_logs","static_rebuild_queue","notification_outbox"]) {
+          assert.equal(s.count(table), 0, table + " must roll back: " + kind);
+        }
+        assert.equal(s.wakeLoads(), 0);
+      } else {
+        assert.equal(s.count("video_members"), 1);
+        assert.equal(s.count("audit_logs"), 1);
+        assert.equal(s.count("notification_outbox"), 1);
+        const targetIds = s.sqlite.prepare("SELECT target_id FROM static_rebuild_queue WHERE target_type='event_release' ORDER BY target_id").all().map(r=>r.target_id);
+        assert.deepEqual(targetIds, kind === "unchanged" ? ["ev1","ev2"] : ["ev1"]);
+      }
+      assert.equal(s.queueMessages.length, 0);
+    } finally { s.sqlite.close(); }
+  }
+});

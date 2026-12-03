@@ -38,6 +38,7 @@ function world() {
     id TEXT PRIMARY KEY, creator_x_user_id TEXT, primary_event_id TEXT,
     visibility_status TEXT, submitted_by_user_id TEXT, title TEXT
   )`);
+  sqlite.exec("CREATE TABLE video_events (video_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(video_id,event_id))");
   const add = (row) => sqlite.prepare(
     "INSERT INTO video_members (" + COLS.join(", ") + ") VALUES (" +
       COLS.map(() => "?").join(", ") + ")",
@@ -364,4 +365,46 @@ test("MIG-0650 SA-082..084: bounded permission CAS still detects every excess or
       assert.doesNotThrow(() => w.execGuard(guard), "restored matching set");
     } finally { w.sqlite.close(); }
   }
+});
+
+test("SA-082..084 public fanout CAS witnesses exact raw event set and preserves legacy SQL", () => {
+  const w = world();
+  try {
+    const row = member("m1", "v1", "alice");
+    w.add(row);
+    const video = { id: "v1", creator_x_user_id: "owner", primary_event_id: "primary",
+      visibility_status: "public", submitted_by_user_id: "u", title: "Title" };
+    w.sqlite.prepare("INSERT INTO videos VALUES (?,?,?,?,?,?)")
+      .run(...Object.values(video));
+    const insert = w.sqlite.prepare("INSERT INTO video_events VALUES (?,?)");
+    const del = w.sqlite.prepare("DELETE FROM video_events WHERE video_id=? AND event_id=?");
+    const legacy = buildPermissionSetGuardSql("v1", ["alice"], [row], [], video);
+    for (const ids of [[], ["e"], ["e", "primary", ""], Array.from({length:8}, (_,i)=>"e"+i),
+      ["", ...Array.from({length:8}, (_,i)=>"e"+i)]]) {
+      w.sqlite.prepare("DELETE FROM video_events").run();
+      for (const id of ids) insert.run("v1", id);
+      const guard = buildPermissionSetGuardSql("v1", ["alice"], [row], [], video, [...ids].reverse());
+      assert.equal(dialect.sqlToQuery(guard).params.length, dialect.sqlToQuery(legacy).params.length + 5);
+      assert.doesNotThrow(() => w.execGuard(guard));
+      insert.run("other", "e-other");
+      assert.doesNotThrow(() => w.execGuard(guard));
+      insert.run("v1", "phantom");
+      assert.throws(() => w.execGuard(guard), /malformed JSON/i);
+      assert.doesNotThrow(() => w.execGuard(legacy), "legacy CURRENT caller unchanged");
+      del.run("v1", "phantom");
+      if (ids.length) {
+        del.run("v1", ids[0]);
+        assert.throws(() => w.execGuard(guard), /malformed JSON/i);
+        insert.run("v1", "replacement");
+        assert.throws(() => w.execGuard(guard), /malformed JSON/i);
+        del.run("v1", "replacement");
+        insert.run("v1", ids[0]);
+      }
+      assert.doesNotThrow(() => w.execGuard(guard));
+    }
+    for (const invalid of [["e","e"], [null], Array.from({length:10}, (_,i)=>"x"+i)]) {
+      assert.throws(() => buildPermissionSetGuardSql("v1", ["alice"], [row], [], video, invalid),
+        /video_permission_event_receipt_invalid/);
+    }
+  } finally { w.sqlite.close(); }
 });

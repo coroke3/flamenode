@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { videoMembers, videos, xUsers } from "@flamenode/db/schema";
+import { MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS } from "../staticRebuild/hooks.ts";
 import {
   compareSqliteBinaryText,
   toVideoMemberSnapshotRow,
@@ -25,11 +26,12 @@ export function buildPermissionSetGuardSql(
   expectedRows: readonly VideoMemberRow[],
   grantXids: readonly string[] = [],
   expectedVideo?: PermissionVideoWitness,
+  expectedLinkedEventIds?: readonly string[],
 ) {
   if (expectedVideo && expectedVideo.id !== videoId) throw new Error("permission_mutation_target_mismatch");
   // The Hono candidate rechecks the video before-image used for authorization,
   // notification and rebuild decisions. This is NOT a full actor-auth CAS:
-  // link/staff/role/admission freshness and secondary event links are separate.
+  // link/staff/role/admission freshness remains separate.
   const targetGuard = expectedVideo === undefined ? sql`1 = 1` : sql`
       EXISTS (
         SELECT 1 FROM videos
@@ -41,6 +43,31 @@ export function buildPermissionSetGuardSql(
           AND title IS ${expectedVideo.title}
       )
     `;
+  // Public rebuild fanout depends on the exact raw video_events set, not
+  // just videos.primary_event_id. One surplus row disproves cardinality;
+  // indexed membership witnesses reject equal-count replacements. Keep
+  // the CURRENT caller's SQL and binds unchanged when no receipt is supplied.
+  let eventGuard = sql``;
+  if (expectedLinkedEventIds !== undefined) {
+    if (!expectedVideo || !Array.isArray(expectedLinkedEventIds) ||
+        expectedLinkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS + 1 ||
+        expectedLinkedEventIds.some(id => typeof id !== "string") ||
+        new Set(expectedLinkedEventIds).size !== expectedLinkedEventIds.length) {
+      throw new Error("video_permission_event_receipt_invalid");
+    }
+    eventGuard = sql`
+      AND (SELECT COUNT(*) FROM (
+        SELECT 1 FROM video_events WHERE video_id = ${videoId}
+        LIMIT ${expectedLinkedEventIds.length + 1}
+      )) = ${expectedLinkedEventIds.length}
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(${JSON.stringify(expectedLinkedEventIds)}) AS e
+        WHERE NOT EXISTS (
+          SELECT 1 FROM video_events
+          WHERE video_id = ${videoId} AND event_id = e.value COLLATE BINARY
+        )
+      )`;
+  }
   const xidsPayload = JSON.stringify([...xids].sort());
   const grantApprovalGuard = grantXids.length === 0
     ? sql`1 = 1`
@@ -81,7 +108,7 @@ export function buildPermissionSetGuardSql(
         )
       ) = json(${expectedPayload})
       AND ${grantApprovalGuard}
-      AND ${targetGuard}
+      AND ${targetGuard}${eventGuard}
       THEN 1
       ELSE json_extract('video-permission-set-conflict', '$')
     END

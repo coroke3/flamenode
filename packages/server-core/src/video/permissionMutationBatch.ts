@@ -34,6 +34,7 @@ export function buildPermissionMutationBatch(
     existingRows: readonly VideoMemberRow[];
     currentHiddenEditorCount: number;
     expectedVideo?: PermissionVideoWitness;
+    expectedLinkedEventIds?: readonly string[];
     plan: ReturnType<typeof planVideoPermissionChanges>;
   },
 ): {
@@ -77,7 +78,7 @@ export function buildPermissionMutationBatch(
   }
   const statements: BatchItem<"sqlite">[] = [];
   const expectedChanges: Array<number | null> = [];
-  statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows, grantXids, input.expectedVideo)));
+  statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows, grantXids, input.expectedVideo, input.expectedLinkedEventIds)));
   expectedChanges.push(null);
   if (plan.insertHiddenRows.length > 0 || plan.deleteHiddenIds.length > 0) {
     statements.push(db.run(buildHiddenEditorCountGuardSql(videoId, currentHiddenEditorCount)));

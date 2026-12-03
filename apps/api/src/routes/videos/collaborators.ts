@@ -36,7 +36,7 @@ import { permissionRebuildTargets } from "@flamenode/server-core/video/permissio
 import { loadNotifiableRecipientLinks } from "@flamenode/server-core/video/permissionRecipients";
 import { resolvePermissionSubjectXUserId } from "@flamenode/server-core/video/permissionSubject";
 import { buildPermissionGrantDm } from "@flamenode/server-core/video/permissionGrantDm";
-import { loadVideoRebuildEventIds } from "@flamenode/server-core/video/rebuildEventIds";
+import { loadVideoRebuildEventSnapshot } from "@flamenode/server-core/video/rebuildEventIds";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import type { AppEnv } from "../../env.ts";
 import { sessionMiddleware } from "../../auth/session.ts";
@@ -211,12 +211,8 @@ async function executePermissionWrite(
     }
 
     const { xids, grantXids, existingRows, currentHiddenEditorCount, plan } = preparation;
-    const mutation = buildPermissionMutationBatch(db, {
-      videoId: video.id, xids, grantXids, existingRows, currentHiddenEditorCount, plan,
-      expectedVideo: video,
-    });
-    const statements = [...mutation.statements];
-    const expected: Array<number | null> = [...mutation.expectedChanges];
+    const notificationStatements: ReturnType<typeof buildPermissionMutationBatch>["statements"] = [];
+    const notificationExpected: Array<number | null> = [];
     const audits = buildPermissionWriteAudits({
       videoId: video.id,
       actorUserId: actor.id,
@@ -244,15 +240,26 @@ async function executePermissionWrite(
           validateNotificationPayload,
         );
         if (part.statement) {
-          statements.push(db.run(part.statement));
-          expected.push(...part.expectedChanges);
+          notificationStatements.push(db.run(part.statement));
+          notificationExpected.push(...part.expectedChanges);
           notificationWakeSource = "manage";
         }
       }
     }
 
-    const events = await loadVideoRebuildEventIds(db, video.id, video.primary_event_id);
+    const events = await loadVideoRebuildEventSnapshot(db, video.id, video.primary_event_id);
     if (!events.ok) return failure(c, 400, events.message);
+    // This is still the same first permission CAS statement. The video
+    // witness protects primary_event_id; public fanout also needs the raw
+    // linked-event witness before any permission/audit/outbox/queue DML.
+    const mutation = buildPermissionMutationBatch(db, {
+      videoId: video.id, xids, grantXids, existingRows, currentHiddenEditorCount, plan,
+      expectedVideo: video,
+      expectedLinkedEventIds: video.visibility_status === "public"
+        ? events.linkedEventIds : undefined,
+    });
+    const statements = [...mutation.statements, ...notificationStatements];
+    const expected = [...mutation.expectedChanges, ...notificationExpected];
     const queue = await buildStaticRebuildQueueBatch(db, permissionRebuildTargets({
       hasNewXUsers: plan.newXUsers.length > 0,
       visibilityStatus: video.visibility_status,
