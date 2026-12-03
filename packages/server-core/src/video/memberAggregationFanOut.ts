@@ -15,6 +15,12 @@ export function extractPreviousPublicMemberXUserIdsFromMembersPlan(
   const snapshot = parseVideoMemberSetSnapshot(
     audit?.before as Record<string, unknown> | null | undefined,
   );
+  return previousPublicMemberIds(snapshot);
+}
+
+function previousPublicMemberIds(
+  snapshot: ReturnType<typeof parseVideoMemberSetSnapshot>,
+): string[] {
   if (!snapshot) return [];
   return [
     ...new Set(
@@ -32,21 +38,26 @@ export function extractPreviousPublicMemberXUserIdsFromMembersPlan(
  * set. Only intentionally omitted legacy pure-test snapshots may use that
  * compatibility fallback.
  */
-function malformedExplicitFanoutSnapshot(snapshot: unknown): boolean {
+function parseExplicitFanoutSnapshot(snapshot: unknown): NonNullable<ReturnType<typeof parseVideoMemberSetSnapshot>> {
   const parsed = parseVideoMemberSetSnapshot(
     snapshot as Record<string, unknown> | null | undefined,
   );
   if (!parsed || !snapshot || typeof snapshot !== "object" ||
-      !("rows" in snapshot) || !Array.isArray(snapshot.rows)) return true;
+      !("rows" in snapshot) || !Array.isArray(snapshot.rows)) {
+    throw new RangeError("video_member_fanout_invalid_audit_snapshot");
+  }
   // parseVideoMemberSetSnapshot normalizes invalid optional x_user_id to null.
   // Do not lose a creator invalidation because an audited ID has the wrong type.
-  return Array.from(snapshot.rows).some(row => {
+  if (Array.from(snapshot.rows).some(row => {
     if (!row || typeof row !== "object" || Array.isArray(row)) return true;
     const raw = row as Record<string, unknown>;
     return !("x_user_id" in raw) ||
       (raw.x_user_id !== null && typeof raw.x_user_id !== "string") ||
       raw.video_id !== parsed.id || raw.is_public_member !== 1;
-  });
+  })) {
+    throw new RangeError("video_member_fanout_invalid_audit_snapshot");
+  }
+  return parsed;
 }
 
 export function collectMemberAggregationAffectedXUserIds(args: {
@@ -130,35 +141,29 @@ export function deriveAdminVideoMemberSaveEffects(input: {
   // Real CURRENT member-set writes always include complete before/after
   // snapshots. Explicitly malformed evidence must never be interpreted as an
   // absent snapshot, especially when aliases change canonical X IDs.
-  if (input.isPublicVideo && memberAudit &&
-      (memberSetAudits.length !== 1 ||
-       (memberAudit.before !== undefined &&
-        malformedExplicitFanoutSnapshot(memberAudit.before)) ||
-       (memberAudit.after !== undefined &&
-        malformedExplicitFanoutSnapshot(memberAudit.after)) ||
-       // Both snapshots may be individually well formed but refer to
-       // different videos. The old member set would then invalidate the wrong
-       // creator pages, so reject before computing any Queue fanout.
-       (memberAudit.before !== undefined && memberAudit.after !== undefined &&
-        (memberAudit.before as { id: string }).id !==
-          (memberAudit.after as { id: string }).id))) {
-    throw new RangeError("video_member_fanout_invalid_audit_snapshot");
+  let affectedCreatorIds = new Set<string>();
+  if (input.isPublicVideo && memberAudit) {
+    if (memberSetAudits.length !== 1) {
+      throw new RangeError("video_member_fanout_invalid_audit_snapshot");
+    }
+    // Reuse the validated, canonically sorted receipts. The previous path
+    // parsed and sorted each explicit snapshot twice per public member save.
+    const beforeSnapshot = memberAudit.before === undefined
+      ? null : parseExplicitFanoutSnapshot(memberAudit.before);
+    const afterSnapshot = memberAudit.after === undefined
+      ? null : parseExplicitFanoutSnapshot(memberAudit.after);
+    if (beforeSnapshot && afterSnapshot && beforeSnapshot.id !== afterSnapshot.id) {
+      throw new RangeError("video_member_fanout_invalid_audit_snapshot");
+    }
+    affectedCreatorIds = collectMemberAggregationAffectedXUserIds({
+      previousCreatorXUserId: input.creatorXUserId,
+      nextCreatorXUserId: input.creatorXUserId,
+      previousMemberXUserIds: previousPublicMemberIds(beforeSnapshot),
+      nextMembers: afterSnapshot
+        ? afterSnapshot.rows.map(row => ({ x_user_id: row.x_user_id ?? "" }))
+        : input.members,
+    });
   }
-  const afterSnapshot = parseVideoMemberSetSnapshot(
-    memberAudit?.after as Record<string, unknown> | null | undefined,
-  );
-  const effectiveNextMembers = afterSnapshot
-    ? afterSnapshot.rows.map(row => ({ x_user_id: row.x_user_id ?? "" }))
-    : input.members;
-  const affectedCreatorIds = input.isPublicVideo && hasMemberAudit
-    ? collectMemberAggregationAffectedXUserIds({
-        previousCreatorXUserId: input.creatorXUserId,
-        nextCreatorXUserId: input.creatorXUserId,
-        previousMemberXUserIds:
-          extractPreviousPublicMemberXUserIdsFromMembersPlan(input.membersPlan),
-        nextMembers: effectiveNextMembers,
-      })
-    : new Set<string>();
   return {
     nextCollaborationType,
     videoPublicContentChanged,

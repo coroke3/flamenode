@@ -692,6 +692,65 @@ test("MIG-0650 U03i forged or corrupted video facts fail closed before any write
   }
 });
 
+test("MIG-0650 U03i fixed D1 projection is copied before snapshot identity is granted", async () => {
+  const baseline = {
+    id: "v1", collaboration_type: "individual", visibility_status: "pending",
+    creator_x_user_id: null, youtube_video_id: null, primary_event_id: null,
+    updated_at: 12345, linked_event_ids_json: "[]", public_member_count: 0,
+  };
+  const host = createDefaultVideoAdminMembersPreflightHost();
+  let reads = 0, getters = 0, conversions = 0;
+  const select = receipt => host.loadAuthorizedVideo({ env: { DB: {
+    prepare(sql) {
+      assert.match(sql, /FROM "videos" WHERE "id" = \? LIMIT 1/);
+      return { bind(...params) {
+        assert.deepEqual(params, ["v1", "v1", "v1"]);
+        return { first: async () => { reads++; return receipt; } };
+      } };
+    },
+  } } }, "v1");
+  const mutable = { ...baseline, extra: "not a selected column" };
+  const captured = await select(mutable);
+  assert.notEqual(captured, mutable);
+  assert.deepEqual(captured, baseline);
+  assert.ok(Object.isFrozen(captured));
+  mutable.visibility_status = "private";
+  assert.equal(captured.visibility_status, "pending");
+  assert.deepEqual(await select(Object.assign(Object.create(null), baseline)), baseline);
+  assert.equal(await select(null), null);
+
+  const bad = [undefined, false, [], { ...baseline, linked_event_ids_json: {
+    toString() { conversions++; return "[]"; },
+  } }];
+  for (const column of Object.keys(baseline)) {
+    const missing = { ...baseline }; delete missing[column];
+    const inherited = Object.assign(Object.create({ [column]: baseline[column] }), missing);
+    const accessor = { ...missing };
+    Object.defineProperty(accessor, column, {
+      enumerable: true, get() { getters++; return baseline[column]; },
+    });
+    bad.push(missing, inherited, accessor, { ...baseline, [column]: true });
+  }
+  for (const receipt of bad) {
+    const before = reads;
+    await assert.rejects(() => select(receipt), /video_admin_member_invalid_target_receipt/);
+    assert.equal(reads, before + 1);
+  }
+  assert.equal(getters, 0);
+  assert.equal(conversions, 0);
+  // A custom preflight host must not cause JSON.parse to invoke an object
+  // conversion either. A real D1 JSON1 aggregate is already a string.
+  const f = fixture({ targetOverride: { ...baseline, linked_event_ids_json: {
+    toString() { conversions++; return "[]"; },
+  } } });
+  const response = await f.request(endpoint, valid());
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { ok: false, message: "作品の確認に失敗しました。" });
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.equal(conversions, 0);
+  assert.deepEqual(f.stats(), { invoked: 1, prematureDb: 0 });
+});
+
 test("MIG-0650 U03bs valid canonical primary event remains accepted at the preflight boundary", async () => {
   const f = fixture({ targetOverride: {
     id: "v1", collaboration_type: "collab", visibility_status: "public",

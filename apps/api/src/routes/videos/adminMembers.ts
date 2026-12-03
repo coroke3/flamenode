@@ -50,6 +50,31 @@ export type AdminVideoMemberTarget = {
   linked_event_ids_json: string;
 };
 
+/** Capture only the scalar columns of the authoritative D1 SELECT.
+ * Freezing a provider object alone retains inherited/accessor properties.
+ * Copy its own data values before granting the request a snapshot identity.
+ */
+function captureAdminVideoMemberTarget(value: unknown): AdminVideoMemberTarget | null {
+  if (value === null) return null;
+  const invalid = () => { throw new RangeError("video_admin_member_invalid_target_receipt"); };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid();
+  const columns = [
+    "id", "collaboration_type", "visibility_status", "creator_x_user_id",
+    "youtube_video_id", "primary_event_id", "updated_at",
+    "public_member_count", "linked_event_ids_json",
+  ] as const satisfies readonly (keyof AdminVideoMemberTarget)[];
+  const entries = columns.map(column => {
+    const field = Object.getOwnPropertyDescriptor(value, column);
+    if (!field || !Object.hasOwn(field, "value")) return invalid();
+    const scalar: unknown = field.value;
+    if (scalar !== null && typeof scalar !== "number" && typeof scalar !== "string") return invalid();
+    return [column, scalar] as const;
+  });
+  // The route below remains responsible for the exact enum, nullable-field,
+  // ID, count, timestamp and event-list validation of the captured values.
+  return Object.freeze(Object.fromEntries(entries)) as unknown as AdminVideoMemberTarget;
+}
+
 export type VideoAdminMembersPreflightHost = {
   writeGuard: MiddlewareHandler<AppEnv>;
   // A missing or stale video must not reach a future SA-085 mutation port.
@@ -140,17 +165,12 @@ export function createDefaultVideoAdminMembersPreflightHost(
         'LIMIT ' + (MAX_VIDEO_MEMBERS + 1) +
         ')) AS "public_member_count" ' +
         'FROM "videos" WHERE "id" = ? LIMIT 1',
-      ).bind(videoId, videoId, videoId).first<AdminVideoMemberTarget>();
-      if (target && guardedContexts.has(c)) {
-        // Reference identity alone does not guarantee the snapshot's values:
-        // a future host hook could mutate the SAME object after the SELECT
-        // and silently change the CAS/audit/Queue plan. Every field returned
-        // by this fixed D1 query is a scalar, so a shallow freeze is complete.
-        // A mutation attempt fails closed before the canonical planner runs.
-        Object.freeze(target);
-        authorizedTargets.set(c, { videoId, target });
+      ).bind(videoId, videoId, videoId).first<unknown>();
+      const captured = captureAdminVideoMemberTarget(target);
+      if (captured && guardedContexts.has(c)) {
+        authorizedTargets.set(c, { videoId, target: captured });
       }
-      return target;
+      return captured;
     },
     ...(options.enableCanonicalDryRun ? {
       previewCanonicalPlan: async (c: Ctx, input: {
@@ -415,6 +435,9 @@ export function createVideoAdminMembersPreflightRoutes(
     // truncate the canonical rebuild targets or enqueue an incomplete fanout.
     let linkedEventIds: unknown;
     try {
+      if (typeof target.linked_event_ids_json !== "string") {
+        return reject(c, 503, "作品の確認に失敗しました。");
+      }
       linkedEventIds = JSON.parse(target.linked_event_ids_json);
     } catch {
       return reject(c, 503, "作品の確認に失敗しました。");

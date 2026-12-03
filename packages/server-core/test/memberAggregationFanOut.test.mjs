@@ -242,3 +242,48 @@ test("SA-085 U03s: public member-set delta targets only removed/added X users", 
   const privateEffect = deriveAdminVideoMemberSaveEffects({ ...common, isPublicVideo: false });
   assert.deepEqual([...privateEffect.affectedCreatorIds], [], "private video cannot fan out public user pages");
 });
+
+test("SA-085: reused public audit receipts preserve sorted canonical fanout and legacy fallbacks", () => {
+  const before = { id: "video-1", rows: [
+    snapshotRow("z", " @Zed ", { order_index: 0 }),
+    snapshotRow("a", " @Alice ", { order_index: 0 }),
+    snapshotRow("last", "shared", { order_index: 1 }),
+  ] };
+  const after = { id: "video-1", rows: [
+    snapshotRow("z", " @Carol ", { order_index: 0 }),
+    snapshotRow("a", " @Bob ", { order_index: 0 }),
+    snapshotRow("last", "shared", { order_index: 1 }),
+  ] };
+  const input = {
+    previousCollaborationType: "collab",
+    members: [{ x_user_id: "alias_only" }],
+    isCollab: true,
+    isPublicVideo: true,
+    creatorXUserId: "owner",
+    membersPlan: {
+      statements: [{}],
+      audits: [{ table_name: "video_members_set", before, after }],
+    },
+  };
+  const originalBefore = structuredClone(before);
+  const originalAfter = structuredClone(after);
+  assert.deepEqual([...deriveAdminVideoMemberSaveEffects(input).affectedCreatorIds],
+    ["alice", "zed", "bob", "carol"]);
+  assert.deepEqual(before, originalBefore);
+  assert.deepEqual(after, originalAfter);
+  for (const [audit, expected] of [
+    [{ table_name: "video_members_set", before }, ["alice", "zed", "shared", "alias_only"]],
+    [{ table_name: "video_members_set", after }, ["bob", "carol", "shared"]],
+    [{ table_name: "video_members_set" }, ["alias_only"]],
+    [{ table_name: "video_members_set", before, after: { id: "video-1", rows: [] } },
+      ["alice", "zed", "shared"]],
+  ]) {
+    assert.deepEqual([...deriveAdminVideoMemberSaveEffects({
+      ...input, membersPlan: { statements: [{}], audits: [audit] },
+    }).affectedCreatorIds], expected);
+  }
+  assert.deepEqual([...deriveAdminVideoMemberSaveEffects({
+    ...input, isPublicVideo: false,
+    membersPlan: { statements: [{}], audits: [{ table_name: "video_members_set", after: null }] },
+  }).affectedCreatorIds], []);
+});
