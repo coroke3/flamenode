@@ -2287,6 +2287,37 @@ if (runUnderRootTsx(import.meta.url)) {
         copied => { copied[3].operator_state = "missing_user"; copied[3].operator_name_hex = "AA"; },
         copied => { copied[3].operator_state = "known"; copied[3].operator_name_hex = "AA".repeat(700); },
       );
+      // Reconcile raw known profiles with the same storage conditions as SQL,
+      // even when a malformed provider adjusts the claimed weights correctly.
+      const changeOperatorProfile = (copied, name, activeX, xName) => {
+        const h = copied[0], row = copied[3];
+        assert.equal(row.operator_state, "known");
+        const fields = ["operator_name_hex", "operator_active_x_user_id_hex", "operator_x_name_hex"];
+        const previous = fields.reduce((weight, key) => weight + 3 * (row[key]?.length ?? 0), 0);
+        const next = 3 * ((name?.length ?? 0) + (activeX?.length ?? 0) + (xName?.length ?? 0));
+        Object.assign(row, {operator_name_hex: name, operator_active_x_user_id_hex: activeX,
+          operator_x_name_hex: xName});
+        h.operator_transfer_weight_total += next - previous;
+        h.transfer_weight_total += next - previous;
+      };
+      rejectedReceipts.push(
+        copied => changeOperatorProfile(copied, "0041", "41", "42"),
+        copied => changeOperatorProfile(copied, "4100", "41", "42"),
+        copied => changeOperatorProfile(copied, "41", "410042", "42"),
+        copied => changeOperatorProfile(copied, "41", "41", "0042"),
+        copied => changeOperatorProfile(copied, "41", null, "42"),
+        copied => changeOperatorProfile(copied, "41", null, ""),
+      );
+      for (const [name, activeX, xName] of [
+        ["1001", "41", "42"], ["FF", "41", "FF"], ["EFBBBF", "", ""],
+        [null, null, null], ["", "41", null],
+      ]) {
+        const valid = mutateReceipt(copied => changeOperatorProfile(copied, name, activeX, xName));
+        assert.equal(valid.status, "available");
+        assert.deepEqual([valid.operators[0].operator_name_hex,
+          valid.operators[0].operator_active_x_user_id_hex, valid.operators[0].operator_x_name_hex],
+          [name, activeX, xName]);
+      }
       // All three SQL UNION arms have the same fixed scalar projection.
       // Unexpected fields and populated inactive columns are outside the
       // reported reservation, even if all component totals still agree.
@@ -2356,16 +2387,57 @@ if (runUnderRootTsx(import.meta.url)) {
           copied[1].operation = "legacy_operation";
           copied[1].actor_x_user_id = "";
           copied[1].before_len = 0;
+          // Non-UPDATE rows retain their payload lengths but no diff pair.
+          copied[1].diff_admitted = 0;
+          copied[0].diff_weight_total -= 128;
+          copied[0].transfer_weight_total -= 128;
         });
         assert.equal(validSnapshot.status, "available");
         assert.equal(validSnapshot.rows[0].actor_snapshot_storage, storage);
         assert.equal(validSnapshot.rows[0].actor_snapshot_byte_length, byteLength);
       }
+      // The SQL admits only UPDATE rows with NULL or NUL-free TEXT.
+      // Cross-byte 00 is not a NUL; preserve malformed UTF-8 as raw hex.
+      const changeDiffPair = (copied, field, hex, length) => {
+        const h = copied[0], row = copied[1];
+        const oldWeight = 3 * (row[field]?.length ?? 0);
+        row[field] = hex;
+        row[field === "diff_before_hex" ? "before_len" : "after_len"] = length;
+        const delta = 3 * (hex?.length ?? 0) - oldWeight;
+        h.diff_weight_total += delta;
+        h.transfer_weight_total += delta;
+      };
+      rejectedReceipts.push(
+        copied => { copied[1].operation = "CREATE"; },
+        copied => { copied[1].operation = "DELETE"; },
+        copied => { copied[1].operation = "legacy_operation"; },
+        copied => changeDiffPair(copied, "diff_before_hex", "41", null),
+        copied => changeDiffPair(copied, "diff_after_hex", null, 1),
+        copied => changeDiffPair(copied, "diff_before_hex", "", null),
+        copied => changeDiffPair(copied, "diff_after_hex", "", 1),
+        copied => changeDiffPair(copied, "diff_before_hex", "41", 0),
+        copied => changeDiffPair(copied, "diff_before_hex", "0041", 1),
+        copied => changeDiffPair(copied, "diff_after_hex", "4100", 1),
+        copied => changeDiffPair(copied, "diff_before_hex", "410042", 1),
+      );
+      for (const [hex, length] of [["", 0], ["1001", 2], ["E697A5", 1], ["FF", 1], [null, null]]) {
+        const validPair = mutateReceipt(copied => changeDiffPair(copied, "diff_before_hex", hex, length));
+        assert.equal(validPair.status, "available");
+        assert.equal(validPair.rows[0].diff_before_hex, hex);
+      }
+      // Rejected receipts must not forward a provider row as a header, or
+      // expose arbitrary payload from malformed numeric header fields.
+      rejectedReceipts.push(
+        copied => { [copied[0], copied[1]] = [copied[1], copied[0]]; },
+        copied => { [copied[0], copied[3]] = [copied[3], copied[0]]; },
+        copied => { copied[0].selected_count = "PRIVATE_HEADER".repeat(5000); },
+        copied => { copied[0].identity_cutoff = "PRIVATE_CUTOFF"; },
+        copied => { copied[0].seq = 1; },
+        copied => { copied.push({ ...copied[0] }); },
+      );
       for (const mutate of rejectedReceipts) {
         const rejected = mutateReceipt(mutate);
-        assert.equal(rejected.status, "unavailable");
-        assert.deepEqual(rejected.rows, []);
-        assert.deepEqual(rejected.operators, []);
+        assert.deepEqual(rejected, {status: "unavailable", header: null, rows: [], operators: []});
       }
 
       // An individually oversized metadata row legitimately consumes no
@@ -2389,6 +2461,7 @@ if (runUnderRootTsx(import.meta.url)) {
       // bytes and leave the summary unavailable rather than changing list admission.
       const rawBadUtf8 = mutateReceipt(copied => {
         copied[1].diff_before_hex = "FF";
+        copied[1].before_len = 1;
         copied[0].diff_weight_total += 6;
         copied[0].transfer_weight_total += 6;
       });

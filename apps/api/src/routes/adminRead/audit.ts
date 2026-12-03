@@ -734,9 +734,37 @@ function isStagedAuditComposedScalarReceiptSafe(row: Record<string, unknown>): b
   return snapshot.status !== "unavailable" || snapshot.reason !== "invalid_receipt";
 }
 
+function containsStagedAuditNulHexByte(value: string): boolean {
+  // An overlapping pair of zero nibbles is not necessarily a zero byte.
+  for (let at = value.indexOf("00"); at !== -1; at = value.indexOf("00", at + 1)) {
+    if (at % 2 === 0) return true;
+  }
+  return false;
+}
+
+function readStagedAuditOperatorMetadataWeight(row: Record<string, unknown>): number | null {
+  const state = row.operator_state;
+  if (state !== "known" && state !== "missing_user" && state !== "ambiguous" &&
+      state !== "unavailable") return null;
+  // The SQL can resolve an X name only through a non-NULL active X ID.
+  if (row.operator_x_name_hex !== null && row.operator_active_x_user_id_hex === null) return null;
+  let weight = state === "known" ? 64 : 0;
+  for (const field of ["operator_name_hex", "operator_active_x_user_id_hex", "operator_x_name_hex"]) {
+    const value = row[field];
+    if (value === null) continue;
+    if (state !== "known" || typeof value !== "string" || value.length > 8192 ||
+        value.length % 2 !== 0 || /[^0-9a-f]/i.test(value) ||
+        containsStagedAuditNulHexByte(value)) return null;
+    weight += 3 * value.length;
+  }
+  return weight;
+}
+
 export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAuditComposedListReceipt {
-  const unavailable = (header: Record<string, unknown> | null = null): StagedAuditComposedListReceipt => ({
-    status: "unavailable", header, rows: [], operators: [],
+  // A rejected provider receipt is not a trusted header, even if only a
+  // later component failed. Never forward raw payload or claimed totals.
+  const unavailable = (): StagedAuditComposedListReceipt => ({
+    status: "unavailable", header: null, rows: [], operators: [],
   });
   const records: Record<string, unknown>[] = [];
   try {
@@ -764,7 +792,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
   if (readStagedAuditComposedValue(header, "kind") !== 0 ||
       readStagedAuditComposedValue(header, "seq") !== 0 ||
       records.slice(1).some(row => readStagedAuditComposedValue(row, "kind") === 0)) {
-    return unavailable(header);
+    return unavailable();
   }
 
   const safeCount = (value: unknown): value is number =>
@@ -799,7 +827,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       !safeCount(operatorTransferWeight) || operatorTransferWeight < 1024 || operatorTransferWeight > 16 * 1024 ||
       !safeCount(transferWeight) || transferWeight > STAGED_AUDIT_COMPOSED_LIST_TRANSFER_LIMIT ||
       transferWeight !== metadataTransferWeight + diffWeight + operatorTransferWeight) {
-    return unavailable(header);
+    return unavailable();
   }
 
   if (!fitsStagedAuditComposedReceiptBudget(records, transferWeight)) return unavailable();
@@ -816,18 +844,18 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       phase = 2;
       operatorRows.push(record);
     } else {
-      return unavailable(header);
+      return unavailable();
     }
   }
   if (auditRows.length > selectedCount || operatorRows.length !== operatorReturnedCount) {
-    return unavailable(header);
+    return unavailable();
   }
   // SQL returns an exact contiguous prefix. A missing row cannot be explained
   // by an arbitrary cutoff or a contradictory first-unavailable flag.
   const expectedCutoff = auditRows.length < selectedCount ? auditRows.length + 1 : null;
   if (identityCutoff !== expectedCutoff ||
       firstIdentityUnavailable !== Number(expectedCutoff === 1) ||
-      metadataTruncated !== Number(expectedCutoff !== null)) return unavailable(header);
+      metadataTruncated !== Number(expectedCutoff !== null)) return unavailable();
 
   // Reconcile the SQL's metadata reservation against the returned prefix.
   // Refused metadata can carry a weight above the row cap; it contributes
@@ -837,7 +865,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
   let receivedMetadataWeight = 0;
   let eligibleMetadataWeight = 0;
   for (const row of auditRows) {
-    if (!isStagedAuditComposedScalarReceiptSafe(row)) return unavailable(header);
+    if (!isStagedAuditComposedScalarReceiptSafe(row)) return unavailable();
     const identity = readStagedAuditComposedValue(row, "identity_weight");
     const metadata = readStagedAuditComposedValue(row, "metadata_weight");
     const detailsUnavailable = readStagedAuditComposedValue(row, "details_unavailable");
@@ -845,7 +873,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
         identity < STAGED_AUDIT_COMPOSED_ROW_OVERHEAD ||
         identity > STAGED_AUDIT_IDENTITY_ROW_WEIGHT_LIMIT ||
         !safeCount(metadata) || metadata < 64 || !flag(detailsUnavailable)) {
-      return unavailable(header);
+      return unavailable();
     }
     // The two raw hex identities account for six times their original
     // bytes, plus two quotes each. Provider TEXT expansion is not used
@@ -855,29 +883,29 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
     const actorHex = readStagedAuditComposedValue(row, "actor_user_id_hex");
     if (typeof idHex === "string" && typeof actorHex === "string" &&
         STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + 4 + 3 * (idHex.length + actorHex.length) > identity) {
-      return unavailable(header);
+      return unavailable();
     }
     receivedIdentityWeight += identity;
-    if (receivedIdentityWeight > identityWeight) return unavailable(header);
+    if (receivedIdentityWeight > identityWeight) return unavailable();
     const eligible = metadata <= STAGED_AUDIT_METADATA_ROW_WEIGHT_LIMIT;
     if (eligible) eligibleMetadataWeight += metadata;
     const admitted = eligible &&
       identityWeight + eligibleMetadataWeight <= STAGED_AUDIT_METADATA_ROW_BUDGET;
-    if (detailsUnavailable !== Number(!admitted)) return unavailable(header);
+    if (detailsUnavailable !== Number(!admitted)) return unavailable();
     for (const field of [
       "changed_keys_json", "reason", "context",
       "restore_unavailable_reason_code", "restore_unavailable_message",
     ]) {
       const value = readStagedAuditComposedValue(row, field);
-      if (value !== null && (!admitted || typeof value !== "string")) return unavailable(header);
+      if (value !== null && (!admitted || typeof value !== "string")) return unavailable();
     }
     if (admitted) {
       receivedMetadataWeight += metadata;
-      if (receivedMetadataWeight > metadataWeight) return unavailable(header);
+      if (receivedMetadataWeight > metadataWeight) return unavailable();
     }
   }
   if (receivedIdentityWeight !== identityWeight || receivedMetadataWeight !== metadataWeight) {
-    return unavailable(header);
+    return unavailable();
   }
 
   // The composed diff CTE is restricted to the same admitted prefix. Its
@@ -891,26 +919,33 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
     const before = readStagedAuditComposedValue(row, "diff_before_hex");
     const after = readStagedAuditComposedValue(row, "diff_after_hex");
     if (admitted === 0) {
-      if (before !== null || after !== null) return unavailable(header);
+      if (before !== null || after !== null) return unavailable();
       continue;
     }
-    if (admitted !== 1) return unavailable(header);
-    const hexLength = (value: unknown): number | null => {
-      if (value === null) return 0;
-      if (typeof value !== "string" ||
+    if (admitted !== 1 || readStagedAuditComposedValue(row, "operation") !== "UPDATE") {
+      return unavailable();
+    }
+    function validateDiffHexLength(value: unknown, sqliteLength: unknown): number | null {
+      if (value === null) return sqliteLength === null ? 0 : null;
+      if (typeof value !== "string" || sqliteLength === null ||
           value.length > Math.floor((STAGED_DIFF_ROW_WEIGHT_LIMIT - 128) / 3) ||
-          value.length % 2 !== 0 || !/^[0-9a-f]*$/i.test(value)) return null;
+          value.length % 2 !== 0 || /[^0-9a-f]/i.test(value)) return null;
+      // The source SQL admits only NUL-free TEXT.
+      if (containsStagedAuditNulHexByte(value)) return null;
+      // SQLite length(TEXT) counts characters, not raw UTF-8 bytes.
+      // Match NULL/empty exactly; avoid interpreting malformed UTF-8 here.
+      if ((value.length === 0) !== (sqliteLength === 0)) return null;
       return value.length;
-    };
-    const beforeLength = hexLength(before);
-    const afterLength = hexLength(after);
-    if (beforeLength === null || afterLength === null) return unavailable(header);
+    }
+    const beforeLength = validateDiffHexLength(before, readStagedAuditComposedValue(row, "before_len"));
+    const afterLength = validateDiffHexLength(after, readStagedAuditComposedValue(row, "after_len"));
+    if (beforeLength === null || afterLength === null) return unavailable();
     const weight = 128 + 3 * (beforeLength + afterLength);
-    if (weight > STAGED_DIFF_ROW_WEIGHT_LIMIT) return unavailable(header);
+    if (weight > STAGED_DIFF_ROW_WEIGHT_LIMIT) return unavailable();
     receivedDiffWeight += weight;
-    if (receivedDiffWeight > diffWeight) return unavailable(header);
+    if (receivedDiffWeight > diffWeight) return unavailable();
   }
-  if (receivedDiffWeight !== diffWeight) return unavailable(header);
+  if (receivedDiffWeight !== diffWeight) return unavailable();
 
   // The raw operator source is the first-occurrence order of distinct actor
   // bytes in the SQL-admitted audit prefix. Compare hex before UTF-8 decoding:
@@ -918,10 +953,10 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
   const rawActorIds = new Set<string>();
   for (let index = 0; index < auditRows.length; index += 1) {
     const row = auditRows[index];
-    if (readStagedAuditComposedValue(row, "seq") !== index + 1) return unavailable(header);
+    if (readStagedAuditComposedValue(row, "seq") !== index + 1) return unavailable();
     const actorHex = readStagedAuditComposedValue(row, "actor_user_id_hex");
     if (typeof actorHex !== "string" || actorHex.length === 0 || actorHex.length > 8192 ||
-        actorHex.length % 2 !== 0 || /[^0-9a-f]/i.test(actorHex)) return unavailable(header);
+        actorHex.length % 2 !== 0 || /[^0-9a-f]/i.test(actorHex)) return unavailable();
     rawActorIds.add(actorHex.toUpperCase());
   }
   const rawActorKeys = [...rawActorIds];
@@ -930,7 +965,7 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
       operatorReturnedCount > operatorSelectedCount ||
       operatorInputOverflow !== Number(operatorSourceCount > 100) ||
       operatorTruncated !== Number(operatorSourceCount > 100 || operatorReturnedCount < operatorSelectedCount)) {
-    return unavailable(header);
+    return unavailable();
   }
   // Reconstruct the operator identity prefix and exact component reservation
   // from the same ASCII-hex fields emitted by the composed SQL. Do not decode
@@ -943,33 +978,22 @@ export function decodeStagedAuditComposedListReceipt(rawRows: unknown): StagedAu
     operatorIdentityWeight += weight;
     operatorPrefixCount += 1;
   }
-  if (operatorReturnedCount !== operatorPrefixCount) return unavailable(header);
+  if (operatorReturnedCount !== operatorPrefixCount) return unavailable();
   let receivedOperatorWeight = 1024 + operatorIdentityWeight;
   for (let index = 0; index < operatorRows.length; index += 1) {
     const row = operatorRows[index];
     const actorHex = readStagedAuditComposedValue(row, "operator_id_hex");
     if (readStagedAuditComposedValue(row, "seq") !== index + 1 ||
         typeof actorHex !== "string" || actorHex.length !== rawActorKeys[index]?.length ||
-        actorHex.toUpperCase() !== rawActorKeys[index]) return unavailable(header);
-    const state = readStagedAuditComposedValue(row, "operator_state");
-    if (state !== "known" && state !== "missing_user" && state !== "ambiguous" &&
-        state !== "unavailable") return unavailable(header);
-    let metadataWeight = 64;
-    for (const field of ["operator_name_hex", "operator_active_x_user_id_hex", "operator_x_name_hex"]) {
-      const value = readStagedAuditComposedValue(row, field);
-      if (value === null) continue;
-      if (state !== "known" || typeof value !== "string" || value.length > 8192 ||
-          value.length % 2 !== 0 || /[^0-9a-f]/i.test(value)) return unavailable(header);
-      metadataWeight += 3 * value.length;
+        actorHex.toUpperCase() !== rawActorKeys[index]) return unavailable();
+    const metadataWeight = readStagedAuditOperatorMetadataWeight(row);
+    if (metadataWeight === null ||
+        STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + 3 * actorHex.length + metadataWeight > 4096) {
+      return unavailable();
     }
-    if (state === "known") {
-      if (STAGED_AUDIT_COMPOSED_ROW_OVERHEAD + 3 * actorHex.length + metadataWeight > 4096) {
-        return unavailable(header);
-      }
-      receivedOperatorWeight += metadataWeight;
-    }
+    receivedOperatorWeight += metadataWeight;
   }
-  if (receivedOperatorWeight !== operatorTransferWeight) return unavailable(header);
+  if (receivedOperatorWeight !== operatorTransferWeight) return unavailable();
 
   const addressableActorIds = new Set<string>();
   const addressableAuditIds = new Set<string>();
