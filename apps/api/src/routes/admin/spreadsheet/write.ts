@@ -264,6 +264,7 @@ function buildSpreadsheetWriteContextFromCatalog(
   def: SpreadsheetWriteTableDef,
   catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog>,
   now: number,
+  publishCache = true,
 ): {
   ctx: SpreadsheetWriteTableContext;
   foreignKeys: readonly SpreadsheetForeignKey[];
@@ -297,7 +298,9 @@ function buildSpreadsheetWriteContextFromCatalog(
     quotedTable: quoteIdent(def.table),
   };
   const frozenFks = Object.freeze(foreignKeys);
-  writeContextCache.set(def.table, { ctx, foreignKeys: frozenFks, cachedAt: now });
+  if (publishCache) {
+    writeContextCache.set(def.table, { ctx, foreignKeys: frozenFks, cachedAt: now });
+  }
   return { ctx, foreignKeys: frozenFks, fromCache: false };
 }
 
@@ -435,7 +438,7 @@ async function resolveSpreadsheetNoFkImportUpsert(
     snapshotCount: prefix + "snapshot_count",
   };
   const metadataByCid = new Map<number, WriteColumnRow>();
-  const snapshotRows: Record<string, unknown>[] = [];
+  const snapshotRows: Array<{ row: Record<string, unknown>; cid: number }> = [];
   let previousCid = -1;
   let snapshotCount: number | null = null;
   try {
@@ -444,8 +447,10 @@ async function resolveSpreadsheetNoFkImportUpsert(
       throw new Error("invalid_snapshot");
     }
     const row = candidate as Record<string, unknown>;
-    if (!Object.values(aliases).every(alias => Object.hasOwn(row, alias)) ||
-        !Object.hasOwn(row, "id")) {
+    if (![...Object.values(aliases), "id"].every(key => {
+      const property = Object.getOwnPropertyDescriptor(row, key);
+      return property !== undefined && Object.hasOwn(property, "value");
+    })) {
       throw new Error("invalid_snapshot");
     }
     const count = row[aliases.snapshotCount];
@@ -483,12 +488,10 @@ async function resolveSpreadsheetNoFkImportUpsert(
       metadataByCid.set(cid as number, metadata);
     }
 
-      if (row.id === null) {
-        if (snapshotCount !== 0) throw new Error("invalid_snapshot");
-      } else {
-        if (snapshotCount === 0) throw new Error("invalid_snapshot");
-        snapshotRows.push(row);
+      if ((row.id === null) !== (snapshotCount === 0)) {
+        throw new Error("invalid_snapshot");
       }
+      snapshotRows.push({ row, cid: cid as number });
     }
   } catch {
     // Never allow a provider-supplied accessor/proxy message such as
@@ -521,47 +524,71 @@ async function resolveSpreadsheetNoFkImportUpsert(
       catalog.rows.some(column => column.name.startsWith("__mig0638_"))) {
     throw new Error("invalid_snapshot");
   }
-  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
+  // A combined receipt is not cacheable until all before-images and the
+  // catalog x snapshot matrix have passed validation. In particular, a
+  // failed receipt must not replace or evict an earlier healthy cache.
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
   if (ctx.columns.length !== metadataByCid.size ||
       ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
       foreignKeys.length !== 0) {
-    writeContextCache.delete(def.table);
     throw new Error("invalid_snapshot");
   }
 
   const existingRowsByPk = new Map<string, Record<string, unknown>>();
-  for (const candidate of snapshotRows) {
-    const cells: Array<[string, string | number | null]> = [];
-    for (const column of ctx.columns) {
-      if (!Object.hasOwn(candidate, column.name)) throw new Error("invalid_snapshot");
-      const value = candidate[column.name];
-      if (value !== null && typeof value !== "string" && typeof value !== "number") {
-        throw new Error("invalid_snapshot");
+  const seenByCid = new Map<number, Set<string | null>>();
+  try {
+    for (const { row: candidate, cid } of snapshotRows) {
+      const cells: Array<[string, string | number | null]> = [];
+      for (const column of ctx.columns) {
+        const property = Object.getOwnPropertyDescriptor(candidate, column.name);
+        if (!property || !Object.hasOwn(property, "value")) throw new Error("invalid_snapshot");
+        const value = property.value;
+        if (value !== null && typeof value !== "string" && typeof value !== "number") {
+          throw new Error("invalid_snapshot");
+        }
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          throw new Error("invalid_snapshot");
+        }
+        cells.push([column.name, value]);
       }
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new Error("invalid_snapshot");
+      const snapshot = Object.freeze(Object.fromEntries(cells));
+      let fingerprint: string | null = null;
+      if (snapshotCount === 0) {
+        if (cells.some(([, value]) => value !== null)) throw new Error("invalid_snapshot");
+      } else {
+        const rawId = snapshot.id;
+        if (rawId == null ||
+            (typeof rawId === "number" && Number.isInteger(rawId) && !Number.isSafeInteger(rawId))) {
+          throw new Error("invalid_snapshot");
+        }
+        const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, { id: String(rawId) });
+        if (!requestedIds.has(normalized.id)) throw new Error("invalid_snapshot");
+        fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
+        const prior = existingRowsByPk.get(fingerprint);
+        if (prior) {
+          if (ctx.columns.some(column => !Object.is(prior[column.name], snapshot[column.name]))) {
+            throw new Error("invalid_snapshot");
+          }
+        } else {
+          existingRowsByPk.set(fingerprint, snapshot);
+        }
       }
-      cells.push([column.name, value]);
+      const seen = seenByCid.get(cid) ?? new Set<string | null>();
+      if (seen.has(fingerprint)) throw new Error("invalid_snapshot");
+      seen.add(fingerprint);
+      seenByCid.set(cid, seen);
     }
-    const snapshot = Object.freeze(Object.fromEntries(cells));
-    const rawId = snapshot.id;
-    if (typeof rawId === "number" && Number.isInteger(rawId) && !Number.isSafeInteger(rawId)) {
+    if (existingRowsByPk.size !== snapshotCount ||
+        seenByCid.size !== metadataByCid.size ||
+        [...seenByCid.values()].some(seen => seen.size !== Math.max(1, snapshotCount!))) {
       throw new Error("invalid_snapshot");
     }
-    if (rawId == null) throw new Error("invalid_snapshot");
-    const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, { id: String(rawId) });
-    if (!requestedIds.has(normalized.id)) throw new Error("invalid_snapshot");
-    const fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
-    const prior = existingRowsByPk.get(fingerprint);
-    if (prior) {
-      if (ctx.columns.some(column => !Object.is(prior[column.name], snapshot[column.name]))) {
-        throw new Error("invalid_snapshot");
-      }
-    } else {
-      existingRowsByPk.set(fingerprint, snapshot);
-    }
+  } catch {
+    // Neither a forged provider field nor a failed PK normalization is a
+    // caller's validation error. Keep the error fixed and the cache intact.
+    throw new Error("invalid_snapshot");
   }
-  if (existingRowsByPk.size !== snapshotCount) throw new Error("invalid_snapshot");
+  writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
   return { ctx, foreignKeys, existingRowsByPk };
 }
 
