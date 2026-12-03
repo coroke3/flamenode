@@ -2463,7 +2463,17 @@ const benchXMergeSnapshot = (source, target) => JSON.stringify({
 });
 const benchXMergeCreateSetup = (kind, i, tag) => {
   const ids = benchXMergeIdentityIds(kind, i, tag, "create");
-  return benchXMergeIdentityRows(ids.source, ids.target);
+  return [
+    ...benchXMergeIdentityRows(ids.source, ids.target),
+    {
+      sql: "INSERT OR REPLACE INTO x_user_account_links (x_user_id, auth_user_id, link_role) VALUES (?, ?, 'owner')",
+      params: [ids.source, "bench-admin"],
+    },
+    {
+      sql: 'UPDATE "user" SET active_x_user_id = ? WHERE id = ?',
+      params: [`@${ids.source}`, "bench-admin"],
+    },
+  ];
 };
 const benchXMergeSetup = (action, status) => (kind, i, tag) => {
   const ids = benchXMergeIdentityIds(kind, i, tag, action);
