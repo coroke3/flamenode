@@ -1,4 +1,4 @@
-// Pure display helpers for notification_outbox rows, ported unchanged from
+// Pure display helpers for notification_outbox rows, ported from
 // src/lib/notifications/{types,display,status}.ts (MIG-0719 U03 parity). The CURRENT
 // modules import drizzle and "@/" aliases, so the Ops SPA keeps a dependency-free copy.
 import { isTerminalNotificationFailure } from "@flamenode/domain/admin";
@@ -88,12 +88,12 @@ export function categorizeNotificationType(type: string): NotificationCategory {
 }
 
 export function getNotificationSeverity(type: string): NotificationSeverity {
-  return SEVERITY_BY_TYPE[type] ?? "info";
+  return Object.prototype.hasOwnProperty.call(SEVERITY_BY_TYPE, type) ? SEVERITY_BY_TYPE[type] : "info";
 }
 
 export function getNotificationTypeLabel(type: string): string {
   const key = type.trim();
-  return TYPE_LABELS[key] ?? key.replace(/_/g, " ");
+  return Object.prototype.hasOwnProperty.call(TYPE_LABELS, key) ? TYPE_LABELS[key] : key.replace(/_/g, " ");
 }
 
 export function getNotificationCategoryLabel(
@@ -116,7 +116,7 @@ export function getNotificationCategoryLabel(
 
 export function getNotificationStatusLabel(status: string | null | undefined): string {
   if (!status) return "不明";
-  return STATUS_LABELS[status] ?? status;
+  return Object.prototype.hasOwnProperty.call(STATUS_LABELS, status) ? STATUS_LABELS[status] : status;
 }
 export const STATUS_LABELS: Record<string, string> = {
   pending: "配信待ち",
