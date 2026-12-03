@@ -1601,6 +1601,10 @@ test("MIG-0721 U02c: current grant requires fresh valid owner/resource/section r
         json(503, {}), new Response("{", { status: 200 }),
         json(200, { ...valid, draftAuthUserId: "auth-b" }),
         json(200, { ...valid, initial: { ...valid.initial, id: "other" } }),
+        json(200, { ...valid, initial: { ...valid.initial, video_form_settings_json: "{" } }),
+        json(200, { ...valid, initial: { ...valid.initial, custom_questions: [
+          ...valid.initial.custom_questions, ...valid.initial.custom_questions,
+        ] } }),
         json(200, { ...valid, editableSections: { ...onlySlots, slots: false } }),
       ]) {
         const start = commits.length;
@@ -1881,5 +1885,105 @@ test("MIG-0721 U02e: EventEdit uses CURRENT ManageEventPageShell identity, navig
     assert.ok(container.querySelector(".manage-event-page-shell"));
     assert.equal(container.querySelector(".manage-active-x-notice"), null,
       "CURRENT hides the Active X mismatch notice for admins");
+  });
+});
+
+test("MIG-0721 U02b: editable question snapshot must match Hono partitions and bounds", async () => {
+  const dto = editFixture();
+  const stage = JSON.parse(dto.initial.video_form_settings_json).stage_permissions[0];
+  const general = dto.initial.custom_questions[0];
+  const stages = n => Array.from({length:n},(_,i)=>({...stage,id:"stage_permission_"+i}));
+  const generals = n => Array.from({length:n},(_,i)=>({...general,clientId:"q"+i,question_key:"general_"+i}));
+  const settings = rows => JSON.stringify({stage_permissions:rows});
+  const cases = [
+    [{video_form_settings_json:null,custom_questions:[]},true],
+    [{video_form_settings_json:settings([]),custom_questions:[]},true],
+    [{video_form_settings_json:settings(stages(100)),custom_questions:generals(18)},true],
+    [{video_form_settings_json:settings([{...stage,id:"stage_permission",enabled:false,label:"",description:"",placeholder:""}])},true],
+    [{video_form_settings_json:settings([{...stage,id:"stage_permission_legacy / 日本語"}])},true],
+    [{video_form_settings_json:settings(stages(101))},false],
+    [{custom_questions:generals(19)},false],
+    [{video_form_settings_json:""},false],
+    [{video_form_settings_json:"{"},false],
+    [{video_form_settings_json:"null"},false],
+    [{video_form_settings_json:"[]"},false],
+    [{video_form_settings_json:"{}"},false],
+    [{video_form_settings_json:'{"stage_permissions":null}'},false],
+    [{video_form_settings_json:'{"stage_permissions":{}}'},false],
+    ...[null,[],{},1,{...stage,id:7},{...stage,id:"general_q"},
+      {...stage,enabled:1},{...stage,required:"false"},{...stage,label:null},
+      {...stage,description:undefined},{...stage,placeholder:0}].map(row=>[
+        {video_form_settings_json:settings([row])},false
+    ]),
+    [{video_form_settings_json:settings([stage,{...stage,label:"Duplicate"}])},false],
+    [{custom_questions:[general,{...general,clientId:"other"}]},false],
+    [{custom_questions:[general,{...general,question_key:"other"}]},false],
+    [{custom_questions:[{...general,question_key:"stage_permission"}]},false],
+    [{custom_questions:[{...general,question_key:"stage_permission_2"}]},false],
+    [{custom_questions:[{...general,question_key:"stage_permissionX"}]},true],
+  ];
+  for (const [patch, accepted] of cases) {
+    let calls=0;
+    const body={...dto,initial:{...dto.initial,...patch}};
+    const result=await readManageEventEdit("event-1",async(path,init)=>{
+      calls++;
+      assert.equal(path,"/api/manage/events/event-1/edit");
+      assert.equal(init.redirect,"error");
+      return json(200,body);
+    });
+    assert.equal(calls,1);
+    assert.deepEqual(result,accepted?{status:"ok",data:body}:{status:"unavailable"});
+  }
+});
+
+test("MIG-0721 U02a: non-direct edit receipts cannot supply a DTO or denial", async () => {
+  for (const status of [200,401,403,404,501]) {
+    for (const type of ["opaque","opaqueredirect"]) {
+      const receipt=json(status,editFixture());
+      Object.defineProperty(receipt,"type",{value:type});
+      let calls=0;
+      const result=await readManageEventEdit("event-1",async(_path,init)=>{
+        calls++;
+        assert.equal(init.redirect,"error");
+        return receipt;
+      });
+      assert.deepEqual(result,{status:"unavailable"});
+      assert.equal(receipt.bodyUsed,false);
+      assert.equal(calls,1);
+    }
+  }
+  const controller=new AbortController();
+  controller.abort();
+  let calls=0;
+  const aborted=await readManageEventEdit("event-1",async()=>{
+    calls++;
+    return json(200,editFixture());
+  },controller.signal);
+  assert.deepEqual(aborted,{status:"unavailable"});
+  assert.equal(calls,0);
+});
+
+test("MIG-0721 U03b: new-event initial failure retries the same template without reloading", async () => {
+  const pending=[];
+  const fetchFn=(url,init)=>new Promise(resolve=>pending.push({url,init,resolve}));
+  await withEventNew({...eventNewPorts,fetchFn},async({dom,container,router,commits})=>{
+    assert.equal(pending.length,1);
+    await React.act(async()=>pending[0].resolve(json(503,{})));
+    assert.equal(container.querySelector("form"),null);
+    const retry=[...container.querySelectorAll("button")].find(button=>button.textContent==="イベント作成情報を再取得");
+    assert.ok(retry);
+    const start=commits.length;
+    await React.act(async()=>retry.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true})));
+    assert.equal(pending.length,2);
+    assert.equal(pending[0].init.signal.aborted,true);
+    assert.equal(pending[1].url,pending[0].url);
+    assert.match(container.textContent,/読み込み中/);
+    assert.equal(container.querySelector("form"),null);
+    assert.ok(commits.slice(start).every(frame=>!frame.hasForm));
+    await React.act(async()=>pending[1].resolve(json(200,eventNew)));
+    assert.ok(container.querySelector("form"));
+    assert.equal(router.state.location.pathname,"/admin/events/new");
+    assert.equal(router.state.location.search,"?template=t1");
+    assert.ok(pending.every(call=>call.init.method==="GET"&&call.init.cache==="no-store"));
   });
 });

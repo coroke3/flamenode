@@ -2,13 +2,50 @@
 import { ManageEventEditResponseSchema, type ManageEventEditResponse } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 
+// Match the bounded Hono producer, not the form's permissive legacy
+// draft/template parser. A malformed response is not an empty settings
+// snapshot and must not seed an editable form.
+const MAX_GENERAL_QUESTIONS = 18;
+const MAX_STAGE_QUESTIONS = 100;
+function isStageKey(key: string): boolean {
+  return key === "stage_permission" || key.startsWith("stage_permission_");
+}
+function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boolean {
+  if (initial.custom_questions.length > MAX_GENERAL_QUESTIONS) return false;
+  const keys = new Set<string>();
+  const ids = new Set<string>();
+  for (const question of initial.custom_questions) {
+    if (isStageKey(question.question_key) || keys.has(question.question_key) ||
+        ids.has(question.clientId)) return false;
+    keys.add(question.question_key);
+    ids.add(question.clientId);
+  }
+  const raw = initial.video_form_settings_json;
+  if (raw === null) return true;
+  try {
+    const settings: unknown = JSON.parse(raw);
+    if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
+        !("stage_permissions" in settings) || !Array.isArray(settings.stage_permissions) ||
+        settings.stage_permissions.length > MAX_STAGE_QUESTIONS) return false;
+    for (const row of settings.stage_permissions) {
+      if (!row || typeof row !== "object" || Array.isArray(row) ||
+          typeof row.id !== "string" || !isStageKey(row.id) || keys.has(row.id) ||
+          typeof row.enabled !== "boolean" || typeof row.required !== "boolean" ||
+          typeof row.label !== "string" || typeof row.description !== "string" ||
+          typeof row.placeholder !== "string") return false;
+      keys.add(row.id);
+    }
+    return true;
+  } catch { return false; }
+}
+
 /** Preserve the server-resolved access snapshot; parsing is not authorization. */
 export async function readManageEventEdit(
   eventId: string,
   fetchFn: OpsFetch = (path, init) => fetch(path, init),
   signal?: AbortSignal,
 ): Promise<OpsResult<ManageEventEditResponse>> {
-  if (!eventId || eventId === "." || eventId === ".." || eventId.includes("\0")) {
+  if (signal?.aborted || !eventId || eventId === "." || eventId === ".." || eventId.includes("\0")) {
     return { status: "unavailable" };
   }
   // Dot segments can change the requested path; malformed UTF-16 must never
@@ -24,7 +61,10 @@ export async function readManageEventEdit(
   // also protects injected/custom fetchers that return a followed response.
   const noRedirectFetch: OpsFetch = async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected) throw new Error("unexpected Manage EventEdit redirect");
+    if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
+        response.status === 0 || (response.status >= 300 && response.status < 400)) {
+      throw new Error("unexpected Manage EventEdit redirect or opaque receipt");
+    }
     return response;
   };
   const response = await getJson<unknown>(
@@ -34,6 +74,7 @@ export async function readManageEventEdit(
   );
   if (response.status !== "ok") return response;
   const parsed = ManageEventEditResponseSchema.safeParse(response.data);
-  return parsed.success && parsed.data.initial.id === eventId
+  return parsed.success && parsed.data.initial.id === eventId &&
+    validQuestionSnapshot(parsed.data.initial)
     ? { status: "ok", data: parsed.data } : { status: "unavailable" };
 }

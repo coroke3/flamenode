@@ -37,12 +37,15 @@ function EventNewRead({
   fetchFn, refreshKey = 0, createEvent, updateEvent, router,
 }: EventNewProps): React.ReactElement {
   const { search } = useLocation();
+  // Only the initial/unavailable recovery UI changes this key. Ordinary
+  // same-template host refresh still preserves the current owner's edits.
+  const [retryKey, setRetryKey] = React.useState(0);
   const templates = new URLSearchParams(search).getAll("template");
   // CURRENT rejects repeated search parameters (Next supplies an array).
   const templateId = templates.length === 1 ? templates[0]!.trim() : "";
   const result = useApiResult(
     signal => readAdminEventNew(templateId || null, fetchFn, signal),
-    "admin-event-new:" + templateId,
+    JSON.stringify(["admin-event-new", templateId, retryKey]),
     refreshKey,
   );
   const redirect = result.status === "loading" ? null : adminReadRedirect(result);
@@ -55,7 +58,12 @@ function EventNewRead({
   }
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status !== "ok") {
-    return <p role="alert">イベント作成情報を取得できませんでした。再読み込みしてください。</p>;
+    return <section role="alert">
+      <p>イベント作成情報を取得できませんでした。再読み込みしてください。</p>
+      <button type="button" className="fn-btn fn-btn-ghost" onClick={() => setRetryKey(key => key + 1)}>
+        イベント作成情報を再取得
+      </button>
+    </section>;
   }
   const data = result.data;
 
