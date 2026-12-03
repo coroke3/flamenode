@@ -29,7 +29,8 @@ function setup(){
     "WHERE dedupe_key IS NOT NULL AND status IN ('pending','processing','sent');",
     "CREATE TABLE slots(id TEXT PRIMARY KEY,event_id TEXT,status TEXT,version INTEGER,",
     "updated_at INTEGER,reserved_x_id_snapshot TEXT,reserved_by_user_id TEXT,",
-    "x_user_id TEXT,reservation_group_id TEXT,display_name TEXT,video_id TEXT);",
+    "x_user_id TEXT,reservation_group_id TEXT,display_name TEXT,video_id TEXT,",
+    "slot_label TEXT,start_time INTEGER,sort_order INTEGER);",
   ].join(" "));
   return db;
 }
@@ -118,13 +119,24 @@ test("SA-063 U02c-2b: invalid origin or mixed owners fails closed",()=>{
   ])),/slot_release_notification_mixed_owners/);
 });
 test("SA-063 U02c-2b: notification and CAS rollback if strict audit fails",()=>{
-  const db=setup(),original=row("a");
+  const db=setup();
   try{
-    db.prepare("INSERT INTO slots VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(
-      "a","ev-1","reserved",3,100,"x1","u1","x1",null,"Alice",null);
+    db.prepare("INSERT INTO slots (id,event_id,status,version,updated_at,reserved_x_id_snapshot,reserved_by_user_id,x_user_id,reservation_group_id,display_name,video_id,slot_label,start_time,sort_order) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+      "a","ev-1","reserved",3,100,"x1","u1","x1",null,"Alice",null,"Keep label",1234,0);
+    // The strict audited CAS now requires all fourteen persisted fields,
+    // including nullable values. Use the actual full row, not the outbox's
+    // narrower notification-subject fixture.
+    const original={...db.prepare("SELECT * FROM slots WHERE id='a'").get()};
+    assert.equal(Object.keys(original).length,14);
+    assert.throws(()=>buildSlotBatchAtomicPlan({
+      kind:"release-reserved",eventId:"ev-1",rows:[row("a")],updatedAt:200,
+    }),/slot_batch_mutation_invalid_snapshot/);
+    assert.deepEqual({...db.prepare("SELECT * FROM slots WHERE id='a'").get()},original);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM notification_outbox").get().n,0);
     const plan=buildSlotBatchAtomicPlan({
       kind:"release-reserved",eventId:"ev-1",rows:[original],updatedAt:200,
     });
+    assert.equal(plan.expectedMutationChanges,1);
     const outbox=buildSlotReleaseOutboxStatements(opts([original]));
     let reachedAuditFailure=false;
     let observedError=null;
@@ -134,8 +146,14 @@ test("SA-063 U02c-2b: notification and CAS rollback if strict audit fails",()=>{
         const compiled=dialect.sqlToQuery(assertion);
         db.prepare(compiled.sql).get(...compiled.params);
       }
-      assert.equal(run(db,plan.mutationStatement),1);
+      assert.equal(run(db,plan.mutationStatement),plan.expectedMutationChanges);
       assert.equal(run(db,outbox.statements[0]),1);
+      assert.deepEqual({...db.prepare("SELECT * FROM slots WHERE id='a'").get()},{
+        ...original,status:"available",reserved_by_user_id:null,x_user_id:null,
+        reserved_x_id_snapshot:null,display_name:null,reservation_group_id:null,
+        video_id:null,updated_at:200,version:4,
+      });
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM notification_outbox").get().n,1);
       reachedAuditFailure=true;
       db.prepare("INSERT INTO audit_logs_missing VALUES (1)").run();
       db.exec("COMMIT");
@@ -145,7 +163,8 @@ test("SA-063 U02c-2b: notification and CAS rollback if strict audit fails",()=>{
     }
     assert.equal(reachedAuditFailure,true,"precondition, CAS and outbox must succeed before audit fails");
     assert.match(String(observedError),/no such table: audit_logs_missing/);
-    assert.equal(db.prepare("SELECT status FROM slots WHERE id='a'").get().status,"reserved");
+    assert.deepEqual({...db.prepare("SELECT * FROM slots WHERE id='a'").get()},original,
+      "strict audit failure must restore every persisted field");
     assert.equal(db.prepare("SELECT COUNT(*) n FROM notification_outbox").get().n,0);
   }finally{db.close();}
 });
