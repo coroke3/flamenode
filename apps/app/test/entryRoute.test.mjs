@@ -346,7 +346,8 @@ function formPageData(kind, over = {}) {
     user: user({ active_x_user_id: "active_x" }), activeXId: "active_x", submitBlock: null,
     initialProfile: { display_name: "投稿者", icon_url: null, profile_text: "紹介文", youtube_channel_url: null, other_social_links: null },
     xIdOptions: [{ id: "active_x", x_name: "投稿者" }], softwareSuggestions: ["編集ソフト"],
-    iconCandidates: [], channelCandidates: [], truncated: false, nextOffset: null,
+    iconCandidates: [], channelCandidates: [], optionsSnapshotAt: 1_700_000_000, readScope: "a".repeat(64),
+    truncated: false, nextOffset: null,
   };
   return kind === "slotted" ? entryContracts.SlottedEntryResponseSchema.parse({
     ...common, kind: "ready", activeXName: "投稿者", slotPart: "A",

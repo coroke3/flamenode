@@ -523,7 +523,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
     const recovered = (await observedCall(readySlot, 0)).res;
     assert.equal(recovered.status, 200);
-    assert.deepEqual(recovered.body, baseline.body);
+    assert.deepEqual(withoutEntryReceipt(recovered.body), withoutEntryReceipt(baseline.body));
   });
 
   test("T05 slotted: group span, part, stage settings, custom questions and candidates (alice / sl-g1)", async () => {
@@ -1276,7 +1276,7 @@ if (runUnderRootTsx(import.meta.url)) {
       }
       const recovered = await call(path, "tok-alice");
       assert.equal(recovered.status, 200);
-      assert.deepEqual(recovered.body, control.body);
+      assert.deepEqual(withoutEntryReceipt(recovered.body), withoutEntryReceipt(control.body));
     }
   });
 

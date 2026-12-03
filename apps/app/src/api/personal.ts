@@ -88,8 +88,17 @@ function urlWithRepeatedQuery(
   return query ? `/api/personal/${path}?${query}` : `/api/personal/${path}`;
 }
 
-const MAX_CURRENT_ENTRY_OPTIONS = 120;
-const MAX_ENTRY_CONTINUATION_PAGES = MAX_CURRENT_ENTRY_OPTIONS;
+// CURRENT limits only unslotted search results, not slotted candidates.
+const MAX_CURRENT_UNSLOTTED_OPTIONS = 120;
+const MAX_ENTRY_OFFSET = 900;
+const MAX_SLOTTED_CONTINUATION_PAGES = MAX_ENTRY_OFFSET;
+const MAX_UNSLOTTED_CONTINUATION_PAGES = MAX_CURRENT_UNSLOTTED_OPTIONS;
+
+type EntryFormContext = Pick<UnslottedEntryResponse, "user" | "activeXId" | "submitBlock" | "initialProfile" | "xIdOptions" | "softwareSuggestions" | "iconCandidates" | "channelCandidates">;
+function entryFormContextKey(page: EntryFormContext): string {
+  return JSON.stringify([page.user, page.activeXId, page.submitBlock, page.initialProfile,
+    page.xIdOptions, page.softwareSuggestions, page.iconCandidates, page.channelCandidates]);
+}
 
 function appendUniqueOptions<T extends { id: string }>(
   target: T[],
@@ -193,25 +202,16 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
       if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
-      if (!initial.truncated) {
-        if (initial.nextOffset !== null) return { status: "unavailable" };
-        return options.length > MAX_CURRENT_ENTRY_OPTIONS
-          ? { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } }
-          : first;
-      }
-      if (initial.nextOffset !== null &&
-          (!Number.isSafeInteger(initial.nextOffset) || initial.nextOffset <= 0 || initial.nextOffset > 900)) {
-        return { status: "unavailable" };
-      }
-      if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
-        return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
-      }
-      if (initial.nextOffset === null || options.length === 0) return { status: "unavailable" };
+      if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
+      const acceptingCount = options.length - Number(options.some(option => option.id === initial.event.id));
+      if (initial.nextOffset === null || initial.nextOffset !== acceptingCount || acceptingCount <= 0 ||
+          initial.nextOffset > MAX_ENTRY_OFFSET) return { status: "unavailable" };
+      const initialContext = entryFormContextKey(initial);
 
       let previousOffset = 0;
       let cursor: number | null = initial.nextOffset;
-      for (let pageNumber = 0; pageNumber < MAX_ENTRY_CONTINUATION_PAGES; pageNumber += 1) {
-        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > 900) {
+      for (let pageNumber = 0; pageNumber < MAX_SLOTTED_CONTINUATION_PAGES; pageNumber += 1) {
+        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > MAX_ENTRY_OFFSET) {
           return { status: "unavailable" };
         }
         const currentOffset = cursor;
@@ -231,20 +231,18 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         if (pageResult.status !== "ok" || pageResult.data.kind !== "ready") return pageResult;
         const page = pageResult.data;
         if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
-            page.user.id !== initial.user.id || page.activeXId !== initial.activeXId ||
-            JSON.stringify(page.slot) !== JSON.stringify(initial.slot) ||
+            entryFormContextKey(page) !== initialContext || page.activeXName !== initial.activeXName ||
+            page.slotPart !== initial.slotPart || JSON.stringify(page.slot) !== JSON.stringify(initial.slot) ||
             JSON.stringify(page.event) !== JSON.stringify(initial.event)) {
           return { status: "unavailable" };
         }
         if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };
         if (page.truncated && page.nextOffset !== null &&
-            (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= currentOffset || page.nextOffset > 900)) {
+            (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset > MAX_ENTRY_OFFSET)) {
           return { status: "unavailable" };
         }
         if (!appendUniqueOptions(options, seen, page.eventOptions)) return { status: "unavailable" };
-        if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
-          return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
-        }
+
         if (!page.truncated) {
           return { status: "ok", data: { ...initial, eventOptions: options, truncated: false, nextOffset: null } };
         }
@@ -267,37 +265,27 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
       if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
-      if (!initial.truncated) {
-        if (initial.nextOffset !== null) return { status: "unavailable" };
-        return options.length > MAX_CURRENT_ENTRY_OPTIONS
-          ? { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } }
-          : first;
-      }
-      if (initial.nextOffset !== null &&
-          (!Number.isSafeInteger(initial.nextOffset) || initial.nextOffset <= 0 || initial.nextOffset > 900)) {
-        return { status: "unavailable" };
-      }
-      if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
-        return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
-      }
-      if (initial.nextOffset === null || options.length === 0) return { status: "unavailable" };
+      if (options.length > MAX_CURRENT_UNSLOTTED_OPTIONS) return { status: "unavailable" };
+      if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
+      if (initial.nextOffset === null || initial.nextOffset !== options.length || options.length === 0 ||
+          initial.nextOffset >= MAX_CURRENT_UNSLOTTED_OPTIONS) return { status: "unavailable" };
+      const initialContext = entryFormContextKey(initial);
 
       let previousOffset = 0;
       let cursor: number | null = initial.nextOffset;
-      for (let pageNumber = 0; pageNumber < MAX_ENTRY_CONTINUATION_PAGES; pageNumber += 1) {
-        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > 900) {
+      for (let pageNumber = 0; pageNumber < MAX_UNSLOTTED_CONTINUATION_PAGES; pageNumber += 1) {
+        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor >= MAX_CURRENT_UNSLOTTED_OPTIONS) {
           return { status: "unavailable" };
         }
         const currentOffset = cursor;
         const pageResult = await readInitialEntry(
           fetchFn,
-          url("entry/unslotted", {
-            event_q: initial.eventQuery,
-            event_scope: "current-prefix",
+          // Repeat the original URL, preserving ambiguous and clipped raw queries.
+          target + "&" + new URLSearchParams({
             offset: String(currentOffset),
             options_snapshot_at: String(initial.optionsSnapshotAt),
             read_scope: initial.readScope,
-          }),
+          }).toString(),
           signal,
           UnslottedEntryResponseSchema.safeParse,
           false,
@@ -307,19 +295,17 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         }
         const page = pageResult.data;
         if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
-            page.user.id !== initial.user.id || page.activeXId !== initial.activeXId ||
-            page.eventQuery !== initial.eventQuery) {
+            entryFormContextKey(page) !== initialContext || page.eventQuery !== initial.eventQuery) {
           return { status: "unavailable" };
         }
         if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };
         if (page.truncated && page.nextOffset !== null &&
-            (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= currentOffset || page.nextOffset > 900)) {
+            (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset >= MAX_CURRENT_UNSLOTTED_OPTIONS)) {
           return { status: "unavailable" };
         }
         if (!appendUniqueOptions(options, seen, page.eventOptions)) return { status: "unavailable" };
-        if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
-          return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
-        }
+        if (options.length > MAX_CURRENT_UNSLOTTED_OPTIONS ||
+            (options.length === MAX_CURRENT_UNSLOTTED_OPTIONS && page.truncated)) return { status: "unavailable" };
         if (!page.truncated) {
           return { status: "ok", data: { ...initial, eventOptions: options, truncated: false, nextOffset: null } };
         }

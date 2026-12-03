@@ -149,7 +149,7 @@ test("MIG-0716 U01a: both initial GETs encode only the named query and preserve 
       assert.equal(parsed.searchParams.get("event_scope"), method === "getUnslottedEntry" ? "current-prefix" : null);
       assert.equal(parsed.searchParams.has("offset"), false);
       if (value) assert.match(target, /%2F100%25\+%2B\+%3F%26offset%3D900/);
-      else assert.equal(target, `/api/personal/entry/${path}`);
+      else assert.equal(target, `/api/personal/entry/${path}${method === "getUnslottedEntry" ? "?event_scope=current-prefix" : ""}`);
       assert.deepEqual(init, { method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error", headers: { accept: "application/json" }, signal });
     }
   }
@@ -198,7 +198,7 @@ test("MIG-0716 U01b: Entry option lists are aggregated only across matching rece
     assert.equal(calls[1].init.cache, "no-store");
     if (method === "getUnslottedEntry") {
       assert.equal(continuation.searchParams.get("event_scope"), "current-prefix");
-      assert.equal(continuation.searchParams.get("event_q"), first.eventQuery);
+      assert.equal(continuation.searchParams.get("event_q"), query);
     }
   }
 });
@@ -218,6 +218,9 @@ test("MIG-0716 U01b: partial, duplicate, drifting or non-advancing Entry pages f
   ]) {
     for (const mutate of [
       page => { page.readScope = "b".repeat(64); },
+      page => { page.submitBlock = "pending"; },
+      page => { page.initialProfile.display_name = "changed"; },
+      page => { page.truncated = true; page.nextOffset = 3; },
       page => { page.eventOptions = [makeOption("first")]; },
       page => { page.truncated = true; page.nextOffset = 1; },
       page => { page.truncated = true; page.nextOffset = null; },
@@ -239,7 +242,7 @@ test("MIG-0716 U01b: partial, duplicate, drifting or non-advancing Entry pages f
   }
 });
 
-test("MIG-0716 U01b: complete Entry prefix is capped at 120 unique options", async () => {
+test("MIG-0716 U01b: only unslotted is capped at 120; slotted retains all candidates", async () => {
   const makeOption = (id, slotted) => ({
     id, title: id, parts_json: null, youtube_description_template: null,
     required_video_fields_json: null, custom_questions: [],
@@ -254,17 +257,38 @@ test("MIG-0716 U01b: complete Entry prefix is capped at 120 unique options", asy
     first.truncated = true;
     first.nextOffset = 100;
     const second = fixture();
-    second.eventOptions = Array.from({ length: 30 }, (_, i) => makeOption(String(i + 100), slotted));
+    const total = slotted ? 130 : 120;
+    second.eventOptions = Array.from({ length: total - 100 }, (_, i) => makeOption(String(i + 100), slotted));
     second.truncated = false;
     second.nextOffset = null;
     let calls = 0;
     const result = await createPersonalApi(async () => respond(200, ++calls === 1 ? first : second))[method](query);
     assert.equal(result.status, "ok");
-    assert.equal(result.data.eventOptions.length, 120);
-    assert.deepEqual(result.data.eventOptions.map(option => option.id), Array.from({ length: 120 }, (_, i) => String(i)));
+    assert.equal(result.data.eventOptions.length, total);
+    assert.deepEqual(result.data.eventOptions.map(option => option.id), Array.from({ length: total }, (_, i) => String(i)));
     assert.equal(result.data.truncated, false);
     assert.equal(result.data.nextOffset, null);
   }
+});
+
+test("MIG-0716 U01b: continuation replays raw event_q and rejects malformed scoped prefixes", async () => {
+  const option = id => ({ id, title: id, parts_json: null, youtube_description_template: null,
+    required_video_fields_json: null, custom_questions: [], status_label: "受付中" });
+  const raw = ["", " A ".repeat(40) + "🎬"];
+  const first = { ...unslottedRead(), eventQuery: "", eventOptions: [option("first")], truncated: true, nextOffset: 1 };
+  const last = { ...unslottedRead(), eventQuery: "", eventOptions: [option("last")] };
+  const targets = [];
+  const result = await createPersonalApi(async target => {
+    targets.push(new URL(target, "https://flamenode.test"));
+    return respond(200, targets.length === 1 ? first : last);
+  }).getUnslottedEntry(raw);
+  assert.equal(result.status, "ok");
+  assert.equal(targets.length, 2);
+  for (const target of targets) assert.deepEqual(target.searchParams.getAll("event_q"), raw);
+  const oversized = { ...unslottedRead(), eventOptions: Array.from({ length: 121 }, (_, i) => option(String(i))) };
+  assert.deepEqual(await createPersonalApi(async () => respond(200, oversized)).getUnslottedEntry("q"), { status: "unavailable" });
+  const incomplete = { ...oversized, eventOptions: oversized.eventOptions.slice(0, 120), truncated: true, nextOffset: null };
+  assert.deepEqual(await createPersonalApi(async () => respond(200, incomplete)).getUnslottedEntry("q"), { status: "unavailable" });
 });
 
 test("MIG-0716 U01b: raw repeated event_q values survive the Personal API boundary", async () => {
@@ -290,7 +314,7 @@ test("MIG-0716 U01b: raw repeated event_q values survive the Personal API bounda
     assert.deepEqual(parsed.searchParams.getAll("event_q"), values,
       "preserve all raw keys, including duplicates and empty values");
     assert.equal(parsed.searchParams.get("event_scope"), "current-prefix");
-    assert.deepEqual([...parsed.searchParams.keys()], values.length ? ["event_q", "event_scope"] : ["event_scope"]);
+    assert.deepEqual([...parsed.searchParams.keys()], [...values.map(() => "event_q"), "event_scope"]);
     assert.equal(parsed.searchParams.has("offset"), false);
     assert.deepEqual(init, {
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
