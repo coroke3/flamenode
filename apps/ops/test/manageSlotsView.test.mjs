@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { groupDisplaySlots, partLabels } from "../.test-dist/apps/ops/src/routes/manage/slotParts.js";
 import { SlotList, slotStatusLabel, slotTimeLabel, validateSlotListOperation } from "../.test-dist/apps/ops/src/routes/manage/SlotList.js";
-import { EventSlots, EventSlotsView } from "../.test-dist/apps/ops/src/routes/manage/EventSlots.js";
+import { EventSlots, EventSlotsView, bindSlotWriteIntents } from "../.test-dist/apps/ops/src/routes/manage/EventSlots.js";
 
 const slot = (id, opts = {}) => ({
   id, event_id: "ev id", slot_label: null, start_time: null, sort_order: 0,
@@ -1432,4 +1432,47 @@ test("MIG-0722 U02a: CURRENT zero-total empty state is distinct from an empty fi
     }
   }
   assert.equal(invoked, 0, "render must not dispatch any write");
+});
+
+test("MIG-0722 U03a-4: form and list callbacks pass through one canonical intent snapshot", async () => {
+  const calls = [];
+  const actions = {
+    onGenerate: async body => { calls.push({ kind: "generate", body }); return { ok: true, created: 3 }; },
+    onClearAvailable: async () => { calls.push({ kind: "clear" }); return { ok: true }; },
+    onAction: async operation => { calls.push({ kind: "list", operation }); return { ok: true }; },
+    canManageSubmittedSlots: true,
+  };
+  const bound = bindSlotWriteIntents("ev1", actions);
+  assert.equal(bound.canManageSubmittedSlots, true);
+
+  assert.deepEqual(await bound.onGenerate({
+    mode: "count", count: 3, start_index: 0, label_prefix: " No. ",
+  }), { ok: true, created: 3 });
+  assert.deepEqual(calls[0], {
+    kind: "generate",
+    body: { mode: "count", count: 3, start_index: 0, label_prefix: "No." },
+  }, "generation callback receives the planner's single-read normalized body");
+
+  assert.deepEqual(await bound.onClearAvailable(), { ok: true });
+  assert.deepEqual(calls[1], { kind: "clear" });
+
+  assert.deepEqual(await bound.onAction({
+    kind: "batch-label", slotIds: ["slot-a", "slot-b"], label: "  Label  ",
+  }), { ok: true });
+  assert.deepEqual(calls[2], {
+    kind: "list",
+    operation: { kind: "batch-label", slotIds: ["slot-a", "slot-b"], label: "Label" },
+  }, "list callback receives a fresh operation rebuilt from the validated intent");
+
+  const invalid = bindSlotWriteIntents("ev/1", actions);
+  for (const result of [
+    await invalid.onGenerate({ mode: "count", count: 3, start_index: 1, label_prefix: "No." }),
+    await invalid.onClearAvailable(),
+    await invalid.onAction({ kind: "release", slotId: "slot-a" }),
+  ]) {
+    assert.deepEqual(result, { ok: false, message: "枠操作の入力を確認してください。" });
+  }
+  assert.deepEqual(await bound.onAction({ kind: "release", slotId: "slot/a" }),
+    { ok: false, message: "枠操作の入力を確認してください。" });
+  assert.equal(calls.length, 3, "invalid event/slot targets never reach any adapter");
 });

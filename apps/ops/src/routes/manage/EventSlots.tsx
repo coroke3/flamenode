@@ -5,6 +5,7 @@ import type { OpsFetch, OpsResult } from "../../api/read.js";
 import { listSlots, normalizeSlotFilter, type ManageSlotsList } from "../../api/manageSlots.js";
 import { SlotList, type SlotListOperation, type SlotListActionResult } from "./SlotList.js";
 import { SlotBatchForm, slotBatchSuccessMessage, type SlotGenerateRequest, type SlotMutationResult } from "./SlotBatchForm.js";
+import { planSlotGenerate, planSlotClearAvailable, planSlotListAction, type SlotWriteIntent } from "../../api/slotWriteIntent.js";
 
 /** U02b only: explicit, all-or-nothing callback injection; no HTTP write client. */
 export type SlotWriteActions = {
@@ -13,6 +14,60 @@ export type SlotWriteActions = {
   onAction: (operation: SlotListOperation) => Promise<SlotListActionResult>;
   canManageSubmittedSlots?: boolean;
 };
+
+const INVALID_SLOT_WRITE_MESSAGE = "枠操作の入力を確認してください。";
+
+function slotListOperationFromIntent(intent: SlotWriteIntent): SlotListOperation | null {
+  switch (intent.action) {
+    case "deleteSlot":
+      return { kind: "delete", slotId: intent.slotId };
+    case "releaseSlot":
+      return { kind: "release", slotId: intent.slotId };
+    case "forceReleaseSubmittedSlot":
+      return { kind: "force-release-submitted", slotId: intent.slotId };
+    case "releaseSubmittedVideoKeepReservation":
+      return { kind: "release-submitted-video", slotId: intent.slotId };
+    case "batchDeleteAvailableSlots":
+      return { kind: "batch-delete", slotIds: [...intent.body.slot_ids] };
+    case "batchReleaseReservedSlots":
+      return { kind: "batch-release", slotIds: [...intent.body.slot_ids] };
+    case "batchUpdateSlotLabels":
+      return { kind: "batch-label", slotIds: [...intent.body.slot_ids], label: intent.body.label };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Bind the existing UI callbacks to the canonical intent planner before any
+ * adapter can observe them. This only stages a validated in-memory intent;
+ * it does not construct URLs or dispatch HTTP requests.
+ */
+export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions): SlotWriteActions {
+  return {
+    onGenerate: request => {
+      const intent = planSlotGenerate(eventId, request);
+      return intent?.action === "generateSlotsBatch"
+        ? actions.onGenerate(intent.body)
+        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
+    },
+    onClearAvailable: () => {
+      const intent = planSlotClearAvailable(eventId);
+      return intent?.action === "deleteAvailableSlots"
+        ? actions.onClearAvailable()
+        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
+    },
+    onAction: operation => {
+      const intent = planSlotListAction(eventId, operation);
+      const normalized = intent ? slotListOperationFromIntent(intent) : null;
+      return normalized
+        ? actions.onAction(normalized)
+        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
+    },
+    ...(actions.canManageSubmittedSlots === undefined
+      ? {} : { canManageSubmittedSlots: actions.canManageSubmittedSlots }),
+  };
+}
 
 const FILTERS = [
   ["all", "すべて"],
@@ -41,6 +96,7 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
     typeof writeActions.onGenerate === "function" &&
     typeof writeActions.onClearAvailable === "function" &&
     typeof writeActions.onAction === "function" ? writeActions : null;
+  const preparedWrites = writes ? bindSlotWriteIntents(eventId, writes) : null;
   // CURRENT permits global admins AND event.slots staff to use submitted-slot
   // operations. Authorized GET grants event access; every future Hono write
   // still requires independent server-side authorization and audit.
@@ -62,8 +118,8 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
         </Link>
       ))}
     </nav>
-    {writes && <SlotBatchForm eventId={eventId} totalSlots={data.total}
-      onGenerate={writes.onGenerate} onClearAvailable={writes.onClearAvailable}
+    {preparedWrites && <SlotBatchForm eventId={eventId} totalSlots={data.total}
+      onGenerate={preparedWrites.onGenerate} onClearAvailable={preparedWrites.onClearAvailable}
       onChanged={onChanged} writeBlocked={writeBlocked} canStartWrite={canStartWrite} />}
     <section className="manage-section" aria-label="枠一覧">
       <h2 className="fn-console-eyebrow">{`枠一覧 (${data.slots.length})`}</h2>
@@ -72,9 +128,9 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
         actions={[{ href: url, label: "イベント概要へ", variant: "ghost" }]} />
         : <SlotList eventId={eventId} slots={data.slots}
           partGapMinutes={data.event.slot_part_gap_minutes} parts={data.event.parts}
-          onAction={writes?.onAction} onChanged={onChanged} onClearFailure={onClearFailure}
+          onAction={preparedWrites?.onAction} onChanged={onChanged} onClearFailure={onClearFailure}
           writeBlocked={writeBlocked} canStartWrite={canStartWrite}
-          canManageSubmittedSlots={Boolean(writes?.canManageSubmittedSlots)} />}
+          canManageSubmittedSlots={Boolean(preparedWrites?.canManageSubmittedSlots)} />}
     </section>
   </div>;
 }
