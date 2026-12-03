@@ -83,6 +83,16 @@ function validResolvedEditMode(page: EditPageWithHeader, requested: PrivilegeMod
   return page.access.privilegeMode === expected;
 }
 
+// CURRENT/Hono derive canEditAnySection from exactly the eight VideoForm
+// sections. Visibility and collaboration permissions are separate controls;
+// a contradictory summary must not alter the warning or submit-blocked copy.
+function validEditAccessSummary(page: EditPageWithHeader): boolean {
+  const sections = page.access.sections;
+  const expected = sections.identity || sections.basics || sections.youtube || sections.credits ||
+    sections.descriptions || sections.members || sections.memberChapters || sections.primaryEvent;
+  return page.access.canEditAnySection === expected;
+}
+
 // CURRENT's editor receives only public member rows, in stored order.
 // Hono selects is_public_member = 1 with a 101st-row overflow sentinel.
 // The complete form receipt cannot contain hidden editors or contradict
@@ -104,7 +114,7 @@ export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: str
   const { page, options } = snapshot;
   const { video, user, access } = page;
   if (!validResolvedEditMode(page, access.privilegeMode) ||
-      !validEditMemberInventory(page) || options.kind !== "ready" ||
+      !validEditAccessSummary(page) || !validEditMemberInventory(page) || options.kind !== "ready" ||
       options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
       !validEditCustomAnswers(options.customAnswers) ||
@@ -188,7 +198,7 @@ export async function readEditSnapshot({ api, videoId, mode, signal }: {
   if (result.status !== "ok") return result;
   const page = result.data;
   if (page.kind !== "no_access" &&
-      (page.video.id !== videoId || !validResolvedEditMode(page, mode))) return UNAVAILABLE;
+      (page.video.id !== videoId || !validResolvedEditMode(page, mode) || !validEditAccessSummary(page))) return UNAVAILABLE;
   if (page.kind !== "edit") return { status: "ok", data: { kind: "read_only", page } };
   if (!validEditMemberInventory(page)) return UNAVAILABLE;
 

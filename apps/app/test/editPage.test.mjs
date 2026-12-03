@@ -12,13 +12,19 @@ const OPTIONS_SNAPSHOT_AT = 1_700_000_000;
 const NO_ATTACHMENTS = { eventIds: [], events: [] };
 const { MemoryRouter } = await import("react-router-dom");
 
-const access = (over = {}) => ({
-  privilegeMode: "normal", ownership: { isCreatorOwner: true, isCollaboratorOwner: false, isOwner: true },
-  canOfferAdminMode: false, canOfferEventMode: false, membershipHint: "none",
-  sections: { identity: true, basics: true, youtube: true, credits: true, descriptions: true, members: true,
-    memberChapters: true, primaryEvent: true, visibility: true, permissions: true },
-  sectionEventSources: null, eventId: null, eventTitleForMode: null, canEditAnySection: true, ...over,
-});
+const access = (over = {}) => {
+  const sections = {
+    identity: true, basics: true, youtube: true, credits: true, descriptions: true, members: true,
+    memberChapters: true, primaryEvent: true, visibility: true, permissions: true, ...over.sections,
+  };
+  const formKeys = ["identity", "basics", "youtube", "credits", "descriptions", "members", "memberChapters", "primaryEvent"];
+  return {
+    privilegeMode: "normal", ownership: { isCreatorOwner: true, isCollaboratorOwner: false, isOwner: true },
+    canOfferAdminMode: false, canOfferEventMode: false, membershipHint: "none",
+    sectionEventSources: null, eventId: null, eventTitleForMode: null,
+    ...over, sections, canEditAnySection: over.canEditAnySection ?? formKeys.some(key => sections[key]),
+  };
+};
 const enabledSections = (...keys) => Object.fromEntries(Object.keys(access().sections).map((key) => [key, keys.includes(key)]));
 const header = (over = {}) => ({ id: "video-1", title: "既存作品", visibility_status: "private", youtube_video_id: "abcdefghijk", ...over });
 const editPage = (over = {}) => ({
@@ -615,6 +621,7 @@ test("admin edit renders the six CURRENT destinations as native links with one a
 test("admin navigation requires edit kind and both resolved admin mode and server user role", async (t) => {
   const admin = user({ role: "admin" });
   const adminAccess = access({ privilegeMode: "admin" });
+  const adminSwitchAccess = access({ privilegeMode: "admin", sections: enabledSections(), canEditAnySection: false });
   const { container, render } = await mountEdit(t, editApi(access(), { user: user({ role: "user" }) }), { search: "?privileged=admin" });
   assert.ok(overview(container));
   assert.equal(adminMenu(container), null, "requesting admin mode alone does not show the menu");
@@ -622,7 +629,7 @@ test("admin navigation requires edit kind and both resolved admin mode and serve
     [editApi(access({ privilegeMode: "event", canOfferEventMode: true }), { user: admin }), "?privileged=event", true],
     [editApi(adminAccess, { user: user({ role: "user" }) }), "?privileged=admin", false],
     [createVideoEditApi(async () => json({
-      kind: "switch_only", user: admin, video: header(), access: adminAccess, message: "switch_event", events: [],
+      kind: "switch_only", user: admin, video: header(), access: adminSwitchAccess, message: "switch_event", events: [],
     })), "?privileged=admin", true],
   ]) {
     await render({ api, search });
@@ -1268,6 +1275,41 @@ test("MIG-0717 U02c: joined read and future VideoForm projection refuse invalid 
 });
 
 
+test("MIG-0717 U02c: canEditAnySection must equal the eight CURRENT editable form sections", async () => {
+  const keys = ["identity", "basics", "youtube", "credits", "descriptions", "members", "memberChapters", "primaryEvent"];
+  for (let mask = 0; mask < (1 << keys.length); mask++) {
+    const formFlags = Object.fromEntries(keys.map((key, index) => [key, Boolean(mask & (1 << index))]));
+    const sections = { ...enabledSections(), visibility: true, permissions: true, ...formFlags };
+    const expected = keys.some(key => sections[key]);
+    for (const reported of [expected, !expected]) {
+      const page = editPage({ access: access({ sections, canEditAnySection: reported }) });
+      let optionsReads = 0;
+      const api = {
+        getPage: async () => ({ status: "ok", data: page }),
+        getFormOptions: async () => { optionsReads++; return { status: "ok", data: options() }; },
+      };
+      const read = await readEditSnapshot({ api, videoId: "video-1", mode: "normal", signal: new AbortController().signal });
+      assert.equal(read.status, reported === expected ? "ok" : "unavailable");
+      assert.equal(optionsReads, reported === expected ? 1 : 0);
+      const projected = buildEditFormInput({ kind: "editable", page, options: options() }, "https://public.example.invalid");
+      assert.equal(projected !== null, reported === expected);
+    }
+  }
+  const switchPage = reported => ({
+    kind: "switch_only", user: user({ role: "admin" }), video: header(), events: [], message: "switch_admin",
+    access: access({ canOfferAdminMode: true, sections: enabledSections(), canEditAnySection: reported }),
+  });
+  for (const [reported, expected] of [[false, true], [true, false]]) {
+    const page = switchPage(reported);
+    const result = await readEditSnapshot({
+      api: { getPage: async () => ({ status: "ok", data: page }), getFormOptions: async () => assert.fail("switch-only never reads options") },
+      videoId: "video-1", mode: "normal", signal: new AbortController().signal,
+    });
+    assert.equal(result.status === "ok", expected);
+    if (expected) assert.equal(result.data.kind, "read_only");
+  }
+});
+
 test("MIG-0717 U01b: requested privilege and returned role/offer resolve the same edit mode", async () => {
   const modes = ["normal", "admin", "event"];
   for (const requested of modes) for (const resolved of modes) {
@@ -1277,8 +1319,9 @@ test("MIG-0717 U01b: requested privilege and returned role/offer resolve the sam
       const a = access({ privilegeMode: resolved, canOfferEventMode: offered,
         canOfferAdminMode: role === "admin" && resolved !== "admin" });
       for (const kind of ["edit", "switch_only"]) {
-        const page = kind === "edit" ? editPage({ user: user({ role }), access: a }) : {
-          kind, user: user({ role }), access: a, video: header(), events: [], message: "switch_admin",
+        const pageAccess = kind === "edit" ? a : access({ ...a, sections: enabledSections(), canEditAnySection: false });
+        const page = kind === "edit" ? editPage({ user: user({ role }), access: pageAccess }) : {
+          kind, user: user({ role }), access: pageAccess, video: header(), events: [], message: "switch_admin",
         };
         const calls = [];
         const api = {
