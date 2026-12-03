@@ -80,8 +80,32 @@ async function resolveFreeVideoMemberXResolutions(
       id: row.id!,
       approval_status: row.approval_status,
     }));
+    // The shared domain decision still owns collision, alias, and lifecycle
+    // semantics. Index the same raw rows by that decision's JS normalization
+    // once, preserving duplicates and source order within each bucket.
+    // Do not use the SQL-normalized key: SQLite lower/trim is not equivalent
+    // to ECMAScript normalization on legacy text.
+    const aliasesByCandidate = new Map<string, typeof aliases>();
+    for (const row of aliases) {
+      const key = normalizeXId(row.alias_x_id);
+      const bucket = aliasesByCandidate.get(key);
+      if (bucket) bucket.push(row);
+      else aliasesByCandidate.set(key, [row]);
+    }
+    const directByCandidate = new Map<string, typeof directRows>();
+    for (const row of directRows) {
+      const key = normalizeXId(row.id);
+      const bucket = directByCandidate.get(key);
+      if (bucket) bucket.push(row);
+      else directByCandidate.set(key, [row]);
+    }
     for (const candidate of chunk) {
-      result.set(candidate, decideCanonicalXUserResolution({ candidate, aliases, directRows }));
+      const key = normalizeXId(candidate);
+      result.set(candidate, decideCanonicalXUserResolution({
+        candidate,
+        aliases: aliasesByCandidate.get(key) ?? [],
+        directRows: directByCandidate.get(key) ?? [],
+      }));
     }
   }
   return result;

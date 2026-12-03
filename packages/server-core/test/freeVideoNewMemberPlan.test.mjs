@@ -328,6 +328,52 @@ test("MIG-0651 new members: 80, 81 and 100 canonical candidates use one bounded 
   }
 });
 
+test("MIG-0651 new members: 100 mixed canonical, alias, and absent IDs keep one indexed read and exact audit identities", async () => {
+  const sqlite = createSqlite();
+  try {
+    const members = [];
+    const expected = [];
+    let absent = 0;
+    for (let i = 0; i < MAX_VIDEO_MEMBERS; i++) {
+      const candidate = "mixed" + i;
+      const canonical = i % 3 === 1 ? "canonical" + i : candidate;
+      if (i % 3 !== 2) {
+        insert(sqlite, "x_users", {
+          id: canonical, x_name: "Member " + i,
+          approval_status: i % 3 === 0 ? "approved" : "imported",
+        });
+        if (i % 3 === 1) {
+          insert(sqlite, "x_user_aliases", { x_user_id: canonical, alias_x_id: candidate });
+        }
+      } else {
+        absent++;
+      }
+      members.push({ name: "Member " + i, x_user_id: candidate, chapters: [] });
+      expected.push(canonical);
+    }
+    // Interleave all three resolution types; compare audit order and persisted
+    // identities, not just counts. A partition must never discard aliases or
+    // turn an existing canonical member into a pending placeholder.
+    const stats = { reads: 0 };
+    const plan = await buildFreeVideoNewMemberPlan(
+      dbFor(sqlite, stats), args(parsedMemberSubmission(members)),
+    );
+    assert.equal(stats.reads, 1);
+    assert.deepEqual(plan.expectedChanges, [null, absent, MAX_VIDEO_MEMBERS]);
+    const audit = plan.audits.find(row => row.table_name === "video_members_set");
+    assert.ok(audit);
+    assert.deepEqual(audit.after.rows.map(row => row.x_user_id), expected);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM video_members").get().n, 0);
+    executePrepared(sqlite, plan);
+    const persisted = sqlite.prepare(
+      "SELECT x_user_id FROM video_members ORDER BY order_index",
+    ).all();
+    assert.deepEqual(persisted.map(row => row.x_user_id), expected);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users WHERE approval_status='pending'").get().n, absent);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, MAX_VIDEO_MEMBERS);
+  } finally { sqlite.close(); }
+});
+
 test("MIG-0651 new members: invalid chapter index, blank row and too-many members fail before D1 reads", async () => {
   const noDb = { select() { throw Error("unexpected D1 read"); } };
   const empty = parsedMemberSubmission([]);
