@@ -2118,23 +2118,43 @@ function planXIdSlotBindAuthorityReceiptAssertion(
     : sql`json_array(json_extract(value, '$[0]'), json_extract(value, '$[1]'),
         json_extract(value, '$[2]'), json_extract(value, '$[3]'),
         json_extract(value, '$[4]'))`;
+  // The admitted read can become stale before the batch. Bound the raw
+  // transaction-time receipt before JSON escaping/grouping; row LIMIT
+  // alone does not bound bytes. A lazy CASE must reject, never compare a
+  // truncated or masked vector as if it were authoritative. The same
+  // complete multiset (including duplicate counts) is still required.
+  const columns = projection === "authority"
+    ? ["kind", "identity_id"]
+    : ["kind", "identity_id", "target_id", "approval_status", "lookup_id"];
+  const rawBytes = sql.raw(columns.map(name =>
+    "COALESCE(length(CAST(" + name + " AS BLOB)), 0)").join(" + "));
+  const cap = sql.raw(String(XID_SLOT_BIND_AUTHORITY_MAX_ROWS));
+  const bytes = sql.raw(String(XID_SLOT_BIND_AUTHORITY_FENCE_MAX_BYTES));
   return db.run(assertCondition(sql`
-    NOT EXISTS (
-      WITH current_rows AS (${query}),
-      actual_counts AS (
-        SELECT ${actualRow} COLLATE BINARY AS row_key, count(*) AS n
-        FROM current_rows GROUP BY row_key
-      ), expected_counts AS (
-        SELECT ${expectedRow} COLLATE BINARY AS row_key, count(*) AS n
-        FROM json_each(${expectedJson}) GROUP BY row_key
-      ), missing AS (
-        SELECT row_key, n FROM expected_counts
-        EXCEPT SELECT row_key, n FROM actual_counts
-      ), extra AS (
-        SELECT row_key, n FROM actual_counts
-        EXCEPT SELECT row_key, n FROM expected_counts
+    (
+      WITH current_rows AS MATERIALIZED (${query}),
+      raw_size AS MATERIALIZED (
+        SELECT COUNT(*) AS n, COALESCE(SUM(${rawBytes}), 0) AS raw_bytes
+        FROM current_rows
       )
-      SELECT 1 FROM missing UNION ALL SELECT 1 FROM extra
+      SELECT CASE WHEN n > ${cap} OR raw_bytes > ${bytes} THEN 0 ELSE
+        NOT EXISTS (
+          WITH actual_counts AS (
+            SELECT ${actualRow} COLLATE BINARY AS row_key, count(*) AS n
+            FROM current_rows GROUP BY row_key
+          ), expected_counts AS (
+            SELECT ${expectedRow} COLLATE BINARY AS row_key, count(*) AS n
+            FROM json_each(${expectedJson}) GROUP BY row_key
+          ), missing AS (
+            SELECT row_key, n FROM expected_counts
+            EXCEPT SELECT row_key, n FROM actual_counts
+          ), extra AS (
+            SELECT row_key, n FROM actual_counts
+            EXCEPT SELECT row_key, n FROM expected_counts
+          )
+          SELECT 1 FROM missing UNION ALL SELECT 1 FROM extra
+        )
+      END FROM raw_size
     )
   `));
 }

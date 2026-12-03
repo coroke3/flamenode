@@ -2236,6 +2236,54 @@ test("U05x-C2d staged authority reads exact canonical identities and defers inco
         sqlite.exec("ROLLBACK TO authority_fence_case; RELEASE authority_fence_case");
       }
     }
+
+    // A valid earlier read is not a byte bound on the transaction-time
+    // receipt. Exercise both assertions using the real compiled SQL after
+    // a concurrent change, and prove the lazy CASE skips the actual JSON
+    // grouping entirely on a raw-byte or cardinality refusal.
+    let serialized = 0;
+    sqlite.function("observe_fence_tuple", value => { serialized++; return value; });
+    const instrumentedFences = fenceSql.map(query => {
+      assert.match(query.sql, /current_rows AS MATERIALIZED/i);
+      assert.match(query.sql, /raw_size AS MATERIALIZED/i);
+      assert.match(query.sql, /CASE WHEN n > 80 OR raw_bytes > 65536 THEN 0 ELSE/i);
+      const instrumented = query.sql.replace(
+        /SELECT (json_array\([^)]*\)) COLLATE BINARY AS row_key/i,
+        "SELECT observe_fence_tuple($1) COLLATE BINARY AS row_key");
+      assert.notEqual(instrumented,query.sql);
+      return {...query,sql:instrumented};
+    });
+    for (const query of instrumentedFences) {
+      serialized = 0;
+      sqlite.prepare(query.sql).get(...query.params);
+      assert.ok(serialized > 0, "normal multiset comparison executed");
+    }
+    sqlite.exec("CREATE TEMP TABLE staged_fence_effects (label TEXT)");
+    for (const [label, which, mutate] of [
+      ["authority giant ASCII",0,()=>sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')").run("x".repeat(70000))],
+      ["authority giant escaped",0,()=>sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')").run("\u0001".repeat(70000))],
+      ["authority giant UTF-8",0,()=>sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')").run("字".repeat(24000))],
+      ["authority row overflow",0,()=>{for(let i=0;i<81;i++)sqlite.prepare("INSERT INTO x_identity_requests VALUES ('applicant',?,'pending','new_link')").run("late-"+i);}],
+      ["resolution giant target",1,()=>{const id="😀".repeat(20000);sqlite.prepare("INSERT INTO x_users VALUES (?,'approved')").run(id);sqlite.prepare("INSERT INTO x_user_aliases VALUES ('old',?)").run(id);}],
+      ["resolution row overflow",1,()=>{for(let i=0;i<81;i++)sqlite.prepare("INSERT INTO x_user_aliases VALUES ('old','canonical')").run();}],
+    ]) {
+      sqlite.exec("SAVEPOINT late_authority_change");
+      try {
+        mutate();
+        serialized = 0;
+        const query=instrumentedFences[which];
+        sqlite.exec("SAVEPOINT modeled_batch");
+        try {
+          assert.throws(()=>{
+            sqlite.prepare(query.sql).get(...query.params);
+            for(const effect of ["slot","audit","rebuild"])sqlite.prepare("INSERT INTO staged_fence_effects VALUES (?)").run(effect);
+          },/malformed JSON/,label);
+          assert.equal(serialized,0,label+" no actual tuple JSON work");
+        } finally { sqlite.exec("ROLLBACK TO modeled_batch; RELEASE modeled_batch"); }
+        assert.equal(sqlite.prepare("SELECT count(*) AS n FROM staged_fence_effects").get().n,0,label);
+      } finally { sqlite.exec("ROLLBACK TO late_authority_change; RELEASE late_authority_change"); }
+    }
+    sqlite.exec("DROP TABLE staged_fence_effects");
     // Staged-only admission must happen inside SQLite, not after a large
     // identity is transferred to the Worker. CURRENT read-only SQL remains
     // unchanged. Check the actual adapter receipt, not a synthetic sentinel.
