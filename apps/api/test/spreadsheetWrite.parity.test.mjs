@@ -472,7 +472,7 @@ if (runUnderRootTsx(import.meta.url)) {
             assert.deepEqual(current.body,{error:"table_readonly"},table);
             assert.equal(result.status,current.status,table);
             assert.deepEqual(result.body,current.body,table);
-            assert.equal(result.headers.get("cache-control"),"private, no-store",table);
+            assert.equal(result.headers.get("cache-control"),"private, no-store, no-cache, must-revalidate",table);
             assert.equal(honoD1.stats.writes,writes);
             assert.equal(honoD1.stats.batches,batches);
           }
@@ -630,6 +630,58 @@ if (runUnderRootTsx(import.meta.url)) {
       honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-imp-1'").get().name,
       curSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-imp-1'").get().name,
     );
+    // The same 257-character legacy event PK must work for ordinary CRUD,
+    // not just import. One event produces eight Queue targets.
+    const legacyCrudId = "legacy-" + "d".repeat(250);
+    for (const db of [curSqlite, honoSqlite]) {
+      insert(db, "events", { id: legacyCrudId, title: "Before", visibility_status: "private" });
+    }
+    const patch = { table: "events", primaryKey: { id: legacyCrudId },
+      column: "title", value: "After CRUD" };
+    const crudCurrent = await callCurrent(currentDataRoute, "PATCH", "/data", patch);
+    const crudHono = await callHono("PATCH", "/data", patch);
+    assert.equal(crudCurrent.status, 200);
+    assert.equal(crudHono.status, 200);
+    assert.deepEqual(crudHono.body, crudCurrent.body);
+    for (const db of [curSqlite, honoSqlite]) {
+      assert.equal(db.prepare("SELECT title FROM events WHERE id=?").get(legacyCrudId).title, "After CRUD");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue WHERE target_id=?").get(legacyCrudId).n, 3);
+    }
+    // A legacy event ID must survive both eight-target (one event)
+    // and eleven-target (two events) imports, as in CURRENT.
+    const legacyEvents = ["legacy-" + "a".repeat(250), "legacy-" + "b".repeat(250),
+      "legacy-" + "c".repeat(250)];
+    for (const db of [curSqlite, honoSqlite]) {
+      for (const id of legacyEvents) {
+        insert(db, "events", { id, title: "Before", visibility_status: "private" });
+      }
+    }
+    for (const ids of [legacyEvents.slice(0, 1), legacyEvents.slice(1)]) {
+      const rows = ids.map(id => ({ id, title: "After" }));
+      const input = { table: "events", mode: "upsert", rows };
+      const previewCur = await callCurrent(currentImportRoute, "POST", "/import", { ...input, dryRun: true });
+      const previewHono = await callHono("POST", "/import", { ...input, dryRun: true });
+      assert.equal(previewCur.status, 200);
+      assert.equal(previewHono.status, 200);
+      const current = await callCurrent(currentImportRoute, "POST", "/import", {
+        ...input, previewToken: previewCur.body.previewToken,
+      });
+      const migrated = await callHono("POST", "/import", {
+        ...input, previewToken: previewHono.body.previewToken,
+      });
+      assert.equal(current.status, 200);
+      assert.equal(migrated.status, 200);
+      assert.deepEqual(migrated.body, current.body);
+      assert.equal(migrated.body.updated, ids.length);
+      for (const db of [curSqlite, honoSqlite]) {
+        for (const id of ids) {
+          assert.equal(db.prepare("SELECT title FROM events WHERE id = ?").get(id).title, "After");
+          const targets = db.prepare("SELECT target_type, target_id FROM static_rebuild_queue WHERE target_id = ? ORDER BY target_type")
+            .all(id).map(row => ({ ...row }));
+          assert.deepEqual(targets, ["event_base", "event_release", "event_slots"].map(target_type => ({ target_type, target_id: id })));
+        }
+      }
+    }
   });
 
   test("MIG-0638 F-1 & F-5: /export?page= pagination and failure console.error logging with fixed 500 body", async () => {

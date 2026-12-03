@@ -3212,6 +3212,22 @@ test("MIG-0638 RH-004..006: every CRUD queue topology enforces strict actor/PK/a
         assert.equal(stats.batches, batches);
       }
     }
+    // The route preserves valid legacy IDs while the standalone planner
+    // retains its separately reviewed narrow contract. Sparse queues fail.
+    const { planSpreadsheetAtomicAuditedCrud } = await import("../src/routes/admin/spreadsheet/writeValidation.ts");
+    const longTarget = { ...target(0), targetId: "x".repeat(257) };
+    await assert.rejects(() => planSpreadsheetAtomicAuditedCrud(db, ctx, plans()[0], options([longTarget])),
+      { message: "invalid_row" });
+    for (const targets of [[longTarget], [longTarget, ...Array.from({length: 8}, (_, i) => target(i + 1))]]) {
+      const admitted = await buildCrudAtomicBatch(db, ctx, plans()[0], options(targets));
+      assert.equal(admitted.audits.length, 1);
+      assert.equal(admitted.staticRebuildWakeSource, "admin");
+      assert.equal(stats.batches, batches);
+      const sparse = targets.slice();
+      delete sparse[0];
+      await assert.rejects(() => buildCrudAtomicBatch(db, ctx, plans()[0], options(sparse)),
+        { message: "invalid_row" });
+    }
     const valid = await buildCrudAtomicBatch(db, ctx, plans()[0], options([]));
     assert.deepEqual(valid.expectedMutationChanges, [1]);
     await mutateWithAudit(db, valid);
@@ -3641,6 +3657,57 @@ test("MIG-0638 U02: nonce, multi-row import, strict audit and rebuild Queue are 
       assert.equal(candidate.staticRebuildWakeSource, queueTargets.length ? "admin" : undefined);
       assert.equal(stats.batches, batchesBeforeForged, "planning cannot execute D1");
     }
+
+    // All-skipped UPSERT must be nonce-only even when the route composer
+    // receives a nonempty queue. Wide fanout must enforce the same target
+    // shape and actor attribution as the small queue composer.
+    for (const queueTargets of [target("unexpected"), wideTargets]) {
+      await assert.rejects(() => buildImportAtomicBatch(
+        db, ctx, skipped, skippedClaims, options("skipped-queue", { queueTargets }),
+      ), { message: "invalid_row" });
+    }
+    const invalidTargets = [
+      { ...wideTargets[0], requestedByUserId: "other" },
+      { ...wideTargets[0], targetType: "not_a_target" },
+      { ...wideTargets[0], targetId: " " },
+      { ...wideTargets[0], reason: "bad\0reason" },
+      { ...wideTargets[0], reason: "x".repeat(129) },
+      null,
+    ];
+    for (const invalid of invalidTargets) {
+      for (const queueTargets of [[invalid], [invalid, ...wideTargets.slice(1)]]) {
+        await assert.rejects(() => buildImportAtomicBatch(
+          db, ctx, planned, claims, options("invalid-target", { queueTargets }),
+        ), { message: "invalid_row" });
+      }
+    }
+    const sparseWide = wideTargets.slice();
+    delete sparseWide[0];
+    await assert.rejects(() => buildImportAtomicBatch(
+      db, ctx, planned, claims, options("sparse-targets", { queueTargets: sparseWide }),
+    ), { message: "invalid_row" });
+    const legacyTarget = { ...target("legacy")[0], targetId: "x".repeat(257) };
+    await assert.rejects(() => planSpreadsheetAtomicAuditedImport(
+      db, ctx, planned, claims, options("standalone-limit", { queueTargets: [legacyTarget] }),
+    ), { message: "invalid_row" });
+    for (const queueTargets of [[legacyTarget], [legacyTarget, ...wideTargets.slice(1)]]) {
+      const legacyBatch = await buildImportAtomicBatch(
+        db, ctx, planned, claims, options("legacy-route", { queueTargets }),
+      );
+      assert.equal(legacyBatch.audits.length, 3);
+      assert.deepEqual(legacyBatch.expectedMutationChanges.slice(0, 3), [1, 1, 1]);
+      assert.equal(legacyBatch.staticRebuildWakeSource, "admin");
+      assert.equal(stats.batches, batchesBeforeForged);
+    }
+    const noOp = await buildImportAtomicBatch(
+      db, ctx, skipped, skippedClaims, options("nonce-only", { queueTargets: [] }),
+    );
+    assert.deepEqual(noOp.expectedMutationChanges, [1]);
+    assert.equal(noOp.audits.length, 1);
+    assert.equal(noOp.staticRebuildWakeSource, undefined);
+    assert.equal(stats.batches, batchesBeforeForged);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 4);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 1);
 
     // Positive control: a legitimate audited UPSERT must continue to work
     // with the exact original before/after values and CAS snapshot binds.

@@ -61,9 +61,8 @@ import {
   buildSpreadsheetForeignKeyLookups,
   parseSpreadsheetCrudBody,
   buildSpreadsheetGuardedCrudPlanFromSnapshot,
-  planSpreadsheetAtomicAuditedCrud,
   prepareSpreadsheetAtomicCrudBase,
-  validateSpreadsheetCrudQueueTargets,
+  assertSpreadsheetQueueTargets,
   planSpreadsheetGuardedCrud,
   prepareSpreadsheetImportMutationRows,
   prepareSpreadsheetGuardedCrudMutation,
@@ -75,7 +74,6 @@ import {
   type PreparedSpreadsheetCrudMutation,
   type SpreadsheetImportMutationPlan,
   type SpreadsheetImportRowValidation,
-  SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS,
   SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
   SPREADSHEET_IMPORT_APPLY_MAX_ROWS,
   type SpreadsheetAuditedSqlPlan,
@@ -4500,21 +4498,21 @@ export async function buildCrudAtomicBatch(
     preloaded: ReturnType<typeof auditPreloaded>;
   },
 ): Promise<AtomicAuditMutationInput> {
-  if (
-    options.queueTargets.length >= 1 &&
-    options.queueTargets.length <= SPREADSHEET_ATOMIC_MAX_REBUILD_TARGETS
-  ) {
-    return planSpreadsheetAtomicAuditedCrud(db, ctx, plan, options);
-  }
-  // Same strict actor/PK/audit/bind admission regardless of Queue fanout.
+  // Match CURRENT: one route composer for all fanout sizes, including
+  // legacy IDs longer than the standalone planner's 256-character cap.
   const base = prepareSpreadsheetAtomicCrudBase(db, ctx, plan, options);
-  validateSpreadsheetCrudQueueTargets(options.queueTargets, options.authorizedActorId);
+  assertSpreadsheetQueueTargets(options.queueTargets, options.authorizedActorId);
   const queue =
     options.queueTargets.length > 0
       ? await buildStaticRebuildQueueBatch(db, options.queueTargets.map(target => ({
           ...target, requestedByUserId: options.authorizedActorId,
         })))
       : { statements: [], expectedChanges: [], acceptedTargetCount: 0 };
+  if ((options.queueTargets.length > 0 &&
+      (queue.acceptedTargetCount < 1 || queue.statements.length < 1)) ||
+      queue.statements.length !== queue.expectedChanges.length) {
+    throw new Error("invalid_row");
+  }
   if (queue.statements.length > SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS) {
     throw new Error(SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED);
   }
