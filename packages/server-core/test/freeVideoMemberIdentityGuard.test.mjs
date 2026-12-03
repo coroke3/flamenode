@@ -144,6 +144,36 @@ test("MIG-0651 identity CAS: 100 handles occupy one D1 bind and detect one stale
   } finally { db.close(); }
 });
 
+test("MIG-0651 identity CAS: existence probes preserve absent, duplicate and mixed-row policy", () => {
+  const db = createSqlite();
+  try {
+    for (const id of ["target", "other"]) {
+      insert(db, "x_users", { id, x_name: id, approval_status: "approved" });
+    }
+    insert(db, "x_user_aliases", { alias_x_id: "alias", x_user_id: "target" });
+    insert(db, "x_user_aliases", { alias_x_id: "ALIAS", x_user_id: "target" });
+    const absent = identity("newone", "newone", true)[0];
+    const direct = identity("target")[0];
+    const alias = identity("alias", "target")[0];
+    for (const entries of [[absent, direct, alias], [alias, direct, absent]]) {
+      assertGuard(db, entries, true, "equivalent aliases are not a new rejection");
+    }
+    assertGuard(db, identity("newone", "other", true), false);
+    assertGuard(db, identity("alias", "alias", true), false);
+    assertGuard(db, identity("missing"), false);
+    insert(db, "x_users", { id: "alias", x_name: "Shadow", approval_status: "rejected" });
+    assertGuard(db, [absent, direct, alias], true, "rejected direct shadow does not conflict");
+    db.prepare("UPDATE x_users SET approval_status='approved' WHERE id='alias'").run();
+    assertGuard(db, [absent, direct, alias], false, "late conflicting direct identity aborts");
+    db.prepare("UPDATE x_users SET approval_status='rejected' WHERE id='alias'").run();
+    insert(db, "x_users", { id: "@alias", x_name: "Duplicate", approval_status: "rejected" });
+    assertGuard(db, [alias, direct, absent], false, "second direct match suffices even if rejected");
+    db.prepare("DELETE FROM x_users WHERE id='@alias'").run();
+    db.prepare("UPDATE x_user_aliases SET x_user_id='other' WHERE alias_x_id='ALIAS'").run();
+    assertGuard(db, [direct, absent, alias], false, "one mismatched alias target aborts");
+  } finally { db.close(); }
+});
+
 test("MIG-0651 identity CAS: 100 mixed handles use normalized expression indexes instead of scans", () => {
   const db = createSqlite();
   try {
@@ -171,6 +201,8 @@ test("MIG-0651 identity CAS: 100 mixed handles use normalized expression indexes
     ];
     const compiled = dialect.sqlToQuery(buildFreeVideoMemberIdentityGuardSql(entries));
     assert.equal(compiled.params.length, 1, "100 inputs stay inside one D1 JSON bind");
+    assert.doesNotMatch(compiled.sql, /COUNT\s*\(/i);
+    assert.match(compiled.sql, /LIMIT 1 OFFSET 1/);
     const details = db.prepare("EXPLAIN QUERY PLAN " + compiled.sql)
       .all(...compiled.params).map(row => row.detail);
     assert.ok(details.some(row => row.includes("SEARCH d USING INDEX x_users_canonical_norm_id_idx")),

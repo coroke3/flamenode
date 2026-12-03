@@ -38,50 +38,51 @@ export function buildFreeVideoMemberIdentityGuardSql(
              json_extract(value, '$.canonical') AS target_id,
              json_extract(value, '$.allowAbsent') AS allow_absent
       FROM json_each(${payload})
-    ),
-    -- Each normalized identity is probed through the matching expression
-    -- index. Avoid joining two separately grouped CTEs through unindexed
-    -- raw_id columns: for 100 members that join caused cubic comparisons.
-    metrics AS MATERIALIZED (
-      SELECT i.raw_id, i.target_id, i.allow_absent,
-        (SELECT COUNT(*) FROM x_users d
-         WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
-        ) AS direct_count,
-        (SELECT COUNT(*) FROM x_users d
-         WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
-           AND COALESCE(d.approval_status, '') IN ('pending','approved','imported')
-           AND lower(trim(ltrim(trim(d.id), '@'))) = i.target_id
-        ) AS matching_direct,
-        (SELECT COUNT(*) FROM x_users d
-         WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
-           AND COALESCE(d.approval_status, '') IN ('pending','approved','imported')
-           AND lower(trim(ltrim(trim(d.id), '@'))) <> i.target_id
-        ) AS different_direct,
-        (SELECT COUNT(*) FROM x_user_aliases a
-         WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
-        ) AS alias_count,
-        (SELECT COUNT(*) FROM x_user_aliases a
-         LEFT JOIN x_users target
-           ON lower(trim(ltrim(trim(target.id), '@'))) =
-              lower(trim(ltrim(trim(a.x_user_id), '@')))
-         WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
-           AND (target.id IS NULL
-             OR COALESCE(target.approval_status, '') NOT IN ('pending','approved','imported')
-             OR lower(trim(ltrim(trim(target.id), '@'))) <> i.target_id)
-        ) AS bad_alias_count
-      FROM incoming i
     )
+    -- Choose the relevant indexed existence probes for each incoming row.
+    -- The second direct match alone establishes ambiguity. No full counts
+    -- or materialized metrics are needed; a stale row can stop the guard.
     SELECT CASE WHEN NOT EXISTS (
-      SELECT 1 FROM metrics m
-      WHERE m.direct_count > 1
-         OR (m.allow_absent = 1 AND (m.direct_count > 0 OR m.alias_count > 0))
-         OR (m.alias_count = 0 AND NOT (
-           (m.direct_count = 0 AND m.target_id = m.raw_id AND m.allow_absent = 1)
-           OR (m.direct_count = 1 AND m.matching_direct = 1)
-         ))
-         OR (m.alias_count > 0 AND (
-           m.bad_alias_count > 0 OR m.different_direct > 0
-         ))
+      SELECT 1 FROM incoming i
+      WHERE CASE WHEN i.allow_absent = 1 THEN
+        i.target_id <> i.raw_id
+        OR EXISTS (
+          SELECT 1 FROM x_users d
+          WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
+        )
+        OR EXISTS (
+          SELECT 1 FROM x_user_aliases a
+          WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
+        )
+      ELSE CASE WHEN EXISTS (
+        SELECT 1 FROM x_users d
+        WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
+        LIMIT 1 OFFSET 1
+      ) THEN 1
+      WHEN EXISTS (
+        SELECT 1 FROM x_user_aliases a
+        WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
+      ) THEN EXISTS (
+        SELECT 1 FROM x_user_aliases a
+        LEFT JOIN x_users target
+          ON lower(trim(ltrim(trim(target.id), '@'))) =
+             lower(trim(ltrim(trim(a.x_user_id), '@')))
+        WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = i.raw_id
+          AND (target.id IS NULL
+            OR COALESCE(target.approval_status, '') NOT IN ('pending','approved','imported')
+            OR lower(trim(ltrim(trim(target.id), '@'))) <> i.target_id)
+      ) OR EXISTS (
+        SELECT 1 FROM x_users d
+        WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
+          AND COALESCE(d.approval_status, '') IN ('pending','approved','imported')
+          AND lower(trim(ltrim(trim(d.id), '@'))) <> i.target_id
+      )
+      ELSE NOT EXISTS (
+        SELECT 1 FROM x_users d
+        WHERE lower(trim(ltrim(trim(d.id), '@'))) = i.raw_id
+          AND COALESCE(d.approval_status, '') IN ('pending','approved','imported')
+          AND lower(trim(ltrim(trim(d.id), '@'))) = i.target_id
+      ) END END
     ) THEN 1 ELSE json_extract('not-valid-json', '$') END
   `;
 }
