@@ -7466,6 +7466,32 @@ test("MIG-0639: offline HTTP expectation derives from source request factories",
 });
 
 
+test("MIG-0639: X ID merge fixtures isolate actions, samples and padded limit IDs", () => {
+  const scenarios = new Map(buildScenarios({ adminToken: "bench" }).map(scenario => [scenario.id, scenario]));
+  const seen = new Set();
+  for (const id of ["SA-092", "SA-093", "SA-094", "SA-095", "SA-096", "SA-097"]) {
+    for (const kind of ["normal", "limit"]) {
+      for (const i of [0, 1, 28, 29, 35, 36, 49, 64, 65, 99, 100, 200, 999]) {
+        for (const tag of ["cpu_merge_" + id + "_" + kind, "k1", "k1w", "k1a", "c99"]) {
+          const spec = scenarios.get(id).kinds[kind](i, tag);
+          const identities = spec.setup.filter(row => /INSERT(?: OR REPLACE)? INTO x_users\b/.test(row.sql));
+          assert.equal(identities.length, 2, id + "/" + kind);
+          for (const row of identities) {
+            const identity = row.params[0];
+            assert.match(identity, /^[a-z0-9_]{1,20}$/);
+            if (kind === "limit") assert.equal(identity.length, 20);
+            assert.ok(!seen.has(identity), "fixture ID reused: " + identity);
+            seen.add(identity);
+            // Never delete an existing identity with FK SET NULL via REPLACE.
+            assert.match(row.sql, /ON CONFLICT\(id\) DO UPDATE SET/);
+          }
+        }
+      }
+    }
+  }
+  assert.equal(seen.size, 1560);
+});
+
 test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fixtures", async () => {
   const scenarios = new Map(buildScenarios({ adminToken: "bench" }).map((scenario) => [scenario.id, scenario]));
   const cases = [
@@ -7490,7 +7516,12 @@ test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fix
         ["invalid", invalidStatus],
       ]) {
         const spec = scenario.kinds[kind](0, "cpu_merge_" + id + "_" + kind);
-        if (spec.setup) await target.exec(spec.setup);
+        if (spec.setup) {
+          await target.exec(spec.setup);
+          // Same parent+child setup must be replay-safe with real SQLite FKs.
+          // Do this outside the measured request, retaining the HTTP oracle.
+          if (id === "SA-095" || id === "SA-097") await target.exec(spec.setup);
+        }
         const actual = await target.run(spec);
         assert.equal(actual.status, expected, id + "/" + kind + " " + JSON.stringify(actual));
       }
