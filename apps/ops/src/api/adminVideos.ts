@@ -7,10 +7,11 @@ import { getJson, type OpsFetch, type OpsResult } from "./read.js";
  */
 export function adminVideoRowLinks(videoId: string, event: string, isReview: boolean): {
   detail?: string;
+  content?: string;
   members?: string;
   audit?: string;
 } {
-  const links: { detail?: string; members?: string; audit?: string } = {};
+  const links: { detail?: string; content?: string; members?: string; audit?: string } = {};
   if (!videoId || /[\u0000-\u001f\u007f]/.test(videoId)) return links;
   let encoded: string;
   try { encoded = encodeURIComponent(videoId); }
@@ -25,6 +26,10 @@ export function adminVideoRowLinks(videoId: string, event: string, isReview: boo
     return links;
   }
   const path = "/admin/videos/" + encoded;
+  // CURRENT review queue contentHref enters the Personal SPA in normal
+  // privilege mode, independently of the review-event context. Keep the
+  // same exact router-safe ID and let the Personal host authorize the read.
+  if (isReview) links.content = "/dashboard/edit/" + encoded;
   // MIG-0730's current staged member client has a narrower ID admission
   // contract. Keep its links separate until the two owner lanes integrate.
   if (videoId.length <= 64 && videoId === videoId.trim() && !/[\/\\]/.test(videoId)) {

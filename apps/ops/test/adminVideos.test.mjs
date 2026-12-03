@@ -32,7 +32,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), {
 });
 
 test("MIG-0729 U01: row navigation preserves exact path IDs and audit query scope", () => {
-  const routes = [{ path: "/admin/videos/:id" }, { path: "/admin/videos/:id/members" }];
+  const routes = [{ path: "/admin/videos/:id" }, { path: "/admin/videos/:id/members" }, { path: "/dashboard/edit/:id" }];
   const origin = "https://flamenode.invalid";
   for (const id of ["video-1", "vid/1", "作品😀", "a%25b", "a?b#c", "a.b", "a".repeat(64), "a".repeat(65), "a".repeat(256), " video ", "a\\b"]) {
     for (const isReview of [false, true]) {
@@ -40,7 +40,14 @@ test("MIG-0729 U01: row navigation preserves exact path IDs and audit query scop
       const links = adminVideoRowLinks(id, event, isReview);
       const memberEligible = id.length <= 64 && id === id.trim() && !/[\/\\]/.test(id);
       assert.equal(!!links.members, memberEligible, id);
-      for (const href of [links.detail, ...(memberEligible ? [links.members] : [])]) {
+      assert.equal(!!links.content, isReview, id);
+      if (isReview) {
+        assert.equal(links.content, "/dashboard/edit/" + encodeURIComponent(id));
+        const content = new URL(links.content, origin);
+        assert.equal(content.search, "", "CURRENT content review is not privileged or event scoped");
+        assert.equal(content.hash, "");
+      }
+      for (const href of [links.detail, ...(memberEligible ? [links.members] : []), ...(isReview ? [links.content] : [])]) {
         assert.ok(href, id);
         const url = new URL(href, origin);
         const match = matchRoutes(routes, url.pathname)?.at(-1);
@@ -59,16 +66,20 @@ test("MIG-0729 U01: row navigation preserves exact path IDs and audit query scop
     }
   }
   for (const id of [".", "..", "a%2Fb", "%2f", "a".repeat(257)]) {
-    const links = adminVideoRowLinks(id, "", false);
-    assert.equal(links.detail, undefined);
-    assert.equal(links.members, undefined);
-    assert.equal(new URL(links.audit, origin).searchParams.get("record"), id);
+    for (const isReview of [false, true]) {
+      const links = adminVideoRowLinks(id, "", isReview);
+      assert.equal(links.detail, undefined);
+      assert.equal(links.content, undefined);
+      assert.equal(links.members, undefined);
+      assert.equal(new URL(links.audit, origin).searchParams.get("record"), id);
+    }
   }
   for (const id of ["", "\u0000", "x\u001fy", "x\u007fy", "\ud800", "a\udfff"]) {
     assert.deepEqual(adminVideoRowLinks(id, "", true), {});
   }
   const badContext = adminVideoRowLinks("video-1", "\ud800", true);
   assert.equal(badContext.detail, undefined);
+  assert.equal(badContext.content, "/dashboard/edit/video-1", "content is independent of review-event context");
   assert.equal(badContext.members, "/admin/videos/video-1/members");
   assert.equal(badContext.audit, "/admin/audit?table=videos&record=video-1");
   assert.equal(adminVideoRowLinks("video-1", "\ud800", false).detail, "/admin/videos/video-1");

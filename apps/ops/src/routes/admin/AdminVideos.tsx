@@ -85,6 +85,11 @@ function VideoRow({ video, event, isReview }: {
         {links.detail
           ? <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={links.detail}>詳細</OpsLink>
           : <span className="fn-text-muted-sm" aria-disabled="true">詳細リンクを表示できません</span>}{" "}
+        {isReview ? (
+          <>{links.content
+            ? <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={links.content}>内容確認</OpsLink>
+            : <span className="fn-text-muted-sm" aria-disabled="true">内容確認リンクを表示できません</span>}{" "}</>
+        ) : null}
         {links.members
           ? <OpsLink className="fn-btn fn-btn-ghost fn-btn-sm" href={links.members}>参加者</OpsLink>
           : <span className="fn-text-muted-sm" aria-disabled="true">参加者リンクを表示できません</span>}{" "}

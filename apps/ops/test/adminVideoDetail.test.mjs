@@ -1144,8 +1144,17 @@ test("MIG-0729 U01: CURRENT list status badges and review-only event detail navi
         .map(link => [link.textContent.trim(), link.getAttribute("href")]));
       const target = "/admin/videos/video-1" +
         (review && event ? "?event=" + encodeURIComponent(event) : "");
-      assert.deepEqual(links, { "詳細": target, "参加者": "/admin/videos/video-1/members",
+      assert.deepEqual(links, { "詳細": target,
+        ...(review ? { "内容確認": "/dashboard/edit/video-1" } : {}),
+        "参加者": "/admin/videos/video-1/members",
         "監査": "/admin/audit?table=videos&record=video-1" }, listPath);
+      const contentLink = [...row.querySelectorAll("a")].find(link => link.textContent.trim() === "内容確認");
+      if (review) {
+        assert.ok(contentLink, "CURRENT review queue cross-SPA content link");
+        assert.equal(contentLink.getAttribute("href"), "/dashboard/edit/video-1");
+        assert.equal(contentLink.getAttribute("target"), null, "ordinary same-tab document navigation");
+        assert.equal(contentLink.getAttribute("data-discover"), null, "not an Ops router link");
+      } else assert.equal(contentLink, undefined);
       const detailLink = [...row.querySelectorAll("a")].find(link => link.textContent.trim() === "詳細");
       await React.act(async () => detailLink.dispatchEvent(new dom.window.MouseEvent("click", {
         bubbles: true, cancelable: true, button: 0,
@@ -1165,6 +1174,49 @@ test("MIG-0729 U01: CURRENT list status badges and review-only event detail navi
   }
 });
 
+
+test("MIG-0729 U01: malformed review content IDs do not create cross-SPA navigation", async () => {
+  const saved = { window: globalThis.window, document: globalThis.document, act: globalThis.IS_REACT_ACT_ENVIRONMENT };
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {url:"https://flamenode.invalid/admin/videos"});
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const ids = ["video/1", "作品😀", "a%2Fb", ".", "..", "\ud800", "x\u0000y", "a".repeat(257)];
+  let calls = 0;
+  const fetchFn = async (path, init) => {
+    calls++;
+    assert.equal(path, "/api/admin-read/videos?status=review&page=1");
+    assert.equal(init.method, "GET");
+    return json(200, {q:"",status:"review",event:"",paging:{page:1,pageSize:50,total:ids.length},
+      events:[],reviewSummaries:"included",degraded:false,
+      videos:ids.map((id,i)=>({id,title:"Video "+i,source_type:"youtube",youtube_video_id:null,
+        display_name:"Creator",status:"pending",created_at:1700000000,
+        review:{stage_permission_summary:"pending",required_unanswered_count:0}}))});
+  };
+  try {
+    await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:["/admin/videos?status=review"]},
+      React.createElement(AdminVideos,{fetchFn}))));
+    const rows=[...dom.window.document.querySelectorAll("tbody tr")];
+    assert.equal(rows.length,ids.length);
+    for(const [i,row] of rows.entries()){
+      const content=[...row.querySelectorAll("a")].find(a=>a.textContent.trim()==="内容確認");
+      if(i<2)assert.equal(content?.getAttribute("href"),"/dashboard/edit/"+encodeURIComponent(ids[i]));
+      else {
+        assert.equal(content,undefined);
+        assert.match(row.textContent,/内容確認リンクを表示できません/);
+      }
+      assert.equal(row.querySelector("form,button"),null);
+    }
+    assert.equal(calls,1,"no read or write caused by rendering content links");
+  } finally {
+    await React.act(async()=>root.unmount());
+    dom.window.close();
+    if(saved.window===undefined)delete globalThis.window;else globalThis.window=saved.window;
+    if(saved.document===undefined)delete globalThis.document;else globalThis.document=saved.document;
+    if(saved.act===undefined)delete globalThis.IS_REACT_ACT_ENVIRONMENT;else globalThis.IS_REACT_ACT_ENVIRONMENT=saved.act;
+  }
+});
 
 test("MIG-0729 U01/U02: thumbnails use CURRENT same-origin proxy, normalized IDs and safe fallback", async () => {
   const id = "dQw4w9WgXcQ";
