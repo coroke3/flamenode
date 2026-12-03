@@ -1135,6 +1135,87 @@ test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD 
   assert.equal(headCancels, 1, "HEAD must still release the body stream");
 });
 
+test("MIG-0411: stalled unused R2 body cancellation never blocks response or rebuild", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  const metadata = {
+    kind: decision.kind, id: decision.id, key: decision.key, generation: decision.generation,
+  };
+  for (const [method, corrupt, stale] of [
+    ["GET", true, false], ["HEAD", true, false], ["HEAD", false, true], ["HEAD", false, false],
+  ]) {
+    for (const rejectCleanup of [false, true]) {
+      resetRebuildMemory();
+      let settle;
+      let cancels = 0;
+      const sends = [];
+      const body = new ReadableStream({
+        cancel() {
+          cancels++;
+          return new Promise((resolve, reject) => {
+            settle = () => rejectCleanup ? reject(new Error("late cancel failure")) : resolve();
+          });
+        },
+      });
+      const object = {
+        body, size: 18,
+        httpMetadata: { contentType: corrupt ? "application/json" : "text/html" },
+        customMetadata: { ...metadata, generation: stale ? "previous" : GENERATION },
+      };
+      const pending = loadR2PrebuiltHtml({ get: async () => object }, decision, method,
+        { send: async message => { sends.push(message); } }, 1000);
+      try {
+        // A turn boundary, not a wall-clock performance assertion. Cancellation
+        // remains deliberately pending until after the returned receipt.
+        const result = await Promise.race([
+          pending, new Promise(resolve => setImmediate(() => resolve(null))),
+        ]);
+        assert.ok(result, method + ": must settle while cancellation is pending");
+        assert.equal(cancels, 1);
+        if (corrupt) {
+          assert.equal(result.action, "unavailable");
+          assert.equal(result.reason, "corrupt_data");
+        } else {
+          assert.equal(result.action, "serve");
+          assert.equal(result.response.status, 200);
+          assert.equal(result.response.body, null);
+        }
+        await result.rebuild;
+        assert.deepEqual(sends.map(message => message.reason),
+          corrupt ? ["corrupt_data"] : stale ? ["stale_generation"] : []);
+      } finally {
+        settle?.();
+        // Also drain the predecessor on assertion failure; do not leave a
+        // pending test promise or unhandled rejection.
+        await pending;
+        resetRebuildMemory();
+      }
+    }
+  }
+});
+
+test("MIG-0411: synchronous unused-body cancellation errors preserve GET denial and HEAD", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  for (const [method, corrupt] of [["GET", true], ["HEAD", false]]) {
+    let cancels = 0;
+    const result = await loadR2PrebuiltHtml({ get: async () => ({
+      body: { cancel() { cancels++; throw new Error("synchronous cleanup failure"); } },
+      size: 18,
+      httpMetadata: { contentType: corrupt ? "application/json" : "text/html" },
+      customMetadata: { kind: decision.kind, id: decision.id, key: decision.key, generation: decision.generation },
+    }) }, decision, method);
+    assert.equal(cancels, 1);
+    assert.equal(result.action, corrupt ? "unavailable" : "serve");
+    if (corrupt) assert.equal(result.reason, "corrupt_data");
+    else assert.equal(result.response.body, null);
+  }
+});
+
 test("MIG-0411 T06: rejected and synchronously throwing sends do not suppress the next request", async () => {
   const decision = {
     action: "serve", kind: "event", id: "spring-fest-2026",
