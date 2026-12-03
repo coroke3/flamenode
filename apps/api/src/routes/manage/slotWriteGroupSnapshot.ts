@@ -46,9 +46,13 @@ export const SLOT_BATCH_RELEASE_SNAPSHOT_SQL = [
   "(SELECT json_group_array(json_object(" + FIELDS + ")) FROM (",
   " SELECT s.* FROM slots s WHERE s.event_id = ?",
   " AND s.reservation_group_id IN (",
-  " SELECT DISTINCT picked.reservation_group_id FROM slots picked",
-  " WHERE picked.event_id = ?",
-  " AND picked.id IN (SELECT value FROM json_each(?))",
+  // Drive only the DISTINCT anchor-key lookup from the bounded request IDs.
+  // Preserve the bind order and the outer group's original selection order.
+  " SELECT DISTINCT picked.reservation_group_id",
+  " FROM (SELECT ? AS event_id, ? AS selected_ids) AS scope",
+  " CROSS JOIN json_each(scope.selected_ids) AS requested",
+  " CROSS JOIN slots AS picked ON picked.id = requested.value",
+  " WHERE picked.event_id = scope.event_id",
   // CURRENT JS trim() treats *all* ECMAScript whitespace-only keys as solo,
   // not just ASCII spaces. SQLite trim() defaults to U+0020 only; specify the
   // 25-character String.trim() whitespace set explicitly. Keep RAW equality

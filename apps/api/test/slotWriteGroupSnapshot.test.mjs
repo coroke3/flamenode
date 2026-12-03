@@ -230,3 +230,42 @@ test("SA-063 U02c-2a: missing/nonreserved selections refuse release",()=>{
     assert.equal(plan(db,["a"]).ok,true);
   }finally{db.close();}
 });
+
+test("SA-063: dense indexed event uses primary-key lookup for DISTINCT group anchors", () => {
+  const a = row("anchor-a", { group: " raw " });
+  const b = row("anchor-b", { group: " raw " });
+  const c = row("anchor-c", { group: "other" });
+  const blank = row("solo", { group: "\u3000" });
+  const noise = Array.from({ length: 2000 }, (_, i) => row("noise-" + i, { group: "noise-" + i }));
+  const foreign = Array.from({ length: 2000 }, (_, i) =>
+    row("foreign-" + i, { group: " raw ", event: "e2" }));
+  const db = setup([a, b, c, blank, ...noise, ...foreign,
+    row("different-raw", { group: "raw" }), row("blank-peer", { group: "\u3000" })]);
+  try {
+    db.exec("CREATE INDEX slots_event_idx ON slots(event_id, start_time); " +
+      "CREATE INDEX slots_reservation_group_idx ON slots(reservation_group_id)");
+    const ids = ["anchor-b", "anchor-a"];
+    const args = ["e1", "e1", "staff", "e1", JSON.stringify(ids), "e1", "e1", JSON.stringify(ids)];
+    const details = db.prepare("EXPLAIN QUERY PLAN " + SLOT_BATCH_RELEASE_SNAPSHOT_SQL)
+      .all(...args).map(r => r.detail);
+    assert.ok(details.some(detail => /SEARCH picked USING (?:COVERING )?INDEX .*\(id=\?\)/.test(detail)),
+      details.join("\n"));
+    // Two selected anchors of the same raw key must not duplicate the group.
+    const selected = read(db, ids);
+    assert.deepEqual(JSON.parse(selected.slots_json).sort((x,y) => x.id.localeCompare(y.id)), [a,b]);
+    assert.deepEqual(JSON.parse(selected.grouped_slots_json).sort((x,y) => x.id.localeCompare(y.id)), [a,b]);
+    const multi = plan(db, ["anchor-b", "anchor-c"]);
+    assert.equal(multi.ok, true);
+    assert.deepEqual(multi.rows.map(r => r.id).sort(), [a.id,b.id,c.id]);
+    const solo = plan(db, ["solo", "anchor-a"]);
+    assert.equal(solo.ok, true);
+    assert.deepEqual(solo.rows.map(r => r.id).sort(), [a.id,b.id,blank.id]);
+    assert.equal(plan(db, ["anchor-a", "foreign-0"]).ok, false);
+    assert.equal(plan(db, ["anchor-a", "missing"]).ok, false);
+    db.exec("UPDATE slots SET reservation_group_id=' raw ', status='available' WHERE id='noise-0'");
+    assert.equal(plan(db, ["anchor-a"]).ok, false, "nonreserved sibling must reject");
+    db.exec("UPDATE slots SET reservation_group_id=' raw ' WHERE id='noise-1'");
+    assert.equal(JSON.parse(read(db, ["anchor-a"]).grouped_slots_json).length, 4);
+    assert.match(plan(db, ["anchor-a"]).message, /3 件以内/);
+  } finally { db.close(); }
+});
