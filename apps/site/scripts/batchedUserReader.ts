@@ -160,16 +160,25 @@ export async function readUserObjects(
   ids: readonly string[],
   generatedAt: number,
   creatorsPerQuery: number = DEFAULT_CREATORS_PER_QUERY,
+  options: { setD1ReadScope?: (scope: string) => void } = {},
 ): Promise<Map<string, unknown>> {
   if (!Number.isSafeInteger(creatorsPerQuery) || creatorsPerQuery < 1) {
     throw new RangeError("creatorsPerQuery must be a positive safe integer");
   }
   const objects = new Map<string, unknown>();
+  const scopedAll = async (scope: string, sql: string, ...values: unknown[]): Promise<Row[]> => {
+    options.setD1ReadScope?.(`creator:${scope}`);
+    try {
+      return await all(db, sql, ...values);
+    } finally {
+      options.setD1ReadScope?.("unscoped");
+    }
+  };
 
   const profiles = new Map<string, Row>();
   for (const chunk of chunks(ids, PROFILE_CHUNK)) {
-    const rows = await all(
-      db,
+    const rows = await scopedAll(
+      "profiles",
       `SELECT id, x_name, icon_url, profile_text, portfolio_contact,
               youtube_channel_url, other_social_links
        FROM x_users WHERE id IN (${placeholders(chunk.length)}) AND approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})`,
@@ -181,8 +190,8 @@ export async function readUserObjects(
 
   for (const chunk of chunks(listable, Math.min(creatorsPerQuery, MAX_CREATORS_PER_QUERY))) {
     const own = groupBy(
-      await all(
-        db,
+      await scopedAll(
+        "works",
         `SELECT * FROM (
            SELECT ${PROFILE_VIDEO_SELECT},
                   ROW_NUMBER() OVER (PARTITION BY v.creator_x_user_id ORDER BY v.scheduled_time DESC, v.created_at DESC) AS fn_rank,
@@ -198,8 +207,8 @@ export async function readUserObjects(
       "creator_x_user_id", chunk,
     );
     const collabs = groupBy(
-      await all(
-        db,
+      await scopedAll(
+        "collabs",
         `SELECT * FROM (
            SELECT ${COLLAB_VIDEO_SELECT},
                   ROW_NUMBER() OVER (PARTITION BY vm.member_id ORDER BY v.scheduled_time DESC, v.created_at DESC) AS fn_rank,

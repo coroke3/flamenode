@@ -17,7 +17,10 @@ export interface BuildCommand {
   command:string; args:string[]; env:NodeJS.ProcessEnv;
 }
 export interface BuildReport {
-  keys:number; bytes:number; d1Statements:number; elapsedMs:number;
+  keys:number; bytes:number; d1Statements:number; d1ResponseBytes:number|null;
+  d1ReadReceipts:{scope:string;statements:number;responseBytes:number}[];
+  mirrorTables:Record<string,{statements:number;rows:number;pageRows:number[]}>;
+  elapsedMs:number;
   buildElapsedMs:number; generation:string; snapshotDir?:string;
   /** Present only for an explicitly requested, injected nonproduction R2 publication. */
   apiArtifactPublish?:ApiArtifactPublishReport;
@@ -94,6 +97,9 @@ export async function buildPublicSite(
       ? await publishApiArtifacts(result,options.apiArtifactBucket!)
       : undefined;
     const report={keys:result.report.keys,bytes:result.report.bytes,d1Statements:result.report.d1Statements,
+      d1ResponseBytes:result.report.d1ResponseBytes??null,
+      d1ReadReceipts:result.report.d1ReadReceipts??[],
+      mirrorTables:result.report.mirrorTables??{},
       elapsedMs:Math.round(performance.now()-started),
       buildElapsedMs:Math.round(performance.now()-started-result.report.elapsedMs),
       generation:result.report.generation,

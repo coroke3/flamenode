@@ -38,9 +38,9 @@ import {
   type SnapshotManifest,
 } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
-import { mirrorTables } from "./mirrorTables.ts";
+import { mirrorTables, type MirrorTableReport } from "./mirrorTables.ts";
 import { isFixedSnapshotRead } from "./snapshotReadPolicy.ts";
-import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader } from "./readPublicData.ts";
+import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader, type D1ReadReceipt } from "./readPublicData.ts";
 import { DEFAULT_R2_BUILD_BUCKET, readR2Json } from "./readR2Object.ts";
 
 // Keep legacy route-safe IDs (including a leading '_' or '-') while
@@ -128,6 +128,10 @@ export interface ProduceInput {
   nowSec?: number;
   /** Parsed `analytics/trending.json` (GA4 sync output; not derivable from D1). Absent = trending is not produced. */
   trending?: unknown;
+  /** Optional build-only D1 reader scope/receipt hooks; never used by Worker request code. */
+  setD1ReadScope?: (scope: string) => void;
+  getD1ReadReceipts?: () => D1ReadReceipt[];
+  getD1ResponseBytes?: () => number;
 }
 
 export interface ProducedSnapshot {
@@ -312,6 +316,12 @@ export interface ProduceReport {
   keys: number;
   bytes: number;
   d1Statements: number;
+  /** Decoded D1 REST response-body bytes consumed; null for local SQLite inputs. */
+  d1ResponseBytes: number | null;
+  /** Scoped D1 REST request/byte receipts; labels only, no SQL, binds or row data. */
+  d1ReadReceipts: D1ReadReceipt[];
+  /** Per-table/page mirror receipts, including the terminal empty page. */
+  mirrorTables: Record<string, MirrorTableReport>;
   creators: number;
   /** batched: rows copied by the event/video table mirror. */
   mirroredRows: number;
@@ -556,8 +566,17 @@ export function parsePublicBuildGenerationReceipt(rows: unknown): string {
 const PUBLIC_BUILD_GENERATION_SQL =
   "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 1 AND typeof(requested_at) = 'integer'";
 
-async function readPublicBuildGeneration(db: D1Like): Promise<string> {
-  return parsePublicBuildGenerationReceipt(await allRows(db, PUBLIC_BUILD_GENERATION_SQL));
+async function readPublicBuildGeneration(
+  db: D1Like,
+  setD1ReadScope?: (scope: string) => void,
+  scope = "source-generation",
+): Promise<string> {
+  setD1ReadScope?.(scope);
+  try {
+    return parsePublicBuildGenerationReceipt(await allRows(db, PUBLIC_BUILD_GENERATION_SQL));
+  } finally {
+    setD1ReadScope?.("unscoped");
+  }
 }
 
 /** Enumerate the bounded raw inventory before filtering legacy route-unsafe IDs. */
@@ -621,13 +640,26 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
   // Bracket every batched source capture with the MIG-0516 marker. This detects
   // only source mutations whose transaction advances requested_at; it is not
   // an atomic D1 snapshot or a substitute for the final visibility inventories.
-  const sourceGenerationAtStart = batched ? await readPublicBuildGeneration(remote) : null;
+  const sourceGenerationAtStart = batched
+    ? await readPublicBuildGeneration(remote, input.setD1ReadScope, "source-generation:start")
+    : null;
+  async function withD1ReadScope<T>(scope: string, operation: () => Promise<T>): Promise<T> {
+    input.setD1ReadScope?.(scope);
+    try {
+      return await operation();
+    } finally {
+      input.setD1ReadScope?.("unscoped");
+    }
+  }
+  const rebuild = (targetEnv: unknown, target: string, id: string) =>
+    withD1ReadScope(`generator:${target}`, () => rebuildTarget(targetEnv as never, target, id));
   const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openMigratedScratch())) : remote;
   const { env, objects } = captureEnv(generatorDb);
   const realNow = Date.now;
   if (input.nowSec !== undefined) Date.now = () => input.nowSec! * 1000;
   const skippedCreators: string[] = [];
   let mirrorRows = 0;
+  let mirrorTableStats: Record<string, MirrorTableReport> = {};
   try {
     // The direct oracle writes to a local scratch DB that may already contain
     // CURRENT tracking rows. Never overwrite a legacy global index key owned
@@ -643,14 +675,14 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     // Top sections first: CURRENT composes top.json from them (and about-stats reads top_stats).
     for (const target of ["top_recommended", "top_latest", "top_nostalgic", "top_events", "top_announcements", "top_stats", "top_slot_stats"]) {
-      await rebuildTarget(env as never, target, "global");
+      await rebuild(env, target, "global");
     }
-    await rebuildTarget(env as never, "top", "global");
-    await rebuildTarget(env as never, "list_recent", "global");
-    await rebuildTarget(env as never, "recommend_core", "global");
-    await rebuildTarget(env as never, "users_index", "global");
-    await rebuildTarget(env as never, "recommend", "global");
-    await rebuildTarget(env as never, "rules", "global");
+    await rebuild(env, "top", "global");
+    await rebuild(env, "list_recent", "global");
+    await rebuild(env, "recommend_core", "global");
+    await rebuild(env, "users_index", "global");
+    await rebuild(env, "recommend", "global");
+    await rebuild(env, "rules", "global");
 
     const index = normalizeStaticUsersIndex((objects.get("users/index.json") ?? {}) as never);
     const creatorIds = [...new Set((index?.items ?? []).map((entry) => normalizeXId(entry.x_id)))].filter((id) => X_ID_PATTERN.test(id));
@@ -663,9 +695,9 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     let userObjects = objects;
     if (batched) {
-      userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery);
+      userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery, { setD1ReadScope: input.setD1ReadScope });
     } else {
-      for (const id of creatorIds) await rebuildTarget(env as never, "user", id);
+      for (const id of creatorIds) await rebuild(env, "user", id);
     }
     for (const id of creatorIds) if (!userObjects.has(`users/${id}.json`)) skippedCreators.push(id);
 
@@ -677,16 +709,17 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     let evObjects = objects;
     if (batched) {
       evDb = await openMigratedScratch();
-      const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize, { requireEmpty: true });
+      const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize, { requireEmpty: true, setD1ReadScope: input.setD1ReadScope });
       mirrorRows = mirrored.rows;
+      mirrorTableStats = mirrored.tables;
       const captured = captureEnv(evDb);
       evEnv = captured.env;
       evObjects = captured.objects;
     }
     // Read one row past the cap: LIMIT 5000 alone would silently omit an
     // off-index public event from our supposedly complete release inventory.
-    const publicEventRows = await allRows(evDb,
-      `SELECT id FROM events WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1);
+    const publicEventRows = await withD1ReadScope("inventory:public-events", () => allRows(evDb,
+      `SELECT id FROM events WHERE visibility_status = 'public' ORDER BY id ASC LIMIT ?`, ID_LIST_LIMIT + 1));
     const eventIds = verifiedPublicEventIds(publicEventRows);
     // CURRENT's global list and a public event named "index" share the
     // raw events/index.json key and the live tracking-key unique constraint.
@@ -710,18 +743,18 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         },
       };
     }
-    await rebuildTarget(eventIndexEnv as never, "events_index", "global");
+    await rebuild(eventIndexEnv, "events_index", "global");
     const eventIndexPayload = isolateEventIndex ? evObjects.get("events/index.json") : undefined;
     // Only a build-local Map entry, never a real R2 object. If the composed
     // detail is absent, it cannot accidentally inherit the list payload.
     if (isolateEventIndex) evObjects.delete("events/index.json");
     for (const id of eventIds) {
-      for (const target of ["event_base", "event_slots", "event_release", "event"]) await rebuildTarget(evEnv as never, target, id);
+      for (const target of ["event_base", "event_slots", "event_release", "event"]) await rebuild(evEnv, target, id);
     }
-    await rebuildTarget(evEnv as never, "youtube_related_blocklist", "global");
-    await rebuildTarget(evEnv as never, "random_video_pool", "global");
-    const videoIds = await readPublicVideoIds(evDb);
-    for (const id of videoIds) await rebuildTarget(evEnv as never, "video", id);
+    await rebuild(evEnv, "youtube_related_blocklist", "global");
+    await rebuild(evEnv, "random_video_pool", "global");
+    const videoIds = await withD1ReadScope("inventory:public-videos", () => readPublicVideoIds(evDb));
+    for (const id of videoIds) await rebuild(evEnv, "video", id);
 
     const out: ProducedSnapshot[] = [];
     const add = (key: string, payload: unknown | undefined): void => {
@@ -776,20 +809,20 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
 
     // Visibility fence: creators that exist but are not publicly listable are named in blockedKeys so the loader
     // refuses them even if an object were ever left in the directory.
-    const blockedRows = await allRows(
+    const blockedRows = await withD1ReadScope("inventory:blocked-creators", () => allRows(
       remote,
       `SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN}) LIMIT ?`,
       BLOCKED_USER_LIMIT + 1,
-    );
+    ));
     const blocked = verifiedInventoryIds(blockedRows, "blocked creator", BLOCKED_USER_LIMIT)
       .map((id) => normalizeXId(id)).filter((id) => X_ID_PATTERN.test(id));
     // Read one row beyond each bounded hidden inventory so overflow cannot silently omit a fence.
-    const hiddenEventRows = await allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
+    const hiddenEventRows = await withD1ReadScope("inventory:hidden-events", () => allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1));
     const hiddenEvents = verifiedInventoryIds(hiddenEventRows, "hidden event", ID_LIST_LIMIT).filter((id) => EVENT_ID_PATTERN.test(id));
-    const hiddenVideoRows = await allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
+    const hiddenVideoRows = await withD1ReadScope("inventory:hidden-videos", () => allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1));
     const hiddenVideos = verifiedInventoryIds(hiddenVideoRows, "hidden video", ID_LIST_LIMIT).filter((id) => VIDEO_ID_PATTERN.test(id));
     if (batched) {
-      const sourceGenerationAtEnd = await readPublicBuildGeneration(remote);
+      const sourceGenerationAtEnd = await readPublicBuildGeneration(remote, input.setD1ReadScope, "source-generation:end");
       if (sourceGenerationAtEnd !== sourceGenerationAtStart) {
         throw new Error("snapshot producer: public source generation changed during capture");
       }
@@ -826,6 +859,9 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         keys: out.length,
         bytes: out.reduce((n, s) => n + Buffer.byteLength(s.json), 0),
         d1Statements: counter.n,
+        d1ResponseBytes: input.getD1ResponseBytes?.() ?? null,
+        d1ReadReceipts: input.getD1ReadReceipts?.() ?? [],
+        mirrorTables: mirrorTableStats,
         creators: creatorIds.length - skippedCreators.length,
         mirroredRows: mirrorRows,
         skippedCreators,
@@ -966,15 +1002,16 @@ export function parseSnapshotCliArgs(argv: readonly string[]): SnapshotCliArgs {
 export async function main(argv: string[], options: SnapshotCliOptions = {}): Promise<ProduceResult> {
   const args = parseSnapshotCliArgs(argv);
   const env = options.env ?? process.env;
-  const db = args.d1Api
+  const d1Reader = args.d1Api
     ? openD1HttpReader({
         accountId: env[D1_HTTP_ENV.accountId]?.trim() ?? "",
         databaseId: env[D1_HTTP_ENV.databaseId]?.trim() ?? "",
         token: env[D1_HTTP_ENV.token]?.trim() ?? "",
         fetchFn: options.fetchFn,
         maxStatements: DEFAULT_MAX_REMOTE_STATEMENTS,
-      }).db
-    : await openScratchDb({sqlite: args.sqlite,sqlDump: args.sqlDump});
+      })
+    : null;
+  const db = d1Reader?.db ?? await openScratchDb({sqlite: args.sqlite,sqlDump: args.sqlDump});
   const trending = args.trendingR2
     ? await readR2Json({accountId:env.CLOUDFLARE_ACCOUNT_ID?.trim()??"",
       bucket:env.FLAMENODE_R2_BUCKET?.trim()||DEFAULT_R2_BUILD_BUCKET,
@@ -988,6 +1025,9 @@ export async function main(argv: string[], options: SnapshotCliOptions = {}): Pr
     generation:args.generation,
     nowSec:args.now,
     trending:trending===null?undefined:trending,
+    setD1ReadScope: d1Reader?.setScope,
+    getD1ReadReceipts: d1Reader?.readReceipts,
+    getD1ResponseBytes: d1Reader?.responseBytes,
   });
   const buildEnv = writeSnapshotDir(args.out, result);
   if (!options.quiet) {

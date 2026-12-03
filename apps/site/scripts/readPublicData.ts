@@ -647,17 +647,27 @@ function isFixedEventsIndexRead(sql: string, params: readonly unknown[]): boolea
 export async function readD1HttpJsonResponse(
   response: Response,
   maxBytes = MAX_D1_HTTP_RESPONSE_BYTES,
+  onBytesRead?: (bytes: number) => void,
 ): Promise<unknown | null> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_D1_HTTP_RESPONSE_BYTES) {
     throw new RangeError(
       "D1 API response byte budget must be an integer from 0 to " + MAX_D1_HTTP_RESPONSE_BYTES,
     );
   }
+  let bytes = 0;
+  const notifyBytesRead = (): void => {
+    // Measurement callbacks must never change the read result or error path.
+    try { onBytesRead?.(bytes); } catch { /* Ignore diagnostic callback failures. */ }
+  };
   let reader: ReadableStreamDefaultReader<Uint8Array>;
   try {
-    if (!response.body) return null;
+    if (!response.body) {
+      notifyBytesRead();
+      return null;
+    }
     reader = response.body.getReader();
   } catch {
+    notifyBytesRead();
     return null;
   }
   const decoder = new TextDecoder("utf-8");
@@ -667,7 +677,6 @@ export async function readD1HttpJsonResponse(
   // Decode fixed-size blocks; at 50 MB there are at most 763 array entries.
   const decodeBlock = new Uint8Array(Math.min(maxBytes, D1_HTTP_DECODE_BLOCK_BYTES));
   let used = 0;
-  let bytes = 0;
   let complete = false;
   try {
     for (;;) {
@@ -701,13 +710,22 @@ export async function readD1HttpJsonResponse(
   } catch {
     return null;
   } finally {
+    notifyBytesRead();
     if (!complete) {
       // Request cancellation without waiting for a potentially stalled underlying source.
-      // The consumer is done; the Fetch abort signal still bounds network reads.
-      try { void reader.cancel().catch(() => {}); } catch { /* Preserve the sanitized parse/read failure. */ }
+      // The Fetch abort signal still bounds network reads.
+      try { void reader.cancel().catch(() => {}); } catch { /* Preserve the sanitized read failure. */ }
     }
     try { reader.releaseLock(); } catch { /* The response body may already be errored. */ }
   }
+}
+
+export interface D1ReadReceipt {
+  /** Fixed build-only label; never contains SQL, bind values, credentials or row data. */
+  scope: string;
+  statements: number;
+  /** Decoded response-body bytes consumed by Fetch; excludes HTTP headers. */
+  responseBytes: number;
 }
 
 export function openD1HttpReader(options: {
@@ -717,7 +735,13 @@ export function openD1HttpReader(options: {
   fetchFn?: typeof fetch;
   maxStatements?: number;
   fixedEventsIndex?: boolean;
-}): { db: D1Like; statements: () => number } {
+}): {
+  db: D1Like;
+  statements: () => number;
+  responseBytes: () => number;
+  setScope: (scope: string) => void;
+  readReceipts: () => D1ReadReceipt[];
+} {
   const { accountId, databaseId, token, fixedEventsIndex = false } = options;
   if (!/^[0-9a-f]{32}$/i.test(accountId) || !D1_ID.test(databaseId) || !token) {
     throw new Error(
@@ -732,6 +756,18 @@ export function openD1HttpReader(options: {
   }
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
   let count = 0;
+  let totalResponseBytes = 0;
+  let currentScope = "unscoped";
+  const scopedReceipts = new Map<string, D1ReadReceipt>();
+  const setScope = (scope: string): void => {
+    if (typeof scope !== "string" || !/^[A-Za-z0-9:_-]{1,96}$/.test(scope)) {
+      throw new RangeError("D1 read scope must be a short alphanumeric label");
+    }
+    currentScope = scope;
+  };
+  const readReceipts = (): D1ReadReceipt[] => [...scopedReceipts.values()]
+    .sort((left, right) => left.scope.localeCompare(right.scope))
+    .map((receipt) => ({ ...receipt }));
   const statement = (sql: string, params: unknown[] = []): D1PreparedStatementLike => ({
     bind: (...next: unknown[]) => statement(sql, next),
     async all<T>() {
@@ -741,6 +777,10 @@ export function openD1HttpReader(options: {
       }
       if (count >= max) throw new Error(`D1 API mode exceeded ${max} statements`);
       count += 1;
+      const scope = currentScope;
+      const receipt = scopedReceipts.get(scope) ?? { scope, statements: 0, responseBytes: 0 };
+      receipt.statements += 1;
+      scopedReceipts.set(scope, receipt);
       let response: Response;
       try {
         response = await fetchFn(url, {
@@ -760,7 +800,10 @@ export function openD1HttpReader(options: {
         try { void response.body?.cancel().catch(() => {}); } catch { /* Preserve the controlled rejection. */ }
         throw new Error(`D1 API query failed (status=${response.status}, incomplete or redirected response)`);
       }
-      const body = await readD1HttpJsonResponse(response) as {
+      const body = await readD1HttpJsonResponse(response, MAX_D1_HTTP_RESPONSE_BYTES, (bytes) => {
+        totalResponseBytes += bytes;
+        receipt.responseBytes += bytes;
+      }) as {
         success?: boolean;
         result?: { success?: boolean; results?: T[] }[];
         errors?: { code?: number; message?: string }[];
@@ -807,7 +850,13 @@ export function openD1HttpReader(options: {
       return { results: first.results };
     },
   });
-  return { db: { prepare: (sql) => statement(sql) }, statements: () => count };
+  return {
+    db: { prepare: (sql) => statement(sql) },
+    statements: () => count,
+    responseBytes: () => totalResponseBytes,
+    setScope,
+    readReceipts,
+  };
 }
 
 export const READ_PUBLIC_DATA_USAGE =

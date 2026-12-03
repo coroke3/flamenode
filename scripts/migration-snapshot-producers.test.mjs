@@ -44,6 +44,7 @@ import { buildSitemapEntries, publishedSitemapRows } from "../apps/site/src/lib/
 import { videoPageHref } from "../src/lib/youtube/id.ts";
 import { loadEventBuildData } from "../apps/site/src/lib/eventData.ts";
 import { COUNTABLE_PUBLIC_VIDEO_SQL } from "../src/lib/publicData/countablePublicVideoSql.ts";
+import { mirrorTables } from "../apps/site/scripts/mirrorTables.ts";
 
 // Independently pin the exact SQL expected at the real producer/reader boundary.
 const PUBLIC_BUILD_GENERATION_SQL =
@@ -1437,6 +1438,9 @@ test("MIG-0509 U03: build:public uses isolated snapshot paths and yields pages i
   assert.equal(commands.length,2);
   assert.ok(report.keys>0);
   assert.ok(report.d1Statements<=200,"snapshot reader query count");
+  assert.equal(report.d1ResponseBytes,null,"local SQLite build has no HTTP response-body bytes");
+  assert.deepEqual(report.d1ReadReceipts,[]);
+  assert.ok(report.mirrorTables.videos?.statements>0,"per-table mirror page receipts are reported");
   assert.ok(fs.existsSync(path.join(report.snapshotDir,"manifest.json")));
   if(isFull){
     const html=fs.readFileSync(path.join(siteOutput,"user/creator_a/index.html"),"utf8");
@@ -2310,7 +2314,7 @@ test("MIG-0509 regression: all migrated mirror tables admit the exact signed-row
     });
     const counter = { n: 0 };
     const report = await mirrorTables(limitedDb(reader.db, counter, 200, isFixedSnapshotRead), d1(scratch), undefined, pageSize, { requireEmpty: true });
-    assert.deepEqual(report, { rows: totalRows, statements: totalPages });
+    assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: totalRows, statements: totalPages });
     assert.equal(reader.statements(), totalPages);
     assert.equal(counter.n, totalPages);
     assert.equal(log.length, totalPages);
@@ -2377,7 +2381,7 @@ test("MIG-0509 regression: mirror rejects empty-source schema drift and resolves
       else source.exec("INSERT INTO mirror_fixture(rowid,id,label) VALUES ('visible-a','a','A'),('visible-b','b','B'),('visible-c','c','C')");
       const log = [];
       const report = await mirrorTables(readOnly(source, log), d1(scratch), ["mirror_fixture"], 1);
-      assert.deepEqual(report, { rows: 3, statements: 4 });
+      assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: 3, statements: 4 });
       assert.equal(log.length, 4);
       assert.ok(log.every(sql => sql.includes('"mirror_source"."_rowid_"')), "true hidden rowid selected");
       const projection = generated
@@ -2452,7 +2456,7 @@ test("MIG-0509 regression: mirror traverses signed 64-bit rowids through the D1 
         const reader = openReader(log);
         const report = await mirrorTables(limitedDb(reader.db, counter, 200), d1(scratch), ["mirror_fixture"], pageSize);
         const effective = pageSize ?? 300;
-        assert.deepEqual(report, { rows: ids.length, statements: Math.floor(ids.length / effective) + 1 });
+        assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: ids.length, statements: Math.floor(ids.length / effective) + 1 });
         assert.equal(reader.statements(), report.statements);
         assert.equal(counter.n, report.statements);
         assert.equal(log.length, report.statements);
@@ -2619,7 +2623,7 @@ test("MIG-0509 regression: mirror rejects ambiguous numeric JSON receipts before
         assert.equal(scratch.prepare("SELECT count(*) AS n FROM mirror_fixture").get().n, 0, fixture.label);
       } else {
         const report = await mirrorTables(reader.db, d1(scratch), ["mirror_fixture"], 3);
-        assert.deepEqual(report, { rows: 2, statements: 1 }, fixture.label);
+        assert.deepEqual({ rows: report.rows, statements: report.statements }, { rows: 2, statements: 1 }, fixture.label);
         const copied = scratch.prepare(
           "SELECT id, value FROM mirror_fixture ORDER BY rowid",
         ).all().map(row => ({ id: row.id, value: row.value }));
@@ -4066,4 +4070,84 @@ test("MIG-0509 regression: reused snapshot output clears stale rules and rejects
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+
+test("D1 HTTP reader reports decoded response bytes by fixed build scope", async () => {
+  const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
+  const body = JSON.stringify({
+    success: true,
+    result: [{ success: true, results: [{ value: 1 }] }],
+    errors: [],
+  });
+  const bytes = Buffer.byteLength(body);
+  const reader = openD1HttpReader({
+    accountId: "a".repeat(32),
+    databaseId: "b".repeat(32),
+    token: "fixture-token",
+    maxStatements: 2,
+    fetchFn: async () => new Response(body, { status: 200 }),
+  });
+  reader.setScope("generator:top");
+  await reader.db.prepare("SELECT 1").bind().all();
+  reader.setScope("mirror:videos");
+  await reader.db.prepare("SELECT 2").bind().all();
+  reader.setScope("unscoped");
+  assert.equal(reader.statements(), 2);
+  assert.equal(reader.responseBytes(), bytes * 2);
+  assert.deepEqual(reader.readReceipts(), [
+    { scope: "generator:top", statements: 1, responseBytes: bytes },
+    { scope: "mirror:videos", statements: 1, responseBytes: bytes },
+  ]);
+});
+
+test("mirror reports each table's page row receipts including the terminal empty page", async () => {
+  const source = new DatabaseSync(":memory:");
+  const destination = new DatabaseSync(":memory:");
+  source.exec("CREATE TABLE mirror_fixture (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+  destination.exec("CREATE TABLE mirror_fixture (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)");
+  const insert = source.prepare("INSERT INTO mirror_fixture (id, payload) VALUES (?, ?)");
+  for (let id = 1; id <= 4; id += 1) insert.run(id, `row-${id}`);
+  const report = await mirrorTables(d1(source, []), d1(destination, []), ["mirror_fixture"], 2);
+  assert.equal(report.statements, 3);
+  assert.equal(report.rows, 4);
+  assert.deepEqual(report.tables.mirror_fixture, {
+    statements: 3,
+    rows: 4,
+    pageRows: [2, 2, 0],
+  });
+  assert.equal(destination.prepare("SELECT COUNT(*) AS count FROM mirror_fixture").get().count, 4);
+  source.close();
+  destination.close();
+});
+
+test("batched snapshot report carries scoped D1 receipts and per-table mirror pages", async () => {
+  const sqlite = migrated();
+  seed(sqlite);
+  const scopes = [];
+  const receipt = { scope: "generator:top", statements: 1, responseBytes: 42 };
+  const result = await produceSnapshots({
+    db: d1(sqlite, []),
+    mode: "batched",
+    generation: "receipt-gen",
+    nowSec: NOW,
+    trending: TRENDING,
+    setD1ReadScope: (scope) => scopes.push(scope),
+    getD1ResponseBytes: () => 1234,
+    getD1ReadReceipts: () => [receipt],
+  });
+  assert.equal(result.report.d1ResponseBytes, 1234);
+  assert.deepEqual(result.report.d1ReadReceipts, [receipt]);
+  assert.ok(result.report.mirrorTables.videos.statements > 0);
+  assert.ok(result.report.mirrorTables.videos.rows > 0);
+  assert.ok(result.report.mirrorTables.videos.pageRows.length > 0);
+  assert.ok(scopes.includes("source-generation:start"));
+  assert.ok(scopes.includes("source-generation:end"));
+  assert.ok(scopes.includes("generator:top_recommended"));
+  assert.ok(scopes.includes("creator:profiles"));
+  assert.ok(scopes.includes("creator:works"));
+  assert.ok(scopes.includes("creator:collabs"));
+  assert.ok(scopes.includes("mirror:videos"));
+  assert.ok(scopes.includes("unscoped"));
+  sqlite.close();
 });
