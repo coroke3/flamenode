@@ -1366,3 +1366,52 @@ test("T89: retained D1 R2 and KV data ports require review independently of matc
     assert.equal(removed.declaredCount,50);
   }
 });
+
+test("T90: retained Worker deployment names and entrypoints cannot drift with matching ledger edits",()=>{
+  const targets=[
+    [sitePath,site,"flamenode-public-gateway","./src/gateway/index.ts"],
+    [apiPath,api,"flamenode-hono-api","./src/index.ts"],
+    [appPath,app,"flamenode-personal",null],
+    [opsPath,ops,"flamenode-ops",null],
+    [fastPath,fast,"flamenode-fast-jobs","index.ts"],
+    [contentPath,content,"flamenode-content-jobs","index.ts"],
+    [syncPath,sync,"flamenode-sync-jobs","index.ts"],
+  ];
+  for(const [path,source,name,main] of targets){
+    for(const [kind,key,value,error] of [
+      ["worker.name","name",name,/unexpected retained Worker deployment name/],
+      ...(main===null?[]:[["worker.main","main",main,/unexpected retained Worker entrypoint/]])
+    ]){
+      const original=key+' = "'+value+'"';
+      const replacement=key==="name"?value+"-replacement":"./replacement-entry.ts";
+      const changed=source.replace(original,key+' = "'+replacement+'"');
+      const line=docs.split("\n").find(l=>l.includes("| "+tick+path+tick+" |")&&l.includes("| "+kind+" |"));
+      assert.ok(line,path+" "+kind);
+      const cells=line.split("|");cells[4]=" "+tick+replacement+tick+" ";
+      const ledger=docs.replace(line,cells.join("|"));
+      assert.notEqual(changed,source);
+      assert.notEqual(ledger,docs);
+      for(const markdown of [docs,ledger]){
+        assert.throws(()=>checkResidualInventory({sources:{[path]:changed},markdown}),error);
+      }
+      const literal=source.replace(original,key+" = '"+value+"'");
+      assert.notEqual(literal,source);
+      const same=checkResidualInventory({sources:{[path]:literal}});
+      assert.deepEqual(same.missing,[]);
+      assert.deepEqual(same.stale,[]);
+      assert.equal(same.declaredCount,51);
+    }
+  }
+  // The original root identity is still structurally representable, not
+  // approved for removal or replacement by this checker.
+  const root="wrangler.toml";
+  const line=docs.split("\n").find(l=>l.includes("| "+tick+root+tick+" |")&&l.includes("| worker.main |"));
+  assert.ok(line);
+  const cells=line.split("|");cells[4]=" "+tick+"./legacy-replacement.js"+tick+" ";
+  const changed=web.replace('main = ".open-next/worker.js"','main = "./legacy-replacement.js"');
+  assert.notEqual(changed,web);
+  const report=checkResidualInventory({sources:{[root]:changed},markdown:docs.replace(line,cells.join("|"))});
+  assert.deepEqual(report.missing,[]);
+  assert.deepEqual(report.stale,[]);
+  assert.equal(report.declaredCount,51);
+});

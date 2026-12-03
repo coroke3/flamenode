@@ -94,6 +94,18 @@ const REQUIRED_RETAINED_DATA_BINDINGS = new Map([
     ["kv.binding","KV","checked-in placeholder ID"]
   ]]
 ]);
+// Retained deployment identities are runtime contracts, not merely labels in
+// the editable inventory. The legacy root is intentionally excluded so its
+// separate MIG-0904 retirement can still be represented (not authorized).
+const REQUIRED_RETAINED_WORKER_TARGETS = [
+  ["apps/site/wrangler.toml","flamenode-public-gateway","./src/gateway/index.ts"],
+  ["apps/api/wrangler.toml","flamenode-hono-api","./src/index.ts"],
+  ["apps/app/wrangler.toml","flamenode-personal",null],
+  ["apps/ops/wrangler.toml","flamenode-ops",null],
+  ["workers/fast-jobs/wrangler.toml","flamenode-fast-jobs","index.ts"],
+  ["workers/content-jobs/wrangler.toml","flamenode-content-jobs","index.ts"],
+  ["workers/sync-jobs/wrangler.toml","flamenode-sync-jobs","index.ts"]
+];
 const EXPECTED_MIGRATIONS_DIR = {
   "wrangler.toml": "migrations",
   "apps/site/wrangler.toml": "../../migrations",
@@ -582,6 +594,14 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     if(row.kind!=="worker.name") continue;
     if(workerNames.has(row.value)) throw Error("duplicate Worker deployment name (MIG-0908; review required)");
     workerNames.add(row.value);
+  }
+  // Keep the duplicate-name diagnostic above: duplicates are invalid even
+  // before the retained deployment identity contract is considered.
+  for(const [config,name,main] of REQUIRED_RETAINED_WORKER_TARGETS) {
+    if(!code.some(r=>r.config===config&&r.kind==="worker.name"&&r.value===name))
+      throw Error(config+": unexpected retained Worker deployment name (review required)");
+    if(main!==null&&!code.some(r=>r.config===config&&r.kind==="worker.main"&&r.value===main))
+      throw Error(config+": unexpected retained Worker entrypoint (review required)");
   }
   // A Queue can have only one attached consumer Worker at a time. Multiple
   // producers remain valid. A staged handoff requires separate review.
