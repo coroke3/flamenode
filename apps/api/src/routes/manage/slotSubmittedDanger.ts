@@ -87,6 +87,18 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
     const guard = verifySlotChunkCostGuard(first.cost_guard_json, "manage_slot_update");
     if (!guard.approved) return writeGuardDenyResponse(c, guard.reason, 503);
 
+    // CURRENT rejects an ineligible anchor before either group or video
+    // lookup, with an operation-specific message. Do not let a subsequent
+    // provider failure mask that result or spend reads on an invalid action.
+    if (authorized.anchor.status !== "submitted") {
+      return c.json({
+        ok: false,
+        message: kind === "force-release"
+          ? "提出済みの枠だけ強制解放できます。"
+          : "提出済みの枠だけを操作できます。",
+      }, 409);
+    }
+
     // Read #2, only when JS-trim classifies a nonempty group. Always bind
     // the untouched stored key: SQL trim() differs for Unicode whitespace.
     const groupRead = needsSubmittedDangerGroupRead(authorized.anchor)

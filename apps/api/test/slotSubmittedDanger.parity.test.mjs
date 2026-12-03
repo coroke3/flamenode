@@ -188,16 +188,53 @@ test("SA-056/057 U03l: completed operation replay and opposite operation create 
       const before=s.row("slots","s0");
       const other=kind==="force-release"?"keep-reservation":"force-release";
       for(const operation of [kind,other]){
+        const readsBeforeReplay=s.submittedReads.length;
         const replay=await s.post("s0","ev-1",operation);
         assert.equal(replay.status,409,
           kind+" then "+operation+" "+await replay.clone().text());
         assert.equal(replay.headers.get("Cache-Control"),"private, no-store");
+        assert.deepEqual(await replay.json(),{
+          ok:false,message:operation==="force-release"
+            ?"提出済みの枠だけ強制解放できます。":"提出済みの枠だけを操作できます。",
+        });
+        assert.equal(s.submittedReads.length-readsBeforeReplay,1,"replay reads only anchor");
         assert.deepEqual(countEffects(s),{audits:3,outbox:1,queue:3});
         assert.equal(s.stats.batches,1,"no second D1 mutation batch");
         assert.deepEqual(s.row("slots","s0"),before);
         assert.equal(s.row("videos","vid").scheduling_type,"manual");
       }
     }finally{s.sqlite.close();}
+  }
+});
+
+test("SA-056/057: ineligible anchor preserves CURRENT refusal before group or video reads",async()=>{
+  for(const kind of ["force-release","keep-reservation"]){
+    for(const status of ["available","reserved","legacy-unknown"]){
+      const s=setup({kind,mutate:({sqlite})=>{
+        // Preserve deliberately inconsistent legacy group/video links to
+        // prove that a non-submitted anchor wins before any later lookup.
+        sqlite.prepare("UPDATE slots SET status=? WHERE id='s0'").run(status);
+      },onFirst:(sql)=>{
+        if(/AS (group_json|video_json|refs_json)\b/.test(sql)){
+          throw Error("ineligible anchor must not reach subsequent reads");
+        }
+      }});
+      try{
+        const before=s.row("slots","s0"), sibling=s.row("slots","s1"), vid=s.row("videos","vid");
+        const res=await s.post();
+        assert.equal(res.status,409,kind+" "+status);
+        assert.deepEqual(await res.json(),{ok:false,message:kind==="force-release"
+          ?"提出済みの枠だけ強制解放できます。":"提出済みの枠だけを操作できます。"});
+        assert.equal(res.headers.get("Cache-Control"),"private, no-store");
+        assert.equal(s.submittedReads.length,1);
+        assert.match(s.submittedReads[0],/AS anchor_json\b/);
+        assert.equal(s.stats.batches,0);
+        assert.deepEqual(countEffects(s),{audits:0,outbox:0,queue:0});
+        assert.deepEqual(s.row("slots","s0"),before);
+        assert.deepEqual(s.row("slots","s1"),sibling);
+        assert.deepEqual(s.row("videos","vid"),vid);
+      }finally{s.sqlite.close();}
+    }
   }
 });
 
