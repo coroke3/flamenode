@@ -58,11 +58,25 @@ export function RenameEventIdForm({
       try {
         const result = await renameEvent(formData);
         if (activeLifetimeRef.current !== lifetime) return;
-        if (!result.ok || !result.eventId) {
+        // The provisional port is not runtime validation. Do not treat a
+        // truthy flag or a malformed receipt as proof of a committed write.
+        if (!result || typeof result !== "object" || Array.isArray(result) ||
+            typeof result.ok !== "boolean" ||
+            (result.message !== undefined && typeof result.message !== "string") ||
+            (result.pendingPublicReflection !== undefined &&
+              typeof result.pendingPublicReflection !== "boolean")) {
+          throw new Error("invalid event mutation receipt");
+        }
+        if (!result.ok) {
           setError(result.message ?? "イベントIDの変更に失敗しました。");
           return;
         }
-        onReplace("/manage/events/" + encodeURIComponent(result.eventId) + "/edit");
+        // CURRENT SA-021 returns exactly the committed new ID. Bind success
+        // to the submitted snapshot, not an edited input or another event.
+        if (result.eventId !== nextId) {
+          throw new Error("event rename receipt identity mismatch");
+        }
+        onReplace("/manage/events/" + encodeURIComponent(nextId) + "/edit");
         if (activeLifetimeRef.current === lifetime) onRefresh();
       } catch {
         // Do not infer rollback or automatically repeat a destructive write.

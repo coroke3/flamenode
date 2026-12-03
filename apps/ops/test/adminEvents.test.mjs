@@ -1665,14 +1665,37 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
     ]);
     assert.match(container.querySelector('[role="alert"]').textContent, /rename rejected/);
     assert.deepEqual(replacements, []);
-    nextResult = { ok: true, eventId: "renamed/id" };
+    // SA-021 returns the exact submitted new ID, not a different valid ID
+    // or an arbitrary encoded path. Malformed success means unknown outcome.
+    for (const receipt of [
+      null, [], {}, { ok: "true", eventId: "new-event" },
+      { ok: true }, { ok: true, eventId: "renamed/id" },
+      { ok: true, eventId: "event-1" }, { ok: true, eventId: "other-event" },
+      { ok: true, eventId: "new-event", pendingPublicReflection: "true" },
+      { ok: false, message: {} },
+    ]) {
+      nextResult = receipt;
+      const before = submitted.length;
+      await React.act(async () => {
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        await Promise.resolve();
+      });
+      assert.match(container.querySelector('[role="alert"]').textContent, /処理結果を確認できませんでした/);
+      assert.deepEqual(replacements, []);
+      assert.deepEqual(refreshes, []);
+      assert.equal(submitted.length, before + 1, "no automatic replay");
+      assert.equal(newId.value, "new-event");
+      assert.equal(confirm.value, "event-1");
+    }
+    nextResult = { ok: true, eventId: "new-event", pendingPublicReflection: true };
+    const before = submitted.length;
     await React.act(async () => {
       form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
       await Promise.resolve();
     });
-    assert.deepEqual(replacements, ["/manage/events/renamed%2Fid/edit"]);
+    assert.deepEqual(replacements, ["/manage/events/new-event/edit"]);
     assert.deepEqual(refreshes, ["refresh"]);
-    assert.equal(submitted.length, 2);
+    assert.equal(submitted.length, before + 1);
   });
 });
 
@@ -1715,13 +1738,30 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
     ]);
     assert.match(container.querySelector('[role="alert"]').textContent, /delete rejected/);
     assert.deepEqual(navigations, []);
+    for (const receipt of [
+      null, [], {}, { ok: 1 }, { ok: "false" },
+      { ok: true, eventId: "another-event" }, { ok: true, eventId: null },
+      { ok: true, pendingPublicReflection: 1 }, { ok: false, message: {} },
+    ]) {
+      nextResult = receipt;
+      const before = submitted.length;
+      await React.act(async () => {
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        await Promise.resolve();
+      });
+      assert.match(container.querySelector('[role="alert"]').textContent, /処理結果を確認できませんでした/);
+      assert.deepEqual(navigations, []);
+      assert.equal(submitted.length, before + 1, "no automatic replay");
+      assert.equal(input.value, "event-1");
+    }
     nextResult = { ok: true };
+    const before = submitted.length;
     await React.act(async () => {
       form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
       await Promise.resolve();
     });
     assert.deepEqual(navigations, ["/manage"]);
-    assert.equal(submitted.length, 2);
+    assert.equal(submitted.length, before + 1);
   });
 });
 

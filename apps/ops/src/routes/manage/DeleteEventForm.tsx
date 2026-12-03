@@ -60,9 +60,23 @@ export function DeleteEventForm({
       try {
         const result = await deleteEvent(formData);
         if (activeLifetimeRef.current !== lifetime) return;
+        // The provisional port is not runtime validation. Do not treat a
+        // truthy flag or a malformed receipt as proof of a committed write.
+        if (!result || typeof result !== "object" || Array.isArray(result) ||
+            typeof result.ok !== "boolean" ||
+            (result.message !== undefined && typeof result.message !== "string") ||
+            (result.pendingPublicReflection !== undefined &&
+              typeof result.pendingPublicReflection !== "boolean")) {
+          throw new Error("invalid event mutation receipt");
+        }
         if (!result.ok) {
           setError(result.message ?? "非公開化に失敗しました。");
           return;
+        }
+        // CURRENT and staged SA-024 normally omit eventId. A present ID
+        // must identify the submitted event, never an unrelated archive.
+        if (result.eventId !== undefined && result.eventId !== eventId) {
+          throw new Error("event archive receipt identity mismatch");
         }
         onNavigate(redirectHref);
       } catch {
