@@ -1236,3 +1236,61 @@ test("T87: retained recovery and sync Cron schedules cannot disappear through ma
     assert.equal(same.declaredCount,51);
   }
 });
+
+
+test("T88: retained notification and YouTube Queue declarations cannot disappear through matching inventory edits",()=>{
+  const expected=[
+    [fastPath,fast,"queue.producer","NOTIFICATION_WAKE_QUEUE","flamenode-notification-wake"],
+    [fastPath,fast,"queue.consumer","flamenode-notification-wake","flamenode-notification-wake"],
+    [syncPath,sync,"queue.producer","YOUTUBE_SYNC_WAKE_QUEUE","flamenode-youtube-sync-wake"],
+    [syncPath,sync,"queue.producer","NOTIFICATION_WAKE_QUEUE","flamenode-notification-wake"],
+    [syncPath,sync,"queue.consumer","flamenode-youtube-sync-wake","flamenode-youtube-sync-wake"],
+  ];
+  for(const [path,source,kind,setting,queue] of expected){
+    const line=docs.split("\n").find(l=>l.includes(path)&&l.includes("| "+kind+" |")&&l.includes("| "+tick+setting+tick+" |"));
+    assert.ok(line,path+" "+setting);
+    const section=kind==="queue.producer"?"producers":"consumers";
+    const stanzas=[...source.matchAll(/\[\[queues\.(producers|consumers)\]\][\s\S]*?(?=\n\[|$)/g)];
+    const block=stanzas.find(m=>m[1]===section&&m[0].includes('queue = "'+queue+'"')&&
+      (kind!=="queue.producer"||m[0].includes('binding = "'+setting+'"')))?.[0];
+    assert.ok(block,path+" "+setting);
+    const changedQueue=queue+"-replacement";
+    const changedBlock=block.replace('queue = "'+queue+'"','queue = "'+changedQueue+'"');
+    const cells=line.split("|");
+    cells[kind==="queue.producer"?4:3]=" "+tick+changedQueue+tick+" ";
+    const cases=[
+      [source.replace(block,""),docs.replace(line,"")],
+      [source.replace(block,changedBlock),docs.replace(line,cells.join("|"))],
+    ];
+    if(kind==="queue.producer"){
+      const renamed=setting+"_REPLACEMENT";
+      const bindingCells=line.split("|");
+      bindingCells[3]=" "+tick+renamed+tick+" ";
+      cases.push([source.replace(block,block.replace('binding = "'+setting+'"','binding = "'+renamed+'"')),
+        docs.replace(line,bindingCells.join("|"))]);
+    }
+    for(const [changed,ledger] of cases){
+      assert.notEqual(changed,source);
+      assert.notEqual(ledger,docs);
+      assert.throws(()=>extractConfigRows(changed,path),/missing retained background Queue contract/);
+      for(const markdown of [docs,ledger])assert.throws(()=>checkResidualInventory({sources:{[path]:changed},markdown}),
+        /missing retained background Queue contract/);
+    }
+    const literal=source.replace(block,block.replace('queue = "'+queue+'"',"queue = '"+queue+"'"));
+    const r=checkResidualInventory({sources:{[path]:literal}});
+    assert.deepEqual(r.missing,[]);
+    assert.deepEqual(r.stale,[]);
+    assert.equal(r.declaredCount,51);
+  }
+  // The legacy content Queue is not made mandatory by this guard; its
+  // retirement needs MIG-0907 review but removing source rows must remain
+  // representable by the structural checker.
+  const block=content.match(/\[\[queues\.consumers\]\][\s\S]*?(?=\n\[|$)/)?.[0];
+  const line=docs.split("\n").find(l=>l.includes(contentPath)&&l.includes("| queue.consumer |"));
+  assert.ok(block&&line);
+  const removed=checkResidualInventory({sources:{[contentPath]:content.replace(block,"")},markdown:docs.replace(line,"")});
+  assert.deepEqual(removed.missing,[]);
+  assert.deepEqual(removed.stale,[]);
+  assert.equal(removed.declaredCount,50);
+  assert.equal(removed.legacyQueueDependencies.length,3);
+});

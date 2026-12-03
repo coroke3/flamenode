@@ -47,6 +47,20 @@ const REQUIRED_BACKGROUND_CRONS = new Map([
   ["workers/content-jobs/wrangler.toml","15 * * * *"],
   ["workers/sync-jobs/wrangler.toml","7,52 * * * *"]
 ]);
+// Retained notification/YouTube dispatch and recovery use these exact
+// Queue bindings and consumer targets. They are not part of the legacy
+// static-rebuild retirement; a coordinated replacement requires review.
+const REQUIRED_RETAINED_QUEUES = new Map([
+  ["workers/fast-jobs/wrangler.toml", [
+    ["queue.producer","NOTIFICATION_WAKE_QUEUE","flamenode-notification-wake"],
+    ["queue.consumer","flamenode-notification-wake",null]
+  ]],
+  ["workers/sync-jobs/wrangler.toml", [
+    ["queue.producer","YOUTUBE_SYNC_WAKE_QUEUE","flamenode-youtube-sync-wake"],
+    ["queue.producer","NOTIFICATION_WAKE_QUEUE","flamenode-notification-wake"],
+    ["queue.consumer","flamenode-youtube-sync-wake",null]
+  ]]
+]);
 const EXPECTED_MIGRATIONS_DIR = {
   "wrangler.toml": "migrations",
   "apps/site/wrangler.toml": "../../migrations",
@@ -453,6 +467,10 @@ export function extractConfigRows(source,config) {
   if(requiredCron!==undefined &&
      !rows.some(r=>r.kind==="cron"&&r.value===requiredCron))
     throw Error(config+": missing retained background Cron schedule (review required)");
+  for(const [kind,setting,value] of REQUIRED_RETAINED_QUEUES.get(config)??[]) {
+    if(!rows.some(r=>r.kind===kind&&r.setting===setting&&(value===null||r.value===value)))
+      throw Error(config+": missing retained background Queue contract "+kind+" "+setting+" (review required)");
+  }
   const expectedMainCount=STATIC_ONLY_CONFIGS.has(config)?0:1;
   if(rows.filter(x=>x.kind==="worker.name").length!==1||
      rows.filter(x=>x.kind==="worker.main").length!==expectedMainCount)
