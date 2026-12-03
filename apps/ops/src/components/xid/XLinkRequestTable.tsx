@@ -1,7 +1,7 @@
 // Port of CURRENT src/components/admin/XLinkRequestTable.tsx (MIG-0732 U01 / D-17-6).
 import * as React from "react";
 import type { AdminXLinkRequestRow } from "@flamenode/contracts";
-import type { XidLinkRequestsApi } from "../../api/xidLinkRequests.js";
+import { linkRequestMutationSegment, type XidLinkRequestsApi } from "../../api/xidLinkRequests.js";
 import { ManageXIcon } from "../shared/ManageXIcon.js";
 import { FnTable } from "../shared/FnTable.js";
 import { Icon } from "../shared/Icon.js";
@@ -63,23 +63,52 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
 }): React.ReactElement {
   const [busy, setBusy] = React.useState(false);
   const inFlight = React.useRef(false);
+  const completedIds = React.useRef(new Set<string>());
+  const [needsReadback, setNeedsReadback] = React.useState(false);
+  const readbackRequired = React.useRef(false);
+  const lifetimeRef = React.useRef<object | null>(null);
+  React.useLayoutEffect(() => {
+    const lifetime = {};
+    lifetimeRef.current = lifetime;
+    return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
+  }, [api, allowMutations]);
+  function requireReadback() {
+    readbackRequired.current = true;
+    setNeedsReadback(true);
+  }
+  function actionable(row: AdminXLinkRequestRow): boolean {
+    return linkRequestMutationSegment(row.id) !== null &&
+      ["new_link", "existing_link", "alias"].includes(row.request_type) &&
+      !completedIds.current.has(row.id);
+  }
   const [message, setMessage] = React.useState<string | null>(null);
   const [rejectingId, setRejectingId] = React.useState<string | null>(null);
   const [rejectReason, setRejectReason] = React.useState("");
 
   async function run(operation: "approve" | "reject", id: string): Promise<void> {
-    if (inFlight.current) return;
+    const lifetime = lifetimeRef.current;
+    if (!lifetime || !allowMutations || inFlight.current || readbackRequired.current ||
+        !rows.some(row => row.id === id && actionable(row)) ||
+        (operation === "reject" && rejectingId !== id)) return;
     inFlight.current = true;
     setBusy(true);
     setMessage(null);
     try {
       const result = operation === "approve" ? await api.approve(id) : await api.reject(id, rejectReason);
+      if (result.status === "unavailable" || result.status === "unverified") requireReadback();
+      if (result.status === "ok" && result.data.ok) completedIds.current.add(id);
+      if (lifetimeRef.current !== lifetime) {
+        // A new authority may have read the queue before the old decision.
+        if (result.status === "ok" && result.data.ok) requireReadback();
+        return;
+      }
       if (result.status === "anonymous") {
         window.location.assign("/entry");
         return;
       }
       if (result.status !== "ok") {
-        setMessage("通信または処理中に問題が発生しました。再読み込みしてお試しください。");
+        setMessage(result.status === "unverified" && result.message
+          ? result.message : "申請の処理結果を確認できません。");
         return;
       }
       setMessage(result.data.message ?? (result.data.ok ? "処理しました。" : "処理に失敗しました。"));
@@ -89,16 +118,18 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
         onChanged();
       }
     } catch {
-      setMessage("通信または処理中に問題が発生しました。再読み込みしてお試しください。");
+      requireReadback();
+      if (lifetimeRef.current === lifetime) setMessage("申請の処理結果を確認できません。");
     } finally {
       inFlight.current = false;
       setBusy(false);
     }
   }
 
-  if (rows.length === 0) return <p className="fn-muted fn-text-sm" style={{ margin: 0 }}>承認待ちの X ID 連携申請はありません。</p>;
   return <div>
+    {needsReadback ? <p role="alert">再送信せず、ページを再読み込みして申請・処理履歴と現在の連携状態を確認してください。</p> : null}
     {message ? <p role="status" style={{ marginBottom: 12, fontSize: 13, color: "var(--text-secondary)" }}>{message}</p> : null}
+    {rows.length === 0 ? <p className="fn-muted fn-text-sm" style={{ margin: 0 }}>承認待ちの X ID 連携申請はありません。</p> :
     <FnTable className="approval-queue-table approval-queue-table-xid">
       <thead><tr>
         <th>申請 ID</th><th>X ID</th><th>種別</th><th>申請者</th><th>申請日時</th><th></th>
@@ -131,25 +162,32 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
         <td style={{ fontSize: 12 }}>{formatRequestTime(row.requested_at)}</td>
         <td>
           {allowMutations ? <>
+          {!actionable(row) ? <p className="fn-muted fn-text-sm">申請の最新状態を確認してください。</p> : null}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button type="button" className="fn-btn fn-btn-primary fn-btn-sm" disabled={busy}
+            <button type="button" className="fn-btn fn-btn-primary fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
               onClick={() => { void run("approve", row.id); }}>承認</button>
-            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
-              onClick={() => { setRejectingId(x => x === row.id ? null : row.id); setRejectReason(""); }}>却下</button>
+            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
+              onClick={() => {
+                if (inFlight.current || readbackRequired.current || !actionable(row)) return;
+                setRejectingId(x => x === row.id ? null : row.id); setRejectReason("");
+              }}>却下</button>
           </div>
           {rejectingId === row.id ? <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6, maxWidth: 280 }}>
             <textarea className="fn-input" placeholder="却下理由 (任意・履歴に残る)" rows={2}
-              maxLength={500} value={rejectReason} onChange={e => setRejectReason(e.target.value)} />
+              maxLength={500} value={rejectReason} disabled={busy || needsReadback || !actionable(row)}
+              onChange={e => {
+                if (!inFlight.current && !readbackRequired.current && actionable(row)) setRejectReason(e.target.value);
+              }} />
             <div style={{ display: "flex", gap: 6 }}>
-              <button type="button" className="fn-btn fn-btn-danger fn-btn-sm" disabled={busy}
+              <button type="button" className="fn-btn fn-btn-danger fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
                 onClick={() => { void run("reject", row.id); }}>理由を添えて却下</button>
-              <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy}
+              <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
                 onClick={() => { setRejectingId(null); setRejectReason(""); }}>キャンセル</button>
             </div>
           </div> : null}
           </> : <span className="fn-muted fn-text-sm">申請処理は移行準備中です。閲覧のみ可能です。</span>}
         </td>
       </tr>)}</tbody>
-    </FnTable>
+    </FnTable>}
   </div>;
 }

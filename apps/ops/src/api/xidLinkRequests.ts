@@ -4,6 +4,46 @@ import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { send, type OpsWriteResult } from "./write.js";
 
 export interface LinkRequestMutationResult { ok: boolean; message?: string }
+// A canonical 503 may mean the decision committed but slot reflection is
+// pending. Keep its diagnostic without classifying it as a known rejection.
+export type LinkRequestMutationOutcome = OpsWriteResult<LinkRequestMutationResult> |
+  { status: "unverified"; message?: string };
+
+export function linkRequestMutationSegment(id: string): string | null {
+  // Hono trims the path parameter. Do not silently address a different row.
+  // Reject dot segments and ambiguous pre-encoded legacy IDs.
+  if (!id || id !== id.trim() || id === "." || id === ".." ||
+      /[\u0000-\u001f\u007f]/.test(id) || /%[0-9a-f]{2}/i.test(id)) return null;
+  try { return encodeURIComponent(id); }
+  catch { return null; }
+}
+
+async function reviewLinkRequest(
+  fetchFn: OpsFetch, id: string, operation: "approve" | "reject", body: object,
+): Promise<LinkRequestMutationOutcome> {
+  const segment = linkRequestMutationSegment(id);
+  if (segment === null) return { status: "ok", data: { ok: false, message: "申請 ID を確認してください。" } };
+  let httpStatus = 0;
+  const directFetch: OpsFetch = async (path, init) => {
+    const receipt = await fetchFn(path, { ...init, redirect: "error" });
+    if (receipt.redirected || receipt.type === "opaque" || receipt.type === "opaqueredirect" ||
+        receipt.type === "error" || ![200,400,401,403,404,409,413,503].includes(receipt.status) ||
+        receipt.ok !== (receipt.status === 200)) throw new Error("unexpected X link review receipt");
+    httpStatus = receipt.status;
+    return receipt;
+  };
+  const result = await send<LinkRequestMutationResult>(directFetch, "POST",
+    "/api/xid/link-requests/" + segment + "/" + operation, body);
+  if (result.status !== "ok") return result;
+  const data = result.data;
+  // Match the staged closed response schema without importing an unmerged
+  // contract into this consumer. Unknown fields are not decision evidence.
+  if (Object.keys(data).some(key => key !== "ok" && key !== "message") ||
+      (data.message !== undefined && typeof data.message !== "string") ||
+      data.ok !== (httpStatus === 200)) return { status: "unavailable" };
+  if (httpStatus === 503) return { status: "unverified", message: data.message };
+  return result;
+}
 
 // Keep the read-only queue scoped to the same SQL predicates as CURRENT and
 // Hono. Merge/revert requests belong to a different administrative surface.
@@ -41,13 +81,14 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
       }
       return { status: "ok", data: parsed.data };
     },
-    approve(id: string): Promise<OpsWriteResult<LinkRequestMutationResult>> {
+    approve(id: string): Promise<LinkRequestMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "unavailable" });
-      return send(fetchFn, "POST", "/api/xid/link-requests/" + encodeURIComponent(id) + "/approve");
+      // SA-090 requires an actual JSON object, not a bodyless POST.
+      return reviewLinkRequest(fetchFn, id, "approve", {});
     },
-    reject(id: string, reason: string): Promise<OpsWriteResult<LinkRequestMutationResult>> {
+    reject(id: string, reason: string): Promise<LinkRequestMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "unavailable" });
-      return send(fetchFn, "POST", "/api/xid/link-requests/" + encodeURIComponent(id) + "/reject", { reason: reason.trim() });
+      return reviewLinkRequest(fetchFn, id, "reject", { reason: reason.trim().slice(0, 500) });
     },
   };
 }

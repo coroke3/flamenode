@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
-import { createXidLinkRequestsApi } from "../.test-dist/apps/ops/src/api/xidLinkRequests.js";
+import { createXidLinkRequestsApi, linkRequestMutationSegment } from "../.test-dist/apps/ops/src/api/xidLinkRequests.js";
 import { XLinkRequestTable, formatRequestTime, xIdProfileSegment } from "../.test-dist/apps/ops/src/components/xid/XLinkRequestTable.js";
 import { AdminXLinkRequests } from "../.test-dist/apps/ops/src/routes/admin/AdminXLinkRequests.js";
 
@@ -135,12 +135,76 @@ test("MIG-0732 U01: mutations fail closed by default; enabled client preserves r
   assert.equal((await api.reject("a/b", "  理由  ")).status, "ok");
   assert.equal(calls[0].path, "/api/xid/link-requests/a%2Fb/approve");
   assert.equal(calls[1].path, "/api/xid/link-requests/a%2Fb/reject");
+  assert.equal(calls[0].init.body, "{}");
   assert.equal(calls[1].init.body, JSON.stringify({ reason: "理由" }));
+  assert.equal((await api.reject("request-1", "  " + "a".repeat(510) + "  ")).status, "ok");
+  assert.equal(calls[2].init.body, JSON.stringify({ reason: "a".repeat(500) }));
+  assert.equal((await api.reject("request-1", "  ")).status, "ok");
+  assert.equal(calls[3].init.body, JSON.stringify({ reason: "" }));
   for (const call of calls) {
     assert.equal(call.init.method, "POST");
     assert.equal(call.init.credentials, "same-origin");
+    assert.equal(call.init.redirect, "error");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.headers["content-type"], "application/json");
   }
 });
+test("MIG-0732 U01: staged review transport requires closed final receipts and exact row addresses", async () => {
+  for (const id of ["", " ", " request", "request ", ".", "..", "%2e", "a%2Fb", "a\u0000b", "\ud800"]) {
+    let calls = 0;
+    const api = createXidLinkRequestsApi(async () => { calls++; return json(200,{ok:true}); },true);
+    assert.equal(linkRequestMutationSegment(id),null);
+    assert.equal((await api.approve(id)).data.ok,false);
+    assert.equal((await api.reject(id,"")).data.ok,false);
+    assert.equal(calls,0);
+  }
+  for (const id of ["request-1","a/b","日本語","x?y#z","100%","a.b"]) {
+    assert.equal(linkRequestMutationSegment(id),encodeURIComponent(id));
+  }
+  const success={ok:true,message:"承認しました。"},denied={ok:false,message:"競合"};
+  const reflection={ok:false,message:"承認は完了しましたが、予約枠の反映は再試行待ちです。"};
+  const unavailable={status:"unavailable"};
+  for (const operation of ["approve","reject"]) {
+    for (const [status,payload,expected] of [
+      [200,success,{status:"ok",data:success}],
+      [200,{ok:true},{status:"ok",data:{ok:true}}],
+      [200,denied,unavailable],[202,success,unavailable],[201,success,unavailable],
+      [400,denied,{status:"ok",data:denied}],[403,denied,{status:"ok",data:denied}],
+      [404,denied,{status:"ok",data:denied}],[409,denied,{status:"ok",data:denied}],
+      [413,denied,{status:"ok",data:denied}],
+      [401,success,{status:"anonymous"}],[409,success,unavailable],
+      [503,reflection,{status:"unverified",message:reflection.message}],
+      [503,denied,{status:"unverified",message:denied.message}],
+      [503,{ok:false},{status:"unverified",message:undefined}],
+      [503,success,unavailable],[500,denied,unavailable],
+      [200,{ok:true,message:123},unavailable],[200,{ok:true,requestId:"other"},unavailable],
+      [409,{ok:false,extra:"foreign"},unavailable],[200,{ok:"true"},unavailable],
+    ]) {
+      let calls=0;
+      const api=createXidLinkRequestsApi(async(path,init)=>{
+        calls++; assert.equal(path,"/api/xid/link-requests/request-1/"+operation);
+        assert.equal(init.redirect,"error");
+        assert.equal(init.body,operation==="approve"?"{}":'{"reason":"reason"}');
+        return json(status,payload);
+      },true);
+      assert.deepEqual(await api[operation]("request-1","  reason  "),expected);
+      assert.equal(calls,1);
+    }
+    for (const meta of [{status:200,ok:true,redirected:true},{status:401,ok:false,redirected:true},
+      {status:307,ok:false},{status:308,ok:false},{status:200,ok:true,type:"opaque"},
+      {status:401,ok:false,type:"opaqueredirect"},{status:403,ok:false,type:"error"},
+      {status:200,ok:false},{status:401,ok:true},{status:0,ok:false}]) {
+      let calls=0,reads=0;
+      const api=createXidLinkRequestsApi(async(_path,init)=>{
+        calls++;assert.equal(init.redirect,"error");
+        return {...meta,json:async()=>{reads++;return success;}};
+      },true);
+      assert.deepEqual(await api[operation]("request-1","reason"),unavailable);
+      assert.equal(calls,1);assert.equal(reads,0);
+    }
+  }
+});
+
 test("MIG-0732 U01: read-only table hides destructive controls; opt-in preserves labels", () => {
   const api = createXidLinkRequestsApi(async () => json(200, { ok: true }));
   const readOnlyHtml = renderToStaticMarkup(React.createElement(XLinkRequestTable, {
@@ -402,4 +466,46 @@ test("MIG-0732 U01: queue and audit scope match CURRENT and Hono SQL predicates"
   // to a request ID do not change the producer's category predicates.
   await check({ ...fixture, pending: [{ ...pending, requested_x_id: "" }] }, "ok");
   await check({ pending: [], recentRejected: [], recentAudit: [] }, "ok");
+});
+
+test("MIG-0732 U01: opt-in queue preserves partial approval feedback and stops uncertain replay", async()=>{
+  const dom=new JSDOM("<!doctype html><div id='root'></div>",{url:"https://flamenode.test/admin/x-link-requests"});
+  const keys=["window","document","navigator","HTMLElement","Node","IS_REACT_ACT_ENVIRONMENT","ResizeObserver"];
+  const previous=Object.fromEntries(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  class ResizeObserver { observe(){} unobserve(){} disconnect(){} }
+  let root;
+  try{
+    for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,
+      value:k==="ResizeObserver"?ResizeObserver:k==="IS_REACT_ACT_ENVIRONMENT"?true:k==="window"?dom.window:dom.window[k]});
+    const target=document.getElementById("root");root=createRoot(target);
+    const calls=[];let changed=0,settle;
+    const api=createXidLinkRequestsApi(async(path,init)=>{
+      calls.push([path,init]);return new Promise(resolve=>{settle=resolve;});
+    },true);
+    const rows=[pending,{...pending,id:"request-2"},{...pending,id:".."}];
+    const render=(active=true,visible=rows)=>React.act(async()=>root.render(React.createElement(XLinkRequestTable,
+      {rows:visible,api,onChanged:()=>{changed++},allowMutations:active})));
+    const approve=()=>[...target.querySelectorAll("button")].filter(b=>b.textContent==="承認");
+    await render();assert.equal(approve().length,3);assert.equal(approve()[2].disabled,true);
+    await React.act(async()=>{approve()[0].click();approve()[0].click();approve()[1].click();});
+    assert.equal(calls.length,1);
+    await React.act(async()=>settle(json(200,{ok:true,message:"承認しました。"})));
+    assert.equal(changed,1);assert.equal(approve()[0].disabled,true);assert.equal(approve()[1].disabled,false);
+    await React.act(async()=>{approve()[0].click();approve()[1].click();});
+    assert.equal(calls.length,2);
+    await React.act(async()=>settle(json(503,{ok:false,message:"承認は完了しましたが、予約枠の反映は再試行待ちです。"})));
+    assert.equal(changed,1);
+    assert.match(target.textContent,/予約枠の反映は再試行待ち/);
+    assert.match(target.textContent,/再送信せず/);
+    assert.ok(approve().every(b=>b.disabled));
+    await React.act(async()=>approve()[1].click());assert.equal(calls.length,2);
+    await render(false);assert.equal(approve().length,0);
+    await render(true,[]);assert.match(target.textContent,/再送信せず/);
+    await render();assert.ok(approve().every(b=>b.disabled));
+    assert.equal(calls.length,2);
+    assert.ok(calls.every(([,init])=>init.method==="POST"&&init.body==="{}"&&init.redirect==="error"));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());dom.window.close();
+    for(const k of keys){if(previous[k])Object.defineProperty(globalThis,k,previous[k]);else delete globalThis[k];}
+  }
 });
