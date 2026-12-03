@@ -4,25 +4,44 @@ import type { AuditAuditApi } from "../../api/adminAudit.js";
 type Submission = {ok:boolean;message?:string;restore_run_id?:string;diff?:{
   current: Record<string,unknown>|null;target:Record<string,unknown>|null;conflicts:string[];
 }};
-export function AuditRestoreForm({auditId,restoreStatus,unavailableMessage,reasonCode,api}:{
+type AuditRestoreFormProps = {
   auditId:string;restoreStatus:string;unavailableMessage?:string|null;reasonCode?:string|null;api:AuditAuditApi;
-}):React.ReactElement {
+};
+type AuditRestoreActivity = {
+  dryBusy:boolean;restoreBusy:boolean;
+  setDryBusy:(value:boolean)=>void;setRestoreBusy:(value:boolean)=>void;
+  dryInFlight:{current:boolean};restoreInFlight:{current:boolean};
+};
+export function AuditRestoreForm(props:AuditRestoreFormProps):React.ReactElement {
+  const {auditId,restoreStatus,api}=props;
+  const [scope,setScope]=React.useState(()=>({auditId,restoreStatus,api,epoch:0}));
+  // Reset the keyed child before it can commit a different authority/row.
+  // API identity changes and A -> B -> A must not revive old form results.
+  let epoch=scope.epoch;
+  if(scope.auditId!==auditId || scope.restoreStatus!==restoreStatus || scope.api!==api){
+    epoch+=1;
+    setScope({auditId,restoreStatus,api,epoch});
+  }
+  // Keep pending-operation locks across a scope change. Retiring the result
+  // UI does not cancel a mutation or authorize replay while it is unresolved.
+  const [dryBusy,setDryBusy]=React.useState(false);
+  const [restoreBusy,setRestoreBusy]=React.useState(false);
+  const dryInFlight=React.useRef(false);
+  const restoreInFlight=React.useRef(false);
+  const activity={dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight};
+  return <AuditRestoreFormScoped key={epoch} {...props} activity={activity}/>;
+}
+function AuditRestoreFormScoped({auditId,restoreStatus,unavailableMessage,reasonCode,api,activity}:
+  AuditRestoreFormProps & {activity:AuditRestoreActivity}):React.ReactElement {
+  const {dryBusy,restoreBusy,setDryBusy,setRestoreBusy,dryInFlight,restoreInFlight}=activity;
   const [reason,setReason]=React.useState("");
   const [confirm,setConfirm]=React.useState("");
   const [force,setForce]=React.useState(false);
-  const [dryBusy,setDryBusy]=React.useState(false);
-  const [restoreBusy,setRestoreBusy]=React.useState(false);
-  // State drives rendering; refs also guard submissions before React commits it.
-  const dryInFlight=React.useRef(false);
-  const restoreInFlight=React.useRef(false);
   const [dry,setDry]=React.useState<Submission|null>(null);
   const [restored,setRestored]=React.useState<Submission|null>(null);
   const [error,setError]=React.useState("");
   const canRestore=restoreStatus==="restorable";
   const required="RESTORE "+auditId;
-  React.useEffect(()=>{
-    setReason("");setConfirm("");setForce(false);setDry(null);setRestored(null);setError("");
-  },[auditId]);
   async function dryRun(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault(); if (!canRestore || !reason.trim() || dryInFlight.current) return;
     dryInFlight.current=true;

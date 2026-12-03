@@ -2095,6 +2095,49 @@ test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight 
     await React.act(async()=>pending[2].resolve({status:"ok",data:{ok:true,restore_run_id:"run1"}}));
     assert.match(target.textContent,/リストア完了/);
     assert.match(target.textContent,/run1/);
+
+    // A pending completion must not populate a different API/row scope,
+    // even when a previously used ID returns. Keep the shared operation lock
+    // until the original request settles, and never replay it automatically.
+    const api2={dryRun:(...args)=>request("new-dry",args),restore:(...args)=>request("new-restore",args)};
+    await React.act(async()=>submit(target.querySelectorAll("form")[0]));
+    assert.equal(calls.length,4);
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api:api2})));
+    assert.equal(target.querySelector("textarea").value,"");
+    assert.equal(target.querySelector('input:not([type="checkbox"])').value,"");
+    assert.doesNotMatch(target.textContent,/run1|ドライラン成功|リストア完了/);
+    await React.act(async()=>{
+      setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"new reason");
+      setValue(target.querySelector('input:not([type="checkbox"])'),dom.window.HTMLInputElement.prototype,"RESTORE aud-1");
+    });
+    assert.equal(target.querySelectorAll("form")[1].querySelector("button").disabled,true);
+    await React.act(async()=>submit(target.querySelectorAll("form")[1]));
+    assert.equal(calls.length,4,"pending old dry-run still blocks restore");
+    await React.act(async()=>pending[3].resolve({status:"ok",data:{ok:true,message:"OLD_DRY_CANARY"}}));
+    assert.doesNotMatch(target.textContent,/OLD_DRY_CANARY|ドライラン成功/);
+    await React.act(async()=>submit(target.querySelectorAll("form")[1]));
+    assert.deepEqual(calls[4],["new-restore","aud-1","new reason","RESTORE aud-1",false]);
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-2",restoreStatus:"restorable",api:api2})));
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api:api2})));
+    assert.equal(target.querySelector("textarea").value,"");
+    assert.equal(target.querySelector('input:not([type="checkbox"])').value,"");
+    await React.act(async()=>{
+      setValue(target.querySelector("textarea"),dom.window.HTMLTextAreaElement.prototype,"fresh reason");
+      setValue(target.querySelector('input:not([type="checkbox"])'),dom.window.HTMLInputElement.prototype,"RESTORE aud-1");
+    });
+    assert.equal(target.querySelectorAll("form")[1].querySelector("button").disabled,true);
+    await React.act(async()=>submit(target.querySelectorAll("form")[1]));
+    assert.equal(calls.length,5,"A -> B -> A does not release the pending restore lock");
+    await React.act(async()=>pending[4].resolve({status:"ok",data:{ok:true,restore_run_id:"OLD_RESTORE_CANARY"}}));
+    assert.doesNotMatch(target.textContent,/OLD_RESTORE_CANARY|リストア完了/);
+    await React.act(async()=>submit(target.querySelectorAll("form")[1]));
+    assert.equal(calls.length,6);
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"blocked",api:api2})));
+    await React.act(async()=>root.render(React.createElement(AuditRestoreForm,{auditId:"aud-1",restoreStatus:"restorable",api:api2})));
+    await React.act(async()=>pending[5].reject(new Error("old failure")));
+    assert.doesNotMatch(target.textContent,/リストアに失敗しました/);
+    assert.equal(target.querySelector("textarea").value,"");
+    assert.equal(calls.length,6,"no automatic replay");
   } finally {
     if(root)await React.act(async()=>root.unmount());
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
