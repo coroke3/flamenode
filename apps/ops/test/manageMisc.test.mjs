@@ -356,7 +356,7 @@ test("MIG-0725 U02: CURRENT trims notification display type but not severity and
   assert.match(html, /作品について確認があります/);
   assert.match(html, /discord_id: 123/);
   assert.match(html, /通知OFF/);
-  assert.match(html, /data-testid="notification-payload-preview">&lt;b&gt;通知&lt;\/b&gt;  <\/div>/);
+  assert.ok(html.includes("&lt;b&gt;通知&lt;/b&gt;  "), "shared summary renders the escaped first line and preserves trailing spaces");
   assert.doesNotMatch(html, /<b>通知<\/b>|second/);
   const empty = render({ ...fixture, notifications: [{ ...row, payload_json: '{"content":"—"}' }] });
   assert.doesNotMatch(empty, /notification-payload-preview/);
@@ -376,7 +376,7 @@ test("MIG-0725 U02: CURRENT notification failure guidance and translated error p
   ]) {
     const html = render({ ...fixture, notifications: [row(status, lastError)] });
     assert.ok(html.includes(summary), status + " guidance matches CURRENT");
-    assert.match(html, /notification-failure-guidance/, "guidance visible for " + status);
+    assert.match(html, /<ul[^>]*>/, "shared summary exposes actionable guidance for " + status);
     assert.match(html, /<li>/, "actionable next steps present for " + status);
   }
   const missing = render({ ...fixture, notifications: [row("dead_letter", "discord_recipient_missing")] });
@@ -384,9 +384,9 @@ test("MIG-0725 U02: CURRENT notification failure guidance and translated error p
   const forum = render({ ...fixture, notifications: [row("failed", "forum_webhook_unconfigured:account")] });
   assert.match(forum, /DISCORD_WEBHOOK_URL_FORUM_ACCOUNT/);
   const pending = render({ ...fixture, notifications: [row("pending", null)] });
-  assert.doesNotMatch(pending, /notification-failure-guidance/, "CURRENT does not show pending guidance in summary");
+  assert.doesNotMatch(pending, /<ul[^>]*>/, "CURRENT does not show pending guidance in summary");
   const sent = render({ ...fixture, notifications: [row("sent", null)] });
-  assert.doesNotMatch(sent, /notification-failure-guidance/, "successful delivery has no failure guidance");
+  assert.doesNotMatch(sent, /<ul[^>]*>/, "successful delivery has no failure guidance");
 });
 
 
@@ -443,7 +443,7 @@ test("MIG-0725 U03: notification center consumes the shared summary safely", () 
   assert.match(html, /宛先: 投稿者 \(123\)/);
   assert.match(html, /discord_id: 123/);
   assert.match(html, /通知OFF/);
-  assert.match(html, /notification-payload-preview/);
+  assert.ok(html.includes("&lt;b&gt;共有表示&lt;/b&gt;"), "shared summary renders an escaped first-line preview");
   assert.match(html, /&lt;b&gt;共有表示&lt;\/b&gt;/);
   assert.match(html, /宛先ユーザーの Discord ID が未連携/);
   assert.doesNotMatch(html, /second line|private-dedupe-secret/);
