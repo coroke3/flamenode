@@ -304,11 +304,11 @@ test("MIG-0732 U01: mounted read-only screen retains CURRENT history times and D
       const linkRow = links[0].parentElement;
       assert.equal(linkRow.style.flexWrap, "wrap");
       assert.equal(linkRow.style.marginTop, "3px");
-      assert.equal(linkRow.parentElement.style.minWidth, "0");
+      assert.match(linkRow.parentElement.style.minWidth, /^0(?:px)?$/);
       assert.equal(linkRow.parentElement.style.overflowWrap, "anywhere");
       assert.equal(linkRow.parentElement.querySelector("strong").style.display, "block");
       const preview = linkRow.parentElement.parentElement;
-      assert.equal(preview.style.minWidth, "0");
+      assert.match(preview.style.minWidth, /^0(?:px)?$/);
       const avatar = preview.querySelector(".x-link-request-avatar, .x-link-request-avatar-fallback");
       assert.ok(avatar);
       assert.equal(avatar.style.flexShrink, "0");
