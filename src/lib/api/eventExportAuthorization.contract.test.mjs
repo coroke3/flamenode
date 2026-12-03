@@ -27,13 +27,16 @@ test("scheduled payload cache HIT前にもD1の公開可否とpayload境界を�
     "scheduled cached output may only be reused after the fresh D1 relation snapshot and public DTO");
   // Fresh DTO mismatch is a strict MISS and must also evict the now-stale
   // origin Cache API body; a failed replacement put must not retain it.
-  const nullGuard = route.indexOf("if (cached === null) return null;");
   const mismatchGuard = route.indexOf("if (!eventExportBodyMatchesFresh(cached, freshBody, format))");
-  const staleEviction = route.indexOf("await deletePublicJsonCaches([payloadCacheKey])", mismatchGuard);
-  const cacheHitResponse = route.indexOf("return exportResponse(", mismatchGuard);
-  assert.ok(nullGuard >= 0 && mismatchGuard > nullGuard &&
-    staleEviction > mismatchGuard && cacheHitResponse > staleEviction,
-    "a stale scheduled body must be rejected and deleted before an authorized HIT");
+  const staleEviction = route.indexOf("await deletePublicJsonCaches([cacheKey])", mismatchGuard);
+  const parse = route.indexOf("const parsed = JSON.parse(cached)", mismatchGuard);
+  const fence = route.indexOf("assertNoForbiddenKeys(parsed)", parse);
+  const cachedBodyReturn = route.indexOf("return cached;", fence);
+  const nullGuard = route.indexOf("if (cached === null) return null;", cachedBodyReturn);
+  const cacheHitResponse = route.indexOf("return exportResponse(", nullGuard);
+  assert.ok(mismatchGuard >= 0 && staleEviction > mismatchGuard && parse > staleEviction &&
+    fence > parse && cachedBodyReturn > fence && nullGuard > cachedBodyReturn && cacheHitResponse > nullGuard,
+    "stale bodies are evicted before inner parsing; HIT still requires the cached DTO fence");
   assert.doesNotMatch(route, /kv\.get\(accessKey\)/);
   assert.doesNotMatch(route, /kv\.put\(accessKey/);
   assert.match(route, /event\.public_api_enabled === 1/);

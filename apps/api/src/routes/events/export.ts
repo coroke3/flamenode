@@ -98,7 +98,7 @@ async function exportResponse(
 /** Cache entry validation is a defense, not an authorization decision. */
 async function readCachedPayload(
   cacheKey: string, eventId: string, format: EventExportFormat, ttlSeconds: number,
-  host: PublicJsonCacheHost | null,
+  host: PublicJsonCacheHost | null, freshBody: string,
 ): Promise<string | null> {
   if (!host) return null;
   const value = await readPublicJsonCache<unknown>(cacheKey, host);
@@ -109,6 +109,12 @@ async function readCachedPayload(
   if (ageSeconds < 0 || ageSeconds >= ttlSeconds) return null;
   const { body, metadata } = envelope.payload;
   if (!body) return null;
+  // Reject stale content before parsing/walking it. The already validated
+  // fresh D1 representation is the authority, not cached metadata.
+  if (!eventExportBodyMatchesFresh(body, freshBody, format)) {
+    await deletePublicJsonCacheBestEffort(cacheKey, host);
+    return null;
+  }
   try {
     // Metadata is only a cache hint. Never trust it in place of body validation.
     // Legacy entries without metadata remain readable after full DTO validation.
@@ -126,7 +132,11 @@ async function readCachedPayload(
     return body;
   } catch {
     // No sensitive body or cache key in logs.
-    console.warn("[event-export-api] invalid cached payload evicted", { eventId, format });
+    try {
+      console.warn("[event-export-api] invalid cached payload evicted", { eventId, format });
+    } catch {
+      // Diagnostics must not prevent eviction and fresh-response fallback.
+    }
     await deletePublicJsonCacheBestEffort(cacheKey, host);
     return null;
   }
@@ -185,16 +195,8 @@ eventExportRoutes.get("/:id", async (c) => {
     return publicJsonResponse(req, { error: "public_payload_unavailable" }, "no-store", 503);
   }
   if (usePayloadCache) {
-    const cached = await readCachedPayload(key, eventId, format, refreshMinutes * 60, host);
-    if (cached !== null) {
-      if (eventExportBodyMatchesFresh(cached, body, format)) {
-        return exportResponse(req, cached, format, updateMode, refreshMinutes, "HIT");
-      }
-      // The former public snapshot may now contain revoked video/staff data.
-      // Discard the stale colo-local copy even if a replacement put fails.
-      // Authorization still comes exclusively from the fresh D1 snapshot.
-      if (host) await deletePublicJsonCacheBestEffort(key, host);
-    }
+    const cached = await readCachedPayload(key, eventId, format, refreshMinutes * 60, host, body);
+    if (cached !== null) return exportResponse(req, cached, format, updateMode, refreshMinutes, "HIT");
   }
   if (microCacheKey) {
     const coalesced = isolateMicroCacheGet(microCacheKey);

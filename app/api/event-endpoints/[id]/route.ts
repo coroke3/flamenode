@@ -182,6 +182,7 @@ async function readCachedPayload(
   eventId: string,
   format: EventExportFormat,
   cacheTtlSeconds: number,
+  freshBody: string,
 ): Promise<string | null> {
   const envelope = coercePublicJsonCacheEnvelope(
     await readPublicJsonCache<unknown>(cacheKey, { bypassIsolate: true }),
@@ -196,6 +197,14 @@ async function readCachedPayload(
   const cached = envelope.payload.body;
   const metadata = envelope.payload.metadata;
   if (!cached) return null;
+
+  // A stale or poisoned body cannot be served. Compare against the already
+  // validated fresh representation before parsing/walking a potentially
+  // large cached DTO. Matching bodies still pass the existing DTO fence.
+  if (!eventExportBodyMatchesFresh(cached, freshBody, format)) {
+    await deletePublicJsonCaches([cacheKey]);
+    return null;
+  }
 
   // Cache API entries are serialized, untrusted data: a matching metadata
   // marker is not a proof of the body's contents. Validate even on a HIT.
@@ -221,12 +230,16 @@ async function readCachedPayload(
     assertNoForbiddenKeys(parsed);
     return cached;
   } catch (error) {
-    console.warn("[event-export-api] invalid cached payload evicted", {
-      eventId,
-      cacheKey,
-      format,
-      error: safeEventExportErrorSummary(error),
-    });
+    try {
+      console.warn("[event-export-api] invalid cached payload evicted", {
+        eventId,
+        cacheKey,
+        format,
+        error: safeEventExportErrorSummary(error),
+      });
+    } catch {
+      // Diagnostics must not prevent eviction and fresh-response fallback.
+    }
     // D1からの再生成を優先する（deletePublicJsonCaches は失敗を握りつぶす）。
     await deletePublicJsonCaches([cacheKey]);
     return null;
@@ -318,16 +331,9 @@ export async function GET(
       eventId,
       format,
       refreshMinutes * 60,
+      freshBody,
     );
     if (cached === null) return null;
-    if (!eventExportBodyMatchesFresh(cached, freshBody, format)) {
-      // A previously public video/staff member can now be private. Fresh D1
-      // has already rejected that body, so best-effort delete the known-stale
-      // per-colo entry even if a subsequent Cache.put is unavailable.
-      // This is cache hygiene, never a substitute for fresh authorization.
-      await deletePublicJsonCaches([payloadCacheKey]);
-      return null;
-    }
     return exportResponse(
       req,
       cached,

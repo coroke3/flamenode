@@ -797,6 +797,74 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("SEC-575: scheduled export rejects mismatched cache bytes before inner DTO parsing", async () => {
+    const parse = JSON.parse;
+    const warn = console.warn;
+    const del = edgeCache.delete;
+    const put = edgeCache.put;
+    try {
+      for (const [runtime, request] of [["CURRENT", current], ["Hono", hono]]) {
+        for (const format of ["v5", "legacy"]) {
+          reset();
+          const path = "export-event?format=" + format + "&update=scheduled";
+          const fresh = await normalized(await request(path));
+          assert.equal(fresh.status, 200);
+          await Promise.all(globalThis.__eventExport.pending.splice(0));
+          const key = "public-event-export:9:export-event:" + format + ":60";
+          const cacheRequest = new Request("https://flamenode.internal/public-json/" + encodeURIComponent(key));
+          const valid = { marker: "public-export-validated-v1", format, schema_version: format === "v5" ? 5 : 1 };
+          const poison = format === "v5"
+            ? fresh.body.slice(0, -1) + ',"auth_user_id":"private-575-' + "a".repeat(100_000) + '"}'
+            : '[{"auth_user_id":"private-575-' + "a".repeat(100_000) + '"}]';
+          for (const [body, metadata, expectedCache, expectedParses] of [
+            [poison, valid, "MISS", 0],
+            ["{invalid JSON", valid, "MISS", 0],
+            [fresh.body, { ...valid, marker: "invalid" }, "MISS", 0],
+            [fresh.body, valid, "HIT", 1],
+          ]) {
+            await put.call(edgeCache, cacheRequest, new Response(JSON.stringify({
+              payload: { body, metadata }, stored_at: 1700000200,
+            })));
+            let innerParses = 0, deletions = 0, warnings = 0;
+            JSON.parse = function(value, ...args) {
+              if (value === body) innerParses++;
+              return parse.call(this, value, ...args);
+            };
+            console.warn = () => { warnings++; throw new Error("diagnostic-unavailable"); };
+            edgeCache.delete = async (...args) => { deletions++; return del.apply(edgeCache, args); };
+            // Do not hide a missed invalidation behind a successful replacement put.
+            edgeCache.put = async () => { throw new Error("synthetic-cache-put-failure"); };
+            let result;
+            try { result = await normalized(await request(path)); }
+            finally {
+              JSON.parse = parse;
+              console.warn = warn;
+              edgeCache.delete = del;
+              edgeCache.put = put;
+            }
+            await Promise.all(globalThis.__eventExport.pending.splice(0));
+            assert.equal(result.status, 200, runtime + " " + format);
+            assert.equal(result.body, fresh.body);
+            assert.equal(result.headers["Cache-Control"], "no-store");
+            assert.equal(result.headers["X-FlameNode-Cache"], expectedCache);
+            assert.equal(innerParses, expectedParses);
+            assert.equal(deletions, expectedCache === "MISS" ? 1 : 0);
+            assert.equal(warnings, metadata.marker === "invalid" ? 1 : 0);
+            assert.equal(map.has(cacheRequest.url), expectedCache === "HIT");
+            assert.equal(d1.stats.writes, 0);
+          }
+        }
+      }
+    } finally {
+      JSON.parse = parse;
+      console.warn = warn;
+      edgeCache.delete = del;
+      edgeCache.put = put;
+      reset();
+    }
+  });
+
   test("T08: matching cache metadata never bypasses private DTO validation in CURRENT/Hono (v5/legacy)", async () => {
     for (const [format, body, schemaVersion] of [
       ["v5", '{"schema_version":5,"auth_user_id":"secret"}', 5],

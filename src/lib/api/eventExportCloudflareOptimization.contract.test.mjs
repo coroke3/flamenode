@@ -41,13 +41,15 @@ test("scheduled exportはCache API HITでもD1公開可否確認を先に維持�
     "scheduled cache reuse must follow the fresh D1 relation snapshot and public DTO");
   // On a freshness mismatch the old origin Cache API body must be evicted
   // before a freshly-authorized response, not only overwritten opportunistically.
-  const nullGuard = route.indexOf("if (cached === null) return null;");
   const mismatchGuard = route.indexOf("if (!eventExportBodyMatchesFresh(cached, freshBody, format))");
-  const evictionIndex = route.indexOf("await deletePublicJsonCaches([payloadCacheKey])", mismatchGuard);
-  const returnHitIndex = route.indexOf("return exportResponse(", mismatchGuard);
-  assert.ok(nullGuard >= 0 && mismatchGuard > nullGuard &&
-    evictionIndex > mismatchGuard && returnHitIndex > evictionIndex,
-    "only a fresh D1-equivalent body can be returned as HIT; stale entries are deleted");
+  const evictionIndex = route.indexOf("await deletePublicJsonCaches([cacheKey])", mismatchGuard);
+  const parseIndex = route.indexOf("const parsed = JSON.parse(cached)", mismatchGuard);
+  const fenceIndex = route.indexOf("assertNoForbiddenKeys(parsed)", parseIndex);
+  const nullGuard = route.indexOf("if (cached === null) return null;", fenceIndex);
+  const returnHitIndex = route.indexOf("return exportResponse(", nullGuard);
+  assert.ok(mismatchGuard >= 0 && evictionIndex > mismatchGuard && parseIndex > evictionIndex &&
+    fenceIndex > parseIndex && nullGuard > fenceIndex && returnHitIndex > nullGuard,
+    "only a fresh D1-equivalent body can reach the cached DTO parse/fence and HIT; stale entries are deleted");
 });
 
 test("web WorkerはSmart Placementを有効化し静的assetはWorkerを迂回する", () => {
