@@ -416,9 +416,13 @@ function EventFormInstance({
   const submitInFlightRef = React.useRef(false);
   const activeOwnerRef = React.useRef<object | null>(null);
   const dirtyRef = React.useRef(false);
+  const editGenerationRef = React.useRef(0);
+  const readbackRequiredRef = React.useRef(false);
+  const [readbackRequired, setReadbackRequired] = React.useState(false);
   const [busy, startTransition] = React.useTransition();
   const [dirty, setDirty] = React.useState(false);
   const markDirty = React.useCallback(() => {
+    editGenerationRef.current += 1;
     dirtyRef.current = true;
     setDirty(true);
   }, []);
@@ -635,7 +639,7 @@ function EventFormInstance({
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || submitInFlightRef.current) return;
+    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;
     const submitOwner = activeOwnerRef.current;
     if (!submitOwner) return;
     if (canQuestions) {
@@ -660,6 +664,9 @@ function EventFormInstance({
     // Capture before passing the mutable FormData to the asynchronous port.
     const rawId = formData.getAll("id").at(-1);
     const submittedId = typeof rawId === "string" ? rawId.trim() : "";
+    // Bind the acknowledgement to this submission, not to newer local edits.
+    const submittedGeneration = editGenerationRef.current;
+    const submittedFingerprint = JSON.stringify(formDataToDraftValue(formData));
     startTransition(async () => {
       try {
         const result =
@@ -671,6 +678,26 @@ function EventFormInstance({
         }
         if (!result.ok) {
           setError(result.message ?? "保存に失敗しました。");
+          return;
+        }
+        // Inputs can change while the asynchronous save is pending. Do not
+        // clear those edits, navigate, or resubmit a stale revision/create.
+        const currentForm = formRef.current;
+        const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;
+        if (editGenerationRef.current !== submittedGeneration || currentDraft === null ||
+            JSON.stringify(currentDraft) !== submittedFingerprint) {
+          readbackRequiredRef.current = true;
+          setReadbackRequired(true);
+          dirtyRef.current = true;
+          setDirty(true);
+          if (currentDraft !== null) flushDraft(currentDraft);
+          setSuccess({
+            message: mode === "create"
+              ? `送信時点の内容でイベント「${result.eventId}」を作成しました。`
+              : "送信時点の内容を保存しました。",
+            pendingPublicReflection: result.pendingPublicReflection,
+          });
+          setError("送信後の編集内容は未保存です。再送信せず、必要な入力内容を控えてからページを再読み込みし、保存先の最新状態を確認してください。");
           return;
         }
         // A following navigation must not recreate the successfully saved draft.
@@ -1178,10 +1205,10 @@ function EventFormInstance({
       {isManage ? (
         <div className={`${styles.manageSaveBar}${dirty ? ` ${styles.manageSaveBarDirty}` : ""}`} role="status">
           <span className={styles.manageSaveBarStatus}>{dirty ? "未保存の変更があります" : "保存済み"}</span>
-          <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>{submitLabel}</button>
+          <button type="submit" className="fn-btn fn-btn-primary" disabled={busy || readbackRequired}>{submitLabel}</button>
         </div>
       ) : (
-        <button type="submit" className="fn-btn fn-btn-primary" disabled={busy}>{submitLabel}</button>
+        <button type="submit" className="fn-btn fn-btn-primary" disabled={busy || readbackRequired}>{submitLabel}</button>
       )}
 
       {isManage ? (

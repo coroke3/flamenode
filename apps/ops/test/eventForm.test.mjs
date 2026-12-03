@@ -38,17 +38,23 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
   const submitEnd = "  const submitLabel =";
   const block = s => s.slice(s.indexOf(submitStart), s.indexOf(submitEnd));
   assert.ok(block(current).length > 1000);
-  // Keep exact CURRENT parity outside the explicitly scoped receipt guard.
+  // Keep exact CURRENT parity outside receipt and post-submit edit guards.
   const submitBlock = block(target);
   assert.match(submitBlock, /const rawId = formData\.getAll\("id"\)\.at\(-1\);/);
   assert.match(submitBlock, /if \(!validEventSaveReceipt\(result, mode, submittedId\)\)/);
+  assert.match(submitBlock, /editGenerationRef\.current !== submittedGeneration/);
+  assert.match(submitBlock, /readbackRequiredRef\.current = true/);
   assert.equal(submitBlock
+    .replace("    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;", "    if (busy || submitInFlightRef.current) return;")
+    .replace("    // Bind the acknowledgement to this submission, not to newer local edits.\n    const submittedGeneration = editGenerationRef.current;\n    const submittedFingerprint = JSON.stringify(formDataToDraftValue(formData));\n", "")
+    .replace("        // Inputs can change while the asynchronous save is pending. Do not\n        // clear those edits, navigate, or resubmit a stale revision/create.\n        const currentForm = formRef.current;\n        const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;\n        if (editGenerationRef.current !== submittedGeneration || currentDraft === null ||\n            JSON.stringify(currentDraft) !== submittedFingerprint) {\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n          dirtyRef.current = true;\n          setDirty(true);\n          if (currentDraft !== null) flushDraft(currentDraft);\n          setSuccess({\n            message: mode === \"create\"\n              ? `送信時点の内容でイベント「${result.eventId}」を作成しました。`\n              : \"送信時点の内容を保存しました。\",\n            pendingPublicReflection: result.pendingPublicReflection,\n          });\n          setError(\"送信後の編集内容は未保存です。再送信せず、必要な入力内容を控えてからページを再読み込みし、保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
     .replace("    // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.\n    // Capture before passing the mutable FormData to the asynchronous port.\n    const rawId = formData.getAll(\"id\").at(-1);\n    const submittedId = typeof rawId === \"string\" ? rawId.trim() : \"\";\n", "")
     .replace("        if (!validEventSaveReceipt(result, mode, submittedId)) {\n          setError(\"保存結果を確認できませんでした。入力内容を保持しています。再試行する前に保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
     .replace('if (mode === "create") {', 'if (mode === "create" && result.eventId) {'),
     block(current));
   const renderStart = "  const submitLabel =";
   const targetRender = target.slice(target.indexOf(renderStart))
+    .replaceAll("disabled={busy || readbackRequired}>{submitLabel}", "disabled={busy}>{submitLabel}")
     .replace("      <style>{eventFormCss}</style>\n", "")
     .replace(/      <ConfirmDialog\n[\s\S]*?      \/>\n/, "")
     .replace("      <ScrollRestoration />\n", "")
@@ -199,7 +205,6 @@ const bundle = await build({
   stdin: {
     contents: `import * as React from "react";
       import { createRoot } from "react-dom/client";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
       import { EventForm } from "./apps/ops/src/components/event/EventForm.tsx";
       import { createMemoryRouter, RouterProvider } from "react-router-dom";
       const root = createRoot(document.getElementById("root"));
@@ -705,5 +710,77 @@ test("T03 the busy exception accepts departure and request settlement preserves 
     await view.flush();
     assert.equal(read(), departed);
     assert.equal(document.body.textContent.includes("Late failure"), false);
+  });
+});
+
+
+test("MIG-0721 U01/U05: confirmed save never discards edits made after the submitted snapshot", async () => {
+  for (const mode of ["edit", "create"]) {
+    for (const changeKind of ["input", "controlled", "reverted", "untracked"]) {
+      let resolve, calls = 0;
+      const submitted = [];
+      const pending = new Promise(done => { resolve = done; });
+      const action = data => { calls++; submitted.push(Object.fromEntries(data)); return pending; };
+      const initialValue = mode === "edit" ? initial : { title: "New event", allow_user_video_edits: 1, user_video_edit_permission_keys_json: "[]" };
+      const key = mode === "edit" ? draftKey : "fn:draft:editor-1:event-create-new:event-form-v3";
+      await withEventForm({ props: { mode, initial: initialValue, createEvent: action, updateEvent: action } }, async view => {
+        const { document, change, click, submit, act, read, saved, guarded, flush, debounce, detach } = view;
+        const title = () => document.querySelector('[name="title"]');
+        await change('[name="title"]', "Submitted title");
+        await flush();
+        await submit();
+        assert.equal(calls, 1);
+        assert.equal(submitted[0].title, "Submitted title");
+        assert.equal(document.querySelector('button[type="submit"]').disabled, true);
+        if (changeKind === "input") {
+          await change('[name="title"]', "Newer title");
+        } else if (changeKind === "controlled") {
+          await click("すべて許可");
+        } else if (changeKind === "reverted") {
+          await change('[name="title"]', "Temporary");
+          await change('[name="title"]', "Submitted title");
+        } else {
+          // A script/autofill can change the actual form value without a
+          // React change event. The serialized form is the second fence.
+          title().value = "Untracked title";
+        }
+        const expectedTitle = title().value;
+        const expectedPolicy = view.policy();
+        await act(async () => resolve({ ok: true, eventId: mode === "edit" ? "event-1" : "generated-id", pendingPublicReflection: true }));
+        assert.equal(calls, 1);
+        assert.equal(view.refreshes(), 0);
+        assert.deepEqual(view.pushes, []);
+        assert.match(document.querySelector(".fn-success").textContent, /送信時点の内容/);
+        assert.match(document.querySelector(".fn-error").textContent, /送信後の編集内容は未保存/);
+        assert.equal(title().value, expectedTitle);
+        assert.equal(saved(key).title, expectedTitle);
+        assert.equal(saved(key).user_video_edit_permission_keys_json, expectedPolicy);
+        assert.equal(guarded(), true);
+        assert.equal(document.querySelector('button[type="submit"]').disabled, true);
+        await submit();
+        assert.equal(calls, 1, "must reconcile instead of replaying stale edit/create");
+        await debounce(); await flush();
+        assert.equal(saved(key).title, expectedTitle);
+        await detach();
+        assert.equal(JSON.parse(read(key)).value.title, expectedTitle);
+      });
+    }
+  }
+});
+
+test("MIG-0721 U01/U05: mutating a caller-owned FormData does not alter the captured submission", async () => {
+  await withEventForm({ props: {
+    updateEvent: async data => {
+      data.set("title","port-only mutation");
+      return { ok: true, eventId: "event-1" };
+    },
+  } }, async view => {
+    await view.change('[name="title"]',"Actual submitted title");
+    await view.flush();
+    await view.submit();
+    assert.equal(view.refreshes(),1);
+    assert.equal(view.read(),null);
+    assert.equal(view.document.querySelector(".fn-error"),null);
+    assert.match(view.document.querySelector(".fn-success").textContent,/保存しました。/);
   });
 });
