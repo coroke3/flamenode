@@ -2,7 +2,7 @@
 
 > MIG-0908 U01 / code-side snapshot (2026-12-03 follow-up). **This is tracked configuration, not evidence of deployed production resources or traffic.**
 >
-> Source: legacy `wrangler.toml` (7374334a); target templates `apps/site/wrangler.toml` (ac6b3c98), `apps/api/wrangler.toml` (2ad37f54), `apps/app/wrangler.toml` (321bd53d), `apps/ops/wrangler.toml` (3e48bc99); background Workers `workers/fast-jobs/wrangler.toml` (dd334fec), `workers/content-jobs/wrangler.toml` (e7177e02), `workers/sync-jobs/wrangler.toml` (387d5b08). Corresponding Worker entrypoints and static-only templates inspected. Values such as 000... IDs are checked-in placeholders, **not real account identifiers**. All four `apps/*` files are non-production templates; none proves a deployed Worker or binding.
+> Source: legacy `wrangler.toml` (7374334a); target templates `apps/site/wrangler.toml` (1c269c17), `apps/api/wrangler.toml` (2ad37f54), `apps/app/wrangler.toml` (321bd53d), `apps/ops/wrangler.toml` (3e48bc99); background Workers `workers/fast-jobs/wrangler.toml` (dd334fec), `workers/content-jobs/wrangler.toml` (e7177e02), `workers/sync-jobs/wrangler.toml` (387d5b08). Corresponding Worker entrypoints and static-only templates inspected. Values such as 000... IDs are checked-in placeholders, **not real account identifiers**. All four `apps/*` files are non-production templates; none proves a deployed Worker or binding.
 >
 > Contract: MIG-0908 / D-15-14. U02 must make this table fail closed against every newly added declared cron, Queue or binding; U03 will propose the `/dev/ui-surfaces` disposition without deciding it.
 
