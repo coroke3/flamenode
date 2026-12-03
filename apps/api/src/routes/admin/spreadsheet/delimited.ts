@@ -34,6 +34,11 @@ export function parseDelimited(
 
   if (maxRows === 0) return rows;
 
+  // Search long ordinary runs natively; keep short cells and other runtime
+  // delimiter values on the original character path.
+  const unquotedToken = delimiter === "," ? /[",\r\n]/g
+    : delimiter === "\t" ? /["\t\r\n]/g : null;
+
   const pushRow = (): boolean => {
     if (!(cur.length === 1 && cur[0] === "")) rows.push(cur);
     return maxRows != null && rows.length >= maxRows;
@@ -66,6 +71,12 @@ export function parseDelimited(
       const ch = text[i];
       if (ch === '"' || ch === delimiter || ch === "\r" || ch === "\n") break;
       i += 1;
+      if (unquotedToken && i - start === 16 && i < len) {
+        unquotedToken.lastIndex = i;
+        const match = unquotedToken.exec(text);
+        i = match?.index ?? len;
+        break;
+      }
     }
     if (i > start) field += text.slice(start, i);
     if (i === len) break;

@@ -4104,6 +4104,24 @@ test("U02 delimited parser preserves CURRENT CR/LF/CRLF logical records and quot
       "\u3000".repeat(1_999_990) + "\t\r\nx,y",
       "a,\t".repeat(200_000),
     ]) assert.equal(detectDelimiter(input), current.detectDelimiter(input));
+    // The unquoted scanner must stop at the selected delimiter, quotes,
+    // CR/LF and EOF, without treating the other delimiter as syntax.
+    for (const length of [15, 16, 17, 31, 32, 33, 4096]) {
+      for (const unit of ["a", "\u3000", "\uD800", delimiter === "," ? "\t" : ","]) {
+        const run = unit.repeat(length);
+        for (const input of [run, run + delimiter + "end", run + '"quoted"tail',
+          run + "\r\nnext", 'x' + delimiter + run + "\n"]) {
+          for (const maxRows of [undefined, 1, 2]) {
+            assert.deepEqual(parseDelimited(input, delimiter, { maxRows }),
+              current.parseDelimited(input, delimiter, { maxRows }));
+          }
+        }
+      }
+    }
+    const largeCell = "a".repeat(1_999_970) + "\u{1f4a1}";
+    assert.deepEqual(parseDelimited(largeCell + delimiter + '"tail"', delimiter),
+      [[largeCell, "tail"]]);
+    assert.deepEqual(parseDelimited("first\n" + largeCell, delimiter, { maxRows: 1 }), [["first"]]);
     for (const input of [
       "", "\uFEFF", '""', 'a""b', 'a"b"c', '"""', '"unterminated',
       delimiter + delimiter, '"a""b"' + delimiter + '""', '""\r\n""\r',
