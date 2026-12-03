@@ -170,6 +170,15 @@ test("malformed counts, storage rows, duplicate bucket/day and month drift fail 
     assert.equal(report.status, "NOT_VERIFIED");
     assert.equal(report.reason, "malformed_operation_count");
   }
+  const repeatedGroup = buildR2UsageReport({
+    window,
+    operationsRows: operations([["PutObject", 200, 600_000], ["PutObject", 200, 600_000]]),
+    storageRows: storage(),
+  });
+  assert.equal(repeatedGroup.status, "NOT_VERIFIED");
+  assert.equal(repeatedGroup.reason, "duplicate_operation_group");
+  assert.equal(repeatedGroup.analytics, null);
+  assert.deepEqual(repeatedGroup.details, { actionType: "PutObject", responseStatusCode: 200 });
   const duplicate = storage().concat(storage().slice(0, 1));
   const duplicateReport = buildR2UsageReport({ window, operationsRows: operations(), storageRows: duplicate });
   assert.equal(duplicateReport.reason, "duplicate_bucket_timestamp_storage_row");

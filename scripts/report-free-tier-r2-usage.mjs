@@ -123,6 +123,7 @@ function summarizeOperations(rows) {
 
   const totals = { classA: 0, classB: 0, free: 0, authFailuresNotBillable: 0, forbiddenStatusConservativelyCounted: 0 };
   const byAction = {};
+  const seenGroups = new Set();
   for (const row of rows) {
     const action = row?.dimensions?.actionType;
     const status = row?.dimensions?.responseStatusCode;
@@ -139,6 +140,13 @@ function summarizeOperations(rows) {
     else if (FREE_ACTIONS.has(action)) category = "free";
     else return { error: "unknown_operation_type", details: { actionType: action } };
 
+    // GraphQL groups by actionType and responseStatusCode. A repeated
+    // group is ambiguous evidence, not a second additive observation.
+    const groupKey = JSON.stringify([action, status]);
+    if (seenGroups.has(groupKey)) {
+      return { error: "duplicate_operation_group", details: { actionType: action, responseStatusCode: status } };
+    }
+    seenGroups.add(groupKey);
     byAction[action] = (byAction[action] ?? 0) + requests;
     if (!Number.isSafeInteger(byAction[action])) return { error: "operation_count_overflow" };
     if (status === 401) {

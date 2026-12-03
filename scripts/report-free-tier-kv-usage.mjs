@@ -145,9 +145,13 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
     }
     const requests = safeNonNegativeInteger(row?.sum?.requests);
     if (requests === null) return baseReport(date, "malformed_operation_count");
-    totals[action] += requests;
-    if (!Number.isSafeInteger(totals[action])) return baseReport(date, "operation_count_overflow");
+    // The GraphQL result is grouped by actionType alone. A repeated group
+    // cannot be trusted as a second additive observation.
+    if (seenActions.has(action)) {
+      return baseReport(date, "duplicate_operation_group", { actionType: action });
+    }
     seenActions.add(action);
+    totals[action] = requests;
   }
   const missingActions = ACTION_TYPES.filter((action) => !seenActions.has(action));
   if (missingActions.length > 0) {
