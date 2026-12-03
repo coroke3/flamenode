@@ -119,6 +119,63 @@ export function coherentLegacyPreviewSamples(
 }
 
 
+// RH-002 parser returns exactly one ordered range for each submitted file.
+// Blank endpoints mean first/last parsed row, never the local text estimate.
+type SubmittedLegacyRange = { fileName: string; start: number | undefined; end: number | undefined };
+
+function submittedRangeBound(raw: FormDataEntryValue | null): number | undefined | null {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return undefined;
+  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+}
+
+function captureLegacyPreviewRanges(form: FormData): SubmittedLegacyRange[] | null {
+  const files = form.getAll("files");
+  if (files.length < 1 || files.length > 20) return null;
+  const submitted: SubmittedLegacyRange[] = [];
+  for (const [index, file] of files.entries()) {
+    if (typeof file === "string" || !file.name) return null;
+    const start = submittedRangeBound(form.get(`range_start_${index}`));
+    const end = submittedRangeBound(form.get(`range_end_${index}`));
+    if (start === null || end === null || (start !== undefined && end !== undefined && start > end)) return null;
+    submitted.push({ fileName: file.name, start, end });
+  }
+  return submitted;
+}
+
+/** Bind the returned ranges and aggregate counts to the actual multipart
+ * selection. Missing optional projection remains provisional until U03;
+ * do not use a browser estimate as proof of the producer's parsed row count.
+ */
+export function coherentLegacyPreviewRanges(
+  data: Pick<LegacyImportPreview, "summary" | "file_ranges">,
+  submitted: ReadonlyArray<SubmittedLegacyRange>,
+): boolean {
+  const summary = data.summary;
+  if (summary?.inputFiles !== undefined && summary.inputFiles !== submitted.length) return false;
+  if (summary?.inputRows !== undefined && (summary.inputRows < 1 || summary.inputRows > 250)) return false;
+  if (summary?.sourceRows !== undefined && summary.sourceRows < submitted.length) return false;
+  if (summary?.inputRows !== undefined && summary.sourceRows !== undefined &&
+      summary.inputRows > summary.sourceRows) return false;
+  if (data.file_ranges === undefined) return true;
+  if (data.file_ranges.length !== submitted.length) return false;
+  let sourceTotal = 0;
+  let selectedTotal = 0;
+  for (const [index, range] of data.file_ranges.entries()) {
+    const input = submitted[index]!;
+    const { fileName, sourceRows, startRow, endRow, selectedRows } = range;
+    if (fileName !== input.fileName ||
+        ![sourceRows, startRow, endRow, selectedRows].every(n => Number.isSafeInteger(n) && n > 0) ||
+        startRow !== (input.start ?? 1) || endRow !== (input.end ?? sourceRows) ||
+        endRow < startRow || endRow > sourceRows || selectedRows !== endRow - startRow + 1) return false;
+    sourceTotal += sourceRows;
+    selectedTotal += selectedRows;
+    if (!Number.isSafeInteger(sourceTotal) || selectedTotal > 250) return false;
+  }
+  return (summary?.sourceRows === undefined || summary.sourceRows === sourceTotal) &&
+    (summary?.inputRows === undefined || summary.inputRows === selectedTotal);
+}
+
 export type LegacyPreviewCredential = {
   token: string;
   planHash: string;
@@ -288,6 +345,10 @@ export async function previewLegacyImport(
   form.set("mode", "preview");
   form.set("video_custom_field_decisions", serializedDecisions);
   for (const file of files) form.append("files", file);
+  // Capture the exact first-value semantics of the serialized multipart body
+  // before dispatch; caller-owned fields/arrays may change during the await.
+  const submittedRanges = captureLegacyPreviewRanges(form);
+  if (submittedRanges === null) return { status: "unavailable" };
   const result = await submit(fetchFn, form, signal);
   if (result.status !== "ok") return result;
   if (result.data.httpStatus === 413 || result.data.httpStatus === 422) {
@@ -303,6 +364,7 @@ export async function previewLegacyImport(
     (checked.data.errors?.length ?? 0) === 0 &&
     (checked.data.summary?.errors ?? 0) === 0 &&
     coherentLegacyPreviewSamples(checked.data) &&
+    coherentLegacyPreviewRanges(checked.data, submittedRanges) &&
     Number.isSafeInteger(checked.data.expires_at) &&
     checked.data.expires_at > nowSeconds
     ? { status: "ok", data: checked.data }

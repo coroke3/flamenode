@@ -618,10 +618,10 @@ test("MIG-0737 U02: unbound, incomplete and ambiguous receipts cannot mark a chu
     { fileRanges: [receipt], response: { ...done, continuation_required: true } },
     { fileRanges: undefined, response: done },
     { fileRanges: [{ ...receipt, sourceRows: 252 }], response: done },
-    { fileRanges: [{ ...receipt, selectedRows: 249 }], response: done },
-    { fileRanges: [{ ...receipt, startRow: 2, selectedRows: 249 }], response: done },
-    { fileRanges: [{ ...receipt, fileName: "other.csv" }], response: done },
-    { fileRanges: [receipt, receipt], response: done, files: [large, large] },
+    { fileRanges: [{ ...receipt, selectedRows: 249 }], response: done, previewDenied: true },
+    { fileRanges: [{ ...receipt, startRow: 2, selectedRows: 249 }], response: done, previewDenied: true },
+    { fileRanges: [{ ...receipt, fileName: "other.csv" }], response: done, previewDenied: true },
+    { fileRanges: [receipt, receipt], response: done, files: [large, large], previewDenied: true },
     { fileRanges: [receipt], response: committedPending, status: 503 },
   ];
   for (const v of variants) {
@@ -638,7 +638,10 @@ test("MIG-0737 U02: unbound, incomplete and ambiguous receipts cannot mark a chu
         await click(ui, "先頭250行を入力");
       }
       await click(ui, "サーバーでプレビュー");
-      await click(ui, "確認して1ステップ反映");
+      if (v.previewDenied) {
+        assert.equal(buttonNamed(ui,"確認して1ステップ反映").disabled,true);
+        assert.match(ui.host.textContent,/プレビューに失敗/);
+      } else await click(ui, "確認して1ステップ反映");
       for (const el of ui.host.querySelectorAll("[data-legacy-completed-chunks]")) assert.match(el.textContent, /0\/2/);
       assert.doesNotMatch(ui.host.textContent, /この範囲は反映完了済み/);
       assert.doesNotMatch(ui.host.innerHTML, /other-hash|private-hash|private-token/);
@@ -892,23 +895,26 @@ test("MIG-0737 U02: append and remove remap only retained confirmed chunk record
     requests.push(init.body.get("mode"));
     if (init.body.get("mode") === "preview") return reply(200, { ...preview(), file_ranges: [
       { fileName: small.name, sourceRows: 1, startRow: 1, endRow: 1, selectedRows: 1 },
-      { fileName: large.name, sourceRows: 501, startRow: 1, endRow: 250, selectedRows: 250 },
+      { fileName: large.name, sourceRows: 501, startRow: 1, endRow: 100, selectedRows: 100 },
     ] });
     return reply(200, { ok: true, mode: "apply", plan_hash: "private-hash", expires_at: expires(), continuation_required: false,
       result: { complete: true }, progress: { stage: "complete", index: 0, completed: 2, total: 2 } });
   } });
   try {
     await chooseFiles(ui, [small, large]);
-    await click(ui, "先頭250行を入力");
+    const size=ui.host.querySelector('select[aria-label="提案チャンクサイズ"]');
+    await React.act(async()=>{size.value="100";size.dispatchEvent(new dom.window.Event("change",{bubbles:true}));});
+    await flush();
+    await click(ui, "先頭100行を入力");
     await click(ui, "サーバーでプレビュー");
     await click(ui, "確認して1ステップ反映");
-    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/3/);
+    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/6/);
     await appendFiles(ui, [third]);
-    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/3/);
+    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/6/);
     await removeFile(ui, 0);
-    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/3/);
+    assert.match(ui.host.querySelector("[data-legacy-completed-chunks]").textContent, /1\/6/);
     assert.equal(ui.host.querySelector('input[name="range_start_0"]').value, "1");
-    assert.equal(ui.host.querySelector('input[name="range_end_0"]').value, "250");
+    assert.equal(ui.host.querySelector('input[name="range_end_0"]').value, "100");
     await removeFile(ui, 0);
     assert.equal(ui.host.querySelector("[data-legacy-completed-chunks]"), null);
     assert.deepEqual(requests, ["preview", "apply"]);
@@ -1039,6 +1045,7 @@ test("MIG-0737 U02: preview shows producer counts, ranges and escaped examples b
   }});
   try{
     await chooseFiles(ui,[file]);
+    await changeRange(ui,"range_end_0","1");
     await click(ui,"サーバーでプレビュー");
     assert.equal(calls,1);
     const result=ui.host.querySelector('[aria-label="旧形式プレビュー結果"]');
@@ -1073,5 +1080,30 @@ test("MIG-0737 U02: contradictory preview examples cannot enable apply", async (
     assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
     assert.equal(ui.host.querySelector('[aria-label="旧形式プレビュー結果"]'),null);
     assert.match(ui.host.textContent,/プレビューに失敗/);
+  }finally{await ui.cleanup()}
+});
+
+test("MIG-0737 U02: mismatched file ranges cannot grant apply; explicit preview recovers",async()=>{
+  let calls=0;
+  const ui=await mount({allowApply:true,confirmApply:()=>{throw Error("must not apply")},fetchFn:async(_,init)=>{
+    calls++;
+    assert.equal(init.body.get("mode"),"preview");
+    assert.equal(init.body.get("range_end_0"),"1");
+    const range={fileName:file.name,sourceRows:3,startRow:1,endRow:1,selectedRows:1};
+    return reply(200,{...preview(),file_ranges:[calls===1?{...range,endRow:2,selectedRows:2}:range],
+      summary:{inputFiles:1,sourceRows:3,inputRows:1}});
+  }});
+  try{
+    await chooseFiles(ui,[file]);await changeRange(ui,"range_end_0","1");
+    await click(ui,"サーバーでプレビュー");
+    assert.equal(calls,1);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+    assert.equal(ui.host.querySelector('[aria-label="旧形式プレビュー結果"]'),null);
+    assert.match(ui.host.textContent,/プレビューに失敗/);
+    await click(ui,"サーバーでプレビュー");
+    assert.equal(calls,2);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+    assert.match(ui.host.textContent,/全3行中 1行/);
+    assert.doesNotMatch(ui.host.innerHTML,/private-token|private-hash/);
   }finally{await ui.cleanup()}
 });

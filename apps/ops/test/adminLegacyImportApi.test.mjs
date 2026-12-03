@@ -872,3 +872,79 @@ test("MIG-0737 U02: preview retains only bounded CURRENT event and video example
   assert.equal(projected.status,"ok");
   assert.deepEqual(projected.data.preview,samples);
 });
+
+test("MIG-0737 U02: preview credentials require coherent ordered multipart range receipts", async () => {
+  const a=new File(["id\n1"],"a.csv"),b=new File(["id\n2"],"b.csv");
+  const fields=new FormData();
+  fields.append("range_start_0"," 2 ");
+  fields.append("range_start_0","9"); // server reads the first value
+  fields.set("range_end_0","4");
+  fields.set("range_start_1","");
+  const ra={fileName:"a.csv",sourceRows:10,startRow:2,endRow:4,selectedRows:3};
+  const rb={fileName:"b.csv",sourceRows:2,startRow:1,endRow:2,selectedRows:2};
+  const good={...preview,file_ranges:[ra,rb],summary:{inputFiles:2,sourceRows:12,inputRows:5}};
+  const variants=[
+    [good,true],
+    [{...good,file_ranges:undefined},true],
+    [{...good,summary:undefined},true],
+    [{...good,file_ranges:[rb,ra]},false],
+    [{...good,file_ranges:[ra]},false],
+    [{...good,file_ranges:[ra,rb,rb]},false],
+    [{...good,file_ranges:[{...ra,fileName:"other.csv"},rb]},false],
+    [{...good,file_ranges:[{...ra,startRow:1,selectedRows:4},rb]},false],
+    [{...good,file_ranges:[{...ra,endRow:5,selectedRows:4},rb]},false],
+    [{...good,file_ranges:[{...ra,sourceRows:3},rb]},false],
+    [{...good,file_ranges:[{...ra,selectedRows:2},rb]},false],
+    [{...good,file_ranges:[ra,{...rb,endRow:1,selectedRows:1}]},false],
+    [{...good,file_ranges:[ra,{...rb,sourceRows:0,endRow:1,selectedRows:1}]},false],
+    [{...good,file_ranges:[{...ra,sourceRows:Number.MAX_SAFE_INTEGER},rb]},false],
+    [{...good,summary:{...good.summary,inputFiles:1}},false],
+    [{...good,summary:{...good.summary,sourceRows:11}},false],
+    [{...good,summary:{...good.summary,inputRows:4}},false],
+    [{...good,summary:{...good.summary,inputRows:0}},false],
+    [{...good,file_ranges:undefined,summary:{inputFiles:2,sourceRows:2,inputRows:3}},false],
+    [{...good,file_ranges:undefined,summary:{inputFiles:2,inputRows:251}},false],
+    [{...good,file_ranges:[ra,{...rb,sourceRows:248,endRow:248,selectedRows:248}],summary:undefined},false],
+  ];
+  for(const [payload,accepted] of variants){
+    let calls=0;
+    const actual=await previewLegacyImport(async(_,init)=>{
+      calls++;
+      assert.deepEqual(init.body.getAll("files").map(f=>f.name),["a.csv","b.csv"]);
+      assert.deepEqual(init.body.getAll("range_start_0"),[" 2 ","9"]);
+      return json(200,payload);
+    },fields,[a,b],[],undefined,now);
+    assert.equal(actual.status,accepted?"ok":"unavailable");
+    assert.equal(calls,1);
+  }
+  // Same-name files are legitimate by order; don't deduplicate server receipts.
+  const duplicateFields=new FormData();
+  duplicateFields.set("range_end_0","1");duplicateFields.set("range_start_1","2");
+  const duplicate={...preview,file_ranges:[
+    {fileName:"a.csv",sourceRows:2,startRow:1,endRow:1,selectedRows:1},
+    {fileName:"a.csv",sourceRows:3,startRow:2,endRow:3,selectedRows:2},
+  ],summary:{inputFiles:2,sourceRows:5,inputRows:3}};
+  assert.equal((await previewLegacyImport(async()=>json(200,duplicate),duplicateFields,[a,a],[],undefined,now)).status,"ok");
+  const mutableFields=new FormData();mutableFields.set("range_end_0","1");
+  const mutableFiles=[a];
+  const captured={...preview,file_ranges:[{...ra,startRow:1,endRow:1,selectedRows:1}]};
+  const out=await previewLegacyImport(async(_,init)=>{
+    mutableFields.set("range_end_0","2");mutableFiles[0]=b;
+    assert.equal(init.body.get("range_end_0"),"1");
+    assert.equal(init.body.get("files").name,"a.csv");
+    return json(200,captured);
+  },mutableFields,mutableFiles,[],undefined,now);
+  assert.equal(out.status,"ok");
+  for(const value of ["0","01","1e2","1.5","-1","9007199254740992"]){
+    const invalid=new FormData();invalid.set("range_start_0",value);
+    let calls=0;
+    assert.deepEqual(await previewLegacyImport(async()=>{calls++;return json(200,preview)},invalid,[file],[],undefined,now),{status:"unavailable"});
+    assert.equal(calls,0);
+  }
+  const reversed=new FormData();reversed.set("range_start_0","2");reversed.set("range_end_0","1");
+  for(const [options,files] of [[reversed,[file]],[new FormData(),Array(21).fill(file)]]){
+    let calls=0;
+    assert.deepEqual(await previewLegacyImport(async()=>{calls++;return json(200,preview)},options,files,[],undefined,now),{status:"unavailable"});
+    assert.equal(calls,0);
+  }
+});
