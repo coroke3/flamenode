@@ -157,3 +157,91 @@ test("MIG-0651 SA-086: missing combined question projection is a hard D1 preflig
   assert.equal(basic.eventId, "ev-pub", "the basic preflight need not select the question set");
   assert.equal("questionPolicyJson" in basic, false);
 });
+
+test("MIG-0651 SA-086: fused event projection rejects foreign or incomplete eligibility receipts", async () => {
+  const valid = {
+    id: "ev-pub", required_video_fields_json: '["music"]',
+    youtube_duplicate: 0, question_policy_json: "[]", title: "Event",
+  };
+  let reads = 0, getters = 0, writes = 0;
+  const fakeDb = (receipt) => ({
+    select() {
+      reads++;
+      return { from: () => ({ where: () => ({ limit: async () => receipt }) }) };
+    },
+    run() { writes++; throw Error("unexpected write"); },
+    batch() { writes++; throw Error("unexpected batch"); },
+  });
+  const load = (receipt, questions = true, title = true, id = "ev-pub") =>
+    loadEligibleUnslottedVideoRequiredFields(fakeDb(receipt), id, 100, "dQw4w9WgXcQ", questions, title);
+  const getter = (obj, key) => Object.defineProperty({ ...obj }, key, {
+    enumerable: true, get() { getters++; return obj[key]; },
+  });
+  const inherited = (obj, key) => {
+    const result = Object.create({ [key]: obj[key] });
+    for (const [field, value] of Object.entries(obj)) if (field !== key) result[field] = value;
+    return result;
+  };
+  const absent = { eventId: null, requiredFields: [], requiredFieldsSnapshot: null,
+    youtubeDuplicate: null, questionPolicyJson: "[]", eventTitle: null };
+  assert.deepEqual(await load(undefined, true, true, null), absent);
+  assert.equal(reads, 0);
+  await assert.rejects(load([]), e => e instanceof UnslottedEventSyncError &&
+    e.code === "unslotted_event_not_allowed");
+  const faults = [null, undefined, {}, { 0: valid, length: 1 }, Array(1),
+    [null], [[]], [valid, valid], [{}], [{ ...valid, id: "ev-other" }],
+    [{ ...valid, id: null }], [{ ...valid, id: "" }],
+    [{ ...valid, required_video_fields_json: [] }],
+    [{ ...valid, required_video_fields_json: 1 }],
+    ...[null, undefined, "0", "1", 2, -1, NaN, Infinity, true].map(value =>
+      [{ ...valid, youtube_duplicate: value }]),
+    [{ ...valid, title: 2 }],
+    Object.defineProperty([], "0", { get() { getters++; return valid; } }),
+    new Proxy([valid], { getOwnPropertyDescriptor(target, key) {
+      if (key === "length") throw Error("PRIVATE_PROVIDER_DETAIL");
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    } }),
+  ];
+  for (const key of ["id", "required_video_fields_json", "youtube_duplicate", "title"]) {
+    const missing = { ...valid }; delete missing[key];
+    faults.push([missing], [getter(valid, key)], [inherited(valid, key)]);
+  }
+  for (const receipt of faults) {
+    const start = reads;
+    await assert.rejects(load(receipt), /unslotted_event_receipt_invalid/);
+    assert.equal(reads - start, 1, "invalid receipt must not trigger a second read");
+  }
+  const missingQuestions = { ...valid }; delete missingQuestions.question_policy_json;
+  for (const row of [missingQuestions, getter(valid, "question_policy_json"),
+    inherited(valid, "question_policy_json"), { ...valid, question_policy_json: null },
+    { ...valid, question_policy_json: [] }]) {
+    const start = reads;
+    await assert.rejects(load([row]), /video_custom_question_projection_unavailable/);
+    assert.equal(reads - start, 1);
+  }
+  for (const raw of [null, "", "{not json", '["music"]']) {
+    for (const duplicate of [0, 1]) {
+      const start = reads;
+      const result = await load([{ ...valid, required_video_fields_json: raw,
+        youtube_duplicate: duplicate }]);
+      assert.deepEqual(result, { eventId: "ev-pub",
+        requiredFields: raw === '["music"]' ? ["music"] : [],
+        requiredFieldsSnapshot: raw, youtubeDuplicate: duplicate === 1,
+        questionPolicyJson: "[]", eventTitle: "Event" });
+      assert.equal(reads - start, 1);
+    }
+  }
+  // Optional projections are not read or validated when not requested.
+  const skipped = getter(valid, "question_policy_json");
+  Object.defineProperty(skipped, "title", {
+    enumerable: true, get() { getters++; return valid.title; },
+  });
+  const start = reads;
+  assert.deepEqual(await load([skipped], false, false), {
+    eventId: "ev-pub", requiredFields: ["music"], requiredFieldsSnapshot: '["music"]',
+    youtubeDuplicate: false,
+  });
+  assert.equal(reads - start, 1);
+  assert.equal(getters, 0);
+  assert.equal(writes, 0);
+});

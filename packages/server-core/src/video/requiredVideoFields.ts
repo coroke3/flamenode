@@ -75,8 +75,7 @@ export async function loadEligibleUnslottedVideoRequiredFields(
     ...(includeQuestionPolicy ? { questionPolicyJson: "[]" } : {}),
     ...(includeEventTitle ? { eventTitle: null } : {}),
   };
-  const row = (
-    await db.select({
+  const receipt = await db.select({
       id: events.id,
       ...(includeEventTitle ? { title: events.title } : {}),
       required_video_fields_json: events.required_video_fields_json,
@@ -116,21 +115,50 @@ export async function loadEligibleUnslottedVideoRequiredFields(
       )` : sql<string | null>`NULL`,
     }).from(events).where(
       and(eq(events.id, eventId), unslottedEventEligibilityWhere(nowSec))!,
-    ).limit(1)
-  )[0];
-  if (!row) throw new UnslottedEventSyncError("unslotted_event_not_allowed");
-  // Requested policy snapshots must be present and typed; do not silently
-  // treat an unavailable projection as an empty question policy.
-  if (includeQuestionPolicy && typeof row.question_policy_json !== "string") {
+    ).limit(1);
+  // Only a genuine empty SELECT is an eligibility denial. A malformed
+  // projection must not substitute another event, suppress required fields
+  // or turn an unknown duplicate check into "not duplicated".
+  const invalid = "unslotted_event_receipt_invalid";
+  const own = (value: unknown, key: string, error = invalid): unknown => {
+    try {
+      if (typeof value !== "object" || value === null) throw new Error(error);
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (!property || !Object.hasOwn(property, "value")) throw new Error(error);
+      return property.value;
+    } catch {
+      throw new Error(error);
+    }
+  };
+  if (!Array.isArray(receipt)) throw new Error(invalid);
+  const count = own(receipt, "length");
+  if (count === 0) throw new UnslottedEventSyncError("unslotted_event_not_allowed");
+  if (count !== 1) throw new Error(invalid);
+  const row = own(receipt, "0");
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error(invalid);
+  const id = own(row, "id");
+  const required = own(row, "required_video_fields_json");
+  const duplicate = own(row, "youtube_duplicate");
+  if (id !== eventId || (required !== null && typeof required !== "string") ||
+      (duplicate !== 0 && duplicate !== 1)) {
+    throw new Error(invalid);
+  }
+  // Preserve the previous diagnostic for unavailable requested questions.
+  const questions = includeQuestionPolicy
+    ? own(row, "question_policy_json", "video_custom_question_projection_unavailable")
+    : null;
+  if (includeQuestionPolicy && typeof questions !== "string") {
     throw new Error("video_custom_question_projection_unavailable");
   }
+  const title = includeEventTitle ? own(row, "title") : null;
+  if (title !== null && typeof title !== "string") throw new Error(invalid);
   return {
-    eventId: row.id,
-    requiredFields: unionRequiredVideoFields([row.required_video_fields_json]),
-    requiredFieldsSnapshot: row.required_video_fields_json,
-    youtubeDuplicate: row.youtube_duplicate === 1,
-    ...(includeQuestionPolicy ? { questionPolicyJson: row.question_policy_json as string } : {}),
-    ...(includeEventTitle ? { eventTitle: typeof row.title === "string" ? row.title : null } : {}),
+    eventId,
+    requiredFields: unionRequiredVideoFields([required]),
+    requiredFieldsSnapshot: required,
+    youtubeDuplicate: duplicate === 1,
+    ...(includeQuestionPolicy ? { questionPolicyJson: questions as string } : {}),
+    ...(includeEventTitle ? { eventTitle: title } : {}),
   };
 }
 
