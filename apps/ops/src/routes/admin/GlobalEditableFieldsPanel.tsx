@@ -2,7 +2,8 @@ import * as React from "react";
 import { AdminPermissionSettingsSchema, type AdminPermissionSettings } from "@flamenode/contracts";
 import {
   GENERAL_EDITABLE_FIELD_KEYS, GENERAL_EDITABLE_FIELD_GROUPS, GENERAL_EDITABLE_FIELD_LABELS, GENERAL_EDITABLE_FIELD_HELP,
-  parseGeneralEditableFields, type GeneralEditableFieldKey,
+  parseGeneralEditableFields, normalizeGeneralEditableFields, serializeGeneralEditableFields,
+  type GeneralEditableFieldKey,
 } from "@flamenode/domain/video";
 import { sendAdminGuardedWrite } from "../../api/adminUserEdits.js";
 import type { OpsFetch } from "../../api/read.js";
@@ -45,10 +46,29 @@ export function isValidPermissionSaveResponse(value: unknown): value is SaveResp
 /** The shared write transport does not classify 403. Preserve the forbidden signal here. */
 export function createEditableFieldsMutations(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   return {
-    save: (payload: ReturnType<typeof permissionsPayload>) =>
-      sendAdminGuardedWrite<SaveResponse>(
-        fetchFn, "PUT", "/api/admin/permissions/editable-fields", payload,
-      ),
+    async save(payload: ReturnType<typeof permissionsPayload>) {
+      // SA-049 returns the exact canonical patch for both a committed write
+      // and a no-op. Snapshot the submitted arrays before transport; a
+      // shape-valid receipt for different settings is not success evidence.
+      const body = {
+        default_editable_fields: [...payload.default_editable_fields],
+        upcoming_editable_fields: [...payload.upcoming_editable_fields],
+      };
+      const expected = {
+        default_editable_fields: serializeGeneralEditableFields(normalizeGeneralEditableFields(body.default_editable_fields)),
+        upcoming_editable_fields: serializeGeneralEditableFields(normalizeGeneralEditableFields(body.upcoming_editable_fields)),
+      };
+      const result = await sendAdminGuardedWrite<SaveResponse>(
+        fetchFn, "PUT", "/api/admin/permissions/editable-fields", body,
+      );
+      if (result.status === "ok" && result.data.ok &&
+          (!isValidPermissionSaveResponse(result.data) ||
+            result.data.settings.default_editable_fields !== expected.default_editable_fields ||
+            result.data.settings.upcoming_editable_fields !== expected.upcoming_editable_fields)) {
+        return { status: "unverified" } as const;
+      }
+      return result;
+    },
   };
 }
 const writes = createEditableFieldsMutations();

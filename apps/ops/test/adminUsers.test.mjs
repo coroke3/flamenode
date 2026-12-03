@@ -1795,6 +1795,11 @@ test("MIG-0731 U04: incomplete or invalid permission success receipts remain loc
     { ok: true, message: "保存しました" },
     { ok: true, settings: { default_editable_fields: "title", upcoming_editable_fields: "chapters" } },
     { ok: true, message: "保存しました", settings: { default_editable_fields: 7, upcoming_editable_fields: "chapters" } },
+    // Shape-valid receipts with the wrong policy must follow the same sticky
+    // unknown-commit path, not replace the unsaved checkbox selections.
+    { ok: true, message: "保存しました", settings: { default_editable_fields: "title,members", upcoming_editable_fields: "chapters" } },
+    { ok: true, message: "保存しました", settings: { default_editable_fields: "title", upcoming_editable_fields: "" } },
+    { ok: true, message: "保存しました", settings: { default_editable_fields: "chapters", upcoming_editable_fields: "title" } },
   ];
   for (const receiptBody of receipts) {
     const dom = new JSDOM('<!doctype html><div id="root"></div>', {
@@ -1825,8 +1830,10 @@ test("MIG-0731 U04: incomplete or invalid permission success receipts remain loc
       assert.match(target.querySelector('[role="alert"]').textContent, /結果を確認できません/);
       assert.equal(form.querySelector('button[type="submit"]').disabled, true);
       assert.equal(form.querySelectorAll("fieldset:disabled").length, 6);
+      assert.deepEqual([...form.querySelectorAll('input[name="default_editable_fields"]:checked')].map(node => node.value), ["title"]);
+      assert.deepEqual([...form.querySelectorAll('input[name="upcoming_editable_fields"]:checked')].map(node => node.value), ["chapters"]);
       await React.act(async () => submit());
-      assert.equal(calls, 1, "an incomplete success receipt must not be retried");
+      assert.equal(calls, 1, "an incomplete or mismatched success receipt must not be retried");
     } finally {
       await React.act(async () => root.unmount());
       dom.window.close();
@@ -1886,5 +1893,71 @@ test("MIG-0731 U04: incomplete permission success DTOs are unverified and cannot
         else delete globalThis[name];
       }
     }
+  }
+});
+
+test("MIG-0731 U04: SA-049 success receipt must equal both submitted canonical settings", async () => {
+  const input = { default_editable_fields: ["title", "members"], upcoming_editable_fields: ["chapters"] };
+  const expected = { default_editable_fields: "title,members", upcoming_editable_fields: "chapters" };
+  const ok = (settings, message = "saved") => ({ ok: true, message, settings });
+  const empty = { default_editable_fields: [], upcoming_editable_fields: [] };
+  const cases = [
+    [input, ok(expected), "ok"],
+    [input, ok(expected, "unchanged"), "ok"],
+    [{ default_editable_fields: ["members", "title", "members"], upcoming_editable_fields: ["chapters"] }, ok(expected), "ok"],
+    [empty, ok({ default_editable_fields: "", upcoming_editable_fields: "" }), "ok"],
+    [input, ok({ ...expected, default_editable_fields: "title" }), "unverified"],
+    [input, ok({ ...expected, default_editable_fields: "title,members,credit" }), "unverified"],
+    [input, ok({ ...expected, upcoming_editable_fields: "title,chapters" }), "unverified"],
+    [input, ok({ default_editable_fields: "chapters", upcoming_editable_fields: "title,members" }), "unverified"],
+    [input, ok({ ...expected, default_editable_fields: "members,title" }), "unverified"],
+    [input, ok({ ...expected, default_editable_fields: "title,members,members" }), "unverified"],
+    [input, ok({ ...expected, upcoming_editable_fields: '["chapters"]' }), "unverified"],
+    [input, ok({ ...expected, upcoming_editable_fields: "chapters,unknown-key" }), "unverified"],
+    [input, ok({ ...expected, default_editable_fields: null }), "unverified"],
+    [empty, ok({ default_editable_fields: null, upcoming_editable_fields: "" }), "unverified"],
+    [empty, ok({ default_editable_fields: "", upcoming_editable_fields: null }), "unverified"],
+    [input, { ok: true, message: "saved" }, "unverified"],
+    [input, { ok: true, settings: expected }, "unverified"],
+  ];
+  for (const [payload, receipt, wanted] of cases) {
+    const calls = [];
+    const result = await createEditableFieldsMutations(async (path, init) => {
+      calls.push([path, init]);
+      return response(200, receipt);
+    }).save(payload);
+    assert.equal(result.status, wanted);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], "/api/admin/permissions/editable-fields");
+    assert.equal(calls[0][1].method, "PUT");
+    assert.deepEqual(JSON.parse(calls[0][1].body), payload);
+    if (wanted === "ok") assert.deepEqual(result.data, receipt);
+    else assert.deepEqual(result, { status: "unverified" });
+  }
+  // A later mutation of the caller's arrays cannot choose a different expected receipt.
+  for (const [receipt, wanted] of [[ok(expected), "ok"], [ok({ ...expected, upcoming_editable_fields: "title" }), "unverified"]]) {
+    const payload = { default_editable_fields: ["title", "members"], upcoming_editable_fields: ["chapters"] };
+    let calls = 0;
+    const result = await createEditableFieldsMutations(async (_path, init) => {
+      calls++;
+      assert.deepEqual(JSON.parse(init.body), input);
+      payload.upcoming_editable_fields.splice(0, 1, "title");
+      return response(200, receipt);
+    }).save(payload);
+    assert.equal(result.status, wanted);
+    assert.equal(calls, 1);
+  }
+  for (const [http, receipt, wanted] of [
+    [400, { ok: false, message: "invalid" }, "ok"],
+    [409, { ok: false, message: "conflict" }, "ok"],
+    [401, { ok: true }, "anonymous"],
+    [403, { ok: true }, "forbidden"],
+    [503, { ok: false, message: "unavailable" }, "unverified"],
+  ]) {
+    let calls = 0;
+    const result = await createEditableFieldsMutations(async () => { calls++; return response(http, receipt); }).save(input);
+    assert.equal(result.status, wanted);
+    assert.equal(calls, 1);
+    if (wanted === "ok") assert.deepEqual(result.data, receipt);
   }
 });
