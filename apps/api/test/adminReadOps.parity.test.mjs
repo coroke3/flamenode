@@ -3399,6 +3399,29 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(base.rows.some((x) => x.health.reason === "overdue") && base.rows.some((x) => x.health.reason === "unknown_status"));
     const ev1 = base.rows.find((x) => x.event_id === "ev1");
     assert.deepEqual([ev1.linked_count, ev1.eligible_count, ev1.synced_count], [4, 4, 2]);
+    // The canonical composite relation PK makes a duplicate edge impossible.
+    // An orphan legacy edge (the fixture disables foreign keys), a pending
+    // non-YouTube video and a public empty YouTube ID must retain CURRENT's
+    // distinct linked/eligible/synced predicates after the EXISTS semijoin.
+    sqlite.exec("SAVEPOINT mig0626_playlist_count_pk");
+    try {
+      const duplicate = sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES (?,?)");
+      assert.throws(() => duplicate.run("va2", "ev1"), /UNIQUE constraint failed/i);
+      duplicate.run("vnoyt", "ev1");
+      duplicate.run("vemptyyt", "ev1");
+      duplicate.run("mig0626-missing-video", "ev1");
+      sqlite.exec("UPDATE videos SET visibility_status = 'public' WHERE id = 'vemptyyt'");
+      ins("event_youtube_playlist_items", { event_id: "ev1",
+        playlist_item_id: "mig0626-empty-yt", youtube_video_id: "", seen_at: T0 });
+      const result = await get("/ops/youtube-playlists");
+      assert.deepEqual(result.body, await refPlaylists({}));
+      assert.equal(result.stats.statements, 2);
+      const row = result.body.rows.find(row => row.event_id === "ev1");
+      assert.deepEqual([row.linked_count, row.eligible_count, row.synced_count], [6, 4, 3]);
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0626_playlist_count_pk; RELEASE mig0626_playlist_count_pk");
+    }
+
     // Mutate the backing DB after the data SELECT has returned. A second
     // aggregate query would observe the rival state; the fused statement
     // must preserve its original snapshot and leave later requests fresh.

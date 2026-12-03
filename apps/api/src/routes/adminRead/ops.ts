@@ -1115,6 +1115,11 @@ adminOpsRoutes.get("/security", async (c) => {
 // Both configuration and counts use the same SQLite statement snapshot.
 // Playlist items are not unique by YouTube video ID. The indexed EXISTS
 // avoids multiplying linked/eligible rows by duplicate playlist entries.
+// video_events PRIMARY KEY(video_id,event_id) and videos PRIMARY KEY(id)
+// ensure at most one matched video row per event. With the EXISTS semijoin,
+// COUNT(CASE ... THEN v.id END) equals CURRENT COUNT(DISTINCT ...) without
+// three temporary DISTINCT trees. Keep NULL/orphan and empty-YouTube-ID
+// semantics: linked, eligible and synced use their original predicates.
 const MAX_PLAYLIST_SYNC_ROWS = 100;
 
 /** Preserve the CURRENT selected prefix/order, but do not transfer the
@@ -1155,10 +1160,10 @@ function buildYoutubePlaylistConfigSql(where: string): string {
         AND numbered.event_id <> ''
     ), counts AS MATERIALIZED (
       SELECT ve.event_id,
-        COUNT(DISTINCT CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
-        COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
+        COUNT(CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
+        COUNT(CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
           AND v.youtube_video_id <> '' THEN v.id END) AS eligible_count,
-        COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND EXISTS (
+        COUNT(CASE WHEN v.visibility_status = 'public' AND EXISTS (
           SELECT 1 FROM event_youtube_playlist_items i
           WHERE i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
             AND i.playlist_item_id IS NOT NULL
