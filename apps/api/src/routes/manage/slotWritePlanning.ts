@@ -3,7 +3,7 @@
  * No IDs, D1 transactions, permission decisions, notifications, or API mounts.
  * Hono U02b must still perform authorized, audited CAS/uniqueness writes.
  */
-import { SlotGenerateBodySchema } from "@flamenode/contracts";
+import { SlotGenerateBodySchema, type SlotGenerateBody } from "@flamenode/contracts";
 import { parseJstDatetimeLocalStrict } from "@flamenode/domain/datetime";
 
 export type GeneratedSlotCandidate = {
@@ -92,7 +92,14 @@ const MAX_GENERATED_SLOTS = 100;
 export function planGeneratedSlots(input: unknown): GeneratedSlotPlan {
   const parsed = SlotGenerateBodySchema.safeParse(input);
   if (!parsed.success) return { ok: false, message: "入力エラー" };
-  const data = parsed.data;
+  return planValidatedGeneratedSlots(parsed.data);
+}
+
+/** Only for a successful SlotGenerateBodySchema.parse/safeParse result.
+ * The mounted handler has already performed wire validation; keep the
+ * raw-input wrapper for callers that have not yet validated the request.
+ */
+export function planValidatedGeneratedSlots(data: SlotGenerateBody): GeneratedSlotPlan {
   if (data.mode === "time") {
     const start = parseJstDatetimeLocalStrict(data.start_at);
     const end = parseJstDatetimeLocalStrict(data.end_at);
