@@ -813,10 +813,18 @@ test("MIG-0731 U03a: OpsRoutes mounts the protected moderation GET screen withou
     dispatchEvent() { return false; },
   });
   const requests = [];
+  let moderationReads = 0;
+  let settleRetry;
   const fetchFn = async (path, init = {}) => {
     requests.push({ path: String(path), init });
     if (String(path).startsWith("/api/admin-read/moderation?")) {
-      return resp(200, { ...fixture, overdue: false });
+      moderationReads++;
+      if (moderationReads === 1) return resp(503, {});
+      if (moderationReads === 2) return resp(200, { ...fixture, type: "void" });
+      if (moderationReads === 3) return new Promise(resolve => {
+        settleRetry = () => resolve(resp(200, { ...fixture, type: "rights" }));
+      });
+      return resp(200, { ...fixture, type: "rights" });
     }
     if (String(path).startsWith("/api/admin-read/cost-guard-banner")) {
       return resp(200, { mode: "normal", reason: null });
@@ -843,20 +851,57 @@ test("MIG-0731 U03a: OpsRoutes mounts the protected moderation GET screen withou
   };
   try {
     await React.act(async () => root.render(React.createElement(MemoryRouter, {
-      initialEntries: ["/admin/moderation"],
+      initialEntries: ["/admin/moderation?type=rights&status=open&overdue=1"],
     }, React.createElement(OpsRoutes, { api: adminApi }))));
     await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    const error = () => [...target.querySelectorAll('[role="alert"]')]
+      .find(node => node.textContent.includes("モデレーション情報を取得できませんでした"));
+    const retry = async () => {
+      const button = error()?.querySelector("button");
+      assert.ok(button, "recoverable GET failure must provide retry");
+      assert.equal(button.textContent.trim(), "再試行");
+      await React.act(async () => button.click());
+    };
+    const noPrivateRows = () => {
+      assert.doesNotMatch(target.textContent, /<script>private<\/script>|更新操作は未移植/);
+      assert.equal(target.querySelector('form[action="/admin/moderation"]'), null);
+      assert.equal(target.querySelector('[name="private_note"]'), null);
+      assert.equal(target.querySelector('input[name="id"]'), null);
+    };
+    assert.ok(error());
+    noPrivateRows();
+    assert.equal(moderationReads, 1);
+    await retry(); // structurally valid, wrong filter receipt must fail closed
+    assert.ok(error());
+    noPrivateRows();
+    assert.equal(moderationReads, 2);
+    await retry(); // delayed authoritative read replaces failure with loading
+    assert.equal(error(), undefined);
+    noPrivateRows();
+    assert.ok(target.querySelector('[role="status"][aria-busy="true"]'));
+    assert.equal(moderationReads, 3);
+    assert.equal(typeof settleRetry, "function");
+    await React.act(async () => settleRetry());
+    assert.equal(error(), undefined);
     assert.match(target.textContent, /モデレーション/);
     assert.match(target.textContent, /更新操作は未移植/);
+    assert.match(target.textContent, /<script>private<\/script>/);
+    assert.equal(target.querySelector('select[name="type"]').value, "rights");
+    assert.equal(target.querySelector('select[name="status"]').value, "open");
+    assert.equal(target.querySelector('input[name="overdue"]').checked, true);
     assert.doesNotMatch(target.textContent, /移行準備中/);
     assert.equal(target.querySelector('form[method="get"]')?.getAttribute("action"), "/admin/moderation");
     assert.equal(target.querySelector('input[name="id"]'), null);
     assert.equal(target.querySelector('[name="private_note"]'), null);
-    const read = requests.find(item => item.path === "/api/admin-read/moderation?type=all&status=open");
-    assert.ok(read, "the mounted route must use the registered Hono admin-read contract");
-    assert.equal(read.init.method, "GET");
-    assert.equal(read.init.credentials, "same-origin");
-    assert.equal(read.init.cache, "no-store");
+    const reads = requests.filter(item => item.path.startsWith("/api/admin-read/moderation?"));
+    assert.equal(reads.length, 3, "one initial GET and one per explicit retry");
+    for (const read of reads) {
+      assert.equal(read.path, "/api/admin-read/moderation?type=rights&status=open&overdue=1");
+      assert.equal(read.init.method, "GET");
+      assert.equal(read.init.credentials, "same-origin");
+      assert.equal(read.init.cache, "no-store");
+      assert.equal(read.init.redirect, "error");
+    }
     assert.equal(requests.some(item => item.init.method === "POST"), false,
       "the read-only route must not emit the unimplemented SA-044 mutation");
   } finally {

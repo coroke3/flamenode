@@ -161,6 +161,9 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
 } = {}): React.ReactElement {
   const [params, setParams] = useSearchParams();
   const [refreshKey, setRefreshKey] = React.useState(0);
+  // An explicit recovery read must retire the failed snapshot immediately.
+  // Keep the separate silent refresh counter for a successful write.
+  const [retryKey, setRetryKey] = React.useState(0);
   const [accessRedirect, setAccessRedirect] = React.useState<string | null>(null);
   const revokedRef = React.useRef<string | null>(null);
   const revokeAccess = (destination: string) => {
@@ -173,7 +176,7 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
   };
   const [successfulReadKey, setSuccessfulReadKey] = React.useState(0);
   const filters = moderationFilters(params);
-  const key = params.toString();
+  const key = JSON.stringify([params.toString(), retryKey]);
   const result = useApiResult(async (signal) => {
     if (revokedRef.current !== null) return { status: "unavailable" };
     const response = await client.list(filters, signal);
@@ -191,7 +194,12 @@ export function AdminModeration({ client = api, navigateOnRevocation = navigateO
   }, [accessRedirect, navigateOnRevocation]);
   if (accessRedirect || result.status === "loading" || result.status === "anonymous" || result.status === "forbidden")
     return <div role="status" aria-busy="true">読み込み中...</div>;
-  if (result.status !== "ok") return <section role="alert">モデレーション情報を取得できませんでした。</section>;
+  if (result.status !== "ok") return <section role="alert">
+    <h1>モデレーション</h1>
+    <p>モデレーション情報を取得できませんでした。</p>
+    {result.status === "unavailable" ? <button type="button" className="fn-btn"
+      onClick={() => setRetryKey(value => value + 1)}>再試行</button> : null}
+  </section>;
   const canSubmit = () => revokedRef.current === null;
   return <>
     <ModerationFlashNotice refreshKey={successfulReadKey} />
