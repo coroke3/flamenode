@@ -49,7 +49,11 @@ export type VideoVisibilityStatusMutationHost<DB> = {
   preCommit(input: { videoId: string; fenceToken: string; reason: string | null }): Promise<void>;
   mutate(db: DB, input: MutationPayload): Promise<unknown>;
   /** Optional effect-free preparation for an explicitly metered request. */
-  prepareMutation?(db: DB, input: MutationPayload): () => Promise<unknown>;
+  prepareMutation?(
+    db: DB,
+    input: MutationPayload,
+    recovery: { fenced: boolean; statusRereadPossible: boolean },
+  ): () => Promise<unknown>;
   compensate(
     db: DB,
     input: {
@@ -160,7 +164,10 @@ export async function executeVideoVisibilityStatusMutation<DB>(
   let performMutation = () => host.mutate(db, payload);
   if (callerQueryCount !== undefined && host.prepareMutation) {
     try {
-      performMutation = host.prepareMutation(db, payload);
+      performMutation = host.prepareMutation(db, payload, {
+        fenced: Boolean(fenceToken),
+        statusRereadPossible: !guarded && !compound,
+      });
     } catch {
       // No fence has been attempted: do not compensate or reread status.
       return {

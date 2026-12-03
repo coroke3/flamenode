@@ -91,7 +91,7 @@ export function createVideoVisibilityStatusMutationHost(
     preCommit: (input) =>
       preCommitVideoVisibilityDepublicization(input, transitionHost),
     mutate: (db, payload) => runMutation(db, mutationInput(payload)),
-    prepareMutation: (db, payload) => {
+    prepareMutation: (db, payload, recovery) => {
       const input = mutationInput(payload);
       // Freeze the budget-relevant actor fields and canonical preloads before
       // the first R2 await. The same detached values reach mutateWithAudit.
@@ -101,7 +101,14 @@ export function createVideoVisibilityStatusMutationHost(
         audits,
         preloaded: snapshotPreloadedAuditContext(input.preloaded, audits.map((audit) => audit.actor_user_id)),
       };
-      if (!planAtomicAuditMutationBudget(prepared).withinLimit) {
+      const budget = planAtomicAuditMutationBudget(prepared);
+      // An ambiguous or late batch failure can consume the full planned
+      // count. Compensation reads the video and D1 fence once each; only an
+      // unguarded, noncompound AuditMutationError can reread status once more.
+      // Reserve recovery separately: never inflate the actual caller receipt.
+      const recoveryQueries = (recovery.fenced ? 2 : 0) +
+        (recovery.statusRereadPossible ? 1 : 0);
+      if (!budget.withinLimit || budget.totalQueryCount + recoveryQueries > budget.limit) {
         throw new AuditMutationError("status_mutation_query_budget_exceeded");
       }
       return () => runMutation(db, prepared);

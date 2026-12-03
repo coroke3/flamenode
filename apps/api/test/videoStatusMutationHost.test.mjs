@@ -900,7 +900,8 @@ test("MIG-0603 explicit query budget rejects before R2 and keeps the admitted au
         // Two DML + two changes assertions + first guard + audit insert/assertion.
         const planned = 7 + Number(!validSettings) + Number(!validActor) + Number(linkedX);
         for (const overBudget of [false, true]) {
-          const count = 50 - planned + Number(overBudget);
+          // A guarded fenced path reserves the two compensation reads.
+          const count = 48 - planned + Number(overBudget);
           const settings = validSettings ? {
             normal_retention_days: 30, restorable_retention_days: 180,
             long_audit_retention_days: 365, max_payload_bytes: 120000, compact_after_days: 30,
@@ -970,6 +971,67 @@ test("MIG-0603 explicit query budget rejects before R2 and keeps the admitted au
             assert.equal(Object.hasOwn(received, "staticRebuildWakeSource"), false);
           }
         }
+      }
+    }
+  }
+});
+
+test("MIG-0603 explicit Hono budget reserves late-failure recovery without inflating caller count", async () => {
+  for (const fenced of [false, true]) {
+    for (const mode of ["plain", "guarded", "compound", "both"]) {
+      const guarded = mode === "guarded" || mode === "both";
+      const compound = mode === "compound" || mode === "both";
+      const recovery = Number(fenced) * 2 + Number(!guarded && !compound);
+      const planned = 4 + Number(guarded) + Number(compound) * 2;
+      for (const over of [false, true]) {
+        const count = 50 - planned - recovery + Number(over);
+        const events = [];
+        const context = { env: {}, get(key) {
+          if (key === "auditSettings") return {
+            normal_retention_days: 30, restorable_retention_days: 180,
+            long_audit_retention_days: 365, max_payload_bytes: 120000, compact_after_days: 30,
+          };
+          if (key === "actorSnapshotJsonById") return { admin: JSON.stringify({
+            discord_id: null, discord_name: null, x_user_id: null, x_name: null, icon_url: null,
+          }) };
+          throw new Error("unexpected context key");
+        }};
+        const host = createVideoVisibilityStatusMutationHost(context, {
+          createTraceId: () => "trace-recovery",
+          mutateWithAudit: async (_db, payload) => {
+            events.push("mutate");
+            assert.equal(payload.callerQueryCount, count, "reserve must not replace actual count");
+            throw new AuditMutationError("late batch failure");
+          },
+        });
+        host.preCommit = async () => { events.push("precommit"); };
+        host.compensate = async () => { events.push("compensate"); };
+        host.confirmCompensation = async () => { events.push("confirm"); return true; };
+        host.rereadStatus = async () => { events.push("reread"); return "pending"; };
+        host.log = () => {};
+        const result = await executeHonoVideoVisibilityStatusMutation({
+          db: {}, videoId: "v-1", requestedStatus: "private",
+          reason: null, logTag: "recovery", callerQueryCount: count,
+          preMutationAssertions: guarded ? ["guard"] : [],
+          extraStatements: compound ? ["case-update"] : [],
+          extraExpected: compound ? [1] : [],
+          transition: {
+            mutationStatements: ["update"], expectedMutationChanges: [1],
+            audits: [{ actor_user_id: "admin" }],
+            notificationBatch: { statements: [], expectedChanges: [] },
+            queueBatch: { statements: [] },
+            fenceToken: fenced ? "fence" : null, depublicizedFromPublic: true,
+          },
+        }, host);
+        const expected = over ? [] : [
+          ...(fenced ? ["precommit"] : []), "mutate",
+          ...(fenced ? ["compensate", "confirm"] : []),
+          ...(!guarded && !compound ? ["reread"] : []),
+        ];
+        assert.deepEqual(events, expected);
+        assert.equal(result.ok, false);
+        assert.equal(result.errorCode, over || guarded || compound ? "status_unverified" : "concurrent_update");
+        assert.equal(result.retryable, !over && !guarded && !compound);
       }
     }
   }
