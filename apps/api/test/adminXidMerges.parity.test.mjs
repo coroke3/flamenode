@@ -367,6 +367,68 @@ if (runUnderRootTsx(import.meta.url)) {
     return { status: res.status, headers: res.headers, body: await res.json() };
   }
 
+  test("MIG-0689: mounted X ID merge uses shared feature admission without skipping denial or fallback", async () => {
+    for (const [mode, failJoined, status, reason, reads] of [
+      ["missing", false, 503, "maintenance_mode", 2],
+      ["disabled", false, 503, "cost_guard_blocked", 2],
+      ["disabled", true, 503, "cost_guard_blocked", 3],
+      ["normal", false, 404, null, 3],
+      ["normal", true, 404, null, 4],
+    ]) {
+      const side = createSide();
+      try {
+        if (mode === "missing") {
+          side.sqlite.exec("DELETE FROM system_settings WHERE id = 'default'");
+        } else if (mode === "disabled") {
+          side.sqlite.prepare("UPDATE system_settings SET operation_mode = 'normal', disabled_features_json = ? WHERE id = 'default'")
+            .run(JSON.stringify(["xid_links"]));
+        }
+        let failedJoinedAttempts = 0;
+        const originalPrepare = side.d1.prepare.bind(side.d1);
+        if (failJoined) {
+          side.d1.prepare = query => {
+            const statement = originalPrepare(query);
+            if (!query.includes('LEFT JOIN "system_settings" s')) return statement;
+            return {
+              ...statement,
+              bind(...values) {
+                const bound = statement.bind(...values);
+                return {
+                  ...bound,
+                  async first() {
+                    failedJoinedAttempts++;
+                    throw new Error("combined admission provider failure");
+                  },
+                };
+              },
+            };
+          };
+        }
+        const state = () => ({
+          requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+          audits: side.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
+          bucket: [...side.bucket.store.entries()],
+          wakes: [...side.queueWakes],
+          writes: side.d1.stats.writes,
+          batches: side.d1.stats.batches,
+        });
+        const before = state();
+        const start = side.d1.stats.reads;
+        const response = await callHono(side, "/missing/approve", {});
+        const label = mode + " fallback=" + failJoined;
+        assert.equal(response.status, status, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        if (reason !== null) assert.equal(response.body.reason, reason, label);
+        else assert.equal(response.body.ok, false, label);
+        assert.equal(side.d1.stats.reads - start, reads, label);
+        assert.equal(failedJoinedAttempts, failJoined ? 1 : 0, label);
+        assert.deepEqual(state(), before, label);
+      } finally {
+        side.sqlite.close();
+      }
+    }
+  });
+
   test("MIG-0644: forged zero Content-Length does not bypass JSON validation", async () => {
     const side = createSide();
     const writesBefore = side.d1.stats.writes;
@@ -535,7 +597,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const { NOW } = seedMergeScenario(cur.sqlite);
     seedMergeScenario(hon.sqlite);
 
-    // 1. SA-092 createXIdMergeRequest (check S3 D1 read budget: 4 pre-reads + 1 batch)
+    // 1. SA-092 createXIdMergeRequest (check S3 D1 read budget: 3 pre-reads + 1 batch)
     const curCreate = await runCurrentAction(cur, current.createXIdMergeRequest, {
       from_x_user_id: "@src_x",
       to_x_user_id: "tgt_x",
@@ -547,8 +609,8 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honCreate.headers.get("cache-control"), "private, no-store");
     assert.equal(honCreate.body.ok, true);
     assert.equal(honCreate.body.message, curCreate.message);
-    // 4 pre-reads (session+writeGuard+costGuard+1 IN lookup) + 1 loadApprovedActorXPairs in mutateWithAudit when active_x_user_id is set
-    assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 5);
+    // 3 pre-reads (session+joined writeGuard/CostGuard+1 IN lookup) + 1 loadApprovedActorXPairs in mutateWithAudit when active_x_user_id is set
+    assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 4);
     assert.equal(hon.d1.stats.batches - d1BeforeCreate.batches, 1);
 
     // Also verify reject path on a second request (SA-094).
@@ -568,14 +630,14 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honRej.status, 200);
     assert.equal(honRej.body.message, curRej.message);
 
-    // 2. SA-093 approveXIdMergeRequest (4 pre-reads + 1 batch, empty body allowed)
+    // 2. SA-093 approveXIdMergeRequest (3 pre-reads + 1 batch, empty body allowed)
     const curApp = await runCurrentAction(cur, current.approveXIdMergeRequest, { id: curCreate.id });
     const d1BeforeApp = { ...hon.d1.stats };
     const honApp = await callHono(hon, `/${honCreate.body.id}/approve`);
     assert.equal(curApp.ok, true);
     assert.equal(honApp.status, 200);
     assert.equal(honApp.body.message, curApp.message);
-    assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 5);
+    assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 4);
     assert.equal(hon.d1.stats.batches - d1BeforeApp.batches, 1);
 
     // 3. SA-096 executeXIdMergeRequest (check R2 fence, D1 tables, audit_logs, static_rebuild_queue, wake=0)
@@ -588,7 +650,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const honExecPreReads = hon.d1.stats.reads - d1BeforeExec.reads;
     // Baseline measurement for S3 gate #724. This records the current cost;
     // it is not an acceptance assertion (the limit remains <=3).
-    assert.equal(honExecPreReads, 21, "SA-096 current mounted path read baseline");
+    assert.equal(honExecPreReads, 20, "SA-096 current mounted path read baseline (shared admission)");
     assert.equal(hon.d1.stats.batches - d1BeforeExec.batches, 1);
     assert.equal(curExec.ok, true, curExec.message);
     assert.equal(honExec.status, 200, JSON.stringify(honExec.body));
@@ -672,10 +734,10 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1BeforeRev = { ...hon.d1.stats };
     const honRev = await callHono(hon, "/reverts/rev-ok/approve", { confirm: "REVERT" });
     const honRevPreReads = hon.d1.stats.reads - d1BeforeRev.reads;
-    // The paired child/parent SELECT removes one pre-read from the prior
+    // The paired child/parent SELECT and shared admission each remove one pre-read from the prior
     // exact-head baseline (8). This is still over the S3 limit of 3.
     console.log("[MIG-0644] SA-097 D1 pre-read baseline:", honRevPreReads);
-    assert.equal(honRevPreReads, 7, "SA-097 fused resource read; S3 gate remains open");
+    assert.equal(honRevPreReads, 6, "SA-097 fused resource and shared admission reads; S3 gate remains open");
     assert.equal(curRev.ok, true, curRev.message);
     assert.equal(honRev.status, 200, JSON.stringify(honRev.body));
     assert.equal(honRev.body.message, curRev.message);
@@ -881,7 +943,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(actual.body.ok, false, id);
       assert.equal(actual.body.message, expected.message, id);
       assert.equal(actual.headers.get("cache-control"), "private, no-store", id);
-      assert.equal(hon.d1.stats.reads - reads, 4, id + " guard + paired resource read");
+      assert.equal(hon.d1.stats.reads - reads, 3, id + " shared guard + paired resource read");
       assert.deepEqual(state(hon), before, id + " must not mutate any state");
     }
     cur.sqlite.close();
@@ -935,7 +997,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(actual.body.ok, false, label);
           assert.equal(actual.body.message, expected.message, label);
           assert.equal(actual.headers.get("cache-control"), "private, no-store", label);
-          assert.equal(hon.d1.stats.reads - reads, keySafe ? 4 : 5, label + " only uncertain keys need fallback");
+          assert.equal(hon.d1.stats.reads - reads, keySafe ? 3 : 4, label + " only uncertain keys need fallback");
           assert.deepEqual(state(hon), before, label);
           assert.deepEqual(state(cur), beforeCurrent, label);
         } finally {
@@ -1099,7 +1161,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(response.body, {
           ok: false, message: "管理操作を処理できませんでした。再度お試しください。",
         });
-        assert.equal(side.d1.stats.reads - reads, 4, "guard + one paired query");
+        assert.equal(side.d1.stats.reads - reads, 3, "shared guard + one paired query");
         assert.deepEqual(state(), before);
       }
       assert.equal(getterCalls, 0, "row accessors must not run");
@@ -1189,7 +1251,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.deepEqual(response.body, {
             ok: false, message: "管理操作を処理できませんでした。再度お試しください。",
           });
-          assert.equal(side.d1.stats.reads - reads, 4);
+          assert.equal(side.d1.stats.reads - reads, 3);
           assert.deepEqual(state(), before);
         }
       }
@@ -1270,7 +1332,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(response.status, 409);
           assert.equal(response.headers.get("cache-control"), "private, no-store");
           assert.deepEqual(response.body, { ok: false, message });
-          assert.equal(side.d1.stats.reads - reads, 4);
+          assert.equal(side.d1.stats.reads - reads, 3);
           assert.deepEqual(state(), before);
         }
       }
@@ -1326,7 +1388,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(pairReads, 1);
       assert.equal(response.status, 400);
       assert.equal(response.body.message, "親統合申請に差し戻し用snapshotがありません。");
-      assert.equal(side.d1.stats.reads - before.reads, 5);
+      assert.equal(side.d1.stats.reads - before.reads, 4);
       assert.equal(side.d1.stats.writes, before.writes);
       assert.equal(side.d1.stats.batches, before.batches);
       assert.deepEqual(side.queueWakes, []);
