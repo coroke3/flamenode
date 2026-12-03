@@ -2639,16 +2639,28 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
     {kind:"direct", identity_id:"canonical", target_id:null, approval_status:"approved", lookup_id:"canonical"},
   ];
   const targetRows = [{id:"canonical", approval_status:"approved"}];
-  let reads = 0, runs = 0, getterCalls = 0;
+  let reads = 0, runs = 0, getterCalls = 0, pageCompiles = 0;
   function host(receipts) {
-    reads = 0; runs = 0;
+    reads = 0; runs = 0; pageCompiles = 0;
     return {
       select() {
         const chain = {
           from() { return chain; }, where() { return chain; },
           orderBy() { return chain; }, limit() { return chain; },
+          // The staged page embeds the inner SELECT's SQL fragment without
+          // executing it. Bypass only receipt mapping, not this builder contract.
+          getSQL() {
+            pageCompiles++;
+            return buildXIdSlotBindCandidateQuery(db, {
+              requestedAuthUserId: pageInput.requestedAuthUserId,
+              submittedXUserId: pageInput.authority.submittedXUserId,
+              allowNullSnapshot: pageInput.authority.allowNullSnapshot,
+            }).getSQL();
+          },
           then(resolve, reject) {
-            return Promise.resolve(receipts[reads++]).then(resolve, reject);
+            const receipt = receipts[reads++];
+            return (receipt instanceof Error ? Promise.reject(receipt) : Promise.resolve(receipt))
+              .then(resolve, reject);
           },
         };
         return chain;
@@ -2678,13 +2690,18 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
   }
   for (const receipt of invalid(slot).slice(0,4)) {
     assert.deepEqual(await prepareXIdSlotBindCandidatePage(host([receipt]),pageInput),deferred);
-    assert.equal(reads,1); assert.equal(runs,0);
+    assert.equal(pageCompiles,1); assert.equal(reads,1); assert.equal(runs,0);
   }
+  // A provider rejection, unlike a received invalid vector, is read_failed.
+  assert.deepEqual(await prepareXIdSlotBindCandidatePage(host([new Error("synthetic read rejection")]),pageInput),
+    {kind:"deferred",reason:"read_failed"});
+  assert.equal(pageCompiles,1); assert.equal(reads,1); assert.equal(runs,0);
   // Do not call an adapter's iterator, even if it would hide or add rows.
   const visible = [slot];
   visible[Symbol.iterator] = function* () { getterCalls++; yield {...slot,id:"forged"}; };
   const page = await prepareXIdSlotBindCandidatePage(host([visible]),pageInput);
-  assert.equal(page.kind,"planned"); assert.deepEqual(page.chunks,[[slot]]); assert.equal(reads,1);
+  assert.equal(page.kind,"planned"); assert.deepEqual(page.chunks,[[slot]]);
+  assert.equal(pageCompiles,1); assert.equal(reads,1); assert.equal(runs,0);
   const authorityInputs = [authorityRows,resolutionRows,targetRows];
   for (let at=0; at<authorityInputs.length; at++) {
     for (const receipt of invalid(authorityInputs[at][0]).slice(0,4)) {
