@@ -2411,13 +2411,27 @@ const xRequestRow = (i, tag) => ({
 
 // MIG-0639 SA-092..097: bounded real-handler X ID merge lifecycle fixtures.
 // IDs are isolated per scenario/sample; limit IDs exercise the 20-character X-ID edge.
-const benchXMergeSuffix = (kind, i, tag, action) =>
-  `${kind === "limit" ? "l" : "n"}${action.slice(0, 2)}${String(tag).replace(/[^a-z0-9]/gi, "").toLowerCase().slice(-6)}${Number(i).toString(36)}`;
+// Distinguish approve/reject from their revert counterparts, even when
+// different scenario tags have the same sanitized six-character suffix.
+// A terminal separator also prevents limit-ID padding from swallowing a
+// base36 sample digit equal to the source/target padding character.
+const BENCH_X_MERGE_ACTION_CODES = {
+  create: "cr", approve: "ap", reject: "re", "reject-revert": "rr",
+  execute: "ex", "approve-revert": "ar",
+};
+const benchXMergeSuffix = (kind, i, tag, action) => {
+  const operation = action.replace(/-parent$/, "");
+  if (!Object.hasOwn(BENCH_X_MERGE_ACTION_CODES, operation)) {
+    throw new Error("unknown benchmark X merge operation");
+  }
+  return `${kind === "limit" ? "l" : "n"}${BENCH_X_MERGE_ACTION_CODES[operation]}${String(tag).replace(/[^a-z0-9]/gi, "").toLowerCase().slice(-6)}_${Number(i).toString(36)}_`;
+};
 const benchXMergeIdentityIds = (kind, i, tag, action) => {
   const suffix = benchXMergeSuffix(kind, i, tag, action);
   const make = (prefix) => {
     const raw = prefix + suffix;
-    return kind === "limit" ? raw.padEnd(20, prefix).slice(0, 20) : raw;
+    if (raw.length > 20) throw new Error("benchmark X merge identity exceeds 20 characters");
+    return kind === "limit" ? raw.padEnd(20, prefix) : raw;
   };
   return { source: make("s"), target: make("t") };
 };
@@ -2427,11 +2441,11 @@ const benchXMergeRevertId = (kind, i, tag, action) =>
   `bxr-${action}-${benchXMergeSuffix(kind, i, tag, action)}`;
 const benchXMergeIdentityRows = (source, target, sourceStatus = "approved") => [
   {
-    sql: "INSERT OR REPLACE INTO x_users (id,x_name,approval_status) VALUES (?, ?, ?)",
+    sql: "INSERT INTO x_users (id,x_name,approval_status) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET x_name=excluded.x_name,approval_status=excluded.approval_status",
     params: [source, "Benchmark " + source, sourceStatus],
   },
   {
-    sql: "INSERT OR REPLACE INTO x_users (id,x_name,approval_status) VALUES (?, ?, 'approved')",
+    sql: "INSERT INTO x_users (id,x_name,approval_status) VALUES (?, ?, 'approved') ON CONFLICT(id) DO UPDATE SET x_name=excluded.x_name,approval_status=excluded.approval_status",
     params: [target, "Benchmark " + target],
   },
 ];
