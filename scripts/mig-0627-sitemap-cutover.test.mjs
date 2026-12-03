@@ -411,14 +411,50 @@ test("MIG-0627 U02a T18: large manifests do not amplify candidate-driven snapsho
     assert.ok(payloads.has(key), "unrelated or blocked manifest key must not trigger a read");
     return payloads.get(key);
   };
-  const pages = await loadSitemapCanonicalVideoPages(
+  const originalEvery = Array.prototype.every;
+  const fullAllowedFirst = fixture.access.options.manifest.allowedKeys[0];
+  const fullBlockedFirst = fixture.access.options.manifest.blockedKeys[0];
+  let allowedChecks = 0, blockedChecks = 0;
+  const countChecks = async (project, expected) => {
+    allowedChecks = blockedChecks = 0;
+    try {
+      Array.prototype.every = function (...args) {
+        if (this.length > 1000 && this[0] === fullAllowedFirst) allowedChecks++;
+        if (this.length > 1000 && this[0] === fullBlockedFirst) blockedChecks++;
+        return Reflect.apply(originalEvery, this, args);
+      };
+      const result = await project();
+      assert.equal(allowedChecks, expected);
+      assert.equal(blockedChecks, expected);
+      return result;
+    } finally {
+      Array.prototype.every = originalEvery;
+    }
+  };
+  // Initial policy check plus final drift check; no full scan per detail.
+  const pages = await countChecks(() => loadSitemapCanonicalVideoPages(
     fixture.access, new Set(["vid-aaa", "bad/path", "vid-blocked", "vid-bbb", "long".repeat(30)]),
-  );
+  ), 2);
   assert.deepEqual(pages.map((page) => page.videoId), ["vid-aaa", "vid-bbb"]);
   assert.deepEqual(fixture.reads, [keyA, keyB]);
   assert.deepEqual(
     { reads: fixture.metrics.reads, accepted: fixture.metrics.accepted, rejected: fixture.metrics.rejected },
     { reads: 2, accepted: 2, rejected: 0 },
+  );
+  // Exercise the actual composed index/detail path as well: pin, verify
+  // the index against the full policy, check index drift, then final drift.
+  // The two selected details must not add any full-array validation.
+  const ids = ["vid-aaa", "vid-blocked", "vid-bbb"];
+  const index = { generated_at: 1760000000, videos: ids.map(id =>
+    ({ id, youtube_video_id: null, scheduled_time: null })) };
+  payloads.set(SITEMAP_VIDEOS_KEY, buildEnvelope(index));
+  const composed = await countChecks(() => loadSitemapVideoProjection(fixture.access, () => {}), 4);
+  assert.deepEqual(composed.videos, index);
+  assert.deepEqual(composed.videoPages.map(page => page.videoId), ["vid-aaa", "vid-bbb"]);
+  assert.deepEqual(fixture.reads, [keyA, keyB, SITEMAP_VIDEOS_KEY, keyA, keyB]);
+  assert.deepEqual(
+    { reads: fixture.metrics.reads, accepted: fixture.metrics.accepted, rejected: fixture.metrics.rejected },
+    { reads: 5, accepted: 5, rejected: 0 },
   );
 });
 

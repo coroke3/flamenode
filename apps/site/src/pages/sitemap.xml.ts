@@ -181,7 +181,13 @@ async function projectSitemapCanonicalVideoPages(
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
     const key = `snapshot/video-detail/${id}.json`;
     if (!allowed.has(key) || blocked.has(key)) continue;
-    const payload = await loadVideoDetailPayload(pinnedSource, key, pinnedOptions);
+    // The full pinned policy admitted this exact key above. The index
+    // still uses that full policy; individual detail verification needs
+    // only a private singleton manifest, never a full-array rescan.
+    const payload = await loadVideoDetailPayload(pinnedSource, key, {
+      ...pinnedOptions,
+      manifest: { schemaVersion: 1, generation: pinnedOptions.generation, allowedKeys: [key], blockedKeys: [] },
+    });
     assertStableAccess();
     pages.push(canonicalVideoPage(id, payload, key));
   }
