@@ -1788,7 +1788,61 @@ if (runUnderRootTsx(import.meta.url)) {
         get() { throw new Error("row_not_found"); },
       }),
     ];
+    let validGetterCalls = 0;
+    const accessor = (object, key) => Object.defineProperty({ ...object }, key, {
+      get() { validGetterCalls++; return object[key]; },
+    });
+    const forgeAbsent = row => {
+      const copy = { ...row, __mig0638_snapshot_count: 0 };
+      for (const key of Object.keys(copy)) {
+        if (!key.startsWith("__mig0638_")) copy[key] = null;
+      }
+      return copy;
+    };
     const invalidSnapshot = [
+      // A valid-looking accessor is not a data receipt.
+      receipt => accessor(receipt, "success"),
+      receipt => accessor(receipt, "results"),
+      ...["id", "__mig0638_snapshot_count", "__mig0638_fk_0_count",
+        "__mig0638_release_event_id"].map(key => receipt => ({
+        ...receipt, results: receipt.results.map(row => accessor(row, key)),
+      })),
+      receipt => ({
+        ...receipt, results: Object.defineProperty([...receipt.results], "0", {
+          get() { validGetterCalls++; return receipt.results[0]; },
+        }),
+      }),
+      receipt => {
+        const results = [...receipt.results];
+        delete results[0];
+        return { ...receipt, results };
+      },
+      receipt => ({
+        ...receipt, results: [new Proxy(receipt.results[0], {
+          getOwnPropertyDescriptor() { throw new Error("PRIVATE_RECEIPT_CANARY"); },
+        }), ...receipt.results.slice(1)],
+      }),
+      // A zero snapshot cannot have a release count or any FK witness.
+      receipt => ({
+        ...receipt,
+        results: receipt.results.map(row => {
+          const copy = forgeAbsent(row);
+          for (const key of Object.keys(copy)) {
+            if (key.startsWith("__mig0638_fk_")) copy[key] = key.endsWith("_count") ? 0 : null;
+          }
+          return copy;
+        }),
+      }),
+      receipt => ({
+        ...receipt,
+        results: [{
+          ...forgeAbsent(receipt.results[0]),
+          __mig0638_release_count: 0,
+          __mig0638_release_video_id: null,
+          __mig0638_release_event_id: null,
+          __mig0638_release_primary_event_id: null,
+        }],
+      }),
       () => ({ success: true }),
       receipt => ({ ...receipt, success: false }),
       receipt => ({ ...receipt, results: null }),
@@ -1911,11 +1965,25 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.match(response.headers.get("cache-control"), /private.*no-store/);
         }
       }
-      assert.equal(injected, importFaults.length * 3);
+      assert.equal(injected, snapshotFaults.length * 2 + importFaults.length);
+      assert.equal(validGetterCalls, 0, "valid-looking provider accessors are never invoked");
       assert.deepEqual(logs, Array.from({ length: injected }, () => ["[spreadsheet] WRITE_FAILED"]));
     } finally {
       honoD1.prepare = originalPrepare;
       console.error = originalError;
+    }
+    assert.equal(honoD1.stats.writes, beforeWrites);
+    assert.equal(honoD1.stats.batches, beforeBatches);
+    assert.deepEqual(snapshot(), before);
+
+    // A coherent missing member still returns CURRENT's genuine 404.
+    for (const [method, body] of [
+      ["PATCH", { ...patch, primaryKey: { id: "vm-missing-receipt-control" } }],
+      ["DELETE", { table: "video_members", primaryKey: { id: "vm-missing-receipt-control" } }],
+    ]) {
+      const missing = await callHono(method, "/data", body);
+      assert.equal(missing.status, 404);
+      assert.deepEqual(missing.body, { error: "row_not_found" });
     }
     assert.equal(honoD1.stats.writes, beforeWrites);
     assert.equal(honoD1.stats.batches, beforeBatches);

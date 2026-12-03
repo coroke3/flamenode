@@ -3279,33 +3279,34 @@ export function validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
   let snapshotValues: Record<string, unknown> | null = null;
 
   try {
-    if (!result || result.success !== true || !Array.isArray(result.results) ||
-        result.results.length < 1 ||
-        result.results.length > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1) {
+    // Capture each required receipt field exactly once. Accessors, inherited
+    // fields, sparse arrays and custom iterators are not D1 row data.
+    const own = (object: object, key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(object, key);
+      if (!descriptor || !Object.hasOwn(descriptor, "value")) {
+        throw new Error("invalid_snapshot");
+      }
+      return descriptor.value;
+    };
+    if (!result || typeof result !== "object" || Array.isArray(result) ||
+        own(result, "success") !== true) {
       throw new Error("invalid_snapshot");
     }
-    const required = [
-      ...ctx.columns.map(column => column.name),
-      snapshotCountAlias,
-      releaseCountAlias,
-      releaseVideoAlias,
-      releaseEventAlias,
-      releasePrimaryAlias,
-      ...foreignKeys.flatMap((_, index) => [
-        prefix + "fk_" + index + "_expected",
-        prefix + "fk_" + index + "_count",
-        prefix + "fk_" + index + "_found",
-      ]),
-    ];
-    for (const candidate of result.results) {
+    const rows = own(result, "results");
+    if (!Array.isArray(rows)) throw new Error("invalid_snapshot");
+    const rowCount = own(rows, "length");
+    if (typeof rowCount !== "number" || !Number.isSafeInteger(rowCount) ||
+        rowCount < 1 || rowCount > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 1) {
+      throw new Error("invalid_snapshot");
+    }
+    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+      const candidate = own(rows, String(rowIndex));
       if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
         throw new Error("invalid_snapshot");
       }
-      const row = candidate as Record<string, unknown>;
-      if (!required.every(key => Object.hasOwn(row, key))) throw new Error("invalid_snapshot");
 
-      const nextSnapshotCount = row[snapshotCountAlias];
-      const nextReleaseCount = row[releaseCountAlias];
+      const nextSnapshotCount = own(candidate, snapshotCountAlias);
+      const nextReleaseCount = own(candidate, releaseCountAlias);
       if (!Number.isSafeInteger(nextSnapshotCount) || (nextSnapshotCount as number) < 0 ||
           (nextSnapshotCount as number) > 2 ||
           !Number.isSafeInteger(nextReleaseCount) || (nextReleaseCount as number) < 0 ||
@@ -3319,7 +3320,7 @@ export function validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
 
       const cells: Array<[string, string | number | null]> = [];
       for (const column of ctx.columns) {
-        const value = row[column.name];
+        const value = own(candidate, column.name);
         if (value !== null && typeof value !== "string" && typeof value !== "number") {
           throw new Error("invalid_snapshot");
         }
@@ -3342,9 +3343,9 @@ export function validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
       }
 
       for (let index = 0; index < foreignKeys.length; index++) {
-        const expected = row[prefix + "fk_" + index + "_expected"];
-        const count = row[prefix + "fk_" + index + "_count"];
-        const found = row[prefix + "fk_" + index + "_found"];
+        const expected = own(candidate, prefix + "fk_" + index + "_expected");
+        const count = own(candidate, prefix + "fk_" + index + "_count");
+        const found = own(candidate, prefix + "fk_" + index + "_found");
         if ((expected !== null && typeof expected !== "string" && typeof expected !== "number") ||
             (typeof expected === "number" && !Number.isFinite(expected)) ||
             !Number.isSafeInteger(count) || (count as number) < 0 || (count as number) > 2 ||
@@ -3367,9 +3368,9 @@ export function validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
         }
       }
 
-      const videoId = row[releaseVideoAlias];
-      const eventId = row[releaseEventAlias];
-      const primaryEventId = row[releasePrimaryAlias];
+      const videoId = own(candidate, releaseVideoAlias);
+      const eventId = own(candidate, releaseEventAlias);
+      const primaryEventId = own(candidate, releasePrimaryAlias);
       if (videoId === null) {
         if (eventId !== null || primaryEventId !== null) throw new Error("invalid_snapshot");
       } else {
@@ -3383,14 +3384,22 @@ export function validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
     }
     if (snapshotCount === null || releaseCount === null ||
         releaseRows.length !== releaseCount ||
-        result.results.length !== Math.max(1, releaseCount)) {
+        rowCount !== Math.max(1, releaseCount)) {
       throw new Error("invalid_snapshot");
     }
   } catch {
     throw new Error("invalid_snapshot");
   }
 
-  if (snapshotCount === 0) throw new Error("row_not_found");
+  if (snapshotCount === 0) {
+    // No snapshot means no effective FK or release row can exist in this
+    // same statement. A contradictory receipt is not authoritative absence.
+    if (releaseCount !== 0 || fkStates.some(state => !state ||
+        state.expected !== null || state.count !== 0 || state.found !== null)) {
+      throw new Error("invalid_snapshot");
+    }
+    throw new Error("row_not_found");
+  }
   if (snapshotCount !== 1 || !snapshotValues) throw new Error("invalid_snapshot");
   const before = snapshotSpreadsheetRawRow(ctx, prepared.pk as Record<string, string>, snapshotValues);
   const effectiveEntries: Array<[string, unknown]> = Object.entries(before);
