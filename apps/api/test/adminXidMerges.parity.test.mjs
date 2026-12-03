@@ -629,6 +629,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const honRejectPreReads = hon.d1.stats.reads - d1BeforeReject.reads;
     console.log("[MIG-0644] SA-094 D1 pre-read baseline:", honRejectPreReads);
     assert.ok(Number.isInteger(honRejectPreReads) && honRejectPreReads >= 0);
+    // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
+    assert.ok(honRejectPreReads <= 4, "SA-094 shared admission read regression: at most 4; S3 remains open");
     assert.equal(hon.d1.stats.batches - d1BeforeReject.batches, 1);
     assert.equal(curRej.ok, true);
     assert.equal(honRej.status, 200);
@@ -726,6 +728,8 @@ if (runUnderRootTsx(import.meta.url)) {
     const honRevertRejectPreReads = hon.d1.stats.reads - d1BeforeRevertReject.reads;
     console.log("[MIG-0644] SA-095 D1 pre-read baseline:", honRevertRejectPreReads);
     assert.ok(Number.isInteger(honRevertRejectPreReads) && honRevertRejectPreReads >= 0);
+    // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
+    assert.ok(honRevertRejectPreReads <= 4, "SA-095 shared admission read regression: at most 4; S3 remains open");
     assert.equal(hon.d1.stats.batches - d1BeforeRevertReject.batches, 1);
     assert.equal(curRevRej.ok, true);
     assert.equal(honRevRej.status, 200);
