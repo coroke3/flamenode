@@ -16,7 +16,8 @@ const valid = () => ({
 });
 
 function respond(status, data, mime = "application/json; charset=UTF-8", redirected = false) {
-  return { status, redirected, headers: { get: name => name === "content-type" ? mime : null }, json: async () => data };
+  return { status, ok: status >= 200 && status < 300, type: "basic", redirected,
+    headers: { get: name => name === "content-type" ? mime : null }, json: async () => data };
 }
 
 test("MIG-0716 U01b: shared personal GETs reject HTTP redirects without changing successful reads", async () => {
@@ -995,6 +996,79 @@ test("MIG-0716 U01b: bind the first unslotted query receipt to exact CURRENT/Hon
         assert.equal(result.data.eventQuery,expected);
         assert.deepEqual(result.data.eventOptions,phase==="single"?first.eventOptions:[...first.eventOptions,...last.eventOptions]);
         assert.equal(result.data.truncated,false);
+      }
+    }
+  }
+});
+
+test("MIG-0716 U01b: only direct complete final HTTP receipts can decide Entry form or auth outcomes", async () => {
+  for (const [method, fixture, query, slotted] of [
+    ["getSlottedEntry", slottedRead, "slot_1", true],
+    ["getUnslottedEntry", unslottedRead, "合成 %_", false],
+  ]) {
+    const base = fixture();
+    const extra = {id:"extra",title:"extra",parts_json:null,youtube_description_template:null,
+      required_video_fields_json:null,custom_questions:[],
+      ...(slotted?{video_form_settings_json:null}:{status_label:"終了済"})};
+    const first = {...base,eventOptions:slotted?[...base.eventOptions,extra]:[extra],truncated:true,nextOffset:1};
+    const terminal = {...base,eventOptions:[],truncated:false,nextOffset:null};
+    for (const phase of ["single","continuation"]) {
+      for (const [status,payload,expected,bodyReads] of [
+        [200,phase==="single"?base:terminal,"ok",1],
+        ...(slotted?[[200,{kind:"redirect",to:"/entry"},"ok",1]]:[]),
+        [401,{},"anonymous",0],[403,{},"banned",0],
+        [404,{error:"not_found"},slotted?"not_found":"unavailable",slotted?1:0],
+        [503,{},"unavailable",0],
+      ]) {
+        for (const mutation of ["none","error-type","inconsistent-ok","range","empty-range"]) {
+          let calls=0, reads=0;
+          const result=await createPersonalApi(async (_path,init)=>{
+            calls++;
+            assert.equal(init.redirect,"error");
+            if(phase==="continuation"&&calls===1) return respond(200,first);
+            const receipt=respond(status,payload);
+            if(mutation==="error-type") receipt.type="error";
+            if(mutation==="inconsistent-ok") receipt.ok=!receipt.ok;
+            if(mutation==="range"||mutation==="empty-range"){
+              const original=receipt.headers.get;
+              receipt.headers={get:name=>name==="content-range"?
+                (mutation==="range"?"bytes 0-9/100":""):original(name)};
+            }
+            receipt.json=async()=>{reads++;return payload};
+            return receipt;
+          })[method](query);
+          assert.equal(calls,phase==="continuation"?2:1);
+          assert.equal(reads,mutation==="none"?bodyReads:0);
+          assert.equal(result.status,mutation==="none"?expected:"unavailable");
+          if(mutation==="none"&&status===200&&payload.kind==="redirect") assert.deepEqual(result.data,payload);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0716 U01b: banned or noncanonical session flags cannot supply an Entry form", async () => {
+  for (const [method, fixture, query, slotted] of [
+    ["getSlottedEntry",slottedRead,"slot_1",true],
+    ["getUnslottedEntry",unslottedRead,"合成 %_",false],
+  ]) {
+    const base=fixture();
+    const extra={id:"extra",title:"extra",parts_json:null,youtube_description_template:null,
+      required_video_fields_json:null,custom_questions:[],
+      ...(slotted?{video_form_settings_json:null}:{status_label:"終了済"})};
+    for(const block of [null,"not_approved"]){
+      const data={...base,submitBlock:block};
+      const first={...data,eventOptions:slotted?[...data.eventOptions,extra]:[extra],truncated:true,nextOffset:1};
+      const terminal={...data,eventOptions:[],truncated:false,nextOffset:null};
+      for(const flag of [0,1,2,-1,0.5]){
+        const alter=page=>({...page,user:{...page.user,is_banned:flag}});
+        for(const phase of ["single","first","continuation"]){
+          let calls=0;
+          const payloads=phase==="single"?[alter(data)]:phase==="first"?[alter(first),terminal]:[first,alter(terminal)];
+          const result=await createPersonalApi(async()=>respond(200,payloads[calls++]))[method](query);
+          assert.equal(result.status,flag===0?"ok":"unavailable");
+          assert.equal(calls,phase==="single"||(phase==="first"&&flag!==0)?1:2);
+        }
       }
     }
   }

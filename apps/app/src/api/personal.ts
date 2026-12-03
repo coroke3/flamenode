@@ -129,6 +129,10 @@ function entryFormContextKey(page: EntryFormContext): string {
 // Blocked forms deliberately keep their CURRENT display snapshot; their
 // reservation X may remain non-null with no current active identity.
 export function validEntryFormIdentity(page: EntryFormContext): boolean {
+  // requireAuth rejects banned users before the Entry handlers. Session
+  // projection normalizes is_banned to 0/1; a ready receipt must be 0.
+  // Reject a contradictory ready receipt even when posting is X-blocked.
+  if (page.user.is_banned !== 0) return false;
   const ids = new Set(page.xIdOptions.map(option => option.id));
   if (page.xIdOptions.length > 100 || ids.size !== page.xIdOptions.length || ids.has("")) return false;
   if (page.submitBlock !== null) return true;
@@ -262,7 +266,15 @@ async function readInitialEntry<T>(
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { accept: "application/json" }, signal,
     });
-    if (signal?.aborted || response.redirected || response.type === "opaque" || response.type === "opaqueredirect") return unavailable;
+    // The producer returns a direct, complete final JSON receipt or a
+    // direct auth/error status. An incomplete or contradictory response
+    // cannot establish either a form or an authorization decision.
+    if (signal?.aborted || response.redirected || response.type === "opaque" ||
+        response.type === "opaqueredirect" || response.type === "error" ||
+        !Number.isInteger(response.status) ||
+        (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
+        response.ok !== (response.status === 200) ||
+        response.headers.get("content-range") !== null) return unavailable;
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "banned" };
     if (response.status !== 200 && !(allowNotFound && response.status === 404)) return unavailable;
