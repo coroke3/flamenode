@@ -3019,6 +3019,42 @@ test("SA-090 staged D1 vectors are bounded, dense own data before slot binding o
     [requestRow],authorityRows,resolutionRows,targetRows,[{present:1}],
   ]),completionInput),{kind:"remaining"});
   assert.equal(reads,5); assert.equal(runs,3);
+
+  // Each staged vector is admitted from its own data descriptors only.
+  // A transparent adapter must not need its ordinary length getter.
+  let lengthReads = 0, lengthDescriptors = 0;
+  const ownLength = rows => new Proxy(rows, {
+    get(target, key, receiver) {
+      if (key === "length") { lengthReads++; throw Error("length must be captured as own data"); }
+      return Reflect.get(target, key, receiver);
+    },
+    getOwnPropertyDescriptor(target, key) {
+      if (key === "length") lengthDescriptors++;
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  const exactPage = await prepareXIdSlotBindCandidatePage(host([ownLength([slot])]), pageInput);
+  assert.equal(exactPage.kind,"planned");
+  assert.deepEqual(exactPage.chunks,[[slot]]);
+  assert.equal(reads,1); assert.equal(runs,0);
+  assert.equal(lengthDescriptors,1);
+  const exactAuthority = await prepareXIdSlotBindAuthorityWithAssertions(host(
+    authorityInputs.map(ownLength)),requestRow);
+  assert.equal(exactAuthority.kind,"ready");
+  assert.deepEqual(exactAuthority.authority,authority);
+  assert.equal(reads,3); assert.equal(runs,2);
+  assert.equal(lengthDescriptors,4);
+  assert.deepEqual(await prepareXIdSlotBindGuardedCompletion(host([
+    [requestRow],authorityRows,resolutionRows,targetRows,[{present:1}],
+  ].map(ownLength)),completionInput),{kind:"remaining"});
+  assert.equal(reads,5); assert.equal(runs,3);
+  assert.equal(lengthDescriptors,9);
+  assert.deepEqual(await prepareXIdSlotBindCandidatePage(host([
+    ownLength(new Array(31).fill(slot)),
+  ]),pageInput),deferred);
+  assert.equal(reads,1); assert.equal(runs,0);
+  assert.equal(lengthDescriptors,10);
+  assert.equal(lengthReads,0);
   assert.equal(getterCalls,0);
 });
 
