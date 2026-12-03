@@ -477,6 +477,105 @@ test("SEC-713: legacy Active X storage and decoded identity are bounded, without
   assert.equal(d1.getQueryCount(), 1);
 });
 
+test("SEC-713: malformed projected Active X receipts fail closed after session expiry", async (t) => {
+  const db = createTestD1();
+  t.after(() => db.close());
+  const validToken = SESSIONS.valid.sessionToken;
+  const expiredToken = SESSIONS.expired.sessionToken;
+  const opts = { now: BASELINE_NOW_MS };
+  const poison = "SYNTHETIC_PRIVATE_ACTIVE_X_RECEIPT";
+  const invalid = [
+    ["flag missing", undefined, "x"],
+    ["flag null", null, null],
+    ["flag string zero", "0", null],
+    ["flag string one", "1", null],
+    ["flag boolean", true, null],
+    ["flag false", false, "x"],
+    ["flag other", 2, "x"],
+    ["flag one and text", 1, "x"],
+    ["flag one and null", 1, null],
+    ["value missing", 0, undefined],
+    ["value array", 0, ["x"]],
+    ["value bytes", 0, new Uint8Array([120])],
+    ["value number", 0, 0],
+    ["value object", 0, { [Symbol.iterator]() { throw Error(poison); } }],
+    ["embedded NUL", 0, "x\0" + poison],
+    ["unpaired surrogate", 0, "\ud800"],
+    ["unpaired low surrogate", 0, "\udc00"],
+    ["excess decoded codepoints", 0, "🙂".repeat(129)],
+  ];
+  const valid = [null, "", "x", "@Legacy", "\ufeffx",
+    "\ufffd".repeat(128), "あ".repeat(128), "🙂".repeat(128)];
+  let projection = {};
+  const adapter = {
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      return { bind(...params) {
+        const bound = stmt.bind(...params);
+        return { async first() {
+          const row = await bound.first();
+          if (row == null) return row;
+          return { ...row, ...projection };
+        } };
+      } };
+    },
+  };
+  const logs = [];
+  const savedError = console.error;
+  console.error = (...args) => logs.push(args);
+  try {
+    // Explicit undefined and absent fields are equivalent failures at this
+    // boundary; neither is SQL NULL with numeric marker 0.
+    for (const [label, marker, value] of invalid) {
+      projection = { user_active_x_id_invalid: marker, user_active_x_user_id: value };
+      db.resetQueryCount(); logs.length = 0;
+      await assert.rejects(() => resolveSessionUser(adapter, validToken, opts), error => {
+        assert.equal(error.name, "SessionUnavailableError", label);
+        assert.equal(error.code, "database_unavailable", label);
+        assert.equal(error.cause, undefined, label);
+        assert.doesNotMatch(String(error.stack), new RegExp(poison), label);
+        return true;
+      });
+      assert.equal(db.getQueryCount(), 1, label);
+      assert.deepEqual(logs, [["[auth:session] INVALID_ACTIVE_X_ID_VALUE"]], label);
+      // Expired sessions remain anonymous, even if the selected X receipt
+      // is invalid. The old lookup/expiry precedence is unchanged.
+      logs.length = 0; db.resetQueryCount();
+      assert.equal(await resolveSessionUser(adapter, expiredToken, opts), null, label);
+      assert.equal(db.getQueryCount(), 1, label);
+      assert.deepEqual(logs, [], label);
+    }
+    for (const value of valid) {
+      projection = { user_active_x_id_invalid: 0, user_active_x_user_id: value };
+      logs.length = 0; db.resetQueryCount();
+      const user = await resolveSessionUser(adapter, validToken, opts);
+      assert.equal(user?.active_x_user_id, value);
+      assert.equal(db.getQueryCount(), 1);
+      assert.deepEqual(logs, []);
+    }
+
+    // Check the real middleware/guard mapping, not just the resolver throw.
+    projection = { user_active_x_id_invalid: undefined, user_active_x_user_id: null };
+    let grants = 0;
+    const app = new Hono();
+    app.use("*", sessionMiddleware({ now: () => BASELINE_NOW_MS }));
+    app.get("/api/me", requireAuth(), c => { grants++; return c.json({ ok: true }); });
+    const request = token => app.request("https://flamenode.net/api/me", {
+      headers: { Cookie: BASELINE_COOKIES.sessionToken.name + "=" + token },
+    }, { DB: adapter });
+    db.resetQueryCount(); logs.length = 0;
+    const denied = await request(validToken);
+    assert.equal(denied.status, 503);
+    assert.equal(denied.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await denied.json(), { error: "database_unavailable" });
+    assert.equal(grants, 0);
+    assert.equal(db.getQueryCount(), 1);
+    assert.deepEqual(logs, [["[auth:session] INVALID_ACTIVE_X_ID_VALUE"]]);
+  } finally {
+    console.error = savedError;
+  }
+});
+
 test("SEC-713: invalid persisted Active X is logged with a fixed code, not as a D1 outage or secret", async (t) => {
   const d1 = createTestD1();
   t.after(() => d1.close());
@@ -526,6 +625,7 @@ test("SEC-713: corrupt Active X causes private 503, not anonymous 401 or an auth
   };
   await sessionMiddleware({ now: () => BASELINE_NOW_MS })(context, async () => {});
   assert.equal(values.get("sessionState"), "unavailable");
+  assert.equal(values.get("sessionInvalidActiveXId"), true);
   assert.equal(values.get("user"), null);
   assert.equal(values.get("session"), null);
   assert.equal(d1.getQueryCount(), 1, "middleware must use the existing single session read");
@@ -545,7 +645,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
   let state;
   app.use("*", sessionMiddleware({ now: () => BASELINE_NOW_MS }));
   app.use("*", async (c, next) => {
-    state = { sessionState: c.get("sessionState"), user: c.get("user"), session: c.get("session") };
+    state = { sessionState: c.get("sessionState"), invalidActiveXId: c.get("sessionInvalidActiveXId"), user: c.get("user"), session: c.get("session") };
     await next();
   });
   app.get("/api/me", requireAuth(), (c) => {
@@ -609,7 +709,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
       assert.equal(response.status, 503, label);
       assert.equal(response.headers.get("cache-control"), "private, no-store", label);
       assert.deepEqual(await response.json(), { error: "database_unavailable" }, label);
-      assert.deepEqual(state, { sessionState: "unavailable", user: null, session: null }, label);
+      assert.deepEqual(state, { sessionState: "unavailable", invalidActiveXId: code === "INVALID_ACTIVE_X_ID_VALUE", user: null, session: null }, label);
       assert.equal(grants, 0, label);
       assert.equal(d1.getQueryCount(), expectedReads, label);
       assert.deepEqual(logs, [[`[auth:session] ${code}`]], label);
@@ -624,6 +724,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
     assert.equal(valid.status, 200);
     assert.deepEqual(await valid.json(), { id: USERS.valid.id });
     assert.equal(state.sessionState, "user");
+    assert.equal(state.invalidActiveXId, false);
     assert.equal(grants, 1);
     assert.equal(d1.getQueryCount(), 1);
 
@@ -632,6 +733,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
     assert.equal(expired.status, 401);
     assert.equal(expired.headers.get("cache-control"), "private, no-store");
     assert.equal(state.sessionState, "none");
+    assert.equal(state.invalidActiveXId, false);
     assert.equal(grants, 1);
     assert.equal(d1.getQueryCount(), 1);
     assert.deepEqual(logs, []);

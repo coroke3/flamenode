@@ -587,6 +587,11 @@ export function createVideoViewerOverlayRoutes(
 
     await resolveSession(c, async () => {});
     if (c.get("sessionState") === "unavailable") {
+      // SEC-713 rejects invalid persisted selections before the private D1 reads.
+      // A malformed identity is not the ordinary provider-outage overlay.
+      if (c.get("sessionInvalidActiveXId") === true) {
+        return c.json({ error: "viewer_overlay_unavailable" }, 503, UNAVAILABLE_HEADERS);
+      }
       return await finalizeOverlay({
         ...emptyOverlay(publicPlaylist),
         authUnavailable: true,
