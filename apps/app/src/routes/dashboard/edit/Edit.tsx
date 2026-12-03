@@ -1,6 +1,9 @@
 import * as React from "react";
 import type { EditAccess, EditNotice, EditPageResponse } from "@flamenode/contracts";
 import { createVideoEditApi, type VideoEditApi, type VideoEditResult } from "../../../api/videoEdit.js";
+import type { VideoForm } from "../../../components/forms/VideoForm.js";
+import type { VideoEditPermissionViewModel } from "../../../lib/permissionUnlockHint.js";
+import type { VideoFieldPermission } from "../../../lib/videoEditPermissionView.js";
 import { VideoEditPermissionOverview } from "../../../components/permission/VideoEditPermissionOverview.js";
 import { VideoEditPermissionSummary } from "../../../components/permission/VideoEditPermissionSummary.js";
 import { videoPageHref, youtubeWatchUrl } from "../../../lib/youtubeId.js";
@@ -10,7 +13,124 @@ import { Icon } from "../../ui/Icon.js";
 
 type PrivilegeMode = EditAccess["privilegeMode"];
 type EditPageWithHeader = Exclude<EditPageResponse, { kind: "no_access" }>;
-type ReadState = VideoEditResult<EditPageResponse>;
+type EditablePage = Extract<EditPageResponse, { kind: "edit" }>;
+type CompletedOptions = Extract<Awaited<ReturnType<VideoEditApi["getFormOptions"]>>, { status: "ok" }>["data"];
+type EditReadSnapshot =
+  | { kind: "read_only"; page: Exclude<EditPageResponse, EditablePage> }
+  | { kind: "editable"; page: EditablePage; options: CompletedOptions };
+type ReadState = VideoEditResult<EditReadSnapshot>;
+
+/** The future trusted host supplies only the effects. Do not include write
+ * ports, routing, or draft storage access in this receipt projection. */
+type EditFormInput = Pick<React.ComponentProps<typeof VideoForm>,
+  "mode" | "initial" | "videoId" | "schedulingType" | "draftAuthUserId" |
+  "xIdOptions" | "activeXId" | "disabledSections" | "disabledFields" |
+  "permissionView" | "submitBlockedReason" | "defaultProfile" |
+  "softwareSuggestions" | "eventOptions" | "youtubeDescriptionContext" |
+  "youtubeDescriptionEventId" | "canEditEvents" | "canChangeSubmitter" |
+  "iconCandidates" | "channelCandidates" | "editPrivilegeMode">;
+
+const FORM_PERMISSION_LABELS = {
+  identity: "提出者情報",
+  basics: "作品タイトル・基本情報",
+  youtube: "YouTube URL",
+  credits: "楽曲・クレジット",
+  descriptions: "紹介文・振り返り",
+  members: "合作メンバー",
+  memberChapters: "メンバーチャプター",
+  primaryEvent: "所属イベント",
+  visibility: "公開状態",
+  permissions: "共同編集権限",
+} as const;
+
+/** Reconstruct CURRENT's presentation-only permission model from the
+ * server-resolved section decisions. Never infer write authorization. */
+function editFormPermissionView(access: EditAccess): VideoEditPermissionViewModel {
+  const field = (key: keyof typeof FORM_PERMISSION_LABELS): VideoFieldPermission => {
+    const { privilegeMode, ownership, membershipHint } = access;
+    const editable = access.sections[key];
+    const source = editable
+      ? privilegeMode === "admin" ? "admin" : privilegeMode === "event" ? "event_staff" : "owner_general"
+      : "none";
+    const reason = editable ? "allowed"
+      : privilegeMode === "admin" ? "admin_only"
+      : privilegeMode === "event" ? "event_permission_denied"
+      : !ownership.isOwner ? (membershipHint === "member_no_edit" ? "collaborator_not_granted" : "not_owner")
+      : key === "visibility" || key === "permissions" ? "admin_only" : "owner_policy_denied";
+    const sectionSource = access.sectionEventSources?.[key];
+    const eventId = sectionSource?.eventId ?? access.eventId;
+    const eventTitle = sectionSource?.eventTitle ?? access.eventTitleForMode;
+    return { editable, source, reason, label: FORM_PERMISSION_LABELS[key],
+      ...(eventId ? { eventId } : {}), ...(eventTitle ? { eventTitle } : {}) };
+  };
+  return {
+    privilegeMode: access.privilegeMode, ownership: access.ownership,
+    canOfferAdminMode: access.canOfferAdminMode, canOfferEventMode: access.canOfferEventMode,
+    identity: field("identity"), basics: field("basics"), youtube: field("youtube"),
+    credits: field("credits"), descriptions: field("descriptions"), members: field("members"),
+    memberChapters: field("memberChapters"), primaryEvent: field("primaryEvent"),
+    visibility: field("visibility"), permissions: field("permissions"),
+  };
+}
+
+/** U02c preparation: actual VideoForm input from the joined read, never
+ * from a fixture or a second GET. The trusted canonical public origin is
+ * an explicit future host input (not window.location or the API host).
+ * No default form mount; form/authority/write acceptance remains #703. */
+export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: string): EditFormInput | null {
+  if (snapshot.kind !== "editable") return null;
+  const { page, options } = snapshot;
+  const { video, user, access } = page;
+  if (page.membersTruncated || page.collabTruncated || options.kind !== "ready" ||
+      options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
+      options.customAnswersTruncated || options.attachedOptionsTruncated) return null;
+  const schedulingType = video.scheduling_type;
+  if (schedulingType !== null && schedulingType !== "manual" && schedulingType !== "slotted") return null;
+  try {
+    const origin = new URL(publicOrigin);
+    if ((origin.protocol !== "https:" && origin.protocol !== "http:") || origin.username || origin.password ||
+        origin.pathname !== "/" || origin.search || origin.hash) return null;
+    const eventOptions = options.eventOptions.map(event => {
+      if (!event.id || event.id === "." || event.id === "..") throw new Error("Invalid event path");
+      return { ...event, youtube_description_event_url: new URL("/event/" + encodeURIComponent(event.id), origin.origin).href };
+    });
+    const youtubeId = video.youtube_video_id?.trim() || null;
+    return {
+      mode: "edit", draftAuthUserId: user.id, videoId: video.id, schedulingType,
+      xIdOptions: page.xIdOptions, activeXId: user.active_x_user_id ?? undefined,
+      disabledSections: page.disabledSections, disabledFields: page.disabledFields,
+      permissionView: editFormPermissionView(access),
+      submitBlockedReason: editNotice(page) ?? undefined,
+      initial: {
+        updated_at: video.updated_at,
+        display_name: video.creator_display_name ?? undefined,
+        creator_x_user_id: video.creator_x_user_id ?? undefined,
+        icon_url: video.creator_icon_url ?? undefined,
+        profile_text: video.creator_profile_text ?? undefined,
+        youtube_channel_url: video.creator_youtube_channel_url ?? undefined,
+        other_social_links: video.creator_other_social_links ?? undefined,
+        title: video.title, youtube_url: youtubeId ? youtubeWatchUrl(youtubeId) : undefined,
+        music: video.music ?? undefined, music_reference_url: video.music_reference_url ?? undefined,
+        credit: video.credit ?? undefined, intro_comment: video.intro_comment ?? undefined,
+        used_software: page.softwareLabel ?? undefined,
+        custom_question_answers_json: options.stagePermissionAnswers ?? undefined,
+        custom_answers: options.customAnswers, highlights: video.highlights ?? undefined,
+        production_story: video.production_story ?? undefined, closing_comment: video.closing_comment ?? undefined,
+        is_collab: page.isCollab, members: page.members, event_ids: page.eventIds, part: video.part ?? undefined,
+      },
+      defaultProfile: page.defaultProfile ?? undefined, softwareSuggestions: options.softwareSuggestions,
+      eventOptions, youtubeDescriptionContext: {
+        video_id: video.id, creator_name: video.creator_display_name, creator_x_id: video.creator_x_user_id,
+        creator_channel_url: video.creator_youtube_channel_url, creator_profile: video.creator_profile_text,
+        creator_social_links: video.creator_other_social_links, youtube_video_id: youtubeId,
+      },
+      youtubeDescriptionEventId: video.primary_event_id, canEditEvents: page.canEditEvents,
+      canChangeSubmitter: page.canChangeSubmitter, iconCandidates: options.iconCandidates,
+      channelCandidates: options.channelCandidates, editPrivilegeMode: access.privilegeMode,
+    };
+  } catch { return null; }
+}
+
 
 interface EditProps {
   api?: VideoEditApi;
@@ -31,7 +151,7 @@ const NOTICE: Record<EditNotice, string> = {
 const UNAVAILABLE = { status: "unavailable" } as const;
 const defaultApi = createVideoEditApi();
 
-async function readEdit({ api, videoId, mode, signal }: {
+export async function readEditSnapshot({ api, videoId, mode, signal }: {
   api: VideoEditApi;
   videoId: string;
   mode: PrivilegeMode;
@@ -42,12 +162,19 @@ async function readEdit({ api, videoId, mode, signal }: {
   if (result.status !== "ok") return result;
   const page = result.data;
   if (page.kind !== "no_access" && page.video.id !== videoId) return UNAVAILABLE;
-  if (page.kind !== "edit") return result;
+  if (page.kind !== "edit") return { status: "ok", data: { kind: "read_only", page } };
   if (page.membersTruncated || page.collabTruncated) return UNAVAILABLE;
 
-  // The unregistered shell uses completed options traversal as a read gate.
+  // Keep the complete authorized pair together for U02c. Publishing just
+  // the header would discard the form values and force a second read.
   const optionsResult = await api.getFormOptions(videoId, mode, page.readScope, signal, page);
-  return optionsResult.status === "ok" ? result : optionsResult;
+  if (signal.aborted) return UNAVAILABLE;
+  if (optionsResult.status !== "ok") return optionsResult;
+  const options = optionsResult.data;
+  if (options.kind !== "ready" || options.readScope !== page.readScope ||
+      options.truncated || options.nextOffset !== null ||
+      options.customAnswersTruncated || options.attachedOptionsTruncated) return UNAVAILABLE;
+  return { status: "ok", data: { kind: "editable", page, options } };
 }
 
 /** Read boundary for the future trusted route host. Neither read grants write authority. */
@@ -73,7 +200,7 @@ function EditReadBoundary({ api, videoId, mode }: {
     const publish = (state: ReadState) => {
       if (!controller.signal.aborted) setSnapshot({ api, state });
     };
-    readEdit({ api, videoId, mode, signal: controller.signal }).then(publish, () => publish(UNAVAILABLE));
+    readEditSnapshot({ api, videoId, mode, signal: controller.signal }).then(publish, () => publish(UNAVAILABLE));
     return () => controller.abort();
   }, [api, videoId, mode]);
 
@@ -99,7 +226,7 @@ function EditReadBoundary({ api, videoId, mode }: {
     );
   }
 
-  const page = state.data;
+  const page = state.data.page;
   if (page.kind === "no_access") {
     const publicHref = videoPageHref({ id: videoId, youtube_video_id: page.public_id });
     return (

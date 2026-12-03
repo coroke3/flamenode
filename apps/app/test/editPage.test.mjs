@@ -3,7 +3,7 @@ import test from "node:test";
 import React, { act } from "react";
 import { dom, user } from "./helpers.mjs";
 import { createVideoEditApi } from "../.test-dist/apps/app/src/api/videoEdit.js";
-import { Edit } from "../.test-dist/apps/app/src/routes/dashboard/edit/Edit.js";
+import { Edit, readEditSnapshot, buildEditFormInput } from "../.test-dist/apps/app/src/routes/dashboard/edit/Edit.js";
 
 const { flushSync } = await import("react-dom");
 const { createRoot } = await import("react-dom/client");
@@ -992,4 +992,94 @@ test("MIG-0717 U01b: impossible option count hides the private shell before furt
   assert.equal(container.querySelector("h1").textContent, "既存作品");
   assert.ok(container.querySelector("#video-collab-perms"));
   assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0, 2]);
+});
+
+test("MIG-0717 U02c: join actual page/options reads and project all CURRENT form inputs without mounting", async () => {
+  const video={...editPage().video,updated_at:42,scheduling_type:"slotted",primary_event_id:"e/1",
+    collaboration_type:"collab",part:"部A",creator_display_name:"作者",creator_x_user_id:"creator",
+    creator_icon_url:"/icon",creator_profile_text:"",creator_youtube_channel_url:"https://www.youtube.com/@creator",
+    creator_other_social_links:"[]",music:"曲",music_reference_url:"https://example.invalid/music",credit:"credit",
+    intro_comment:"紹介",highlights:"見所",production_story:"制作",closing_comment:"最後"};
+  const sections=enabledSections("basics","descriptions","primaryEvent");
+  const a=access({privilegeMode:"event",sections,ownership:{isOwner:false,isCreatorOwner:false,isCollaboratorOwner:false},
+    membershipHint:"outsider",canOfferEventMode:true,eventId:"e/1",eventTitleForMode:"権限元",
+    sectionEventSources:{basics:{eventId:"e/2",eventTitle:"別イベント"},descriptions:{eventId:"e/1",eventTitle:null}}});
+  const page=editPage({video,access:a,user:user({active_x_user_id:"viewer"}),eventIds:["e/1","missing"],events:[{id:"e/1",title:"所属"}],
+    members:[{name:"共同制作者",x_user_id:"member",role:"役割",comment:"コメント",can_edit:1,is_public_member:1}],
+    isCollab:true,disabledSections:["submitter","members"],disabledFields:["video.youtube_url","video.music","video.credit"],
+    canEditEvents:true,canChangeSubmitter:false,softwareLabel:"Tool",defaultProfile:{display_name:"既定",icon_url:null,
+      profile_text:null,youtube_channel_url:null,other_social_links:null},xIdOptions:[{id:"viewer",x_name:"Viewer"}]});
+  const first=options({eventOptions:[eventOption("e/1"),eventOption("e/2")],truncated:true,nextOffset:1,
+    customAnswers:{"e/1:q":"one"},stagePermissionAnswers:'{"stage_permission":"yes"}',
+    softwareSuggestions:["Tool"],iconCandidates:["/icon"],channelCandidates:["https://www.youtube.com/@creator"]});
+  const last=options({eventOptions:[eventOption("e/3")],customAnswers:{"e/3:q":["two","three"]},
+    stagePermissionAnswers:first.stagePermissionAnswers,softwareSuggestions:["ignored"]});
+  const calls=[];
+  const api=createVideoEditApi(async(path,init)=>{
+    calls.push([path,init]);
+    return json(!isOptions(path)?page:offsetOf(path)===0?first:last);
+  });
+  const result=await readEditSnapshot({api,videoId:video.id,mode:"event",signal:new AbortController().signal});
+  assert.equal(result.status,"ok");
+  assert.equal(result.data.kind,"editable");
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(([,init])=>init.method==="GET"&&init.cache==="no-store"));
+  const input=buildEditFormInput(result.data,"https://public.example.invalid");
+  assert.ok(input);
+  assert.equal(input.mode,"edit");assert.equal(input.videoId,video.id);
+  assert.equal(input.draftAuthUserId,page.user.id);assert.equal(input.activeXId,"viewer");
+  assert.equal(input.schedulingType,"slotted");assert.equal(input.editPrivilegeMode,"event");
+  assert.deepEqual(input.disabledSections,page.disabledSections);assert.deepEqual(input.disabledFields,page.disabledFields);
+  assert.equal(input.canEditEvents,true);assert.equal(input.canChangeSubmitter,false);
+  assert.deepEqual(input.initial,{
+    updated_at:42,display_name:"作者",creator_x_user_id:"creator",icon_url:"/icon",profile_text:"",
+    youtube_channel_url:video.creator_youtube_channel_url,other_social_links:"[]",title:video.title,
+    youtube_url:"https://www.youtube.com/watch?v=abcdefghijk",music:"曲",music_reference_url:video.music_reference_url,
+    credit:"credit",intro_comment:"紹介",used_software:"Tool",custom_question_answers_json:first.stagePermissionAnswers,
+    custom_answers:{"e/1:q":"one","e/3:q":["two","three"]},highlights:"見所",production_story:"制作",closing_comment:"最後",
+    is_collab:true,members:page.members,event_ids:["e/1","missing"],part:"部A",
+  });
+  assert.deepEqual(input.eventOptions.map(e=>[e.id,e.youtube_description_event_url]),[
+    ["e/1","https://public.example.invalid/event/e%2F1"],["e/2","https://public.example.invalid/event/e%2F2"],
+    ["e/3","https://public.example.invalid/event/e%2F3"],
+  ]);
+  assert.deepEqual(input.softwareSuggestions,["Tool"]);assert.deepEqual(input.iconCandidates,first.iconCandidates);
+  assert.deepEqual(input.channelCandidates,first.channelCandidates);assert.deepEqual(input.defaultProfile,page.defaultProfile);
+  assert.equal(input.youtubeDescriptionEventId,"e/1");
+  assert.equal(input.youtubeDescriptionContext.creator_x_id,"creator");
+  assert.deepEqual(input.permissionView.basics,{editable:true,source:"event_staff",reason:"allowed",
+    label:"作品タイトル・基本情報",eventId:"e/2",eventTitle:"別イベント"});
+  assert.equal(input.permissionView.descriptions.eventTitle,"権限元");
+  assert.equal(input.permissionView.youtube.reason,"event_permission_denied");
+  assert.equal(input.submitBlockedReason,undefined);
+  for(const origin of ["", "/relative", "javascript:bad", "https://user:pass@example.invalid","https://example.invalid/path","https://example.invalid/?q=1","https://example.invalid/#x"]){
+    assert.equal(buildEditFormInput(result.data,origin),null);
+  }
+  for(const patch of [{readScope:"b".repeat(64)},{truncated:true},{nextOffset:1},{customAnswersTruncated:true},{attachedOptionsTruncated:true}]){
+    assert.equal(buildEditFormInput({...result.data,options:{...result.data.options,...patch}},"https://public.example.invalid"),null);
+  }
+  assert.equal(buildEditFormInput({...result.data,page:{...page,video:{...video,scheduling_type:"unknown"}}},"https://public.example.invalid"),null);
+  assert.equal(buildEditFormInput({kind:"read_only",page:{kind:"no_access",message:"not_editable",public_id:"video-1"}},"https://public.example.invalid"),null);
+});
+test("MIG-0717 U02c: incomplete or retired option receipts cannot become a joined edit snapshot", async () => {
+  for(const patch of [{readScope:"b".repeat(64)},{truncated:true},{nextOffset:1},{customAnswersTruncated:true},{attachedOptionsTruncated:true}]){
+    const api={getPage:async()=>({status:"ok",data:editPage()}),
+      getFormOptions:async()=>({status:"ok",data:options(patch)})};
+    assert.deepEqual(await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal}),{status:"unavailable"});
+  }
+  const controller=new AbortController();
+  const api={getPage:async()=>({status:"ok",data:editPage()}),
+    getFormOptions:async()=>{controller.abort();return {status:"ok",data:options()}}};
+  assert.deepEqual(await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:controller.signal}),{status:"unavailable"});
+  const denied={kind:"no_access",message:"not_editable",public_id:"video-1"};
+  assert.deepEqual(await readEditSnapshot({api:{getPage:async()=>({status:"ok",data:denied}),
+    getFormOptions:async()=>{throw Error("no options on denial")}},videoId:"video-1",mode:"normal",signal:new AbortController().signal}),
+    {status:"ok",data:{kind:"read_only",page:denied}});
+});
+test("MIG-0717 U02c: complete joined reads remain a non-mounted shell until trusted host acceptance", async(t)=>{
+  const api=createVideoEditApi(async(path)=>json(isOptions(path)?options({customAnswers:{"e:q":"PRIVATE_FORM_VALUE"}}):editPage()));
+  const {container}=await mountEdit(t,api);
+  assert.match(container.textContent,/既存作品/);
+  assert.equal(container.querySelector("form"),null);
+  assert.doesNotMatch(container.textContent,/PRIVATE_FORM_VALUE/);
 });
