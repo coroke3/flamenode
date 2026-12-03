@@ -251,6 +251,7 @@ export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = 
   try {
     response = await fetchImpl(GRAPHQL_ENDPOINT, {
       method: "POST",
+      redirect: "error",
       headers: {
         Authorization: "Bearer " + normalizedApiToken,
         "Content-Type": "application/json",

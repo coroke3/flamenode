@@ -214,6 +214,7 @@ test("GraphQL success with errors:null is read-only and never echoes the API tok
     },
   });
   assert.equal(request.options.method, "POST");
+  assert.equal(request.options.redirect, "error");
   assert.equal(request.options.headers.Authorization, "Bearer sensitive-token");
   assert.match(request.url, /\/graphql$/);
   const requestBody = JSON.parse(request.options.body);
