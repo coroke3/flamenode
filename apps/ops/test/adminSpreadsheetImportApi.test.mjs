@@ -237,3 +237,29 @@ test("MIG-0737 RH-008 apply receipt accounts for the exact submitted preview or 
   assert.equal((await applySpreadsheetImport(async()=>json(200,{...applied,inserted:1,updated:0}),insertion,preview,spreadsheetImportFingerprint(insertion))).status,"ok");
 });
 
+test("MIG-0737 RH-008 rejects noncanonical table selections and malformed draft strings before any POST", async () => {
+  let calls = 0;
+  const fn = async () => { calls++; return json(200, preview); };
+  const invalidDrafts = [
+    ...[" videos", "videos ", "\tvideos", "videos\n", "videos\u00a0", "\ufeffvideos", "", " ", null, undefined, 1, {}, []].map(table => ({ ...draft, table })),
+    ...[null, undefined, 1, {}, [], "", " \t"].map(text => ({ ...draft, text })),
+  ];
+  for (const invalid of invalidDrafts) {
+    assert.deepEqual(await previewSpreadsheetImport(fn, invalid), { status: "unavailable" });
+    assert.deepEqual(await applySpreadsheetImport(fn, invalid, preview, spreadsheetImportFingerprint(invalid)), { status: "unavailable" });
+  }
+  assert.equal(calls, 0);
+  for (const table of ["videos", "events", "動画"]) {
+    const valid = { ...draft, table, text: "  id,title\n1,alpha  " };
+    let sent = [];
+    const transport = async (_, init) => {
+      const body = JSON.parse(init.body);
+      sent.push(body);
+      return json(200, body.dryRun ? preview : applied);
+    };
+    assert.equal((await previewSpreadsheetImport(transport, valid)).status, "ok");
+    assert.equal((await applySpreadsheetImport(transport, valid, preview, spreadsheetImportFingerprint(valid))).status, "ok");
+    assert.deepEqual(sent.map(body => body.table), [table, table]);
+    assert.deepEqual(sent.map(body => body.text), [valid.text, valid.text]);
+  }
+});

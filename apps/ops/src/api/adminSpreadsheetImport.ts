@@ -44,8 +44,11 @@ export type SpreadsheetImportApplyResult = z.infer<typeof applySchema>;
 export type SpreadsheetImportResponse<T> = OpsResult<T> | { status: "disabled" };
 
 function validDraft(draft: SpreadsheetImportDraft): boolean {
-  return draft.table.trim().length > 0 &&
-    draft.text.trim().length > 0 &&
+  // Both CURRENT and staged Hono trim table names before resolution.
+  // Reject a noncanonical selection instead of authorizing a different table.
+  return typeof draft.table === "string" && draft.table.length > 0 &&
+    draft.table === draft.table.trim() &&
+    typeof draft.text === "string" && draft.text.trim().length > 0 &&
     draft.text.length <= MAX_IMPORT_TEXT_CHARS &&
     (draft.delimiter === "auto" || draft.delimiter === "csv" || draft.delimiter === "tsv") &&
     (draft.mode === "insert" || draft.mode === "upsert") &&
