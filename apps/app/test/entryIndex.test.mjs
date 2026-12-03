@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPersonalApi, onboardingState, user } from "./helpers.mjs";
+const { validEntryFormCandidates } = await import("../.test-dist/apps/app/src/api/personal.js");
 
 const valid = () => ({
   user: user(),
@@ -868,6 +869,81 @@ test("MIG-0716 U01b: slotted header and fixed event agree with the same producer
     let calls=0;
     assert.deepEqual(await createPersonalApi(async()=>respond(200,[first,{...terminal,...patch}][calls++]))
       .getSlottedEntry("slot_1"),{status:"unavailable"});
+    assert.equal(calls,2);
+  }
+});
+
+test("MIG-0716 U01b: candidate lists preserve producer limits and exact display identity", () => {
+  const values = (n, prefix) => Array.from({length:n}, (_,i)=>prefix+i);
+  for (const activeXId of [null, "", "active_x", "reserved_x"]) {
+    for (const softwareCount of [0,79,80,81]) {
+      for (const icons of [[],["raw icon"],values(24,"icon"),values(25,"icon"),[""],["same","same"],[" a ","a"]]) {
+        for (const channels of [[],["https://www.youtube.com/@channel"],values(24,"https://example.test/"),
+          values(25,"https://example.test/"),[""],["same","same"]]) {
+          const page = {activeXId,softwareSuggestions:values(softwareCount,"software"),iconCandidates:icons,channelCandidates:channels};
+          const bounded = softwareCount <= 80 && icons.length <= 24 && channels.length <= 24;
+          const populated = [...icons,...channels].every(v=>v!=="");
+          const distinct = new Set(icons).size===icons.length && new Set(channels).size===channels.length;
+          const identity = !!activeXId || icons.length+channels.length===0;
+          assert.equal(validEntryFormCandidates(page),bounded&&populated&&distinct&&identity);
+        }
+      }
+    }
+  }
+  // Preserve producer software strings without adding a normalization rule.
+  assert.equal(validEntryFormCandidates({activeXId:null,softwareSuggestions:["", " A ", "A", "A"],
+    iconCandidates:[],channelCandidates:[]}),true);
+});
+
+test("MIG-0716 U01b: invalid candidate receipts fail before form or continuation on both Entry GETs", async () => {
+  const list = (n,prefix) => Array.from({length:n},(_,i)=>prefix+i);
+  for (const [method, fixture, query, isSlotted] of [
+    ["getSlottedEntry",slottedRead,"slot_1",true],
+    ["getUnslottedEntry",unslottedRead,"合成 %_",false],
+  ]) {
+    const base=fixture();
+    const candidatePatch = {softwareSuggestions:list(80,"software-"),iconCandidates:list(24,"https://example.test/icon/"),
+      channelCandidates:list(24,"https://www.youtube.com/@channel")};
+    const blocked = {submitBlock:"no_active_x",user:{...base.user,active_x_user_id:null},
+      activeXId:null,xIdOptions:[]};
+    const cases = [
+      [{},true],[candidatePatch,true],
+      [{softwareSuggestions:list(81,"software-")},false],
+      [{iconCandidates:list(25,"https://example.test/icon/")},false],
+      [{channelCandidates:list(25,"https://www.youtube.com/@channel")},false],
+      [{iconCandidates:[""]},false],[{channelCandidates:[""]},false],
+      [{iconCandidates:["same","same"]},false],[{channelCandidates:["same","same"]},false],
+      [blocked,true],[{...blocked,iconCandidates:["https://example.test/icon"]},false],
+      [{...blocked,channelCandidates:["https://www.youtube.com/@channel"]},false],
+      ...(isSlotted ? [[{...blocked,activeXId:"reserved_x",...candidatePatch},true]] : []),
+    ];
+    const option={id:"extra",title:"extra",parts_json:null,youtube_description_template:null,
+      required_video_fields_json:null,custom_questions:[],
+      ...(isSlotted?{video_form_settings_json:null}:{status_label:"終了済"})};
+    const eventOptions=isSlotted?[...base.eventOptions,option]:[option];
+    for(const [patch,accepted] of cases){
+      for(const paged of [false,true]){
+        const first={...base,...patch,eventOptions,truncated:paged,nextOffset:paged?1:null};
+        const last={...base,...patch,eventOptions:[],truncated:false,nextOffset:null};
+        let calls=0;
+        const result=await createPersonalApi(async(target,init)=>{
+          assert.equal(init.method,"GET");return respond(200,[first,last][calls++]);
+        })[method](query);
+        assert.equal(calls,accepted&&paged?2:1);
+        if(!accepted)assert.deepEqual(result,{status:"unavailable"});
+        else {
+          assert.equal(result.status,"ok");
+          for(const key of ["softwareSuggestions","iconCandidates","channelCandidates"]) assert.deepEqual(result.data[key],first[key]);
+          assert.deepEqual(result.data.eventOptions,first.eventOptions);
+        }
+      }
+    }
+    // A continuation cannot swap even individually admissible choices.
+    const first={...base,eventOptions,truncated:true,nextOffset:1};
+    const last={...base,eventOptions:[],softwareSuggestions:["changed"]};
+    let calls=0;
+    assert.deepEqual(await createPersonalApi(async()=>respond(200,[first,last][calls++]))[method](query),
+      {status:"unavailable"});
     assert.equal(calls,2);
   }
 });

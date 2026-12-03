@@ -115,6 +115,19 @@ export function validEntryFormIdentity(page: EntryFormContext): boolean {
   return !!page.activeXId && page.activeXId === page.user.active_x_user_id && ids.has(page.activeXId);
 }
 
+// CURRENT/Hono bounds these form pickers to 80 software suggestions and
+// 24 icon/channel candidates each. Icon and channel builders emit nonempty,
+// distinct strings and require a submission/display X identity. Preserve
+// order and the exact stored strings; software catalog names are not
+// normalized by the producer. This does not establish identity authority.
+export function validEntryFormCandidates(page: EntryFormContext): boolean {
+  if (page.softwareSuggestions.length > 80) return false;
+  if (!page.activeXId && (page.iconCandidates.length || page.channelCandidates.length)) return false;
+  return [page.iconCandidates, page.channelCandidates].every(values =>
+    values.length <= 24 && values.every(value => value.length > 0) &&
+    new Set(values).size === values.length);
+}
+
 // CURRENT fetchActiveCustomQuestionsForEvents and Hono's per-event SQL
 // receipt expose only active general questions, at most 18 per event.
 // The form keys answers by event ID + question key; a foreign or duplicate
@@ -275,7 +288,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       // A ready response must belong to the requested slot and include the fixed
       // event exactly once, even if the first page is already complete.
       if (!slot || initial.slot.id !== slot || !validSlottedEntrySummary(initial) ||
-          !validEntryFormIdentity(initial) ||
+          !validEntryFormIdentity(initial) || !validEntryFormCandidates(initial) ||
           !appendUniqueOptions([], seen, options)) {
         return { status: "unavailable" };
       }
@@ -351,7 +364,8 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const initial = first.data;
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
-      if (!validEntryFormIdentity(initial) || !appendUniqueOptions([], seen, options, validUnslottedEntryOption)) return { status: "unavailable" };
+      if (!validEntryFormIdentity(initial) || !validEntryFormCandidates(initial) ||
+          !appendUniqueOptions([], seen, options, validUnslottedEntryOption)) return { status: "unavailable" };
       if (options.length > ENTRY_PAGE_ROWS) return { status: "unavailable" };
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
       if (initial.nextOffset === null || initial.nextOffset !== options.length || options.length === 0 ||

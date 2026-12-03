@@ -584,6 +584,20 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
           key:kind+"-malformed-identity-"+i,...pageProps(formPageData(kind,override)),
         }));
       }
+      const blocked = {submitBlock:"no_active_x",user:{...original.user,active_x_user_id:null},activeXId:null,xIdOptions:[]};
+      for (const [i, override] of [
+        {softwareSuggestions:Array.from({length:81},(_,n)=>"software-"+n)},
+        {iconCandidates:Array.from({length:25},(_,n)=>"https://example.test/icon/"+n)},
+        {channelCandidates:Array.from({length:25},(_,n)=>"https://www.youtube.com/@channel"+n)},
+        {iconCandidates:[""]},{channelCandidates:[""]},
+        {iconCandidates:["same","same"]},{channelCandidates:["same","same"]},
+        {...blocked,iconCandidates:["https://example.test/icon"]},
+        {...blocked,channelCandidates:["https://www.youtube.com/@channel"]},
+      ].entries()) {
+        guarded.push(React.createElement(Page, {
+          key:kind+"-malformed-candidates-"+i,...pageProps(formPageData(kind,override)),
+        }));
+      }
       for (const publicOrigin of ["", "/relative", "not a URL", "ftp://public.example", "mailto:operator@example.test"]) {
         guarded.push(React.createElement(Page, { key: `${kind}-${publicOrigin}`, ...pageProps(formPageData(kind)), publicOrigin }));
       }
@@ -732,4 +746,25 @@ test("MIG-0716 U01a: complete empty/eligible unslotted pages keep search separat
       assert.deepEqual(portCalls, []);
     } finally { await m.unmount(); dom.window.localStorage.clear(); }
   }
+});
+
+test("MIG-0716 U01b: valid bounded picker receipts reach the actual child props unchanged", () => {
+  for (const [kind, Page, Child] of [["slotted", Slotted, VideoForm], ["unslotted", Unslotted, UnslottedPostForm]]) {
+    const base=formPageData(kind);
+    const patch={
+      softwareSuggestions:Array.from({length:80},(_,n)=>"software-"+n).reverse(),
+      iconCandidates:Array.from({length:24},(_,n)=>"https://example.test/icon/"+n).reverse(),
+      channelCandidates:Array.from({length:24},(_,n)=>"https://www.youtube.com/@channel"+n).reverse(),
+    };
+    for(const override of [patch,{...patch,submitBlock:"not_approved"},
+      ...(kind==="slotted"?[{...patch,submitBlock:"no_active_x",activeXId:"reserved_x",
+        user:{...base.user,active_x_user_id:null},xIdOptions:[]}]:[])]){
+      const data=formPageData(kind,override);
+      const child=inspectPage(Page,pageProps(data)).find(element=>element.type===Child);
+      assert.ok(child);
+      for(const key of ["softwareSuggestions","iconCandidates","channelCandidates"]) assert.equal(child.props[key],data[key]);
+      assert.equal(child.props.activeXId,data.activeXId);
+    }
+  }
+  assert.deepEqual(portCalls,[]);
 });

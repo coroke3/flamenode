@@ -2,7 +2,7 @@
 import * as React from "react";
 import { Navigate } from "react-router-dom";
 import type { SlottedEntryResponse } from "@flamenode/contracts";
-import { validEntryFormIdentity, validEntryQuestionOption, validSlottedEntrySummary } from "../../api/personal.js";
+import { validEntryFormIdentity, validEntryFormCandidates, validEntryQuestionOption, validSlottedEntrySummary } from "../../api/personal.js";
 import { VideoForm } from "../../components/forms/VideoForm.js";
 import type { VideoFormPorts } from "../../components/forms/videoSubmitAdapter.js";
 import { StatusPanel } from "../../components/ui/StatusPanel.js";
@@ -34,7 +34,8 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
     }
     return to.split(/[?#]/, 1)[0] === "/entry" ? <Navigate to={to} replace /> : <ExternalRedirect to={to} />;
   }
-  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data)) return <AuthUnavailable />;
+  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data) ||
+      !validEntryFormCandidates(data)) return <AuthUnavailable />;
   // The fixed slot event is mandatory in CURRENT. A malformed ready DTO must
   // never mount the form (including draft storage and submission ports).
   const optionIds = new Set(data.eventOptions.map(option => option.id));
