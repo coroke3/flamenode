@@ -1020,6 +1020,13 @@ test("shared admission bounds active X approval status without changing guard de
     "approved\u0000" + "x".repeat(100000),
     "rejected\u0000" + "x".repeat(100000),
     "pending\u0000" + "x".repeat(100000),
+    "\uFEFFapproved", "\uFEFFrejected", "\uFEFFpending",
+    "\uFEFFapproved\u0000" + "x".repeat(100000),
+    "\uFEFFrejected\u0000" + "x".repeat(100000),
+    "\uFEFFrejected ", "\uFEFFapprovedx", "\uFEFF\uFEFFrejected",
+    "rejected\uFEFF", "\uFEFFrejected\u0001",
+    { rawText: Buffer.concat([Buffer.from("\uFEFFrejected"), Buffer.from([0xff])]) },
+    { rawText: Buffer.concat([Buffer.from("\uFEFFrejected\u0000"), Buffer.from([0xff])]) },
     "界".repeat(40000), Buffer.from("approved"),
     { rawText: Buffer.alloc(9, 0xff) },
   ];
@@ -1034,6 +1041,10 @@ test("shared admission bounds active X approval status without changing guard de
     const setRawStatus = g.sqlite.prepare("UPDATE x_users SET approval_status = CAST(? AS TEXT) WHERE id = 'x1'");
     const readStatus = g.sqlite.prepare("SELECT approval_status FROM x_users WHERE id = 'x1'");
     const isApproved = g.sqlite.prepare("SELECT 1 AS ok FROM x_users WHERE id = 'x1' AND approval_status = 'approved'");
+    const rawStatus = g.sqlite.prepare("SELECT CAST(approval_status AS BLOB) AS bytes FROM x_users WHERE id = 'x1'");
+    let admissionSql;
+    const prepare = g.db.prepare.bind(g.db);
+    g.db.prepare = (sql) => { admissionSql = sql; return prepare(sql); };
     for (const value of cases) {
       if (value?.rawText) setRawStatus.run(value.rawText);
       else setStatus.run(value);
@@ -1045,8 +1056,25 @@ test("shared admission bounds active X approval status without changing guard de
         const state = await loadTosState(g.db, "u-1", activeX, joined);
         assert.ok(state?.active_x);
         const receipt = state.active_x.approvalStatus;
-        assert.ok(receipt === null || Buffer.byteLength(receipt) <= 9);
-        assert.ok(receipt === null || ["approved", "rejected", "approved\u0000", "rejected\u0000", "!"].includes(receipt));
+        assert.ok(receipt === null || Buffer.byteLength(receipt) <= 12);
+        assert.ok(receipt === null || ["approved", "rejected", "approved\u0000", "rejected\u0000",
+          "\uFEFFapproved", "\uFEFFrejected", "\uFEFFapproved\u0000", "\uFEFFrejected\u0000", "!"].includes(receipt));
+        // Native adapter decoding alone cannot prove the BOM/NUL boundary.
+        // Reuse the actual emitted SQL and compare its raw receipt under
+        // four explicit decoder models; these are not hosted D1 evidence.
+        const original = rawStatus.get().bytes;
+        if (original && Buffer.from(original).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) {
+          const projected = g.sqlite.prepare("SELECT CAST(x_approval_status AS BLOB) AS bytes FROM (" + admissionSql + ")").get("u-1").bytes;
+          assert.ok(projected && projected.byteLength <= 12);
+          for (const ignoreBOM of [false, true]) for (const truncateAtNul of [false, true]) {
+            const decode = (bytes) => {
+              const decoded = new TextDecoder("utf-8", { ignoreBOM }).decode(bytes);
+              return truncateAtNul ? decoded.split("\u0000", 1)[0] : decoded;
+            };
+            assert.equal(evaluateActiveXWriteAccess({ ...activeX, activeXId: "x1", approvalStatus: decode(projected), approvedXIds }),
+              evaluateActiveXWriteAccess({ ...activeX, activeXId: "x1", approvalStatus: decode(original), approvedXIds }));
+          }
+        }
         assert.deepEqual(state.active_x.approvedXIds, approvedXIds);
         assert.equal(evaluateActiveXWriteAccess({ ...activeX, ...state.active_x }), expected);
         assert.equal(g.stats.reads - before, 1);

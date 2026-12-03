@@ -275,20 +275,27 @@ export async function loadTosState(
   // WHERE approval_status = 'approved', distinct).
   // The guard distinguishes only NULL, approved, rejected, and other values.
   // Emit only fixed ASCII categories (no arbitrary or malformed TEXT bytes).
-  // Bound the approval receipt to 9 UTF-8 bytes. Keep a canonical status plus
-  // a NUL byte when present so drivers that truncate TEXT at NUL and drivers
-  // that preserve it both retain their existing decision semantics.
+  // Bound the approval receipt to 12 UTF-8 bytes. Retain a single leading
+  // UTF-8 BOM and a following NUL when the raw bytes prove an exact status
+  // or a NUL-terminated status. Do not normalize to approved/rejected in
+  // SQL: BOM-preserving/stripping and NUL-preserving/truncating provider
+  // decoders must retain their own comparison semantics.
   const activeXColumns = !needActive
     ? ""
     : `,
          CASE
            WHEN x."approval_status" IS NULL THEN NULL
            WHEN typeof(x."approval_status") = 'text' THEN
-             CASE substr(CAST(x."approval_status" AS BLOB), 1, 9)
+             CASE substr(CAST(x."approval_status" AS BLOB), 1,
+               CASE WHEN substr(CAST(x."approval_status" AS BLOB), 1, 3) = X'EFBBBF' THEN 12 ELSE 9 END)
                WHEN CAST('approved' AS BLOB) THEN 'approved'
                WHEN CAST('rejected' AS BLOB) THEN 'rejected'
                WHEN CAST('approved' || char(0) AS BLOB) THEN 'approved' || char(0)
                WHEN CAST('rejected' || char(0) AS BLOB) THEN 'rejected' || char(0)
+               WHEN CAST(char(65279) || 'approved' AS BLOB) THEN char(65279) || 'approved'
+               WHEN CAST(char(65279) || 'rejected' AS BLOB) THEN char(65279) || 'rejected'
+               WHEN CAST(char(65279) || 'approved' || char(0) AS BLOB) THEN char(65279) || 'approved' || char(0)
+               WHEN CAST(char(65279) || 'rejected' || char(0) AS BLOB) THEN char(65279) || 'rejected' || char(0)
                ELSE '!'
              END
            ELSE '!'
