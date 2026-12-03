@@ -5,7 +5,7 @@ import { adminAuditHref, adminResourceHref, adminUserDetailRouteHref, createAdmi
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
-import { GlobalEditableFieldsPanel } from "./GlobalEditableFieldsPanel.js";
+import { GlobalEditableFieldsPanel, type PermissionWriteActivity, type PermissionWriteActivityState } from "./GlobalEditableFieldsPanel.js";
 import { ManageXIcon } from "../../components/shared/ManageXIcon.js";
 import { UserAvatar } from "../../components/shared/UserAvatar.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -125,10 +125,11 @@ export function XIdRows({ rows }: { rows: AdminXUserRow[] }): React.ReactElement
     </FnTable>
   );
 }
-export function UserListContent({ data, onSaved, onAccessRevoked }: {
+export function UserListContent({ data, onSaved, onAccessRevoked, permissionActivity }: {
   data: AdminUsersResponse;
   onSaved: () => void;
   onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
+  permissionActivity?: PermissionWriteActivity;
 }): React.ReactElement {
   const [searchParams, setSearchParams] = useSearchParams();
   const query = usersQueryFromSearchParams(searchParams);
@@ -164,7 +165,7 @@ export function UserListContent({ data, onSaved, onAccessRevoked }: {
       </header>
       <AdminUserManagementTabs view={view} q={q} status={status} />
       {view === "permissions" ? <GlobalEditableFieldsPanel settings={data.permissionSettings}
-        onSaved={onSaved} onAccessRevoked={onAccessRevoked} /> : (
+        onSaved={onSaved} onAccessRevoked={onAccessRevoked} activity={permissionActivity} /> : (
         <>
           <form key={searchParams.toString()} action="/admin/users" onSubmit={(event) => {
             event.preventDefault(); submitFilters(event.currentTarget);
@@ -201,9 +202,35 @@ export function UserListContent({ data, onSaved, onAccessRevoked }: {
     </div>
   );
 }
+/** One global policy write fence per mounted user-management route, not per
+ * tab. The server still owns authorization and actual commit semantics.
+ */
+function usePermissionWriteActivity(): PermissionWriteActivity {
+  const [state, setState] = React.useState<PermissionWriteActivityState>("idle");
+  const stateRef = React.useRef<PermissionWriteActivityState>("idle");
+  const mountedRef = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  function begin(): boolean {
+    if (!mountedRef.current || stateRef.current !== "idle") return false;
+    stateRef.current = "pending";
+    setState("pending");
+    return true;
+  }
+  function finish(requiresReload: boolean): void {
+    if (!mountedRef.current || stateRef.current !== "pending") return;
+    const next = requiresReload ? "reload" : "idle";
+    stateRef.current = next;
+    setState(next);
+  }
+  return { state, begin, finish };
+}
 /** Guarded by OpsGate AND server-side admin-read auth. Never retain data after 401/403. */
 export function AdminUsers(): React.ReactElement {
   const [params] = useSearchParams();
+  const permissionActivity = usePermissionWriteActivity();
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [writeRedirect, setWriteRedirect] = React.useState<"/entry" | "/dashboard" | null>(null);
   const queryKey = params.toString();
@@ -242,5 +269,5 @@ export function AdminUsers(): React.ReactElement {
   }
   return <UserListContent data={result.data}
     onSaved={() => setRefreshKey((x) => x + 1)}
-    onAccessRevoked={setWriteRedirect} />;
+    onAccessRevoked={setWriteRedirect} permissionActivity={permissionActivity} />;
 }

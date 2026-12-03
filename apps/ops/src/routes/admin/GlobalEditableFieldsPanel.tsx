@@ -79,16 +79,31 @@ export function acquirePermissionSaveLock(ref: { current: boolean }): boolean {
   ref.current = true;
   return true;
 }
+export type PermissionWriteActivityState = "idle" | "pending" | "reload";
+export type PermissionWriteActivity = {
+  state: PermissionWriteActivityState;
+  begin: () => boolean;
+  finish: (requiresReload: boolean) => void;
+};
+
 export function GlobalEditableFieldsPanel({
-  settings, onSaved, onAccessRevoked,
-}: { settings: AdminPermissionSettings; onSaved?: () => void; onAccessRevoked: (destination: "/entry" | "/dashboard") => void }): React.ReactElement {
+  settings, onSaved, onAccessRevoked, activity,
+}: { settings: AdminPermissionSettings; onSaved?: () => void; onAccessRevoked: (destination: "/entry" | "/dashboard") => void;
+  activity?: PermissionWriteActivity }): React.ReactElement {
   const [defaultFields, setDefaultFields] = React.useState(() => fieldsSetFromCsv(settings.default_editable_fields));
   const [upcomingFields, setUpcomingFields] = React.useState(() => fieldsSetFromCsv(settings.upcoming_editable_fields));
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
   const [unverified, setUnverified] = React.useState(false);
   const unverifiedRef = React.useRef(false);
-  const locked = busy || unverified;
+  const lifetimeRef = React.useRef<object | null>(null);
+  React.useLayoutEffect(() => {
+    const lifetime = {};
+    lifetimeRef.current = lifetime;
+    return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
+  }, []);
+  const activityBlocked = activity !== undefined && activity.state !== "idle";
+  const locked = busy || unverified || activityBlocked;
   const [message, setMessage] = React.useState("");
   const [error, setError] = React.useState("");
   const skipSync = React.useRef(false);
@@ -101,12 +116,20 @@ export function GlobalEditableFieldsPanel({
 
   async function save(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (unverifiedRef.current || !acquirePermissionSaveLock(busyRef)) return;
+    const lifetime = lifetimeRef.current;
+    if (!lifetime || unverifiedRef.current || !acquirePermissionSaveLock(busyRef)) return;
+    // The parent survives query-tab navigation. Acquire its synchronous lock
+    // before dispatch, not merely the disabled state of this component.
+    if (activity && !activity.begin()) {
+      busyRef.current = false;
+      return;
+    }
     setBusy(true);
     setError("");
     setMessage("");
     try {
       const result = await writes.save(permissionsPayload(defaultFields, upcomingFields));
+      if (lifetimeRef.current !== lifetime) return;
       if (result.status === "anonymous") {
         onAccessRevoked("/entry");
         return;
@@ -142,12 +165,18 @@ export function GlobalEditableFieldsPanel({
       setMessage(result.data.message);
       onSaved?.();
     } catch {
-      unverifiedRef.current = true;
-      setUnverified(true);
-      setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
+      if (lifetimeRef.current === lifetime) {
+        unverifiedRef.current = true;
+        setUnverified(true);
+        setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
+      }
     } finally {
       busyRef.current = false;
-      setBusy(false);
+      const retired = lifetimeRef.current !== lifetime;
+      // A newly mounted tab may have read before the old PUT committed.
+      // Even a known retired result cannot certify that new snapshot.
+      activity?.finish(retired || unverifiedRef.current);
+      if (!retired) setBusy(false);
     }
   }
   const scopes = [
@@ -172,6 +201,11 @@ export function GlobalEditableFieldsPanel({
       </ul>
       {error ? <p role="alert" style={{ color: "var(--accent-danger)", fontSize: 12, marginBottom: 12 }}>
         <Icon name="warning" size={12} aria-hidden /> {error}
+      </p> : null}
+      {!busy && !unverified && activityBlocked ? <p role="alert">
+        {activity?.state === "pending"
+          ? "別の権限設定画面から送信した保存処理が完了するまで、変更操作を停止しています。"
+          : "前の権限設定画面の保存結果または最新状態を確認するため、ページを再読み込みしてください。"}
       </p> : null}
       {message ? <SaveSuccessNotice
         message={<><Icon name="check" size={12} aria-hidden /> {message}</>}
@@ -222,7 +256,7 @@ export function GlobalEditableFieldsPanel({
                           onChange={(event) => {
                             // The fieldset disables after React commits. The lock also
                             // fences a same-tick change after submission has started.
-                            if (busyRef.current || unverifiedRef.current) return;
+                            if (!lifetimeRef.current || busyRef.current || unverifiedRef.current || activityBlocked) return;
                             const checked = event.currentTarget.checked;
                             scope.setter((previous) => {
                               const next = new Set(previous);
@@ -245,7 +279,7 @@ export function GlobalEditableFieldsPanel({
         </p>
         <button type="submit" className="fn-btn fn-btn-primary" disabled={locked}>
           <Icon name="check" size={12} aria-hidden />
-          {busy ? "保存中..." : unverified ? "結果確認が必要" : "保存"}
+          {busy ? "保存中..." : unverified || activityBlocked ? "結果確認が必要" : "保存"}
         </button>
       </form>
     </section>

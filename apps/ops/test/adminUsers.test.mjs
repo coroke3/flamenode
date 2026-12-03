@@ -10,7 +10,7 @@ import {
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
-import { DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
+import { AdminUsers, DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
 import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
 import { createAdminUserEditMutations } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
 import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
@@ -2219,5 +2219,69 @@ test("MIG-0731 U04: registered list/detail navigation stays in the Ops router", 
     if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
     if (oldActEnv === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = oldActEnv;
+  }
+});
+
+test("MIG-0731 U04: global permission write fence survives query-tab retirement and unknown receipts", async () => {
+  const controls = [
+    ["retired-success", true, () => response(200,{ok:true,message:"RETIRED_SUCCESS",settings:{default_editable_fields:"title",upcoming_editable_fields:"chapters"}})],
+    ["retired-denial", true, () => response(409,{ok:false,message:"RETIRED_DENIAL"})],
+    ["retired-anonymous", true, () => response(401,{})],
+    ["retired-forbidden", true, () => response(403,{})],
+    ["retired-unverified", true, () => response(200,{ok:true,message:"RETIRED_UNKNOWN"})],
+    ["active-unverified", false, () => response(200,{ok:true,message:"ACTIVE_UNKNOWN"})],
+  ];
+  for(const [label,retire,receipt] of controls){
+    const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.invalid/admin/users?view=permissions"});
+    const names=["window","document","navigator","HTMLElement","Node","FormData","IS_REACT_ACT_ENVIRONMENT","fetch"];
+    const previous=Object.fromEntries(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+    const calls=[];let settle,navigate;
+    const permissionData={...fixture,view:"permissions",q:"",status:"",users:[],paging:{page:1,pageSize:50,total:0},
+      permissionSettings:{default_editable_fields:"title",upcoming_editable_fields:"chapters"}};
+    const listData={...fixture,q:""};
+    const fakeFetch=async(path,init)=>{
+      calls.push({path,init});
+      if(init.method==="PUT")return new Promise(resolve=>{settle=()=>resolve(receipt())});
+      return response(200,path.includes("view=permissions")?permissionData:listData);
+    };
+    for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,writable:true,
+      value:name==="IS_REACT_ACT_ENVIRONMENT"?true:name==="fetch"?fakeFetch:dom.window[name]});
+    const target=dom.window.document.getElementById("root"),root=createRoot(target);
+    const Harness=()=>{navigate=useNavigate();return React.createElement(AdminUsers);};
+    const form=()=>target.querySelector("form");
+    const submit=()=>form().dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+    const go=async(view)=>React.act(async()=>navigate("/admin/users?view="+view));
+    const locked=()=>{assert.ok(form(),label);assert.equal(form().querySelector('button[type="submit"]').disabled,true,label);
+      assert.equal(form().querySelectorAll("fieldset:disabled").length,6,label);};
+    try{
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:["/admin/users?view=permissions"]},React.createElement(Harness))));
+      assert.ok(form(),label);
+      await React.act(async()=>{submit();submit()});locked();
+      assert.deepEqual(calls.map(c=>c.init.method),["GET","PUT"],label);
+      if(retire){
+        await go("discord");assert.match(target.textContent,/Tester/);
+        await go("permissions");locked();
+        assert.match(target.textContent,/保存処理が完了するまで/,label);
+        await React.act(async()=>submit());
+        assert.deepEqual(calls.map(c=>c.init.method),["GET","PUT","GET","GET"],label);
+      }
+      await React.act(async()=>settle());
+      if(!retire){
+        locked();assert.match(target.textContent,/保存結果を確認できません/);
+        await go("discord");await go("permissions");
+      }
+      locked();
+      assert.match(target.textContent,/ページを再読み込み/,label);
+      assert.doesNotMatch(target.textContent,/RETIRED_SUCCESS|RETIRED_DENIAL|管理画面へのアクセスが終了しました/,label);
+      assert.equal(target.querySelector(".fn-success[role=status]"),null,label);
+      const count=calls.length;
+      await React.act(async()=>{submit();submit()});
+      assert.equal(calls.length,count,label);
+      assert.deepEqual(calls.map(c=>c.init.method),["GET","PUT","GET","GET"],label);
+      assert.deepEqual(JSON.parse(calls[1].init.body),{default_editable_fields:["title"],upcoming_editable_fields:["chapters"]});
+    }finally{
+      await React.act(async()=>root.unmount());dom.window.close();
+      for(const name of names){if(previous[name])Object.defineProperty(globalThis,name,previous[name]);else delete globalThis[name];}
+    }
   }
 });
