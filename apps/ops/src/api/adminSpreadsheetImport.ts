@@ -101,6 +101,14 @@ async function submitImport<T>(
   }
 }
 
+// Both CURRENT and the staged RH-008 producer return rows.slice(0, 20).
+// A partial/missing sample is not confirmation of the proposed mutation.
+export function validSpreadsheetImportPreview(preview: SpreadsheetImportPreview): boolean {
+  return Number.isSafeInteger(preview.rowCount) && preview.rowCount >= 1 && preview.rowCount <= 500 &&
+    Array.isArray(preview.preview) && preview.preview.length === Math.min(preview.rowCount, 20) &&
+    Number.isSafeInteger(preview.applyMaxRows) && preview.applyMaxRows >= 1;
+}
+
 export function previewSpreadsheetImport(
   fetchFn: OpsFetch,
   draft: SpreadsheetImportDraft,
@@ -112,7 +120,7 @@ export function previewSpreadsheetImport(
     const p = result.data;
     // CURRENT uses a 7-row D1 statement cap for apply. Previewing more is allowed,
     // but a token for >7 rows must never enable the apply action.
-    if (p.rowCount < 1 || p.rowCount > 500 || p.preview.length > Math.min(p.rowCount, 20)) {
+    if (!validSpreadsheetImportPreview(p)) {
       return { status: "unavailable" };
     }
     return result;
@@ -152,8 +160,8 @@ export function applySpreadsheetImport(
 ): Promise<SpreadsheetImportResponse<SpreadsheetImportApplyResult>> {
   if (!validDraft(draft) || spreadsheetImportFingerprint(draft) !== previewFingerprint ||
     !preview.previewToken ||
-    !Number.isSafeInteger(preview.rowCount) || preview.rowCount < 1 || preview.rowCount > MAX_IMPORT_APPLY_ROWS ||
-    (preview.applyMaxRows != null && preview.rowCount > Math.min(preview.applyMaxRows, MAX_IMPORT_APPLY_ROWS))) {
+    !validSpreadsheetImportPreview(preview) ||
+    preview.rowCount > Math.min(preview.applyMaxRows, MAX_IMPORT_APPLY_ROWS)) {
     return Promise.resolve({ status: "unavailable" });
   }
   const rowCount = preview.rowCount;

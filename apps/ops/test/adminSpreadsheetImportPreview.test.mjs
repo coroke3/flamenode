@@ -139,7 +139,7 @@ test("MIG-0737 U01: apply is single-use, sends preview token only after explicit
 });
 
 test("MIG-0737 U01: failed or oversized preview never unlocks apply", async () => {
-  for (const reply of [json(501, { error: "unsupported" }), json(200, { ...preview, rowCount: 8 })]) {
+  for (const reply of [json(501, { error: "unsupported" }), json(200, { ...preview, rowCount: 8, preview: Array.from({length:8},(_,i)=>({id:String(i),title:"row"})) })]) {
     const ui = await mount({
       table: "videos", tableLabel: "動画", fetchFn: async () => reply.clone(),
     });
@@ -149,6 +149,65 @@ test("MIG-0737 U01: failed or oversized preview never unlocks apply", async () =
       assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
     } finally { await ui.cleanup(); }
   }
+});
+
+
+test("MIG-0737 RH-008: missing examples cannot unlock apply; complete samples expose real confirmation bounds", async () => {
+  const sent=[];
+  let confirmations=0,imported=0;
+  const full=(rowCount,applyMaxRows)=>({...preview,rowCount,applyMaxRows,
+    preview:Array.from({length:Math.min(rowCount,20)},(_,i)=>({id:String(i),title:"ROW_"+i}))});
+  const replies=[
+    {...full(2,7),preview:[]},
+    {...full(2,7),preview:[{id:"0",title:"PARTIAL_PRIVATE_ROW"}]},
+    full(21,7),
+    full(2,1),
+    full(2,7),
+    {...result,updated:2},
+  ];
+  const ui=await mount({table:"videos",tableLabel:"動画",confirmApply:()=>{confirmations++;return true;},
+    onImported:()=>{imported++;},fetchFn:async(path,init)=>{
+      assert.equal(path,"/api/admin/spreadsheet/import");
+      sent.push(JSON.parse(init.body));
+      return json(200,replies[sent.length-1]);
+    }});
+  const applyButton=()=>ui.host.querySelectorAll("button")[1];
+  try {
+    await typeText(ui,"id,title\n0,zero\n1,one");
+    for(let i=0;i<2;i++){
+      await click(ui,"サーバーで確認");
+      assert.equal(sent.length,i+1);
+      assert.ok(ui.host.querySelector('[role="alert"]'));
+      assert.equal(ui.host.querySelector('[aria-label="サーバープレビュー"]'),null);
+      assert.equal(applyButton().disabled,true);
+      await React.act(async()=>applyButton().click());
+      assert.equal(sent.length,i+1);
+      assert.doesNotMatch(ui.host.innerHTML,/PARTIAL_PRIVATE_ROW|SECRET_PREVIEW_TOKEN/);
+    }
+    await click(ui,"サーバーで確認");
+    assert.match(ui.host.textContent,/プレビュー表示: 20 \/ 21 行（最大20行）。一括反映: 7 行まで。/);
+    assert.match(ui.host.textContent,/反映は7行以下に分割/);
+    assert.equal(ui.host.querySelectorAll("tbody tr").length,20);
+    assert.equal(applyButton().disabled,true);
+    await click(ui,"サーバーで確認");
+    assert.match(ui.host.textContent,/プレビュー表示: 2 \/ 2 行（最大20行）。一括反映: 1 行まで。/);
+    assert.match(ui.host.textContent,/反映は1行以下に分割/);
+    assert.equal(applyButton().disabled,true);
+    await click(ui,"サーバーで確認");
+    assert.match(ui.host.textContent,/プレビュー表示: 2 \/ 2 行（最大20行）。一括反映: 7 行まで。/);
+    assert.equal(ui.host.querySelectorAll("tbody tr").length,2);
+    assert.equal(applyButton().disabled,false);
+    assert.doesNotMatch(ui.host.innerHTML,/SECRET_PREVIEW_TOKEN/);
+    await click(ui,"確認後に反映");
+    assert.equal(confirmations,1);
+    assert.equal(imported,1);
+    assert.equal(sent.length,6);
+    assert.ok(sent.slice(0,5).every(body=>body.dryRun===true&&!("previewToken" in body)));
+    assert.equal(sent[5].previewToken,preview.previewToken);
+    assert.equal("dryRun" in sent[5],false);
+    assert.match(ui.host.textContent,/反映完了/);
+    assert.equal(applyButton().disabled,true);
+  }finally{await ui.cleanup();}
 });
 
 async function selectFile(ui, file) {

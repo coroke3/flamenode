@@ -112,6 +112,45 @@ test("MIG-0737 RH-008 malformed preview/token and bad apply counters fail closed
   }
 });
 
+
+test("MIG-0737 RH-008: complete bounded sample is required at preview admission and direct apply boundary", async () => {
+  const fingerprint=spreadsheetImportFingerprint(draft);
+  for (const count of [0,1,2,7,8,19,20,21,500,501]) {
+    for (const length of [0,1,2,7,8,19,20,21]) {
+      for (const cap of [1,7,8]) {
+        const receipt={...preview,rowCount:count,applyMaxRows:cap,
+          preview:Array.from({length},(_,i)=>({id:String(i),title:"fixture"}))};
+        const admitted=count>=1&&count<=500&&length===Math.min(count,20);
+        const applicable=admitted&&count<=Math.min(cap,MAX_IMPORT_APPLY_ROWS);
+        let read=0,write=0;
+        const got=await previewSpreadsheetImport(async(_,init)=>{
+          read++;
+          assert.equal(JSON.parse(init.body).dryRun,true);
+          return json(200,receipt);
+        },draft);
+        assert.equal(got.status,admitted?"ok":"unavailable",JSON.stringify([count,length,cap]));
+        assert.equal(read,1);
+        const settlement=await applySpreadsheetImport(async(_,init)=>{
+          write++;
+          const body=JSON.parse(init.body);
+          assert.equal(body.previewToken,preview.previewToken);
+          assert.equal("dryRun" in body,false);
+          return json(200,{...applied,updated:count});
+        },draft,receipt,fingerprint);
+        assert.equal(settlement.status,applicable?"ok":"unavailable");
+        assert.equal(write,applicable?1:0);
+      }
+    }
+  }
+  let writes=0;
+  for (const cap of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,null,undefined]) {
+    const invalid={...preview,applyMaxRows:cap};
+    assert.equal((await previewSpreadsheetImport(async()=>json(200,invalid),draft)).status,"unavailable");
+    assert.equal((await applySpreadsheetImport(async()=>{writes++;return json(200,applied);},draft,invalid,fingerprint)).status,"unavailable");
+  }
+  assert.equal(writes,0);
+});
+
 test("MIG-0737 RH-008 distinguish feature-disabled 404 from unknown-table, auth, unsupported, and 409", async () => {
   const cases = [
     [404, { error: "spreadsheet_disabled" }, "disabled"],

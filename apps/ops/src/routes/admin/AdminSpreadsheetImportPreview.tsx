@@ -52,10 +52,10 @@ export function AdminSpreadsheetImportPreview({
   // a preview from the previous table or authenticated session, even transiently.
   const currentPreview = preview && preview.draftFingerprint === fingerprint && preview.fetchFn === fetchFn
     ? preview.data : null;
-  const canApply = Boolean(currentPreview &&
-    currentPreview.rowCount > 0 &&
-    currentPreview.rowCount <= MAX_IMPORT_APPLY_ROWS &&
-    (currentPreview.applyMaxRows == null || currentPreview.rowCount <= currentPreview.applyMaxRows));
+  const applyLimit = currentPreview
+    ? Math.min(currentPreview.applyMaxRows, MAX_IMPORT_APPLY_ROWS) : MAX_IMPORT_APPLY_ROWS;
+  const canApply = Boolean(currentPreview && currentPreview.rowCount > 0 &&
+    currentPreview.rowCount <= applyLimit);
 
   function resetPreview(): void {
     requestId.current += 1;
@@ -124,8 +124,9 @@ export function AdminSpreadsheetImportPreview({
         setError("サーバー確認に失敗しました。権限、機能設定、入力内容を確認してください。");
       } else {
         setPreview({ draftFingerprint: fingerprint, fetchFn, data: result.data });
-        setMessage(result.data.rowCount > MAX_IMPORT_APPLY_ROWS
-          ? `プレビューは有効です。反映は${MAX_IMPORT_APPLY_ROWS}行以下に分割してください。`
+        const limit = Math.min(result.data.applyMaxRows, MAX_IMPORT_APPLY_ROWS);
+        setMessage(result.data.rowCount > limit
+          ? `プレビューは有効です。反映は${limit}行以下に分割してください。`
           : "サーバーで確認しました。反映する前に内容を確認してください。");
       }
     } finally {
@@ -215,6 +216,7 @@ export function AdminSpreadsheetImportPreview({
       {currentPreview ? (
         <div aria-label="サーバープレビュー">
           <p>{currentPreview.rowCount} 行 / {currentPreview.mappedColumns.join(", ")}</p>
+          <p>プレビュー表示: {previewRows.length} / {currentPreview.rowCount} 行（最大20行）。一括反映: {applyLimit} 行まで。</p>
           {currentPreview.warnings.length > 0 ? (
             <ul>{currentPreview.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>
           ) : null}
