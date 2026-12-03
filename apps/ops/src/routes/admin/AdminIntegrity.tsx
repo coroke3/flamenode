@@ -231,14 +231,16 @@ function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
 
 
 /** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
-export function AdminIntegrityView({ data, shouldRun, onRefresh, retained = false }: {
+export function AdminIntegrityView({ data, shouldRun, onRefresh, retained = false, refreshing = false }: {
   data: OpsDataState<DiagnosticReceipt<AdminIntegrityResponse>>;
   shouldRun: boolean;
   onRefresh: () => void;
   retained?: boolean;
+  refreshing?: boolean;
 }): React.ReactElement {
   return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
-    {retained && data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) ? <DiagnosticRefreshNotice /> : null}
+    {(retained || refreshing) && data.status === "ok" && !isInvalidDiagnosticReceipt(data.data)
+      ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
 {data.status === "loading" ? <p role="status">読み込み中…</p>
             : data.status === "unavailable" || (data.status === "ok" && isInvalidDiagnosticReceipt(data.data)) ? (
               <div role="alert" className="fn-card" style={{ marginTop: 18, borderColor: "var(--accent-danger)" }}>
@@ -317,11 +319,11 @@ export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Rea
   // CURRENT rejects array-valued run parameters, including repeated "1".
   const run = params.getAll("run");
   const shouldRun = run.length === 1 && run[0] === "1";
-  const { data, retained } = useDiagnosticResult(
+  const { data, retained, refreshing } = useDiagnosticResult(
     (signal) => getAdminIntegrity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-integrity:run" : "admin-integrity:idle",
     refreshKey,
   );
   return <AdminIntegrityView data={data} shouldRun={shouldRun}
-    retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }

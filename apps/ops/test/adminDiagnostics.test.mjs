@@ -12,7 +12,7 @@ import { AdminHealth, AdminHealthView, AdminHealthCandidate } from "../.test-dis
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
 import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
-import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
+import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult, isRefreshingDiagnosticResult } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
@@ -102,6 +102,24 @@ test("MIG-0736 freshness identifies only retained receipts from the active read 
       { key: "active", receipt: { status: "unavailable" } }, { key: "active", receipt: { status: "forbidden" } }]) {
       assert.equal(isRetainedDiagnosticResult(state, attempt, "active"),
         state.status === "ok" && attempt !== null && attempt.key === "active" && attempt.receipt.status === "unavailable");
+    }
+  }
+});
+
+test("MIG-0736 active same-key refresh explicitly labels previous diagnostic verdicts", () => {
+  for (const status of ["loading", "ok", "anonymous", "forbidden", "notFound", "unavailable", "unsupported"]) {
+    for (const key of ["active", "other"]) {
+      for (const previousKey of ["active", "other"]) {
+        for (const refreshKey of [0, 1, 2, 3]) {
+          for (const completedKey of [0, 1, 2, 3]) {
+            const data = { status };
+            const attempt = { key: previousKey, refreshKey: completedKey, receipt: { status: "ok" } };
+            assert.equal(isRefreshingDiagnosticResult(data, attempt, key, refreshKey),
+              status === "ok" && key === previousKey && refreshKey !== completedKey);
+            assert.equal(isRefreshingDiagnosticResult(data, null, key, refreshKey), false);
+          }
+        }
+      }
     }
   }
 });
@@ -1108,7 +1126,10 @@ test("MIG-0736 integrity explicit run and refresh discard obsolete receipts", as
       assert.equal(target.querySelector('[role="alert"]'), null);
 
       // A malformed 200 replaces the same-key pre-run receipt, unlike a transient 503.
-      await finish(await refresh(), 503, {});
+      const refreshing = await refresh();
+      assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新の判定ではありません/);
+      await finish(refreshing, 503, {});
+      assert.equal(target.querySelector('[role="status"][aria-busy="true"]'), null);
       assertMessage("status", "診断は実行されませんでした。");
       assertMessage("alert", "最新状態を取得できませんでした。前回取得した結果を表示しています。再チェックしてください。");
       await finish(await refresh(), 200, { ran: true, results: [{ id: "private-integrity-marker" }] });
@@ -1598,8 +1619,13 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
       await finish(obsolete, 200, { snapshot: snapshot("obsolete-incomplete"), error: null });
       assertNoSnapshot("監視情報の取得に失敗しました。", "private-worker-4", "obsolete-incomplete");
       await show(await refresh(), "recovered-worker");
+      // While the new GET is pending the retained snapshot is not a fresh verdict.
+      const pendingRefresh = await refresh();
+      assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新の判定ではありません/);
+      assert.ok(target.textContent.includes("recovered-worker"));
       // A transient failure retains the last successful same-key snapshot.
-      await finish(await refresh(), 503, {});
+      await finish(pendingRefresh, 503, {});
+      assert.equal(target.querySelector('[role="status"][aria-busy="true"]'), null);
       assert.ok(target.textContent.includes("recovered-worker"));
       assert.match(target.textContent, /前回取得した結果を表示しています/);
       assert.equal(target.querySelectorAll("table").length, 3);
@@ -1623,6 +1649,14 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
         await show(await refresh(), "valid-worker-" + i);
         assert.doesNotMatch(target.textContent, /前回取得した結果を表示しています/);
       }
+      // An admitted empty snapshot is also retained and must be labeled.
+      await finish(await refresh(), 200, { snapshot: null, error: null });
+      assert.match(target.textContent, /監視スナップショットがありません/);
+      const emptyRefresh = await refresh();
+      assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新の判定ではありません/);
+      await finish(emptyRefresh, 503, {});
+      assert.match(target.textContent, /前回取得した結果を表示しています/);
+      assert.equal(target.querySelector('[role="status"][aria-busy="true"]'), null);
       // Unmount aborts the outstanding request as well.
       const departing = await refresh();
       await React.act(async () => root.unmount());
@@ -1948,9 +1982,12 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
         assert.match(target.textContent, /前回取得した結果を表示しています/, path);
         // A newer manual refresh wins over an obsolete malformed response.
         const obsolete = await retry();
+        assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新の判定ではありません/);
         const current = await retry();
+        assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新状態を取得中/);
         assert.equal(obsolete.init.signal.aborted, true);
         await finish(current, response(200, healthy("fresh-after-race")));
+        assert.equal(target.querySelector('[role="status"][aria-busy="true"]'), null);
         await finish(obsolete, response(503, {}));
         confirmHealthy("fresh-after-race");
         assert.doesNotMatch(target.textContent, /前回取得した結果を表示しています/, path);

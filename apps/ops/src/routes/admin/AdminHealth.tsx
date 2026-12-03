@@ -11,13 +11,14 @@ import type { OpsDataState } from "../useApiResult.js";
 import { DiagnosticErrorNotice, DiagnosticRefreshNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, useDiagnosticResult, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
 
 export function AdminHealthView({
-  data, fullRun, initialFilter, onRefresh, retained = false,
+  data, fullRun, initialFilter, onRefresh, retained = false, refreshing = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminHealthResponse>>;
   fullRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
   retained?: boolean;
+  refreshing?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -42,7 +43,7 @@ export function AdminHealthView({
       {data.status === "loading" ? <p role="status">読み込み中…</p>
         : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) && data.data.error === null && hasCompleteHealthResults(data.data.results, fullRun) ? (
           <>
-            {retained ? <DiagnosticRefreshNotice /> : null}
+            {retained || refreshing ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
             <DiagnosticStatusResults kind="health" results={data.data.results}
               initialFilter={initialFilter} onRefresh={onRefresh} />
           </>
@@ -84,7 +85,7 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
   // Only the staged serial full-run path discards all previous results on
   // explicit refresh. Operational reads keep the existing same-key semantics.
   const stagedDeep = candidateDeep && fullRun;
-  const { data, retained } = useDiagnosticResult(
+  const { data, retained, refreshing } = useDiagnosticResult(
     (signal) => stagedDeep
       ? getAdminDeepHealthCandidate(fetchFn, signal)
       : getAdminHealth(fetchFn, fullRun, signal),
@@ -93,7 +94,7 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
     stagedDeep ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
-    retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }
 
 export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {

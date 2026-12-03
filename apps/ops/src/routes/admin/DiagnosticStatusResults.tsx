@@ -52,21 +52,39 @@ export function isRetainedDiagnosticResult<T>(
     attempt.receipt.status === "unavailable";
 }
 
+/** Same-key refresh retains data by design. Its previous verdict is not
+ * a fresh verdict until the requested generation actually settles. */
+export function isRefreshingDiagnosticResult<T>(
+  data: { status: "loading" } | OpsResult<T>,
+  attempt: { key: string; refreshKey: number; receipt: OpsResult<T> } | null,
+  key: string,
+  refreshKey: number,
+): boolean {
+  return data.status === "ok" && attempt !== null && attempt.key === key &&
+    attempt.refreshKey !== refreshKey;
+}
+
 export function useDiagnosticResult<T>(load: OpsLoader<T>, key: string, refreshKey = 0) {
-  const [attempt, setAttempt] = React.useState<{ key: string; receipt: OpsResult<T> } | null>(null);
+  const [attempt, setAttempt] = React.useState<{ key: string; refreshKey: number; receipt: OpsResult<T> } | null>(null);
   const data = useApiResult<T>(async signal => {
     let receipt: OpsResult<T>;
     try { receipt = await load(signal); }
     catch { receipt = { status: "unavailable" }; }
     // The shared hook owns cancellation, key isolation and retention.
     // Never let an obsolete completion change the freshness notice.
-    if (!signal.aborted) setAttempt({ key, receipt });
+    if (!signal.aborted) setAttempt({ key, refreshKey, receipt });
     return receipt;
   }, key, refreshKey);
-  return { data, retained: isRetainedDiagnosticResult(data, attempt, key) };
+  return { data, retained: isRetainedDiagnosticResult(data, attempt, key),
+    refreshing: isRefreshingDiagnosticResult(data, attempt, key, refreshKey) };
 }
 
-export function DiagnosticRefreshNotice(): React.ReactElement {
+export function DiagnosticRefreshNotice({ refreshing = false }: { refreshing?: boolean } = {}): React.ReactElement {
+  if (refreshing) return (
+    <p role="status" aria-busy="true" className="fn-muted" style={{ marginTop: 14 }}>
+      最新状態を取得中です。前回取得した結果を表示しています。最新の判定ではありません。
+    </p>
+  );
   return (
     <p role="alert" className="fn-muted" style={{ marginTop: 14 }}>
       最新状態を取得できませんでした。前回取得した結果を表示しています。再チェックしてください。

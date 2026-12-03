@@ -65,13 +65,14 @@ function hasCompleteSecurityResults(results: AdminSecurityResponse["results"]): 
 }
 
 export function AdminSecurityView({
-  data, shouldRun, initialFilter, onRefresh, retained = false,
+  data, shouldRun, initialFilter, onRefresh, retained = false, refreshing = false,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminSecurityResponse>>;
   shouldRun: boolean;
   initialFilter: DiagnosticFilter;
   onRefresh: () => void;
   retained?: boolean;
+  refreshing?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -90,7 +91,7 @@ export function AdminSecurityView({
       ) : data.status === "loading" ? <p role="status">読み込み中…</p>
         : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) && data.data.error === null && data.data.ran && hasCompleteSecurityResults(data.data.results) ? (
           <>
-            {retained ? <DiagnosticRefreshNotice /> : null}
+            {retained || refreshing ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
             <DiagnosticStatusResults kind="security" results={data.data.results}
               initialFilter={initialFilter} onRefresh={onRefresh} />
           </>
@@ -120,11 +121,11 @@ export function AdminSecurity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Reac
   const status = params.getAll("status");
   const shouldRun = run.length === 1 && run[0] === "1";
   const initialFilter = normalizeDiagnosticFilter(status.length === 1 ? status[0] : null);
-  const { data, retained } = useDiagnosticResult(
+  const { data, retained, refreshing } = useDiagnosticResult(
     (signal) => getAdminSecurity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-security:run" : "admin-security:idle",
     refreshKey,
   );
   return <AdminSecurityView data={data} shouldRun={shouldRun} initialFilter={initialFilter}
-    retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }

@@ -142,10 +142,11 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   return snapshot.overallLevel === (critical ? "critical" : warning ? "warn" : "ok");
 }
 
-export function AdminWorkersView({ data, onRefresh, retained = false }: {
+export function AdminWorkersView({ data, onRefresh, retained = false, refreshing = false }: {
   data: OpsDataState<DiagnosticReceipt<AdminWorkersResponse>>;
   onRefresh: () => void;
   retained?: boolean;
+  refreshing?: boolean;
 }): React.ReactElement {
   const receipt = data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) ? data.data : null;
   const receivedSnapshot = receipt?.error === null ? receipt.snapshot : null;
@@ -171,7 +172,8 @@ export function AdminWorkersView({ data, onRefresh, retained = false }: {
                 : "監視情報の取得に失敗しました。"}
             </div>
           : null}
-      {snapshot && retained ? <DiagnosticRefreshNotice /> : null}
+      {receipt?.error === null && (snapshot || receivedSnapshot === null) && (retained || refreshing)
+        ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
       {snapshot ? <MonitoringContent snapshot={snapshot} /> : null}
     </div>
   );
@@ -179,8 +181,8 @@ export function AdminWorkersView({ data, onRefresh, retained = false }: {
 
 export function AdminWorkers({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const { data, retained } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", refreshKey);
-  return <AdminWorkersView data={data} retained={retained} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+  const { data, retained, refreshing } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", refreshKey);
+  return <AdminWorkersView data={data} retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
 }
 
 function queueWakeKindLabel(kind: string): string {
