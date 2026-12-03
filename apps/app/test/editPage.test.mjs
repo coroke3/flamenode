@@ -62,6 +62,16 @@ const href = (container, label) => [...container.querySelectorAll("a")]
   .find((a) => a.textContent.trim() === label)?.getAttribute("href");
 const overview = (container) => container.querySelector(".vedit-overview-panel");
 const adminMenu = (container) => container.querySelector('nav[aria-label="作品管理メニュー"]');
+// The CURRENT-compatible AuthUnavailable view deliberately has a public error header.
+// Assert the error heading separately and reject only the private edit shell/controls.
+// Compare scalar values so a failing assertion does not inspect a React-owned DOM node.
+function assertUnavailableEditShell(container) {
+  assert.equal(container.querySelector("header .fn-eyebrow")?.textContent, "error");
+  assert.equal(container.querySelector("h1")?.textContent, "画面の表示中に問題が発生しました");
+  assert.equal(container.querySelector(".fn-page--video-edit, header .fn-page-meta, form, #video-collab-perms, .vedit-overview-panel") === null,
+    true, "unavailable edit receipt must not render private editor content");
+}
+
 const editApi = (pageAccess, over = {}) => createVideoEditApi(async (path) =>
   json(isOptions(path) ? options() : editPage({ access: pageAccess, ...over })));
 
@@ -951,8 +961,7 @@ test("MIG-0717 U01b: missing attached form options suppress the private edit she
   const { container, render } = await mountEdit(t, make(false));
   assert.match(container.textContent, /画面の表示中に問題が発生しました/);
   assert.doesNotMatch(container.textContent, /既存作品/);
-  assert.equal(container.querySelector("header, form, #video-collab-perms"), null);
-  assert.equal(overview(container), null);
+  assertUnavailableEditShell(container);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
   calls.length = 0;
   await render({ api: make(true) });
@@ -1020,8 +1029,7 @@ test("MIG-0717 U01b: impossible option count hides the private shell before furt
   const { container, render } = await mountEdit(t, make(false));
   assert.match(container.textContent, /画面の表示中に問題が発生しました/);
   assert.doesNotMatch(container.textContent, /既存作品/);
-  assert.equal(container.querySelector("header, form, #video-collab-perms"), null);
-  assert.equal(overview(container), null);
+  assertUnavailableEditShell(container);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
   calls.length = 0;
   await render({ api: make(true) });
@@ -1187,8 +1195,7 @@ test("MIG-0717 U01b: observed attached-title drift suppresses private shell and 
   const {container,render}=await mountEdit(t,make(false));
   assert.match(container.textContent,/画面の表示中に問題が発生しました/);
   assert.doesNotMatch(container.textContent,/既存作品|FOREIGN_TITLE|前のタイトル/);
-  assert.equal(container.querySelector("header,form,#video-collab-perms"),null);
-  assert.equal(overview(container),null);
+  assertUnavailableEditShell(container);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0]);
   calls.length=0;
   await render({api:make(true)});
@@ -1398,8 +1405,7 @@ test("MIG-0717 U01b: a foreign question suppresses the edit shell and a coherent
   const {container,render}=await mountEdit(t,make(false));
   assert.match(container.textContent,/画面の表示中に問題が発生しました/);
   assert.doesNotMatch(container.textContent,/既存作品|PRIVATE_QUESTION/);
-  assert.equal(container.querySelector("header,form,#video-collab-perms"),null);
-  assert.equal(overview(container),null);
+  assertUnavailableEditShell(container);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0]);
   calls.length=0;
   await render({api:make(true)});
@@ -1504,8 +1510,7 @@ test("MIG-0717 U01b: malformed creator pickers suppress private shell and fresh 
   const unavailable=()=>{
     assert.match(container.textContent,/画面の表示中に問題が発生しました/);
     assert.doesNotMatch(container.textContent,/PRIVATE_EDIT_TITLE/);
-    assert.equal(container.querySelector("header,form,#video-collab-perms"),null);
-    assert.equal(overview(container),null);
+    assertUnavailableEditShell(container);
     assert.deepEqual(requests.filter(isOptions).map(offsetOf),[0]);
   };
   unavailable();
