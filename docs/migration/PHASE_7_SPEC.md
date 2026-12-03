@@ -1076,13 +1076,19 @@ file-progress は実確認した最新 main SHA を `MIGRATION_FILE_BASE_SHA` �
 
 #### STOP
 
-CURRENT `src/lib/video/unslottedEventQuery.ts` は duplicate event_q を空へし、99 ASCII＋emoji の境界を壊さず clip する。既存 API の `.trim().slice(0,100)` / first-value query と parity reference loader は旧式である。U01a は単一 raw query を encode し server-returned eventQuery をそのまま表示し、UI で修復して差を隠さない。duplicate URL parse と実 navigation は U01b、API 差異は別 owner/正式 scope へ戻し、全 route parity 前の STOP として残す。API contract、authority、owner衝突、欠けた CURRENT 参照、diff cap に問題が出た場合も Leadへ戻す。
+CURRENT `src/lib/video/unslottedEventQuery.ts` は duplicate event_q を空へし、99 ASCII＋emoji の境界を壊さず clip する。既存 API の `.trim().slice(0,100)` / first-value query と parity reference loader は旧式である。U01a PersonalApi now preserves every raw repeated `event_q` value; U01b adds receipt-bound paging and the CURRENT 120-option prefix. The trusted host must still pass `URLSearchParams.getAll("event_q")`, normalize ambiguous URLs exactly like CURRENT, and keep query/input/history synchronized across Back/Forward. Actual navigation/browser acceptance and any remaining API normalization drift stay STOP until verified.API contract、authority、owner衝突、欠けた CURRENT 参照、diff cap に問題が出た場合も Leadへ戻す。
 
-実CURRENTのmissing-slot GETを390/1440で観測すると、root404はpersonal/auth shell・header・CostGuardを外れた `app/not-found.tsx` / EmptyStateだった（source52d0、10入力はU01a Sと同一、own checkpointにhash）。現PersonalRoutesの子へ404パネルを置くだけでは同じroute compositionにならない。U01bではouter route/layoutと実404表示を正式に所有・設計してから受入する。AuthUnavailableで代用せず、未測定の再取得失敗方針やCURRENT120候補上限・non-forward continuationを暗黙に解決済みとしない。
+実CURRENTのmissing-slot GETを390/1440で観測すると、root404はpersonal/auth shell・header・CostGuardを外れた `app/not-found.tsx` / EmptyStateだった（source52d0、10入力はU01a Sと同一、own checkpointにhash）。現PersonalRoutesの子へ404パネルを置くだけでは同じroute compositionにならない。U01bではouter route/layoutと実404表示を正式に所有・設計してから受入する。AuthUnavailableで代用せず、未測定の再取得失敗方針やclient-side CURRENT 120-option cap and non-forward cursor rejection are now implemented in the Draft read client; browser-visible prefix/history parity and mutable-source consistency are still unverified.
+
+#### U01b receipt-bound continuation follow-up (2026-12-03)
+
+The existing Draft #912 now contains an additive receipt-bound option-page producer/consumer: ready DTOs carry `optionsSnapshotAt` / `readScope`; slotted and unslotted readers freeze the eligibility-time bind and reject a changed scope; the PersonalApi follows pages sequentially, fails closed on duplicate IDs or invalid cursors, and publishes only the CURRENT 120-option prefix. Unslotted reads use `event_scope=current-prefix` and retain raw repeated `event_q` values at the initial boundary.
+
+This is a bounded read-path implementation, not route activation or full U01b acceptance. The receipt is a continuity fingerprint, not an authorization capability or an atomic DB snapshot. Mutable event/question/answer row consistency, trusted host/current-cycle authority (#703), URL/history and browser behavior, outer-404 composition, canonical write adapters, Workerd/provider S2 CPU and independent/Lead gates remain open. Keep MIG-0716 NEEDS_REFINEMENT and the route unregistered until those gates pass.
 
 #### Rollback
 
-未登録 client/presenter/派生CSSと2登録行ずつを戻すだけで U01a を除去できる。CURRENT/routes/backend/storage/本番dataは変更しない。実 route/write adapter の rollback は後続正式 scope で追加する。Phase7共通の本番切替 gate は別途維持する。
+未登録 client/presenter/派生CSSと2登録行ずつに加え、receipt DTO/helper/producer/consumer と既存テストの変更を戻せば、この follow-up を除去できる。CURRENT routes/backend/storage/本番dataは変更しない。Phase7共通の本番切替 gate は別途維持する。
 
 ### MIG-0717: `/dashboard/edit/:id` の画面（SA-089、MIG-0703 U02 の前半）
 - **Model:** lead
