@@ -771,7 +771,7 @@ test("MIG-0731 U04: CURRENT legacy editable permission scope keys expand, never 
   assert.deepEqual([...fieldsSetFromCsv("unknown-key")], []);
 });
 
-test("MIG-0731 U04: privileged permission save response is schema-validated and serialized", () => {
+test("MIG-0731 U04: permission save receipts require the complete success DTO", () => {
   const valid = {
     ok: true, message: "saved",
     settings: { default_editable_fields: "title", upcoming_editable_fields: null },
@@ -780,7 +780,15 @@ test("MIG-0731 U04: privileged permission save response is schema-validated and 
   assert.equal(isValidPermissionSaveResponse({ ...valid, message: { html: "<script>" } }), false);
   assert.equal(isValidPermissionSaveResponse({ ...valid,
     settings: { default_editable_fields: ["title"], upcoming_editable_fields: null } }), false);
+  assert.equal(isValidPermissionSaveResponse({ ok: true, message: "saved" }), false,
+    "a success receipt without settings is incomplete");
+  assert.equal(isValidPermissionSaveResponse({ ok: true, settings: valid.settings }), false,
+    "a success receipt without message is incomplete");
   assert.equal(isValidPermissionSaveResponse({ ok: true, settings: {} }), false);
+  assert.equal(isValidPermissionSaveResponse({ ok: false, message: "conflict" }), true,
+    "known application errors retain their message");
+  assert.equal(isValidPermissionSaveResponse({ ok: false }), false);
+  assert.equal(isValidPermissionSaveResponse({ ok: false, message: "conflict", settings: valid.settings }), false);
   assert.equal(isValidPermissionSaveResponse({ ok: "true" }), false);
   const lock = { current: false };
   assert.equal(acquirePermissionSaveLock(lock), true);
@@ -1742,46 +1750,53 @@ test("MIG-0731 U02b: uncertain user mutation receipt is sticky and cannot be res
   }
 });
 
-test("MIG-0731 U04: uncertain permission save remains locked until page reload", async () => {
-  const dom = new JSDOM('<!doctype html><div id="root"></div>', {
-    url: "https://flamenode.invalid/admin/users?view=permissions",
-  });
-  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
-  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  let calls = 0, saved = 0;
-  const fakeFetch = async () => { calls++; return response(200, { ok: true, settings: { default_editable_fields: 7, upcoming_editable_fields: "chapters" } }); };
-  for (const name of names) Object.defineProperty(globalThis, name, {
-    configurable: true, writable: true,
-    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
-  });
-  const target = dom.window.document.getElementById("root");
-  const root = createRoot(target);
-  try {
-    await React.act(async () => root.render(React.createElement(GlobalEditableFieldsPanel, {
-      settings: { default_editable_fields: "title", upcoming_editable_fields: "chapters" },
-      onSaved() { saved++; }, onAccessRevoked() { assert.fail("503 is not an auth denial"); },
-    })));
-    const form = target.querySelector("form");
-    const submit = () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
-    await React.act(async () => submit());
-    assert.equal(calls, 1);
-    assert.equal(saved, 0);
-    assert.match(target.querySelector('[role="alert"]').textContent, /結果を確認できません/);
-    assert.equal(form.querySelector('button[type="submit"]').disabled, true);
-    assert.equal(form.querySelectorAll("fieldset:disabled").length, 6);
-    await React.act(async () => submit());
-    assert.equal(calls, 1, "uncertain permission write is not automatically retried");
-  } finally {
-    await React.act(async () => root.unmount());
-    dom.window.close();
-    for (const name of names) {
-      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
-      else delete globalThis[name];
+test("MIG-0731 U04: incomplete or invalid permission success receipts remain locked until page reload", async () => {
+  const receipts = [
+    { ok: true, message: "保存しました" },
+    { ok: true, settings: { default_editable_fields: "title", upcoming_editable_fields: "chapters" } },
+    { ok: true, message: "保存しました", settings: { default_editable_fields: 7, upcoming_editable_fields: "chapters" } },
+  ];
+  for (const receiptBody of receipts) {
+    const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+      url: "https://flamenode.invalid/admin/users?view=permissions",
+    });
+    const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+    const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+    let calls = 0, saved = 0;
+    const fakeFetch = async () => { calls++; return response(200, receiptBody); };
+    for (const name of names) Object.defineProperty(globalThis, name, {
+      configurable: true, writable: true,
+      value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+    });
+    const target = dom.window.document.getElementById("root");
+    const root = createRoot(target);
+    try {
+      await React.act(async () => root.render(React.createElement(GlobalEditableFieldsPanel, {
+        settings: { default_editable_fields: "title", upcoming_editable_fields: "chapters" },
+        onSaved() { saved++; },
+        onAccessRevoked() { assert.fail("a malformed success receipt is not an auth denial"); },
+      })));
+      const form = target.querySelector("form");
+      const submit = () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      await React.act(async () => submit());
+      assert.equal(calls, 1);
+      assert.equal(saved, 0);
+      assert.doesNotMatch(target.textContent, /保存しました|saved/);
+      assert.match(target.querySelector('[role="alert"]').textContent, /結果を確認できません/);
+      assert.equal(form.querySelector('button[type="submit"]').disabled, true);
+      assert.equal(form.querySelectorAll("fieldset:disabled").length, 6);
+      await React.act(async () => submit());
+      assert.equal(calls, 1, "an incomplete success receipt must not be retried");
+    } finally {
+      await React.act(async () => root.unmount());
+      dom.window.close();
+      for (const name of names) {
+        if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+        else delete globalThis[name];
+      }
     }
   }
 });
-
-
 test("MIG-0731 U04: incomplete permission success DTOs are unverified and cannot be retried", async () => {
   const malformed = [
     { name: "missing settings", body: { ok: true, message: "保存しました" } },

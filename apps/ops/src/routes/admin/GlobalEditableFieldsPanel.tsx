@@ -28,21 +28,19 @@ export function permissionsPayload(defaultFields: Set<Field>, upcomingFields: Se
     upcoming_editable_fields: values(upcomingFields),
   };
 }
-type SaveResponse = {
-  ok: boolean;
-  message: string;
-  settings?: AdminPermissionSettings;
-};
+type SaveResponse =
+  | { ok: true; message: string; settings: AdminPermissionSettings }
+  | { ok: false; message: string };
 /** A successful SA-049 receipt must contain the complete Hono success DTO. */
 export function isValidPermissionSaveResponse(value: unknown): value is SaveResponse {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (typeof row.ok !== "boolean" || typeof row.message !== "string") return false;
+  if (row.ok === false) return typeof row.message === "string" && row.settings === undefined;
   // Both no-op and committed Hono successes return message + normalized settings.
   // A malformed HTTP 200 may follow a committed write: callers must latch unverified.
-  return row.ok
-    ? AdminPermissionSettingsSchema.safeParse(row.settings).success
-    : row.settings === undefined;
+  return row.ok === true &&
+    typeof row.message === "string" &&
+    AdminPermissionSettingsSchema.safeParse(row.settings).success;
 }
 /** The shared write transport does not classify 403. Preserve the forbidden signal here. */
 export function createEditableFieldsMutations(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
@@ -118,12 +116,10 @@ export function GlobalEditableFieldsPanel({
         setError(result.data.message || "保存できませんでした。");
         return;
       }
-      if (result.data.settings) {
-        skipSync.current = true;
-        setDefaultFields(fieldsSetFromCsv(result.data.settings.default_editable_fields));
-        setUpcomingFields(fieldsSetFromCsv(result.data.settings.upcoming_editable_fields));
-      }
-      setMessage(result.data.message || "一般作品権限を保存しました。");
+      skipSync.current = true;
+      setDefaultFields(fieldsSetFromCsv(result.data.settings.default_editable_fields));
+      setUpcomingFields(fieldsSetFromCsv(result.data.settings.upcoming_editable_fields));
+      setMessage(result.data.message);
       onSaved?.();
     } catch {
       unverifiedRef.current = true;
