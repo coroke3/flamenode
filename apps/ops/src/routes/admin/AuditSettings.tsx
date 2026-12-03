@@ -20,9 +20,17 @@ export function validAuditSettings(value:Settings):boolean {
   return FIELDS.every(({key,min,max})=>Number.isSafeInteger(value[key])&&value[key]>=min&&value[key]<=max);
 }
 export function AuditSettings({fetchFn=fetch,readOnly=true}:{fetchFn?:OpsFetch;readOnly?:boolean}):React.ReactElement {
+  // The shared read hook keys by string, not loader identity. Rotate the
+  // generation before committing a different provider, including A-B-A.
+  const [readScope,setReadScope]=React.useState(()=>({fetchFn,generation:0}));
+  let generation=readScope.generation;
+  if(readScope.fetchFn!==fetchFn){
+    generation+=1;
+    setReadScope({fetchFn,generation});
+  }
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
   const [refreshKey,setRefreshKey]=React.useState(0);
-  const state=useApiResult(signal=>api.settings(signal),"audit-settings",refreshKey);
+  const state=useApiResult(signal=>api.settings(signal),"audit-settings:"+generation,refreshKey);
   return <AuditSettingsContent state={state} api={api} refresh={()=>setRefreshKey(v=>v+1)} readOnly={readOnly}/>;
 }
 export function AuditSettingsContent({state,api,refresh,readOnly=true}:{

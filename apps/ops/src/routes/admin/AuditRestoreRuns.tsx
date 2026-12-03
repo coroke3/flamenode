@@ -14,8 +14,16 @@ const format = (at:number):string=>{
   }).format(date);
 };
 export function AuditRestoreRuns({fetchFn=fetch}:{fetchFn?:OpsFetch}):React.ReactElement {
+  // The shared read hook keys by string, not loader identity. Rotate the
+  // generation before committing a different provider, including A-B-A.
+  const [readScope,setReadScope]=React.useState(()=>({fetchFn,generation:0}));
+  let generation=readScope.generation;
+  if(readScope.fetchFn!==fetchFn){
+    generation+=1;
+    setReadScope({fetchFn,generation});
+  }
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
-  const state=useApiResult(signal=>api.runs(signal),"audit-restore-runs");
+  const state=useApiResult(signal=>api.runs(signal),"audit-restore-runs:"+generation);
   return <AuditRestoreRunsContent state={state}/>;
 }
 export function AuditRestoreRunsContent({state}:{

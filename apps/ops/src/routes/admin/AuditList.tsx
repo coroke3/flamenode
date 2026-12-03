@@ -40,10 +40,18 @@ export function AuditList({
   const { search: routerSearch } = useLocation();
   const search = explicitSearch ?? routerSearch;
   const query = React.useMemo(() => parseAuditListQuery(search), [search]);
+  // The shared read hook keys by string, not loader identity. Rotate the
+  // generation before committing a different provider, including A-B-A.
+  const [readScope,setReadScope]=React.useState(()=>({fetchFn,generation:0}));
+  let generation=readScope.generation;
+  if(readScope.fetchFn!==fetchFn){
+    generation+=1;
+    setReadScope({fetchFn,generation});
+  }
   const api = React.useMemo(() => createAdminAuditApi(fetchFn), [fetchFn]);
   const data = useApiResult(
     (signal) => api.list(query, signal),
-    JSON.stringify(query),
+    JSON.stringify([generation,query]),
   );
   return <AuditListContent query={query} state={data} api={api} />;
 }

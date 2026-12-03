@@ -79,8 +79,16 @@ type AuditPayloadReceipt = {
   result:Exclude<AuditPayloadState,{status:"loading"}>;
 };
 export function AuditDetail({id,fetchFn=fetch,allowRestore=false}:{id:string;fetchFn?:OpsFetch;allowRestore?:boolean}):React.ReactElement {
+  // The shared read hook keys by string, not loader identity. Rotate the
+  // generation before committing a different provider, including A-B-A.
+  const [readScope,setReadScope]=React.useState(()=>({fetchFn,generation:0}));
+  let generation=readScope.generation;
+  if(readScope.fetchFn!==fetchFn){
+    generation+=1;
+    setReadScope({fetchFn,generation});
+  }
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
-  const state=useApiResult((signal)=>api.detail(id,signal),id);
+  const state=useApiResult((signal)=>api.detail(id,signal),JSON.stringify([generation,id]));
   return <AuditDetailContent id={id} state={state} api={api} allowRestore={allowRestore}/>;
 }
 export function AuditDetailContent({id,state,api,allowRestore=false}:{

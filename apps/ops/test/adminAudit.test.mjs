@@ -1,11 +1,11 @@
 import test from "node:test";
 import { auditTargetLinks, AuditTargetLink } from "../.test-dist/apps/ops/src/routes/admin/AuditTargetLink.js";
 import { parseAuditChanges, AuditDiffGrid } from "../.test-dist/apps/ops/src/routes/admin/AuditDiffGrid.js";
-import { AuditDetailContent, AuditDiffDetail, formatAuditJson } from "../.test-dist/apps/ops/src/routes/admin/AuditDetail.js";
+import { AuditDetail, AuditDetailContent, AuditDiffDetail, formatAuditJson } from "../.test-dist/apps/ops/src/routes/admin/AuditDetail.js";
 import { AuditRestoreForm } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreForm.js";
-import { AuditRestoreRunsContent } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreRuns.js";
+import { AuditRestoreRuns, AuditRestoreRunsContent } from "../.test-dist/apps/ops/src/routes/admin/AuditRestoreRuns.js";
 import { formatUnix } from "../.test-dist/apps/ops/src/routes/admin/adminFormat.js";
-import { AuditSettingsContent, AuditSettingsForm, retentionShortened, validAuditSettings } from "../.test-dist/apps/ops/src/routes/admin/AuditSettings.js";
+import { AuditSettings, AuditSettingsContent, AuditSettingsForm, retentionShortened, validAuditSettings } from "../.test-dist/apps/ops/src/routes/admin/AuditSettings.js";
 
 import assert from "node:assert/strict";
 import * as React from "react";
@@ -14,7 +14,7 @@ import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
 import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk } from "../.test-dist/apps/ops/src/api/adminAudit.js";
-import { AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
+import { AuditList, AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
 import { MemoryRouter, Routes, Route, useNavigate, matchRoutes } from "react-router-dom";
@@ -2041,6 +2041,80 @@ test("MIG-0733 U04: actual OpsRoutes gate all four audit views before fetching a
   }
 });
 
+
+test("MIG-0733 U04: provider rotation retires all four protected audit reads before the new receipt", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  const markers=["PRIVATE_OLD_AUDIT","PRIVATE_RETIRED_AUDIT","CURRENT_FRESH_AUDIT"];
+  const days=[311,312,313];
+  const scenarios=[
+    {name:"list",Component:AuditList,props:{search:"?view=table"},path:"/api/admin-read/audit?limit=50",
+      body:i=>({...sample,rows:[row({actor_snapshot_json:JSON.stringify({discord_name:markers[i],x_name:null,x_user_id:null})})]}),
+      marker:i=>markers[i]},
+    {name:"detail",Component:AuditDetail,props:{id:"aud-1"},path:"/api/admin-read/audit/aud-1",
+      body:i=>({...detailFixture,row:{...detailFixture.row,reason:markers[i],payload_size_bytes:0},payload:{before:null,after:null,inverse:null}}),
+      marker:i=>markers[i]},
+    {name:"runs",Component:AuditRestoreRuns,props:{},path:"/api/admin-read/audit/restore",
+      body:i=>({runs:[{id:"run1",audit_log_id:"aud-1",status:"success",executed_at:1735776000,executed_by_user_id:"admin",
+        reason:markers[i],error_message:null,log:null}]}),marker:i=>markers[i]},
+    {name:"settings",Component:AuditSettings,props:{readOnly:true},path:"/api/admin-read/audit-settings",
+      body:i=>({settings:{...settingsFixture,normal_retention_days:days[i]}}),marker:i=>days[i]+" 日"},
+  ];
+  let root,target;
+  try {
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    for(const scenario of scenarios){
+      const {name,Component,props,path,body,marker}=scenario;
+      const pending=[],frames=[];
+      const provider=label=>(url,init)=>new Promise(resolve=>pending.push({label,url,init,resolve}));
+      const a=provider("A"),b=provider("B");
+      target=document.createElement("div");document.body.append(target);root=createRoot(target);
+      const show=fetchFn=>React.act(async()=>root.render(React.createElement(MemoryRouter,null,
+        React.createElement(React.Profiler,{id:name,onRender:()=>frames.push(target.textContent)},
+          React.createElement(Component,{...props,fetchFn})))));
+      const json=(status,value)=>new Response(JSON.stringify(value),{status});
+      const hidden=(from,...indexes)=>{
+        for(const frame of frames.slice(from))for(const i of indexes)assert.ok(!frame.includes(marker(i)),name+" retired commit "+i);
+      };
+      await show(a);
+      assert.equal(pending.length,1,name);
+      await React.act(async()=>pending[0].resolve(json(200,body(0))));
+      assert.ok(target.textContent.includes(marker(0)),name+" admitted first read");
+      let start=frames.length;
+      await show(b);
+      assert.equal(pending.length,2,name+" provider-only change starts GET");
+      assert.equal(pending[0].init.signal.aborted,true);
+      hidden(start,0);
+      assert.match(target.textContent,/読み込み中/);
+      start=frames.length;
+      await show(a);
+      assert.equal(pending.length,3,name+" A-B-A needs a fresh GET");
+      assert.equal(pending[1].init.signal.aborted,true);
+      await React.act(async()=>pending[1].resolve(json(200,body(1))));
+      hidden(start,0,1);
+      assert.match(target.textContent,/読み込み中/);
+      await React.act(async()=>pending[2].resolve(json(200,body(2))));
+      assert.ok(target.textContent.includes(marker(2)),name+" fresh receipt");
+      hidden(start,0,1);
+      start=frames.length;
+      await show(b);
+      assert.equal(pending.length,4);
+      await React.act(async()=>pending[3].resolve(json(403,{})));
+      hidden(start,0,1,2);
+      assert.match(target.textContent,/権限/);
+      assert.ok(pending.every(call=>call.url===path&&call.init.method==="GET"&&call.init.cache==="no-store"&&call.init.credentials==="same-origin"),name);
+      assert.deepEqual(pending.map(call=>call.label),["A","B","A","B"],name);
+      await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
+    }
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
 
 test("MIG-0733 U04: repeated restore form submits do not duplicate an in-flight request", async () => {
   const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
