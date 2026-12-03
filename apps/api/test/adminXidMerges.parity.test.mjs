@@ -368,12 +368,12 @@ if (runUnderRootTsx(import.meta.url)) {
   }
 
   test("MIG-0689: mounted X ID merge uses shared feature admission without skipping denial or fallback", async () => {
-    for (const [mode, failJoined, status, reason, reads] of [
-      ["missing", false, 503, "maintenance_mode", 2],
-      ["disabled", false, 503, "cost_guard_blocked", 2],
-      ["disabled", true, 503, "cost_guard_blocked", 3],
-      ["normal", false, 404, null, 3],
-      ["normal", true, 404, null, 4],
+    for (const [mode, failJoined, status, reason, sqliteReads, attemptedReads] of [
+      ["missing", false, 503, "maintenance_mode", 2, 2],
+      ["disabled", false, 503, "cost_guard_blocked", 2, 2],
+      ["disabled", true, 503, "cost_guard_blocked", 3, 4],
+      ["normal", false, 404, null, 3, 3],
+      ["normal", true, 404, null, 4, 5],
     ]) {
       const side = createSide();
       try {
@@ -420,8 +420,12 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(response.headers.get("cache-control"), "private, no-store", label);
         if (reason !== null) assert.equal(response.body.reason, reason, label);
         else assert.equal(response.body.ok, false, label);
-        assert.equal(side.d1.stats.reads - start, reads, label);
+        const executedReads = side.d1.stats.reads - start;
+        assert.equal(executedReads, sqliteReads, label + " SQLite reads");
         assert.equal(failedJoinedAttempts, failJoined ? 1 : 0, label);
+        // The injected rejection bypasses execSync's counters. Count that
+        // attempted provider read separately; a fallback is not an S3 pass.
+        assert.equal(executedReads + failedJoinedAttempts, attemptedReads, label + " attempted D1 reads");
         assert.deepEqual(state(), before, label);
       } finally {
         side.sqlite.close();
