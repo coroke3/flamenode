@@ -109,6 +109,12 @@ export function detectDelimiter(text: string): DelimiterChar {
   let commas = 0;
   let inQuotes = false;
   let hasContent = false;
+  // Native searches skip long ordinary runs without allocating a substring.
+  // Before content, keep tabs and record boundaries as well as non-whitespace;
+  // after content, only quotes and separators can affect delimiter detection.
+  const leadingToken = /[^\s]|[\t\r\n]/g;
+  const syntaxToken = /["\t,\r\n]/g;
+  let ordinaryRun = 0;
 
   for (let i = 0; i < input.length; i += 1) {
     if (inQuotes) {
@@ -127,21 +133,38 @@ export function detectDelimiter(text: string): DelimiterChar {
 
     const ch = input[i];
     if (ch === '"') {
+      ordinaryRun = 0;
       inQuotes = true;
       hasContent = true;
       continue;
     }
     if (ch === "\r" || ch === "\n") {
       if (hasContent) break;
+      ordinaryRun = 0;
       tabs = 0;
       commas = 0;
       continue; // Skip leading empty/whitespace-only records.
     }
-    if (ch === "\t") tabs += 1;
-    else if (ch === ",") commas += 1;
-    // Once content has been found, trimming more code units cannot affect
-    // whether the first logical record has ended.
+    if (ch === "\t" || ch === ",") {
+      if (ch === "\t") tabs += 1;
+      else {
+        commas += 1;
+        hasContent = true;
+      }
+      ordinaryRun = 0;
+      continue;
+    }
     if (!hasContent && ch.trim().length > 0) hasContent = true;
+    // Keep short fields on the existing character path, avoiding a RegExp
+    // match allocation for every cell in separator-heavy inputs.
+    if (++ordinaryRun === 16) {
+      const scanner = hasContent ? syntaxToken : leadingToken;
+      scanner.lastIndex = i + 1;
+      const match = scanner.exec(input);
+      if (!match) break;
+      i = match.index - 1;
+      ordinaryRun = 0;
+    }
   }
   return tabs > commas ? "\t" : ",";
 }

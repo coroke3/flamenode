@@ -4030,6 +4030,28 @@ test("U02 delimited parser preserves CURRENT CR/LF/CRLF logical records and quot
     ]) {
       assert.equal(detectDelimiter(input), current.detectDelimiter(input));
     }
+    // Native scanning is only used after a run of 16 ordinary code units.
+    // Whitespace-only prefixes must still count tabs and reset at CR/LF;
+    // after content, quoted syntax, separators and permissive EOF still
+    // match CURRENT, including an isolated surrogate.
+    for (const length of [15, 16, 17, 31, 32, 33, 4096]) {
+      for (const unit of [" ", "\u000B", "\u00A0", "\u2028", "\u2029", "\u3000", "\uFEFF", "\uD800", "a"]) {
+        const run = unit.repeat(length);
+        for (const input of [
+          run + "\t\r\nx,y",
+          run + "\t,\t\r\nx,y",
+          "a" + run + "\t,x",
+          run + ' "quoted\t,\r\n""tail"\t,\t',
+          run,
+        ]) assert.equal(detectDelimiter(input), current.detectDelimiter(input));
+      }
+    }
+    for (const input of [
+      "a".repeat(1_999_990) + "\t,x",
+      " ".repeat(1_999_990) + "\t\r\nx,y",
+      "\u3000".repeat(1_999_990) + "\t\r\nx,y",
+      "a,\t".repeat(200_000),
+    ]) assert.equal(detectDelimiter(input), current.detectDelimiter(input));
     for (const input of [
       "", "\uFEFF", '""', 'a""b', 'a"b"c', '"""', '"unterminated',
       delimiter + delimiter, '"a""b"' + delimiter + '""', '""\r\n""\r',
