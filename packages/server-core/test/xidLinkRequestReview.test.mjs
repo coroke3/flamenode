@@ -1943,7 +1943,7 @@ test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only valid
     requestedAuthUserId: "applicant", submittedXUserId: "mixed", allowNullSnapshot: false,
   }).toSQL();
   assert.deepEqual(query.params, compiled.params, "staged wire guard adds no bind");
-  assert.match(query.sql, /WITH page AS MATERIALIZED/i);
+  assert.match(query.sql, /WITH page AS MATERIALIZED\s*\(\s*select\b/i, "exactly one CTE wrapper before SELECT");
   assert.match(query.sql, /raw_size AS MATERIALIZED/i);
   assert.deepEqual(await execute([]), { kind: "empty" });
   assert.equal(reads, 1);
@@ -1997,15 +1997,20 @@ test("U05x-C2h staged slot candidate page is byte-bounded before D1 transport", 
         reservation_group_id:null, video_id:null, status:"reserved", updated_at:10, version:1, ...patch };
       insert.run(...columns.map(name => row[name]));
     };
-    let reads = 0, returned = [], lastParams;
+    let reads = 0, returned = [], lastParams, lastSql, readFailure;
     const statement = (text, params = []) => ({
       bind: (...values) => statement(text, values),
       async raw() {
-        reads++; lastParams = params;
-        const stmt = sqlite.prepare(text);
-        stmt.setReturnArrays(true);
-        returned = stmt.all(...params);
-        return returned;
+        reads++; lastParams = params; lastSql = text;
+        try {
+          const stmt = sqlite.prepare(text);
+          stmt.setReturnArrays(true);
+          returned = stmt.all(...params);
+          return returned;
+        } catch (error) {
+          readFailure = error;
+          throw error;
+        }
       },
     });
     const d1 = { prepare: text => statement(text), batch() { throw Error("read-only"); } };
@@ -2013,11 +2018,13 @@ test("U05x-C2h staged slot candidate page is byte-bounded before D1 transport", 
     const input = { requestedAuthUserId:"applicant", authority, maxRowsPerChunk:3,
       actorXValidationQueryCount:0, callerQueryCountBeforePage:0, preMutationAssertionCount:3 };
     const execute = async (allowNullSnapshot = false) => {
-      reads = 0;
+      reads = 0; returned = []; lastSql = undefined; readFailure = undefined;
       const result = await prepareXIdSlotBindCandidatePage(drizzle(d1), {
         ...input, authority: { ...authority, allowNullSnapshot },
       });
       assert.equal(reads, 1);
+      assert.match(lastSql, /WITH page AS MATERIALIZED\s*\(\s*select\b/i, "no nested CTE parentheses");
+      assert.equal(readFailure, undefined, "native SQLite must execute the generated page SQL");
       assert.ok(Buffer.byteLength(JSON.stringify(returned), "utf8") <= 58 * 1024);
       const reference = buildXIdSlotBindCandidateQuery(db, {
         requestedAuthUserId:"applicant", submittedXUserId:"mixed", allowNullSnapshot,

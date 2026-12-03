@@ -2562,8 +2562,11 @@ function buildStagedXIdSlotBindCandidateQuery(
   // Raw byte admission happens before json_quote, so giant legacy TEXT
   // never enters JSON1 escaping. The second estimate accounts for escape
   // expansion; a nonempty rejected page still carries invalid null IDs.
+  // The CTE already supplies parentheses. Embed the query's SQL fragment,
+  // rather than a SELECT builder (SQLWrapper may add its own parentheses).
+  const pageSql = buildXIdSlotBindCandidateQuery(db, args).getSQL();
   const bounded = sql`(
-    WITH page AS MATERIALIZED (${buildXIdSlotBindCandidateQuery(db, args)}),
+    WITH page AS MATERIALIZED (${pageSql}),
       raw_size AS MATERIALIZED (
         SELECT COALESCE(SUM(${sql.raw(cost(false))}), 0) AS bytes FROM page
       ),
