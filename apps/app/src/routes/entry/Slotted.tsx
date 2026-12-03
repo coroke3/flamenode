@@ -38,7 +38,7 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
   // never mount the form (including draft storage and submission ports).
   const optionIds = new Set(data.eventOptions.map(option => option.id));
   if (!data.slot.id || !data.event.id || optionIds.size !== data.eventOptions.length ||
-      !optionIds.has(data.event.id)) return <AuthUnavailable />;
+      optionIds.has("") || !optionIds.has(data.event.id)) return <AuthUnavailable />;
   let origin: string;
   try {
     const configured = new URL(publicOrigin);

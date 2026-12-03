@@ -18,6 +18,11 @@ export function Unslotted({ data, publicOrigin, ports, onRefresh }: {
 }): React.ReactElement {
   useDocumentTitle("枠なし投稿");
   if (data.truncated || data.nextOffset !== null) return <AuthUnavailable />;
+  // Match the CURRENT 120-option prefix and the HTTP aggregator at the
+  // direct presenter seam. A genuine empty option list remains usable.
+  const optionIds = new Set(data.eventOptions.map(option => option.id));
+  if (data.eventOptions.length > 120 || optionIds.size !== data.eventOptions.length ||
+      optionIds.has("")) return <AuthUnavailable />;
   let origin: string;
   try {
     const configured = new URL(publicOrigin);

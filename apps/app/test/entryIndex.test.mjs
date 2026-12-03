@@ -544,3 +544,43 @@ test("MIG-0716 U01b: aborted shared personal GETs cannot return stale success or
     }
   }
 });
+
+test("MIG-0716 U01b: empty event identities never reach a complete or paged entry form", async () => {
+  for (const [method, fixture, query, isSlotted] of [
+    ["getSlottedEntry", slottedRead, "slot_1", true],
+    ["getUnslottedEntry", unslottedRead, "合成 %_", false],
+  ]) {
+    const good = fixture();
+    const makeOption = id => ({
+      id, title: id || "missing identity", parts_json: null, youtube_description_template: null,
+      required_video_fields_json: null, custom_questions: [],
+      ...(isSlotted ? { video_form_settings_json: null } : { status_label: "受付中" }),
+    });
+    const prefix = [...good.eventOptions, makeOption("event/春%")];
+    const start = { ...good, eventOptions: prefix, truncated: true, nextOffset: 1 };
+    const end = { ...good, eventOptions: [makeOption("event_2")] };
+    const cases = [
+      [[{ ...good, eventOptions: [...good.eventOptions, makeOption("")] }], false, 1],
+      [[{ ...start, eventOptions: [...good.eventOptions, makeOption("")] }, end], false, 1],
+      [[start, { ...end, eventOptions: [makeOption("")] }], false, 2],
+      [[start, { ...end, eventOptions: [makeOption("event_2"), makeOption("")],
+        truncated: true, nextOffset: 3 }, end], false, 2],
+      [[start, { ...end, eventOptions: [makeOption("event/春%")] }], false, 2],
+      [[{ ...good, eventOptions: prefix }], true, 1],
+      [[start, end], true, 2],
+      [[good], true, 1],
+    ];
+    for (const [pages, accepted, expectedCalls] of cases) {
+      let calls = 0;
+      const result = await createPersonalApi(async () => respond(200, pages[calls++]))[method](query);
+      assert.equal(calls, expectedCalls, "stop on the first invalid receipt");
+      if (!accepted) assert.deepEqual(result, { status: "unavailable" });
+      else {
+        assert.equal(result.status, "ok");
+        assert.deepEqual(result.data.eventOptions, pages.flatMap(page => page.eventOptions));
+        assert.equal(result.data.truncated, false);
+        assert.equal(result.data.nextOffset, null);
+      }
+    }
+  }
+});

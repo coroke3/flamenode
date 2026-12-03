@@ -106,7 +106,8 @@ function appendUniqueOptions<T extends { id: string }>(
   incoming: readonly T[],
 ): boolean {
   for (const option of incoming) {
-    if (seen.has(option.id)) return false;
+    // An option without an event identity cannot be selected or linked safely.
+    if (!option.id || seen.has(option.id)) return false;
     seen.add(option.id);
     target.push(option);
   }
