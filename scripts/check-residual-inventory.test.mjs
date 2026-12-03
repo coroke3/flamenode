@@ -810,13 +810,13 @@ test("T75: apps configs are scanned, U07 probe is allowlisted, and dependency tr
       const nodeModules=resolve(temp,"apps/site/node_modules");
       const external=resolve(temp,"external-node-modules");
       mkdirSync(external,{recursive:true});
-      writeFileSync(resolve(external,"wrangler.toml"),'name = "package-fixture"\\n');
+      writeFileSync(resolve(external,"wrangler.toml"),'name = "package-fixture"\n');
       symlinkSync(external,nodeModules,"dir");
     }
     assert.deepEqual(findUntrackedWorkerConfigs(temp),[]);
     const extra=resolve(temp,"apps/experimental");
     mkdirSync(extra,{recursive:true});
-    writeFileSync(resolve(extra,"wrangler.toml"),'name = "experimental"\\nmain = "index.ts"\\n');
+    writeFileSync(resolve(extra,"wrangler.toml"),'name = "experimental"\nmain = "index.ts"\n');
     assert.deepEqual(findUntrackedWorkerConfigs(temp),["apps/experimental/wrangler.toml"]);
   } finally {
     rmSync(temp,{recursive:true,force:true});
@@ -829,7 +829,7 @@ test("T76: a symlinked apps root is rejected without traversing an external dire
     try {
       const external=resolve(temp,"external-apps");
       mkdirSync(external,{recursive:true});
-      writeFileSync(resolve(external,"wrangler.toml"),'name = "unexpected"\\n');
+      writeFileSync(resolve(external,"wrangler.toml"),'name = "unexpected"\n');
       symlinkSync(external,resolve(temp,"apps"),"dir");
       assert.deepEqual(findUntrackedWorkerConfigs(temp),["apps"]);
     } finally {
@@ -864,11 +864,11 @@ test("T78: app template Worker exposure, migration paths and static-only shape f
   assert.throws(()=>extractConfigRows(wrongMigrations,apiPath),
     /unexpected D1 migrations_dir/);
   const personalMain=app.replace('name = "flamenode-personal"',
-    'name = "flamenode-personal"\\nmain = "./index.ts"');
+    'name = "flamenode-personal"\nmain = "./index.ts"');
   assert.throws(()=>extractConfigRows(personalMain,appPath),
     /expected one worker name and 0 main declarations/);
   const personalBinding=app.replace('directory = "./dist"',
-    'directory = "./dist"\\nbinding = "ASSETS"');
+    'directory = "./dist"\nbinding = "ASSETS"');
   assert.throws(()=>extractConfigRows(personalBinding,appPath),
     /static-only assets must not declare a binding/);
 });

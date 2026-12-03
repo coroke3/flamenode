@@ -98,10 +98,9 @@ const clean = value => String(value).replaceAll(String.fromCharCode(96),"").trim
 const signature = r => [r.config,r.kind,r.setting,r.value].join("|");
 const record = (config,kind,setting,value) => ({config,kind,setting,value});
 
-// Scope guard: a new Worker may have its own Wrangler file without any
-// changes to the existing four. Do not silently conclude the inventory is
-// complete when workers/** adds a new TOML/JSON/JSONC deployment config.
-// Local dev-only probes outside workers/ are intentionally excluded.
+// Scope guard: application and background Workers can each add deployment
+// configs independently. Scan both apps/** and workers/**; the one local U07
+// probe is allowlisted by exact path and is never treated as a deployment.
 export function findUntrackedWorkerConfigs(root) {
   const files=[];
   const scanRoots=["workers","apps"];
@@ -280,7 +279,7 @@ export function extractConfigRows(source,config) {
     const add=(kind,key,value)=>rows.push(record(config,kind,key,value));
     if(section==="") {
       // `workers_dev` controls Worker preview-host exposure. Even though it
-      // is not one of the 36 binding records, silently changing its presence
+      // is not one of the 51 inventory records, silently changing its presence
       // or value during migration must require explicit route review.
       if(config==="wrangler.toml") {
         if(d.workers_dev!==true)
