@@ -336,18 +336,25 @@ test("analytics datasets at the hard row cap are discarded as incomplete", () =>
 
 
 test("KV GraphQL analytics request timeout remains sanitized and NOT_VERIFIED", async () => {
-  const report = await fetchKvAnalytics({
-    accountId: "account-id",
-    apiToken: "sensitive-token",
-    date: DATE,
-    timeoutMs: 1,
-    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
-      init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout sensitive-token")), { once: true });
-    }),
-  });
-  assert.equal(report.status, "NOT_VERIFIED");
-  assert.equal(report.reason, "analytics_request_failed");
-  assert.doesNotMatch(JSON.stringify(report), /sensitive-token|synthetic timeout/);
+  // AbortSignal.timeout uses an unref'ed timer in Node. Keep the test process
+  // alive while the synthetic fetch waits for the abort event.
+  const keepAlive = setTimeout(() => {}, 100);
+  try {
+    const report = await fetchKvAnalytics({
+      accountId: "account-id",
+      apiToken: "sensitive-token",
+      date: DATE,
+      timeoutMs: 1,
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout sensitive-token")), { once: true });
+      }),
+    });
+    assert.equal(report.status, "NOT_VERIFIED");
+    assert.equal(report.reason, "analytics_request_failed");
+    assert.doesNotMatch(JSON.stringify(report), /sensitive-token|synthetic timeout/);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test("KV GraphQL analytics timeout configuration is bounded", async () => {
