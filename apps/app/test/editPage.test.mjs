@@ -370,8 +370,8 @@ test("switch-only uses the resolved privilege mode, CURRENT header links and not
       access: access({ sections: enabledSections(), canOfferAdminMode: true, canOfferEventMode: true, canEditAnySection: false }),
       message: "switch_admin", events: [] });
   });
-  const { container } = await mountEdit(t, api, { videoId: "v/a?b", search: "?privileged=event" });
-  assert.deepEqual(calls, ["/api/personal/edit/v%2Fa%3Fb?privileged=event"]);
+  const { container } = await mountEdit(t, api, { videoId: "v/a?b", search: "" });
+  assert.deepEqual(calls, ["/api/personal/edit/v%2Fa%3Fb"]);
   assert.equal(container.querySelector("h1").textContent, "既存作品");
   assert.match(container.textContent, /通常編集モードでは編集できる項目がありません。上部の「管理者権限で編集」から明示的に権限を切り替えてください。/);
   assert.equal(href(container, "管理者権限で編集"), "/dashboard/edit/v%2Fa%3Fb?privileged=admin");
@@ -391,7 +391,7 @@ test("edit pages keep the same requested mode through options continuation befor
   const calls = [];
   const api = createVideoEditApi(async (path, { signal }) => {
     calls.push([path, signal]);
-    if (!isOptions(path)) return json(editPage({ access: access({ privilegeMode: "event" }) }));
+    if (!isOptions(path)) return json(editPage({ access: access({ privilegeMode: "event", canOfferEventMode: true }) }));
     return json(offsetOf(path) === 0 ? options({ truncated: true, nextOffset: 100 }) : options());
   });
   const { container, render } = await mountEdit(t, api, { search: "?privileged=event&ignored=1" });
@@ -524,7 +524,7 @@ test("normal overview keeps the CURRENT owner, event, admin and generic lead pre
 
 test("event overview names distinct editable sources in section order and only falls back for missing titles", async (t) => {
   const eventAccess = access({
-    privilegeMode: "event",
+    privilegeMode: "event", canOfferEventMode: true,
     sections: { ...access().sections, primaryEvent: false, permissions: false },
     eventTitleForMode: "   共通イベント   ",
     sectionEventSources: {
@@ -615,25 +615,30 @@ test("admin edit renders the six CURRENT destinations as native links with one a
 test("admin navigation requires edit kind and both resolved admin mode and server user role", async (t) => {
   const admin = user({ role: "admin" });
   const adminAccess = access({ privilegeMode: "admin" });
-  const { container, render } = await mountEdit(t, editApi(access(), { user: admin }), { search: "?privileged=admin" });
+  const { container, render } = await mountEdit(t, editApi(access(), { user: user({ role: "user" }) }), { search: "?privileged=admin" });
   assert.ok(overview(container));
   assert.equal(adminMenu(container), null, "requesting admin mode alone does not show the menu");
-  for (const [api, search] of [
-    [editApi(access({ privilegeMode: "event" }), { user: admin }), "?privileged=event"],
-    [editApi(adminAccess), "?privileged=admin"],
+  for (const [api, search, valid] of [
+    [editApi(access({ privilegeMode: "event", canOfferEventMode: true }), { user: admin }), "?privileged=event", true],
+    [editApi(adminAccess, { user: user({ role: "user" }) }), "?privileged=admin", false],
     [createVideoEditApi(async () => json({
       kind: "switch_only", user: admin, video: header(), access: adminAccess, message: "switch_event", events: [],
-    })), "?privileged=admin"],
+    })), "?privileged=admin", true],
   ]) {
     await render({ api, search });
-    assert.ok(overview(container));
+    if (valid) assert.ok(overview(container));
+    else {
+      assert.equal(overview(container), null);
+      assert.match(container.textContent, /画面の表示中に問題が発生しました/);
+      assert.doesNotMatch(container.textContent, /既存作品/);
+    }
     assert.equal(adminMenu(container), null);
   }
 });
 
 test("the default edit client renders complete permission counts, names and warnings with a safe resolved-mode link", async (t) => {
   const id = "v/a?b";
-  const page = editPage({ access: access({ privilegeMode: "event" }), permissionSummary: permissionSummary() });
+  const page = editPage({ access: access({ privilegeMode: "event", canOfferEventMode: true }), permissionSummary: permissionSummary() });
   page.video.id = id;
   const fetch = t.mock.method(globalThis, "fetch", async (path) => json(isOptions(path) ? options() : page));
   const { container } = await mountEdit(t, undefined, { videoId: id, search: "?privileged=event" });
@@ -1260,6 +1265,78 @@ test("MIG-0717 U02c: joined read and future VideoForm projection refuse invalid 
     assert.equal(input!==null,ok);
     if(ok)assert.deepEqual(input.eventOptions[0].custom_questions,questions);
   }
+});
+
+
+test("MIG-0717 U01b: requested privilege and returned role/offer resolve the same edit mode", async () => {
+  const modes = ["normal", "admin", "event"];
+  for (const requested of modes) for (const resolved of modes) {
+    for (const role of ["admin", "user", "moderator"]) for (const offered of [false, true]) {
+      const expected = requested === "admin" && role === "admin" ? "admin"
+        : requested === "event" && offered ? "event" : "normal";
+      const a = access({ privilegeMode: resolved, canOfferEventMode: offered,
+        canOfferAdminMode: role === "admin" && resolved !== "admin" });
+      for (const kind of ["edit", "switch_only"]) {
+        const page = kind === "edit" ? editPage({ user: user({ role }), access: a }) : {
+          kind, user: user({ role }), access: a, video: header(), events: [], message: "switch_admin",
+        };
+        const calls = [];
+        const api = {
+          getPage: async (id, mode, signal) => { calls.push(["page", id, mode, signal]); return {status:"ok",data:page}; },
+          getFormOptions: async (id, mode, scope, signal) => { calls.push(["options",id,mode,signal]); return {status:"ok",data:options()}; },
+        };
+        const signal = new AbortController().signal;
+        const result = await readEditSnapshot({api,videoId:"video-1",mode:requested,signal});
+        if (resolved !== expected) {
+          assert.deepEqual(result,{status:"unavailable"});
+          assert.equal(calls.length,1);
+        } else {
+          assert.equal(result.status,"ok");
+          assert.equal(result.data.kind,kind === "edit" ? "editable" : "read_only");
+          assert.equal(calls.length,kind === "edit" ? 2 : 1);
+        }
+        assert.ok(calls.every(call => call[1] === "video-1" && call[2] === requested && call[3] === signal));
+      }
+      // Direct projection lacks a request context; it can still refuse a
+      // resolved admin/event mode unsupported by the returned role/offer.
+      const projected = buildEditFormInput({kind:"editable",page:editPage({user:user({role}),access:a}),options:options()},"https://public.example.invalid");
+      const canProject = resolved === "normal" || (resolved === "admin" && role === "admin") || (resolved === "event" && offered);
+      assert.equal(projected !== null,canProject);
+    }
+  }
+});
+
+test("MIG-0717 U01b: a mismatched privileged receipt does not show the private shell or start options", async (t) => {
+  const requests = [];
+  const make = page => createVideoEditApi(async (path) => {
+    requests.push(path);
+    return json(isOptions(path) ? options() : page);
+  });
+  const adminPage = editPage({user:user({role:"admin"}),access:access({privilegeMode:"admin"}),
+    video:{...editPage().video,title:"PRIVATE_ADMIN_MODE"}});
+  const {container,render} = await mountEdit(t,make(adminPage),{search:""});
+  for (const [search,page] of [
+    ["",adminPage], ["?privileged=admin&privileged=admin",adminPage],
+    ["?privileged=event",adminPage],
+    ["?privileged=admin",{...adminPage,user:user({role:"user"})}],
+    ["?privileged=event",{...adminPage,access:access({privilegeMode:"event",canOfferEventMode:false})}],
+    ["?privileged=admin",{...adminPage,access:access()}],
+  ]) {
+    requests.length=0;
+    await render({api:make(page),search});
+    assert.equal(requests.length,1);
+    assert.match(container.textContent,/画面の表示中に問題が発生しました/);
+    assert.doesNotMatch(container.textContent,/PRIVATE_ADMIN_MODE/);
+    assert.equal(overview(container),null);
+    assert.equal(adminMenu(container),null);
+    assert.equal(container.querySelector("form,#video-collab-perms"),null);
+  }
+  requests.length=0;
+  await render({api:make(adminPage),search:"?privileged=admin"});
+  assert.equal(requests.length,2);
+  assert.match(container.textContent,/PRIVATE_ADMIN_MODE/);
+  assert.ok(adminMenu(container));
+  assert.equal(container.querySelector("form"),null);
 });
 
 test("MIG-0717 U01b: a foreign question suppresses the edit shell and a coherent fresh read recovers",async(t)=>{

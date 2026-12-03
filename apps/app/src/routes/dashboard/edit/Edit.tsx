@@ -73,6 +73,16 @@ function editFormPermissionView(access: EditAccess): VideoEditPermissionViewMode
   };
 }
 
+// CURRENT and Hono resolve a privilege mode from the explicit request and
+// the receipt's server-projected role/offer. A different mode is not a
+// coherent response to this request. This checks presentation consistency,
+// not whether the caller actually has server-side authority.
+function validResolvedEditMode(page: EditPageWithHeader, requested: PrivilegeMode): boolean {
+  const expected = requested === "admin" && page.user.role === "admin" ? "admin"
+    : requested === "event" && page.access.canOfferEventMode ? "event" : "normal";
+  return page.access.privilegeMode === expected;
+}
+
 /** U02c preparation: actual VideoForm input from the joined read, never
  * from a fixture or a second GET. The trusted canonical public origin is
  * an explicit future host input (not window.location or the API host).
@@ -81,7 +91,8 @@ export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: str
   if (snapshot.kind !== "editable") return null;
   const { page, options } = snapshot;
   const { video, user, access } = page;
-  if (page.membersTruncated || page.collabTruncated || options.kind !== "ready" ||
+  if (!validResolvedEditMode(page, access.privilegeMode) ||
+      page.membersTruncated || page.collabTruncated || options.kind !== "ready" ||
       options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
       !validJoinedEditOptions(page, options.eventOptions)) return null;
@@ -162,7 +173,8 @@ export async function readEditSnapshot({ api, videoId, mode, signal }: {
   if (signal.aborted) return UNAVAILABLE;
   if (result.status !== "ok") return result;
   const page = result.data;
-  if (page.kind !== "no_access" && page.video.id !== videoId) return UNAVAILABLE;
+  if (page.kind !== "no_access" &&
+      (page.video.id !== videoId || !validResolvedEditMode(page, mode))) return UNAVAILABLE;
   if (page.kind !== "edit") return { status: "ok", data: { kind: "read_only", page } };
   if (page.membersTruncated || page.collabTruncated) return UNAVAILABLE;
 
