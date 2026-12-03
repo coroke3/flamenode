@@ -30,7 +30,7 @@ test("監査復元の競合検出とowner最後の一人保護は同じD1 mutati
   assert.match(adapters, /export function expectedRowCondition|RESTORE_ADAPTERS/);
   assert.match(expectedCondition, /Object\.entries\(expected\)/);
   assert.match(expectedCondition, /sql\.join\(predicates, sql` AND `\)/);
-  assert.match(adapters, /COUNT\(\*\).*permission_preset = 'owner'/s);
+  assert.match(adapters, /EXISTS\s*\(\s*SELECT 1 FROM event_staff[\s\S]*?permission_preset = 'owner'[\s\S]*?LIMIT 1 OFFSET 1/s);
   assert.match(read("packages/server-core/src/audit/mutate.ts"), /changes\(\)/);
   assert.match(restore, /getRestoreRegistration|persistFailedRestoreRun/);
 });
