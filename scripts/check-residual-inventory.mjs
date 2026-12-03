@@ -371,6 +371,11 @@ export function extractConfigRows(source,config) {
       if(d.max_batch_size<1||d.max_batch_timeout<0||d.max_retries<0||
           d.retry_delay<0||d.max_concurrency<1)
         throw Error(where+": invalid consumer limit range (review required)");
+      // Documented Workers Free/Paid Queue limits (source-only; not account
+      // quota evidence): https://developers.cloudflare.com/queues/platform/limits/
+      if(d.max_batch_size>100||d.max_batch_timeout>60||d.max_retries>100||
+          d.retry_delay>86400||d.max_concurrency>250)
+        throw Error(where+": consumer limit exceeds documented maximum (review required)");
       add("queue.consumer",name,"DLQ "+dlq+"; batch "+d.max_batch_size+"; timeout "+d.max_batch_timeout+
         "; retry "+d.max_retries+"; delay "+d.retry_delay+"; concurrency "+d.max_concurrency);
     } else if(section==="d1_databases") {

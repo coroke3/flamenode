@@ -1068,3 +1068,34 @@ test("T84: Worker runtime compatibility options cannot silently drift",()=>{
     assert.deepEqual(extractConfigRows(equivalent,path),baseline,path);
   }
 });
+
+
+test("T85: documented Queue consumer upper limits cannot be waived by matching inventory",()=>{
+  const bounds=[
+    ["max_batch_size","batch",100],
+    ["max_batch_timeout","timeout",60],
+    ["max_retries","retry",100],
+    ["retry_delay","delay",86400],
+    ["max_concurrency","concurrency",250]
+  ];
+  for(const [path,source] of [[fastPath,fast],[contentPath,content],[syncPath,sync]]) {
+    const line=docs.split("\n").find(row=>row.includes(path)&&row.includes("| queue.consumer |"));
+    assert.ok(line,path);
+    for(const [field,label,max] of bounds) {
+      const setting=new RegExp("^"+field+"\\s*=\\s*(\\d+)\\s*$","m");
+      const original=setting.exec(source);
+      assert.ok(original,field);
+      const atMax=source.replace(setting,field+" = "+max);
+      const above=source.replace(setting,field+" = "+(max+1));
+      const receipt=new RegExp("\\b"+label+" "+original[1]+"(?=;| \\|)");
+      assert.ok(receipt.test(line),field);
+      const maxLedger=docs.replace(line,line.replace(receipt,label+" "+max));
+      const rejectedLedger=docs.replace(line,line.replace(receipt,label+" "+(max+1)));
+      const valid=checkResidualInventory({sources:{[path]:atMax},markdown:maxLedger});
+      assert.deepEqual(valid.missing,[],path+" "+field+" inclusive maximum");
+      assert.deepEqual(valid.stale,[],path+" "+field+" inclusive maximum");
+      assert.throws(()=>checkResidualInventory({sources:{[path]:above},markdown:rejectedLedger}),
+        /consumer limit exceeds documented maximum/,path+" "+field+" above maximum");
+    }
+  }
+});
