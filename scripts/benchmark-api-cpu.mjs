@@ -2064,7 +2064,7 @@ const videoOverlayArtifact = json({
 const prep = (normal, limit, invalid = normal) => ({ normal: { r2Objects: normal }, limit: { r2Objects: limit }, invalid: { r2Objects: invalid } });
 
 // Explicit diagnostic variant, not another mounted method or part of the default
-// 155-scenario inventory. Positive fence/race behavior requires the attested
+// 161-scenario inventory. Positive fence/race behavior requires the attested
 // #719/#723 runtime candidate; this harness branch does not supply those fixes.
 function buildEventPlaylistScenario() {
   const videoId = "bench-playlist-video", eventId = "bench-playlist-event";
@@ -2409,6 +2409,104 @@ const xRequestRow = (i, tag) => ({
 });
 
 
+// MIG-0639 SA-092..097: bounded real-handler X ID merge lifecycle fixtures.
+// IDs are isolated per scenario/sample; limit IDs exercise the 20-character X-ID edge.
+const benchXMergeSuffix = (kind, i, tag, action) =>
+  `${kind === "limit" ? "l" : "n"}${action.slice(0, 2)}${String(tag).replace(/[^a-z0-9]/gi, "").toLowerCase().slice(-6)}${Number(i).toString(36)}`;
+const benchXMergeIdentityIds = (kind, i, tag, action) => {
+  const suffix = benchXMergeSuffix(kind, i, tag, action);
+  const make = (prefix) => {
+    const raw = prefix + suffix;
+    return kind === "limit" ? raw.padEnd(20, prefix).slice(0, 20) : raw;
+  };
+  return { source: make("s"), target: make("t") };
+};
+const benchXMergeRequestId = (kind, i, tag, action) =>
+  `bxm-${action}-${benchXMergeSuffix(kind, i, tag, action)}`;
+const benchXMergeRevertId = (kind, i, tag, action) =>
+  `bxr-${action}-${benchXMergeSuffix(kind, i, tag, action)}`;
+const benchXMergeIdentityRows = (source, target, sourceStatus = "approved") => [
+  {
+    sql: "INSERT OR REPLACE INTO x_users (id,x_name,approval_status) VALUES (?, ?, ?)",
+    params: [source, "Benchmark " + source, sourceStatus],
+  },
+  {
+    sql: "INSERT OR REPLACE INTO x_users (id,x_name,approval_status) VALUES (?, ?, 'approved')",
+    params: [target, "Benchmark " + target],
+  },
+];
+const benchXMergeRequestRow = (id, requestType, source, target, {
+  status = "pending", parentId = null, snapshot = null, deadline = null, updatedAt = 60,
+} = {}) => ({
+  sql: "INSERT OR REPLACE INTO x_identity_requests (id,request_type,requested_by_auth_user_id,requested_x_id,source_x_user_id,target_x_user_id,parent_request_id,restore_snapshot_json,revert_deadline_at,status,requested_at,updated_at) VALUES (?,?,'bench-admin',NULL,?,?,?,?,?,?,50,?)",
+  params: [id, requestType, source, target, parentId, snapshot, deadline, status, updatedAt],
+});
+const benchXMergeSnapshot = (source, target) => JSON.stringify({
+  version: 2,
+  source_x_user_id: source,
+  target_x_user_id: target,
+  captured_at: 50,
+  source_x_user: { id: source, approval_status: "approved" },
+  target_x_user: { id: target, approval_status: "approved" },
+  active_users: [],
+  account_links: [],
+  videos: [],
+  video_chapters: [],
+  video_event_links: [],
+  video_members: [],
+  slots: [],
+  slot_reservation_groups: [],
+  video_moderation_cases: [],
+  video_interactions: [],
+  event_staff: [],
+  aliases: [],
+});
+const benchXMergeCreateSetup = (kind, i, tag) => {
+  const ids = benchXMergeIdentityIds(kind, i, tag, "create");
+  return benchXMergeIdentityRows(ids.source, ids.target);
+};
+const benchXMergeSetup = (action, status) => (kind, i, tag) => {
+  const ids = benchXMergeIdentityIds(kind, i, tag, action);
+  return [
+    ...benchXMergeIdentityRows(ids.source, ids.target),
+    benchXMergeRequestRow(
+      benchXMergeRequestId(kind, i, tag, action),
+      "merge",
+      ids.source,
+      ids.target,
+      { status },
+    ),
+  ];
+};
+const benchXMergeParams = (action) => (kind, i, tag) => ({
+  id: benchXMergeRequestId(kind, i, tag, action),
+});
+const benchXMergeRevertSetup = (action) => (kind, i, tag) => {
+  const ids = benchXMergeIdentityIds(kind, i, tag, action);
+  const parentId = benchXMergeRequestId(kind, i, tag, action + "-parent");
+  const childId = benchXMergeRevertId(kind, i, tag, action);
+  return [
+    ...benchXMergeIdentityRows(ids.source, ids.target, "rejected"),
+    { sql: "INSERT OR REPLACE INTO x_user_aliases (x_user_id,alias_x_id) VALUES (?,?)", params: [ids.target, ids.source] },
+    benchXMergeRequestRow(parentId, "merge", ids.source, ids.target, {
+      status: "done",
+      snapshot: benchXMergeSnapshot(ids.source, ids.target),
+      deadline: 4102444800,
+      updatedAt: 60,
+    }),
+    benchXMergeRequestRow(childId, "revert_merge", null, null, {
+      status: "pending",
+      parentId,
+      deadline: 4102444800,
+      updatedAt: 60,
+    }),
+  ];
+};
+const benchXMergeRevertParams = (action) => (kind, i, tag) => ({
+  id: benchXMergeRevertId(kind, i, tag, action),
+});
+
+
 /** MIG-0639: live MIG-0654 staff and MIG-0643 operational write fixtures.
  * Reset the affected local rows for every repetition so 50+ samples exercise
  * the same mutation rather than drifting into a duplicate/no-op case.
@@ -2578,6 +2676,13 @@ export const ROUTE_INVENTORY = [
   ["SA-099", "POST", "/api/xid/requests", "w", { setup: () => [clearPendingXRequests] }],
   ["SA-100", "POST", "/api/xid/requests/:id/cancel", "w", { params: (kind, i, tag) => ({ id: benchXRequestId(i, tag) }), setup: (kind, i, tag) => [clearPendingXRequests, xRequestRow(i, tag)] }],
   ["SA-101", "POST", "/api/xid/merge-revert-requests", "w", { setup: (kind, i, tag) => xMergeParentRow(i, tag) }],
+  // SA-092..097: all mounted X ID merge lifecycle methods use local D1/R2 fixtures.
+  ["SA-092", "POST", "/api/admin/x-id-merges", "w", { setup: benchXMergeCreateSetup }],
+  ["SA-093", "POST", "/api/admin/x-id-merges/:id/approve", "w", { params: benchXMergeParams("approve"), setup: benchXMergeSetup("approve", "pending") }],
+  ["SA-094", "POST", "/api/admin/x-id-merges/:id/reject", "w", { params: benchXMergeParams("reject"), setup: benchXMergeSetup("reject", "pending") }],
+  ["SA-095", "POST", "/api/admin/x-id-merges/reverts/:id/reject", "w", { params: benchXMergeRevertParams("reject-revert"), setup: benchXMergeRevertSetup("reject-revert") }],
+  ["SA-096", "POST", "/api/admin/x-id-merges/:id/execute", "w", { params: benchXMergeParams("execute"), setup: benchXMergeSetup("execute", "approved") }],
+  ["SA-097", "POST", "/api/admin/x-id-merges/reverts/:id/approve", "w", { params: benchXMergeRevertParams("approve-revert"), setup: benchXMergeRevertSetup("approve-revert") }],
   ["SA-049", "PUT", "/api/admin/permissions/editable-fields", "w"],
   ["SA-051", "POST", "/api/admin/terms", "w"],
   ["SA-052", "PATCH", "/api/admin/terms/:id", "w", { params: termsParams, setup: termsSetup("draft") }],
@@ -2768,6 +2873,12 @@ const WRITE_BODIES = {
   },
   "POST /api/xid/requests/:id/cancel": () => undefined,
   "POST /api/xid/merge-revert-requests": (kind, i, tag) => ({ parent_request_id: benchXRequestId(i, tag) }),
+  "POST /api/admin/x-id-merges": (kind, i, tag) => {
+    const ids = benchXMergeIdentityIds(kind, i, tag, "create");
+    return { from_x_user_id: ids.source, to_x_user_id: ids.target };
+  },
+  "POST /api/admin/x-id-merges/:id/execute": () => ({ confirm: "MERGE" }),
+  "POST /api/admin/x-id-merges/reverts/:id/approve": () => ({ confirm: "REVERT" }),
   "PUT /api/admin/permissions/editable-fields": (kind) => ({ default_editable_fields: kind === "limit" ? ["title", "description"] : [], upcoming_editable_fields: kind === "limit" ? ["title"] : [] }),
   "POST /api/admin/terms": (kind, i, tag) => ({ id: benchTermsId(i, tag), version_label: kind === "limit" ? "v".repeat(80) : "benchmark-v1", body_markdown: kind === "limit" ? "x".repeat(40000) : "benchmark body", severity: "major" }),
   "PATCH /api/admin/terms/:id": (kind) => ({ version_label: kind === "limit" ? "v".repeat(80) : "benchmark-v2", body_markdown: kind === "limit" ? "x".repeat(40000) : "updated benchmark body", severity: "major" }),
@@ -2884,6 +2995,12 @@ const ROUTE_EXPECT = {
   "POST /api/xid/requests": { normal: [200], limit: [200], invalid: [400] },
   "POST /api/xid/requests/:id/cancel": { normal: [200], limit: [200], invalid: [404] },
   "POST /api/xid/merge-revert-requests": { normal: [200], limit: [200], invalid: [400] },
+  "POST /api/admin/x-id-merges": { normal: [200], limit: [200], invalid: [400] },
+  "POST /api/admin/x-id-merges/:id/approve": { normal: [200], limit: [200], invalid: [404] },
+  "POST /api/admin/x-id-merges/:id/reject": { normal: [200], limit: [200], invalid: [404] },
+  "POST /api/admin/x-id-merges/reverts/:id/reject": { normal: [200], limit: [200], invalid: [404] },
+  "POST /api/admin/x-id-merges/:id/execute": { normal: [200], limit: [200], invalid: [400] },
+  "POST /api/admin/x-id-merges/reverts/:id/approve": { normal: [200], limit: [200], invalid: [400] },
   "PUT /api/admin/permissions/editable-fields": { normal: [200], limit: [200], invalid: [200] },
   "POST /api/admin/terms": { normal: [200], limit: [200], invalid: [400] },
   "PATCH /api/admin/terms/:id": { normal: [200], limit: [200], invalid: [400] },

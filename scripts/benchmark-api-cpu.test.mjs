@@ -338,7 +338,7 @@ test("MIG-0639 / #918 native KV diagnostic transport: seed, exact read receipt, 
   assert.equal(wrong.mismatch, true);
   assert.equal((await probe(request(banner, "GET", undefined, { "x-bench-script": "cold" }), env, 12, dispatch)).status, 400);
   assert.equal((await probe(request(receiptPath + 12), env, 13, dispatch)).status, 409);
-  assert.ok(!workerSource("default").includes("nativeKvProbe"), "default 155-scenario worker remains uninstrumented");
+  assert.ok(!workerSource("default").includes("nativeKvProbe"), "default 161-scenario worker remains uninstrumented");
   const enabled = workerSource("kv", null, { operationModeKv: true });
   assert.match(enabled, /resetOperationModeCachesForTests/);
   assert.match(enabled, /nativeKvProbe\(request, env, ordinal,/);
@@ -3096,7 +3096,7 @@ test("MIG-0639: real inventory selection keeps diagnostic variant explicit", () 
   const plan = { adminToken: "t" };
   const standard = buildScenarios(plan);
   assert.equal(selectBenchmarkScenarios(standard), standard);
-  assert.equal(standard.length, 155);
+  assert.equal(standard.length, 161);
   assert.throws(() => selectBenchmarkScenarios(standard, ["RH-031-PLAYLIST"]), /unknown --only scenario id/);
   const diagnostic = buildScenarios(plan, { includeEventPlaylist: true });
   assert.deepEqual(selectBenchmarkScenarios(diagnostic, ["RH-031-PLAYLIST"]).map(s => s.id),
@@ -3109,7 +3109,7 @@ test("MIG-0639: real inventory selection keeps diagnostic variant explicit", () 
 test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receipts", async () => {
   const plan = { adminToken: "mig0626-u06-fixture" };
   const standard = buildScenarios(plan);
-  assert.equal(standard.length, 155, "the default inventory remains unchanged");
+  assert.equal(standard.length, 161, "the default inventory remains unchanged");
   assert.equal(standard.some((scenario) => scenario.id === LIKE_COUNT_DRIFT_SCENARIO_ID), false);
   assert.throws(() => selectBenchmarkScenarios(standard, [LIKE_COUNT_DRIFT_SCENARIO_ID]), /unknown --only scenario id/);
 
@@ -3201,7 +3201,7 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
 test("MIG-0639 / MIG-0626 U06: opt-in failed-notification fixture and exact receipts", async () => {
   const plan = { adminToken: "mig0626-notification-fixture" };
   const standard = buildScenarios(plan);
-  assert.equal(standard.length, 155);
+  assert.equal(standard.length, 161);
   assert.ok(!standard.some(s => s.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID));
   const selected = buildScenarios(plan, { includeAdminLikeCountDrift: true, includeAdminNotificationFailedVolume: true });
   assert.equal(selected.length, 157);
@@ -3247,7 +3247,7 @@ test("MIG-0639 / MIG-0626 U06: opt-in failed-notification fixture and exact rece
 test("MIG-0639 / MIG-0626 U06: opt-in mixed-reservation-group fixture and exact receipts", async () => {
   const plan = { adminToken: "mig0626-reservation-group-fixture" };
   const standard = buildScenarios(plan);
-  assert.equal(standard.length, 155);
+  assert.equal(standard.length, 161);
   assert.ok(!standard.some(s => s.id === RESERVATION_GROUP_USER_MIX_SCENARIO_ID));
   const selected = buildScenarios(plan, {
     includeAdminLikeCountDrift: true,
@@ -3423,6 +3423,8 @@ const MAIN_HONO_METHODS = new Set([
   "POST /api/xid/active", "PATCH /api/xid/:xUserId/profile", "DELETE /api/xid/:xUserId",
   "PUT /api/xid/:xUserId/icon", "POST /api/xid/:xUserId/icon/upload",
   "POST /api/xid/requests", "POST /api/xid/requests/:id/cancel", "POST /api/xid/merge-revert-requests",
+  "POST /api/admin/x-id-merges", "POST /api/admin/x-id-merges/:id/approve", "POST /api/admin/x-id-merges/:id/reject",
+  "POST /api/admin/x-id-merges/:id/execute", "POST /api/admin/x-id-merges/reverts/:id/approve", "POST /api/admin/x-id-merges/reverts/:id/reject",
   "PUT /api/admin/permissions/editable-fields", "POST /api/admin/terms",
   "PATCH /api/admin/terms/:id", "POST /api/admin/terms/:id/publish",
   "POST /api/admin/terms/:id/reaccept-broadcast", "POST /api/admin/terms/:id/archive",
@@ -3481,7 +3483,7 @@ test("MIG-0639 T01: every main Hono method has exactly one scenario (named or in
   assert.equal(new Set(titles).size, titles.length, "no method has two scenarios");
   assert.deepEqual([...MAIN_HONO_METHODS].filter((m) => !titles.includes(m)), [], "methods without a scenario");
   assert.deepEqual(titles.filter((t) => !MAIN_HONO_METHODS.has(t)), [], "scenarios for methods that are not mounted");
-  assert.equal(MAIN_HONO_METHODS.size, 153);
+  assert.equal(MAIN_HONO_METHODS.size, 159);
 });
 
 test("MIG-0639 T01: the method list equals the routes mounted in apps/api/src/app.ts", async () => {
@@ -3863,7 +3865,7 @@ test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fres
   const plan = { adminToken:"authjs-benchmark", authJsSession:true };
   const defaults = buildScenarios({adminToken:"authjs-benchmark"});
   const selected = buildScenarios(plan);
-  assert.equal(defaults.length,155);
+  assert.equal(defaults.length,161);
   assert.equal(selected.length,157);
   const sc = selectBenchmarkScenarios(selected,["AUTHJS-SESSION-FRESH"]).find(s=>s.id==="AUTHJS-SESSION-FRESH");
   assert.ok(sc);
@@ -5577,12 +5579,12 @@ test("MIG-0639: guard mode is request-local in the real recorder and sim/replay 
   }
 });
 
-test("MIG-0639: explicit playlist fixtures retain default 155/video-only input and exercise canonical raw 500/501 bounds", async () => {
+test("MIG-0639: explicit playlist fixtures retain default 161/video-only input and exercise canonical raw 500/501 bounds", async () => {
   const { normalizeStaticEventPlaylist } = await import("../packages/server-core/src/publicData/eventPlaylistCore.ts");
   const { normalizePublicVisibilityBlockedEntitiesManifest } = await import("../packages/server-core/src/visibility/manifestCore.ts");
   const defaults = buildScenarios({ adminToken: "t" });
   const selected = buildScenarios({ adminToken: "t" }, { includeEventPlaylist: true });
-  assert.equal(defaults.length, 155);
+  assert.equal(defaults.length, 161);
   assert.equal(selected.length, 156);
   assert.deepEqual(selected.filter((sc) => sc.id !== "RH-031-PLAYLIST").map((sc) => sc.id), defaults.map((sc) => sc.id));
   assert.equal(selected.at(-1).id, "BASELINE");
@@ -6312,7 +6314,7 @@ test("MIG-0639: JSON report preserves bounded raw observations and cold receipt 
 });
 
 test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiring a target", () => {
-  const scenarios = Array.from({ length: 155 }, () => ({}));
+  const scenarios = Array.from({ length: 161 }, () => ({}));
   scenarios[0].warmModes = { "scheduled-warm": {}, "realtime-warm": {} };
   assert.doesNotThrow(() => assertBenchmarkReportCapacity(scenarios,
     { mode: "wrangler", samples: 50, coldSamples: 50, skipCold: false }));
@@ -6322,7 +6324,7 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
     { mode: "wrangler", samples: 25_000, coldSamples: 25_000, skipCold: false }));
   assert.throws(() => assertBenchmarkReportCapacity([{}],
     { mode: "wrangler", samples: 25_000, coldSamples: 25_001, skipCold: false }), /capacity exceeded/);
-  // Normal 155-scenario plan stays eligible; named-mode priming is included.
+  // Normal 161-scenario plan stays eligible; named-mode priming is included.
   const standard = { mode: "wrangler", samples: 50, coldSamples: 50, warmup: 10, skipCold: false };
   for (const out of [null, "report.json"]) {
     assert.doesNotThrow(() => assertBenchmarkCampaignCapacity(scenarios, { ...standard, out }));
@@ -7219,7 +7221,7 @@ test("MIG-0639: campaign report binds the exact source inventory and named warm 
     expectedWarmKinds: Object.keys(s.warmModes ?? {}) }));
   const metaFor = (only = null, includePending = false) => ({ measurementGateInputs: { only, includePending, partial: only !== null } });
   const standard = rows(build());
-  assert.equal(standard.length, 155);
+  assert.equal(standard.length, 161);
   assert.deepEqual(standard, rows(buildScenarios(ctx)));
   assert.doesNotThrow(() => reconcileBenchmarkCampaignSelection(metaFor(), standard));
   const rh013 = standard.findIndex(s => s.id === "RH-013");
@@ -7275,7 +7277,7 @@ test("MIG-0639: campaign report binds the exact source inventory and named warm 
     measurementEnvironmentEligible: host.eligible, measurementEnvironmentStopReason: host.stopReason,
     hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures };
   const report = createBenchmarkJsonReport(meta, results);
-  assert.equal(report.results.length, 155);
+  assert.equal(report.results.length, 161);
   assert.deepEqual(report.results[rh013].expectedWarmKinds, ["scheduled-warm", "realtime-warm"]);
   assert.equal(report.results[rh013].agg.verdict, "STOP_BASELINE");
   const subset = results.filter(r => r.id === "BASELINE" || r.id === "RH-013");
@@ -7380,7 +7382,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures };
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
-    { localBudgetConsistency: true, commit: sha, scenarioCount: 155 });
+    { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
   for (const approval of [undefined, { ...approved, expectedCommit: "b".repeat(40) },
     { ...approved, expectedScenarioIds: approved.expectedScenarioIds.slice(1) },
     { ...approved, expectedScenarioIds: [...approved.expectedScenarioIds].reverse() }]) {
@@ -7442,7 +7444,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
 
 test("MIG-0639: offline HTTP expectation derives from source request factories", () => {
   const plan = buildBenchmarkCampaignScenarios({ adminToken: "status-fixture" });
-  assert.equal(plan.length, 155);
+  assert.equal(plan.length, 161);
   const rh013 = plan.find(s => s.id === "RH-013");
   // Check the helper does not consume RH-013 fixture or IP state. The
   // global cursor may already be advanced by other tests.
@@ -7461,4 +7463,37 @@ test("MIG-0639: offline HTTP expectation derives from source request factories",
     }
   }
   for (const kind of Object.keys(rh013.warmModes)) assert.deepEqual(benchmarkScenarioHttpStatuses(rh013, kind, 0, "named"), [200]);
+});
+
+
+test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fixtures", async () => {
+  const scenarios = new Map(buildScenarios({ adminToken: "bench" }).map((scenario) => [scenario.id, scenario]));
+  const cases = [
+    ["SA-092", 200, 200, 400],
+    ["SA-093", 200, 200, 404],
+    ["SA-094", 200, 200, 404],
+    ["SA-095", 200, 200, 404],
+    ["SA-096", 200, 200, 400],
+    ["SA-097", 200, 200, 400],
+  ];
+  const target = await createInprocTarget({ adminToken: "bench" });
+  try {
+    for (const [id, normalStatus, limitStatus, invalidStatus] of cases) {
+      const scenario = scenarios.get(id);
+      assert.ok(scenario, id + " must be in the default inventory");
+      assert.deepEqual(Object.keys(scenario.kinds), ["normal", "limit", "invalid"], id);
+      for (const [kind, expected] of [
+        ["normal", normalStatus],
+        ["limit", limitStatus],
+        ["invalid", invalidStatus],
+      ]) {
+        const spec = scenario.kinds[kind](0, "cpu_merge_" + id + "_" + kind);
+        if (spec.setup) await target.exec(spec.setup);
+        const actual = await target.run(spec);
+        assert.equal(actual.status, expected, id + "/" + kind + " " + (actual.debug ?? ""));
+      }
+    }
+  } finally {
+    await target.close();
+  }
 });
