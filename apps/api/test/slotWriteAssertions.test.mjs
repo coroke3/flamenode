@@ -134,3 +134,31 @@ test("MIG-0656: chunk session assertion uses exact millisecond expiry", () => {
     assert.throws(check, /malformed JSON/i);
   } finally { db.close(); }
 });
+
+test("MIG-0656 U02b-2: bounded selected-key/group checks reject even nonreserved and NULL-id phantoms", () => {
+  const a = row("a", " g "), b = row("b", " g "), solo = row("solo", "\u3000");
+  const noise = Array.from({ length: 2000 }, (_, i) => row("noise" + i, "noise-" + i));
+  const db = setup([a, b, solo, ...noise, row("foreign", " g ", { event_id: "event_2" }),
+    row("different", "g"), row("blank-peer", "\u3000")]);
+  try {
+    db.exec("ALTER TABLE slots ADD COLUMN start_time INTEGER; " +
+      "CREATE INDEX slots_event_idx ON slots(event_id, start_time); " +
+      "CREATE INDEX slots_reservation_group_idx ON slots(reservation_group_id)");
+    const selected = [a, b, solo];
+    assert.equal(check(db, selected), 1);
+    assert.equal(check(db, [solo]), 1, "Unicode blank group remains solo");
+    // Every raw-group member counts, regardless of current status.
+    db.exec("UPDATE slots SET reservation_group_id=' g ', status='available' WHERE id='noise1999'");
+    assert.throws(() => check(db, selected), /malformed JSON/i);
+    db.exec("UPDATE slots SET reservation_group_id='noise-1999' WHERE id='noise1999'");
+    assert.equal(check(db, selected), 1);
+    // SQLite's reduced TEXT PRIMARY KEY fixture permits NULL. Do not use
+    // NOT IN on the actual member ID, which would miss such a phantom.
+    db.exec("INSERT INTO slots(id,event_id,status,reservation_group_id) VALUES(NULL,'event_1','reserved',' g ')");
+    assert.throws(() => check(db, selected), /malformed JSON/i);
+    db.exec("DELETE FROM slots WHERE id IS NULL");
+    assert.equal(check(db, selected), 1);
+    db.exec("UPDATE slots SET reserved_x_id_snapshot='changed' WHERE id='b'");
+    assert.throws(() => check(db, selected), /malformed JSON/i);
+  } finally { db.close(); }
+});

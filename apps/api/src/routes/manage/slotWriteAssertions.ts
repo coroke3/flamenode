@@ -61,6 +61,10 @@ export function buildSlotReservedReleasePrecondition(
   // Compare both the complete live raw group membership and every selected
   // row's full CAS-sensitive fields. Reject phantoms, moves and stale rows
   // BEFORE the mutation, not only after a read outside the D1 batch.
+  // All selected rows must match by primary key, then any unselected member
+  // of the exact raw group in this event invalidates the batch. Drive the
+  // lookups from the bounded expected/group receipts instead of counting
+  // every matching row of an event; a phantom can stop the second scan early.
   return sql`
     WITH expected AS (
       SELECT
@@ -74,21 +78,10 @@ export function buildSlotReservedReleasePrecondition(
         json_extract(j.value, '$.x_user_id') AS x_user_id,
         json_extract(j.value, '$.reserved_x_id_snapshot') AS reserved_x_id_snapshot
       FROM json_each(${expected}) AS j
-    ),
-    actual AS (
-      SELECT s.* FROM slots AS s
-      WHERE s.event_id = ${canonicalId}
-        AND (
-          s.id IN (SELECT id FROM expected)
-          OR s.reservation_group_id IN (
-            SELECT value FROM json_each(${JSON.stringify([...byGroup.keys()])})
-          )
-        )
     )
     SELECT CASE WHEN
-      (SELECT COUNT(*) FROM actual) = ${rows.length}
-      AND (SELECT COUNT(*) FROM actual AS s
-        INNER JOIN expected AS e ON s.id = e.id
+      (SELECT COUNT(*) FROM expected AS e
+        CROSS JOIN slots AS s ON s.id = e.id
         WHERE s.event_id = e.event_id
           AND s.status = e.status
           AND s.version = e.version
@@ -98,6 +91,14 @@ export function buildSlotReservedReleasePrecondition(
           AND s.x_user_id IS e.x_user_id
           AND s.reserved_x_id_snapshot IS e.reserved_x_id_snapshot
       ) = ${rows.length}
-    THEN 1 ELSE json_extract('not-valid-json', '$') END
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(${JSON.stringify([...byGroup.keys()])}) AS g
+        CROSS JOIN slots AS s ON s.reservation_group_id = g.value
+        WHERE s.event_id = ${canonicalId}
+          AND NOT EXISTS (SELECT 1 FROM expected AS e WHERE s.id = e.id)
+      )
+    THEN 1 ELSE json_extract('not-valid-json', '
+  `;
+}) END
   `;
 }
