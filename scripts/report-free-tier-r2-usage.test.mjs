@@ -101,6 +101,35 @@ test("storage aggregates bucket/day lower bounds and does not claim storage-clas
   assert.match(storageReport.reason, /Standard-vs-Infrequent-Access/);
 });
 
+test("storage uses the maximum observed sample per bucket/day, not the sum of snapshots", () => {
+  const rows = storage([
+    ["bucket-a", "2026-12-01T00:00:00Z", 1_000_000_000, 10_000_000, 10, 0],
+    ["bucket-a", "2026-12-01T12:00:00Z", 1_200_000_000, 11_000_000, 12, 1],
+    ["bucket-a", "2026-12-01T23:00:00Z", 1_100_000_000, 12_000_000, 11, 0],
+    ["bucket-b", "2026-12-01T06:00:00Z", 2_000_000_000, 0, 20, 0],
+  ]);
+  const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: rows });
+  const [day] = report.analytics.storage.daily;
+  assert.equal(day.date, "2026-12-01");
+  assert.equal(day.bytes, 3_211_000_000);
+  assert.equal(day.objects, 32);
+  assert.equal(day.uploads, 1);
+  assert.equal(day.bucketCount, 2);
+  assert.equal(day.sampleCount, 4);
+  assert.equal(report.analytics.storage.lowerBoundGbMonth,
+    Number((3_211_000_000 / 30 / 1_000_000_000).toFixed(6)));
+  assert.equal(report.status, "NOT_VERIFIED");
+});
+
+test("storage rejects timestamps outside the exact UTC query window even on an included day", () => {
+  const afterWindow = storage([
+    ["bucket-a", "2026-12-03T12:00:00.001Z", 1_000_000_000, 0, 1, 0],
+  ]);
+  const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: afterWindow });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "malformed_storage_dimension");
+});
+
 test("missing datasets never become zero", () => {
   const noOps = buildR2UsageReport({ window, operationsRows: [], storageRows: storage() });
   assert.equal(noOps.status, "NOT_VERIFIED");
@@ -129,7 +158,7 @@ test("malformed counts, storage rows, duplicate bucket/day and month drift fail 
   }
   const duplicate = storage().concat(storage().slice(0, 1));
   const duplicateReport = buildR2UsageReport({ window, operationsRows: operations(), storageRows: duplicate });
-  assert.equal(duplicateReport.reason, "duplicate_bucket_day_storage_row");
+  assert.equal(duplicateReport.reason, "duplicate_bucket_timestamp_storage_row");
   const outside = storage([["bucket-a", "2026-11-30T00:00:00Z", 1, 1, 1, 0]]);
   const outsideReport = buildR2UsageReport({ window, operationsRows: operations(), storageRows: outside });
   assert.equal(outsideReport.reason, "malformed_storage_dimension");

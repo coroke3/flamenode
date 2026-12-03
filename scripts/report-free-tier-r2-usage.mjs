@@ -101,11 +101,16 @@ export function getCurrentUtcMonthWindow(now = new Date()) {
   };
 }
 
-function parseUtcDay(value) {
-  if (typeof value !== "string") return null;
-  const parsed = new Date(value);
+function parseUtcInstant(value) {
+  if (typeof value !== "string" ||
+      !/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$/.test(value)) {
+    return null;
+  }
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return null;
+  const parsed = new Date(timestamp);
   if (!Number.isFinite(parsed.getTime())) return null;
-  return parsed.toISOString().slice(0, 10);
+  return { timestamp, day: parsed.toISOString().slice(0, 10) };
 }
 
 function summarizeOperations(rows) {
@@ -151,37 +156,73 @@ function summarizeStorage(rows, window) {
   if (!Array.isArray(rows) || rows.length === 0) return { error: "missing_storage_dataset" };
   if (rows.length >= MAX_R2_ANALYTICS_ROWS) return { error: "analytics_row_limit_reached", details: { dataset: "storage", rowLimit: MAX_R2_ANALYTICS_ROWS } };
 
-  const seen = new Set();
-  const daily = new Map();
+  const startMs = Date.parse(window.start);
+  const endMs = Date.parse(window.end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+    return { error: "invalid_month_window" };
+  }
+
+  // R2 storage analytics can return multiple datetime samples for the same
+  // bucket on one UTC day. Billing uses each day's peak storage, so retain
+  // the maximum observed bucket/day sample instead of summing snapshots.
+  const bucketDays = new Map();
+  const seenSamples = new Set();
   const buckets = new Set();
   for (const row of rows) {
     const bucket = row?.dimensions?.bucketName;
-    const day = parseUtcDay(row?.dimensions?.datetime);
-    if (typeof bucket !== "string" || bucket.length === 0 || !day ||
-        day < window.startDate || day > window.endDate) {
+    const datetime = row?.dimensions?.datetime;
+    const instant = parseUtcInstant(datetime);
+    if (typeof bucket !== "string" || bucket.length === 0 || !instant ||
+        instant.timestamp < startMs || instant.timestamp > endMs) {
       return { error: "malformed_storage_dimension" };
     }
-    const key = `${day}\u0000${bucket}`;
-    if (seen.has(key)) return { error: "duplicate_bucket_day_storage_row", details: { bucketName: bucket, date: day } };
-    seen.add(key);
+    const bucketDayKey = `${instant.day}\\u0000${bucket}`;
+    const sampleKey = `${bucketDayKey}\\u0000${instant.timestamp}`;
+    if (seenSamples.has(sampleKey)) {
+      return { error: "duplicate_bucket_timestamp_storage_row", details: { bucketName: bucket, date: instant.day } };
+    }
+    seenSamples.add(sampleKey);
+
     const payload = safeNonNegativeInteger(row.max?.payloadSize);
     const metadata = safeNonNegativeInteger(row.max?.metadataSize);
     const objects = safeNonNegativeInteger(row.max?.objectCount);
     const uploads = safeNonNegativeInteger(row.max?.uploadCount);
     if (payload === null || metadata === null || objects === null || uploads === null) {
-      return { error: "malformed_storage_value", details: { bucketName: bucket, date: day } };
+      return { error: "malformed_storage_value", details: { bucketName: bucket, date: instant.day } };
     }
     const bytes = payload + metadata;
     if (!Number.isSafeInteger(bytes)) return { error: "storage_count_overflow" };
-    const prior = daily.get(day) ?? { bytes: 0, objects: 0, uploads: 0 };
-    prior.bytes += bytes;
-    prior.objects += objects;
-    prior.uploads += uploads;
-    if (!Number.isSafeInteger(prior.bytes) || !Number.isSafeInteger(prior.objects) || !Number.isSafeInteger(prior.uploads)) {
+
+    const prior = bucketDays.get(bucketDayKey) ?? {
+      day: instant.day, bucket, bytes: 0, objects: 0, uploads: 0, sampleCount: 0,
+    };
+    prior.bytes = Math.max(prior.bytes, bytes);
+    prior.objects = Math.max(prior.objects, objects);
+    prior.uploads = Math.max(prior.uploads, uploads);
+    prior.sampleCount += 1;
+    if (!Number.isSafeInteger(prior.sampleCount)) return { error: "storage_count_overflow" };
+    bucketDays.set(bucketDayKey, prior);
+    buckets.add(bucket);
+  }
+
+  // Sum each bucket's observed daily peak once. Missing bucket/day samples
+  // remain absent evidence; they are never filled with zero.
+  const daily = new Map();
+  for (const bucketDay of bucketDays.values()) {
+    const prior = daily.get(bucketDay.day) ?? {
+      bytes: 0, objects: 0, uploads: 0, bucketCount: 0, sampleCount: 0,
+    };
+    prior.bytes += bucketDay.bytes;
+    prior.objects += bucketDay.objects;
+    prior.uploads += bucketDay.uploads;
+    prior.bucketCount += 1;
+    prior.sampleCount += bucketDay.sampleCount;
+    if (!Number.isSafeInteger(prior.bytes) || !Number.isSafeInteger(prior.objects) ||
+        !Number.isSafeInteger(prior.uploads) || !Number.isSafeInteger(prior.bucketCount) ||
+        !Number.isSafeInteger(prior.sampleCount)) {
       return { error: "storage_count_overflow" };
     }
-    daily.set(day, prior);
-    buckets.add(bucket);
+    daily.set(bucketDay.day, prior);
   }
 
   const dailyRows = [...daily.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, ...value }));
@@ -203,13 +244,14 @@ function summarizeStorage(rows, window) {
     billingPeriodDays: R2_FREE_TIER_LIMITS.storageBillingPeriodDays,
     comparisonStatus: "NOT_VERIFIED",
     daily: dailyRows,
-    reason: "Storage analytics does not provide Standard-vs-Infrequent-Access attribution in this report; missing bucket/day rows are treated as absent evidence, not zero; incomplete multipart upload bytes are not exposed. The lower-bound estimate is not a billing measurement.",
+    reason: "For each bucket/day, the report uses the maximum observed payload plus metadata across datetime samples, then sums those bucket/day peaks. Missing bucket/day samples remain absent evidence, not zero. Analytics sampling may omit the true daily peak; storage-class attribution is not verified by the documented dataset, and incomplete multipart upload bytes are not exposed. The result is a lower-bound estimate, not a billing measurement.",
   };
 }
 
 export function buildR2UsageReport({ window, operationsRows, storageRows }) {
   if (!window || typeof window.month !== "string" || !Number.isInteger(window.daysInMonth) || window.daysInMonth < 28 || window.daysInMonth > 31 ||
-      typeof window.startDate !== "string" || typeof window.endDate !== "string") {
+      typeof window.startDate !== "string" || typeof window.endDate !== "string" ||
+      typeof window.start !== "string" || typeof window.end !== "string") {
     return baseReport(null, "invalid_month_window");
   }
   const operations = summarizeOperations(operationsRows);

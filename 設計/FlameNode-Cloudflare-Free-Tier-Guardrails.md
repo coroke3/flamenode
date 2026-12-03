@@ -17,7 +17,7 @@ FlameNode を Cloudflare の無料枠を中心に運用し、従量課金が発�
 | Workers Static Assets | 静的アセットリクエストは無料・無制限扱い。`run_worker_first`を全体へ適用せず、公開アセットをWorker invocationなしで配信する。 | `_next/static`などビルド時に固定できるファイルを `.open-next/assets` から配信する。 |
 | D1 | Free は rows read 5,000,000/day、rows written 100,000/day、storage 5GB total。 | フルスキャン禁止、インデックス必須、一覧は事前生成 JSON を優先する。 |
 | Durable Objects | Free でも SQLite backend の Durable Objects を利用できる。Requests 100,000/day、Duration 13,000 GB-s/day、SQLite rows read 5,000,000/day、rows written 100,000/day が目安。 | 閲覧数の短期集約先に使う。ただし1再生ごとに Worker/DO request は消費するため、バースト時はサンプリングまたは停止する。 |
-| R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free（Free枠はStandard storageのみ）。Account bucket allowanceは100,000件、超過分はbucket-month課金。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。月次使用量はread-only GraphQLレポートで観測するが、adaptive analytics / storage class / bucket count帰属の限界があるためownerのDashboard/billing照合までNOT_VERIFIED。 |
+| R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free（Free枠はStandard storageのみ）。Account bucket allowanceは100,000件、超過分はbucket-month課金。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。月次使用量はread-only GraphQLレポートで観測する。Storage datetimeサンプルはbucket/dayごとの最大payload+metadataを採用してdaily peakを近似し、30日basisのlower boundとして扱う。adaptive analytics / storage class / bucket count帰属の限界があるためownerのDashboard/billing照合までNOT_VERIFIED。 |
 | Workers KV | Free は reads 100,000/day、writes/deletes/list 1,000/day、storage 1GB。 | 高頻度更新には使わず、Worker cursor・機能フラグ・軽量キャッシュに限定する。 |
 | Queues | Free は 10,000 operations/day、メッセージ保持24時間。通常1メッセージの配送に write/read/delete の3操作がかかる。 | YouTube 同期や通知のキューに使う場合は1日約3,000件程度を安全圏にし、重い一括投入は避ける。 |
 
