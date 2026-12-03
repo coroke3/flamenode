@@ -435,7 +435,7 @@ test("MIG-0716 U01a: actual CURRENT page JSX preserves text/order/links/summary/
     }));
     const emptyProfile = Object.fromEntries(Object.keys(baseline.initialProfile).map(key => [key, ""]));
     cases.push(formPageData(kind, { initialProfile: emptyProfile, ...(kind === "slotted"
-      ? { activeXName: "", slot: { ...baseline.slot, start_time: 0, end_time: 0, display_name: "", slot_label: "", reserved_at_x_id: "", has_reservation_group: false } }
+      ? { activeXName: "", slot: { ...baseline.slot, start_time: 0, end_time: 0, display_name: "", slot_label: "", reserved_at_x_id: "", has_reservation_group: false, group_size: 1 } }
       : { eventQuery: "", eventOptions: [] }) }));
     if (kind === "slotted") cases.push(formPageData(kind, { activeXName: null,
       initialProfile: { ...baseline.initialProfile, display_name: baseline.user.name },
@@ -599,6 +599,16 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
       { eventOptions: [fixed, { ...unrelated, id: "" }] },
       { slot: { ...slotted.slot, id: "" } },
       { event: { ...slotted.event, id: "" }, eventOptions: [{ ...fixed, id: "" }] },
+      { event: { ...slotted.event, title: "FOREIGN_TITLE" } },
+      { eventOptions: [{ ...fixed, title: "FOREIGN_OPTION" }] },
+      { slot: { ...slotted.slot, group_size: 0 } },
+      { slot: { ...slotted.slot, group_size: 1.5 } },
+      { slot: { ...slotted.slot, group_size: Number.MAX_SAFE_INTEGER + 1 } },
+      { slot: { ...slotted.slot, has_reservation_group: false } },
+      { slot: { ...slotted.slot, has_reservation_group: false, group_size: 1 } },
+      { slot: { ...slotted.slot, start_time: null } },
+      { slot: { ...slotted.slot, end_time: null } },
+      { slot: { ...slotted.slot, end_time: slotted.slot.start_time - 1 } },
     ];
     for (const [i, override] of malformed.entries()) {
       guarded.push(React.createElement(Slotted, { key: "malformed-fixed-" + i, ...pageProps(formPageData("slotted", override)) }));

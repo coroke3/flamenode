@@ -774,3 +774,69 @@ test("MIG-0716 U01b: opaque Entry receipts cannot publish a form, redirect or au
     }
   }
 });
+
+test("MIG-0716 U01b: slotted header and fixed event agree with the same producer summary", async () => {
+  const good=slottedRead(), fixed=good.eventOptions[0];
+  const other={...fixed,id:"extra",title:"その他"};
+  const terminal={...good,eventOptions:[other]};
+  const malformed=[
+    {event:{...good.event,title:"FOREIGN_TITLE"}},
+    {eventOptions:[{...fixed,title:"FOREIGN_OPTION"}]},
+    {slot:{...good.slot,group_size:0}},
+    {slot:{...good.slot,group_size:-1}},
+    {slot:{...good.slot,group_size:1.5}},
+    {slot:{...good.slot,group_size:Number.MAX_SAFE_INTEGER+1}},
+    {slot:{...good.slot,group_size:2}},
+    {slot:{...good.slot,start_time:10,end_time:null}},
+    {slot:{...good.slot,start_time:null,end_time:10}},
+    {slot:{...good.slot,start_time:10,end_time:11}},
+    {slot:{...good.slot,start_time:10,end_time:9}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:2,start_time:10,end_time:9}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:2,start_time:10,end_time:null}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:0}},
+  ];
+  const valid=[
+    {},
+    {slot:{...good.slot,start_time:0,end_time:0}},
+    {slot:{...good.slot,start_time:-10.5,end_time:-10.5}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:1}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:1,start_time:10,end_time:10}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:2}},
+    {slot:{...good.slot,has_reservation_group:true,group_size:2,start_time:10,end_time:30.5}},
+    {event:{...good.event,title:""},eventOptions:[{...fixed,title:""}]},
+  ];
+  for(const [patch,accepted] of [...malformed.map(x=>[x,false]),...valid.map(x=>[x,true])]){
+    for(const paged of [false,true]){
+      const base={...good,...patch};
+      const first={...base,eventOptions:paged?[other,...base.eventOptions]:base.eventOptions,
+        truncated:paged,nextOffset:paged?1:null};
+      const second={...base,eventOptions:[{...other,id:"last"}],truncated:false,nextOffset:null};
+      let calls=0;
+      const result=await createPersonalApi(async(_target,init)=>{
+        assert.equal(init.method,"GET");
+        return respond(200,[first,second][calls++]);
+      }).getSlottedEntry("slot_1");
+      assert.equal(calls,accepted&&paged?2:1);
+      if(!accepted)assert.deepEqual(result,{status:"unavailable"});
+      else {
+        assert.equal(result.status,"ok");
+        assert.deepEqual(result.data.slot,base.slot);
+        assert.deepEqual(result.data.event,base.event);
+        assert.deepEqual(result.data.eventOptions,paged?[...first.eventOptions,...second.eventOptions]:first.eventOptions);
+      }
+    }
+  }
+  // A continuation must not carry a different group summary even when it
+  // would otherwise be coherent for a separate slot snapshot.
+  const first={...good,eventOptions:[fixed,other],truncated:true,nextOffset:1};
+  for(const patch of [
+    {slot:{...good.slot,has_reservation_group:true,group_size:2}},
+    {slot:{...good.slot,start_time:10,end_time:10}},
+    {event:{...good.event,title:"changed"}},
+  ]){
+    let calls=0;
+    assert.deepEqual(await createPersonalApi(async()=>respond(200,[first,{...terminal,...patch}][calls++]))
+      .getSlottedEntry("slot_1"),{status:"unavailable"});
+    assert.equal(calls,2);
+  }
+});

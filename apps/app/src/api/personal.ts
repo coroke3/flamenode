@@ -141,6 +141,25 @@ export function validEntryQuestionOption(option: EntryQuestionOption): boolean {
   return true;
 }
 
+// The fixed event header and its selectable option are projected from the
+// same event in the slotted producer's SQL statement. A grouped slot uses
+// the count and numeric min/max plus a nonnegative gap; an ordinary slot
+// uses its own start for both endpoints. Do not repair conflicting receipts.
+type SlottedReady = Extract<SlottedEntryResponse, { kind: "ready" }>;
+export function validSlottedEntrySummary(page: Pick<SlottedReady, "slot" | "event" | "eventOptions">): boolean {
+  const { slot, event, eventOptions } = page;
+  if (!slot.id || !event.id || !Number.isSafeInteger(slot.group_size) || slot.group_size < 1 ||
+      (!slot.has_reservation_group && slot.group_size !== 1)) return false;
+  const start = slot.start_time, end = slot.end_time;
+  if (start === null || end === null) {
+    if (start !== end) return false;
+  } else if (!Number.isFinite(start) || !Number.isFinite(end) || end < start ||
+      (!slot.has_reservation_group && end !== start)) return false;
+  // Preserve CURRENT ordering: the fixed option need not be first.
+  const fixed = eventOptions.find(option => option.id === event.id);
+  return fixed !== undefined && fixed.title === event.title;
+}
+
 function appendUniqueOptions<T extends EntryQuestionOption>(
   target: T[],
   seen: Set<string>,
@@ -245,9 +264,9 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const seen = new Set<string>();
       // A ready response must belong to the requested slot and include the fixed
       // event exactly once, even if the first page is already complete.
-      if (!slot || initial.slot.id !== slot || !initial.event.id ||
+      if (!slot || initial.slot.id !== slot || !validSlottedEntrySummary(initial) ||
           !validEntryFormIdentity(initial) ||
-          !appendUniqueOptions([], seen, options) || !seen.has(initial.event.id)) {
+          !appendUniqueOptions([], seen, options)) {
         return { status: "unavailable" };
       }
       // The fixed event is included once in page zero, possibly prepended.
