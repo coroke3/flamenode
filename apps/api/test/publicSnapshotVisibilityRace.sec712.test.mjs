@@ -219,7 +219,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("SEC-712 mounted Hono: unrelated same-ID event fence does not hide public video overlay", async (t) => {
+  test("SEC-712 mounted Hono: event namespace collision does not bypass private video visibility", async (t) => {
     const { app } = await import("../src/app.ts");
     const { createSqlite, createD1, createFakeKv } = await import("./support/publicEventsHarness.mjs");
     const { resetOperationModeCachesForTests } = await import("../src/routes/live/operationMode.ts");
@@ -227,26 +227,33 @@ if (runUnderRootTsx(import.meta.url)) {
     t.after(() => sqlite.close());
     const db = createD1(sqlite);
     for (const videoRequestId of ["vid-safe", "yt-safe"]) {
-      for (const canonicalBlocked of [false, true]) {
-        resetOperationModeCachesForTests();
-        const h = fixture({ videoRequestId, extraEntities: [
-          { entity_type: "event", entity_id: videoRequestId, fence_token: "fence-collision", blocked_at: 1700000000 },
-          ...(canonicalBlocked ? [
-            { entity_type: "video", entity_id: "vid-safe", fence_token: "fence-video", blocked_at: 1700000000 },
-          ] : []),
-        ] });
-        const response = await app.request(`/api/videos/${videoRequestId}/viewer-overlay`, {}, {
-          DB: db, KV: createFakeKv(), BUCKET: h.bucket,
-          FORCE_STATIC_ONLY: "1", PUBLIC_VISIBILITY_GUARD_MODE: "enforce",
-        });
-        assert.equal(response.status, canonicalBlocked ? 404 : 200);
-        assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
-        assert.deepEqual(h.calls, ["GET " + manifestKey, "GET videos/" + videoRequestId + ".json",
-          ...(canonicalBlocked ? [] : ["HEAD " + manifestKey])]);
-        if (canonicalBlocked) assert.deepEqual(await response.json(), { error: "video_not_found" });
-        else assert.deepEqual((await response.json()).playlistItems, []);
-        assert.equal(db.stats.statements, 0);
-        assert.equal(db.stats.writes, 0);
+      for (const videoVisibility of ["public", "private"]) {
+        for (const canonicalBlocked of [false, true]) {
+          resetOperationModeCachesForTests();
+          const h = fixture({ videoRequestId, videoVisibility, extraEntities: [
+            { entity_type: "event", entity_id: videoRequestId, fence_token: "fence-collision", blocked_at: 1700000000 },
+            ...(canonicalBlocked ? [
+              { entity_type: "video", entity_id: "vid-safe", fence_token: "fence-video", blocked_at: 1700000000 },
+            ] : []),
+          ] });
+          const response = await app.request(`/api/videos/${videoRequestId}/viewer-overlay`, {}, {
+            DB: db, KV: createFakeKv(), BUCKET: h.bucket,
+            FORCE_STATIC_ONLY: "1", PUBLIC_VISIBILITY_GUARD_MODE: "enforce",
+          });
+          const allowed = videoVisibility === "public" && !canonicalBlocked;
+          assert.equal(response.status, allowed ? 200 : 404);
+          assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+          assert.deepEqual(h.calls, [
+            "GET " + manifestKey,
+            "GET videos/" + videoRequestId + ".json",
+            ...(allowed ? ["HEAD " + manifestKey] : []),
+          ]);
+          if (allowed) assert.deepEqual((await response.json()).playlistItems, []);
+          else assert.deepEqual(await response.json(), { error: "video_not_found" });
+          assert.equal(db.stats.statements, 0);
+          assert.equal(db.stats.batches, 0);
+          assert.equal(db.stats.writes, 0);
+        }
       }
     }
   });
