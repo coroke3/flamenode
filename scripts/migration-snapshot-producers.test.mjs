@@ -778,15 +778,21 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
       },
     };
   }
+  let responseBodyBytes=0;
+  const respond=(value,status)=>{
+    const body=JSON.stringify(value);
+    responseBodyBytes+=Buffer.byteLength(body);
+    return new Response(body,{status});
+  };
   const fetchFn=async (_url,init)=>{
     assert.equal(init.method,"POST");
     assert.equal(init.headers.Authorization,"Bearer "+secret);
     const {sql,params}=JSON.parse(init.body);
     recordQuery(queries,sql,params);
     try {
-      return new Response(JSON.stringify({success:true,result:[{success:true,results:sqlite.prepare(sql).all(...params)}]}),{status:200});
+      return respond({success:true,result:[{success:true,results:sqlite.prepare(sql).all(...params)}]},200);
     } catch {
-      return new Response(JSON.stringify({success:false,errors:[{code:17}]}),{status:400});
+      return respond({success:false,errors:[{code:17}]},400);
     }
   };
   const logs=[];const warn=console.warn, log=console.log;
@@ -809,6 +815,15 @@ test("MIG-0509 T01: D1 REST CLI reads only SELECTs and emits byte-identical snap
   try {
     assert.ok(queries.length>0&&queries.length<=200,"read-only D1 budget exceeded");
     assert.equal(cli.report.d1Statements,queries.length);
+    assert.equal(cli.report.d1ResponseBytes,responseBodyBytes,"reported bytes equal the response bodies consumed by D1 Fetch");
+    assert.equal(cli.report.d1ReadReceipts.reduce((total,receipt)=>total+receipt.statements,0),cli.report.d1Statements,
+      "scoped receipt statement totals reconcile with the build counter");
+    assert.equal(cli.report.d1ReadReceipts.reduce((total,receipt)=>total+receipt.responseBytes,0),cli.report.d1ResponseBytes,
+      "scoped receipt byte totals reconcile with the build counter");
+    for (const receipt of cli.report.d1ReadReceipts) {
+      assert.ok(receipt.statements>0);
+      assert.ok(receipt.maxResponseBytes>0&&receipt.maxResponseBytes<=receipt.responseBytes);
+    }
     assert.equal(logs.join("\\n").includes(secret),false,"token leaked into logs");
     const baseline=await produceSnapshots({db:recordingReadOnly(sqlite,direct),scratch:d1(scratch,localQueries),mode:"batched",generation:"gen-1",nowSec:NOW,trending:TRENDING});
     assert.equal(baseline.report.d1Statements,direct.length);

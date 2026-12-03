@@ -1027,6 +1027,51 @@ export function parseSnapshotCliArgs(argv: readonly string[]): SnapshotCliArgs {
   };
 }
 
+function assertD1ReadReceiptConsistency(
+  report: ProduceReport,
+  reader: ReturnType<typeof openD1HttpReader>,
+): void {
+  const reported = report.d1ReadReceipts;
+  const observed = reader.readReceipts();
+  const sum = (field: "statements" | "responseBytes"): number | null => {
+    let total = 0;
+    for (const receipt of reported) {
+      const value = receipt[field];
+      if (!Number.isSafeInteger(value) || value < 0 || !Number.isSafeInteger(total + value)) return null;
+      total += value;
+    }
+    return total;
+  };
+  const invalid = reported.some((receipt) =>
+    typeof receipt.scope !== "string" ||
+    !/^[A-Za-z0-9:_-]{1,96}$/.test(receipt.scope) ||
+    !Number.isSafeInteger(receipt.statements) || receipt.statements < 1 ||
+    !Number.isSafeInteger(receipt.responseBytes) || receipt.responseBytes < 0 ||
+    !Number.isSafeInteger(receipt.maxResponseBytes) || receipt.maxResponseBytes < 0 ||
+    receipt.maxResponseBytes > receipt.responseBytes
+  );
+  const sameReceipts = reported.length === observed.length && reported.every((receipt, index) => {
+    const actual = observed[index];
+    return actual !== undefined &&
+      receipt.scope === actual.scope &&
+      receipt.statements === actual.statements &&
+      receipt.responseBytes === actual.responseBytes &&
+      receipt.maxResponseBytes === actual.maxResponseBytes;
+  });
+  const statementTotal = sum("statements");
+  const responseByteTotal = sum("responseBytes");
+  if (
+    invalid || !sameReceipts ||
+    statementTotal === null || responseByteTotal === null ||
+    statementTotal !== reader.statements() ||
+    statementTotal !== report.d1Statements ||
+    responseByteTotal !== reader.responseBytes() ||
+    responseByteTotal !== report.d1ResponseBytes
+  ) {
+    throw new Error("snapshot producer: D1 capacity receipts do not reconcile");
+  }
+}
+
 export async function main(argv: string[], options: SnapshotCliOptions = {}): Promise<ProduceResult> {
   const args = parseSnapshotCliArgs(argv);
   const env = options.env ?? process.env;
@@ -1057,6 +1102,7 @@ export async function main(argv: string[], options: SnapshotCliOptions = {}): Pr
     getD1ReadReceipts: d1Reader?.readReceipts,
     getD1ResponseBytes: d1Reader?.responseBytes,
   });
+  if (d1Reader) assertD1ReadReceiptConsistency(result.report, d1Reader);
   const buildEnv = writeSnapshotDir(args.out, result);
   if (!options.quiet) {
     console.log(JSON.stringify({ report: result.report, env: buildEnv }, null, 2));
