@@ -593,3 +593,38 @@ test("SA-084 concurrent permission-row insert triggers snapshot CAS rollback, no
     s.sqlite.close();
   }
 });
+
+test("SA-084 late video witness change refuses the entire permission/audit/outbox/rebuild batch", async () => {
+  for (const [column, value, actor] of [
+    ["creator_x_user_id", "x_other", "u_owner"],
+    ["creator_x_user_id", null, "u_admin"],
+    ["primary_event_id", "ev2", "u_admin"],
+    ["primary_event_id", null, "u_admin"],
+    ["visibility_status", "private", "u_admin"],
+    ["submitted_by_user_id", "u_other", "u_admin"],
+    ["title", "Changed concurrently", "u_admin"],
+  ]) {
+    let injected = 0;
+    const s = integration({ as: actor, beforeBatch(sqlite) {
+      injected++;
+      sqlite.prepare("UPDATE videos SET " + column + "=? WHERE id='v_pub'").run(value);
+    } });
+    try {
+      const res = await s.send("POST", "/api/videos/v_pub/collaborators/batch", {
+        video_id: "v_pub", edit_privilege_mode: actor === "u_admin" ? "admin" : "normal", notify: false,
+        intents: [{ x_user_id: "x_other", display_name: "Other", intent: "on" }],
+      });
+      assert.equal(injected, 1, "race must execute after preflight, before batch: " + column);
+      assert.equal(res.status, 500, await res.clone().text());
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal((await res.json()).ok, false);
+      assert.equal(s.d1.stats.batches, 1);
+      assert.equal(s.sqlite.prepare("SELECT " + column + " AS v FROM videos WHERE id='v_pub'").get().v, value);
+      for (const table of ["video_members","audit_logs","static_rebuild_queue","notification_outbox"]) {
+        assert.equal(s.count(table), 0, table + " must not contain failed permission mutations");
+      }
+      assert.equal(s.wakeLoads(), 0);
+      assert.equal(s.queueMessages.length, 0);
+    } finally { s.sqlite.close(); }
+  }
+});

@@ -34,6 +34,10 @@ function world() {
     portfolio_contact TEXT, youtube_channel_url TEXT, other_social_links TEXT,
     creative_start_date TEXT, approval_status TEXT
   )`);
+  sqlite.exec(`CREATE TABLE videos (
+    id TEXT PRIMARY KEY, creator_x_user_id TEXT, primary_event_id TEXT,
+    visibility_status TEXT, submitted_by_user_id TEXT, title TEXT
+  )`);
   const add = (row) => sqlite.prepare(
     "INSERT INTO video_members (" + COLS.join(", ") + ") VALUES (" +
       COLS.map(() => "?").join(", ") + ")",
@@ -287,5 +291,39 @@ test("MIG-0650 rejected X profile race rolls back preceding writes in one strict
     );
   } finally {
     w.sqlite.close();
+  }
+});
+
+test("MIG-0650 SA-082..084 target witness rejects late video changes in the same permission CAS", () => {
+  for (const initial of [
+    ["x_owner", "ev1", "public", "u_owner", "title"],
+    [null, null, "private", "u_owner", "題名"],
+  ]) {
+    const w = world();
+    try {
+      const keys = ["creator_x_user_id", "primary_event_id", "visibility_status", "submitted_by_user_id", "title"];
+      const snapshot = { id: "v1", ...Object.fromEntries(keys.map((key, i) => [key, initial[i]])) };
+      w.sqlite.prepare("INSERT INTO videos VALUES (?, ?, ?, ?, ?, ?)").run("v1", ...initial);
+      w.sqlite.prepare("INSERT INTO videos VALUES (?, ?, ?, ?, ?, ?)").run("v2", ...initial);
+      const row = member("m1", "v1", "alice");
+      w.add(row);
+      const guard = buildPermissionSetGuardSql("v1", ["alice"], [row], [], snapshot);
+      const legacy = buildPermissionSetGuardSql("v1", ["alice"], [row]);
+      assert.doesNotThrow(() => w.execGuard(guard));
+      assert.throws(() => buildPermissionSetGuardSql("v1", ["alice"], [row], [], {...snapshot, id:"v2"}),
+        /permission_mutation_target_mismatch/);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i], other = initial[i] === null ? "changed" : null;
+        w.sqlite.prepare("UPDATE videos SET " + key + "=? WHERE id='v2'").run(other);
+        assert.doesNotThrow(() => w.execGuard(guard), "unrelated video must not invalidate target");
+        w.sqlite.prepare("UPDATE videos SET " + key + "=? WHERE id='v1'").run(other);
+        assert.doesNotThrow(() => w.execGuard(legacy), "legacy member CAS does not witness video");
+        assert.throws(() => w.execGuard(guard), /./, key);
+        w.sqlite.prepare("UPDATE videos SET " + key + "=? WHERE id='v1'").run(initial[i]);
+        assert.doesNotThrow(() => w.execGuard(guard));
+      }
+      w.sqlite.prepare("DELETE FROM videos WHERE id='v1'").run();
+      assert.throws(() => w.execGuard(guard), /./, "missing target");
+    } finally { w.sqlite.close(); }
   }
 });

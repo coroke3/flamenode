@@ -9,6 +9,7 @@ import {
   buildMemberPermissionBulkUpdateSql,
   buildPermissionSetGuardSql,
   buildXUsersBulkInsertSql,
+  type PermissionVideoWitness,
 } from "./permissionSql.ts";
 
 type VideoMemberRow = typeof videoMembers.$inferSelect;
@@ -32,6 +33,7 @@ export function buildPermissionMutationBatch(
     grantXids: readonly string[];
     existingRows: readonly VideoMemberRow[];
     currentHiddenEditorCount: number;
+    expectedVideo?: PermissionVideoWitness;
     plan: ReturnType<typeof planVideoPermissionChanges>;
   },
 ): {
@@ -75,7 +77,7 @@ export function buildPermissionMutationBatch(
   }
   const statements: BatchItem<"sqlite">[] = [];
   const expectedChanges: Array<number | null> = [];
-  statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows, grantXids)));
+  statements.push(db.run(buildPermissionSetGuardSql(videoId, xids, existingRows, grantXids, input.expectedVideo)));
   expectedChanges.push(null);
   if (plan.insertHiddenRows.length > 0 || plan.deleteHiddenIds.length > 0) {
     statements.push(db.run(buildHiddenEditorCountGuardSql(videoId, currentHiddenEditorCount)));

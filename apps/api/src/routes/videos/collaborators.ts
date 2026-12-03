@@ -212,6 +212,7 @@ async function executePermissionWrite(
     const { xids, grantXids, existingRows, currentHiddenEditorCount, plan } = preparation;
     const mutation = buildPermissionMutationBatch(db, {
       videoId: video.id, xids, grantXids, existingRows, currentHiddenEditorCount, plan,
+      expectedVideo: video,
     });
     const statements = [...mutation.statements];
     const expected: Array<number | null> = [...mutation.expectedChanges];

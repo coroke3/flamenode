@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import type { videoMembers, xUsers } from "@flamenode/db/schema";
+import type { videoMembers, videos, xUsers } from "@flamenode/db/schema";
 import {
   compareSqliteBinaryText,
   toVideoMemberSnapshotRow,
@@ -7,6 +7,8 @@ import {
 } from "./memberSetSnapshot.ts";
 
 type VideoMemberRow = typeof videoMembers.$inferSelect;
+export type PermissionVideoWitness = Pick<typeof videos.$inferSelect,
+  "id" | "creator_x_user_id" | "primary_event_id" | "visibility_status" | "submitted_by_user_id" | "title">;
 
 /**
  * MIG-0650 U01: canonical D1 compare-and-swap precondition for collaborator
@@ -22,7 +24,23 @@ export function buildPermissionSetGuardSql(
   xids: readonly string[],
   expectedRows: readonly VideoMemberRow[],
   grantXids: readonly string[] = [],
+  expectedVideo?: PermissionVideoWitness,
 ) {
+  if (expectedVideo && expectedVideo.id !== videoId) throw new Error("permission_mutation_target_mismatch");
+  // The Hono candidate rechecks the video before-image used for authorization,
+  // notification and rebuild decisions. This is NOT a full actor-auth CAS:
+  // link/staff/role/admission freshness and secondary event links are separate.
+  const targetGuard = expectedVideo === undefined ? sql`1 = 1` : sql`
+      EXISTS (
+        SELECT 1 FROM videos
+        WHERE id = ${videoId}
+          AND creator_x_user_id IS ${expectedVideo.creator_x_user_id}
+          AND primary_event_id IS ${expectedVideo.primary_event_id}
+          AND visibility_status IS ${expectedVideo.visibility_status}
+          AND submitted_by_user_id IS ${expectedVideo.submitted_by_user_id}
+          AND title IS ${expectedVideo.title}
+      )
+    `;
   const xidsPayload = JSON.stringify([...xids].sort());
   const grantApprovalGuard = grantXids.length === 0
     ? sql`1 = 1`
@@ -58,6 +76,7 @@ export function buildPermissionSetGuardSql(
         )
       ) = json(${expectedPayload})
       AND ${grantApprovalGuard}
+      AND ${targetGuard}
       THEN 1
       ELSE json_extract('video-permission-set-conflict', '$')
     END
