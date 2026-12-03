@@ -760,7 +760,7 @@ test("U01 CAS read snapshots size once and rejects invalid size before text", as
   }
 });
 
-test("U01 CAS known metadata cannot bypass the decoded UTF-8 manifest cap", async () => {
+test("U01 CAS text-only known/unknown metadata cannot bypass the decoded UTF-8 manifest cap", async () => {
   const manifest = { schema_version: 1, revision: 2, generated_at: 1, entities: [] };
   const encoded = JSON.stringify(manifest);
   const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
@@ -771,14 +771,14 @@ test("U01 CAS known metadata cannot bypass the decoded UTF-8 manifest cap", asyn
     const unitBytes = Buffer.byteLength(unit);
     return prefix + unit.repeat(Math.floor(room / unitBytes)) + "a".repeat(room % unitBytes) + suffix;
   };
-  for (const unit of ["a", "あ", "😀"]) {
+  for (const unit of ["a", "\u00e9", "\u3042", "\ud83d\ude00", "\ud800", "\udc00", "a\ud83d\ude00\ud800\u3042\u00e9\udc00"]) {
     for (const target of [max - 1, max, max + 1]) {
       const text = atBytes(unit, target);
       assert.equal(Buffer.byteLength(text), target);
       // Use ordinary correct metadata or a small contradictory receipt.
-      // Retain the absent-metadata shared-reader fallback as well.
+      // Unknown metadata now uses the same local decoded cap and cleanup.
       for (const size of [undefined, 1, Math.min(target, max)]) {
-        for (const mode of target > max && size !== undefined
+        for (const mode of target > max
           ? ["direct", "create", "update"] : ["direct"]) {
           let gets = 0, puts = 0, cancels = 0, mutations = 0;
           const current = host({ BUCKET: {
@@ -804,7 +804,7 @@ test("U01 CAS known metadata cannot bypass the decoded UTF-8 manifest cap", asyn
                 mutateOnConflict: latest => { mutations++; return latest; },
               });
             await assert.rejects(run, { message: "public_visibility_manifest_too_large" });
-            assert.equal(cancels, size === undefined ? 0 : gets);
+            assert.equal(cancels, gets);
           }
           assert.equal(gets, mode === "direct" ? 1 : 3);
           assert.equal(puts, mode === "direct" ? 0 : 3);

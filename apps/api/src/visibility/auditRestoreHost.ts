@@ -139,6 +139,32 @@ async function readAuditManifestRawText(reader: ReadableStreamDefaultReader<Uint
   }
 }
 
+/** Exact UTF-8 cap without allocating an encoded body.
+ * Unpaired UTF-16 surrogates use TextEncoder's three-byte replacement;
+ * a valid pair costs four bytes total.
+ */
+function auditManifestTextFits(text: string): boolean {
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  let bytes = text.length;
+  if (bytes > max) return false;
+  if (bytes * 3 <= max) return true;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) continue;
+    if (code < 0x800) {
+      bytes += 1;
+    } else {
+      bytes += 2;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+    }
+    if (bytes > max) return false;
+  }
+  return true;
+}
+
 // A real R2 GET returns null only for absence. An existing object without
 // a usable ETag must not masquerade as a first-create snapshot. Validate
 // before consuming its body, and reuse this port for every CAS reread.
@@ -195,16 +221,11 @@ function auditManifestReadPort(bucket: R2Bucket) {
               if (typeof text !== "string") {
                 throw new Error("public_visibility_manifest_malformed");
               }
-              // The text-only adapter has no raw-byte proof. Keep its
-              // existing decoded-body cap even when it reports a size.
-              // At most three UTF-8 bytes per UTF-16 code unit; avoid encoding
-              // the small common case and the obviously oversized case.
-              // With no size the shared reader already checks actual bytes.
-              if (size !== undefined && (
-                text.length > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES ||
-                (text.length * 3 > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES &&
-                  new TextEncoder().encode(text).byteLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)
-              )) {
+              // Known-size native streams returned above after exact raw-byte
+              // proof. Other receipts keep the decoded UTF-8 ceiling. Reject
+              // locally before the shared reader can allocate an oversized
+              // encoding, and use the existing best-effort failure cleanup.
+              if (!auditManifestTextFits(text)) {
                 throw new Error("public_visibility_manifest_too_large");
               }
               return text;
