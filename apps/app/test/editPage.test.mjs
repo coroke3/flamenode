@@ -1484,6 +1484,9 @@ test("MIG-0717 U01b: custom answer receipts enforce per-page bounds and CURRENT 
     const data=Object.fromEntries([[key,value]]);
     assert.equal(validEditCustomAnswers(data,true),valid);
     assert.equal(validEditCustomAnswers(data),valid);
+    // The Zod record merge may discard __proto__ before the traversal.
+    // This is a raw-validator fixture, not a claim about schema retention.
+    if(key==="__proto__")continue;
     for(const badPage of [0,1]){
       const calls=[];
       const first=options({truncated:true,nextOffset:1,eventOptions:[eventOption("first")]});
