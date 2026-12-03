@@ -1236,13 +1236,21 @@ test("approved X IDs are bounded (LIMIT 100) and oversized JSON fails closed", a
     assert.equal(oversizedResponse.status, 503);
     assert.equal((await oversizedResponse.json()).reason, "db_unavailable");
     assert.equal(oversizedResponse.headers.get("cache-control"), "private, no-store");
-    assert.deepEqual(oversizedReceipts, ["!", "!"], "both joined and ToS fallback D1 receipts are bounded");
-    assert.equal(oversized.stats.reads, 2);
+    assert.deepEqual(oversizedReceipts, ["!"], "a returned invalid receipt does not trigger a provider retry");
+    assert.equal(oversized.stats.reads, 1);
     assert.equal(oversized.stats.batches, 0);
   }
 
   // Existing JS code-unit cap before JSON.parse: a lying/huge column value -> 503
-  const huge = { prepare: () => ({ bind: () => ({ first: async () => ({ is_tos_accepted: 1, terms_reaccept_required: 0, discord_id: null, discord_name: null, active_x_user_id: "x1", user_image: null, x_name: null, x_icon_url: null, x_approval_status: "approved", approved_x_ids_json: JSON.stringify(["a".repeat(9000)]) }) }) }) };
+  let hugeReads = 0;
+  const huge = { prepare: () => ({ bind: () => ({ first: async () => {
+    hugeReads++;
+    return { is_tos_accepted: 1, terms_reaccept_required: 0,
+      discord_id: null, discord_name: null, active_x_user_id: "x1", user_image: null, x_name: null, x_icon_url: null,
+      x_approval_status: "approved", approved_x_ids_json: JSON.stringify(["a".repeat(9000)]),
+      cost_guard_settings_id: "default", cost_guard_operation_mode: "normal",
+      cost_guard_disabled_features_json: null, cost_guard_exception_features_json: null, cost_guard_exception_until: null };
+  } }) }) };
   const hono = new Hono();
   const options = { loadSiteUrl: () => SITE, allowLocalPreview: () => false, activeX: { feature: "manage_event_update", requireApprovedActiveXId: true } };
   hono.use("*", async (c, next) => { c.set("user", { ...U("admin"), id: "u-1" }); c.set("sessionState", "user"); await next(); });
@@ -1251,6 +1259,83 @@ test("approved X IDs are bounded (LIMIT 100) and oversized JSON fails closed", a
   const r = await hono.request("/w", { method: "POST", headers: { Origin: SITE } }, { DB: huge });
   assert.equal(r.status, 503);
   assert.equal((await r.json()).reason, "db_unavailable");
+  assert.equal(hugeReads, 1, "valid identity/settings receipts isolate the oversized X receipt");
+});
+
+test("MIG-0689: invalid approved-X receipt preserves identity and CostGuard denial priority", async () => {
+  const { loadTosState } = await import("../src/middleware/writeOrigin.ts");
+  const activeX = { requireApprovedActiveXId: true };
+  const schedules = [
+    ["banned", { ...U("admin", "x1"), is_banned: 1 }, "maintenance", "", 403, "banned"],
+    ["terms", U("admin", "x1"), "maintenance", 'UPDATE "user" SET is_tos_accepted=0', 403, "tos_required"],
+    ["reaccept", U("admin", "x1"), "maintenance", "INSERT INTO terms_versions VALUES ('major-v','major',100,100)", 403, "tos_reaccept_required"],
+    ["role", U("moderator", "x1"), "maintenance", "", 403, "forbidden"],
+    ["mode", U("admin", "x1"), "maintenance", "", 503, "maintenance_mode"],
+    ["missing", U("admin", "x1"), null, "", 503, "maintenance_mode"],
+    ["feature", U("admin", "x1"), "normal", "UPDATE system_settings SET disabled_features_json='[\"manage_event_update\"]'", 503, "cost_guard_blocked"],
+    ["malformed-settings", U("admin", "x1"), "normal", "UPDATE system_settings SET disabled_features_json='!'", 503, "cost_guard_blocked"],
+    ["active-X", U("admin", "x1"), "normal", "", 503, "db_unavailable"],
+  ];
+  for (const [name, user, settings, extra, status, reason] of schedules) {
+    for (const failure of ["none", "joined", "joined-and-cost"]) {
+      const label = name + " / " + failure;
+      const g = guardApp({ user, activeX, settings, seed: (s) => {
+        s.exec("INSERT INTO x_users (id, approval_status) VALUES ('x1', 'approved'); INSERT INTO x_user_account_links VALUES ('u-1', 'x1')");
+        const giant = "a".repeat(30000);
+        s.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, 'approved')").run(giant);
+        s.prepare("INSERT INTO x_user_account_links VALUES ('u-1', ?)").run(giant);
+        if (extra) s.exec(extra);
+      } });
+      try {
+        // Existing direct callers keep the strict loadTosState contract.
+        await assert.rejects(loadTosState(g.db, "u-1", activeX), /approved_x_ids_too_large/, label);
+        const before = g.stats.reads;
+        const attempts = [];
+        const receipts = [];
+        const prepare = g.db.prepare.bind(g.db);
+        g.db.prepare = sql => {
+          const stmt = prepare(sql);
+          const joined = sql.includes('LEFT JOIN "system_settings" s');
+          const identity = sql.includes('FROM "user" u');
+          const cost = sql.includes("FROM system_settings");
+          return {
+            ...stmt,
+            bind(...values) {
+              const bound = stmt.bind(...values);
+              return {
+                ...bound,
+                async first(...args) {
+                  attempts.push(joined ? "joined" : identity ? "identity" : cost ? "cost" : "unexpected");
+                  if ((joined && failure !== "none") || (cost && failure === "joined-and-cost")) {
+                    throw new Error("fixture provider failure");
+                  }
+                  const row = await bound.first(...args);
+                  if (identity) receipts.push(row?.approved_x_ids_json);
+                  return row;
+                },
+              };
+            },
+          };
+        };
+        const response = await g.post();
+        const identityDenied = status === 403;
+        const expectedReason = failure === "joined-and-cost" && !identityDenied ? "cost_guard_blocked" : reason;
+        assert.equal(response.status, status, label);
+        const body = await response.json();
+        assert.equal(body.reason, expectedReason, label);
+        assert.equal(body.ok, false, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        assert.deepEqual(receipts, ["!"], label);
+        const expectedAttempts = failure === "none" ? ["joined"] :
+          identityDenied ? ["joined", "identity"] : ["joined", "identity", "cost"];
+        assert.deepEqual(attempts, expectedAttempts, label);
+        assert.equal(g.stats.reads - before, failure === "joined" && !identityDenied ? 2 : 1, label);
+        assert.equal(g.stats.batches, 0, label);
+      } finally {
+        g.sqlite.close();
+      }
+    }
+  }
 });
 
 // ---------------- default read guard for safe methods ----------------

@@ -256,11 +256,13 @@ export async function loadTosState(
   userId: string,
   activeX: WriteActiveXOptions | undefined = undefined,
   includeCostGuardSettings = false,
+  deferActiveXReceiptFailure = false,
 ): Promise<{
   is_tos_accepted: number;
   terms_reaccept_required: number;
   actor_snapshot_json: string;
   active_x: ActiveXRow | null;
+  active_x_receipt_unavailable?: true;
   cost_guard_settings?: CostGuardRow | null;
 } | null> {
   const needActive = Boolean(
@@ -413,20 +415,29 @@ export async function loadTosState(
 
   if (!row) return null;
   let approvedXIds: string[] = [];
-  if (row.approved_x_ids_json) {
-    // The SQL marker means the receipt was already too large to be accepted.
-    // Keep the existing JS code-unit check for all other values; no legacy ID
-    // is rejected solely because its UTF-8 encoding is longer than 8192 bytes.
-    const receipt = decodeApprovedXIdsReceipt(row.approved_x_ids_json);
-    if (receipt === "!" || receipt.length > MAX_APPROVED_X_IDS_JSON_BYTES) {
-      throw new Error("approved_x_ids_too_large");
+  let activeXReceiptUnavailable = false;
+  try {
+    if (row.approved_x_ids_json) {
+      // The SQL marker means the receipt was already too large to be accepted.
+      // Keep the existing JS code-unit check for all other values; no legacy ID
+      // is rejected solely because its UTF-8 encoding is longer than 8192 bytes.
+      const receipt = decodeApprovedXIdsReceipt(row.approved_x_ids_json);
+      if (receipt === "!" || receipt.length > MAX_APPROVED_X_IDS_JSON_BYTES) {
+        throw new Error("approved_x_ids_too_large");
+      }
+      const parsed: unknown = JSON.parse(receipt);
+      approvedXIds = Array.isArray(parsed)
+        ? parsed.filter((v): v is string => typeof v === "string")
+        : [];
     }
-    const parsed: unknown = JSON.parse(receipt);
-    approvedXIds = Array.isArray(parsed)
-      ? parsed.filter((v): v is string => typeof v === "string")
-      : [];
+  } catch (error) {
+    if (!deferActiveXReceiptFailure) throw error;
+    // A returned receipt is not a failed identity read. Preserve CURRENT's
+    // identity -> CostGuard -> Active X failure ordering without retrying D1.
+    activeXReceiptUnavailable = true;
   }
   return {
+    ...(activeXReceiptUnavailable ? { active_x_receipt_unavailable: true as const } : {}),
     active_x: needActive
       ? {
           activeXId: row.active_x_user_id ?? null,
@@ -611,6 +622,7 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
 
     let actorSnapshotJson: string | undefined;
     let activeXRow: ActiveXRow | null = null;
+    let activeXReceiptUnavailable = false;
     let costGuardSnapshot: CostGuardSnapshot | undefined;
     let costGuardFallbackNeeded = false;
     const outcome = await evaluateAdminWriteGuard({
@@ -626,17 +638,19 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
               try {
                 // Successful writes get a fresh request-local admission snapshot:
                 // identity/ToS/actor and the default CostGuard/audit row share one D1 read.
-                const state = await loadTosState(db, user.id, options.activeX, true);
+                const state = await loadTosState(db, user.id, options.activeX, true, true);
                 actorSnapshotJson = state?.actor_snapshot_json;
                 activeXRow = state?.active_x ?? null;
+                activeXReceiptUnavailable = state?.active_x_receipt_unavailable === true;
                 costGuardSnapshot = { row: state?.cost_guard_settings ?? null };
                 return state;
               } catch {
                 // Preserve the original failure classes. Re-read ToS alone first;
                 // if that fails, evaluateAdminWriteGuard returns db_unavailable.
-                const state = await loadTosState(db, user.id, options.activeX);
+                const state = await loadTosState(db, user.id, options.activeX, false, true);
                 actorSnapshotJson = state?.actor_snapshot_json;
                 activeXRow = state?.active_x ?? null;
+                activeXReceiptUnavailable = state?.active_x_receipt_unavailable === true;
                 // Defer the CostGuard fallback until identity has passed below;
                 // CURRENT does not evaluate CostGuard after a banned/ToS denial.
                 costGuardFallbackNeeded = true;
@@ -672,6 +686,9 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
       }
       const cost = evaluateCostGuardSnapshot(admissionSnapshot, feature);
       if (cost.denied) return writeGuardDenyResponse(c, cost.denied, 503);
+      if (activeXReceiptUnavailable) {
+        return writeGuardDenyResponse(c, "db_unavailable", 503);
+      }
       if (cost.auditSettings) c.set("auditSettings", cost.auditSettings);
       // Only the exact evaluated feature may reuse this successful decision.
       c.set("costGuardSnapshot", { ...admissionSnapshot, evaluatedFeature: feature });
