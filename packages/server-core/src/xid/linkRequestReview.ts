@@ -2531,6 +2531,59 @@ export function buildXIdSlotBindCandidateQuery(
 }
 
 /**
+ * Staged page only: bound the entire returned D1 row vector, before the
+ * adapter materializes or JS consumes it. Keep CURRENT's exact candidate
+ * SELECT, order and limit; do not filter a malformed selected row or
+ * accidentally turn an over-budget page into an authoritative empty page.
+ */
+const XID_SLOT_BIND_PAGE_WIRE_BYTES = 58 * 1024;
+function buildStagedXIdSlotBindCandidateQuery(
+  db: ServerCoreDb,
+  args: XIdSlotBindCandidateScope,
+) {
+  // Schema-owned identifiers only; no request values in raw SQL.
+  const columns = Object.entries(getTableColumns(slots)).map(([key, column]) =>
+    [key, '"' + column.name.replaceAll('"', '""') + '"'] as const);
+  const cap = XID_SLOT_BIND_PAGE_WIRE_BYTES;
+  const cost = (escaped: boolean) => "512 + " + columns.map(([, name]) => {
+    const text = escaped
+      ? `length(CAST(json_quote(${name}) AS BLOB))`
+      : `length(CAST(${name} AS BLOB))`;
+    // Reserve key/array/envelope overhead per row, 32 bytes for numeric
+    // values, and reject storage classes that cannot be scalar JSON.
+    return `CASE typeof(${name}) WHEN 'null' THEN 4 WHEN 'text' THEN ${text}
+      WHEN 'integer' THEN 32
+      WHEN 'real' THEN CASE WHEN ${name} BETWEEN -9007199254740991 AND 9007199254740991
+        AND ${name} = CAST(${name} AS INTEGER) THEN 32 ELSE ${cap + 1} END
+      ELSE ${cap + 1} END`;
+  }).join(" + ");
+  const projection = columns.map(([, name]) =>
+    `CASE WHEN size.bytes <= ${cap} THEN page.${name} ELSE NULL END AS ${name}`).join(", ");
+  // Raw byte admission happens before json_quote, so giant legacy TEXT
+  // never enters JSON1 escaping. The second estimate accounts for escape
+  // expansion; a nonempty rejected page still carries invalid null IDs.
+  const bounded = sql`(
+    WITH page AS MATERIALIZED (${buildXIdSlotBindCandidateQuery(db, args)}),
+      raw_size AS MATERIALIZED (
+        SELECT COALESCE(SUM(${sql.raw(cost(false))}), 0) AS bytes FROM page
+      ),
+      size AS MATERIALIZED (
+        SELECT CASE WHEN raw_size.bytes > ${sql.raw(String(cap))} THEN ${sql.raw(String(cap + 1))}
+          ELSE (SELECT COALESCE(SUM(${sql.raw(cost(true))}), 0) FROM page) END AS bytes
+        FROM raw_size
+      )
+    SELECT ${sql.raw(projection)} FROM page CROSS JOIN size
+  ) AS bounded_slot_page`;
+  const fields = Object.fromEntries(columns.map(([key, name]) =>
+    [key, sql.raw(`bounded_slot_page.${name}`)])) as {
+      [K in keyof typeof slots.$inferSelect]: SQL<(typeof slots.$inferSelect)[K]>;
+    };
+  return db.select(fields).from(bounded).orderBy(sql.raw(
+    'bounded_slot_page."event_id", bounded_slot_page."start_time", bounded_slot_page."sort_order", bounded_slot_page."id"',
+  ));
+}
+
+/**
  * U05x-C: group reserved slot rows by event and retain the CURRENT atomic
  * per-event chunk limit. The caller supplies the existing slot-row bound so
  * this shared helper does not create a second source of truth.
@@ -2709,7 +2762,7 @@ export async function prepareXIdSlotBindCandidatePage(
   }
   let rows: (typeof slots.$inferSelect)[];
   try {
-    rows = await buildXIdSlotBindCandidateQuery(db, {
+    rows = await buildStagedXIdSlotBindCandidateQuery(db, {
       requestedAuthUserId: input.requestedAuthUserId,
       submittedXUserId: authority.submittedXUserId,
       allowNullSnapshot: authority.allowNullSnapshot,

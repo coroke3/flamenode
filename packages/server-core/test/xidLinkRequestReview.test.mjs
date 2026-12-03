@@ -1942,7 +1942,9 @@ test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only valid
   const compiled = buildXIdSlotBindCandidateQuery(db, {
     requestedAuthUserId: "applicant", submittedXUserId: "mixed", allowNullSnapshot: false,
   }).toSQL();
-  assert.deepEqual(query, compiled);
+  assert.deepEqual(query.params, compiled.params, "staged wire guard adds no bind");
+  assert.match(query.sql, /WITH page AS MATERIALIZED/i);
+  assert.match(query.sql, /raw_size AS MATERIALIZED/i);
   assert.deepEqual(await execute([]), { kind: "empty" });
   assert.equal(reads, 1);
   for (const bad of [
@@ -1976,6 +1978,93 @@ test("U05x-C2h staged slot-bind page preserves the SELECT and budgets only valid
     assert.deepEqual(await execute(valid, patch), { kind: "deferred", reason: "invalid_input" });
     assert.equal(reads, 0); assert.equal(batches, 0);
   }
+});
+
+test("U05x-C2h staged slot candidate page is byte-bounded before D1 transport", async () => {
+  const { prepareXIdSlotBindCandidatePage } = await import("../src/xid/linkRequestReview.ts");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const columns = Object.keys(getTableColumns(slots));
+    const ints = new Set(["start_time","sort_order","updated_at","version"]);
+    const quote = name => '"' + name.replaceAll('"','""') + '"';
+    sqlite.exec("CREATE TABLE slots (" + columns.map(name =>
+      quote(name) + (ints.has(name) ? " INTEGER" : " TEXT")).join(",") + ")");
+    const insert = sqlite.prepare("INSERT INTO slots VALUES (" + columns.map(() => "?").join(",") + ")");
+    const put = (i, patch = {}) => {
+      const row = { id: "s" + String(i).padStart(2,"0"), event_id:"e",
+        reserved_by_user_id:"applicant", x_user_id:null, reserved_x_id_snapshot:"@MiXeD ",
+        display_name:null, slot_label:null, start_time:i, sort_order:0,
+        reservation_group_id:null, video_id:null, status:"reserved", updated_at:10, version:1, ...patch };
+      insert.run(...columns.map(name => row[name]));
+    };
+    let reads = 0, returned = [], lastParams;
+    const statement = (text, params = []) => ({
+      bind: (...values) => statement(text, values),
+      async raw() {
+        reads++; lastParams = params;
+        const stmt = sqlite.prepare(text);
+        stmt.setReturnArrays(true);
+        returned = stmt.all(...params);
+        return returned;
+      },
+    });
+    const d1 = { prepare: text => statement(text), batch() { throw Error("read-only"); } };
+    const authority = { kind:"ready", submittedXUserId:"mixed", bindTargetXUserId:"canonical", allowNullSnapshot:false };
+    const input = { requestedAuthUserId:"applicant", authority, maxRowsPerChunk:3,
+      actorXValidationQueryCount:0, callerQueryCountBeforePage:0, preMutationAssertionCount:3 };
+    const execute = async (allowNullSnapshot = false) => {
+      reads = 0;
+      const result = await prepareXIdSlotBindCandidatePage(drizzle(d1), {
+        ...input, authority: { ...authority, allowNullSnapshot },
+      });
+      assert.equal(reads, 1);
+      assert.ok(Buffer.byteLength(JSON.stringify(returned), "utf8") <= 58 * 1024);
+      const reference = buildXIdSlotBindCandidateQuery(db, {
+        requestedAuthUserId:"applicant", submittedXUserId:"mixed", allowNullSnapshot,
+      }).toSQL();
+      assert.deepEqual(lastParams, reference.params);
+      const stmt = sqlite.prepare(reference.sql);
+      stmt.setReturnArrays(true);
+      const original = stmt.all(...reference.params);
+      assert.equal(returned.length, original.length, "never hide an over-budget nonempty page");
+      if (result.kind === "planned" || result.kind === "empty") assert.deepEqual(returned, original);
+      if (result.kind === "deferred") {
+        assert.deepEqual(result, {kind:"deferred", reason:"invalid_receipt"});
+        assert.ok(returned.length > 0 && returned.every(row => row.every(value => value === null)));
+      }
+      return result;
+    };
+    assert.deepEqual(await execute(), {kind:"empty"});
+    for (const value of ["normal", "字".repeat(64), "😀".repeat(64), "\\\"".repeat(64), "\u0001".repeat(64)]) {
+      sqlite.exec("DELETE FROM slots");
+      for (let i=0;i<30;i++) put(i,{display_name:value});
+      put(30,{display_name:"x".repeat(180000)}); // outside the exact bounded page
+      put(31,{reserved_by_user_id:"other",display_name:"x".repeat(180000)});
+      assert.equal((await execute()).kind,"planned");
+      assert.equal((await execute(true)).kind,"planned");
+    }
+    for (const value of ["x".repeat(180000), "\u0000"+"x".repeat(180000), "字".repeat(24000),
+      "😀".repeat(18000), "\u0001".repeat(12000), Buffer.alloc(1, 1)]) {
+      sqlite.exec("DELETE FROM slots");
+      put(0,{display_name:"small"}); put(1,{slot_label:value});
+      assert.equal((await execute()).kind,"deferred");
+      assert.equal((await execute(true)).kind,"deferred");
+    }
+    // Individually small cells can collectively exceed the page budget.
+    sqlite.exec("DELETE FROM slots");
+    for (let i=0;i<30;i++) put(i,{display_name:"x".repeat(2048)});
+    assert.equal((await execute()).kind,"deferred");
+    // Infinity and a fractional numeric storage receipt cannot become JSON
+    // or a misleading partial admitted page.
+    for (const value of [Infinity, -Infinity, 1.5]) {
+      sqlite.exec("DELETE FROM slots"); put(0,{version:value});
+      assert.equal((await execute()).kind,"deferred");
+    }
+    sqlite.exec("DELETE FROM slots");
+    put(0,{reserved_x_id_snapshot:null,display_name:"x".repeat(180000)});
+    assert.deepEqual(await execute(false),{kind:"empty"});
+    assert.equal((await execute(true)).kind,"deferred");
+  } finally { sqlite.close(); }
 });
 
 test("U05x-C2d staged authority reads exact canonical identities and defers incomplete receipts", async () => {
