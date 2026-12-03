@@ -102,7 +102,7 @@ async function post(
   });
   // A custom fetch adapter can ignore redirect:error. Never treat a
   // redirected receipt (even a typed denial) as a response from this action.
-  if (response.redirected || response.type === "opaqueredirect" ||
+  if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
       (response.status >= 300 && response.status < 400)) {
     throw new TypeError("Invalid slot reservation response: redirected");
   }
@@ -115,10 +115,12 @@ async function post(
     throw new TypeError("Invalid slot reservation response: unconfirmed HTTP status");
   }
   const result = parseResult(await response.json());
-  // A 409 guard/concurrent reservation returns {ok:false, message}; preserve it
-  // for the CURRENT SlotGrid's error/redirect handling instead of throwing.
-  if (!response.ok && result.ok) {
-    throw new TypeError("Invalid slot reservation response: success on error status");
+  // The staged MIG-0657 Hono producer returns 200 only for a successful
+  // mutation; every typed denial uses a non-200 status. A contradictory
+  // envelope in either direction cannot settle the mutation or redirect.
+  // Preserve legitimate 4xx/5xx guard and conflict receipts, including 409.
+  if (response.ok !== result.ok) {
+    throw new TypeError("Invalid slot reservation response: contradictory HTTP result");
   }
   return { status: response.status, result };
 }

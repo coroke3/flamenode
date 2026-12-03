@@ -198,6 +198,7 @@ test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a r
       { status: 200, ok: false },
       { status: 409, ok: true },
       { status: 200, ok: true, type: "opaqueredirect" },
+      { status: 200, ok: true, type: "opaque" },
     ]) {
       let bodyReads = 0;
       await assert.rejects(mutate(async () => ({
@@ -427,10 +428,44 @@ test("U03g SA-065..068 guard redirect precedes failure display and sanitizes nex
   }
 });
 
+test("MIG-0514 staged Hono: HTTP 200 denial cannot settle or redirect any reservation mutation", async () => {
+  const bodies = [
+    { ok: false },
+    { ok: false, status: 409, reason: "conflict", message: "先に確保されました" },
+    { ok: false, reason: "unauthenticated", message: "ログインが必要です。" },
+    { ok: false, reason: "tos_required", message: "同意が必要です。" },
+  ];
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    for (const body of bodies) {
+      let requests = 0, reads = 0;
+      const result = await runSlotMutation(settlementPresentations[index], () => mutate(async () => {
+        requests++;
+        return { status: 200, ok: true, redirected: false,
+          json: async () => { reads++; return body; } };
+      }), () => { throw new Error("contradictory receipt must not navigate"); });
+      assert.equal(result.kind, "communication-error", id);
+      assert.equal(result.refresh, true, "reconcile current public and private state before another mutation");
+      assert.equal(requests, 1, "one explicit POST, never replay");
+      assert.equal(reads, 1, "parse the response only once");
+    }
+    for (const body of [{ ok: true, slotId: "s", slotCount: 1, groupSize: 1 }, { ok: false, reason: "tos_required" }]) {
+      let requests = 0, reads = 0;
+      const result = await runSlotMutation(settlementPresentations[index], () => mutate(async () => {
+        requests++;
+        return { status: 200, ok: true, type: "opaque", redirected: false,
+          json: async () => { reads++; return body; } };
+      }), () => { throw new Error("opaque receipt must not navigate"); });
+      assert.equal(result.kind, "communication-error", id);
+      assert.equal(result.refresh, true);
+      assert.equal(requests, 1);
+      assert.equal(reads, 0, "opaque receipt cannot establish a body");
+    }
+  }
+});
+
 test("U03g ordinary denied settlement preserves CURRENT error and does not replay or refresh", async () => {
-  // Non-409 denials retain CURRENT behavior, even if their body claims conflict.
+  // Valid non-409 HTTP denials retain CURRENT behavior, even if their body claims conflict.
   const denials = [
-    [200, { ok: false, status: 409, reason: "conflict", message: "先に確保されました" }],
     [403, { ok: false, status: 409, httpStatus: 409, message: "先に確保されました" }],
     [403, { ok: false, reason: "banned", message: "利用停止中" }],
     [503, { ok: false, reason: "db_unavailable" }],
