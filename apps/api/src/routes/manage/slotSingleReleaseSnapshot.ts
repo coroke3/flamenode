@@ -48,7 +48,11 @@ export const SLOT_SINGLE_RELEASE_SNAPSHOT_SQL = [
   "(SELECT json_group_array(json_object(" + FIELDS + ")) FROM (",
   " SELECT s.* FROM slots s WHERE s.event_id = ?",
   " AND s.reservation_group_id = (",
-  "  SELECT a.reservation_group_id FROM slots a",
+  // Explicit ECMAScript trim whitespace, not SQLite's ASCII-space default.
+  // Use the trimmed value only to detect a solo slot; return the raw key.
+  "  SELECT CASE WHEN trim(a.reservation_group_id,",
+  "   char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) COLLATE BINARY <> ''",
+  "   THEN a.reservation_group_id END FROM slots a",
   "  WHERE a.event_id = ? AND a.id = ? LIMIT 1",
   " ) LIMIT " + (MAX_SLOTS_PER_VIDEO + 1),
   ") s) AS group_json",

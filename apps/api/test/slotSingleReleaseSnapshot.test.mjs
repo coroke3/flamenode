@@ -90,6 +90,50 @@ test("SA-060: raw whitespace group keys stay separate; JS-blank groups are solo"
     assert.deepEqual(nullGroup.rows.map(row => row.id), ["nullgroup"]);
   } finally { db.close(); }
 });
+
+test("SA-060: SQL skips JS-trim-empty group receipts but preserves exact raw active keys", () => {
+  const whitespace = [..."\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"];
+  const keys = [null, "", ...whitespace, whitespace.join(""), " g ", "g",
+    "\u0000", "\u3000\u0000\ufeff", "\u0000\u3000", "\u0085", "\u180e",
+    "\u200b", "\u2000g\u3000", "\ud83d\ude80", "a\u0000b", "\ufeff\u0085\u3000"];
+  for (const key of keys) {
+    const db = setup([
+      slot("s0", { reservation_group_id: key }),
+      slot("s1", { reservation_group_id: key }),
+      slot("foreign", { event_id: "other", reservation_group_id: key }),
+      slot("raw-distinct", { reservation_group_id: key === "other" ? "different" : "other" }),
+    ]);
+    try {
+      const read = db.read();
+      const active = Boolean(key?.trim());
+      assert.equal(JSON.parse(read.anchor_json).reservation_group_id, key);
+      if (!active) {
+        assert.equal(read.group_json, "[]", JSON.stringify(key));
+      } else {
+        const rows = JSON.parse(read.group_json);
+        assert.deepEqual(rows.map(row => row.id).sort(), ["s0", "s1"], JSON.stringify(key));
+        assert.ok(rows.every(row => row.reservation_group_id === key));
+      }
+      const selection = selectSingleReservedReleaseSnapshot("ev", "s0", read);
+      assert.equal(selection.ok, true, JSON.stringify(key));
+      assert.deepEqual(selection.rows.map(row => row.id).sort(), active ? ["s0", "s1"] : ["s0"]);
+    } finally { db.close(); }
+  }
+  // A 20-row legacy blank group must not ship a large unused JSON receipt.
+  const dense = setup(Array.from({ length: 20 }, (_, i) => slot("s" + i, {
+    reservation_group_id: "\u3000", display_name: "x".repeat(4096),
+  })));
+  try {
+    dense.db.exec("CREATE INDEX slot_group_probe ON slots(reservation_group_id)");
+    const read = dense.read();
+    assert.equal(read.group_json, "[]");
+    const selection = selectSingleReservedReleaseSnapshot("ev", "s0", read);
+    assert.equal(selection.ok, true);
+    assert.deepEqual(selection.rows.map(row => row.id), ["s0"]);
+    assert.equal(selection.rows[0].display_name.length, 4096);
+  } finally { dense.close(); }
+});
+
 test("SA-060: mixed owners and statuses deny entire group", () => {
   for (const bad of [
     { reserved_by_user_id: "other" },
