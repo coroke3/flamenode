@@ -61,11 +61,13 @@ function requestRebuild(
   if (!queue) return undefined;
   const last = recentRebuilds.get(decision.key);
   if (last !== undefined && now - last.at < REBUILD_INTERVAL_MS) return undefined;
+  // Replacing an expired marker does not consume another map slot.
+  // Remove it first so an unrelated live marker is not evicted.
+  recentRebuilds.delete(decision.key);
   if (recentRebuilds.size >= REBUILD_MEMORY_LIMIT) {
     const oldest = recentRebuilds.keys().next().value;
     if (oldest !== undefined) recentRebuilds.delete(oldest);
   }
-  recentRebuilds.delete(decision.key);
   // Compare marker identity on failure: timestamps can be reused after eviction.
   const marker = { at: now };
   recentRebuilds.set(decision.key, marker);

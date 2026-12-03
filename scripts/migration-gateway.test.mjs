@@ -1997,3 +1997,46 @@ test("MIG-0405/0411: bounded shard admission preserves GET/HEAD and Queue fail-c
   assert.equal(part,MAX_ROUTE_SHARD_CHUNKS);
   resetGatewayCaches();
 });
+
+test("MIG-0411 follow-up: replacing an expired marker preserves an unrelated live marker at capacity", async () => {
+  const decision = (id) => ({
+    action: "serve", kind: "event", id, key: "event/" + id, generation: GENERATION,
+  });
+  const missing = { get: async () => null };
+  const sent = [];
+  const queue = { send: async (message) => { sent.push(message.key); } };
+  let finishDelayed;
+  resetRebuildMemory();
+  try {
+    const expired = decision("expired");
+    const live = decision("live");
+    // The older R2 read finishes later than the newer one. The insertion
+    // order therefore differs from the timestamp order without clock rollback.
+    const delayed = loadR2PrebuiltHtml({
+      get: () => new Promise((resolve) => { finishDelayed = resolve; }),
+    }, expired, "GET", queue, 0);
+    const first = await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000);
+    await first.rebuild;
+    finishDelayed(null);
+    await (await delayed).rebuild;
+    for (let index = 0; index < 254; index++) {
+      await (await loadR2PrebuiltHtml(missing, decision("fill-" + index), "GET", queue, 60000)).rebuild;
+    }
+    assert.equal(sent.length, 256);
+    // The existing expired key may be replaced at the exact interval.
+    const replacement = await loadR2PrebuiltHtml(missing, expired, "GET", queue, 60000);
+    await replacement.rebuild;
+    assert.equal(sent.length, 257);
+    // No new map slot was needed; the unrelated oldest live marker survives.
+    const duplicate = await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000);
+    assert.equal(duplicate.rebuild, undefined);
+    assert.equal(sent.filter((key) => key === live.key).length, 1);
+    // A genuinely new key at capacity still evicts the oldest marker.
+    await (await loadR2PrebuiltHtml(missing, decision("new"), "GET", queue, 60000)).rebuild;
+    await (await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000)).rebuild;
+    assert.equal(sent.filter((key) => key === live.key).length, 2);
+    assert.equal(sent.length, 259);
+  } finally {
+    resetRebuildMemory();
+  }
+});
