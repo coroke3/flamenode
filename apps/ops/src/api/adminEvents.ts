@@ -67,12 +67,28 @@ export async function readAdminEventNew(
   };
 }>> {
   const templateId = typeof template === "string" ? template.trim() : "";
-  const query = templateId ? "?" + new URLSearchParams({ template: templateId }) : "";
+  const selection = new URLSearchParams({ template: templateId });
+  // URLSearchParams converts malformed UTF-16 to USVString. Match the
+  // canonical ID actually sent on the wire, not the unencoded caller value.
+  const expectedTemplateId = selection.get("template") ?? "";
+  const query = expectedTemplateId ? "?" + selection : "";
+  const directFetch: OpsFetch = async (path, init) => {
+    const response = await fetchFn(path, { ...init, redirect: "error" });
+    if (response.redirected || response.type === "opaque" ||
+        response.type === "opaqueredirect" || response.type === "error" ||
+        response.status === 0 || (response.status >= 300 && response.status < 400)) {
+      throw new Error("Unexpected new-event read receipt");
+    }
+    return response;
+  };
   const response = await readAdmin<AdminEventNewResponse>(
-    "events/new" + query, AdminEventNewResponseSchema, fetchFn, signal,
+    "events/new" + query, AdminEventNewResponseSchema, directFetch, signal,
   );
   if (response.status !== "ok") return response;
   const data = response.data;
+  // Hono echoes the normalized requested ID even for a missing template or
+  // a guard-denied template list. A different ID cannot seed this form/draft.
+  if (data.templateId !== expectedTemplateId) return { status: "unavailable" };
   // CURRENT gates the list, not the separately selected template, on guardOk.
   const snapshot = data.templateId && data.templateSettingsJson !== null
     ? parseEventTemplateSnapshot(data.templateSettingsJson) : null;

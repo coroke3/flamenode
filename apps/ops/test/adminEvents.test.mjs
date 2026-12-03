@@ -589,6 +589,7 @@ test("MIG-0721 U03a: new-event read encodes selection and preserves CURRENT temp
   assert.equal(seen[0][1].cache, "no-store");
   assert.equal(seen[0][1].headers.accept, "application/json");
   assert.equal(seen[0][1].signal, controller.signal);
+  assert.equal(seen[0][1].redirect, "error");
   assert.equal(result.status, "ok");
   const { formProps, ...dto } = result.data;
   assert.deepEqual(dto, body, "retain the validated read DTO, including the deferred marker");
@@ -672,6 +673,73 @@ test("MIG-0721 U03a: HTTP denial, malformed DTOs and aborted reads never yield f
   late.json = async () => { controller.abort(); return eventNew; };
   assert.deepEqual(await readAdminEventNew("t1", async () => late, controller.signal),
     { status: "unavailable" }, "an abort during JSON decoding cannot expose a completed form model");
+});
+
+test("MIG-0721 U03a: new-event read binds the returned template ID to the actual wire selection", async () => {
+  const cases = [
+    ["t1", "other", false], ["t1", "", false], [null, "t1", false],
+    [" \t ", "t1", false], [" t1 ", "t1", true], [null, "", true],
+    ["missing", "missing", true], ["日😀/%?&", "日😀/%?&", true],
+    ["a\uD800b", "a\uFFFDb", true], ["a\uD800b", "a\uD800b", false],
+  ];
+  for (const [requested, returned, accepted] of cases) {
+    let calls = 0;
+    const result = await readAdminEventNew(requested, async (path, init) => {
+      calls++;
+      const wire = new URL(path, "https://flamenode.test").searchParams.get("template") ?? "";
+      const expected = new URLSearchParams({ template: (requested ?? "").trim() }).get("template");
+      assert.equal(wire, expected);
+      assert.equal(init.redirect, "error");
+      return json(200, { ...eventNew, templateId: returned,
+        templateName: returned ? "Selected" : null,
+        templateSettingsJson: returned ? eventNew.templateSettingsJson : null });
+    });
+    assert.equal(calls, 1);
+    assert.equal(result.status, accepted ? "ok" : "unavailable");
+    if (accepted) assert.equal(result.data.formProps.templateId, returned || undefined);
+    else assert.equal("data" in result, false, "never construct mismatched form props");
+  }
+});
+
+test("MIG-0721 U03a: redirected or opaque new-event receipts never supply a form or redirect", async () => {
+  const invalid = [
+    ...[301,302,303,307,308].map(status => ({ status, type: "basic", redirected: false })),
+    ...[200,401,403,404].map(status => ({ status, type: "basic", redirected: true })),
+    { status: 200, type: "opaque", redirected: false },
+    { status: 200, type: "opaqueredirect", redirected: false },
+    { status: 200, type: "error", redirected: false },
+    { status: 0, type: "basic", redirected: false },
+  ];
+  for (const receipt of invalid) {
+    let calls = 0, reads = 0;
+    const result = await readAdminEventNew("t1", async (_path, init) => {
+      calls++;
+      assert.equal(init.redirect, "error");
+      return { ...receipt, json: async () => { reads++; return eventNew; } };
+    });
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(calls, 1);
+    assert.equal(reads, 0);
+  }
+});
+
+test("MIG-0721 U03b: wrong initial template receipt does not mount or seed a draft form", async () => {
+  let calls = 0, writes = 0;
+  const ports = { ...eventNewPorts,
+    createEvent: async () => { writes++; throw new Error("unexpected write"); },
+    updateEvent: async () => { writes++; throw new Error("unexpected write"); } };
+  await withEventNew({ ...ports, fetchFn: async () => {
+    calls++;
+    return json(200, { ...eventNew, templateId: "different", templateName: "Wrong template" });
+  } }, async ({ container, dom, commits }) => {
+    assert.equal(calls, 1);
+    assert.equal(container.querySelector("form"), null);
+    assert.match(container.querySelector('[role="alert"]').textContent, /取得できません/);
+    assert.doesNotMatch(container.textContent, /Wrong template|Template information/);
+    assert.ok(commits.every(commit => !commit.hasForm));
+    assert.equal(dom.window.localStorage.getItem(eventDraftKey("admin-account")), null);
+    assert.equal(writes, 0);
+  });
 });
 
 test("MIG-0728 U02: delete enforces HTTP authentication, encoded ID, and strict success", async () => {
