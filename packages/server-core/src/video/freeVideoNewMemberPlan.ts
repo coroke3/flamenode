@@ -111,24 +111,27 @@ async function resolveFreeVideoMemberXResolutions(
   return result;
 }
 
-function chunkChapterRows(rows: readonly (typeof videoChapters.$inferSelect)[]) {
-  const chunks: (typeof videoChapters.$inferSelect)[][] = [];
-  let current: (typeof videoChapters.$inferSelect)[] = [];
+function serializeChapterRowChunks(rows: readonly (typeof videoChapters.$inferSelect)[]): string[] {
+  const chunks: string[] = [];
+  let current: string[] = [];
   let bytes = 2;
   for (const row of rows) {
-    const rowBytes = encoder.encode(JSON.stringify(row)).byteLength;
+    // Measure exactly the fragment that will be bound to D1.
+    // Avoid serializing large chapter notes a second time for the INSERT.
+    const serialized = JSON.stringify(row);
+    const rowBytes = encoder.encode(serialized).byteLength;
     if (rowBytes + 2 > MAX_CHAPTER_ROW_JSON_BYTES) {
       throw new Error("free_video_member_chapter_json_row_too_large");
     }
     if (current.length && bytes + rowBytes + 1 > MAX_CHAPTER_ROW_JSON_BYTES) {
-      chunks.push(current);
+      chunks.push("[" + current.join(",") + "]");
       current = [];
       bytes = 2;
     }
-    current.push(row);
+    current.push(serialized);
     bytes += rowBytes + (current.length === 1 ? 0 : 1);
   }
-  if (current.length) chunks.push(current);
+  if (current.length) chunks.push("[" + current.join(",") + "]");
   if (chunks.length > MAX_CHAPTER_JSON_BINDS) {
     throw new Error("free_video_member_chapter_json_bind_limit_exceeded");
   }
@@ -337,8 +340,8 @@ export async function buildFreeVideoNewMemberPlan(
   });
 
   if (chapters.length) {
-    const chunks = chunkChapterRows(chapters);
-    const sources = chunks.map(chunk => sql`SELECT value FROM json_each(${JSON.stringify(chunk)})`);
+    const chunks = serializeChapterRowChunks(chapters);
+    const sources = chunks.map(chunk => sql`SELECT value FROM json_each(${chunk})`);
     const sourceSql = sql.join(sources, sql` UNION ALL `);
     statements.push(db.run(sql`
       INSERT INTO video_chapters (

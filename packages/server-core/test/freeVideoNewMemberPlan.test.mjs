@@ -438,3 +438,48 @@ test("MIG-0651 new members: already-resolved X deletion after pre-read aborts be
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users WHERE id='exists'").get().n,0);
   } finally { sqlite.close(); }
 });
+
+test("MIG-0651 new members: multibyte and escaped chapter chunks preserve exact bind bytes and atomic rows", async () => {
+  const sqlite = createSqlite();
+  try {
+    const note = "日".repeat(998) + "\"\\";
+    const escaped = "a\"\\\n".repeat(249) + "end";
+    const members = Array.from({ length: 20 }, (_, i) => ({
+      name: "Artist " + i, x_user_id: "chunk_" + i,
+      chapters: Array.from({ length: 30 }, (_, j) => ({
+        time: "00:" + String(j).padStart(2, "0"), label: "章 " + j,
+        note: i % 2 === 0 ? note : escaped,
+      })),
+    }));
+    const submission = parsedMemberSubmission(members);
+    const stats = { reads: 0 };
+    const plan = await buildFreeVideoNewMemberPlan(dbFor(sqlite, stats), args(submission));
+    assert.equal(stats.reads, 1);
+    assert.deepEqual(plan.expectedChanges, [null, 20, 20, 600]);
+    const dialect = new SQLiteSyncDialect();
+    const chapterQuery = dialect.sqlToQuery(plan.statements.at(-1).sqlExpr);
+    assert.ok(chapterQuery.params.length > 1 && chapterQuery.params.length <= 90);
+    const chunks = chapterQuery.params.map(payload => {
+      assert.equal(typeof payload, "string");
+      assert.ok(new TextEncoder().encode(payload).byteLength <= 1_000_000);
+      const rows = JSON.parse(payload);
+      assert.equal(payload, JSON.stringify(rows), "the exact measured JSON is the bound JSON");
+      return rows;
+    });
+    const projected = chunks.flat();
+    assert.equal(projected.length, 600);
+    assert.deepEqual(projected.map(r => [r.x_user_id, r.chapter_time, r.chapter_label, r.note]),
+      members.flatMap(member => member.chapters.map((ch, j) =>
+        [member.x_user_id, j, ch.label, ch.note])));
+    assert.equal(plan.audits.at(-1).after.row_count, 600);
+    assert.equal(plan.audits.at(-1).after.member_count, 20);
+    assert.equal(plan.audits.at(-1).after.note_count, 600);
+    executePrepared(sqlite, plan);
+    assert.deepEqual(
+      sqlite.prepare("SELECT x_user_id, chapter_time, chapter_label, note FROM video_chapters ORDER BY x_user_id, chapter_time")
+        .all().map(r => [r.x_user_id, r.chapter_time, r.chapter_label, r.note]),
+      projected.slice().sort((a, b) => (a.x_user_id < b.x_user_id ? -1 : a.x_user_id > b.x_user_id ? 1 : a.chapter_time - b.chapter_time))
+        .map(r => [r.x_user_id, r.chapter_time, r.chapter_label, r.note]),
+    );
+  } finally { sqlite.close(); }
+});
