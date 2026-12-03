@@ -521,6 +521,54 @@ test("MIG-0652 U02 atomic create: missing, reordered and oversized question chun
     { ok: false, message: EVENT_CREATE_INVALID_PLAN });
 });
 
+test("MIG-0652 SA-022: question vector shape and audit order are captured before SQL", () => {
+  const rows = createQuestions(3);
+  const invalid = [
+    { questionRows: rows, questionChunks: [[rows[0], , rows[1], rows[2]]] },
+    { questionRows: rows, questionChunks: [[rows[0]], , [rows[1], rows[2]]] },
+    { questionRows: [rows[0], , rows[2]], questionChunks: [[rows[0], rows[2]]] },
+    { questionRows: rows, questionChunks: [[rows[0]], [rows[2], rows[1]]] },
+    { questionRows: rows, questionChunks: { length: 1, 0: rows } },
+    { questionRows: { length: 3, 0: rows[0], 1: rows[1], 2: rows[2] }, questionChunks: [rows] },
+  ];
+  let accessorCalls = 0;
+  const accessor = rows.slice();
+  Object.defineProperty(accessor, 1, { get() { accessorCalls++; return rows[1]; } });
+  invalid.push({ questionRows: rows, questionChunks: [accessor] });
+  const inherited = rows.slice();
+  delete inherited[1];
+  Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 1: rows[1] }));
+  invalid.push({ questionRows: rows, questionChunks: [inherited] });
+  let sqlCalls = 0;
+  const neverDb = { run() { sqlCalls++; throw new Error("unexpected SQL"); },
+    insert() { sqlCalls++; throw new Error("unexpected SQL"); } };
+  for (const variant of invalid) {
+    assert.deepEqual(makePlan({ ...variant, db: neverDb }), {
+      ok: false, message: EVENT_CREATE_INVALID_PLAN,
+    });
+  }
+  assert.equal(accessorCalls, 0);
+  assert.equal(sqlCalls, 0);
+  // Only locally captured dense arrays determine DML counts and audit order.
+  const admittedRows = rows.slice();
+  const chunks = [rows.slice(0, 1), rows.slice(1)];
+  const unexpected = () => { throw new Error("caller array method must not be used"); };
+  admittedRows.map = unexpected;
+  admittedRows[Symbol.iterator] = unexpected;
+  chunks.flat = unexpected;
+  chunks.some = unexpected;
+  chunks.map = unexpected;
+  chunks[0][Symbol.iterator] = unexpected;
+  const planned = makePlan({ questionRows: admittedRows, questionChunks: chunks });
+  assert.equal(planned.ok, true);
+  assert.deepEqual(planned.expectedMutationChanges, [1, 1, 1, 2]);
+  assert.deepEqual(planned.audits.slice(2).map(a => a.target_id), rows.map(r => r.id));
+  assert.equal(planned.mutationStatements.length, 4);
+  const empty = makePlan({ questionRows: [], questionChunks: [] });
+  assert.equal(empty.ok, true);
+  assert.deepEqual(empty.expectedMutationChanges, [1, 1]);
+});
+
 test("MIG-0652 U02 atomic create: queue assertions must match queue statements before D1 commit", () => {
   const result = makePlan({ queue: { statements: [], expectedChanges: [1], acceptedTargetCount: 1 } });
   assert.deepEqual(result, { ok: false, message: EVENT_CREATE_INVALID_PLAN });

@@ -38,6 +38,43 @@ export type EventCreateAtomicWritePlan =
       budget: ReturnType<typeof planAtomicAuditMutationBudget>;
     };
 
+/** Capture bounded own-data vectors before SQL/audit construction. Array.flat
+ * discards holes, while caller-owned map/iterator methods may see a different
+ * row sequence. Keep the original row identity/order and chunk boundaries. */
+function captureCreateQuestionChunks(
+  questionRows: readonly QuestionInsert[],
+  questionChunks: readonly (readonly QuestionInsert[])[],
+): { rows: QuestionInsert[]; chunks: QuestionInsert[][] } | null {
+  if (!Array.isArray(questionRows) || !Array.isArray(questionChunks) ||
+      questionRows.length > MAX_EVENT_CREATE_QUESTIONS ||
+      questionChunks.length > questionRows.length) return null;
+  const rows: QuestionInsert[] = [];
+  const chunks: QuestionInsert[][] = [];
+  for (let index = 0; index < questionRows.length; index += 1) {
+    const slot = Object.getOwnPropertyDescriptor(questionRows, index);
+    if (!slot || !("value" in slot) || !slot.value ||
+        typeof slot.value !== "object" || Array.isArray(slot.value)) return null;
+    rows.push(slot.value);
+  }
+  let offset = 0;
+  for (let index = 0; index < questionChunks.length; index += 1) {
+    const slot = Object.getOwnPropertyDescriptor(questionChunks, index);
+    if (!slot || !("value" in slot) || !Array.isArray(slot.value)) return null;
+    const chunk = slot.value;
+    if (chunk.length < 1 || chunk.length > MAX_EVENT_CREATE_QUESTIONS_PER_INSERT ||
+        offset + chunk.length > rows.length) return null;
+    const captured: QuestionInsert[] = [];
+    for (let i = 0; i < chunk.length; i += 1) {
+      const cell = Object.getOwnPropertyDescriptor(chunk, i);
+      if (!cell || !("value" in cell) || cell.value !== rows[offset]) return null;
+      captured.push(rows[offset]!);
+      offset += 1;
+    }
+    chunks.push(captured);
+  }
+  return offset === rows.length ? { rows, chunks } : null;
+}
+
 /**
  * Caller passes only validated rows and a prepared queue batch. D1 mutation
  * and strict audit must be committed by mutateWithAudit in a single batch.
@@ -81,16 +118,13 @@ export function planEventCreateAtomicWrite(input: {
       ownerRow.public_role_label !== "主催" || !ownerRow.x_user_id ||
       ownerRow.x_user_id !== ownerSnapshot.identity.x_user_id ||
       ownerRow.display_name !== ownerSnapshot.identity.display_name ||
-      questionRows.length > MAX_EVENT_CREATE_QUESTIONS ||
       queue.statements.length !== queue.expectedChanges.length) return bad();
 
-  const flattened = questionChunks.flat();
-  if (flattened.length !== questionRows.length ||
-      questionChunks.some((chunk) => chunk.length === 0 || chunk.length > MAX_EVENT_CREATE_QUESTIONS_PER_INSERT) ||
-      flattened.some((row, index) => row !== questionRows[index])) return bad();
+  const questions = captureCreateQuestionChunks(questionRows, questionChunks);
+  if (!questions) return bad();
   const ids = new Set<string>([ownerRow.id]);
   const keys = new Set<string>();
-  for (const row of questionRows) {
+  for (const row of questions.rows) {
     if (!row.id || row.event_id !== eventRow.id || !row.question_key ||
         ids.has(row.id) || keys.has(row.question_key)) return bad();
     ids.add(row.id);
@@ -129,11 +163,11 @@ export function planEventCreateAtomicWrite(input: {
   const mutationStatements: BatchItem<"sqlite">[] = [
     db.insert(events).values(eventRow),
     db.insert(eventStaff).values(ownerRow),
-    ...questionChunks.map((chunk) => db.insert(eventCustomQuestions).values([...chunk])),
+    ...questions.chunks.map((chunk) => db.insert(eventCustomQuestions).values(chunk)),
     ...queue.statements,
   ];
   const expectedMutationChanges = [
-    1, 1, ...questionChunks.map((chunk) => chunk.length), ...queue.expectedChanges,
+    1, 1, ...questions.chunks.map((chunk) => chunk.length), ...queue.expectedChanges,
   ];
   const audits: WriteAuditLogInput[] = [
     {
@@ -147,7 +181,7 @@ export function planEventCreateAtomicWrite(input: {
       context: "event-create:owner", reason: "イベント作成者をownerとして登録",
       retention_class: "long_audit", restore_strategy: "delete_created", strict: true,
     },
-    ...questionRows.map((row): WriteAuditLogInput => ({
+    ...questions.rows.map((row): WriteAuditLogInput => ({
       table_name: "event_custom_questions", target_id: row.id, operation: "CREATE",
       before: null, after: { ...row }, actor_user_id: actorUserId,
       context: "event-create:custom-question", retention_class: "normal", strict: true,
