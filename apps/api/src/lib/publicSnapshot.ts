@@ -118,8 +118,13 @@ export async function loadPublicSnapshot(options: {
     }
   }
 
-  // If enforce and target entity is blocked, return not_found (404) for event_release
-  if (guardMode === "enforce" && targetEntityId && context?.blockedEventIds.has(targetEntityId)) {
+  // The early fence is event-scoped. A video request may use an internal ID or
+  // a YouTube alias equal to an unrelated blocked event ID. The canonical
+  // video identity is checked by filterPublicArtifactPayload after the GET.
+  const eventScopedTarget = targetType === "event" || targetType === "event_base" ||
+    targetType === "event_slots" || targetType === "event_release";
+  const targetEventBlocked = eventScopedTarget && Boolean(targetEntityId && context?.blockedEventIds.has(targetEntityId));
+  if (guardMode === "enforce" && targetEventBlocked) {
     return { kind: "not_found" };
   }
 
@@ -151,7 +156,7 @@ export async function loadPublicSnapshot(options: {
 
   if (guardMode === "observe" && context) {
     // If target entity is blocked, log in observe mode
-    if (targetEntityId && context.blockedEventIds.has(targetEntityId)) {
+    if (targetEventBlocked) {
       console.warn(
         JSON.stringify({
           level: "warn",
