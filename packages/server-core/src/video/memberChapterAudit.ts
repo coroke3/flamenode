@@ -27,8 +27,9 @@ export function managedChapterRowsEqual(
   if (leftRows.length !== rightRows.length) return false;
   // The normal managed IDs are unique ASCII strings. Map lookup avoids
   // sorting both chapter arrays and repeatedly encoding IDs as UTF-8.
-  // Retain the old stable sort for duplicate or non-ASCII legacy IDs,
-  // including malformed UTF-16, whose byte-order comparison may collide.
+  // Retain the old stable sort when the left snapshot has duplicate or
+  // non-ASCII legacy IDs, including malformed UTF-16 whose byte ordering
+  // may collide. With unique ASCII left IDs, exact matching is sufficient.
   const remaining = new Map<string, ManagedChapterRow>();
   for (const row of leftRows) {
     if (typeof row.id !== "string" || /[^\x00-\x7f]/.test(row.id) || remaining.has(row.id)) {
@@ -36,17 +37,18 @@ export function managedChapterRowsEqual(
     }
     remaining.set(row.id, row);
   }
-  const seen = new Set<string>();
-  let equal = true;
+  // Every left ID is now unique ASCII. A right-side row must match one
+  // previously unmatched left row by exact ID and content. Consuming that
+  // entry also rejects duplicate right IDs without a second Set or sort.
   for (const row of rightRows) {
-    if (typeof row.id !== "string" || /[^\x00-\x7f]/.test(row.id) || seen.has(row.id)) {
+    if (typeof row.id !== "string") {
       return sortedChapterRowsEqual(leftRows, rightRows);
     }
-    seen.add(row.id);
     const previous = remaining.get(row.id);
-    if (!previous || !chapterContentEqual(previous, row)) equal = false;
+    if (!previous || !chapterContentEqual(previous, row)) return false;
+    remaining.delete(row.id);
   }
-  return equal;
+  return remaining.size === 0;
 }
 
 function chapterContentEqual(a: ManagedChapterRow, b: ManagedChapterRow): boolean {
