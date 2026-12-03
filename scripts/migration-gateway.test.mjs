@@ -2040,3 +2040,65 @@ test("MIG-0411 follow-up: replacing an expired marker preserves an unrelated liv
     resetRebuildMemory();
   }
 });
+
+test("MIG-0405: concurrent same-shard completion preserves unrelated warm shards at capacity", async () => {
+  const keys = [];
+  const seen = new Set();
+  for (let i = 0; i < 4096 && keys.length < 65; i++) {
+    const key = "cache-race-" + i;
+    const index = shardIndexForKey(key);
+    if (!seen.has(index)) { seen.add(index); keys.push(key); }
+  }
+  assert.equal(keys.length, 65);
+  const manifest = buildRouteMap(keys.map(id => ({kind: "video", id})), GENERATION);
+  const pages = Object.fromEntries(keys.map(key => ["/" + key + "/", key]));
+  const {env, calls} = createEnv({manifest, pages});
+  const original = env.ASSETS.fetch;
+  const contested = shardAssetPath(shardIndexForKey(keys[1]));
+  let contestedReads = 0;
+  let enterSecond, releaseSecond;
+  const started = new Promise(resolve => { enterSecond = resolve; });
+  const pending = new Promise(resolve => { releaseSecond = resolve; });
+  env.ASSETS.fetch = async req => {
+    if (new URL(req.url).pathname === contested && ++contestedReads === 2) {
+      enterSecond();
+      await pending;
+    }
+    return original(req);
+  };
+  const read = async key => {
+    const response = await gateway.fetch(new Request("https://flamenode.net/" + key), env);
+    assert.equal(response.status, 200, key);
+    assert.equal(await response.text(), key);
+  };
+  const readsFor = key => calls.assets.filter(p => p === shardAssetPath(shardIndexForKey(key))).length;
+  resetGatewayCaches();
+  try {
+    await read(keys[0]);
+    const first = read(keys[1]);
+    const second = read(keys[1]);
+    await started;
+    await first;
+    for (const key of keys.slice(2, 64)) await read(key);
+    releaseSecond();
+    await second;
+    assert.equal(readsFor(keys[1]), 2, "both initial cold misses completed");
+    for (const key of keys.slice(0, 64)) {
+      const before = readsFor(key);
+      await read(key);
+      assert.equal(readsFor(key), before, "no unnecessary shard read: " + key);
+    }
+    // A truly new index still consumes a slot and evicts the oldest.
+    await read(keys[64]);
+    assert.equal(readsFor(keys[64]), 1);
+    const beforeOldest = readsFor(keys[0]);
+    await read(keys[0]);
+    assert.equal(readsFor(keys[0]), beforeOldest + 1);
+    assert.equal(calls.kv.length, 131, "one revocation read per public request");
+    assert.deepEqual(calls.r2, []);
+    assert.deepEqual(calls.rebuild, []);
+  } finally {
+    releaseSecond();
+    resetGatewayCaches();
+  }
+});

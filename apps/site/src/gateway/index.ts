@@ -158,7 +158,9 @@ const SHARD_CACHE_LIMIT = 64;
 const shardCache = new Map<number, RouteShard>();
 
 function rememberShard(index: number, shard: RouteShard): void {
-  if (shardCache.size >= SHARD_CACHE_LIMIT) {
+  // Concurrent misses can complete for the same index. Replacing a
+  // present entry does not consume another slot.
+  if (!shardCache.has(index) && shardCache.size >= SHARD_CACHE_LIMIT) {
     const oldest = shardCache.keys().next().value;
     if (oldest !== undefined) shardCache.delete(oldest);
   }
