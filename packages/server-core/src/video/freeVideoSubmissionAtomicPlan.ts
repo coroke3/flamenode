@@ -186,52 +186,60 @@ export async function buildFreeVideoSubmissionWithRebuildPlan(
     registeredChannelNotification?: { payload: Record<string, unknown>; threadName: string };
   },
 ): Promise<UnslottedVideoAtomicPlan> {
-  if (args.videoAfter.collaboration_type === "collab" && !args.memberSubmission) {
+  // Keep the admitted scalar video row and request identity consistent across
+  // asynchronous member/software preparation. A trusted caller may retain and
+  // edit its request-local DTO while a D1 read is pending.
+  const { actorUserId, trustedActiveXId, eventId, now, usedSoftware,
+    memberSubmission, submittedNotificationPayload } = args;
+  const videoAfter = { ...args.videoAfter };
+  const registeredChannelNotification = args.registeredChannelNotification
+    ? { ...args.registeredChannelNotification } : undefined;
+  if (videoAfter.collaboration_type === "collab" && !memberSubmission) {
     throw new Error("free_video_collab_members_required");
   }
-  if (args.videoAfter.collaboration_type !== "collab" &&
-      args.memberSubmission?.members.length) {
+  if (videoAfter.collaboration_type !== "collab" &&
+      memberSubmission?.members.length) {
     throw new Error("free_video_noncollab_members_forbidden");
   }
-  const base = buildFreeVideoSubmissionAtomicPlan(db, args);
-  const member = args.memberSubmission
+  const base = buildFreeVideoSubmissionAtomicPlan(db, { ...args, videoAfter, actorUserId, trustedActiveXId, eventId, now });
+  const member = memberSubmission
     ? await buildFreeVideoNewMemberPlan(db, {
-      videoId: args.videoAfter.id,
-      actorUserId: args.actorUserId,
-      now: args.now,
-      submission: args.memberSubmission,
+      videoId: videoAfter.id,
+      actorUserId: actorUserId,
+      now: now,
+      submission: memberSubmission,
     })
     : { statements: [], expectedChanges: [], audits: [] };
   const software = await buildFreeVideoSoftwareInsertPlan(db, {
-    videoId: args.videoAfter.id,
-    actorUserId: args.actorUserId,
-    raw: args.usedSoftware ?? null,
-    now: args.now,
+    videoId: videoAfter.id,
+    actorUserId: actorUserId,
+    raw: usedSoftware ?? null,
+    now: now,
   });
-  const notification = args.submittedNotificationPayload
+  const notification = submittedNotificationPayload
     ? await buildFreeVideoSubmittedNotificationPlan(db, {
-      videoId: args.videoAfter.id,
-      actorUserId: args.actorUserId,
-      eventId: args.eventId,
-      payload: args.submittedNotificationPayload,
-      now: args.now,
+      videoId: videoAfter.id,
+      actorUserId: actorUserId,
+      eventId: eventId,
+      payload: submittedNotificationPayload,
+      now: now,
     })
     : { statements: [], expectedChanges: [], audits: [] };
-  const channelNotification = args.registeredChannelNotification
+  const channelNotification = registeredChannelNotification
     ? await buildFreeVideoRegisteredChannelPlan(db, {
-      videoId: args.videoAfter.id,
-      actorUserId: args.actorUserId,
-      eventId: args.eventId,
-      payload: args.registeredChannelNotification.payload,
-      threadName: args.registeredChannelNotification.threadName,
-      now: args.now,
+      videoId: videoAfter.id,
+      actorUserId: actorUserId,
+      eventId: eventId,
+      payload: registeredChannelNotification.payload,
+      threadName: registeredChannelNotification.threadName,
+      now: now,
     })
     : { statements: [], expectedChanges: [], audits: [] };
   const targets = buildFreeVideoRebuildTargets({
-    videoId: args.videoAfter.id,
-    userId: args.actorUserId,
-    activeXId: args.trustedActiveXId,
-    eventId: args.eventId,
+    videoId: videoAfter.id,
+    userId: actorUserId,
+    activeXId: trustedActiveXId,
+    eventId: eventId,
   });
   const queue = await buildStaticRebuildQueueBatch(db, targets);
   if (queue.acceptedTargetCount !== targets.length ||

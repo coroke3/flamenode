@@ -786,6 +786,92 @@ test("MIG-0651 U02: new software catalog + links and static queue commit togethe
   } finally { sqlite.close(); }
 });
 
+
+test("MIG-0651 U02: async software preparation retains the admitted video and notification identity", async () => {
+  for (const eventId of [null, "event-a"]) {
+    const sqlite = createSqlite();
+    seedApprovedActiveX(sqlite);
+    try {
+      if (eventId) insert(sqlite, "events", {
+        id: eventId, title: "Public event", visibility_status: "public",
+        allow_unslotted_posts: 1,
+      });
+      const originalRow = video(eventId);
+      const args = {
+        videoAfter: originalRow, actorUserId: "user-1", trustedActiveXId: "alice",
+        eventId, requiredFieldsSnapshot: eventId ? null : undefined,
+        now: NOW, questions: [], customAnswerDrafts: [], usedSoftware: "Fresh Tool",
+        submittedNotificationPayload: { content: "作品登録完了",
+          video_id: "v:1", url: "https://flamenode.example/v:1" },
+        registeredChannelNotification: {
+          payload: { content: "【運営通知】新規作品",
+            video_id: "v:1", url: "https://flamenode.example/v:1",
+            ...(eventId ? { event_id: eventId } : {}) },
+          threadName: "[作品登録] Title / @alice",
+        },
+      };
+      let reads = 0;
+      const proxy = drizzle(async (query, params, method) => {
+        reads += 1;
+        const rows = sqlite.prepare(query).all(...params);
+        // Mutate the caller's DTO while the software lookup is pending.
+        originalRow.id = "wrong-video";
+        originalRow.title = "wrong-title";
+        args.actorUserId = "wrong-user";
+        args.trustedActiveXId = "wrong-x";
+        args.eventId = "wrong-event";
+        args.now = NOW + 1;
+        args.usedSoftware = "Wrong Tool";
+        args.submittedNotificationPayload = undefined;
+        args.registeredChannelNotification.threadName = "wrong-thread";
+        args.registeredChannelNotification = undefined;
+        return { rows: method === "all" || method === "values" ? rows.map(r => Object.values(r)) : rows };
+      }, { schema });
+      const db = {
+        select: (...values) => proxy.select(...values),
+        insert: (...values) => proxy.insert(...values),
+        run(expr) { return { sqlExpr: expr }; },
+      };
+      const plan = await buildFreeVideoSubmissionWithRebuildPlan(db, args);
+      assert.equal(reads, 1);
+      assert.ok(plan.audits.every(a => a.strict && a.actor_user_id === "user-1"));
+      assert.equal(plan.audits[0].after.id, "v:1");
+      assert.equal(plan.audits[0].after.title, "Title");
+      assert.equal(plan.audits[0].after.created_at, NOW);
+      const firstWrite = plan.expectedChanges.findIndex(c => c !== null);
+      assert.equal(firstWrite, eventId ? 4 : 2);
+      const dialect = new SQLiteSyncDialect();
+      sqlite.exec("BEGIN");
+      try {
+        for (const [i, statement] of plan.statements.entries()) {
+          const q = "sqlExpr" in statement ? dialect.sqlToQuery(statement.sqlExpr) : statement.toSQL();
+          assert.ok(q.params.length <= D1_MAX_BIND_PARAMETERS);
+          const prepared = sqlite.prepare(q.sql);
+          const result = i < firstWrite ? prepared.get(...q.params) : prepared.run(...q.params);
+          if (plan.expectedChanges[i] !== null) assert.equal(Number(result.changes), plan.expectedChanges[i]);
+        }
+        sqlite.exec("COMMIT");
+      } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
+      assert.deepEqual(sqlite.prepare("SELECT id,title,submitted_by_user_id,primary_event_id FROM videos").all()
+        .map(r => [r.id,r.title,r.submitted_by_user_id,r.primary_event_id]),
+        [["v:1", "Title", "user-1", eventId]]);
+      assert.equal(sqlite.prepare("SELECT video_id FROM video_softwares").get().video_id, "v:1");
+      assert.equal(sqlite.prepare("SELECT normalized_name FROM software_catalog").get().normalized_name, "fresh tool");
+      const notices = sqlite.prepare("SELECT recipient_user_id,event_id,payload_json FROM notification_outbox").all();
+      assert.equal(notices.length, 2);
+      assert.ok(notices.every(r => r.recipient_user_id === "user-1" && r.event_id === eventId &&
+        JSON.parse(r.payload_json).video_id === "v:1"));
+      const channel = notices.map(r => JSON.parse(r.payload_json)).find(p => p.webhook_target === "event");
+      assert.equal(channel.thread_name, "[作品登録] Title / @alice");
+      const targets = sqlite.prepare("SELECT target_type,target_id FROM static_rebuild_queue").all();
+      assert.equal(targets.length, eventId ? 16 : 13);
+      assert.ok(targets.some(r => r.target_type === "video" && r.target_id === "v:1"));
+      assert.ok(targets.some(r => r.target_type === "user" && r.target_id === "alice"));
+      assert.ok(targets.every(r => !r.target_id.startsWith("wrong-")));
+    } finally { sqlite.close(); }
+  }
+});
+
 test("MIG-0651 U02: failing rebuild queue rolls back fresh software/catalog/video graph", async () => {
   const sqlite = createSqlite();
   seedApprovedActiveX(sqlite);
