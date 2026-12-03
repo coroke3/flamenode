@@ -3114,7 +3114,7 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
   assert.throws(() => selectBenchmarkScenarios(standard, [LIKE_COUNT_DRIFT_SCENARIO_ID]), /unknown --only scenario id/);
 
   const diagnostic = buildScenarios(plan, { includeAdminLikeCountDrift: true });
-  assert.equal(diagnostic.length, 156);
+  assert.equal(diagnostic.length, 162);
   assert.deepEqual(selectBenchmarkScenarios(diagnostic, [LIKE_COUNT_DRIFT_SCENARIO_ID]).map((scenario) => scenario.id),
     [LIKE_COUNT_DRIFT_SCENARIO_ID, "BASELINE"]);
   const scenario = diagnostic.find((candidate) => candidate.id === LIKE_COUNT_DRIFT_SCENARIO_ID);
@@ -3204,7 +3204,7 @@ test("MIG-0639 / MIG-0626 U06: opt-in failed-notification fixture and exact rece
   assert.equal(standard.length, 161);
   assert.ok(!standard.some(s => s.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID));
   const selected = buildScenarios(plan, { includeAdminLikeCountDrift: true, includeAdminNotificationFailedVolume: true });
-  assert.equal(selected.length, 157);
+  assert.equal(selected.length, 163);
   assert.deepEqual(selectBenchmarkScenarios(selected, [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, LIKE_COUNT_DRIFT_SCENARIO_ID]).map(s => s.id),
     [LIKE_COUNT_DRIFT_SCENARIO_ID, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "BASELINE"]);
   const sc = buildAdminNotificationFailedVolumeScenario();
@@ -3254,7 +3254,7 @@ test("MIG-0639 / MIG-0626 U06: opt-in mixed-reservation-group fixture and exact 
     includeAdminNotificationFailedVolume: true,
     includeAdminReservationGroupUserMix: true,
   });
-  assert.equal(selected.length, 158);
+  assert.equal(selected.length, 164);
   assert.deepEqual(selectBenchmarkScenarios(selected, [
     RESERVATION_GROUP_USER_MIX_SCENARIO_ID,
     NOTIFICATION_FAILED_VOLUME_SCENARIO_ID,
@@ -3866,7 +3866,7 @@ test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fres
   const defaults = buildScenarios({adminToken:"authjs-benchmark"});
   const selected = buildScenarios(plan);
   assert.equal(defaults.length,161);
-  assert.equal(selected.length,157);
+  assert.equal(selected.length,163);
   const sc = selectBenchmarkScenarios(selected,["AUTHJS-SESSION-FRESH"]).find(s=>s.id==="AUTHJS-SESSION-FRESH");
   assert.ok(sc);
   assert.ok(!workerSource("default").includes("createUnmountedAuthRoutes"));
@@ -5585,7 +5585,7 @@ test("MIG-0639: explicit playlist fixtures retain default 161/video-only input a
   const defaults = buildScenarios({ adminToken: "t" });
   const selected = buildScenarios({ adminToken: "t" }, { includeEventPlaylist: true });
   assert.equal(defaults.length, 161);
-  assert.equal(selected.length, 156);
+  assert.equal(selected.length, 162);
   assert.deepEqual(selected.filter((sc) => sc.id !== "RH-031-PLAYLIST").map((sc) => sc.id), defaults.map((sc) => sc.id));
   assert.equal(selected.at(-1).id, "BASELINE");
   const original = defaults.find((sc) => sc.id === "RH-031");
@@ -7476,6 +7476,8 @@ test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fix
     ["SA-096", 200, 200, 400],
     ["SA-097", 200, 200, 400],
   ];
+  const previousBenchDebug = process.env.BENCH_DEBUG;
+  process.env.BENCH_DEBUG = "1";
   const target = await createInprocTarget({ adminToken: "bench" });
   try {
     for (const [id, normalStatus, limitStatus, invalidStatus] of cases) {
@@ -7490,10 +7492,12 @@ test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fix
         const spec = scenario.kinds[kind](0, "cpu_merge_" + id + "_" + kind);
         if (spec.setup) await target.exec(spec.setup);
         const actual = await target.run(spec);
-        assert.equal(actual.status, expected, id + "/" + kind + " " + (actual.debug ?? ""));
+        assert.equal(actual.status, expected, id + "/" + kind + " " + JSON.stringify(actual));
       }
     }
   } finally {
     await target.close();
+    if (previousBenchDebug === undefined) delete process.env.BENCH_DEBUG;
+    else process.env.BENCH_DEBUG = previousBenchDebug;
   }
 });
