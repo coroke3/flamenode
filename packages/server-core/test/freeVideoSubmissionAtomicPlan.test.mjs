@@ -1309,6 +1309,129 @@ test("MIG-0651 U02 new-video: exact or normalized X race aborts full audited vid
   }
 });
 
+test("MIG-0651 U02 resolved member CAS precedes the complete video and notification mutation plan", async () => {
+  const scenarios = [
+    ["direct-stable", false, null, true],
+    ["direct-delete", false, "DELETE FROM x_users WHERE id='newcollab'", false],
+    ["direct-reject", false, "UPDATE x_users SET approval_status='rejected' WHERE id='newcollab'", false],
+    ["direct-alias-conflict", false, "INSERT INTO x_user_aliases(alias_x_id,x_user_id) VALUES ('newcollab','other')", false],
+    ["alias-stable", true, null, true],
+    ["alias-rejected-shadow", true, "INSERT INTO x_users(id,x_name,approval_status) VALUES ('newcollab','Shadow','rejected')", true],
+    ["alias-retarget", true, "UPDATE x_user_aliases SET x_user_id='other' WHERE alias_x_id='newcollab'", false],
+    ["alias-delete", true, "DELETE FROM x_user_aliases WHERE alias_x_id='newcollab'", false],
+    ["alias-target-reject", true, "UPDATE x_users SET approval_status='rejected' WHERE id='canonical'", false],
+    ["alias-target-delete", true, "DELETE FROM x_users WHERE id='canonical'", false],
+    ["alias-equivalent", true, "INSERT INTO x_user_aliases(alias_x_id,x_user_id) VALUES ('NEWCOLLAB','canonical')", true],
+  ];
+  const counts = {
+    videos: 1, video_youtube_metadata: 1, video_members: 2,
+    video_chapters: 1, static_rebuild_queue: 13, notification_outbox: 2,
+  };
+  for (const [label, aliased, mutate, allow] of scenarios) {
+    const sqlite = createSqlite();
+    seedApprovedActiveX(sqlite);
+    try {
+      for (const id of ["canonical", "other", ...(aliased ? [] : ["newcollab"])]) {
+        insert(sqlite, "x_users", { id, x_name: id, approval_status: "approved" });
+      }
+      if (aliased) insert(sqlite, "x_user_aliases", { alias_x_id: "newcollab", x_user_id: "canonical" });
+      const canonical = aliased ? "canonical" : "newcollab";
+      let reads = 0;
+      const proxy = drizzle(async (query, params, method) => {
+        reads++;
+        const rows = sqlite.prepare(query).all(...params);
+        return { rows: method === "all" || method === "values" ? rows.map(r => Object.values(r)) : rows };
+      }, { schema });
+      const db = {
+        select: (...args) => proxy.select(...args),
+        insert: (...args) => proxy.insert(...args),
+        run(expr) { return { sqlExpr: expr }; },
+      };
+      const plan = await buildFreeVideoSubmissionWithRebuildPlan(db, {
+        videoAfter: { ...video(), collaboration_type: "collab" },
+        actorUserId: "user-1", trustedActiveXId: "alice", eventId: null,
+        now: NOW, questions: [], customAnswerDrafts: [],
+        memberSubmission: verifiedMembersForNewVideo(),
+        submittedNotificationPayload: { content: "作品登録完了",
+          video_id: "v:1", url: "https://flamenode.example/v:1" },
+        registeredChannelNotification: {
+          payload: { content: "【運営通知】新規作品",
+            video_id: "v:1", url: "https://flamenode.example/v:1" },
+          threadName: "[作品登録] Title / @alice",
+        },
+      });
+      assert.equal(reads, 1, label);
+      // No pending-profile INSERT or fabricated CREATE audit for an existing
+      // identity. Both guards precede every mutation, including notifications.
+      assert.deepEqual(plan.expectedChanges, [null, null, 1, 1, 2, 1, null, null, 13, 1], label);
+      assert.equal(plan.audits.length, 4, label);
+      assert.ok(plan.audits.every(a => a.strict && a.actor_user_id === "user-1"), label);
+      assert.ok(!plan.audits.some(a => a.table_name === "x_users_member_batch"), label);
+      const memberAudit = plan.audits.find(a => a.table_name === "video_members_set");
+      assert.deepEqual(memberAudit.before.rows, [], label);
+      assert.deepEqual(memberAudit.after.rows.map(r => r.x_user_id), [canonical, null], label);
+      const chapterAudit = plan.audits.find(a => a.table_name === "video_chapters_member_set");
+      assert.equal(chapterAudit.after.row_count, 1, label);
+      assert.equal(chapterAudit.after.member_count, 1, label);
+      const budget = inspectFreeVideoSubmissionAtomicPlanBudget(plan, reads);
+      assert.equal(budget.d1WithinLimit, true, label);
+      assert.equal(budget.s3PreBatchReadCount, 3, label);
+      assert.equal(budget.withinLimit, true, label);
+      const dialect = new SQLiteSyncDialect();
+      const guard = dialect.sqlToQuery(plan.statements[1].sqlExpr);
+      assert.match(guard.sql, /WITH incoming/i, label);
+      assert.equal(guard.params.length, 1, label);
+      assert.deepEqual(JSON.parse(guard.params[0]),
+        [{ candidate: "newcollab", canonical, allowAbsent: false }], label);
+      if (mutate) sqlite.exec(mutate);
+      const identities = () => [
+        sqlite.prepare("SELECT id,x_name,approval_status FROM x_users ORDER BY id").all(),
+        sqlite.prepare("SELECT alias_x_id,x_user_id FROM x_user_aliases ORDER BY alias_x_id,x_user_id").all(),
+      ];
+      const observed = identities();
+      let writesAttempted = 0;
+      const execute = () => {
+        for (const [i, stmt] of plan.statements.entries()) {
+          const q = "sqlExpr" in stmt ? dialect.sqlToQuery(stmt.sqlExpr) : stmt.toSQL();
+          assert.ok(q.params.length <= D1_MAX_BIND_PARAMETERS, label);
+          const prepared = sqlite.prepare(q.sql);
+          if (i < 2) assert.equal(Object.values(prepared.get(...q.params))[0], 1, label);
+          else {
+            writesAttempted++;
+            const result = prepared.run(...q.params);
+            if (plan.expectedChanges[i] !== null) assert.equal(Number(result.changes), plan.expectedChanges[i], label);
+          }
+        }
+      };
+      // Exercise the actual composed statements with the existing migrated
+      // SQLite fixture, not the unmounted Hono caller or real audit wrapper.
+      sqlite.exec("BEGIN");
+      try {
+        if (allow) {
+          execute();
+          sqlite.exec("COMMIT");
+        } else {
+          assert.throws(execute, /malformed JSON/, label);
+          assert.equal(writesAttempted, 0, label + " must stop before any write attempt");
+          sqlite.exec("ROLLBACK");
+        }
+      } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
+      for (const [table, count] of Object.entries(counts)) {
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM " + table).get().n, allow ? count : 0, label + "/" + table);
+      }
+      assert.deepEqual(identities(), observed, label + " concurrent identity state remains authoritative");
+      if (allow) {
+        assert.equal(writesAttempted, plan.statements.length - 2, label);
+        assert.equal(sqlite.prepare("SELECT x_user_id FROM video_members WHERE order_index=0").get().x_user_id, canonical, label);
+        assert.equal(sqlite.prepare("SELECT x_user_id FROM video_chapters").get().x_user_id, canonical, label);
+        const notifications = sqlite.prepare("SELECT type,delivery_route,recipient_user_id FROM notification_outbox ORDER BY type").all();
+        assert.deepEqual(notifications.map(r => [r.type, r.delivery_route, r.recipient_user_id]),
+          [["discord_webhook", "channel", "user-1"], ["video_submitted", "dm", "user-1"]], label);
+      }
+    } finally { sqlite.close(); }
+  }
+});
+
 test("MIG-0651 U02 new-video: rebuild failure rolls back member X, chapter and video inserts", async () => {
   const sqlite = createSqlite();
   seedApprovedActiveX(sqlite);
