@@ -3433,7 +3433,7 @@
             ]
           },
           {
-            "sql": "delete from \"event_staff\" where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        ? = 1\n        OR ? = 'owner'\n        OR (\n          SELECT COUNT(*) FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n        ) > 1\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
+            "sql": "delete from \"event_staff\" where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        (? = 1 AND event_staff.permission_preset <> 'owner')\n        OR ? = 'owner'\n        OR EXISTS (\n          SELECT 1 FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n          LIMIT 1 OFFSET 1\n        )\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "es-1",
               "evt-1",
@@ -4627,7 +4627,7 @@
             ]
           },
           {
-            "sql": "update \"event_staff\" set \"event_id\" = ?, \"x_user_id\" = ?, \"display_name\" = ?, \"permission_preset\" = ?, \"custom_permission_keys_json\" = ?, \"is_public\" = ?, \"public_role_label\" = ?, \"approved_by_auth_user_id\" = ?, \"approved_at\" = ?, \"updated_at\" = ? where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        ? = 1\n        OR ? = 'owner'\n        OR (\n          SELECT COUNT(*) FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n        ) > 1\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
+            "sql": "update \"event_staff\" set \"event_id\" = ?, \"x_user_id\" = ?, \"display_name\" = ?, \"permission_preset\" = ?, \"custom_permission_keys_json\" = ?, \"is_public\" = ?, \"public_role_label\" = ?, \"approved_by_auth_user_id\" = ?, \"approved_at\" = ?, \"updated_at\" = ? where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        (? = 1 AND event_staff.permission_preset <> 'owner')\n        OR ? = 'owner'\n        OR EXISTS (\n          SELECT 1 FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n          LIMIT 1 OFFSET 1\n        )\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "evt-1",
               "x_actor",
