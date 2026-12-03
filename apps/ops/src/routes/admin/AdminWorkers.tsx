@@ -73,6 +73,15 @@ const MONITOR_PIPELINE_DETAILS = new Map<PipelineSnapshot["id"], string>([
   ["scores", "/admin/static-builds"],
 ]);
 
+// CURRENT/Hono derives one fixed explanatory message from the same aggregate
+// level. A schema-shaped response must not pair a critical/warn badge with
+// reassuring or unrelated free text.
+const MONITOR_OVERALL_MESSAGES = {
+  critical: "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。",
+  warn: "即時停止ではありませんが、遅延または未確認の項目があります。",
+  ok: "内部記録上、バックグラウンド処理は想定範囲内です。",
+} as const;
+
 function MonitorDetailLink({ href, expectedHref, label }: {
   href: string; expectedHref: string | undefined; label: "詳細" | "管理";
 }): React.ReactElement {
@@ -139,7 +148,9 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
     pipelines.some(pipeline => pipeline.level === "critical");
   const warning = jobs.some(job => job.level === "warn" || job.level === "unknown") ||
     pipelines.some(pipeline => pipeline.level === "warn");
-  return snapshot.overallLevel === (critical ? "critical" : warning ? "warn" : "ok");
+  const expectedLevel: keyof typeof MONITOR_OVERALL_MESSAGES = critical ? "critical" : warning ? "warn" : "ok";
+  return snapshot.overallLevel === expectedLevel &&
+    snapshot.overallMessage === MONITOR_OVERALL_MESSAGES[expectedLevel];
 }
 
 export function AdminWorkersView({ data, onRefresh, retained = false, refreshing = false }: {

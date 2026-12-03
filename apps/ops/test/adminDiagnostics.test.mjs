@@ -689,7 +689,7 @@ function workerMonitoringFixture() {
   const emptyQueue = { pending: 1, processing: 0, failed: 2, deadLetter: 3, stuck: 0, oldestPendingAt: 1_700_000_000 };
   return {
     generatedAt: 1_700_000_000,
-    operationMode: "normal", overallLevel: "critical", overallMessage: "通知が滞留しています",
+    operationMode: "normal", overallLevel: "critical", overallMessage: "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。",
     jobs: [
       ["sync-jobs", "YouTube同期", "/admin/youtube-sync", 3600],
       ["fast-jobs", "通知", "/admin/notifications", 3600],
@@ -725,7 +725,7 @@ test("U02b Worker dashboard shows CURRENT cron, queue, pipelines, artifacts and 
     data: { status: "ok", data: { snapshot, error: null } }, onRefresh: () => {},
   }), "/admin/workers");
   const dom = new JSDOM(html).window.document;
-  assert.match(html, /通知が滞留しています/);
+  assert.match(html, /停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。/);
   assert.match(html, /Queue wake 最終失敗/);
   assert.match(html, /wake_failed/);
   assert.match(html, /Cron実行状態/);
@@ -871,6 +871,10 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     ...["warn", "unknown", "critical"].map(level => ({ ...clean, jobs: changeJob(0, { level }) })),
     ...["warn", "critical", "running", "unknown"].map(level => ({ ...clean, pipelines: changePipeline(0, { level }) })),
     { ...baseline, overallLevel: "warn" },
+    { ...clean, overallMessage: "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。" },
+    { ...clean, overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
+    { ...baseline, overallMessage: "内部記録上、バックグラウンド処理は想定範囲内です。" },
+    { ...clean, overallMessage: "" },
   ];
   for (const snapshot of invalid) {
     const html = await show(snapshot);
@@ -886,10 +890,10 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     { ...clean, artifacts: [...allArtifacts].reverse() },
     { ...clean, artifacts: [allArtifacts[1], allArtifacts[4]] },
     { ...clean, jobs: changeJob(0, { level: "running" }) },
-    { ...clean, jobs: changeJob(0, { level: "unknown" }), overallLevel: "warn" },
-    { ...clean, jobs: changeJob(0, { level: "warn" }), overallLevel: "warn" },
-    { ...clean, pipelines: changePipeline(0, { level: "warn" }), overallLevel: "warn" },
-    { ...clean, jobs: changeJob(0, { level: "critical" }), pipelines: changePipeline(0, { level: "warn" }), overallLevel: "critical" },
+    { ...clean, jobs: changeJob(0, { level: "unknown" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
+    { ...clean, jobs: changeJob(0, { level: "warn" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
+    { ...clean, pipelines: changePipeline(0, { level: "warn" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
+    { ...clean, jobs: changeJob(0, { level: "critical" }), pipelines: changePipeline(0, { level: "warn" }), overallLevel: "critical", overallMessage: "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。" },
     baseline,
   ]) {
     const html = await show(snapshot);
@@ -1651,7 +1655,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
     const finish = async (request, status, body) => {
       await React.act(async () => { request.resolve(response(status, body)); });
     };
-    const snapshot = label => ({ ...workerMonitoringFixture(), overallMessage: label });
+    const snapshot = label => ({ ...workerMonitoringFixture(), operationMode: label });
     const show = async (request, label) => {
       await finish(request, 200, { snapshot: snapshot(label), error: null });
       assert.ok(target.textContent.includes(label), label);
@@ -3262,7 +3266,7 @@ test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and can
       [AdminHealth, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1", label => makeResults(deepResults, label)],
       [AdminSecurity, "/admin/security?run=1", "/api/admin-read/ops/security?run=1", label => makeResults(securityResults, label)],
       [AdminWorkers, "/admin/workers", "/api/admin-read/ops/workers",
-        label => ({ snapshot: { ...workerMonitoringFixture(), overallMessage: label }, error: null })],
+        label => ({ snapshot: { ...workerMonitoringFixture(), operationMode: label }, error: null })],
       [AdminIntegrity, "/admin/health/integrity?run=1", "/api/admin-read/ops/integrity?run=1",
         () => ({ ran: false, results: [] })],
     ];
