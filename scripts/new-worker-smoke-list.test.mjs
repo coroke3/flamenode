@@ -108,8 +108,15 @@ function assertStrictWranglerTopology(siteBody, apiBody, appBody) {
 
 test("MIG-0628 U02: strict TOML section and binding topology resists drift", () => {
   assertStrictWranglerTopology(gateway, api, personal);
-  assert.doesNotMatch(gateway, /^\s*PUBLIC_PAGE_STYLESHEETS\s*=/m,
+  // The retired key is forbidden regardless of the ordinary TOML key spelling.
+  // This is a literal-name guard, not a general TOML parser.
+  const retiredStylesheetKey = /^\s*(?:PUBLIC_PAGE_STYLESHEETS|"PUBLIC_PAGE_STYLESHEETS"|\x27PUBLIC_PAGE_STYLESHEETS\x27)\s*=/m;
+  assert.doesNotMatch(gateway, retiredStylesheetKey,
     "D-11 removed the renderer; the obsolete stylesheet binding must not return");
+  for (const key of ["PUBLIC_PAGE_STYLESHEETS", '"PUBLIC_PAGE_STYLESHEETS"', "\x27PUBLIC_PAGE_STYLESHEETS\x27"]) {
+    assert.match(gateway.replace("[vars]\n", "[vars]\n" + key + ' = ""\n'), retiredStylesheetKey);
+  }
+  assert.doesNotMatch('# PUBLIC_PAGE_STYLESHEETS = ""\nPUBLIC_PAGE_STYLESHEETS_EXTRA = ""', retiredStylesheetKey);
 
   const movedAssetBinding = gateway.replace('binding = "ASSETS"\n', "")
     .replace("[vars]\n", '[vars]\nbinding = "ASSETS"\n');
