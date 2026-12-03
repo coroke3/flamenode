@@ -34,7 +34,7 @@ function finiteNonNegative(value) {
   if (typeof value !== "number" && typeof value !== "string") return null;
   if (typeof value === "string" && !/^\d+(?:\.\d+)?$/.test(value)) return null;
   const number = Number(value);
-  return Number.isFinite(number) && number >= 0 && number <= Number.MAX_SAFE_INTEGER
+  return Number.isSafeInteger(number) && number >= 0 && number <= Number.MAX_SAFE_INTEGER
     ? number
     : null;
 }

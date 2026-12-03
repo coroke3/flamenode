@@ -106,6 +106,18 @@ test("malformed queue dimensions, operation counts and byte totals fail closed",
   });
   assert.equal(malformedBytes.reason, "malformed_operation_bytes");
 
+  const fractionalCount = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", 1.5, 64_000]]),
+  });
+  assert.equal(fractionalCount.reason, "malformed_operation_count");
+
+  const fractionalBytes = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([["queue-a", "WriteMessage", 1, 64_000.5]]),
+  });
+  assert.equal(fractionalBytes.reason, "malformed_operation_bytes");
+
   const overflow = buildQueueUsageReport({
     date: DATE,
     rows: rows([
