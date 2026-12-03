@@ -218,6 +218,39 @@ function projectNotificationListReceipt(row: unknown): NotificationJoinRow {
   } as NotificationJoinRow;
 }
 
+/** The SQL returns at most MAX_NOTIFICATIONS dense rows and at most one
+ * final exclusion marker. Read only own data properties, not provider
+ * iterators/accessors; an incomplete receipt must not look like an empty list.
+ */
+function decodeNotificationListReceipt(receipt: unknown): NotificationJoinRow[] {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new Error("invalid notification list receipt");
+  }
+  const result = Object.getOwnPropertyDescriptor(receipt, "results");
+  if (!result || !Object.hasOwn(result, "value") || !Array.isArray(result.value)) {
+    throw new Error("invalid notification list receipt");
+  }
+  const raw = result.value;
+  const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+  if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+      length < 0 || length > MAX_NOTIFICATIONS) {
+    throw new Error("invalid notification list receipt");
+  }
+  const rows: NotificationJoinRow[] = [];
+  for (let index = 0; index < length; index++) {
+    const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+    if (!slot || !Object.hasOwn(slot, "value")) {
+      throw new Error("invalid notification list receipt");
+    }
+    const row = projectNotificationListReceipt(slot.value);
+    if (row.__payload_admitted === 0 && index !== length - 1) {
+      throw new Error("invalid notification payload admission receipt");
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
 /** The aggregate SELECT always returns one row. Only four NULL sums
  * plus COUNT = 0 establish an empty operational set. Missing or coercible
  * provider fields cannot establish healthy notification counts.
@@ -352,9 +385,8 @@ adminOpsRoutes.get("/notifications", async (c) => {
     ]);
     counts = decodeNotificationOperationalCounts(operational);
     let used = 0;
-    for (const rawRow of list.results) {
-      const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } =
-        projectNotificationListReceipt(rawRow);
+    for (const row of decodeNotificationListReceipt(list)) {
+      const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
       if (__payload_admitted === 0) {
         // Exactly the first proven excluded row; no raw fields cross the D1 boundary.
         truncated = true;

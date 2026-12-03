@@ -3312,7 +3312,7 @@ if (runUnderRootTsx(import.meta.url)) {
       }
       // List receipts are an explicit projection, not an arbitrary provider
       // object spread. Unknown properties must not reach the HTTP body.
-      const requestList = async (mutate) => {
+      const requestList = async (mutate, decorateReceipt = receipt => receipt) => {
         const d1 = createD1(fixture);
         const prepare = d1.prepare;
         let calls = 0;
@@ -3325,7 +3325,7 @@ if (runUnderRootTsx(import.meta.url)) {
             async all() {
               const receipt = await bound.all();
               calls++;
-              return { ...receipt, results: mutate(receipt.results) };
+              return decorateReceipt({ ...receipt, results: mutate(receipt.results) });
             },
           });
           return wrap(stmt);
@@ -3364,6 +3364,46 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(refused.body.truncated, false);
         assert.doesNotMatch(refused.text, /PRIVATE_LIST_CANARY/);
       }
+      // The SQL result is a dense array (at most 100 rows) with at most
+      // one final exclusion marker. A provider iterator or a missing slot
+      // must not silently turn an unhealthy list into a healthy empty one.
+      const iteratorIgnored = await requestList(rows => Object.defineProperty(rows.slice(), Symbol.iterator, {
+        get() { getterCalls++; throw new Error("PRIVATE_LIST_CANARY"); },
+      }));
+      assert.deepEqual(iteratorIgnored.body, baseline.response.body);
+      const finalMarker = await requestList(rows => [rows[0], { __payload_admitted: 0 }]);
+      assert.deepEqual(finalMarker.body, {
+        ...baseline.response.body, rows: baseline.response.body.rows.slice(0, 1), truncated: true,
+      });
+      const malformedLists = [
+        () => ({}),
+        () => ({ *[Symbol.iterator]() { getterCalls++; } }),
+        rows => Array(101).fill(rows[0]),
+        rows => { const copy = rows.slice(); delete copy[1]; return copy; },
+        rows => {
+          const copy = rows.slice();
+          delete copy[1];
+          Object.setPrototypeOf(copy, Object.assign(Object.create(Array.prototype), { 1: rows[1] }));
+          return copy;
+        },
+        rows => Object.defineProperty(rows.slice(), "1", {
+          get() { getterCalls++; return rows[1]; },
+        }),
+        rows => [rows[0], { __payload_admitted: 0 }, ...rows.slice(2)],
+        () => [{ __payload_admitted: 0 }, { __payload_admitted: 0 }],
+      ];
+      const assertInvalidList = response => {
+        assert.equal(response.status, 200);
+        assert.equal(response.body.error, "query_failed");
+        assert.deepEqual(response.body.rows, []);
+        assert.deepEqual(response.body.counts, baseline.response.body.counts);
+        assert.equal(response.body.truncated, false);
+        assert.doesNotMatch(response.text, /PRIVATE_LIST_CANARY/);
+      };
+      for (const mutate of malformedLists) assertInvalidList(await requestList(mutate));
+      assertInvalidList(await requestList(rows => rows, receipt => Object.defineProperty(receipt, "results", {
+        get() { getterCalls++; return []; },
+      })));
       // Diagnostic output is best effort: a broken sink must not turn the
       // established private query_failed response into a framework error.
       const originalError = console.error;
@@ -5218,8 +5258,14 @@ if (runUnderRootTsx(import.meta.url)) {
       ["single", [sample()], true],
       ["two", [sample("a", 2), sample("b", 2)], true],
       ["five of seven", Array.from({ length: 5 }, (_, i) => sample("v" + i, 7)), true],
-      ["ratio 101", [sample("a", 1, 101, 0)], true],
-      ["maximum safe actual", [sample("a", 1, Number.MAX_SAFE_INTEGER, 0)], true],
+      ["ratio 101", [sample("a", 1, 101, 1)], true],
+      ["maximum safe actual", [sample("a", 1, Number.MAX_SAFE_INTEGER, 1)], true],
+      ["stored zero outside selected population", [sample("a", 1, 101, 0)], false],
+      ["UTF-8 identifier", [sample("\u901a\u77e5\u{1f600}")], true],
+      ["exact 256 UTF-8 bytes", [sample("\u{1f600}".repeat(64))], true],
+      ["inconsistent identifier length", [set(sample("a"), 3, 2)], false],
+      ["inconsistent UTF-8 identifier length", [set(sample("\u901a\u77e5\u{1f600}"), 3, 3)], false],
+      ["UTF-8 identifier exceeds byte cap", [sample("\u{1f600}".repeat(65))], false],
       ["missing rows", [sample("a", 2)], false],
       ["missing all samples", [["0", "1", ...empty.slice(2)]], false],
       ["inconsistent repeated count", [sample("a", 2), sample("b", 3)], false],
@@ -5228,13 +5274,13 @@ if (runUnderRootTsx(import.meta.url)) {
       ["missing empty field", [empty.slice(0, 9)], false],
       ["extra empty rows", [empty, empty], false],
       ["extra sample", [sample(), sample("b")], false],
-      ["wrong low ratio", [set(set(set(sample("a", 1, 101, 0), 7, "5"), 8, "0"), 9, 0)], false],
-      ["wrong high ratio", [set(set(set(sample("a", 1, 101, 0), 7, "7"), 8, "7"), 9, 1)], false],
+      ["wrong low ratio", [set(set(set(sample("a", 1, 101, 1), 7, "5"), 8, "0"), 9, 0)], false],
+      ["wrong high ratio", [set(set(set(sample("a", 1, 101, 1), 7, "7"), 8, "7"), 9, 1)], false],
       ["oversized id", [sample("a".repeat(257))], false],
       ["wrong diff", [set(sample(), 6, "7")], false],
       ["unsafe count", [set(sample(), 1, "9007199254740992")], false],
       ["zero plus sample", [sample("a", 0)], false],
-      ["maximum safe numeric actual", [sample("a", 1, Number.MAX_SAFE_INTEGER, 0).map((v, i) => i === 2 ? v : Number(v))], true],
+      ["maximum safe numeric actual", [sample("a", 1, Number.MAX_SAFE_INTEGER, 1).map((v, i) => i === 2 ? v : Number(v))], true],
       ["leading zero", [set(sample(), 4, "06")], false],
       ["noncanonical sign", [set(sample(), 4, "+6")], false],
       ["trailing newline", [set(sample(), 4, "6\n")], false],

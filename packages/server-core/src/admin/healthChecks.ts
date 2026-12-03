@@ -695,11 +695,17 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
     const idBytes = diagnosticNonNegativeSafeInteger(idBytesValue);
     if (
       idBytes > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES ||
-      idValue.length > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES ||
-      new TextEncoder().encode(idValue).byteLength > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES
+      idValue.length > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES
     ) {
       throw new Error("diagnostic sample identifier exceeds byte bound");
     }
+    const decodedBytes = new TextEncoder().encode(idValue).byteLength;
+    if (decodedBytes > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES) {
+      throw new Error("diagnostic sample identifier exceeds byte bound");
+    }
+    // The SQL receipt carries the stored UTF-8 byte length. Do not present
+    // a sample as exact if its provider-decoded identifier disagrees.
+    if (decodedBytes !== idBytes) throw new Error("invalid like-count diagnostic identifier length");
 
     const stored = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 4, "stored"));
     const actual = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 5, "actual"));
@@ -708,6 +714,8 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
     const ratioThreshold = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 8, "ratio_threshold"));
     const ratioTriggered = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 9, "ratio_triggered"));
     if (
+      // CURRENT and the SQL candidate both select only stored counts >= 1.
+      stored < 1 ||
       diff !== Math.abs(stored - actual) ||
       ratioThreshold !== Math.floor(actual / 20) + (actual % 20 === 0 ? 0 : 1) ||
       threshold !== Math.max(LIKE_COUNT_DRIFT_ABS, ratioThreshold) ||
