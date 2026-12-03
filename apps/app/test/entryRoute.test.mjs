@@ -619,6 +619,7 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
       [{ ...option, id: "" }],
       [option, { ...option, title: "duplicate identity" }],
       Array.from({ length: 121 }, (_, n) => ({ ...option, id: "event_" + n })),
+      ...["", "受付中", "終了済み", "終了済 ", "非公開"].map(status_label => [{ ...option, status_label }]),
     ].entries()) {
       guarded.push(React.createElement(Unslotted, {
         key: "malformed-unslotted-" + i,
@@ -695,7 +696,11 @@ test("MIG-0716 U01a: real slotted form receives fixed event/part, profile, input
 test("MIG-0716 U01a: complete empty/eligible unslotted pages keep search separate from the actual selected free form", async () => {
   for (const empty of [true, false]) {
     dom.window.localStorage.clear();
-    const data = formPageData("unslotted", empty ? { eventOptions: [] } : {});
+    const base = formPageData("unslotted");
+    const data = formPageData("unslotted", { eventOptions: empty ? [] : [
+      ...base.eventOptions,
+      { ...base.eventOptions[0], id: "individual-event", title: "個別許可イベント", status_label: "開催前・開催中の個別許可" },
+    ] });
     const m = await mountFormPage(React.createElement(Unslotted, pageProps(data)));
     try {
       assert.equal(document.title, "枠なし投稿 | FlameNode");
@@ -710,6 +715,8 @@ test("MIG-0716 U01a: complete empty/eligible unslotted pages keep search separat
         assert.equal(m.container.querySelector("form.vform-form"), null, "event affiliation also needs an eligible event selection");
         await act(async () => {
           const select = m.container.querySelector("#unslotted_event_choice");
+          assert.deepEqual([...select.options].slice(1).map(option => option.textContent),
+            ["公開イベント — 終了済", "個別許可イベント — 開催前・開催中の個別許可"]);
           select.value = data.eventOptions[0].id;
           select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
         });

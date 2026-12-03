@@ -1,7 +1,7 @@
 // MIG-0716 U01a: CURRENT ordinary-post page over a validated initial response; trusted host remains U01b.
 import * as React from "react";
 import type { UnslottedEntryResponse } from "@flamenode/contracts";
-import { validEntryFormIdentity, validEntryQuestionOption } from "../../api/personal.js";
+import { validEntryFormIdentity, validUnslottedEntryOption } from "../../api/personal.js";
 import { UnslottedPostForm } from "../../components/forms/UnslottedPostForm.js";
 import type { VideoFormPorts } from "../../components/forms/videoSubmitAdapter.js";
 import { StatusPanel } from "../../components/ui/StatusPanel.js";
@@ -23,7 +23,7 @@ export function Unslotted({ data, publicOrigin, ports, onRefresh }: {
   // direct presenter seam. A genuine empty option list remains usable.
   const optionIds = new Set(data.eventOptions.map(option => option.id));
   if (data.eventOptions.length > 120 || optionIds.size !== data.eventOptions.length ||
-      optionIds.has("") || !data.eventOptions.every(validEntryQuestionOption)) return <AuthUnavailable />;
+      optionIds.has("") || !data.eventOptions.every(validUnslottedEntryOption)) return <AuthUnavailable />;
   let origin: string;
   try {
     const configured = new URL(publicOrigin);

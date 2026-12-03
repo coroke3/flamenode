@@ -141,6 +141,15 @@ export function validEntryQuestionOption(option: EntryQuestionOption): boolean {
   return true;
 }
 
+// CURRENT and Hono present exactly these two eligibility labels. The
+// option selector renders the supplied string verbatim, so an unknown
+// label is not a legitimate candidate receipt. This does not establish
+// server-side event eligibility or authorize a submission.
+export function validUnslottedEntryOption(option: UnslottedEntryResponse["eventOptions"][number]): boolean {
+  return (option.status_label === "終了済" || option.status_label === "開催前・開催中の個別許可") &&
+    validEntryQuestionOption(option);
+}
+
 // The fixed event header and its selectable option are projected from the
 // same event in the slotted producer's SQL statement. A grouped slot uses
 // the count and numeric min/max plus a nonnegative gap; an ordinary slot
@@ -164,10 +173,11 @@ function appendUniqueOptions<T extends EntryQuestionOption>(
   target: T[],
   seen: Set<string>,
   incoming: readonly T[],
+  validate: (option: T) => boolean = validEntryQuestionOption,
 ): boolean {
   for (const option of incoming) {
     // An option without an event identity cannot be selected or linked safely.
-    if (!option.id || seen.has(option.id) || !validEntryQuestionOption(option)) return false;
+    if (!option.id || seen.has(option.id) || !validate(option)) return false;
     seen.add(option.id);
     target.push(option);
   }
@@ -341,7 +351,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const initial = first.data;
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
-      if (!validEntryFormIdentity(initial) || !appendUniqueOptions([], seen, options)) return { status: "unavailable" };
+      if (!validEntryFormIdentity(initial) || !appendUniqueOptions([], seen, options, validUnslottedEntryOption)) return { status: "unavailable" };
       if (options.length > ENTRY_PAGE_ROWS) return { status: "unavailable" };
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
       if (initial.nextOffset === null || initial.nextOffset !== options.length || options.length === 0 ||
@@ -384,7 +394,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
             (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset >= MAX_CURRENT_UNSLOTTED_OPTIONS)) {
           return { status: "unavailable" };
         }
-        if (!appendUniqueOptions(options, seen, page.eventOptions)) return { status: "unavailable" };
+        if (!appendUniqueOptions(options, seen, page.eventOptions, validUnslottedEntryOption)) return { status: "unavailable" };
         if (options.length > MAX_CURRENT_UNSLOTTED_OPTIONS ||
             (options.length === MAX_CURRENT_UNSLOTTED_OPTIONS && page.truncated)) return { status: "unavailable" };
         if (!page.truncated) {

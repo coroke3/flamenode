@@ -166,7 +166,7 @@ test("MIG-0716 U01b: Entry option lists are aggregated only across matching rece
   });
   const unslottedOption = id => ({
     id, title: id, parts_json: null, youtube_description_template: null,
-    required_video_fields_json: null, custom_questions: [], status_label: "受付中",
+    required_video_fields_json: null, custom_questions: [], status_label: "終了済",
   });
   for (const [method, fixture, query, makeOption] of [
     ["getSlottedEntry", slottedRead, "slot_1", slottedOption],
@@ -249,7 +249,7 @@ test("MIG-0716 U01b: partial, duplicate, drifting or non-advancing Entry pages f
   });
   const unslottedOption = id => ({
     id, title: id, parts_json: null, youtube_description_template: null,
-    required_video_fields_json: null, custom_questions: [], status_label: "受付中",
+    required_video_fields_json: null, custom_questions: [], status_label: "終了済",
   });
   for (const [method, fixture, query, makeOption] of [
     ["getSlottedEntry", slottedRead, "slot_1", slottedOption],
@@ -285,7 +285,7 @@ test("MIG-0716 U01b: only unslotted is capped at 120; slotted retains all candid
   const makeOption = (id, slotted) => ({
     id, title: id, parts_json: null, youtube_description_template: null,
     required_video_fields_json: null, custom_questions: [],
-    ...(slotted ? { video_form_settings_json: null } : { status_label: "受付中" }),
+    ...(slotted ? { video_form_settings_json: null } : { status_label: "終了済" }),
   });
   for (const [method, fixture, query, slotted] of [
     ["getSlottedEntry", slottedRead, "slot_1", true],
@@ -313,7 +313,7 @@ test("MIG-0716 U01b: only unslotted is capped at 120; slotted retains all candid
 
 test("MIG-0716 U01b: continuation replays raw event_q and rejects malformed scoped prefixes", async () => {
   const option = id => ({ id, title: id, parts_json: null, youtube_description_template: null,
-    required_video_fields_json: null, custom_questions: [], status_label: "受付中" });
+    required_video_fields_json: null, custom_questions: [], status_label: "終了済" });
   const raw = ["", " A ".repeat(40) + "🎬"];
   const first = { ...unslottedRead(), eventQuery: "", eventOptions: [option("first")], truncated: true, nextOffset: 1 };
   const last = { ...unslottedRead(), eventQuery: "", eventOptions: [option("last")] };
@@ -554,7 +554,7 @@ test("MIG-0716 U01b: empty event identities never reach a complete or paged entr
     const makeOption = id => ({
       id, title: id || "missing identity", parts_json: null, youtube_description_template: null,
       required_video_fields_json: null, custom_questions: [],
-      ...(isSlotted ? { video_form_settings_json: null } : { status_label: "受付中" }),
+      ...(isSlotted ? { video_form_settings_json: null } : { status_label: "終了済" }),
     });
     const prefix = [...good.eventOptions, makeOption("event/春%")];
     const start = { ...good, eventOptions: prefix, truncated: true, nextOffset: 1 };
@@ -593,7 +593,7 @@ test("MIG-0716 U01b: each Entry page respects its producer row bound before form
     const rows = (start, count) => Array.from({ length: count }, (_, i) => ({
       id: "event-" + (start + i), title: "event-" + (start + i), parts_json: null,
       youtube_description_template: null, required_video_fields_json: null, custom_questions: [],
-      ...(slotted ? { video_form_settings_json: null } : { status_label: "受付中" }),
+      ...(slotted ? { video_form_settings_json: null } : { status_label: "終了済" }),
     }));
     const first = (count, truncated = false) => ({
       ...fixture(), eventOptions: [...fixture().eventOptions, ...rows(0, count)],
@@ -771,6 +771,37 @@ test("MIG-0716 U01b: opaque Entry receipts cannot publish a form, redirect or au
         assert.equal(reads,0);
         assert.equal(calls,1);
       }
+    }
+  }
+});
+
+
+test("MIG-0716 U01b: unslotted option status labels match CURRENT and Hono on every page", async () => {
+  const option = (id, status_label) => ({
+    id, title: id, status_label, parts_json: null, youtube_description_template: null,
+    required_video_fields_json: null, custom_questions: [],
+  });
+  const good = ["終了済", "開催前・開催中の個別許可"];
+  const bad = ["", "受付中", "終了済み", "公開", "開催前", "開催中", "終了済 ", " 開催前・開催中の個別許可", "非公開", "UNKNOWN"];
+  for (const label of [...good, ...bad]) {
+    for (const shape of ["single", "first", "continuation"]) {
+      const first = { ...unslottedRead(), eventOptions: [option("first", shape === "continuation" ? good[0] : label)],
+        truncated: shape !== "single", nextOffset: shape === "single" ? null : 1 };
+      const last = { ...unslottedRead(), eventOptions: [option("last", shape === "continuation" ? label : good[1])] };
+      const calls = [];
+      const api = createPersonalApi(async target => {
+        calls.push(target);
+        return respond(200, calls.length === 1 ? first : last);
+      });
+      const result = await api.getUnslottedEntry("合成 %_");
+      const accepted = good.includes(label);
+      assert.equal(result.status, accepted ? "ok" : "unavailable", label + "/" + shape);
+      assert.equal(calls.length, shape === "single" || (!accepted && shape === "first") ? 1 : 2);
+      if (accepted) {
+        assert.deepEqual(result.data.eventOptions, shape === "single" ? first.eventOptions : [...first.eventOptions, ...last.eventOptions]);
+        assert.equal(result.data.truncated, false);
+        assert.equal(result.data.nextOffset, null);
+      } else assert.deepEqual(result, {status:"unavailable"});
     }
   }
 });
