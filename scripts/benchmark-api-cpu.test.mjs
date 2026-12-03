@@ -7349,9 +7349,14 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   let sequence = 0;
   const results = plan.map(s => {
     const named = Object.keys(s.warmModes ?? {});
-    const receipt = (kind, i = 0) => ({ kind, cpuMs: 0.5,
-      status: benchmarkScenarioHttpStatuses(s, kind, i, "fixture")[0], unexpected: false,
-      bytes: 2, d1: s.id === "BASELINE" ? 0 : 1, d1RowsReturned: s.id === "BASELINE" ? 0 : 2, d1PerQueryRows: s.id === "BASELINE" ? [] : [2] });
+    const receipt = (kind, i = 0) => {
+      const state = kind === "invalid" ? "none" : "user";
+      const rows = s.id === "BASELINE" ? [] : s.id === "S4" ? [state === "user" ? 1 : 0] : [2];
+      return { kind, cpuMs: 0.5,
+        status: benchmarkScenarioHttpStatuses(s, kind, i, "fixture")[0], unexpected: false,
+        bytes: s.id === "S4" ? Buffer.byteLength(JSON.stringify({ state }), "utf8") : 2,
+        d1: rows.length, d1RowsReturned: rows.reduce((sum, n) => sum + n, 0), d1PerQueryRows: rows };
+    };
     return { id: s.id, title: s.title, runtimeClass: s.runtimeClass, expectedWarmKinds: named,
       standardWarmupReceipts: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: 10 }, (_, i) => receipt(kind, i))),
       samples: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: MIN_SAMPLES }, (_, i) => receipt(kind, i)))
@@ -7402,6 +7407,32 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     } finally {
       baseline.samples[i] = original;
       applyBudgetVerdicts(results, opts);
+    }
+  }
+  // Recompute every aggregate after mutating S4 receipts. A missing session
+  // still needs one lookup with zero rows; cold uses the normal user state.
+  const session = results.find(row => row.id === "S4");
+  for (const kind of [...WARM_KINDS, "cold"]) {
+    const i = session.samples.findIndex(sample => sample.kind === kind);
+    const original = session.samples[i];
+    for (const [bytes, rows] of [
+      [original.bytes - 1, original.d1PerQueryRows],
+      [original.bytes + 1, original.d1PerQueryRows],
+      [original.bytes, []],
+      [original.bytes, [0, 1]],
+      [original.bytes, [kind === "invalid" ? 1 : 0]],
+    ]) {
+      session.samples[i] = { ...original, bytes, d1: rows.length,
+        d1RowsReturned: rows.reduce((sum, n) => sum + n, 0), d1PerQueryRows: rows };
+      try {
+        applyBudgetVerdicts(results, opts);
+        const contradictory = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+        assert.throws(() => verifyBenchmarkAcceptanceReport(contradictory, approved),
+          /session response receipt differs from source expectation/);
+      } finally {
+        session.samples[i] = original;
+        applyBudgetVerdicts(results, opts);
+      }
     }
   }
   for (const approval of [undefined, { ...approved, expectedCommit: "b".repeat(40) },

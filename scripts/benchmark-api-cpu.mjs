@@ -1027,6 +1027,16 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
           || !count(tuple[3]) || !count(tuple[4]) || !Array.isArray(vector) || vector.length !== tuple[4]) fail("invalid observation receipt");
         checkStatus(scenario, kind, i, tuple[1]);
         if (scenario.id === "BASELINE" && (tuple[3] !== 2 || tuple[4] !== 0 || vector.length !== 0)) fail("baseline response receipt differs from source expectation");
+        // S4's live checker requires an exact session state body and one
+        // lookup, even when the session is missing. The v1 report retains
+        // byte length and per-query rows, not the body; verify those facts
+        // from the same source scenario, never infer body authenticity.
+        if (scenario.id === "S4") {
+          const state = scenario.kinds[kind === "cold" ? "normal" : kind]().expectSessionState;
+          const expectedRows = state === "user" ? 1 : state === "none" ? 0 : null;
+          if (expectedRows === null || tuple[3] !== Buffer.byteLength(JSON.stringify({ state }), "utf8")
+            || tuple[4] !== 1 || vector[0] !== expectedRows) fail("session response receipt differs from source expectation");
+        }
         let total = 0;
         for (const value of vector) {
           if (!count(value) || value > Number.MAX_SAFE_INTEGER - total) fail("invalid D1 row vector");
