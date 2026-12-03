@@ -4148,17 +4148,34 @@ export function validateSpreadsheetImportSnapshotFkReceipt(
   const fkRowsByIndex: Array<Array<{ value: string | number }>> = foreignKeys.map(() => []);
   const existingRowsByPk = new Map<string, Record<string, unknown>>();
   try {
+    // As for the single-row CRUD receipt, only own data fields establish
+    // a before-image or FK witness. Never invoke provider accessors or
+    // trust an inherited array index/custom iterator.
+    const own = (object: object, key: string | number): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(object, key);
+      if (!descriptor || !Object.hasOwn(descriptor, "value")) {
+        throw new Error("invalid_snapshot");
+      }
+      return descriptor.value;
+    };
     if (!plan || !Array.isArray(plan.inputs) || plan.inputs.length < 1 ||
-        !result || result.success !== true || !Array.isArray(result.results) ||
-        result.results.length < plan.inputs.length || result.results.length > maxRows) {
+        !result || typeof result !== "object" || Array.isArray(result) ||
+        own(result, "success") !== true) {
       throw new Error("invalid_snapshot");
     }
-    for (const candidate of result.results) {
+    const rows = own(result, "results");
+    if (!Array.isArray(rows)) throw new Error("invalid_snapshot");
+    const length = own(rows, "length");
+    if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+        length < plan.inputs.length || length > maxRows) {
+      throw new Error("invalid_snapshot");
+    }
+    for (let i = 0; i < length; i++) {
+      const candidate = own(rows, i);
       if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
         throw new Error("invalid_snapshot");
       }
-      const row = candidate as Record<string, unknown>;
-      if (!required.every(key => Object.hasOwn(row, key))) throw new Error("invalid_snapshot");
+      const row = Object.fromEntries(required.map(key => [key, own(candidate, key)]));
       if (row.kind === "snapshot") {
         const rowIndex = row.rowIndex;
         const snapshotCount = row.snapshotCount;

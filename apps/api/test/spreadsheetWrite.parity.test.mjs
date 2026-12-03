@@ -1011,41 +1011,73 @@ if (runUnderRootTsx(import.meta.url)) {
     const writesBeforeMalformed = honoD1.stats.writes;
     const batchesBeforeMalformed = honoD1.stats.batches;
     const originalPrepare = honoD1.prepare;
+    let getterCalls = 0, injected = 0;
+    const accessor = (row, key) => Object.defineProperty({ ...row }, key, {
+      get() { getterCalls++; return row[key]; },
+    });
+    const replaceRow = (rows, kind, transform) => {
+      const index = rows.findIndex(row => row.kind === kind);
+      assert.ok(index >= 0, kind);
+      const copy = [...rows];
+      copy[index] = transform(rows[index]);
+      return copy;
+    };
+    const faults = [
+      rows => replaceRow(rows, "snapshot", row => {
+        const copy = { ...row };
+        delete copy["__mig0638_snapshot_id"];
+        return copy;
+      }),
+      ...["kind", "rowIndex", "snapshotCount", "__mig0638_snapshot_id"].map(key =>
+        rows => replaceRow(rows, "snapshot", row => accessor(row, key))),
+      ...["fkIndex", "value"].map(key =>
+        rows => replaceRow(rows, "fk", row => accessor(row, key))),
+      rows => Object.defineProperty([...rows], "0", {
+        get() { getterCalls++; return rows[0]; },
+      }),
+      rows => {
+        const copy = [...rows];
+        delete copy[0];
+        return Object.setPrototypeOf(copy, Object.assign(Object.create(Array.prototype), { 0: rows[0] }));
+      },
+      rows => replaceRow(rows, "snapshot", row => new Proxy(row, {
+        getOwnPropertyDescriptor() { throw new Error("PRIVATE_DESCRIPTOR_CANARY"); },
+      })),
+    ];
     try {
-      honoD1.prepare = (sql) => {
-        const statement = originalPrepare(sql);
-        if (!sql.startsWith("WITH requested") || !sql.includes('"slots"')) return statement;
-        return {
-          ...statement,
-          bind(...params) {
-            const bound = statement.bind(...params);
-            return {
-              ...bound,
-              async all() {
-                const receipt = await bound.all();
-                return {
-                  ...receipt,
-                  results: receipt.results.map((row) => {
-                    if (row.kind !== "snapshot") return row;
-                    const copy = { ...row };
-                    delete copy["__mig0638_snapshot_id"];
-                    return copy;
-                  }),
-                };
-              },
-            };
-          },
+      for (const [index, fault] of faults.entries()) {
+        resetAllCaches();
+        honoD1.prepare = (sql) => {
+          const statement = originalPrepare(sql);
+          if (!sql.startsWith("WITH requested") || !sql.includes('"slots"')) return statement;
+          return {
+            ...statement,
+            bind(...params) {
+              const bound = statement.bind(...params);
+              return {
+                ...bound,
+                async all() {
+                  const receipt = await bound.all();
+                  injected++;
+                  return { ...receipt, results: fault(receipt.results) };
+                },
+              };
+            },
+          };
         };
-      };
-      const malformed = await callHono("POST", "/import", malformedApply);
-      assert.equal(malformed.status, 500);
-      assert.deepEqual(malformed.body, { error: "internal_error" });
+        const malformed = await callHono("POST", "/import", malformedApply);
+        assert.equal(injected, index + 1);
+        assert.equal(malformed.status, 500, "fault " + index);
+        assert.deepEqual(malformed.body, { error: "internal_error" });
+        assert.match(malformed.headers.get("cache-control"), /private.*no-store/);
+        assert.deepEqual(snapshot(), beforeMalformed, "malformed D1 receipt must fail before nonce/audit/Queue mutation");
+        assert.equal(honoD1.stats.writes, writesBeforeMalformed);
+        assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+      }
     } finally {
       honoD1.prepare = originalPrepare;
     }
-    assert.deepEqual(snapshot(), beforeMalformed, "malformed D1 receipt must fail before nonce/audit/Queue mutation");
-    assert.equal(honoD1.stats.writes, writesBeforeMalformed);
-    assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+    assert.equal(getterCalls, 0);
   });
 
 
