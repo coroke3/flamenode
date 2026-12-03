@@ -845,6 +845,84 @@ test("SA-090 U05x-B prepares alias approval against an approved canonical owner 
   }
 });
 
+
+test("SA-090 U05x-B: alias approval atomically rechecks applicant link after preparation", async () => {
+  const scenarios = [
+    { name: "unchanged", ok: true },
+    { name: "manager role remains authorized", role: "manager", ok: true },
+    { name: "role changed but link retained", change: "UPDATE x_user_account_links SET link_role='manager' WHERE auth_user_id='u_owner' AND x_user_id='x_owner'", ok: true },
+    { name: "unrelated link removed", change: "DELETE FROM x_user_account_links WHERE auth_user_id='u_other' AND x_user_id='x_other'", ok: true },
+    { name: "applicant link revoked", change: "DELETE FROM x_user_account_links WHERE auth_user_id='u_owner' AND x_user_id='x_owner'", ok: false },
+    { name: "same X now linked only to other user", change: "DELETE FROM x_user_account_links WHERE auth_user_id='u_owner' AND x_user_id='x_owner'; INSERT INTO x_user_account_links(auth_user_id,x_user_id,link_role) VALUES('u_other','x_owner','owner')", ok: false },
+    { name: "applicant has different approved X only", change: "DELETE FROM x_user_account_links WHERE auth_user_id='u_owner' AND x_user_id='x_owner'; INSERT INTO x_user_account_links(auth_user_id,x_user_id,link_role) VALUES('u_owner','x_other','owner')", ok: false },
+    { name: "target approval revoked", change: "UPDATE x_users SET approval_status='pending' WHERE id='x_owner'", ok: false },
+  ];
+  let baselineReads;
+  for (const scenario of scenarios) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      if (scenario.role) sqlite.prepare("UPDATE x_user_account_links SET link_role=? WHERE auth_user_id='u_owner' AND x_user_id='x_owner'").run(scenario.role);
+      insert(sqlite, "x_identity_requests", {
+        id: "alias-link-fence", request_type: "alias", requested_by_auth_user_id: "u_owner",
+        requested_x_id: "NewAlias", target_x_user_id: "x_owner",
+        status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const native = atomicD1(sqlite);
+      const db = drizzle(native);
+      const outbox = (route, recipientUserId, type, dedupeKey, payload) => ({
+        statement: db.insert(notificationOutbox).values({
+          id: "alias-fence-" + route, recipient_user_id: recipientUserId, type,
+          payload_json: JSON.stringify(payload), delivery_route: route,
+          status: "pending", created_at: 201, dedupe_key: dedupeKey,
+        }).onConflictDoNothing(),
+      });
+      const request = sqlite.prepare("SELECT * FROM x_identity_requests WHERE id='alias-link-fence'").get();
+      const prepared = await prepareXIdLinkApprovalMutation(db, {
+        request, actorUserId: "u_admin", actorXUserId: null, now: 201,
+        buildDm: async ({recipientUserId, type, dedupeKey, template}) =>
+          outbox("dm", recipientUserId, type, dedupeKey, template),
+        loadChannel: async () => ({
+          resolveActor: async () => null,
+          build: async ({actorUserId, dedupeKey, template}) =>
+            outbox("channel", actorUserId, "discord_webhook", dedupeKey, template),
+        }),
+      });
+      assert.equal(prepared.ok, true, scenario.name);
+      assert.equal(prepared.mutation.preMutationAssertions.length, 1);
+      assert.equal(native.stats.batches, 0);
+      baselineReads ??= native.stats.reads;
+      assert.equal(native.stats.reads, baselineReads, "same preflight reads");
+      if (scenario.change) sqlite.exec(scenario.change);
+      const readState = () => Object.fromEntries([
+        "x_users", "x_user_account_links", "x_identity_requests", "x_user_aliases",
+        "audit_logs", "notification_outbox", "static_rebuild_queue", "public_build_state",
+      ].map(table => [table, sqlite.prepare("SELECT * FROM " + table + " ORDER BY rowid").all()]));
+      const before = readState();
+      let wakes = 0;
+      const wake = async () => {
+        wakes++;
+        return { readEnv: () => null, readWaitUntil: () => null, readKv: () => null };
+      };
+      if (scenario.ok) {
+        await mutateWithAudit(db, prepared.mutation, wake);
+        assert.equal(sqlite.prepare("SELECT x_user_id FROM x_user_aliases WHERE alias_x_id='newalias'").get().x_user_id, "x_owner");
+        assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='alias-link-fence'").get().status, "approved");
+        const after = readState();
+        assert.equal(after.audit_logs.length - before.audit_logs.length, 2);
+        assert.equal(after.notification_outbox.length - before.notification_outbox.length, 2);
+        assert.equal(after.static_rebuild_queue.length - before.static_rebuild_queue.length, 1);
+      } else {
+        await assert.rejects(() => mutateWithAudit(db, prepared.mutation, wake), scenario.name);
+        assert.deepEqual(readState(), before, scenario.name + " must roll back every planned mutation");
+        assert.equal(wakes, 0);
+      }
+      assert.equal(native.stats.batches, 1);
+      assert.ok(native.stats.maxBinds <= 100);
+    } finally { sqlite.close(); }
+  }
+});
+
 test("SA-091 candidate execution replans once and reconciles ambiguous commits without duplicate side effects", async () => {
   const cases = [
     { name: "normal", status: 200, message: "却下しました。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 1 },
