@@ -305,4 +305,49 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(stale.stats.writes, 0);
     assert.equal(withoutR2.stats.writes, 0);
   });
+
+  test("MIG-0627 U02c: normalized enforce mode never bypasses the committed visibility fence", async (t) => {
+    const rules = { version_label: "v-current", body_markdown: "# Current" };
+    const manifest = { schema_version: 1, revision: 1, generated_at: 1700000000, entities: [] };
+    const standard = await request(t, { mode: "enforce", objects: { [key]: rules } });
+    const healthy = await request(t, { mode: "enforce", objects: { [visibilityKey]: manifest, [key]: rules } });
+    for (const mode of ["enforce", "ENFORCE", "EnFoRcE", " enforce ", "\tenforce\n", "\u3000ENFORCE\u00a0"]) {
+      for (const visibility of [undefined, "{broken", { schema_version: 1 }]) {
+        const objects = { [key]: rules, ...(visibility === undefined ? {} : { [visibilityKey]: visibility }) };
+        for (const presentRules of [true, false]) {
+          const input = { ...objects };
+          if (!presentRules) delete input[key];
+          const denied = await request(t, { mode, objects: input });
+          assert.equal(denied.response.status, 200);
+          assert.equal(denied.body.state.needsTermsAcceptance, true);
+          assert.equal(denied.body.rules, null);
+          assert.deepEqual(denied.reads, { head: [], get: [visibilityKey] });
+          assert.equal(denied.stats.statements, standard.stats.statements);
+          assert.equal(denied.stats.writes, 0);
+        }
+      }
+      const accepted = await request(t, { mode, objects: { [visibilityKey]: manifest, [key]: rules } });
+      assert.equal(accepted.response.status, 200);
+      assert.deepEqual(accepted.body.rules, healthy.body.rules);
+      assert.deepEqual(accepted.reads, { head: [], get: [visibilityKey, key] });
+      assert.equal(accepted.stats.statements, healthy.stats.statements);
+      assert.equal(accepted.stats.writes, 0);
+      const fallback = await request(t, { mode, objects: { [visibilityKey]: manifest } });
+      assert.equal(fallback.body.rules?.versionLabel, "v2");
+      assert.deepEqual(fallback.reads, { head: [], get: [visibilityKey, key] });
+      assert.equal(fallback.stats.statements, healthy.stats.statements + 1);
+      assert.equal(fallback.stats.writes, 0);
+      const alreadyAccepted = await request(t, { token: "tok-alice", mode });
+      assert.equal(alreadyAccepted.body.rules, null);
+      assert.deepEqual(alreadyAccepted.reads, { head: [], get: [] });
+      assert.equal(alreadyAccepted.stats.writes, 0);
+    }
+    for (const mode of [undefined, "", "off", " OFF ", "observe", " OBSERVE ", "unknown"]) {
+      const result = await request(t, { mode, objects: { [key]: rules } });
+      assert.deepEqual(result.body.rules, healthy.body.rules);
+      assert.deepEqual(result.reads, { head: [], get: [key] });
+      assert.equal(result.stats.statements, healthy.stats.statements);
+      assert.equal(result.stats.writes, 0);
+    }
+  });
 }

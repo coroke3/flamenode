@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { OnboardingResponse, OnboardingRules } from "@flamenode/contracts";
 import type { AppEnv } from "../../env.ts";
+import { resolveGuardMode } from "../../lib/publicSnapshot.ts";
 import { computeOnboardingState, loadPersonalContext } from "./context.ts";
 import { readVisibilityManifestObject } from "@flamenode/server-core/visibility/manifestR2";
 
@@ -72,7 +73,9 @@ export const VISIBILITY_MANIFEST_MAX_BYTES = 1024 * 1024;
  * S2 64-KiB JSON/CPU budget remains an explicit migration acceptance gate.
  */
 async function visibilityGuardAllows(env: AppEnv["Bindings"]): Promise<boolean> {
-  if (env.PUBLIC_VISIBILITY_GUARD_MODE !== "enforce") return true;
+  // Use the same normalized mode as other public snapshot consumers. A
+  // case/whitespace variant of enforce must never bypass this fence.
+  if (resolveGuardMode(env.PUBLIC_VISIBILITY_GUARD_MODE) !== "enforce") return true;
   if (!env.BUCKET) return false;
   try {
     const { etag } = await readVisibilityManifestObject(env.BUCKET);
