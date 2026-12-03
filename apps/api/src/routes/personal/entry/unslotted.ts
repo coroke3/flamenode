@@ -25,6 +25,7 @@ import {
   takeWithinBytes,
 } from "./rows.ts";
 import { activeXArm, candidateArms, customQuestionArm, softwareArms } from "./sql.ts";
+import { createEntryReadScope, parseEntryReadReceipt } from "./readScope.ts";
 
 // CURRENT: app/(auth)/entry/unslotted/page.tsx. GET only.
 // D1 (S2, 3 statements incl. the session lookup): context = 1, then ONE data statement (active X + software +
@@ -96,10 +97,13 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   const params = new URL(c.req.url).searchParams;
   const eventQueries = params.getAll("event_q");
   const eventQuery = normalizeUnslottedEventQuery(eventQueries.length === 1 ? eventQueries[0] : undefined);
-  const now = Math.floor(Date.now() / 1000);
   const page = parseUnslottedPage(params, c.req.query("offset"));
   if (!page) return c.json({ error: "invalid_query" }, 400);
   const { offset, limit } = page;
+  const requestNow = Math.floor(Date.now() / 1000);
+  const receipt = parseEntryReadReceipt(params, offset, requestNow);
+  if (!receipt) return c.json({ error: "invalid_query" }, 400, { "Cache-Control": "private, no-store" });
+  const now = receipt.optionsSnapshotAt;
   // Probe a successor only when another page is permitted. Such a page
   // always has the full ENTRY_PAGE_ROWS limit (including unscoped offset 900).
   const probeMore = limit > 0 && (!page.currentPrefix || offset + limit < CURRENT_UNSLOTTED_PREFIX_ROWS);
@@ -192,7 +196,20 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
     status_label: event.end_time != null && event.end_time <= now ? "終了済" : "開催前・開催中の個別許可",
   }));
 
+  const readScope = await createEntryReadScope("unslotted", [
+    user.id,
+    activeX ?? null,
+    eventQuery,
+    page.currentPrefix,
+    xIdOptions.map(option => [option.id, option.x_name]),
+    xRow?.x_name ?? null,
+  ], receipt.optionsSnapshotAt);
+  if (receipt.expectedReadScope !== null && receipt.expectedReadScope !== readScope) {
+    return c.json({ error: "read_scope_changed" }, 409, { "Cache-Control": "private, no-store" });
+  }
   const rest = {
+    optionsSnapshotAt: receipt.optionsSnapshotAt,
+    readScope,
     user,
     activeXId: activeX ?? null,
     submitBlock: unslottedSubmitBlock(activeX, xIdOptions, xRow),

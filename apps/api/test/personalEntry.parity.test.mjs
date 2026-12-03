@@ -54,6 +54,16 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   const canon = (value) => JSON.parse(JSON.stringify(value ?? null));
+  function withoutEntryReceipt(value) {
+    if (value && typeof value === "object" &&
+        ("optionsSnapshotAt" in value || "readScope" in value)) {
+      assert.ok(Number.isSafeInteger(value.optionsSnapshotAt));
+      assert.match(typeof value.readScope === "string" ? value.readScope : "", /^[a-f0-9]{64}$/);
+      const { optionsSnapshotAt: _optionsSnapshotAt, readScope: _readScope, ...rest } = value;
+      return rest;
+    }
+    return value;
+  }
   const NAMES = USERS.filter((u) => u !== "banned");
   const stats = {};
 
@@ -73,6 +83,16 @@ if (runUnderRootTsx(import.meta.url)) {
     const key = path.split("?")[0];
     (stats[key] ??= []).push(d1.stats);
     return result;
+  }
+
+  async function callContinuation(path, token, offset, firstBody, options = {}) {
+    assert.ok(Number.isSafeInteger(firstBody?.optionsSnapshotAt));
+    assert.match(firstBody?.readScope ?? "", /^[a-f0-9]{64}$/);
+    const target = new URL(path, "https://flamenode.test");
+    target.searchParams.set("offset", String(offset));
+    target.searchParams.set("options_snapshot_at", String(firstBody.optionsSnapshotAt));
+    target.searchParams.set("read_scope", firstBody.readScope);
+    return call(target.pathname + target.search, token, options);
   }
 
   // ---------- CURRENT reference loaders ----------
@@ -413,7 +433,7 @@ if (runUnderRootTsx(import.meta.url)) {
           seen.add("404");
         } else {
           assert.equal(r.status, 200, `${name} ${slotId}`);
-          assert.deepEqual(r.body, canon(expected), `${name} ${slotId}`);
+          assert.deepEqual(withoutEntryReceipt(r.body), canon(expected), `${name} ${slotId}`);
           seen.add(expected.kind === "redirect" ? `redirect:${expected.to.split("/")[1]}` : "ready");
         }
         assert.equal(r.headers.get("cache-control"), "private, no-store");
@@ -466,7 +486,7 @@ if (runUnderRootTsx(import.meta.url)) {
         for (const offset of [0, 100, 900]) {
           const { res, rows } = await observedCall(slot, offset);
           assert.equal(res.status, expected.status === 404 ? 404 : 200, slot);
-          assert.deepEqual(res.body, expected.status === 404 ? { error: "not_found" } : canon(expected), slot);
+          assert.deepEqual(withoutEntryReceipt(res.body), expected.status === 404 ? { error: "not_found" } : canon(expected), slot);
           // The missing-event case still needs its slot projection to produce 404.
           assert.deepEqual(rows.map(row => row.k), expected.status === 404 && slot !== "sl-noevent" ? [] : ["slot"], slot);
         }
@@ -474,7 +494,7 @@ if (runUnderRootTsx(import.meta.url)) {
     };
     const baseline = (await observedCall(readySlot, 0)).res;
     assert.equal(baseline.status, 200);
-    assert.deepEqual(baseline.body, canon(await refSlotted("alice", readySlot)));
+    assert.deepEqual(withoutEntryReceipt(baseline.body), canon(await refSlotted("alice", readySlot)));
     await assertEarly();
     for (const [shape, unit] of [["event", "a"], ["event", "日"], ["stage", "a"], ["stage", "日"], ["profile", "a"], ["profile", "日"]]) {
       sqlite.exec("SAVEPOINT slotted_early_forms");
@@ -625,7 +645,7 @@ if (runUnderRootTsx(import.meta.url)) {
         const path = `/api/personal/entry/unslotted${q === undefined ? "" : `?event_q=${encodeURIComponent(q)}`}`;
         const r = await call(path, `tok-${name}`);
         assert.equal(r.status, 200, `${name} ${q}`);
-        assert.deepEqual(r.body, await refUnslotted(name, q), `${name} ${q}`);
+        assert.deepEqual(withoutEntryReceipt(r.body), await refUnslotted(name, q), `${name} ${q}`);
         assert.equal(r.headers.get("cache-control"), "private, no-store");
       }
     }
@@ -647,7 +667,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(normalizeUnslottedEventQuery(raw), expected, search);
       assert.equal(r.status, 200, search);
       assert.equal(r.body.eventQuery, expected, search);
-      assert.deepEqual(r.body, await refUnslotted("alice", raw), search);
+      assert.deepEqual(withoutEntryReceipt(r.body), await refUnslotted("alice", raw), search);
       assert.equal(r.headers.get("cache-control"), "private, no-store");
       assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
       assert.ok(r.stats.maxBinds <= 100);
@@ -763,10 +783,27 @@ if (runUnderRootTsx(import.meta.url)) {
     const ids = [];
     const pages = [];
     let offset = 0;
+    const parsedPath = new URL(path, "https://flamenode.test");
+    const isEntryOptions = /\/api\/personal\/entry\/(slotted|unslotted)$/.test(parsedPath.pathname);
+    let firstBody = null;
     for (let guard = 0; guard < 20; guard += 1) {
-      const r = await call(`${path}${path.includes("?") ? "&" : "?"}offset=${offset}`, token);
+      let r;
+      if (isEntryOptions && offset > 0) {
+        r = await callContinuation(path, token, offset, firstBody);
+      } else if (offset === 0) {
+        r = await call(path, token);
+      } else {
+        const target = new URL(path, "https://flamenode.test");
+        target.searchParams.set("offset", String(offset));
+        r = await call(target.pathname + target.search, token);
+      }
       assert.equal(r.status, 200);
       assert.ok(r.text.length <= 64 * 1024, `response over 64 KiB: ${r.text.length}`);
+      if (isEntryOptions && offset === 0) firstBody = r.body;
+      if (isEntryOptions && offset > 0) {
+        assert.equal(r.body.optionsSnapshotAt, firstBody.optionsSnapshotAt);
+        assert.equal(r.body.readScope, firstBody.readScope);
+      }
       pages.push(r.body);
       ids.push(...r.body[listKey].map((o) => o.id));
       if (!r.body.truncated) {
@@ -793,7 +830,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(ids.slice(0, 3), ["pg_129", "pg_128", "pg_127"]);
       // anything but a positive integer is page 0; a huge offset is clamped and simply returns the empty tail
       assert.equal((await call("/api/personal/entry/unslotted?event_q=Zpg&offset=abc", "tok-alice")).body.eventOptions.length, 100);
-      const far = await call("/api/personal/entry/unslotted?event_q=Zpg&offset=99999", "tok-alice");
+      const far = await callContinuation("/api/personal/entry/unslotted?event_q=Zpg", "tok-alice", 99999, first);
       assert.equal(far.status, 200);
       assert.deepEqual([far.body.eventOptions.length, far.body.truncated, far.body.nextOffset], [0, false, null]);
     } finally {
@@ -825,11 +862,13 @@ if (runUnderRootTsx(import.meta.url)) {
       const inventory = await allPages(wider, "tok-alice", "eventOptions");
       assert.deepEqual(inventory.ids, ids);
       for (let i = 0; i < 19; i++) addQuestion(ids[120], i);
-      const over = await call(wider + "&offset=100", "tok-alice");
+      const over = await callContinuation(wider, "tok-alice", 100, inventory.pages[0]);
       check(over, 503);
       assert.deepEqual(over.body, { error: "unavailable" });
+      const scopedFirst = await call(scoped, "tok-alice");
+      check(scopedFirst);
       for (const offset of [0, 99, 100, 119, 120, 121, 99999]) {
-        const r = await call(scoped + "&offset=" + offset, "tok-alice");
+        const r = offset === 0 ? scopedFirst : await callContinuation(scoped, "tok-alice", offset, scopedFirst.body);
         check(r);
         const expected = ids.slice(Math.min(offset, 120), Math.min(offset + 100, 120));
         assert.deepEqual(r.body.eventOptions.map(o => o.id), expected);
@@ -851,10 +890,10 @@ if (runUnderRootTsx(import.meta.url)) {
       }
       // The visible prefix still enforces the per-event question limit.
       for (let i = 0; i < 19; i++) addQuestion(ids[119], i);
-      const inside = await call(scoped + "&offset=100", "tok-alice");
+      const inside = await callContinuation(scoped, "tok-alice", 100, scopedFirst.body);
       check(inside, 503);
       sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id = ?").run(ids[119]);
-      const recovered = await call(scoped + "&offset=100", "tok-alice");
+      const recovered = await callContinuation(scoped, "tok-alice", 100, scopedFirst.body);
       check(recovered);
       assert.deepEqual(recovered.body.eventOptions.map(o => o.id), ids.slice(100, 120));
       // Oversized pages advance by emitted count, not SQL page size, and stop at 120.
@@ -877,7 +916,9 @@ if (runUnderRootTsx(import.meta.url)) {
       sqlite.exec("BEGIN");
       for (let i = 0; i < 1010; i += 1) insertEvent(`lm_${String(i).padStart(4, "0")}`, { title: `Zlm ${i}`, allow_unslotted_posts: 1, start_time: NOW + 700_000 + i, end_time: NOW + 800_000 + i });
       sqlite.exec("COMMIT");
-      const at = async (offset) => (await call(`/api/personal/entry/unslotted?event_q=Zlm&offset=${offset}`, "tok-alice")).body;
+      const zlmPath = "/api/personal/entry/unslotted?event_q=Zlm";
+      const zlmFirst = await call(zlmPath, "tok-alice");
+      const at = async (offset) => (await callContinuation(zlmPath, "tok-alice", offset, zlmFirst.body)).body;
       const p800 = await at(800);
       assert.deepEqual([p800.eventOptions.length, p800.truncated, p800.nextOffset], [100, true, 900]);
       const p900 = await at(900);
@@ -922,7 +963,9 @@ if (runUnderRootTsx(import.meta.url)) {
         .run(slot, fixed, "reserved", "u_alice", "alice_x", NOW + 900_000, 0);
       for (let i = 0; i < 999 - base; i += 1) add(`${prefix}${String(i).padStart(4, "0")}`, i);
 
-      const at = async () => call(`/api/personal/entry/slotted?slot=${slot}&offset=900`, "tok-alice");
+      const slottedPath = `/api/personal/entry/slotted?slot=${slot}`;
+      const slottedFirst = await call(slottedPath, "tok-alice");
+      const at = async () => callContinuation(slottedPath, "tok-alice", 900, slottedFirst.body);
       const p999 = await at();
       assert.equal(p999.body.kind, "ready");
       assert.deepEqual([p999.body.eventOptions.length, p999.body.truncated, p999.body.nextOffset], [99, false, null]);
@@ -970,7 +1013,9 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(base < 999, "seed must stay below the unslotted terminal test bound (found " + base + ")");
       for (let i = 0; i < 999 - base; i += 1) add(i);
 
-      const at = async () => call("/api/personal/entry/unslotted?event_q=unterminal&offset=900", "tok-alice");
+      const unslottedPath = "/api/personal/entry/unslotted?event_q=unterminal";
+      const unslottedFirst = await call(unslottedPath, "tok-alice");
+      const at = async () => callContinuation(unslottedPath, "tok-alice", 900, unslottedFirst.body);
       const p999 = await at();
       assert.equal(p999.status, 200);
       assert.deepEqual([p999.body.eventOptions.length, p999.body.truncated, p999.body.nextOffset], [99, false, null]);
@@ -1020,12 +1065,14 @@ if (runUnderRootTsx(import.meta.url)) {
         .all(NOW, "%" + prefix + "%", "%" + prefix + "%").map(row => row.id);
       assert.equal(ids.length, 121);
       for (const scoped of [false, true]) {
+        const basePath = "/api/personal/entry/unslotted?event_q=" + prefix +
+          (scoped ? "&event_scope=current-prefix" : "");
+        const firstPage = await call(basePath, "tok-alice");
         for (const offset of [0, 1, 19, 20, 21, 99, 100, 119, 120, 121, 900]) {
           const limit = scoped ? Math.min(100, Math.max(0, 120 - offset)) : 100;
           const expected = ids.slice(offset, offset + limit);
           const truncated = limit > 0 && (!scoped || offset + limit < 120) && ids.length > offset + limit;
-          const r = await call("/api/personal/entry/unslotted?event_q=" + prefix + "&offset=" + offset +
-            (scoped ? "&event_scope=current-prefix" : ""), "tok-alice");
+          const r = offset === 0 ? firstPage : await callContinuation(basePath, "tok-alice", offset, firstPage.body);
           assert.equal(r.status, 200);
           assert.deepEqual(r.body.eventOptions.map(o => o.id), expected);
           assert.equal(r.body.truncated, truncated);
@@ -1068,12 +1115,14 @@ if (runUnderRootTsx(import.meta.url)) {
       [{ more: 2 }],
     ];
     const noMatch = "/api/personal/entry/unslotted?event_q=unterminalreceiptnomatch987654321";
-    for (const [path, key, scopedTerminal] of [
-      [noMatch, "ev_more", false],
-      [noMatch + "&event_scope=current-prefix&offset=100", "ev_more", true],
-      ["/api/personal/entry/slotted?slot=sl-notime&offset=900", "acc_terminal", false],
+    for (const [basePath, offset, key, scopedTerminal] of [
+      [noMatch, 0, "ev_more", false],
+      [noMatch + "&event_scope=current-prefix", 100, "ev_more", true],
+      ["/api/personal/entry/slotted?slot=sl-notime", 900, "acc_terminal", false],
     ]) {
-      const control = await call(path, "tok-alice");
+      const firstPage = await call(basePath, "tok-alice");
+      const path = offset === 0 ? basePath : `${basePath}&offset=${offset}`;
+      const control = offset === 0 ? firstPage : await callContinuation(basePath, "tok-alice", offset, firstPage.body);
       assert.equal(control.status, 200, path);
       if (key === "acc_terminal") assert.equal(control.body.kind, "ready");
       assert.deepEqual([control.body.eventOptions.length, control.body.truncated, control.body.nextOffset], [0, false, null]);
@@ -1140,7 +1189,9 @@ if (runUnderRootTsx(import.meta.url)) {
             };
           },
         };
-        const r = await call(path, "tok-alice", { d1 });
+        const r = offset === 0
+          ? await call(basePath, "tok-alice", { d1 })
+          : await callContinuation(basePath, "tok-alice", offset, firstPage.body, { d1 });
         assert.equal(observed, 1);
         assert.equal(r.status, 503, path + " " + JSON.stringify(receipts) + " extraRows=" + extraRows.length);
         assert.deepEqual(r.body, { error: "unavailable" });
@@ -1286,7 +1337,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(first.body.truncated, true);
       assert.equal(first.body.nextOffset, 100);
 
-      const second = await call(`${path}&offset=${first.body.nextOffset}`, "tok-alice");
+      const second = await callContinuation(path, "tok-alice", first.body.nextOffset, first.body);
       assert.equal(second.status, 200);
       const ids = [...first.body.eventOptions, ...second.body.eventOptions].map((option) => option.id);
       const fixtureIds = ids.filter((id) => id.startsWith(prefix));
@@ -1376,8 +1427,8 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(fixedOption.custom_questions.map((q) => q.question_key), ["fixed_q"]);
       assert.deepEqual(JSON.parse(fixedOption.video_form_settings_json).stage_permissions.map((p) => [p.id, p.enabled]), [["stage_permission", false]]);
       assertReadBudget(first);
-      const continuation = `${path}&offset=${accepting.length - 1}`;
-      const last = await call(continuation, "tok-alice");
+      const continuationOffset = accepting.length - 1;
+      const last = await callContinuation(path, "tok-alice", continuationOffset, first.body);
       assert.equal(last.status, 200);
       assert.deepEqual(last.body.eventOptions.map((o) => o.id), [tail]);
       assert.deepEqual(last.body.eventOptions[0].custom_questions.map((q) => q.question_key), tailKeys);
@@ -1386,7 +1437,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assertReadBudget(last);
       // Even an over-limit fixed event is irrelevant to an empty continuation.
       for (let i = 1; i < 19; i++) addQuestion(fixed, `fixed_extra_${i}`, 1, i);
-      const empty = await call(`${path}&offset=${accepting.length}`, "tok-alice");
+      const empty = await callContinuation(path, "tok-alice", accepting.length, first.body);
       assert.equal(empty.status, 200);
       assert.deepEqual([empty.body.eventOptions, empty.body.truncated, empty.body.nextOffset], [[], false, null]);
       assertReadBudget(empty);
@@ -1396,12 +1447,12 @@ if (runUnderRootTsx(import.meta.url)) {
       assertReadBudget(initialOverflow);
       // A visible event still enforces the original per-event cap.
       addQuestion(tail, "tail_overflow", 1, 19);
-      const overflow = await call(continuation, "tok-alice");
+      const overflow = await callContinuation(path, "tok-alice", continuationOffset, first.body);
       assert.equal(overflow.status, 503);
       assert.deepEqual(overflow.body, { error: "unavailable" });
       assertReadBudget(overflow);
       sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id = ? AND question_key = ?").run(tail, "tail_overflow");
-      const recovered = await call(continuation, "tok-alice");
+      const recovered = await callContinuation(path, "tok-alice", continuationOffset, first.body);
       assert.equal(recovered.status, 200);
       assert.deepEqual(recovered.body.eventOptions[0].custom_questions.map((q) => q.question_key), tailKeys);
       assertReadBudget(recovered);
@@ -1450,7 +1501,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const inventory = await allPages(path, "tok-alice", "eventOptions");
       const accepting = inventory.ids.filter(id => id !== fixed);
       assert.equal(accepting.at(-1), tail);
-      const continuation = `${path}&offset=${accepting.length - 1}`;
+      const continuationOffset = accepting.length - 1;
       for (const event of [fixed, tail]) {
         question(event, "stage_permission", 0);
         for (let i = 1; i < 100; i++) question(event, "stage_permission_" + i, i, i === 99 ? 1 : 0);
@@ -1459,14 +1510,16 @@ if (runUnderRootTsx(import.meta.url)) {
         }
         for (let i = 0; i < 128; i++) question(event, "aaa_noise_" + i, i);
       }
-      complete(await call(path, "tok-alice"), fixed, "stage_permission_99");
-      complete(await call(continuation, "tok-alice"), tail, "stage_permission_99");
+      const firstPage = await call(path, "tok-alice");
+      complete(firstPage, fixed, "stage_permission_99");
+      const readContinuation = () => callContinuation(path, "tok-alice", continuationOffset, firstPage.body);
+      complete(await readContinuation(), tail, "stage_permission_99");
 
       question(fixed, "stage_permission_last", 100, 1);
       denied(await call(path, "tok-alice"));
       // The excluded fixed event is irrelevant to a later page, including an empty continuation.
-      complete(await call(continuation, "tok-alice"), tail, "stage_permission_99");
-      const empty = await call(`${path}&offset=${accepting.length}`, "tok-alice");
+      complete(await readContinuation(), tail, "stage_permission_99");
+      const empty = await callContinuation(path, "tok-alice", accepting.length, firstPage.body);
       assert.equal(empty.status, 200);
       assert.deepEqual([empty.body.eventOptions, empty.body.truncated, empty.body.nextOffset], [[], false, null]);
       budget(empty);
@@ -1480,9 +1533,9 @@ if (runUnderRootTsx(import.meta.url)) {
       remove(fixed, "stage_permission_last");
 
       question(tail, "stage_permission_last", 100, 1);
-      denied(await call(continuation, "tok-alice"));
+      denied(await readContinuation());
       remove(tail, "stage_permission_last");
-      complete(await call(continuation, "tok-alice"), tail, "stage_permission_99");
+      complete(await readContinuation(), tail, "stage_permission_99");
     } finally {
       sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id IN (?,?)").run(fixed, tail);
       sqlite.prepare("DELETE FROM slots WHERE id=?").run(slot);
@@ -1619,4 +1672,94 @@ if (runUnderRootTsx(import.meta.url)) {
     console.log("[MIG-0623] D1 usage per request", JSON.stringify(summary));
     assert.ok(Object.values(summary).every((s) => s.max_binds <= 100 && s.max_statements <= 3));
   });
+  test("MIG-0716 U01b: Entry continuation receipts freeze time and reject changed read scopes", async () => {
+    const prefix = "entry_scope_receipt_";
+    const path = `/api/personal/entry/unslotted?event_q=${prefix}&event_scope=current-prefix`;
+    const assertBudget = (r) => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.ok(r.stats.statements <= 3);
+      assert.equal(r.stats.batches, 0);
+      assert.equal(r.stats.writes, 0);
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      for (let i = 0; i < 130; i += 1) {
+        insertEvent(prefix + String(i).padStart(3, "0"), {
+          title: "Entry receipt " + i,
+          allow_unslotted_posts: 1,
+          start_time: NOW + 700_000 + i,
+          end_time: NOW + 800_000 + i,
+        });
+      }
+      const first = await call(path, "tok-alice");
+      assert.equal(first.status, 200);
+      assert.equal(first.body.truncated, true);
+      assert.equal(first.body.nextOffset, 100);
+      assert.ok(Number.isSafeInteger(first.body.optionsSnapshotAt));
+      assert.match(first.body.readScope, /^[a-f0-9]{64}$/);
+      const second = await callContinuation(path, "tok-alice", first.body.nextOffset, first.body);
+      assert.equal(second.status, 200);
+      assert.equal(second.body.optionsSnapshotAt, first.body.optionsSnapshotAt);
+      assert.equal(second.body.readScope, first.body.readScope);
+      assert.equal(second.body.eventOptions.length, 20);
+      assert.equal(new Set([...first.body.eventOptions, ...second.body.eventOptions].map(option => option.id)).size, 120);
+      assertBudget(second);
+
+      const missing = await call(path + "&offset=100", "tok-alice");
+      assert.equal(missing.status, 400);
+      assert.deepEqual(missing.body, { error: "invalid_query" });
+      assertBudget(missing);
+
+      const duplicate = await call(
+        path + `&offset=100&options_snapshot_at=${first.body.optionsSnapshotAt}&options_snapshot_at=${first.body.optionsSnapshotAt}&read_scope=${first.body.readScope}`,
+        "tok-alice",
+      );
+      assert.equal(duplicate.status, 400);
+      assert.deepEqual(duplicate.body, { error: "invalid_query" });
+      assertBudget(duplicate);
+
+      const future = await call(
+        path + `&offset=100&options_snapshot_at=${Math.floor(Date.now() / 1000) + 60}&read_scope=${first.body.readScope}`,
+        "tok-alice",
+      );
+      assert.equal(future.status, 400);
+      assert.deepEqual(future.body, { error: "invalid_query" });
+      assertBudget(future);
+
+      const wrongScope = await callContinuation(path, "tok-alice", 100, {
+        ...first.body, readScope: "0".repeat(64),
+      });
+      assert.equal(wrongScope.status, 409);
+      assert.deepEqual(wrongScope.body, { error: "read_scope_changed" });
+      assertBudget(wrongScope);
+
+      const changedQuery = await callContinuation(
+        "/api/personal/entry/unslotted?event_q=other&event_scope=current-prefix",
+        "tok-alice", 100, first.body,
+      );
+      assert.equal(changedQuery.status, 409);
+      assert.deepEqual(changedQuery.body, { error: "read_scope_changed" });
+      assertBudget(changedQuery);
+
+      const slottedPath = "/api/personal/entry/slotted?slot=sl-g1";
+      const slottedFirst = await call(slottedPath, "tok-alice");
+      assert.equal(slottedFirst.status, 200);
+      assert.equal(slottedFirst.body.kind, "ready");
+      const missingSlotted = await call(slottedPath + "&offset=100", "tok-alice");
+      assert.equal(missingSlotted.status, 400);
+      assert.deepEqual(missingSlotted.body, { error: "invalid_query" });
+      assertBudget(missingSlotted);
+      const wrongSlottedScope = await callContinuation(slottedPath, "tok-alice", 100, {
+        ...slottedFirst.body, readScope: "f".repeat(64),
+      });
+      assert.equal(wrongSlottedScope.status, 409);
+      assert.deepEqual(wrongSlottedScope.body, { error: "read_scope_changed" });
+      assertBudget(wrongSlottedScope);
+    } finally {
+      dropEvents(prefix);
+    }
+  });
+
+
 }

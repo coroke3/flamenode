@@ -58,9 +58,9 @@ export interface PersonalApi {
   getSettings(query: SettingsQuery, signal?: AbortSignal): Promise<ApiResult<SettingsResponse>>;
   getOnboarding(signal?: AbortSignal): Promise<ApiResult<OnboardingResponse>>;
   getEntryIndex(signal?: AbortSignal, offset?: number): Promise<ApiResult<EntryIndexResponse>>;
-  /** Initial responses only; continuation and trusted host ownership belong to MIG-0716 U01b. */
+  /** Returns a complete receipt-bound option list; partial pages are never published. */
   getSlottedEntry(slot: string, signal?: AbortSignal): Promise<ApiResult<SlottedEntryResponse> | { status: "not_found" }>;
-  /** Pass raw URLSearchParams.getAll("event_q") values so duplicate keys stay ambiguous. */
+  /** Pass raw URLSearchParams.getAll("event_q") values; returns the complete CURRENT 120-option prefix. */
   getUnslottedEntry(eventQuery: string | readonly string[], signal?: AbortSignal): Promise<ApiResult<UnslottedEntryResponse>>;
 }
 
@@ -78,11 +78,30 @@ function url(path: string, params: Record<string, string | null | undefined> = {
 // U01b: the CURRENT unslotted page treats repeated event_q keys as ambiguous.
 // Keep every raw value so the API can apply the same empty-query normalization;
 // a trusted host must pass searchParams.getAll("event_q"), never .get().
-function urlWithRepeatedQuery(path: string, key: string, values: readonly string[]): string {
+function urlWithRepeatedQuery(
+  path: string, key: string, values: readonly string[], extra: Readonly<Record<string, string>> = {},
+): string {
   const qs = new URLSearchParams();
   for (const value of values) qs.append(key, value);
+  for (const [extraKey, value] of Object.entries(extra)) qs.set(extraKey, value);
   const query = qs.toString();
   return query ? `/api/personal/${path}?${query}` : `/api/personal/${path}`;
+}
+
+const MAX_CURRENT_ENTRY_OPTIONS = 120;
+const MAX_ENTRY_CONTINUATION_PAGES = MAX_CURRENT_ENTRY_OPTIONS;
+
+function appendUniqueOptions<T extends { id: string }>(
+  target: T[],
+  seen: Set<string>,
+  incoming: readonly T[],
+): boolean {
+  for (const option of incoming) {
+    if (seen.has(option.id)) return false;
+    seen.add(option.id);
+    target.push(option);
+  }
+  return true;
 }
 
 async function read<T>(fetchFn: FetchLike, target: string, signal?: AbortSignal): Promise<ApiResult<T>> {
@@ -166,15 +185,149 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
     getSettings: (q, signal) =>
       read(fetchFn, url("settings", { tab: q.tab, x: q.x, onboarding: q.onboarding }), signal),
     getOnboarding: (signal) => read(fetchFn, url("onboarding"), signal),
-    getSlottedEntry: (slot, signal) =>
-      readInitialEntry(fetchFn, url("entry/slotted", { slot }), signal, SlottedEntryResponseSchema.safeParse, true),
+    async getSlottedEntry(slot, signal) {
+      const first = await readInitialEntry(fetchFn, url("entry/slotted", { slot }), signal,
+        SlottedEntryResponseSchema.safeParse, true);
+      if (first.status !== "ok" || first.data.kind !== "ready") return first;
+      const initial = first.data;
+      const options = [...initial.eventOptions];
+      const seen = new Set<string>();
+      if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
+      if (!initial.truncated) {
+        if (initial.nextOffset !== null) return { status: "unavailable" };
+        return options.length > MAX_CURRENT_ENTRY_OPTIONS
+          ? { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } }
+          : first;
+      }
+      if (initial.nextOffset !== null &&
+          (!Number.isSafeInteger(initial.nextOffset) || initial.nextOffset <= 0 || initial.nextOffset > 900)) {
+        return { status: "unavailable" };
+      }
+      if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
+        return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
+      }
+      if (initial.nextOffset === null || options.length === 0) return { status: "unavailable" };
+
+      let previousOffset = 0;
+      let cursor: number | null = initial.nextOffset;
+      for (let pageNumber = 0; pageNumber < MAX_ENTRY_CONTINUATION_PAGES; pageNumber += 1) {
+        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > 900) {
+          return { status: "unavailable" };
+        }
+        const currentOffset = cursor;
+        const pageResult = await readInitialEntry(
+          fetchFn,
+          url("entry/slotted", {
+            slot,
+            offset: String(currentOffset),
+            options_snapshot_at: String(initial.optionsSnapshotAt),
+            read_scope: initial.readScope,
+          }),
+          signal,
+          SlottedEntryResponseSchema.safeParse,
+          true,
+        );
+        if (pageResult.status === "not_found") return pageResult;
+        if (pageResult.status !== "ok" || pageResult.data.kind !== "ready") return pageResult;
+        const page = pageResult.data;
+        if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
+            page.user.id !== initial.user.id || page.activeXId !== initial.activeXId ||
+            JSON.stringify(page.slot) !== JSON.stringify(initial.slot) ||
+            JSON.stringify(page.event) !== JSON.stringify(initial.event)) {
+          return { status: "unavailable" };
+        }
+        if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };
+        if (page.truncated && page.nextOffset !== null &&
+            (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= currentOffset || page.nextOffset > 900)) {
+          return { status: "unavailable" };
+        }
+        if (!appendUniqueOptions(options, seen, page.eventOptions)) return { status: "unavailable" };
+        if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
+          return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
+        }
+        if (!page.truncated) {
+          return { status: "ok", data: { ...initial, eventOptions: options, truncated: false, nextOffset: null } };
+        }
+        if (page.nextOffset === null || page.eventOptions.length === 0) return { status: "unavailable" };
+        previousOffset = currentOffset;
+        cursor = page.nextOffset;
+      }
+      return { status: "unavailable" };
+    },
     async getUnslottedEntry(eventQuery, signal) {
       const target = typeof eventQuery === "string"
-        ? url("entry/unslotted", { event_q: eventQuery })
-        : urlWithRepeatedQuery("entry/unslotted", "event_q", eventQuery);
-      const result = await readInitialEntry(fetchFn, target, signal,
+        ? url("entry/unslotted", { event_q: eventQuery, event_scope: "current-prefix" })
+        : urlWithRepeatedQuery("entry/unslotted", "event_q", eventQuery, { event_scope: "current-prefix" });
+      const first = await readInitialEntry(fetchFn, target, signal,
         UnslottedEntryResponseSchema.safeParse, false);
-      return result.status === "not_found" ? { status: "unavailable" } : result;
+      if (first.status !== "ok") {
+        return first.status === "not_found" ? { status: "unavailable" } : first;
+      }
+      const initial = first.data;
+      const options = [...initial.eventOptions];
+      const seen = new Set<string>();
+      if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
+      if (!initial.truncated) {
+        if (initial.nextOffset !== null) return { status: "unavailable" };
+        return options.length > MAX_CURRENT_ENTRY_OPTIONS
+          ? { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } }
+          : first;
+      }
+      if (initial.nextOffset !== null &&
+          (!Number.isSafeInteger(initial.nextOffset) || initial.nextOffset <= 0 || initial.nextOffset > 900)) {
+        return { status: "unavailable" };
+      }
+      if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
+        return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
+      }
+      if (initial.nextOffset === null || options.length === 0) return { status: "unavailable" };
+
+      let previousOffset = 0;
+      let cursor: number | null = initial.nextOffset;
+      for (let pageNumber = 0; pageNumber < MAX_ENTRY_CONTINUATION_PAGES; pageNumber += 1) {
+        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > 900) {
+          return { status: "unavailable" };
+        }
+        const currentOffset = cursor;
+        const pageResult = await readInitialEntry(
+          fetchFn,
+          url("entry/unslotted", {
+            event_q: initial.eventQuery,
+            event_scope: "current-prefix",
+            offset: String(currentOffset),
+            options_snapshot_at: String(initial.optionsSnapshotAt),
+            read_scope: initial.readScope,
+          }),
+          signal,
+          UnslottedEntryResponseSchema.safeParse,
+          false,
+        );
+        if (pageResult.status !== "ok") {
+          return pageResult.status === "not_found" ? { status: "unavailable" } : pageResult;
+        }
+        const page = pageResult.data;
+        if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
+            page.user.id !== initial.user.id || page.activeXId !== initial.activeXId ||
+            page.eventQuery !== initial.eventQuery) {
+          return { status: "unavailable" };
+        }
+        if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };
+        if (page.truncated && page.nextOffset !== null &&
+            (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= currentOffset || page.nextOffset > 900)) {
+          return { status: "unavailable" };
+        }
+        if (!appendUniqueOptions(options, seen, page.eventOptions)) return { status: "unavailable" };
+        if (options.length >= MAX_CURRENT_ENTRY_OPTIONS) {
+          return { status: "ok", data: { ...initial, eventOptions: options.slice(0, MAX_CURRENT_ENTRY_OPTIONS), truncated: false, nextOffset: null } };
+        }
+        if (!page.truncated) {
+          return { status: "ok", data: { ...initial, eventOptions: options, truncated: false, nextOffset: null } };
+        }
+        if (page.nextOffset === null || page.eventOptions.length === 0) return { status: "unavailable" };
+        previousOffset = currentOffset;
+        cursor = page.nextOffset;
+      }
+      return { status: "unavailable" };
     },
     async getEntryIndex(signal, offset) {
       const result = await read<unknown>(fetchFn, url("entry", { offset: offset == null ? undefined : String(offset) }), signal);

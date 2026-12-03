@@ -12,6 +12,12 @@ import { OnboardingStateSchema, PersonalUserSchema } from "./shared.ts";
  */
 const pagingShape = { truncated: z.boolean(), nextOffset: z.number().nullable() };
 
+/** Continuation continuity receipt; this is not an authorization capability. */
+const entryReadReceiptShape = {
+  optionsSnapshotAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  readScope: z.string().regex(/^[a-f0-9]{64}$/),
+};
+
 export const EntryEventSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -127,6 +133,7 @@ export const SlottedEntryResponseSchema = z.discriminatedUnion("kind", [
     activeXName: z.string().nullable(),
     slotPart: z.string().nullable(),
     eventOptions: z.array(SlottedEventOptionSchema),
+    ...entryReadReceiptShape,
     ...pagingShape,
   }),
 ]);
@@ -136,6 +143,7 @@ export const UnslottedEntryResponseSchema = z.object({
   ...formCommonShape,
   eventQuery: z.string(),
   eventOptions: z.array(UnslottedEventOptionSchema),
+  ...entryReadReceiptShape,
   ...pagingShape,
 });
 

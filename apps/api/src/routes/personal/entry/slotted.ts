@@ -26,6 +26,7 @@ import {
   takeWithinBytes,
 } from "./rows.ts";
 import { partNameAt, SLOT_PART_CTES } from "./slotPart.ts";
+import { createEntryReadScope, parseEntryReadReceipt } from "./readScope.ts";
 import {
   activeXArm,
   candidateArms,
@@ -83,7 +84,10 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   if (!slotId) return c.json({ kind: "redirect", to: "/entry" } satisfies SlottedEntryResponse);
 
   const activeXId = user.active_x_user_id;
-  const now = Math.floor(Date.now() / 1000);
+  const requestNow = Math.floor(Date.now() / 1000);
+  const receipt = parseEntryReadReceipt(new URL(c.req.url).searchParams, offset, requestNow);
+  // Preserve CURRENT early redirects/404s even when a continuation query is malformed.
+  const now = receipt?.optionsSnapshotAt ?? requestNow;
   // x_user_id is the reservation's identity snapshot, not its owner (CURRENT comment): the owner continues the flow;
   // another Discord account may open an unsubmitted slot only when its active X ID matches the snapshot.
   const owner = activeXId
@@ -212,6 +216,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   }
   const ev = armOne<EventOptionRow>(arms, "ev");
   if (!ev) return c.json({ error: "not_found" }, 404);
+  if (!receipt) return c.json({ error: "invalid_query" }, 400, { "Cache-Control": "private, no-store" });
 
   // group span (連続枠): CURRENT reads every slot of the group and takes min/max of the numeric start times.
   let slotStart = slot.start_time ?? null;
@@ -289,9 +294,36 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   }));
 
   const slotPart = partNameAt(ev.parts_json ?? null, armOne<{ idx: number }>(arms, "pidx")?.idx ?? null);
+  const readScope = await createEntryReadScope("slotted", [
+    user.id,
+    activeXId ?? null,
+    activeX ?? null,
+    slot.id,
+    slot.event_id,
+    slot.status,
+    slot.video_id ?? null,
+    slot.x_user_id ?? null,
+    slot.reserved_x_id_snapshot ?? null,
+    slot.reservation_group_id ?? null,
+    slot.display_name ?? null,
+    slot.slot_label ?? null,
+    ev.id,
+    ev.title,
+    ev.parts_json ?? null,
+    slotStart,
+    slotEnd,
+    groupSize,
+    slotPart,
+    xRow?.x_name ?? null,
+  ], receipt.optionsSnapshotAt);
+  if (receipt.expectedReadScope !== null && receipt.expectedReadScope !== readScope) {
+    return c.json({ error: "read_scope_changed" }, 409, { "Cache-Control": "private, no-store" });
+  }
 
   const rest = {
     kind: "ready" as const,
+    optionsSnapshotAt: receipt.optionsSnapshotAt,
+    readScope,
     user,
     activeXId: activeX ?? null,
     submitBlock: slottedSubmitBlock(activeXId, xRow),
