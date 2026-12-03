@@ -36,6 +36,34 @@ test("MIG-0651: collab rejects duplicated multipart members_json even if first p
   assert.equal(validateVideoMemberSubmission(f, true).ok, true);
 });
 
+test("MIG-0651: exact multipart member field selection retains duplicate and File policy amid unrelated entries", () => {
+  const good = JSON.stringify([{ name: "Alice", x_user_id: "@Alice",
+    chapters: [{ time: "1:01", label: "Intro" }] }]);
+  const invalid = new File(["[]"], "members.json", { type: "application/json" });
+  const expectedFailure = { ok: false, message: "合作メンバーの入力が不正です。" };
+  const empty = { ok: true, value: { members: [], chaptersByIndex: new Map() } };
+  const withNoise = values => {
+    const data = new FormData();
+    data.append("Members_json", "{not the exact field}");
+    data.append("members_json_extra", invalid);
+    for (let i = 0; i < 1000; i++) {
+      data.append("unrelated_" + i, "x");
+      if (i === 100 && values.length) data.append("members_json", values[0]);
+    }
+    for (const value of values.slice(1)) data.append("members_json", value);
+    return data;
+  };
+  assert.deepEqual(validateVideoMemberSubmission(withNoise([]), true), empty);
+  const ordinary = validateVideoMemberSubmission(form(good), true);
+  assert.equal(ordinary.ok, true);
+  assert.deepEqual(validateVideoMemberSubmission(withNoise([good]), true), ordinary);
+  for (const values of [[invalid], [invalid, good], [good, invalid], ["", good], [good, ""]]) {
+    const data = withNoise(values);
+    assert.deepEqual(validateVideoMemberSubmission(data, true), expectedFailure);
+    assert.deepEqual(validateVideoMemberSubmission(data, false), empty);
+  }
+});
+
 test("MIG-0651: member chapters stay indexed with fallback role and zero member chapter maps", () => {
   const members = [
     { name:"Alice",x_user_id:"@Alice",role:"Editor",chapters:[{time:"1:01",label:"",note:" notes "}] },
