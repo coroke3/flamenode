@@ -84,10 +84,13 @@ const KINDS: ReadonlySet<string> = new Set(["video", "user", "event"]);
 
 /** Route key the build gives an entity (routeMap.ts entityKey + gateway normalisation). */
 export function canonicalRouteKey(kind: PageRenderEntityKind, id: string): string | null {
-  if (!isPageRenderEntityId(id)) {
-    return null;
-  }
-  return routeKeyFromPath(kind === "video" ? `/${id}` : `/${kind}/${id}`);
+  if (!KINDS.has(kind) || !isPageRenderEntityId(id)) return null;
+  // The raw alias can be lexically valid while CURRENT's user
+  // normalization removes the whole id (e.g. "@@") or expands it beyond
+  // the stored doorbell limit. Never route or track that identity.
+  const entityId = canonicalEntityId(kind, id);
+  if (!isPageRenderEntityId(entityId)) return null;
+  return routeKeyFromPath(kind === "video" ? `/${entityId}` : `/${kind}/${entityId}`);
 }
 
 export function parsePageRenderMessage(body: unknown): PageRenderMessage | null {
@@ -132,7 +135,18 @@ export function requestPageRenderStatement(
   id: string,
   now = Date.now(),
 ): D1PreparedStatementLike {
-  return db.prepare(REQUEST_PAGE_RENDER_SQL).bind(kind, canonicalEntityId(kind, id), now);
+  // This helper is intended for the future atomic entity-write batch.
+  // Refuse an unusable tracker before preparing SQL, rather than creating
+  // a persistent oldest pending row that the recovery stage cannot send.
+  if (!KINDS.has(kind) || typeof id !== "string" ||
+      !Number.isSafeInteger(now) || now < 0) {
+    throw new Error("page render: invalid tracker request");
+  }
+  const entityId = canonicalEntityId(kind, id);
+  if (!canonicalRouteKey(kind, entityId)) {
+    throw new Error("page render: invalid tracker request");
+  }
+  return db.prepare(REQUEST_PAGE_RENDER_SQL).bind(kind, entityId, now);
 }
 
 const ENTITY_SQL: Record<PageRenderEntityKind, string> = {

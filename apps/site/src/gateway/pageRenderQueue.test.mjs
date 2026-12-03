@@ -682,3 +682,61 @@ test("MIG-0411: shared recovery identity grammar preserves accepted doorbell rou
   assert.equal(canonicalRouteKey("user","@Mixed_Case"),"user/mixed_case");
   assert.equal(parsePageRenderMessage({type:"render-page",kind:"user",id:"@Mixed_Case"}).key,"user/mixed_case");
 });
+
+
+test("MIG-0411: tracker producer and incoming doorbells reject unrouteable normalized identities before D1 work", async () => {
+  const calls = [];
+  const statement = { bind(...args) { calls.push(["bind", ...args]); return this; } };
+  const db = { prepare(sql) { calls.push(["prepare", sql]); return statement; } };
+  const invalidIds = ["", "a/b", "a\\b", "a%2Fb", "a..b", "a b", "\u0000", "\u007f", "x".repeat(129)];
+  for (const kind of ["video", "event", "user"]) {
+    for (const id of [...invalidIds, null, 1, {}]) {
+      assert.throws(() => requestPageRenderStatement(db, kind, id, 1000), /invalid tracker request/);
+      assert.equal(parsePageRenderMessage({ type: "render-page", kind, id }), null);
+      assert.equal(canonicalRouteKey(kind, id), null);
+      assert.deepEqual(calls, []);
+    }
+  }
+  for (const id of ["@", "@@", "İ".repeat(65), " @@@ "]) {
+    assert.throws(() => requestPageRenderStatement(db, "user", id, 1000), /invalid tracker request/);
+    assert.equal(parsePageRenderMessage({ type: "render-page", kind: "user", id }), null);
+    assert.equal(canonicalRouteKey("user", id), null);
+    assert.equal(parsePageRenderMessage({ type: "rebuild-page", kind: "user", id, key: "user/" }), null);
+    assert.deepEqual(calls, []);
+  }
+  for (const kind of ["group", "constructor", null, undefined]) {
+    assert.throws(() => requestPageRenderStatement(db, kind, "good", 1000), /invalid tracker request/);
+    assert.equal(canonicalRouteKey(kind, "good"), null);
+    assert.deepEqual(calls, []);
+  }
+  for (const now of [-1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, "1000", null]) {
+    assert.throws(() => requestPageRenderStatement(db, "video", "valid", now), /invalid tracker request/);
+    assert.deepEqual(calls, []);
+  }
+  for (const [kind, input, stored] of [
+    ["video", "Case_ID", "Case_ID"],
+    ["event", "Spring-Fest", "Spring-Fest"],
+    ["user", "@Mixed_Case", "mixed_case"],
+    ["user", "  @Mixed_Case  ", "mixed_case"],
+    ["user", "x".repeat(128), "x".repeat(128)],
+    ["user", "İ".repeat(64), "i\u0307".repeat(64)],
+  ]) {
+    for (const now of [0, 1000, Number.MAX_SAFE_INTEGER]) {
+      calls.length = 0;
+      assert.equal(requestPageRenderStatement(db, kind, input, now), statement);
+      assert.equal(calls.length, 2);
+      assert.match(calls[0][1], /request_version = public_page_renders.request_version \+ 1/);
+      assert.deepEqual(calls[1], ["bind", kind, stored, now]);
+      const message = parsePageRenderMessage({type:"render-page", kind, id:stored});
+      assert.equal(message?.id, stored);
+      assert.equal(message?.key, kind === "video" ? stored : kind + "/" + stored);
+      let sends = 0;
+      const selected = {prepare:()=>({bind:()=>({all:async()=>({results:[{entity:kind,entity_id:stored}]})})})};
+      assert.equal(await recoverPendingPageRenders(selected, {async send(doorbell) {
+        sends++;
+        assert.deepEqual(doorbell, {type:"render-page",kind,id:stored});
+      }}), 1);
+      assert.equal(sends, 1);
+    }
+  }
+});
