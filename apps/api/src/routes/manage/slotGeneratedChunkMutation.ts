@@ -86,10 +86,16 @@ export function buildGeneratedSlotChunkAtomicPlan(input: {
   ));
   const compareColumn = mode === "time" ? "start_time" : "sort_order";
   const collisionKey = sql.raw(compareColumn);
+  // Time-mode has the canonical (event_id, start_time) index. Drive the
+  // lookup from the bounded 1–3 requested timestamps instead of allowing an
+  // event-wide slot scan when SQLite lacks planner statistics.
+  // Count-mode has no matching composite order index; keep its current plan.
+  const collisionSource = mode === "time"
+    ? sql`json_each(${payload}) AS j CROSS JOIN slots AS s`
+    : sql`slots AS s JOIN json_each(${payload}) AS j`;
   const check = sql`
     SELECT CASE WHEN NOT EXISTS (
-      SELECT 1 FROM slots AS s
-      JOIN json_each(${payload}) AS j
+      SELECT 1 FROM ${collisionSource}
         ON s.event_id = ${eventId}
        AND s.${collisionKey} = json_extract(j.value, ${"$." + compareColumn})
     ) THEN 1 ELSE json_extract('invalid-generated-slot-collision', '$') END
