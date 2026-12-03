@@ -1769,6 +1769,15 @@ test("MIG-0729 U02: CURRENT status badge and status/reason option presentation r
 test("MIG-0729 U02: mounted admin detail shows CURRENT status labels and submits unchanged void reason values", async () => {
   await withMutationDom(async ({ dom, root }) => {
     const document = dom.window.document;
+    // ReactDOM is imported before this JSDOM document exists, so its legacy
+    // input-change fallback expects IE-style attachEvent/propertychange.
+    const elementPrototype = dom.window.HTMLElement.prototype;
+    elementPrototype.attachEvent = function (eventName, listener) {
+      this.addEventListener(eventName.replace(/^on/, ""), listener);
+    };
+    elementPrototype.detachEvent = function (eventName, listener) {
+      this.removeEventListener(eventName.replace(/^on/, ""), listener);
+    };
     const calls = [];
     const statusOptions = [
       ["pending", "公開待ち (pending) — 提出済みで運営確認や公開処理を待っている状態です。"],
@@ -1809,8 +1818,9 @@ test("MIG-0729 U02: mounted admin detail shows CURRENT status labels and submits
     const apply = controls.querySelector('button[type="submit"]');
     assert.equal(apply.disabled, true);
     assert.deepEqual(calls, [["/api/admin-read/videos/video-1?event=event%2F1", "GET"]]);
+    const setSelectValue = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, "value").set;
     await React.act(async () => {
-      statusSelect.value = "voided";
+      setSelectValue.call(statusSelect, "voided");
       statusSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     });
     const categorySelect = controls.querySelectorAll("select")[1];
@@ -1824,12 +1834,15 @@ test("MIG-0729 U02: mounted admin detail shows CURRENT status labels and submits
     assert.match(controls.querySelector('[role="alert"]').textContent, /理由が必要/);
     assert.equal(calls.length, 1);
     await React.act(async () => {
-      categorySelect.value = "duplicate";
+      setSelectValue.call(categorySelect, "duplicate");
       categorySelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
       const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+      reason.focus();
       setValue.call(reason, "重複確認");
-      reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-      reason.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      const propertyChange = new dom.window.Event("propertychange", { bubbles: true });
+      Object.defineProperty(propertyChange, "propertyName", { value: "value" });
+      reason.dispatchEvent(propertyChange);
+      reason.blur();
     });
     await React.act(async () => controls.querySelector("form").dispatchEvent(
       new dom.window.Event("submit", { bubbles: true, cancelable: true })));
