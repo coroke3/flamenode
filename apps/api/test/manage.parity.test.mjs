@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cookie, createD1, createSqlite, runUnderRootTsx } from "./support/personalHarness.mjs";
+import { cookie, createD1, createSqlite, insert, runUnderRootTsx } from "./support/personalHarness.mjs";
 import { NOW, seed, USERS } from "./support/manageSeed.mjs";
 
 // MIG-0624 parity: the same seed is read by CURRENT's loaders (the real src/** pure functions plus the drizzle
@@ -1238,6 +1238,101 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(Object.hasOwn(r.body, "draftAuthUserId"), false, token);
         assert.equal(r.stats.writes, 0, token);
       }
+    } finally {
+      db.close();
+    }
+  });
+
+
+  test("MIG-0721 U02b: event edit stage overflow and missing question arms never expose partial settings", async () => {
+    const db = createSqlite();
+    seed(db);
+    const path = "/api/manage/events/evStage5/edit";
+    const expectBudget = r => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.equal(r.stats.statements, 2, "admin session and one existing data statement");
+      assert.equal(r.stats.batches, 0);
+      assert.equal(r.stats.writes, 0);
+      assert.ok(r.stats.maxBinds <= 100);
+    };
+    const expectUnavailable = r => {
+      expectBudget(r);
+      assert.equal(r.status, 503);
+      assert.deepEqual(r.body, { error: "unavailable" });
+    };
+    const addStage = n => insert(db, "event_custom_questions", {
+      id: "edit-boundary-" + n, event_id: "evStage5",
+      question_key: "stage_permission_" + n, label: "Stage " + n,
+      type: "text", required: 0, sort_order: n - 1, is_active: n % 2,
+    });
+    const stageRows = r => JSON.parse(r.body.initial.video_form_settings_json).stage_permissions;
+    try {
+      // The seed already contains five stage questions; keep that ordering
+      // and both active/inactive rows. General questions are a separate arm.
+      insert(db, "event_custom_questions", {
+        id: "edit-boundary-general", event_id: "evStage5", question_key: "free_text",
+        label: "General", type: "text", required: 0, sort_order: 0, is_active: 1,
+      });
+      for (let n = 6; n <= 99; n++) addStage(n);
+      for (const count of [99, 100]) {
+        if (count === 100) addStage(count);
+        const r = await call(path, "tok-admin", { sqlite: db });
+        expectBudget(r);
+        assert.equal(r.status, 200);
+        assert.equal(stageRows(r).length, count);
+        assert.equal(stageRows(r).at(-1).id, "stage_permission_" + count);
+        assert.equal(stageRows(r).at(-1).enabled, Boolean(count % 2));
+        assert.equal(r.body.initial.custom_questions.length, 1);
+      }
+      for (const count of [101, 102]) {
+        addStage(count);
+        expectUnavailable(await call(path, "tok-admin", { sqlite: db }));
+      }
+      db.prepare("DELETE FROM event_custom_questions WHERE id IN (?, ?)").run("edit-boundary-101", "edit-boundary-102");
+      const recovery = await call(path, "tok-admin", { sqlite: db });
+      expectBudget(recovery);
+      assert.equal(recovery.status, 200);
+      assert.equal(stageRows(recovery).length, 100);
+
+      // Inject a malformed aggregate receipt after executing the real SQL;
+      // never replace it with a plausible empty array.
+      for (const arm of ["stage_questions", "general_questions"]) {
+        for (const malformed of [null, undefined, "null", "{}", '"text"', "{"]) {
+          const backing = createD1(db);
+          let faults = 0;
+          const d1 = {
+            ...backing,
+            prepare(sql) {
+              const statement = backing.prepare(sql);
+              return {
+                ...statement,
+                bind(...values) {
+                  const bound = statement.bind(...values);
+                  return {
+                    ...bound,
+                    async first() {
+                      const row = await bound.first();
+                      if (sql.includes("AS stage_questions") && row) {
+                        faults++;
+                        return { ...row, [arm]: malformed };
+                      }
+                      return row;
+                    },
+                  };
+                },
+              };
+            },
+          };
+          expectUnavailable(await call(path, "tok-admin", { d1 }));
+          assert.equal(faults, 1);
+        }
+      }
+      db.prepare("DELETE FROM event_custom_questions WHERE event_id = ?").run("evStage5");
+      const empty = await call(path, "tok-admin", { sqlite: db });
+      expectBudget(empty);
+      assert.equal(empty.status, 200);
+      assert.equal(empty.body.initial.video_form_settings_json, null);
+      assert.deepEqual(empty.body.initial.custom_questions, []);
     } finally {
       db.close();
     }
