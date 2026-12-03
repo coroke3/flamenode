@@ -1177,6 +1177,24 @@ export function useSlotNameDialog<T extends ViewerSlotBase>(
   return { open, dialog };
 }
 
+/** Keep public event availability independent of the private read failure.
+ * Only a current, admitted reservation receipt can change the operator
+ * notice or disclose a viewer-specific identity notice.
+ */
+export function slotViewerNoticeState(
+  state: Pick<ViewerSlotsState<ViewerSlotBase>, "overlay" | "loading" | "canManageOwnSlots">,
+  accepting: boolean,
+) {
+  const canReserve = !state.loading && state.canManageOwnSlots && state.overlay.canReserveSlot;
+  const operatorOverride = canReserve && state.overlay.operatorOverrideAllowed;
+  return {
+    closed: !accepting && !operatorOverride,
+    operatorOverride,
+    retry: !state.loading && state.overlay.authUnavailable,
+    identityNotice: canReserve ? state.overlay.viewerXIdNotice : null,
+  };
+}
+
 const NO_PUBLIC_REFRESH = () => Promise.resolve(false);
 
 /** Host-level wrapper; U03k exposes a receipt-scoped single-flight mutation host. */
@@ -1314,7 +1332,8 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
   }, [state.captureMutationReceipt, state.refresh, currentPath, refreshPublicRead, navigate, reconcileCurrent]);
   const link = (path: string, label: string) =>
     React.createElement("a", { href: `${path}?next=${encodeURIComponent(currentPath)}` }, label);
-  const message = !accepting && !state.overlay.operatorOverrideAllowed
+  const noticeState = slotViewerNoticeState(state, accepting);
+  const message = noticeState.closed
     ? eventStatus === "ended"
       ? "終了済みのため新規確保はできません。"
       : eventStatus === "scheduled"
@@ -1323,20 +1342,25 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
     : state.loading
       ? "ログイン状態を確認しています。"
     : state.overlay.authUnavailable
-      ? "ログイン状態を一時的に確認できません。時間をおいて再読み込みしてください。"
+      ? null
       : !state.overlay.loggedIn
         ? React.createElement(React.Fragment, null, "確保には", link("/entry", "ログイン"), "が必要です。")
         : state.overlay.isBanned
           ? "現在、このアカウントは利用停止中です。"
           : state.overlay.needsTermsAcceptance
             ? React.createElement(React.Fragment, null, "確保には", link("/rules", "利用規約への同意"), "が必要です。")
-            : !accepting && state.overlay.operatorOverrideAllowed
+            : !accepting && noticeState.operatorOverride
               ? "イベント運営権限で、募集開始前の枠確保やイベント上限を超える予約ができます。実行時に警告を確認してください。"
               : null;
   return React.createElement(React.Fragment, null,
     message ? React.createElement("p", { role: "status", className: "notice" }, message) : null,
-    state.overlay.viewerXIdNotice
-      ? React.createElement("p", { role: "status", className: "notice" }, state.overlay.viewerXIdNotice)
+    noticeState.retry
+      ? React.createElement("div", { className: "notice" },
+          React.createElement("p", { role: "status" }, "ログイン状態を一時的に確認できません。時間をおいて再読み込みしてください。"),
+          React.createElement("button", { type: "button", className: "fn-btn fn-btn-ghost", onClick: state.refresh }, "ログイン状態を再取得"))
+      : null,
+    noticeState.identityNotice
+      ? React.createElement("p", { role: "status", className: "notice" }, noticeState.identityNotice)
       : null,
     children({ ...state, runMutation }),
   );

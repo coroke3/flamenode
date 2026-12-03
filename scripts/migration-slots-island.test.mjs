@@ -2923,3 +2923,96 @@ test("U03ai private slot identity and grouping follow the CURRENT actor relation
     assert.equal(locked.x_user_id, null);
   }
 });
+
+test("U03aj private overlay recovery stays separate from public closure and denied identity notices", async () => {
+  const { slotViewerNoticeState } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  for (const accepting of [false,true]) {
+    for (const loading of [false,true]) {
+      for (const canManageOwnSlots of [false,true]) {
+        for (const canReserveSlot of [false,true]) {
+          for (const operatorOverrideAllowed of [false,true]) {
+            for (const authUnavailable of [false,true]) {
+              const overlay = {canReserveSlot,operatorOverrideAllowed,authUnavailable,viewerXIdNotice:"PRIVATE_NOTICE"};
+              const result = slotViewerNoticeState({overlay,loading,canManageOwnSlots},accepting);
+              const allowed = !loading && canManageOwnSlots && canReserveSlot;
+              assert.equal(result.closed,!accepting && !(allowed && operatorOverrideAllowed));
+              assert.equal(result.operatorOverride,allowed && operatorOverrideAllowed);
+              assert.equal(result.retry,!loading && authUnavailable);
+              assert.equal(result.identityNotice,allowed ? "PRIVATE_NOTICE" : null);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("U03aj viewer-only retry recovers even when entry is closed, without replay or stale identity", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { EventSlotsViewerIsland } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>",{url:"https://flamenode.net/event/e/slots"});
+  const keys=["window","document","navigator","HTMLElement","Node"];
+  const previousDom=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:dom.window[key]});
+  const { createRoot }=await import("react-dom/client");
+  const previousFetch=globalThis.fetch,previousAct=globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+  const requests=[],frames=[];
+  globalThis.fetch=async(url,init)=>new Promise(resolve=>requests.push({url,init,resolve}));
+  const baseSlots=[{id:"s",display_name:"PUBLIC_BASE"}];
+  let publicReads=0,navigations=0,mutations=0;
+  const target=dom.window.document.getElementById("root");
+  const root=createRoot(target);
+  const valid=(notice,extra={})=>({loggedIn:true,authUnavailable:false,isBanned:false,needsTermsAcceptance:false,
+    canReserveSlot:true,canPost:true,operatorOverrideAllowed:false,viewerXId:"x",viewerXIdNotice:notice,
+    slots:[],...extra});
+  const show=()=>React.act(async()=>root.render(React.createElement(React.Profiler,{id:"retry",onRender:()=>frames.push(target.textContent)},
+    React.createElement(EventSlotsViewerIsland,{eventId:"e",baseSlots,accepting:false,eventStatus:"ended",
+      refreshPublic:async()=>{publicReads++;return true},onNavigate:()=>{navigations++}},
+      state=>React.createElement("div",null,state.slots[0].display_name,state.canTakeSlot?"CAN_TAKE":"READ_ONLY")))));
+  const settle=(i,status,body)=>React.act(async()=>requests[i].resolve({status,ok:status===200,json:async()=>body}));
+  const retry=()=>[...target.querySelectorAll("button")].find(el=>el.textContent==="ログイン状態を再取得");
+  try{
+    await show();
+    assert.equal(requests.length,1);
+    assert.match(target.textContent,/終了済みのため新規確保はできません/);
+    assert.equal(retry(),undefined);
+    await settle(0,503,{});
+    assert.match(target.textContent,/ログイン状態を一時的に確認できません/);
+    assert.ok(retry());
+    await React.act(async()=>retry().click());
+    assert.equal(requests.length,2);
+    assert.equal(retry(),undefined);
+    assert.match(target.textContent,/PUBLIC_BASE/);
+    await React.act(async()=>dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    assert.equal(requests.length,3);
+    assert.equal(requests[1].init.signal.aborted,true);
+    await settle(1,200,valid("RETIRED_NOTICE",{operatorOverrideAllowed:true}));
+    assert.ok(frames.every(frame=>!frame.includes("RETIRED_NOTICE")));
+    await settle(2,200,valid("DENIED_NOTICE",{isBanned:true,operatorOverrideAllowed:true}));
+    assert.match(target.textContent,/終了済みのため新規確保はできません/);
+    assert.doesNotMatch(target.textContent,/DENIED_NOTICE|CAN_TAKE|イベント運営権限で/);
+    assert.equal(retry(),undefined);
+    await React.act(async()=>dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)));
+    await settle(3,200,valid("FRESH_NOTICE",{operatorOverrideAllowed:true}));
+    assert.match(target.textContent,/FRESH_NOTICE/);
+    assert.match(target.textContent,/イベント運営権限で/);
+    assert.equal(retry(),undefined);
+    assert.equal(publicReads,0);
+    assert.equal(navigations,0);
+    assert.equal(mutations,0);
+    assert.equal(target.querySelector("form"),null);
+    assert.ok(requests.every(r=>r.url==="/api/events/e/slots/viewer-overlay"&&
+      r.init.method===undefined&&r.init.redirect==="error"&&r.init.cache==="no-store"&&r.init.credentials==="same-origin"));
+  }finally{
+    await React.act(async()=>root.unmount());
+    for(const [key,descriptor] of previousDom){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];
+    }
+    globalThis.fetch=previousFetch;
+    globalThis.IS_REACT_ACT_ENVIRONMENT=previousAct;
+    dom.window.close();
+  }
+});
