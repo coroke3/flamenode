@@ -466,7 +466,7 @@ test("MIG-0603: manifest receipt metadata is captured once and failed text relea
   }
 });
 
-test("MIG-0603: actual manifest UTF-8 bytes remain bounded even with understated size", async () => {
+test("MIG-0603: actual manifest UTF-8 bytes remain bounded with understated or missing size", async () => {
   const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
   const limit = 1024 * 1024;
   const base = JSON.stringify({ ...manifest, padding: "" });
@@ -477,14 +477,14 @@ test("MIG-0603: actual manifest UTF-8 bytes remain bounded even with understated
         "a".repeat(available % Buffer.byteLength(char));
       const text = JSON.stringify({ ...manifest, padding });
       assert.equal(Buffer.byteLength(text), limit + delta);
-      for (const mode of ["read", "create", "match"]) {
+      for (const size of [1, undefined]) for (const mode of ["read", "create", "match"]) {
         let gets = 0, puts = 0, texts = 0, cancels = 0, mutations = 0;
         let settle;
         const pending = new Promise(resolve => { settle = resolve; });
         const bucket = {
           async get() {
             gets++;
-            return { etag: "live", size: 1, body: { cancel() { cancels++; return pending; } },
+            return { etag: "live", size, body: { cancel() { cancels++; return pending; } },
               async text() { texts++; return text; } };
           },
           async put(_key, _body, opts) {
@@ -527,11 +527,15 @@ test("MIG-0603: actual manifest UTF-8 bytes remain bounded even with understated
       }
     }
   }
-  // Missing size continues to use the shared reader's actual-byte fallback.
+  // An obviously oversized decoded string without metadata must also take
+  // the host's cleanup path rather than allocate a full encoded copy.
+  let hugeCancels = 0;
   const host = createVideoVisibilityTransitionHost({ env: { BUCKET: { get: async () => ({
     etag: "live", text: async () => base + " ".repeat(limit),
+    body: { cancel() { hugeCancels++; return Promise.resolve(); } },
   }) } } });
   await assert.rejects(host.manifest.read(), { message: "public_visibility_manifest_too_large" });
+  assert.equal(hugeCancels, 1);
 });
 
 test("MIG-0603: invalid explicit match ETags fail before any provider call", async () => {
