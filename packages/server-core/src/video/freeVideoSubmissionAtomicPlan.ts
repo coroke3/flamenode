@@ -13,8 +13,8 @@ import { buildFreeVideoCustomAnswerInsertPlan } from "./freeVideoCustomAnswerIns
 import { buildStaticRebuildQueueBatch } from "../staticRebuild/enqueue.ts";
 import { buildFreeVideoRebuildTargets } from "./freeVideoRebuildTargets.ts";
 import { buildFreeVideoSoftwareInsertPlan } from "./freeVideoSoftwareInsertPlan.ts";
-import { buildFreeVideoSubmittedNotificationPlan } from "./freeVideoSubmittedNotificationPlan.ts";
-import { buildFreeVideoRegisteredChannelPlan } from "./freeVideoRegisteredChannelPlan.ts";
+import { prepareFreeVideoSubmittedNotificationPlan } from "./freeVideoSubmittedNotificationPlan.ts";
+import { prepareFreeVideoRegisteredChannelPlan } from "./freeVideoRegisteredChannelPlan.ts";
 import { buildFreeVideoNewMemberPlan } from "./freeVideoNewMemberPlan.ts";
 import type { LoadedGeneralCustomQuestion } from "./freeVideoCustomQuestionRead.ts";
 
@@ -166,6 +166,15 @@ export function buildFreeVideoSubmissionAtomicPlan(
   };
 }
 
+/** Snapshot trusted notification bytes synchronously, but preserve the original
+ * member -> software -> DM -> channel error precedence and statement preparation order. */
+function captureNotificationPreparation(
+  prepare: () => () => UnslottedVideoAtomicPlan,
+): () => UnslottedVideoAtomicPlan {
+  try { return prepare(); }
+  catch (error) { return () => { throw error; }; }
+}
+
 /**
  * UNMOUNTED SA-086 proposal. Appends the canonical rebuild targets to the
  * same prepared D1 batch as the video INSERT; no DB writes or wake occur.
@@ -202,6 +211,16 @@ export async function buildFreeVideoSubmissionWithRebuildPlan(
     throw new Error("free_video_noncollab_members_forbidden");
   }
   const base = buildFreeVideoSubmissionAtomicPlan(db, { ...args, videoAfter, actorUserId, trustedActiveXId, eventId, now });
+  const prepareNotification = submittedNotificationPayload
+    ? captureNotificationPreparation(() => prepareFreeVideoSubmittedNotificationPlan(db, {
+      videoId: videoAfter.id, actorUserId, eventId, payload: submittedNotificationPayload, now,
+    })) : null;
+  const prepareChannelNotification = registeredChannelNotification
+    ? captureNotificationPreparation(() => prepareFreeVideoRegisteredChannelPlan(db, {
+      videoId: videoAfter.id, actorUserId, eventId,
+      payload: registeredChannelNotification.payload,
+      threadName: registeredChannelNotification.threadName, now,
+    })) : null;
   const member = memberSubmission
     ? await buildFreeVideoNewMemberPlan(db, {
       videoId: videoAfter.id,
@@ -216,24 +235,11 @@ export async function buildFreeVideoSubmissionWithRebuildPlan(
     raw: usedSoftware ?? null,
     now: now,
   });
-  const notification = submittedNotificationPayload
-    ? await buildFreeVideoSubmittedNotificationPlan(db, {
-      videoId: videoAfter.id,
-      actorUserId: actorUserId,
-      eventId: eventId,
-      payload: submittedNotificationPayload,
-      now: now,
-    })
+  const notification = prepareNotification
+    ? await prepareNotification()
     : { statements: [], expectedChanges: [], audits: [] };
-  const channelNotification = registeredChannelNotification
-    ? await buildFreeVideoRegisteredChannelPlan(db, {
-      videoId: videoAfter.id,
-      actorUserId: actorUserId,
-      eventId: eventId,
-      payload: registeredChannelNotification.payload,
-      threadName: registeredChannelNotification.threadName,
-      now: now,
-    })
+  const channelNotification = prepareChannelNotification
+    ? await prepareChannelNotification()
     : { statements: [], expectedChanges: [], audits: [] };
   const targets = buildFreeVideoRebuildTargets({
     videoId: videoAfter.id,

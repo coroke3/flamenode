@@ -822,6 +822,10 @@ test("MIG-0651 U02: async software preparation retains the admitted video and no
         args.eventId = "wrong-event";
         args.now = NOW + 1;
         args.usedSoftware = "Wrong Tool";
+        args.submittedNotificationPayload.content = "wrong-dm-content";
+        args.submittedNotificationPayload.url = "https://other.example/foreign";
+        args.registeredChannelNotification.payload.content = "wrong-channel-content";
+        args.registeredChannelNotification.payload.url = "https://other.example/foreign";
         args.submittedNotificationPayload = undefined;
         args.registeredChannelNotification.threadName = "wrong-thread";
         args.registeredChannelNotification = undefined;
@@ -861,8 +865,13 @@ test("MIG-0651 U02: async software preparation retains the admitted video and no
       assert.equal(notices.length, 2);
       assert.ok(notices.every(r => r.recipient_user_id === "user-1" && r.event_id === eventId &&
         JSON.parse(r.payload_json).video_id === "v:1"));
-      const channel = notices.map(r => JSON.parse(r.payload_json)).find(p => p.webhook_target === "event");
+      const payloads = notices.map(r => JSON.parse(r.payload_json));
+      const channel = payloads.find(p => p.webhook_target === "event");
+      const dm = payloads.find(p => p.webhook_target === undefined);
       assert.equal(channel.thread_name, "[作品登録] Title / @alice");
+      assert.equal(channel.content, "【運営通知】新規作品");
+      assert.equal(dm.content, "作品登録完了");
+      assert.ok(payloads.every(p => p.url === "https://flamenode.example/v:1"));
       const targets = sqlite.prepare("SELECT target_type,target_id FROM static_rebuild_queue").all();
       assert.equal(targets.length, eventId ? 16 : 13);
       assert.ok(targets.some(r => r.target_type === "video" && r.target_id === "v:1"));

@@ -13,7 +13,7 @@ import type { UnslottedVideoAtomicPlan } from "./unslottedEventPlans.ts";
  * INSERT inside the audited video transaction (zero pre-batch D1 reads).
  * A Queue wake may be scheduled only AFTER the D1 commit.
  */
-export async function buildFreeVideoSubmittedNotificationPlan(
+export function prepareFreeVideoSubmittedNotificationPlan(
   db: ServerCoreDb,
   args: {
     videoId: string;
@@ -23,7 +23,7 @@ export async function buildFreeVideoSubmittedNotificationPlan(
     payload: Record<string, unknown>;
     now: number;
   },
-): Promise<UnslottedVideoAtomicPlan> {
+): () => UnslottedVideoAtomicPlan {
   const { videoId, actorUserId, eventId, payload, now } = args;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     throw new Error("free_video_submitted_notification_invalid");
@@ -101,35 +101,46 @@ export async function buildFreeVideoSubmittedNotificationPlan(
     throw new Error("free_video_submitted_notification_invalid");
   }
 
-  const dedupeKey = `video_submitted:${videoId}`;
-  // Resolve the receiver, their current DM opt-out and the active-dedupe
-  // predicate inside the SAME D1 batch as the video INSERT. The old builder
-  // spent one separate pre-batch SELECT, which is costly under the S3 3-read
-  // ceiling and could become stale before the transaction.
-  //
-  // Always retain this prepared conditional statement, even if the recipient
-  // does not exist or opted out. The status is re-evaluated at commit time.
-  // The unique partial index plus conflict-ignore retains CURRENT idempotency.
-  const stmt = db.run(sql`
-    INSERT INTO notification_outbox (
-      id, recipient_user_id, type, payload_json, delivery_route,
-      correlation_id, status, attempt_count, processing_started_at,
-      lease_token, lease_expires_at, next_attempt_at, last_error, processed_at,
-      event_id, dedupe_key, created_at
-    )
-    SELECT
-      ${generateId()}, ${users.id}, ${"video_submitted"}, ${payloadJson}, ${"dm"},
-      NULL, ${"pending"}, ${0}, NULL, NULL, NULL, NULL, NULL, NULL,
-      ${eventId}, ${dedupeKey}, ${now}
-    FROM ${users}
-    WHERE ${users.id} = ${actorUserId}
-      AND COALESCE(${users.is_notification_enabled}, 1) <> 0
-      AND NOT EXISTS (
-        SELECT 1 FROM ${notificationOutbox}
-        WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
-          AND ${inArray(notificationOutbox.status, ["pending", "processing", "sent"])}
+  // The exact serialized payload is captured before any asynchronous caller work.
+  // Defer statement preparation/ID allocation until the original plan position.
+  return () => {
+    const dedupeKey = `video_submitted:${videoId}`;
+    // Resolve the receiver, their current DM opt-out and the active-dedupe
+    // predicate inside the SAME D1 batch as the video INSERT. The old builder
+    // spent one separate pre-batch SELECT, which is costly under the S3 3-read
+    // ceiling and could become stale before the transaction.
+    //
+    // Always retain this prepared conditional statement, even if the recipient
+    // does not exist or opted out. The status is re-evaluated at commit time.
+    // The unique partial index plus conflict-ignore retains CURRENT idempotency.
+    const stmt = db.run(sql`
+      INSERT INTO notification_outbox (
+        id, recipient_user_id, type, payload_json, delivery_route,
+        correlation_id, status, attempt_count, processing_started_at,
+        lease_token, lease_expires_at, next_attempt_at, last_error, processed_at,
+        event_id, dedupe_key, created_at
       )
-    ON CONFLICT DO NOTHING
-  `);
-  return { statements: [stmt], expectedChanges: [null], audits: [] };
+      SELECT
+        ${generateId()}, ${users.id}, ${"video_submitted"}, ${payloadJson}, ${"dm"},
+        NULL, ${"pending"}, ${0}, NULL, NULL, NULL, NULL, NULL, NULL,
+        ${eventId}, ${dedupeKey}, ${now}
+      FROM ${users}
+      WHERE ${users.id} = ${actorUserId}
+        AND COALESCE(${users.is_notification_enabled}, 1) <> 0
+        AND NOT EXISTS (
+          SELECT 1 FROM ${notificationOutbox}
+          WHERE ${notificationOutbox.dedupe_key} = ${dedupeKey}
+            AND ${inArray(notificationOutbox.status, ["pending", "processing", "sent"])}
+        )
+      ON CONFLICT DO NOTHING
+    `);
+    return { statements: [stmt], expectedChanges: [null], audits: [] };
+  };
+}
+
+export async function buildFreeVideoSubmittedNotificationPlan(
+  db: ServerCoreDb,
+  args: Parameters<typeof prepareFreeVideoSubmittedNotificationPlan>[1],
+): Promise<UnslottedVideoAtomicPlan> {
+  return prepareFreeVideoSubmittedNotificationPlan(db, args)();
 }
