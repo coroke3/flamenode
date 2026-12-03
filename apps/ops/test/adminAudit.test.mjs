@@ -2442,6 +2442,89 @@ test("MIG-0733 U03: repeated settings form submits do not duplicate an in-flight
 });
 
 
+
+test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, with explicit recovery but no replay", async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.test/admin/audit/settings"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root;
+  try {
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target=document.getElementById("root");
+    for(const refreshStatus of [200,503,403]){
+      const calls=[],frames=[];
+      const fresh={...settingsFixture,normal_retention_days:311};
+      const fetchFn=(url,init)=>new Promise(resolve=>calls.push({url,init,resolve}));
+      const settle=(i,status,body)=>React.act(async()=>calls[i].resolve(new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}})));
+      const submit=form=>form.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+      root=createRoot(target);
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,null,
+        React.createElement(React.Profiler,{id:"audit-settings",onRender:()=>frames.push({text:target.textContent,form:!!target.querySelector("form")})},
+          React.createElement(AuditSettings,{fetchFn,readOnly:false})))));
+      assert.equal(calls.length,1);
+      await settle(0,200,{settings:settingsFixture});
+      const old=target.querySelector("form");
+      assert.ok(old);
+      const field=old.querySelector('input[type="number"]');
+      await React.act(async()=>{
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field),"value").set.call(field,"312");
+        field.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
+      });
+      await React.act(async()=>{submit(old);submit(old);});
+      assert.equal(calls.length,2);
+      assert.equal(calls[1].url,"/api/admin/audit/settings");
+      assert.equal(calls[1].init.method,"POST");
+      assert.deepEqual(JSON.parse(calls[1].init.body),{...settingsFixture,normal_retention_days:312});
+      const from=frames.length;
+      await settle(1,200,{ok:true});
+      assert.equal(calls.length,3);
+      assert.equal(calls[2].url,"/api/admin-read/audit-settings");
+      assert.equal(calls[0].init.signal.aborted,true);
+      assert.equal(target.querySelector("form"),null);
+      assert.match(target.textContent,/読み込み中/);
+      assert.match(target.textContent,/保存応答を受領/);
+      await React.act(async()=>submit(old));
+      assert.equal(calls.length,3);
+      await settle(2,refreshStatus,refreshStatus===200?{settings:fresh}:{});
+      if(refreshStatus!==200){
+        assert.equal(target.querySelector("form"),null);
+        assert.ok(frames.slice(from).every(frame=>!frame.form),"consumed receipt must not reappear in a committed frame");
+        if(refreshStatus===403){
+          assert.match(target.textContent,/権限がありません/);
+          assert.doesNotMatch(target.textContent,/保存応答を受領/);
+          assert.equal(target.querySelector("button"),null);
+        }else{
+          assert.match(target.textContent,/監査設定の取得に失敗/);
+          const retry=target.querySelector("button");
+          assert.equal(retry?.textContent.trim(),"監査設定を再取得");
+          await React.act(async()=>retry.click());
+          assert.equal(calls.length,4);
+          assert.equal(calls[2].init.signal.aborted,true);
+          assert.equal(target.querySelector("form"),null);
+          assert.match(target.textContent,/読み込み中/);
+          await settle(3,200,{settings:fresh});
+        }
+      }
+      if(refreshStatus!==403){
+        const form=target.querySelector("form");
+        assert.ok(form&&form!==old);
+        assert.equal(form.querySelector('input[type="number"]').value,"311","use actual readback, not the submitted value");
+        assert.match(target.textContent,/現在の設定を再取得しました/);
+        assert.equal(form.querySelector('button[type="submit"]').disabled,false);
+      }
+      assert.equal(calls.filter(c=>c.init.method==="POST").length,1);
+      assert.deepEqual(calls.map(c=>c.init.method),refreshStatus===503?["GET","POST","GET","GET"]:["GET","POST","GET"]);
+      assert.ok(calls.every(c=>c.init.cache==="no-store"&&c.init.credentials==="same-origin"));
+      await React.act(async()=>root.unmount());root=undefined;
+    }
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
+
 test("MIG-0733 U01: private list receipt stays inside exact query, limit and actor scope", async () => {
   const start = Date.parse("2026-12-02T00:00:00+09:00") / 1000;
   const end = start + 86399;

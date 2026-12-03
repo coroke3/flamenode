@@ -32,12 +32,22 @@ export function AuditSettings({fetchFn=fetch,readOnly=true}:{fetchFn?:OpsFetch;r
   const api=React.useMemo(()=>createAdminAuditApi(fetchFn),[fetchFn]);
   const [refreshKey,setRefreshKey]=React.useState(0);
   const [retryKey,setRetryKey]=React.useState(0);
-  const state=useApiResult(signal=>api.settings(signal),JSON.stringify(["audit-settings",generation,retryKey]),refreshKey);
-  return <AuditSettingsContent state={state} api={api} refresh={()=>setRefreshKey(v=>v+1)} readOnly={readOnly}
+  const [acknowledgedGeneration,setAcknowledgedGeneration]=React.useState<number|null>(null);
+  // A confirmed save consumes the previous settings receipt. Unlike a
+  // silent refresh, a new read key must hide that editable snapshot even
+  // if the post-save GET fails. Explicit retries remain GET-only.
+  const state=useApiResult(signal=>api.settings(signal),JSON.stringify(["audit-settings",generation,refreshKey,retryKey]));
+  return <AuditSettingsContent state={state} api={api} refresh={()=>{
+    setAcknowledgedGeneration(generation);
+    setRefreshKey(v=>v+1);
+  }} readOnly={readOnly}
+    saveAcknowledged={!readOnly&&acknowledgedGeneration===generation}
+    onSaveStart={()=>setAcknowledgedGeneration(null)}
     onRetry={()=>setRetryKey(v=>v+1)}/>;
 }
-export function AuditSettingsContent({state,api,refresh,readOnly=true,onRetry}:{
+export function AuditSettingsContent({state,api,refresh,readOnly=true,onRetry,saveAcknowledged=false,onSaveStart}:{
   state:OpsDataState<AdminAuditSettingsResponse>;api:AuditAuditApi;refresh:()=>void;readOnly?:boolean;onRetry?:()=>void;
+  saveAcknowledged?:boolean;onSaveStart?:()=>void;
 }):React.ReactElement {
   // Keep an unresolved save locked across loading/error/read-only branches
   // and replacement of the settings receipt, just as the restore detail does.
@@ -50,6 +60,10 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true,onRetry}:{
         <AuditNavigationLink href="/admin/audit/restore">復元履歴</AuditNavigationLink>
         <AuditNavigationLink href="/admin/audit/settings" aria-current="page">監査設定</AuditNavigationLink>
       </nav>
+    {saveAcknowledged&&!readOnly&&(state.status==="loading"||state.status==="unavailable"||state.status==="ok")?
+      <p role="status" className="fn-muted">{state.status==="ok"
+        ?"保存応答を受領し、現在の設定を再取得しました。"
+        :"保存応答を受領しました。最新の設定を確認してください。"}</p>:null}
     {state.status==="loading"?<p role="status">読み込み中...</p>
       :state.status==="anonymous"?<p role="alert">ログインが必要です。</p>
       :state.status==="forbidden"?<p role="alert">権限がありません。</p>
@@ -63,7 +77,7 @@ export function AuditSettingsContent({state,api,refresh,readOnly=true,onRetry}:{
             </React.Fragment>)}</dl>
           </section>
         : <AuditSettingsForm initial={state.data.settings}
-            api={api} onSaved={refresh} activity={activity}/>}
+            api={api} onSaved={refresh} onSaveStart={onSaveStart} activity={activity}/>}
   </section>;
 }
 type AuditSettingsActivity={
@@ -74,7 +88,7 @@ function useAuditSettingsActivity():AuditSettingsActivity {
   const saveInFlight=React.useRef(false);
   return {loading,setLoading,saveInFlight};
 }
-type AuditSettingsFormProps={initial:Settings;api:AuditAuditApi;onSaved:()=>void;activity?:AuditSettingsActivity};
+type AuditSettingsFormProps={initial:Settings;api:AuditAuditApi;onSaved:()=>void;onSaveStart?:()=>void;activity?:AuditSettingsActivity};
 export function AuditSettingsForm(props:AuditSettingsFormProps):React.ReactElement {
   const {initial,api}=props;
   const initialKey=JSON.stringify(FIELDS.map(({key})=>initial[key]));
@@ -87,7 +101,7 @@ export function AuditSettingsForm(props:AuditSettingsFormProps):React.ReactEleme
   const localActivity=useAuditSettingsActivity();
   return <AuditSettingsFormScoped key={epoch} {...props} activity={props.activity??localActivity}/>;
 }
-function AuditSettingsFormScoped({initial,api,onSaved,activity}:AuditSettingsFormProps & {activity:AuditSettingsActivity}):React.ReactElement {
+function AuditSettingsFormScoped({initial,api,onSaved,onSaveStart,activity}:AuditSettingsFormProps & {activity:AuditSettingsActivity}):React.ReactElement {
   const [values,setValues]=React.useState<Settings>(initial);
   const {loading,setLoading,saveInFlight}=activity;
   // A retired form must not display results or invoke its old refresh callback
@@ -106,6 +120,7 @@ function AuditSettingsFormScoped({initial,api,onSaved,activity}:AuditSettingsFor
     saveInFlight.current=true;
     setLoading(true);setResult(null);setError("");
     try{
+      onSaveStart?.();
       const response=await api.saveSettings(values);
       if(!active.current)return;
       if(response.status!=="ok")setError(response.status==="anonymous"?"セッションが期限切れです。":"設定の更新に失敗しました。");
