@@ -1625,6 +1625,65 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(reads, 0);
   });
 
+  test("MIG-0657: post-update limit guard uses distinct logical groups, not duplicate physical rows", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { SQLiteSyncDialect } = await import("drizzle-orm/sqlite-core");
+    const { buildReservationLimitGuardStatement, loadLogicalReservationCountForXId } =
+      await import("../../../packages/server-core/src/slots/reservationLimitGuard.ts");
+    const dialect = new SQLiteSyncDialect();
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec(`
+        CREATE TABLE slots (id TEXT PRIMARY KEY, event_id TEXT, reserved_x_id_snapshot TEXT,
+          status TEXT, reservation_group_id TEXT);
+        CREATE INDEX slots_event_x_snapshot_active_group_idx ON slots(
+          event_id,reserved_x_id_snapshot,status,reservation_group_id,id)
+          WHERE reserved_x_id_snapshot IS NOT NULL AND status IN ('reserved','submitted');
+      `);
+      const add = sqlite.prepare("INSERT INTO slots VALUES (?,?,?,?,?)");
+      const db = {
+        run: query => query,
+        all: async query => {
+          const compiled = dialect.sqlToQuery(query);
+          return sqlite.prepare(compiled.sql).all(...compiled.params);
+        },
+      };
+      const args = { eventId: "ev", xIdSnapshot: " @AbC " };
+      async function check(expected, limits) {
+        assert.equal(await loadLogicalReservationCountForXId(db,args),expected);
+        for (const limit of limits) {
+          const guard = buildReservationLimitGuardStatement(db,{...args,limit});
+          const compiled = dialect.sqlToQuery(guard);
+          assert.equal(compiled.params.length,0,"retain inline post-batch guard");
+          assert.match(compiled.sql,/SELECT 1 FROM\s*\(\s*SELECT DISTINCT reservation_key/);
+          const run = () => sqlite.prepare(compiled.sql).get();
+          if (expected <= limit) assert.doesNotThrow(run);
+          else assert.throws(run,/malformed JSON/);
+        }
+      }
+      await check(0,[1,100]);
+      // Three physical rows, one logical group across exact/legacy and status.
+      add.run("a","ev","abc","reserved","g");
+      add.run("b","ev","ABC","submitted"," g ");
+      add.run("c","ev"," @AbC ","reserved","g");
+      add.run(null,"ev","abc","reserved",null);
+      add.run("ignored","other","abc","reserved","g2");
+      add.run("free","ev","abc","available","g2");
+      add.run("other-x","ev","xyz","submitted","g2");
+      await check(1,[1,2,100]);
+      // The solo key and a raw group key containing that prefix stay distinct.
+      add.run("solo","ev","abc","reserved",null);
+      add.run("group-solo","ev","abc","submitted","slot:solo");
+      await check(3,[1,2,3,4,100]);
+      for(let i=0;i<97;i++) add.run("extra-"+i,"ev","abc","reserved"," ");
+      await check(100,[1,99,100]);
+      add.run("overflow","ev","abc","reserved",null);
+      await check(101,[1,99,100]);
+      assert.equal(buildReservationLimitGuardStatement(db,{...args,limit:0}),null);
+      assert.equal(buildReservationLimitGuardStatement(db,{...args,xIdSnapshot:null,limit:1}),null);
+    } finally { sqlite.close(); }
+  });
+
   test("T02: pending X-ID reservation cap and legacy normalized snapshot match CURRENT", async () => {
     // u_pend has no approved X link, only a pending new_link(x_pend).
     // This exercises the single_pending CTE and pending_x_count, not the

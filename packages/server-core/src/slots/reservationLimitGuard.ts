@@ -9,8 +9,8 @@ import { normalizeSlotReservationLimit } from "@flamenode/domain/slots/reservati
 import { normalizeXId } from "@flamenode/domain/xid";
 import type { ServerCoreDb } from "../db.ts";
 
-function logicalReservationCountSql(eventId: string, xIdSnapshot: string) {
-  const matchingRows = sql`
+function logicalReservationMatchingRowsSql(eventId: string, xIdSnapshot: string) {
+  return sql`
     SELECT ${slots.id} AS id, ${slots.reservation_group_id} AS reservation_group_id
     FROM ${sql.raw("slots")}
     WHERE ${slots.event_id} = ${eventId}
@@ -25,15 +25,41 @@ function logicalReservationCountSql(eventId: string, xIdSnapshot: string) {
       AND lower(trim(ltrim(trim(${slots.reserved_x_id_snapshot}), '@'))) = ${xIdSnapshot}
       AND ${slots.status} IN ('reserved', 'submitted')
   `;
-  return sql`
-    SELECT COUNT(DISTINCT CASE
+}
+
+function logicalReservationKeySql() {
+  return sql`CASE
       WHEN matched.reservation_group_id IS NOT NULL
         AND TRIM(matched.reservation_group_id) <> ''
         THEN 'group:' || TRIM(matched.reservation_group_id)
       ELSE 'slot:' || matched.id
-    END) AS reservation_count
-    FROM (${matchingRows}) AS matched
+    END`;
+}
+
+function logicalReservationCountSql(eventId: string, xIdSnapshot: string) {
+  return sql`
+    SELECT COUNT(DISTINCT ${logicalReservationKeySql()}) AS reservation_count
+    FROM (${logicalReservationMatchingRowsSql(eventId, xIdSnapshot)}) AS matched
   `;
+}
+
+/** The commit guard needs only the first logical group beyond the limit.
+ * Keep DISTINCT in a derived SELECT: placing it directly in EXISTS with
+ * OFFSET can let SQLite discard the DISTINCT and count duplicate rows.
+ * Exclude NULL keys exactly as COUNT(DISTINCT ...) does for legacy rows.
+ * This bounds distinct-key accumulation, not the number of source rows
+ * scanned when many rows share a group or the limit is not exceeded.
+ */
+function logicalReservationLimitAllowsSql(eventId: string, xIdSnapshot: string, limit: number) {
+  return sql`NOT EXISTS (
+    SELECT 1 FROM (
+      SELECT DISTINCT reservation_key FROM (
+        SELECT ${logicalReservationKeySql()} AS reservation_key
+        FROM (${logicalReservationMatchingRowsSql(eventId, xIdSnapshot)}) AS matched
+      ) WHERE reservation_key IS NOT NULL
+    )
+    LIMIT 1 OFFSET ${limit}
+  )`;
 }
 
 // COUNT(DISTINCT ...) has exactly one nonnegative integer result. A missing
@@ -80,7 +106,7 @@ export function buildReservationLimitGuardStatement(
   return db.run(
     sql`
       SELECT CASE
-        WHEN (${logicalReservationCountSql(args.eventId, xIdSnapshot)}) <= ${limit}
+        WHEN ${logicalReservationLimitAllowsSql(args.eventId, xIdSnapshot, limit)}
         THEN 1
         ELSE json_extract('not-valid-json', '$')
       END
