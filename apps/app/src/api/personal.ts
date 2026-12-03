@@ -60,7 +60,8 @@ export interface PersonalApi {
   getEntryIndex(signal?: AbortSignal, offset?: number): Promise<ApiResult<EntryIndexResponse>>;
   /** Initial responses only; continuation and trusted host ownership belong to MIG-0716 U01b. */
   getSlottedEntry(slot: string, signal?: AbortSignal): Promise<ApiResult<SlottedEntryResponse> | { status: "not_found" }>;
-  getUnslottedEntry(eventQuery: string, signal?: AbortSignal): Promise<ApiResult<UnslottedEntryResponse>>;
+  /** Pass raw URLSearchParams.getAll("event_q") values so duplicate keys stay ambiguous. */
+  getUnslottedEntry(eventQuery: string | readonly string[], signal?: AbortSignal): Promise<ApiResult<UnslottedEntryResponse>>;
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -70,6 +71,16 @@ function url(path: string, params: Record<string, string | null | undefined> = {
   for (const [key, value] of Object.entries(params)) {
     if (value != null && value !== "") qs.set(key, value);
   }
+  const query = qs.toString();
+  return query ? `/api/personal/${path}?${query}` : `/api/personal/${path}`;
+}
+
+// U01b: the CURRENT unslotted page treats repeated event_q keys as ambiguous.
+// Keep every raw value so the API can apply the same empty-query normalization;
+// a trusted host must pass searchParams.getAll("event_q"), never .get().
+function urlWithRepeatedQuery(path: string, key: string, values: readonly string[]): string {
+  const qs = new URLSearchParams();
+  for (const value of values) qs.append(key, value);
   const query = qs.toString();
   return query ? `/api/personal/${path}?${query}` : `/api/personal/${path}`;
 }
@@ -158,7 +169,10 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
     getSlottedEntry: (slot, signal) =>
       readInitialEntry(fetchFn, url("entry/slotted", { slot }), signal, SlottedEntryResponseSchema.safeParse, true),
     async getUnslottedEntry(eventQuery, signal) {
-      const result = await readInitialEntry(fetchFn, url("entry/unslotted", { event_q: eventQuery }), signal,
+      const target = typeof eventQuery === "string"
+        ? url("entry/unslotted", { event_q: eventQuery })
+        : urlWithRepeatedQuery("entry/unslotted", "event_q", eventQuery);
+      const result = await readInitialEntry(fetchFn, target, signal,
         UnslottedEntryResponseSchema.safeParse, false);
       return result.status === "not_found" ? { status: "unavailable" } : result;
     },

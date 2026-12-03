@@ -150,6 +150,36 @@ test("MIG-0716 U01a: both initial GETs encode only the named query and preserve 
   }
 });
 
+test("MIG-0716 U01b: raw repeated event_q values survive the Personal API boundary", async () => {
+  const cases = [
+    [],
+    [""],
+    ["first", "second"],
+    ["same", "same"],
+    ["", "second"],
+    ["first", ""],
+    ["  日本語%_  ", "🎬"],
+  ];
+  for (const values of cases) {
+    const calls = [], payload = unslottedRead(), signal = new AbortController().signal;
+    const api = createPersonalApi(async (target, init) => {
+      calls.push({ target, init });
+      return respond(200, payload);
+    });
+    assert.deepEqual(await api.getUnslottedEntry(values, signal), { status: "ok", data: payload });
+    assert.equal(calls.length, 1, "one initial read; no continuation or session request");
+    const { target, init } = calls[0], parsed = new URL(target, "https://flamenode.test");
+    assert.equal(parsed.pathname, "/api/personal/entry/unslotted");
+    assert.deepEqual(parsed.searchParams.getAll("event_q"), values,
+      "preserve all raw keys, including duplicates and empty values");
+    assert.equal(parsed.searchParams.has("offset"), false);
+    assert.deepEqual(init, {
+      method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { accept: "application/json" }, signal,
+    });
+  }
+});
+
 test("MIG-0716 U01a: canonical redirect and paging metadata survive schema validation without client completion", async () => {
   const redirect = { kind: "redirect", to: "/dashboard/edit/video_1" };
   assert.deepEqual(await createPersonalApi(async () => respond(200, redirect)).getSlottedEntry("slot_1"), { status: "ok", data: redirect });
