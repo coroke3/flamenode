@@ -1,4 +1,5 @@
 import type { EditAccess, EditCollabSubject, EditCollabSummary, EditNotice, EditSections } from "@flamenode/contracts";
+import { MAX_ATOMIC_VIDEO_EVENTS } from "@flamenode/domain/video/atomicLimits";
 import {
   canAttachInitialYoutubeToSlottedVideo,
   canUseEventPrivilegeFromAccessContext,
@@ -16,14 +17,11 @@ import {
 } from "@flamenode/domain/video";
 import { normalizeXId } from "@flamenode/domain/xid";
 import { resolveStaffPermissionKeys } from "../../manage/access.ts";
-import type { CollabRow, EditData, VideoRow } from "./data.ts";
+import type { CollabRow, EditData, VideoAccessRow } from "./data.ts";
 
 // CURRENT: app/(auth)/dashboard/edit/[id]/page.tsx and permissions/page.tsx (the permission part of the loaders),
 // src/lib/auth/ownership.ts (resolveVideoEditAccessContext, loadEffectiveOwnerEditableFieldSet, canEditVideo with an
 // accessContext), src/lib/video/collabPerms.ts. The decisions themselves are the domain package's pure functions.
-
-/** CURRENT MAX_ATOMIC_VIDEO_EVENTS (src/lib/video/atomicLimits.ts): the access snapshot keeps 4 events. */
-const MAX_ATOMIC_VIDEO_EVENTS = 4;
 
 export type PrivilegeMode = CanEditVideoPrivilegeMode;
 
@@ -32,14 +30,69 @@ export function normalizePrivilegeMode(raw: string | undefined): PrivilegeMode {
 }
 
 /** CURRENT page `currentEventIds`: video_events, then the primary event when it is not among them. */
-export function pageEventIds(video: VideoRow, videoEventIds: readonly string[]): string[] {
+export function pageEventIds(video: VideoAccessRow, videoEventIds: readonly string[]): string[] {
   const ids = [...videoEventIds];
   if (video.primary_event_id && !ids.includes(video.primary_event_id)) ids.push(video.primary_event_id);
   return ids;
 }
 
+/**
+ * A deterministic continuation guard, not an authorization token or an atomic D1 snapshot.
+ * It binds the authenticated/active-X identity, video version, resolved access flags, exact normal-mode fields,
+ * first-YouTube-attach exception and ordered loaded event IDs. It does not freeze mutable form-option data.
+ * Event titles are deliberately excluded: the form-options access projection does not load them.
+ */
+export async function editReadScopeOf(args: {
+  userId: string;
+  activeXId: string | null;
+  video: Pick<VideoAccessRow, "id" | "updated_at">;
+  access: EditAccess;
+  eventIds: readonly string[];
+  generalFields: ReadonlySet<GeneralEditableFieldKey> | undefined;
+  allowInitialYoutubeAttach: boolean;
+}): Promise<string> {
+  const { access } = args;
+  const payload = JSON.stringify({
+    version: 2,
+    generalFields: args.generalFields === undefined ? null : [...args.generalFields].sort(),
+    allowInitialYoutubeAttach: args.allowInitialYoutubeAttach,
+    userId: args.userId,
+    activeXId: args.activeXId,
+    video: [args.video.id, args.video.updated_at],
+    privilegeMode: access.privilegeMode,
+    ownership: [
+      access.ownership.isCreatorOwner,
+      access.ownership.isCollaboratorOwner,
+      access.ownership.isOwner,
+    ],
+    canOfferAdminMode: access.canOfferAdminMode,
+    canOfferEventMode: access.canOfferEventMode,
+    membershipHint: access.membershipHint,
+    sections: [
+      access.sections.identity,
+      access.sections.basics,
+      access.sections.youtube,
+      access.sections.credits,
+      access.sections.descriptions,
+      access.sections.members,
+      access.sections.memberChapters,
+      access.sections.primaryEvent,
+      access.sections.visibility,
+      access.sections.permissions,
+    ],
+    sectionEventSources: access.sectionEventSources
+      ? Object.entries(access.sectionEventSources).map(([section, source]) => [section, source.eventId])
+      : null,
+    eventId: access.eventId,
+    canEditAnySection: access.canEditAnySection,
+    eventIds: [...args.eventIds],
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** CURRENT loadEffectiveOwnerEditableFieldSet / loadGeneralEditableFieldSet over the rows the data statement read. */
-export function ownerEditableFields(video: VideoRow, data: EditData): Set<GeneralEditableFieldKey> {
+export function ownerEditableFields(video: VideoAccessRow, data: EditData): Set<GeneralEditableFieldKey> {
   const globalFields = (): Set<GeneralEditableFieldKey> => {
     const row = data.policySystem;
     if (!row) return new Set();
@@ -67,7 +120,7 @@ export function ownerEditableFields(video: VideoRow, data: EditData): Set<Genera
 /** CURRENT resolveVideoEditAccessContext (the page passes its own event list; permissions passes none). */
 export function buildAccessContext(args: {
   userId: string;
-  video: VideoRow;
+  video: VideoAccessRow;
   approvedXIds: readonly string[];
   data: EditData;
 }): VideoEditAccessContext {
@@ -141,7 +194,7 @@ export interface EditDecision {
 /** Everything the edit page decides from the access context before it renders (page.tsx lines 154-640). */
 export function decideEditPage(args: {
   userRole: string | null;
-  video: VideoRow;
+  video: VideoAccessRow;
   data: EditData;
   context: VideoEditAccessContext;
   requestedMode: PrivilegeMode;
