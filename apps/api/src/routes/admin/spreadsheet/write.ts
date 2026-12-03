@@ -3097,7 +3097,10 @@ function validateSpreadsheetMemberReleaseLookupRows(
     throw new Error(SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED);
   }
   const requested = new Set(releaseIds);
-  const seenReleaseTuples = new Set<string>();
+  const seenByVideo = new Map<string, {
+    primaryEventId: string | null;
+    eventIds: Set<string | null>;
+  }>();
   const eventIdsByVideo = new Map<string, Set<string>>();
   const linkedEventIds = new Set<string>();
   let overflow = false;
@@ -3106,22 +3109,33 @@ function validateSpreadsheetMemberReleaseLookupRows(
       if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
         throw new Error("invalid_snapshot");
       }
-      const row = candidate as Record<string, unknown>;
-      if (!Object.hasOwn(row, "value") || !Object.hasOwn(row, "videoId") ||
-          !Object.hasOwn(row, "eventId") || !Object.hasOwn(row, "primaryEventId")) {
-        throw new Error("invalid_snapshot");
-      }
-      const { value, videoId, eventId, primaryEventId } = row;
+      // Capture provider data once; a getter is not a row receipt.
+      const ownValue = (key: string): unknown => {
+        const field = Object.getOwnPropertyDescriptor(candidate, key);
+        if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_snapshot");
+        return field.value;
+      };
+      const value = ownValue("value");
+      const videoId = ownValue("videoId");
+      const eventId = ownValue("eventId");
+      const primaryEventId = ownValue("primaryEventId");
       if (value !== null || typeof videoId !== "string" || !requested.has(videoId) ||
           (eventId !== null && typeof eventId !== "string") ||
           (primaryEventId !== null && typeof primaryEventId !== "string")) {
         throw new Error("invalid_snapshot");
       }
-      // Do not let a malformed provider receipt collapse into the event Sets.
-      // Distinct rows may share primaryEventId, but an identical source tuple is invalid.
-      const releaseTuple = JSON.stringify([videoId, eventId, primaryEventId]);
-      if (seenReleaseTuples.has(releaseTuple)) throw new Error("invalid_snapshot");
-      seenReleaseTuples.add(releaseTuple);
+      // video_events has a non-null composite PK (video_id, event_id).
+      // A NULL LEFT JOIN placeholder is exclusive, and primaryEventId is
+      // invariant for every selected row of one video. Check raw values
+      // before trimming or collapsing them into rebuild target Sets.
+      const previous = seenByVideo.get(videoId);
+      if (previous && (previous.primaryEventId !== primaryEventId ||
+          previous.eventIds.has(eventId) || previous.eventIds.has(null) || eventId === null)) {
+        throw new Error("invalid_snapshot");
+      }
+      const entry = previous ?? { primaryEventId, eventIds: new Set<string | null>() };
+      entry.eventIds.add(eventId);
+      seenByVideo.set(videoId, entry);
       const eventIds = eventIdsByVideo.get(videoId) ?? new Set<string>();
       for (const linkedId of [eventId, primaryEventId]) {
         const normalized = (linkedId as string | null)?.trim();
@@ -3154,11 +3168,10 @@ export function validateSpreadsheetVideoEventsImportReleaseReceipt(
     throw new Error("invalid_snapshot");
   }
   const release = validateSpreadsheetMemberReleaseLookupRows(releaseIds, releaseRows);
-  const seenVideoIds = new Set(
-    releaseRows.map(row => (row as { videoId: string }).videoId),
-  );
-  if (seenVideoIds.size !== releaseIds.length ||
-      releaseIds.some(videoId => !seenVideoIds.has(videoId))) {
+  // Use the already validated captured IDs instead of rereading the
+  // untrusted row objects a second time.
+  if (release.eventIdsByVideo.size !== releaseIds.length ||
+      releaseIds.some(videoId => !release.eventIdsByVideo.has(videoId))) {
     throw new Error("invalid_snapshot");
   }
   return release.eventIdsByVideo;
@@ -4297,7 +4310,8 @@ export async function loadSpreadsheetVideoReleaseEvents(
         // The real join yields unique (video, event) rows and a single
         // primary event per video. Reject contradictory or duplicate data.
         if (previous && (previous.present !== 1 ||
-            previous.primaryEventId !== primaryEventId || previous.eventIds.has(eventId))) {
+            previous.primaryEventId !== primaryEventId || previous.eventIds.has(eventId) ||
+            previous.eventIds.has(null) || eventId === null)) {
           throw new Error("invalid_snapshot");
         }
         const entry = previous ?? { present, primaryEventId, eventIds: new Set<string | null>() };

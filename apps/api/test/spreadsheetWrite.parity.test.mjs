@@ -1626,15 +1626,20 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.ok(expected.has("av-pending-1"));
       assert.ok(!expected.has("new-video-absent"));
       const validReads = reads;
+      // Verify the intended fault fixture outside the loader's catch block.
+      assert.ok(expectedRows.some(row => row.videoId === "av-pending-1" && row.eventId === "a-open"));
+      assert.ok(expectedRows.some(row => row.videoId === "av-pending-1" && row.eventId === "a-ended"));
       const faults = [
         () => [],
         // Keep another row for this video: ID coverage alone cannot detect
         // the loss of one event link.
-        rows => {
-          assert.ok(rows.some(row => row.videoId === "av-pending-1" && row.eventId === "a-open"));
-          assert.ok(rows.some(row => row.videoId === "av-pending-1" && row.eventId === "a-ended"));
-          return rows.filter(row => !(row.videoId === "av-pending-1" && row.eventId === "a-open"));
-        },
+        rows => rows.filter(row => !(row.videoId === "av-pending-1" && row.eventId === "a-open")),
+        // Preserve selectedCount and video coverage; manufacture a NULL
+        // LEFT JOIN placeholder alongside a real event in both row orders.
+        rows => rows.map(row => row.videoId === "av-pending-1" && row.eventId === "a-open"
+          ? {...row,eventId:null} : row),
+        rows => rows.map(row => row.videoId === "av-pending-1" && row.eventId === "a-ended"
+          ? {...row,eventId:null} : row),
         rows => rows.map((row,i) => i === 0 ? {...row,selectedCount:row.selectedCount + 1} : row),
         ...[undefined, null, "3", -1, 1.5, 258, Infinity, true].map(selectedCount =>
           rows => rows.map(row => ({...row,selectedCount}))),
@@ -2675,6 +2680,33 @@ if (runUnderRootTsx(import.meta.url)) {
     const result = validateSpreadsheetVideoEventsImportReleaseReceipt(releaseIds, releaseRows);
     assert.deepEqual(result.get("video-1"), ["event-1", "primary-1", "event-2"]);
     assert.deepEqual(result.get("video-2"), []);
+    const release = (videoId,eventId,primaryEventId) => ({value:null,videoId,eventId,primaryEventId});
+    for (const rows of [
+      [release("video-1","a","p"),release("video-1","b","q"),releaseRows[2]],
+      [release("video-1","a","p"),release("video-1","a","q"),releaseRows[2]],
+      [release("video-1","a",null),release("video-1","b","p"),releaseRows[2]],
+      [release("video-1",null,"p"),release("video-1","a","p"),releaseRows[2]],
+      [release("video-1","a","p"),release("video-1",null,"p"),releaseRows[2]],
+    ]) {
+      assert.throws(() => validateSpreadsheetVideoEventsImportReleaseReceipt(releaseIds,rows),/invalid_snapshot/);
+    }
+    let getters = 0;
+    for (const field of ["value","videoId","eventId","primaryEventId"]) {
+      const row = Object.defineProperty({...releaseRows[0]},field,{
+        enumerable:true,get(){getters++;return releaseRows[0][field];},
+      });
+      assert.throws(() => validateSpreadsheetVideoEventsImportReleaseReceipt(
+        releaseIds,[row,...releaseRows.slice(1)]),/invalid_snapshot/);
+    }
+    assert.equal(getters,0);
+    // A single no-link row with a primary event still contributes that event.
+    assert.deepEqual([...validateSpreadsheetVideoEventsImportReleaseReceipt(
+      releaseIds,[release("video-1",null,"p"),release("video-2",null,"p")])],
+      [["video-1",["p"]],["video-2",["p"]]]);
+    // Raw equality is independent of trimming into normalized target IDs.
+    assert.deepEqual([...validateSpreadsheetVideoEventsImportReleaseReceipt(
+      releaseIds,[release("video-1"," a ","p"),release("video-1","a","p"),releaseRows[2]])],
+      [["video-1",["a","p"]],["video-2",[]]]);
     assert.throws(
       () => validateSpreadsheetVideoEventsImportReleaseReceipt(releaseIds, releaseRows.slice(0, 2)),
       /invalid_snapshot/,
@@ -2819,6 +2851,20 @@ if (runUnderRootTsx(import.meta.url)) {
         release("video-1", "event-b", "primary-shared")],
     });
     assert.deepEqual(sharedPrimary.eventIdsByVideo.get("video-1"), ["event-a", "primary-shared", "event-b"]);
+    for (const rows of [
+      [release("video-1","event-a","p"),release("video-1","event-b","q")],
+      [release("video-1","event-a","p"),release("video-1","event-a","q")],
+      [release("video-1",null,"p"),release("video-1","event-a","p")],
+      [release("video-1","event-a","p"),release("video-1",null,"p")],
+    ]) {
+      assert.throws(() => validateSpreadsheetMemberFkReleaseLookupReceipt(plan,{
+        success:true,results:[fk,...rows],
+      }),/invalid_snapshot/);
+      // Missing FK remains the first domain rejection.
+      assert.throws(() => validateSpreadsheetMemberFkReleaseLookupReceipt(plan,{
+        success:true,results:rows,
+      }),/foreign_key_violation/);
+    }
     const overflowRows = Array.from({ length: 257 }, (_, i) => release("video-1", "event-" + i));
     assert.throws(() => validateSpreadsheetMemberFkReleaseLookupReceipt(plan, {
       success: true, results: overflowRows,
