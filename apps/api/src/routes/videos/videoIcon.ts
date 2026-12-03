@@ -30,6 +30,19 @@ async function loadAllowedXMediaIcons(
     .bind(activeXId, activeXId)
     .first<{ x_icon: string | null; video_icons_json: string | null }>();
 
+  // This scalar SELECT always yields one row, and its JSON aggregate
+  // always yields an array (including [] for zero matching videos).
+  // Reject malformed receipts before admitting even the representative icon.
+  if (!row || (row.x_icon !== null && typeof row.x_icon !== "string") ||
+      typeof row.video_icons_json !== "string") {
+    throw new Error("invalid video icon candidate receipt");
+  }
+  const parsed: unknown = JSON.parse(row.video_icons_json);
+  if (!Array.isArray(parsed) || parsed.length > MAX_ICON_CANDIDATES * 2 ||
+      parsed.some(item => typeof item !== "string")) {
+    throw new Error("invalid video icon candidate receipt");
+  }
+
   const candidates: string[] = [];
   const seen = new Set<string>();
   const push = (url: unknown) => {
@@ -37,13 +50,8 @@ async function loadAllowedXMediaIcons(
     seen.add(url);
     candidates.push(url);
   };
-  push(row?.x_icon);
-  if (row?.video_icons_json) {
-    const parsed: unknown = JSON.parse(row.video_icons_json);
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) push(item);
-    }
-  }
+  push(row.x_icon);
+  for (const item of parsed) push(item);
   return { candidates, queryCount: 1 };
 }
 
@@ -81,6 +89,11 @@ export async function resolveHonoVideoCreatorIcon(args: {
       return { ok: false, status: 400, message: "アイコン URL が不正です。" };
     }
     if (iconUrl.startsWith("/api/media/")) {
+      // CURRENT getXIconCandidates short-circuits an empty creator X ID.
+      // Do not query or accept legacy empty-ID icon rows.
+      if (!args.activeXId) {
+        return { ok: false, status: 400, message: "選択できないアイコンです。" };
+      }
       let rawD1: D1Database | undefined;
       try {
         rawD1 = args.c.env?.DB;
