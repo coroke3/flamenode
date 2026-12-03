@@ -232,6 +232,25 @@ test("U04AR/U04AS/U04AT/U04AU: actual Auth.js adapter, Discord-link and Hono Act
       assert.equal(receipt.standaloneDenied, compactDenied, label);
     }
     console.log("MIG_0689_COSTGUARD_NUL_WORKERD", JSON.stringify(body.costGuardNul));
+    const bomLabels = ["canonical positive","canonical negative","canonical economy pending","canonical normal rejected","BOM normal approved","BOM economy rejected","BOM maintenance","double BOM","BOM NUL tail","short raw NUL","BOM suffix","BOM space","null","empty"];
+    assert.deepEqual(body.admissionBom.map(row=>row.label),bomLabels);
+    for (const row of body.admissionBom) {
+      assert.ok(["full","strip-bom","prefix","strip-bom-prefix","null"].includes(row.modeDecoder),row.label);
+      assert.ok(["full","strip-bom","prefix","strip-bom-prefix","null"].includes(row.statusDecoder),row.label);
+      assert.equal(row.compactModeDenied,["canonical positive","canonical economy pending","canonical normal rejected"].includes(row.label)?null:"maintenance_mode",row.label);
+      assert.equal(row.modeParity,row.oldModeDenied===row.compactModeDenied,row.label);
+      assert.deepEqual(row.approval.map(v=>[v.requireApprovedActiveXId,v.joined]),[[false,false],[false,true],[true,false],[true,true]],row.label);
+      for (const v of row.approval) {
+        assert.equal(v.prepares,1,row.label);
+        assert.equal(v.actual,v.expected,row.label);
+        if (row.label === "canonical positive") assert.equal(v.actual,null,row.label);
+        if (["canonical negative","canonical normal rejected"].includes(row.label)) assert.equal(v.actual,"active_x_rejected",row.label);
+        if (row.label === "canonical economy pending") assert.equal(v.actual,v.requireApprovedActiveXId?"active_x_not_approved":null,row.label);
+        if (row.label === "null") assert.equal(v.actual,"active_x_required",row.label);
+      }
+    }
+    console.log("MIG_0689_ADMISSION_BOM_WORKERD",JSON.stringify(body.admissionBom));
+
     const expiryLabels = ["null","expired integer","future integer","empty BLOB","zero byte","one byte","255 byte",
       "ASCII decimal","ASCII exponent","ASCII Infinity","ASCII future","ASCII radix","malformed bytes","large numeric bytes","large zero BLOB",
       "NUL future prefix","NUL expired prefix","NUL Infinity prefix","NUL empty prefix","NUL trailing future",

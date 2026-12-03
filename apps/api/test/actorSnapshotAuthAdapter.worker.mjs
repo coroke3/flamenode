@@ -5,7 +5,7 @@ import * as schema from "@flamenode/db/schema";
 import { buildUnmountedAuthConfig, linkDiscordAccountAtomically } from "../src/auth/authjs.ts";
 import { Hono } from "hono";
 import { createXidRoutes } from "../src/routes/xid/index.ts";
-import { evaluateCostGuardCore } from "@flamenode/domain/admin";
+import { evaluateActiveXWriteAccess, evaluateCostGuardCore } from "@flamenode/domain/admin";
 import { evaluateCostGuardSnapshot, loadCostGuardSettingsRow } from "../src/middleware/costGuard.ts";
 import { loadTosState } from "../src/middleware/writeOrigin.ts";
 const u04arLinkAudit = sqliteTable("u04ar_link_audit", {
@@ -499,6 +499,98 @@ async function probeCostGuardNul(db) {
 
 // Verify the actual production joined and standalone receipt projections
 // against the legacy raw SELECT on disposable local Workerd/D1.
+// Measure the actual local D1 decoder independently of the SQL projection.
+// These fixtures are synthetic, not production observations. Do not use an
+// alternate decoder model to widen the conservative CostGuard policy.
+async function probeAdmissionBom(db) {
+  const uid = "u04ar-bom-user", xid = "u04ar_bom_x";
+  const feature = "admin_announcement_broadcast", now = 1760000000;
+  const fixtures = [
+    ["canonical positive", "normal", "approved"],
+    ["canonical negative", "maintenance", "rejected"],
+    ["canonical economy pending", "economy", "pending"],
+    ["canonical normal rejected", "normal", "rejected"],
+    ["BOM normal approved", "\uFEFFnormal", "\uFEFFapproved"],
+    ["BOM economy rejected", "\uFEFFeconomy", "\uFEFFrejected"],
+    ["BOM maintenance", "\uFEFFmaintenance", "\uFEFFpending"],
+    ["double BOM", "\uFEFF\uFEFFnormal", "\uFEFF\uFEFFrejected"],
+    ["BOM NUL tail", "\uFEFFnormal\u0000suffix", "\uFEFFrejected\u0000suffix"],
+    ["short raw NUL", "normal\u0000suffix", "approved\u0000suffix"],
+    ["BOM suffix", "normal\uFEFF", "rejected\uFEFF"],
+    ["BOM space", "\uFEFFnormal ", "\uFEFFrejected "],
+    ["null", null, null],
+    ["empty", "", ""],
+  ];
+  const hex = s => Array.from(new TextEncoder().encode(s ?? ""), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  const literal = s => s === null ? "NULL" : "CAST(X'" + hex(s) + "' AS TEXT)";
+  const decodeShape = (raw, decoded) => {
+    if (raw === null) return decoded === null ? "null" : "unexpected";
+    if (decoded === raw) return "full";
+    if (raw.startsWith("\uFEFF") && decoded === raw.slice(1)) return "strip-bom";
+    const prefix = raw.split("\u0000", 1)[0];
+    if (raw.includes("\u0000") && decoded === prefix) return "prefix";
+    if (raw.startsWith("\uFEFF") && raw.includes("\u0000") && decoded === prefix.slice(1)) return "strip-bom-prefix";
+    return "unexpected";
+  };
+  const denied = (mode, disabled, expiry, exception) => {
+    const d = evaluateCostGuardCore({ feature, now, operationMode: mode, disabledFeaturesJson: disabled, exceptionUntil: expiry, exceptionFeaturesJson: exception });
+    return d.blocked ? (d.reason === "mode" ? "maintenance_mode" : "cost_guard_blocked") : null;
+  };
+  const rows = [];
+  try {
+    await run(db, 'INSERT INTO "user" (id,name,active_x_user_id,is_tos_accepted) VALUES (?,?,?,1)', [uid, "BOM fixture", xid]);
+    await run(db, "INSERT INTO x_users(id,x_name,approval_status) VALUES (?,?,'pending')", [xid, "BOM fixture"]);
+    await run(db, "INSERT INTO x_user_account_links(x_user_id,auth_user_id) VALUES (?,?)", [xid, uid]);
+    for (const [label, mode, status] of fixtures) {
+      await run(db, "UPDATE system_settings SET operation_mode=" + literal(mode) + ",disabled_features_json=NULL,cost_guard_exception_until=NULL,cost_guard_exception_features_json=NULL WHERE id='default'");
+      await run(db, "UPDATE x_users SET approval_status=" + literal(status) + " WHERE id=?", [xid]);
+      const legacy = await db.prepare("SELECT s.operation_mode,x.approval_status,hex(CAST(s.operation_mode AS BLOB)) AS mode_hex,hex(CAST(x.approval_status AS BLOB)) AS status_hex FROM system_settings s CROSS JOIN x_users x WHERE s.id='default' AND x.id=?").bind(xid).first();
+      if (!legacy || legacy.mode_hex !== hex(mode) || legacy.status_hex !== hex(status)) throw new Error("ADMISSION_BOM_RAW:" + label);
+      const modeDecoder = decodeShape(mode, legacy.operation_mode), statusDecoder = decodeShape(status, legacy.approval_status);
+      if (modeDecoder === "unexpected" || statusDecoder === "unexpected") throw new Error("ADMISSION_BOM_DECODER:" + label);
+      const approved = await db.prepare("SELECT 1 AS ok FROM x_user_account_links l JOIN x_users x ON x.id=l.x_user_id WHERE l.auth_user_id=? AND x.approval_status='approved'").bind(uid).first();
+      const standalone = await loadCostGuardSettingsRow(db);
+      if (!standalone) throw new Error("ADMISSION_BOM_SETTINGS:" + label);
+      const oldModeDenied = denied(legacy.operation_mode, null, null, null);
+      const compactModeDenied = evaluateCostGuardSnapshot({row:standalone},feature,now).denied;
+      // Existing strict CostGuard behavior is deliberately unchanged. A
+      // different legacy decoded decision is reported, not deemed parity.
+      const expectedStrict = mode === "normal" || mode === "economy" ? null : "maintenance_mode";
+      if (compactModeDenied !== expectedStrict) throw new Error("ADMISSION_BOM_MODE_POLICY:" + label);
+      const approval = [];
+      for (const requireApprovedActiveXId of [false,true]) {
+        const options = {requireActiveXId:true,requireApprovedActiveXId};
+        const ids = requireApprovedActiveXId && approved ? [xid] : [];
+        const expected = evaluateActiveXWriteAccess({...options,activeXId:xid,approvalStatus:legacy.approval_status,approvedXIds:ids});
+        for (const joined of [false,true]) {
+          let prepares = 0;
+          const countedDb = { prepare(sql) { prepares++; return db.prepare(sql); } };
+          const state = await loadTosState(countedDb,uid,options,joined,true);
+          if (prepares !== 1) throw new Error("ADMISSION_BOM_READ_BUDGET:" + label);
+          if (!state?.active_x || state.active_x.activeXId !== xid ||
+              JSON.stringify(state.active_x.approvedXIds) !== JSON.stringify(ids) ||
+              (state.active_x.approvalStatus !== null && new TextEncoder().encode(state.active_x.approvalStatus).length > 12)) throw new Error("ADMISSION_BOM_ACTIVE_RECEIPT:" + label);
+          const actual = evaluateActiveXWriteAccess({...options,...state.active_x});
+          if (actual !== expected) throw new Error("ADMISSION_BOM_APPROVAL_PARITY:" + label);
+          if (joined && (!state.cost_guard_settings || JSON.stringify({...standalone}) !== JSON.stringify({...state.cost_guard_settings}))) {
+            // Compare keys and values, not object insertion order.
+            const v = state.cost_guard_settings;
+            if (!v || Object.keys(v).length !== Object.keys(standalone).length || Object.keys(standalone).some(k => v[k] !== standalone[k])) throw new Error("ADMISSION_BOM_JOINED_SETTINGS:" + label);
+          }
+          approval.push({requireApprovedActiveXId,joined,expected,actual,prepares});
+        }
+      }
+      rows.push({label,modeDecoder,statusDecoder,oldModeDenied,compactModeDenied,modeParity:oldModeDenied===compactModeDenied,approval});
+    }
+  } finally {
+    await run(db,"UPDATE system_settings SET operation_mode='normal',disabled_features_json=NULL,cost_guard_exception_until=NULL,cost_guard_exception_features_json=NULL WHERE id='default'");
+    await run(db,"DELETE FROM x_user_account_links WHERE auth_user_id=? AND x_user_id=?",[uid,xid]);
+    await run(db,'DELETE FROM "user" WHERE id=?',[uid]);
+    await run(db,"DELETE FROM x_users WHERE id=?",[xid]);
+  }
+  return rows;
+}
+
 async function probeCostGuardExpiryBlob(db) {
   const feature = "admin_announcement_broadcast";
   const now = 1760000000;
@@ -692,6 +784,7 @@ async function probe(db) {
   const activeX = await probeActiveX(db);
   const costGuardNul = await probeCostGuardNul(db);
   const costGuardExpiryBlob = await probeCostGuardExpiryBlob(db);
+  const admissionBom = await probeAdmissionBom(db);
   return {
     actualAuthJsAdapterFactory: true,
     adapterVersion: "1.11.3",
@@ -717,6 +810,7 @@ async function probe(db) {
     activeX,
     costGuardNul,
     costGuardExpiryBlob,
+    admissionBom,
     productionRowsScanned: 0,
   };
 }
