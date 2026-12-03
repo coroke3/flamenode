@@ -89,6 +89,27 @@ function sameAnswer(previous: CustomAnswer, next: CustomAnswer): boolean {
 
 type EditOption = OptionsPage["eventOptions"][number];
 
+// The form-options producer uses the same bounded general-question SQL
+// projection as Entry. Keep this check local to MIG-0717 until the separate
+// MIG-0716 owner branch is reconciled; neither grants write authorization.
+// Legacy keys and clipped trailing whitespace are preserved, not repaired.
+function validEditQuestionOption(option: EditOption): boolean {
+  if (option.custom_questions.length > 18) return false;
+  const ids = new Set<string>(), keys = new Set<string>();
+  for (const question of option.custom_questions) {
+    const key = question.question_key;
+    if (question.event_id !== option.id || !question.is_active ||
+        key === "stage_permission" || key.startsWith("stage_permission_") ||
+        ids.has(question.id) || keys.has(key)) return false;
+    if (question.options.length > 50 ||
+        question.options.some(choice => !choice || choice.length > 200) ||
+        new Set(question.options).size !== question.options.length) return false;
+    ids.add(question.id);
+    keys.add(key);
+  }
+  return true;
+}
+
 // The edit read allows up to 100 stored links plus a missing primary ID;
 // the options producer refuses overflow beyond 100 existing attachments.
 // Missing legacy title rows remain valid linked IDs, not invented options.
@@ -110,7 +131,7 @@ function validAttachmentOptions(
   const seen = new Set<string>();
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i]!;
-    if (!event.id || seen.has(event.id)) return false;
+    if (!event.id || seen.has(event.id) || !validEditQuestionOption(event)) return false;
     seen.add(event.id);
     // The readScope deliberately excludes mutable event titles. Compare the
     // observed title receipts rather than accepting a mixed edit snapshot.

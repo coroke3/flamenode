@@ -1185,3 +1185,106 @@ test("MIG-0717 U01b: observed attached-title drift suppresses private shell and 
   assert.equal(container.querySelector("form"),null);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
 });
+
+
+test("MIG-0717 U01b: every option page contains only bounded active general questions of that event", async()=>{
+  const question=(id="q",event_id="a",over={})=>({
+    id,event_id,question_key:"answer",label:"質問",description:null,type:"select",required:true,
+    options:["選択肢"],placeholder:null,max_length:null,sort_order:0,is_active:true,visibility:"private",...over,
+  });
+  const a=eventOption("a"), b=eventOption("b");
+  const variants=[
+    [[],true],
+    [[question()],true],
+    [[question("q","a",{options:[]})],true],
+    [[question("q","a",{options:["a ","x".repeat(200)]})],true],
+    [[question("q","a",{question_key:"stage_permissionX"})],true],
+    [[question("q","a",{options:Array.from({length:50},(_,i)=>"choice"+i)})],true],
+    [Array.from({length:18},(_,i)=>question("q"+i,"a",{question_key:"key"+i})),true],
+    [[question("q","foreign")],false],
+    [[question("q","a",{is_active:false})],false],
+    [[question("q","a",{question_key:"stage_permission"})],false],
+    [[question("q","a",{question_key:"stage_permission_legacy"})],false],
+    [[question(),question("q","a",{question_key:"second"})],false],
+    [[question(),question("second")],false],
+    [Array.from({length:19},(_,i)=>question("q"+i,"a",{question_key:"key"+i})),false],
+    [[question("q","a",{options:[""]})],false],
+    [[question("q","a",{options:["duplicate","duplicate"]})],false],
+    [[question("q","a",{options:["x".repeat(201)]})],false],
+    [[question("q","a",{options:Array.from({length:51},(_,i)=>"choice"+i)})],false],
+  ];
+  for(const [custom_questions,accepted] of variants){
+    const candidate={...a,custom_questions};
+    const other={...b,custom_questions:[question("b-q","b")]};
+    for(const placement of ["terminal","first","continuation"]){
+      const attached=placement==="continuation"?NO_ATTACHMENTS:{eventIds:["a"],events:[{id:a.id,title:a.title}]};
+      const pages=placement==="terminal"
+        ? [options({eventOptions:[candidate,other]})]
+        : placement==="first"
+          ? [options({eventOptions:[candidate,other],truncated:true,nextOffset:1}),options()]
+          : [options({eventOptions:[other],truncated:true,nextOffset:1}),options({eventOptions:[candidate]})];
+      let calls=0;
+      const api=createVideoEditApi(async(_path,init)=>{
+        assert.equal(init.method,"GET");
+        return json(pages[calls++]);
+      });
+      const result=await api.getFormOptions("video-1","normal",READ_SCOPE,new AbortController().signal,attached);
+      assert.equal(calls,placement==="terminal"||(!accepted&&placement==="first")?1:2);
+      if(!accepted) assert.deepEqual(result,{status:"unavailable"});
+      else {
+        assert.equal(result.status,"ok");
+        assert.deepEqual(result.data.eventOptions,pages.flatMap(p=>p.eventOptions));
+        assert.equal(result.data.truncated,false);
+        assert.equal(result.data.nextOffset,null);
+      }
+    }
+    // Complete injected options use the same predicate at the joined seam.
+    assert.equal(validJoinedEditOptions({eventIds:["a"],events:[{id:a.id,title:a.title}]},[candidate,other]),accepted);
+  }
+});
+
+test("MIG-0717 U02c: joined read and future VideoForm projection refuse invalid question inventories", async()=>{
+  const a=eventOption("a"), page=editPage({eventIds:["a"],events:[{id:a.id,title:a.title}]});
+  const q={id:"q",event_id:"a",question_key:"answer",label:"質問",description:null,type:"text",required:false,
+    options:[],placeholder:null,max_length:null,sort_order:0,is_active:true,visibility:"private"};
+  for(const [questions,ok] of [
+    [[q],true],[[],true],[[{...q,event_id:"foreign"}],false],[[{...q,is_active:false}],false],
+    [[{...q,question_key:"stage_permission_1"}],false],[[q,{...q,id:"q2"}],false],
+    [[{...q,options:["","x"]}],false],[[{...q,options:["x","x"]}],false],
+  ]){
+    const complete=options({eventOptions:[{...a,custom_questions:questions}]});
+    const api={getPage:async()=>({status:"ok",data:page}),getFormOptions:async()=>({status:"ok",data:complete})};
+    const read=await readEditSnapshot({api,videoId:"video-1",mode:"normal",signal:new AbortController().signal});
+    assert.equal(read.status,ok?"ok":"unavailable");
+    const input=buildEditFormInput({kind:"editable",page,options:complete},"https://public.example.invalid");
+    assert.equal(input!==null,ok);
+    if(ok)assert.deepEqual(input.eventOptions[0].custom_questions,questions);
+  }
+});
+
+test("MIG-0717 U01b: a foreign question suppresses the edit shell and a coherent fresh read recovers",async(t)=>{
+  const a=eventOption("a"), page=editPage({eventIds:["a"],events:[{id:a.id,title:a.title}],permissionSummary:permissionSummary()});
+  const q={id:"q",event_id:"a",question_key:"answer",label:"PRIVATE_QUESTION",description:null,type:"text",required:true,
+    options:[],placeholder:null,max_length:null,sort_order:0,is_active:true,visibility:"private"};
+  const calls=[];
+  const make=valid=>createVideoEditApi(async(path)=>{
+    calls.push(path);
+    if(!isOptions(path))return json(page);
+    if(offsetOf(path)===0)return json(options({
+      eventOptions:[{...a,custom_questions:[{...q,event_id:valid?"a":"foreign"}]}],truncated:true,nextOffset:1,
+    }));
+    return json(options());
+  });
+  const {container,render}=await mountEdit(t,make(false));
+  assert.match(container.textContent,/画面の表示中に問題が発生しました/);
+  assert.doesNotMatch(container.textContent,/既存作品|PRIVATE_QUESTION/);
+  assert.equal(container.querySelector("header,form,#video-collab-perms"),null);
+  assert.equal(overview(container),null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0]);
+  calls.length=0;
+  await render({api:make(true)});
+  assert.equal(container.querySelector("h1").textContent,"既存作品");
+  assert.ok(container.querySelector("#video-collab-perms"));
+  assert.equal(container.querySelector("form"),null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
+});
