@@ -82,4 +82,27 @@ if (runTestWithTsx(import.meta.url)) {
       console.error = original;
     }
   });
+
+  test("Hono Auth.js safe logger emits only fixed allowlisted labels", async (t) => {
+    const { d1 } = createHarness(t);
+    const logger = loggerFor(d1);
+    
+    // A syntactically valid type/name is not evidence that it is a safe label.
+    const fixtures = [
+      [Object.assign(new Error("private"), { type: "SyntheticCanary123" }), "AUTH_ERROR"],
+      [Object.assign(new Error("private"), { name: "SyntheticCanary456" }), "AUTH_ERROR"],
+      [Object.assign(new Error("private"), { type: "UnknownFutureAuthCode", name: "AdapterError" }), "AUTH_ERROR"],
+      [Object.assign(new Error("private"), { name: "SessionTokenError" }), "SessionTokenError"],
+      [Object.assign(new Error("private"), { type: "AdapterError" }), "AdapterError"],
+      [Object.assign(new Error("private"), { type: { toString() { throw new Error("private"); } } }), "Error"],
+    ];
+    
+    const original = console.error;
+    const calls = [];
+    console.error = (...args) => calls.push(args);
+    try {
+      for (const [error] of fixtures) assert.doesNotThrow(() => logger.error(error));
+      assert.deepEqual(calls, fixtures.map(([, label]) => ["[auth][error] " + label]));
+    } finally { console.error = original; }
+  });
 }
