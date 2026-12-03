@@ -90,6 +90,8 @@ function urlWithRepeatedQuery(
 
 // CURRENT limits only unslotted search results, not slotted candidates.
 const MAX_CURRENT_UNSLOTTED_OPTIONS = 120;
+// Both Hono entry producers use ENTRY_PAGE_ROWS = 100 before byte cuts.
+const ENTRY_PAGE_ROWS = 100;
 const MAX_ENTRY_OFFSET = 900;
 const MAX_SLOTTED_CONTINUATION_PAGES = MAX_ENTRY_OFFSET;
 const MAX_UNSLOTTED_CONTINUATION_PAGES = MAX_CURRENT_UNSLOTTED_OPTIONS;
@@ -208,8 +210,12 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
           !appendUniqueOptions([], seen, options) || !seen.has(initial.event.id)) {
         return { status: "unavailable" };
       }
-      if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
+      // The fixed event is included once in page zero, possibly prepended.
+      // Only nonfixed options count against the accepting-row page bound.
       const acceptingCount = options.length - 1;
+      if (acceptingCount > ENTRY_PAGE_ROWS ||
+          (!initial.truncated && acceptingCount === ENTRY_PAGE_ROWS)) return { status: "unavailable" };
+      if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
       if (initial.nextOffset === null || initial.nextOffset !== acceptingCount || acceptingCount <= 0 ||
           initial.nextOffset > MAX_ENTRY_OFFSET) return { status: "unavailable" };
       const initialContext = entryFormContextKey(initial);
@@ -242,6 +248,12 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
             JSON.stringify(page.event) !== JSON.stringify(initial.event)) {
           return { status: "unavailable" };
         }
+        // A full nonterminal accepting page is always reported truncated by Hono.
+        // At offset 900 the actual terminal probe may certify exactly 100 rows.
+        if (page.eventOptions.length > ENTRY_PAGE_ROWS ||
+            (!page.truncated && currentOffset < MAX_ENTRY_OFFSET && page.eventOptions.length === ENTRY_PAGE_ROWS)) {
+          return { status: "unavailable" };
+        }
         if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };
         if (page.truncated && page.nextOffset !== null &&
             (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset > MAX_ENTRY_OFFSET)) {
@@ -271,7 +283,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
       if (!appendUniqueOptions([], seen, options)) return { status: "unavailable" };
-      if (options.length > MAX_CURRENT_UNSLOTTED_OPTIONS) return { status: "unavailable" };
+      if (options.length > ENTRY_PAGE_ROWS) return { status: "unavailable" };
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
       if (initial.nextOffset === null || initial.nextOffset !== options.length || options.length === 0 ||
           initial.nextOffset >= MAX_CURRENT_UNSLOTTED_OPTIONS) return { status: "unavailable" };
@@ -302,6 +314,10 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         const page: UnslottedEntryResponse = pageResult.data;
         if (page.optionsSnapshotAt !== initial.optionsSnapshotAt || page.readScope !== initial.readScope ||
             entryFormContextKey(page) !== initialContext || page.eventQuery !== initial.eventQuery) {
+          return { status: "unavailable" };
+        }
+        // The scoped producer's LIMIT is reduced to the remaining CURRENT prefix.
+        if (page.eventOptions.length > Math.min(ENTRY_PAGE_ROWS, MAX_CURRENT_UNSLOTTED_OPTIONS - currentOffset)) {
           return { status: "unavailable" };
         }
         if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };

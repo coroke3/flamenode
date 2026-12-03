@@ -584,3 +584,62 @@ test("MIG-0716 U01b: empty event identities never reach a complete or paged entr
     }
   }
 });
+
+test("MIG-0716 U01b: each Entry page respects its producer row bound before form admission", async () => {
+  for (const [method, fixture, query, slotted] of [
+    ["getSlottedEntry", slottedRead, "slot_1", true],
+    ["getUnslottedEntry", unslottedRead, "合成 %_", false],
+  ]) {
+    const rows = (start, count) => Array.from({ length: count }, (_, i) => ({
+      id: "event-" + (start + i), title: "event-" + (start + i), parts_json: null,
+      youtube_description_template: null, required_video_fields_json: null, custom_questions: [],
+      ...(slotted ? { video_form_settings_json: null } : { status_label: "受付中" }),
+    }));
+    const first = (count, truncated = false) => ({
+      ...fixture(), eventOptions: [...fixture().eventOptions, ...rows(0, count)],
+      truncated, nextOffset: truncated ? count : null,
+    });
+    const later = (start, count, truncated = false) => ({
+      ...fixture(), eventOptions: rows(start, count), truncated,
+      nextOffset: truncated ? start + count : null,
+    });
+    const cases = [
+      [[first(99)], true, 1],
+      [[first(100)], !slotted, 1],
+      [[first(101)], false, 1],
+      [[first(101, true), later(101, 1)], false, 1],
+      [[first(100, true), later(100, 19)], true, 2],
+      [[first(100, true), later(100, 20)], true, 2],
+      [[first(100, true), later(100, 21)], slotted, 2],
+      [[first(1, true), later(1, 100)], !slotted, 2],
+      [[first(1, true), later(1, 101)], false, 2],
+      [[first(1, true), later(1, 101, true), later(102, 1)], false, 2],
+      [[first(1, true), later(1, 99, true), later(100, 20)], true, 3],
+    ];
+    if (slotted) {
+      const prefix = [first(100, true), ...Array.from({ length: 8 }, (_, i) => later((i + 1) * 100, 100, true))];
+      cases.push(
+        [[...prefix, later(900, 100)], true, 10],
+        [[...prefix, later(900, 101)], false, 10],
+        [[...prefix, { ...later(900, 100), truncated: true }], false, 10],
+        [[first(99, true), later(99, 100)], false, 2],
+      );
+    }
+    for (const [pages, accepted, expectedCalls] of cases) {
+      const offsets = [];
+      const result = await createPersonalApi(async target => {
+        offsets.push(Number(new URL(target, "https://flamenode.test").searchParams.get("offset") ?? 0));
+        return respond(200, pages[offsets.length - 1]);
+      })[method](query);
+      assert.equal(offsets.length, expectedCalls, "do not fetch after an invalid page");
+      assert.deepEqual(offsets, [0, ...pages.slice(0, expectedCalls - 1).map(page => page.nextOffset)]);
+      if (!accepted) assert.deepEqual(result, { status: "unavailable" });
+      else {
+        assert.equal(result.status, "ok");
+        assert.deepEqual(result.data.eventOptions, pages.flatMap(page => page.eventOptions));
+        assert.equal(result.data.truncated, false);
+        assert.equal(result.data.nextOffset, null);
+      }
+    }
+  }
+});
