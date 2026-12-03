@@ -644,8 +644,31 @@ export function checkResidualInventory({root,markdown,sources}={}) {
   // that a previously deployed flamenode-web service has been retired.
   const legacyNames=new Set(["flamenode-web",
     code.find(r=>r.config==="wrangler.toml"&&r.kind==="worker.name").value]);
-  const legacyServiceDependencies=code.filter(r=>r.config!=="wrangler.toml"&&
-    r.kind==="service.binding"&&legacyNames.has(r.value));
+  const nonRootServices=code.filter(r=>r.config!=="wrangler.toml"&&
+    r.kind==="service.binding");
+  const legacyServiceDependencies=nonRootServices.filter(r=>legacyNames.has(r.value));
+  // A binding to another retained Worker can still require CURRENT through
+  // that Worker's own service bindings. Traverse the reverse source graph
+  // from the historical/current root identities. Visited Worker names make
+  // cycles terminate, without treating an unrelated cycle as a dependency.
+  const workerNameByConfig=new Map(code.filter(r=>r.kind==="worker.name")
+    .map(r=>[r.config,r.value]));
+  const serviceCallersByTarget=new Map();
+  for(const row of nonRootServices) {
+    if(!serviceCallersByTarget.has(row.value)) serviceCallersByTarget.set(row.value,[]);
+    serviceCallersByTarget.get(row.value).push(workerNameByConfig.get(row.config));
+  }
+  const reachesLegacyService=new Set(legacyNames);
+  const pendingServices=[...legacyNames];
+  for(let i=0;i<pendingServices.length;i++) {
+    for(const caller of serviceCallersByTarget.get(pendingServices[i])??[]) {
+      if(reachesLegacyService.has(caller)) continue;
+      reachesLegacyService.add(caller);
+      pendingServices.push(caller);
+    }
+  }
+  const indirectLegacyServiceDependencies=nonRootServices.filter(r=>
+    !legacyNames.has(r.value)&&reachesLegacyService.has(r.value));
   // The legacy static rebuild pair must remain a retirement dependency
   // even if a ledger cell says retired or DONE. Inspect all tracked producers
   // and consumers, including a consumer whose DLQ is the historical resource.
@@ -679,7 +702,8 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     ((r.kind==="queue.producer" && reachesLegacy.has(r.value)) ||
       (r.kind==="queue.consumer" && reachesLegacy.has(r.setting))));
   const legacyDependencySignatures=new Set([
-    ...legacyServiceDependencies,...legacyQueueDependencies,...indirectLegacyQueueDependencies
+    ...legacyServiceDependencies,...indirectLegacyServiceDependencies,
+    ...legacyQueueDependencies,...indirectLegacyQueueDependencies
   ].map(signature));
   return {
     missing:code.filter(r=>!documentation.has(signature(r))),
@@ -687,6 +711,7 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     unknown:docs.filter(r=>r.owner.includes("未定")||r.retirement.includes("未定")||
       legacyDependencySignatures.has(signature(r))),
     legacyServiceDependencies,
+    indirectLegacyServiceDependencies,
     legacyQueueDependencies,
     indirectLegacyQueueDependencies,
     declaredCount:code.length,documentedCount:docs.length
@@ -701,6 +726,9 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
     if(r.legacyServiceDependencies.length)
       console.warn("WARN: "+r.legacyServiceDependencies.length+
         " direct service references to legacy web Worker (source only; MIG-0901 retirement NOT_VERIFIED)");
+    if(r.indirectLegacyServiceDependencies.length)
+      console.warn("WARN: "+r.indirectLegacyServiceDependencies.length+
+        " indirect service references to legacy web Worker (source only; MIG-0901 retirement NOT_VERIFIED)");
     if(r.legacyQueueDependencies.length)
       console.warn("WARN: "+r.legacyQueueDependencies.length+
         " direct legacy static-rebuild Queue references (source only; MIG-0907 retirement NOT_VERIFIED)");

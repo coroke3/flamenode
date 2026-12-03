@@ -1537,3 +1537,72 @@ test("T92: indirect DLQ paths keep upstream producers and consumers unresolved b
   assert.equal(baseline.legacyQueueDependencies.length,4);
   assert.equal(baseline.unknown.length,31);
 });
+
+test("T93: indirect tracked Service Binding paths retain legacy retirement dependencies",()=>{
+  const rootName="flamenode-web",gatewayName="flamenode-public-gateway";
+  const apiName="flamenode-hono-api",fastName="flamenode-fast-jobs";
+  const syncName="flamenode-sync-jobs",contentName="flamenode-content-jobs";
+  const sourcesByPath={[sitePath]:site,[apiPath]:api,[fastPath]:fast,
+    [contentPath]:content,[syncPath]:sync};
+  const key=r=>[r.config,r.setting,r.value].join("|");
+  const keys=rows=>rows.map(key).sort();
+  const baseline=checkResidualInventory();
+  const baselineDirect=keys(baseline.legacyServiceDependencies);
+  assert.equal(baselineDirect.length,1);
+  assert.deepEqual(baseline.indirectLegacyServiceDependencies,[]);
+  const scenarios=[
+    [[[apiPath,"TO_GATEWAY",gatewayName]],[],[0]],
+    [[[apiPath,"TO_GATEWAY",gatewayName],[fastPath,"TO_API",apiName],
+      [syncPath,"TO_FAST",fastName],[contentPath,"TO_EXTERNAL","external-service"]],[],[0,1,2]],
+    [[[apiPath,"TO_FAST",fastName],[fastPath,"TO_API",apiName]],[],[]],
+    [[[apiPath,"TO_FAST",fastName],[fastPath,"TO_API",apiName],
+      [fastPath,"TO_GATEWAY",gatewayName],[syncPath,"TO_FAST",fastName]],[],[0,1,2,3]],
+    [[[apiPath,"TO_ROOT",rootName],[fastPath,"TO_API",apiName],
+      [contentPath,"TO_EXTERNAL",rootName+"-replacement"]],[0],[1]],
+    [[[apiPath,"TO_GATEWAY",gatewayName],[apiPath,"TO_EXTERNAL","external-service"],
+      [syncPath,"TO_API",apiName],[contentPath,"TO_SYNC",syncName]],[],[0,2,3]],
+    [[[contentPath,"TO_CONTENT",contentName],[contentPath,"TO_GATEWAY",gatewayName]],[],[0,1]]
+  ];
+  for(const [edges,direct,indirect] of scenarios) {
+    const sources={},rows=[];
+    for(const [path,binding,target] of edges) {
+      sources[path]=(sources[path]??sourcesByPath[path])+
+        '\n[[services]]\nbinding = "'+binding+'"\nservice = "'+target+'"\n';
+      rows.push("| "+path+" | service.binding | "+binding+" | "+target+" | target | retired |");
+    }
+    // Even a matching inventory explicitly claiming retirement cannot
+    // waive a direct or transitive source dependency.
+    const marker="**Counts (tracked source only):**";
+    const markdown=docs.replace(marker,rows.join("\n")+"\n\n"+marker);
+    const result=checkResidualInventory({sources,markdown});
+    const edgeKey=i=>edges[i].join("|");
+    assert.deepEqual(result.missing,[]);
+    assert.deepEqual(result.stale,[]);
+    assert.deepEqual(keys(result.legacyServiceDependencies),
+      [...baselineDirect,...direct.map(edgeKey)].sort());
+    assert.deepEqual(keys(result.indirectLegacyServiceDependencies),indirect.map(edgeKey).sort());
+    const newUnknown=result.unknown.filter(r=>r.kind==="service.binding"&&
+      edges.some(e=>e.join("|")===key(r)));
+    assert.deepEqual(keys(newUnknown),[...direct,...indirect].map(edgeKey).sort());
+    assert.equal(result.declaredCount,51+edges.length);
+    assert.equal(result.documentedCount,51+edges.length);
+    if(indirect.length) {
+      const omitted=checkResidualInventory({sources,markdown:markdown.replace(rows[indirect[0]],"")});
+      assert.equal(omitted.missing.length,1);
+      assert.deepEqual(keys(omitted.indirectLegacyServiceDependencies),indirect.map(edgeKey).sort());
+    }
+  }
+  // Historical root identity remains a dependency after a source rename,
+  // as does the renamed root identity through a different retained Worker.
+  const renamed=web.replace('name = "flamenode-web"','name = "legacy-renamed"');
+  const modifiedApi=api+'\n[[services]]\nbinding = "TO_RENAMED"\nservice = "legacy-renamed"\n';
+  const modifiedFast=fast+'\n[[services]]\nbinding = "TO_API"\nservice = "'+apiName+'"\n';
+  const historical=checkResidualInventory({sources:{"wrangler.toml":renamed,
+    [apiPath]:modifiedApi,[fastPath]:modifiedFast}});
+  assert.deepEqual(keys(historical.legacyServiceDependencies),
+    [...baselineDirect,[apiPath,"TO_RENAMED","legacy-renamed"].join("|")].sort());
+  assert.deepEqual(keys(historical.indirectLegacyServiceDependencies),
+    [[fastPath,"TO_API",apiName].join("|")]);
+  assert.ok(historical.missing.some(r=>r.config===fastPath&&r.setting==="TO_API"));
+  assert.equal(baseline.unknown.length,31);
+});
