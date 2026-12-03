@@ -10,6 +10,17 @@ type ViewerStatusBoardSlot = {
   group_key?: string | null;
 };
 
+/** A profile link is only a presentation of a received identity. Preserve
+ * the visible reservation label, but don't let a malformed legacy profile
+ * ID crash encodeURIComponent during rendering or normalize a dot segment
+ * into a different document route. Do not repair or guess the profile ID. */
+function navigableSlotProfileId(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !value.trim() || value === "." || value === ".." ||
+      /[\u0000-\u001f\u007f]/.test(value)) return null;
+  try { encodeURIComponent(value); return value; }
+  catch { return null; }
+}
+
 /**
  * Merge the CURRENT RH-014 revealable identity into the public slot board.
  * The overlay is private to the authenticated account: active/unassigned rows
@@ -45,7 +56,10 @@ export function mergeSlotStatusBoardViewer(
       // CURRENT mergeViewerSlots preserves independently public identity
       // when an admitted private field is null. Never synthesize one.
       reservedXId: privateSlot.reserved_x_id ?? slot.reservedXId ?? null,
-      profileXUserId: privateSlot.profile_x_user_id ?? slot.profileXUserId ?? null,
+      // Null private fields retain the independent public fallback. A
+      // non-null but unaddressable profile is not authority to choose a
+      // different public profile: keep the reservation X label as text.
+      profileXUserId: navigableSlotProfileId(privateSlot.profile_x_user_id ?? slot.profileXUserId),
       // CURRENT public_name grouping is already authoritative in the base.
       groupKey: slot.groupKey ?? (ownedByViewer ? privateSlot.group_key ?? null : null),
       ownedByViewer,

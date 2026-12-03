@@ -3031,6 +3031,83 @@ test("U03af SlotStatusBoard preserves CURRENT account_other identity without gra
   assert.equal(merged.slots[4].reservedXId, null, "an available row cannot inherit a stale private claim");
 });
 
+
+test("MIG-0514 U03an: private slot profile labels survive unsafe link destinations", async () => {
+  const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/lib/slotStatusBoardViewer.ts");
+  const valid = ["x1","Legacy-X","@legacy"," x1 ","a/b","a?b#c","%2e","日本語😀","a.b"];
+  const invalid = ["",".",".."," ","\t","\u0000","a\nb","a\u007f","\ud800","\udc00","a\ud800b"];
+  for (const status of ["reserved","submitted"]) for (const relation of ["active","unassigned","account_other"]) {
+    const owned = relation !== "account_other";
+    for (const baseProfile of [null,"public-profile","."]) {
+      const slot = { id:"s",status,time:"#1",date:null,displayName:"public",reservedXId:"public-x",
+        profileXUserId:baseProfile,groupKey:"public-group",ownedByViewer:false };
+      const board = { slots:[slot],eventTitle:"Fixture",slotFormatLabel:"番号枠",deadlineLabel:null,parts:[] };
+      for (const profile_x_user_id of [...valid,...invalid,null,undefined]) {
+        const patch = {id:"s",viewer_relation:relation,is_owned_by_viewer:owned,display_name:"PRIVATE_NAME",
+          reserved_x_id:"private-x",profile_x_user_id,group_key:owned?"viewer-group-1":null};
+        const result = mergeSlotStatusBoardViewer(board,[patch],true,false);
+        const expected = profile_x_user_id == null
+          ? baseProfile==="."?null:baseProfile
+          : invalid.includes(profile_x_user_id)?null:profile_x_user_id;
+        assert.equal(result.slots[0].profileXUserId,expected);
+        assert.equal(result.slots[0].displayName,"PRIVATE_NAME");
+        assert.equal(result.slots[0].reservedXId,"private-x");
+        assert.equal(result.slots[0].ownedByViewer,owned);
+        assert.equal(result.slots[0].groupKey,"public-group");
+        assert.equal(board.slots[0],slot);
+        assert.equal(mergeSlotStatusBoardViewer(board,[patch],false,false),board);
+        assert.equal(mergeSlotStatusBoardViewer(board,[patch],true,true),board);
+        for (const state of ["open","pending","unknown"]) {
+          const noClaim={...board,slots:[{...slot,status:state}]};
+          assert.equal(mergeSlotStatusBoardViewer(noClaim,[patch],true,false).slots[0],noClaim.slots[0]);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0514 U03an: actual slot board renders malformed profile as text and valid profile as safe new-tab link", async t => {
+  const { existsSync } = await import("node:fs");
+  if (!existsSync("packages/ui/dist/index.js")) {
+    assert.ok(!process.env.REQUIRE_BUILT,"REQUIRE_BUILT requires the built UI");
+    t.skip("build @flamenode/ui first"); return;
+  }
+  const React = (await import("react")).default;
+  const { renderToString } = await import("react-dom/server");
+  const { JSDOM } = await import("jsdom");
+  const { EventSlotsView } = await import("@flamenode/ui");
+  const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/lib/slotStatusBoardViewer.ts");
+  for (const status of ["reserved","submitted"]) for (const relation of ["active","unassigned","account_other"]) {
+    const owned = relation !== "account_other";
+    for (const [id,href] of [[".",null],["..",null],["\ud800",null],["a\nb",null],["x_1","/user/x_1"],
+      ["legacy/a","/user/legacy%2Fa"],[null,"/user/public-profile"]]) {
+      const base = { slots:[{id:"s",time:"#1",date:null,status,displayName:"Public",
+        reservedXId:"public-x",profileXUserId:"public-profile",groupKey:null,ownedByViewer:false}],
+        eventTitle:"Fixture",slotFormatLabel:"番号枠",deadlineLabel:null,parts:[] };
+      const statusBoard=mergeSlotStatusBoardViewer(base,[{id:"s",viewer_relation:relation,is_owned_by_viewer:owned,
+        display_name:"PRIVATE_NAME",reserved_x_id:"private-x",profile_x_user_id:id}],true,false);
+      const model={eventId:"e",title:"Fixture",statusLabel:"開催中",statusTone:"live",entryBadge:null,periodLabel:null,
+        live:"ready",stats:{filled:1,total:1,ratio:100},
+        days:[{key:"none",label:"時間なし枠",filled:"1 / 1",blocks:[{kind:"slot",id:"s",time:"#1",state:status,name:"Public"}]}],
+        statusBoard};
+      const dom=new JSDOM(renderToString(React.createElement(EventSlotsView,{model})));
+      try {
+        const board=dom.window.document.querySelector(".ev-slots-board");
+        assert.ok(board);
+        assert.match(board.textContent,/PRIVATE_NAME/);
+        assert.match(board.textContent,/@private-x/);
+        const link=[...board.querySelectorAll("a")].find(a=>a.textContent==="@private-x");
+        assert.equal(link?.getAttribute("href")??null,href);
+        if (href) {
+          assert.equal(link.getAttribute("target"),"_blank");
+          assert.equal(link.getAttribute("rel"),"noopener noreferrer");
+        }
+        assert.equal(dom.window.document.querySelectorAll("form").length,0);
+      } finally {dom.window.close();}
+    }
+  }
+});
+
 test("U03ai private slot identity and grouping follow the CURRENT actor relation", async () => {
   const { parseSlotViewerOverlay, mergeViewerSlotOverlay, buildSlotActionRows } =
     await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
