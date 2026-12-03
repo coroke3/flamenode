@@ -1320,6 +1320,8 @@ if (runUnderRootTsx(import.meta.url)) {
   test("MIG-0638 U02: video_youtube_metadata signed Import UPSERT combines snapshot and video FK receipt", async () => {
     resetAllCaches();
     const { honoSqlite, honoD1, callHono } = createFixture();
+    const { resolveSpreadsheetWriteTableContext } = await import("../src/routes/admin/spreadsheet/write.ts");
+    const prefix = "__mig0638$video_youtube_metadata$";
     insert(honoSqlite, "video_youtube_metadata", {
       video_id: "av-pending-1",
       youtube_privacy_status: "public",
@@ -1361,7 +1363,8 @@ if (runUnderRootTsx(import.meta.url)) {
     });
     const originalPrepare = honoD1.prepare;
     const combinedSql = [];
-    let corruptReceipt = false;
+    let corruptReceipt = null;
+    let getterCalls = 0;
     let corruptInjected = 0;
     honoD1.prepare = (sql) => {
       const statement = originalPrepare(sql);
@@ -1380,11 +1383,7 @@ if (runUnderRootTsx(import.meta.url)) {
               const receipt = await bound.all();
               return {
                 ...receipt,
-                results: receipt.results.map((row) => {
-                  const copy = { ...row };
-                  delete copy["__mig0638$video_youtube_metadata$fk_values_json"];
-                  return copy;
-                }),
+                results: corruptReceipt(receipt.results),
               };
             },
           };
@@ -1469,32 +1468,72 @@ if (runUnderRootTsx(import.meta.url)) {
       const malformedBody = {
         table: "video_youtube_metadata",
         mode: "upsert",
-        rows: [{ video_id: "av-pending-1", youtube_privacy_status: "public", updated_at: "203" }],
+        rows: ["av-pending-1", "av-pending-2"].map(video_id => ({
+          video_id, youtube_privacy_status: "public", updated_at: "203",
+        })),
       };
       const malformedPreview = await callHono("POST", "/import", { ...malformedBody, dryRun: true });
       assert.equal(malformedPreview.status, 200);
       const beforeMalformed = snapshot();
       const writesBeforeMalformed = honoD1.stats.writes;
       const batchesBeforeMalformed = honoD1.stats.batches;
-      const readsBeforeMalformed = honoD1.stats.reads;
-      corruptReceipt = true;
-      let malformed;
-      try {
-        malformed = await callHono("POST", "/import", {
-          ...malformedBody,
-          previewToken: malformedPreview.body.previewToken,
-        });
-      } finally {
-        corruptReceipt = false;
+      const faults = [
+        rows => rows.map(({ [prefix + "fk_values_json"]: _omitted, ...row }) => row),
+        rows => {
+          assert.equal(rows[0][prefix + "cid"], rows[1][prefix + "cid"]);
+          assert.notEqual(rows[0].video_id, rows[1].video_id);
+          return [rows[0], rows[0], ...rows.slice(2)];
+        },
+        rows => rows.map((row, index) => {
+          if (index !== 0) return row;
+          const copy = { ...row };
+          Object.defineProperty(copy, prefix + "name", {
+            get() { getterCalls++; throw Error("preview_required"); },
+          });
+          return copy;
+        }),
+        rows => rows.map((row, index) => {
+          if (index !== 0) return row;
+          const copy = { ...row };
+          Object.defineProperty(copy, "view_count", {
+            get() { getterCalls++; throw Error("preview_required"); },
+          });
+          return copy;
+        }),
+        rows => rows.map((row, index) => index === 0 ? { ...row, view_count: 99999 } : row),
+        rows => rows.map(row => ({ ...row, [prefix + "fk_values_json"]: '["av-pending-1","unrequested"]' })),
+      ];
+      for (const warm of [false, true]) {
+        for (const fault of faults) {
+          corruptReceipt = null;
+          resetAllCaches();
+          const prior = warm ? await resolveSpreadsheetWriteTableContext(honoD1, "video_youtube_metadata") : null;
+          const readsBeforeMalformed = honoD1.stats.reads;
+          corruptReceipt = fault;
+          let malformed;
+          try {
+            malformed = await callHono("POST", "/import", {
+              ...malformedBody,
+              previewToken: malformedPreview.body.previewToken,
+            });
+          } finally {
+            corruptReceipt = null;
+          }
+          assert.equal(malformed.status, 500, malformed.text);
+          assert.deepEqual(malformed.body, { error: "internal_error" });
+          assert.match(malformed.headers.get("cache-control"), /private.*no-store/);
+          assert.equal(honoD1.stats.reads - readsBeforeMalformed, 4);
+          assert.equal(honoD1.stats.writes, writesBeforeMalformed);
+          assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+          assert.deepEqual(snapshot(), beforeMalformed,
+            "malformed receipt must fail before metadata/audit/Queue/nonce mutation");
+          const resolved = await resolveSpreadsheetWriteTableContext(honoD1, "video_youtube_metadata");
+          assert.equal(resolved.fromCache, warm);
+          if (prior) assert.equal(resolved.ctx, prior.ctx);
+        }
       }
-      assert.equal(corruptInjected, 1);
-      assert.equal(malformed.status, 500);
-      assert.deepEqual(malformed.body, { error: "internal_error" });
-      assert.equal(honoD1.stats.reads - readsBeforeMalformed, 4);
-      assert.equal(honoD1.stats.writes, writesBeforeMalformed);
-      assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
-      assert.deepEqual(snapshot(), beforeMalformed,
-        "malformed FK receipt must fail before metadata/audit/Queue/nonce mutation");
+      assert.equal(corruptInjected, 2 * faults.length);
+      assert.equal(getterCalls, 0);
 
       const missingBody = {
         table: "video_youtube_metadata",
@@ -1518,7 +1557,31 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(honoD1.stats.batches, batchesBeforeMissing);
       assert.deepEqual(snapshot(), beforeMissing,
         "missing videos.id must not consume the signed nonce or mutate metadata/audit/Queue");
-      assert.equal(combinedSql.length, 4);
+      assert.equal(combinedSql.length, 3 + 2 * faults.length);
+
+      // A valid absent-row sentinel is all-null, not just a null PK.
+      resetAllCaches();
+      corruptReceipt = rows => rows.map(row => ({ ...row, view_count: 1 }));
+      const missingMalformed = await callHono("POST", "/import", {
+        ...missingBody,
+        previewToken: missingPreview.body.previewToken,
+      });
+      corruptReceipt = null;
+      assert.equal(missingMalformed.status, 500, missingMalformed.text);
+      assert.deepEqual(missingMalformed.body, { error: "internal_error" });
+      assert.equal((await resolveSpreadsheetWriteTableContext(honoD1, "video_youtube_metadata")).fromCache, false);
+      assert.deepEqual(snapshot(), beforeMissing);
+      assert.equal(honoD1.stats.writes, writesBeforeMissing);
+      assert.equal(honoD1.stats.batches, batchesBeforeMissing);
+
+      // Reusing the original signed token after malformed receipts is safe.
+      const recovered = await callHono("POST", "/import", {
+        ...malformedBody,
+        previewToken: malformedPreview.body.previewToken,
+      });
+      assert.equal(recovered.status, 200, recovered.text);
+      assert.equal(recovered.body.updated, 2);
+      assert.equal(honoD1.stats.batches, batchesBeforeMalformed + 1);
     } finally {
       honoD1.prepare = originalPrepare;
     }

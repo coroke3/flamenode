@@ -1510,7 +1510,7 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
   }
 
   const metadataByCid = new Map<number, WriteColumnRow>();
-  const snapshotRows: Record<string, unknown>[] = [];
+  const snapshotRows: Array<{ row: Record<string, unknown>; cid: number }> = [];
   let previousCid = -1;
   let snapshotCount: number | null = null;
   let fkValuesJson: string | null = null;
@@ -1521,8 +1521,10 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
         throw new Error("invalid_snapshot");
       }
       const row = candidate as Record<string, unknown>;
-      if (!Object.values(aliases).every(alias => Object.hasOwn(row, alias)) ||
-          !Object.hasOwn(row, "video_id")) {
+      if (![...Object.values(aliases), "video_id"].every(key => {
+        const property = Object.getOwnPropertyDescriptor(row, key);
+        return property !== undefined && Object.hasOwn(property, "value");
+      })) {
         throw new Error("invalid_snapshot");
       }
       const count = row[aliases.snapshotCount];
@@ -1581,8 +1583,8 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
         if (snapshotCount === 0 || typeof rawVideoId !== "string") {
           throw new Error("invalid_snapshot");
         }
-        snapshotRows.push(row);
       }
+      snapshotRows.push({ row, cid: cid as number });
     }
   } catch {
     throw new Error("invalid_snapshot");
@@ -1602,15 +1604,18 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
   } catch {
     throw new Error("invalid_snapshot");
   }
-  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
-  if (ctx.columns.length !== metadataByCid.size ||
-      ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "video_id" ||
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  const publishCatalog = () => writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+  if (ctx.columns.length !== metadataByCid.size) throw new Error("invalid_snapshot");
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "video_id" ||
       foreignKeys.length !== 1 ||
       foreignKeys[0]!.column !== "video_id" ||
       foreignKeys[0]!.referencedTable !== "videos" ||
       foreignKeys[0]!.referencedColumn !== "id" ||
       ctx.columns.some(column => column.name.startsWith("__mig0638_")) ||
       ctx.columns.find(column => column.name === "video_id")?.defaultValue != null) {
+    // Genuine schema drift retains the catalog-only fallback.
+    publishCatalog();
     return null;
   }
 
@@ -1638,12 +1643,14 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
   ));
 
   const existingRowsByPk = new Map<string, Record<string, unknown>>();
+  const seenByCid = new Map<number, Set<string | null>>();
   try {
-    for (const candidate of snapshotRows) {
+    for (const { row: candidate, cid } of snapshotRows) {
       const cells: Array<[string, string | number | null]> = [];
       for (const column of ctx.columns) {
-        if (!Object.hasOwn(candidate, column.name)) throw new Error("invalid_snapshot");
-        const value = candidate[column.name];
+        const property = Object.getOwnPropertyDescriptor(candidate, column.name);
+        if (!property || !Object.hasOwn(property, "value")) throw new Error("invalid_snapshot");
+        const value = property.value;
         if (value !== null && typeof value !== "string" && typeof value !== "number") {
           throw new Error("invalid_snapshot");
         }
@@ -1653,27 +1660,41 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
         cells.push([column.name, value]);
       }
       const snapshot = Object.freeze(Object.fromEntries(cells));
-      if (typeof snapshot.video_id !== "string") throw new Error("invalid_snapshot");
-      const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, {
-        video_id: snapshot.video_id,
-      });
-      const fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
-      if (!requestedFingerprints.has(fingerprint)) throw new Error("invalid_snapshot");
-      const before = snapshotSpreadsheetRawRow(ctx, normalized, snapshot);
-      const prior = existingRowsByPk.get(fingerprint);
-      if (prior) {
-        if (ctx.columns.some(column => !Object.is(prior[column.name], before[column.name]))) {
-          throw new Error("invalid_snapshot");
-        }
+      let fingerprint: string | null = null;
+      if (snapshotCount === 0) {
+        if (cells.some(([, value]) => value !== null)) throw new Error("invalid_snapshot");
       } else {
-        existingRowsByPk.set(fingerprint, before);
+        if (typeof snapshot.video_id !== "string") throw new Error("invalid_snapshot");
+        const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, {
+          video_id: snapshot.video_id,
+        });
+        fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
+        if (!requestedFingerprints.has(fingerprint)) throw new Error("invalid_snapshot");
+        const before = snapshotSpreadsheetRawRow(ctx, normalized, snapshot);
+        const prior = existingRowsByPk.get(fingerprint);
+        if (prior) {
+          if (ctx.columns.some(column => !Object.is(prior[column.name], before[column.name]))) {
+            throw new Error("invalid_snapshot");
+          }
+        } else {
+          existingRowsByPk.set(fingerprint, before);
+        }
       }
+      const seen = seenByCid.get(cid) ?? new Set<string | null>();
+      if (seen.has(fingerprint)) throw new Error("invalid_snapshot");
+      seen.add(fingerprint);
+      seenByCid.set(cid, seen);
     }
   } catch {
     throw new Error("invalid_snapshot");
   }
-  if (existingRowsByPk.size !== snapshotCount) throw new Error("invalid_snapshot");
+  if (existingRowsByPk.size !== snapshotCount ||
+      seenByCid.size !== metadataByCid.size ||
+      [...seenByCid.values()].some(seen => seen.size !== Math.max(1, snapshotCount!))) {
+    throw new Error("invalid_snapshot");
+  }
 
+  publishCatalog();
   return {
     ctx,
     foreignKeys,
