@@ -42,6 +42,7 @@ test("query uses account-wide R2 datasets, Time scalars and a hard row cap", () 
   assert.equal(R2_FREE_TIER_LIMITS.classBOperationsPerMonth, 10_000_000);
   assert.equal(R2_FREE_TIER_LIMITS.storageBillingPeriodDays, 30);
   assert.equal(R2_FREE_TIER_LIMITS.infrequentAccessDataRetrieval, "not_free_and_not_measured");
+  assert.equal(R2_FREE_TIER_LIMITS.bucketsIncludedPerAccount, 100_000);
 });
 
 test("UTC month window uses an inclusive month start and exclusive current instant", () => {
@@ -81,6 +82,8 @@ test("storage aggregates bucket/day lower bounds and does not claim storage-clas
   const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: storage() });
   const storageReport = report.analytics.storage;
   assert.equal(storageReport.observedBuckets, 2);
+  assert.equal(storageReport.bucketAllowance.status, "NOT_VERIFIED");
+  assert.equal(storageReport.bucketAllowance.includedPerAccount, 100_000);
   assert.equal(storageReport.observedDays, 2);
   assert.equal(storageReport.maxObservedDailyBytes, 3_510_000_000);
   assert.equal(storageReport.lowerBoundGbMonth, Number((6_520_000_000 / 31 / 1_000_000_000).toFixed(6)));

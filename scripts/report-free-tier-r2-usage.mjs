@@ -6,6 +6,7 @@ export const R2_FREE_TIER_LIMITS = Object.freeze({
   storageBillingPeriodDays: 30,
   classAOperationsPerMonth: 1_000_000,
   classBOperationsPerMonth: 10_000_000,
+  bucketsIncludedPerAccount: 100_000,
   egress: "free",
   infrequentAccessDataRetrieval: "not_free_and_not_measured",
 });
@@ -188,6 +189,12 @@ function summarizeStorage(rows, window) {
   const lowerBoundGbMonth = Number((byteDays / R2_FREE_TIER_LIMITS.storageBillingPeriodDays / 1_000_000_000).toFixed(6));
   return {
     observedBuckets: buckets.size,
+    bucketAllowance: {
+      observedLowerBound: buckets.size,
+      includedPerAccount: R2_FREE_TIER_LIMITS.bucketsIncludedPerAccount,
+      status: "NOT_VERIFIED",
+      reason: "The 10,000-row analytics cap is below the 100,000 included-bucket allowance, and empty buckets may be omitted.",
+    },
     observedDays: dailyRows.length,
     maxObservedDailyBytes: dailyRows.reduce((max, row) => Math.max(max, row.bytes), 0),
     lowerBoundGbMonth,
@@ -195,7 +202,7 @@ function summarizeStorage(rows, window) {
     billingPeriodDays: R2_FREE_TIER_LIMITS.storageBillingPeriodDays,
     comparisonStatus: "NOT_VERIFIED",
     daily: dailyRows,
-    reason: "Storage analytics does not provide Standard-vs-Infrequent-Access attribution in this report; missing bucket/day rows are treated as absent evidence, not zero. The lower-bound estimate is not a billing measurement.",
+    reason: "Storage analytics does not provide Standard-vs-Infrequent-Access attribution in this report; missing bucket/day rows are treated as absent evidence, not zero; incomplete multipart upload bytes are not exposed. The lower-bound estimate is not a billing measurement.",
   };
 }
 
