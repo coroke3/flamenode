@@ -369,10 +369,15 @@ adminOpsRoutes.get("/notifications", async (c) => {
       rows.push(entry);
     }
   } catch {
-    console.error("[adminRead] notifications query failed");
     rows = [];
     truncated = false;
     error = "query_failed";
+    // A diagnostic sink must not replace the fixed degraded response.
+    try {
+      console.error("[adminRead] notifications query failed");
+    } catch {
+      // Best effort; never surface a provider or diagnostic exception.
+    }
   }
 
   const body: AdminNotificationsResponse = { status, category, truncated, error, counts, rows };

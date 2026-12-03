@@ -3265,6 +3265,32 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(response.body.truncated, false);
         assert.doesNotMatch(response.text, /PRIVATE_COUNT_CANARY/);
       }
+      // Diagnostic output is best effort: a broken sink must not turn the
+      // established private query_failed response into a framework error.
+      const originalError = console.error;
+      const diagnostics = [];
+      try {
+        console.error = (...args) => {
+          diagnostics.push(args);
+          throw new Error("PRIVATE_DIAGNOSTIC_CANARY");
+        };
+        const invalid = await request(() => { throw new Error("PRIVATE_PROVIDER_CANARY"); });
+        assert.equal(invalid.response.body.error, "query_failed");
+        assert.deepEqual(invalid.response.body.counts, zeros);
+        assert.deepEqual(invalid.response.body.rows, []);
+        assert.equal(invalid.response.body.truncated, false);
+        assert.doesNotMatch(invalid.response.text, /PRIVATE_(?:DIAGNOSTIC|PROVIDER)_CANARY/);
+        const malformed = await request(() => ({}));
+        assert.deepEqual(malformed.response.body, invalid.response.body);
+        const valid = await request();
+        assert.deepEqual(valid.response.body, baseline.response.body);
+        assert.deepEqual(diagnostics, [
+          ["[adminRead] notifications query failed"],
+          ["[adminRead] notifications query failed"],
+        ]);
+      } finally {
+        console.error = originalError;
+      }
       assert.equal(getterCalls, 0);
       const healthy = await request(row => Object.assign(Object.create(null), row));
       assert.deepEqual(healthy.response.body, baseline.response.body);
