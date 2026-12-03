@@ -47,12 +47,13 @@ export function safeReviewNextHref(eventId: string, href: string): string | null
 }
 
 export function EventVideoDetailContent({
-  eventId, videoId, result, refresh, navigate, approveAction, approveAndNextAction, statusAction,
+  eventId, videoId, result, refresh, retry = refresh, navigate, approveAction, approveAndNextAction, statusAction,
 }: Actions & {
   eventId: string;
   videoId: string;
   result: OpsResult<ManageVideoDetailResponse>;
   refresh: () => void;
+  retry?: () => void;
   navigate: (href: string) => void;
 }): React.ReactElement {
   if (result.status === "anonymous") return <AccessRedirect target="/entry" />;
@@ -60,7 +61,8 @@ export function EventVideoDetailContent({
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status !== "ok") return (
     <section role="alert" className="fn-public-container fn-page">
-      作品審査の詳細を取得できません。状態を確認して再読み込みしてください。
+      <p>作品審査の詳細を取得できません。状態を確認して再読み込みしてください。</p>
+      <button type="button" className="fn-btn fn-btn-ghost" onClick={retry}>再取得</button>
     </section>
   );
 
@@ -140,7 +142,16 @@ export function EventVideoDetail({
     (signal: AbortSignal) => api.getDetail(eventId, videoId, signal),
     [api, eventId, videoId],
   );
-  const dataKey = `${eventId.length}:${eventId}/${videoId.length}:${videoId}`;
+  // useApiResult keys by value, not loader identity. Retire private receipts
+  // on every API replacement (including A-B-A), without reloading stable reads.
+  const [readScope, setReadScope] = React.useState(() => ({ api, generation: 0 }));
+  let generation = readScope.generation;
+  if (readScope.api !== api) {
+    generation += 1;
+    setReadScope({ api, generation });
+  }
+  const [retryKey, setRetryKey] = React.useState(0);
+  const dataKey = JSON.stringify([generation, eventId, videoId, retryKey]);
   const result = useApiResult(loader, dataKey, refreshKey);
   if (result.status === "loading") return (
     <p role="status" aria-busy="true" className="fn-public-container fn-page">読み込み中...</p>
@@ -149,5 +160,5 @@ export function EventVideoDetail({
     eventId={eventId} videoId={videoId} result={result}
     approveAction={approveAction} approveAndNextAction={approveAndNextAction}
     statusAction={statusAction}
-    refresh={() => setRefreshKey(n => n + 1)} navigate={navigate} />;
+    refresh={() => setRefreshKey(n => n + 1)} retry={() => setRetryKey(n => n + 1)} navigate={navigate} />;
 }

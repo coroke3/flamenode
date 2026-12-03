@@ -25,12 +25,13 @@ function AccessRedirect({ target }: { target: string }): React.ReactElement {
 }
 /** Separated to support permission and visual regressions without mounting a protected route. */
 export function EventVideosContent({
-  eventId, result, statusFilter, refresh, quickApproveAction,
+  eventId, result, statusFilter, refresh, retry = refresh, quickApproveAction,
 }: {
   eventId: string;
   result: OpsResult<ManageVideosResponse>;
   statusFilter: string;
   refresh: () => void;
+  retry?: () => void;
   quickApproveAction?: ReviewAction;
 }): React.ReactElement {
   const encodedId = encodeManageVideoSegment(eventId);
@@ -42,7 +43,8 @@ export function EventVideosContent({
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status !== "ok") {
     return <section role="alert" className="fn-public-container fn-page">
-      作品一覧を取得できません。時間をおいて再読み込みしてください。
+      <p>作品一覧を取得できません。時間をおいて再読み込みしてください。</p>
+      <button type="button" className="fn-btn fn-btn-ghost" onClick={retry}>再取得</button>
     </section>;
   }
   const data = result.data;
@@ -55,7 +57,8 @@ export function EventVideosContent({
   // SSR or render a review/content link which normalizes to another path.
   if (data.rows.some(row => encodeManageVideoSegment(row.id) === null)) {
     return <section role="alert" className="fn-public-container fn-page">
-      作品一覧を取得できません。時間をおいて再読み込みしてください。
+      <p>作品一覧を取得できません。時間をおいて再読み込みしてください。</p>
+      <button type="button" className="fn-btn fn-btn-ghost" onClick={retry}>再取得</button>
     </section>;
   }
   const backHref = `/manage/events/${encodedId}`;
@@ -102,7 +105,16 @@ export function EventVideos({ eventId, api, quickApproveAction }: VideosProps): 
   const [search] = useSearchParams();
   const statusFilter = normalizeVideoFilter(search.get("status"));
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const key = `${eventId.length}:${eventId}/${statusFilter}`;
+  // useApiResult keys by value, not loader identity. Retire private receipts
+  // on every API replacement (including A-B-A), without reloading stable reads.
+  const [readScope, setReadScope] = React.useState(() => ({ api, generation: 0 }));
+  let generation = readScope.generation;
+  if (readScope.api !== api) {
+    generation += 1;
+    setReadScope({ api, generation });
+  }
+  const [retryKey, setRetryKey] = React.useState(0);
+  const key = JSON.stringify([generation, eventId, statusFilter, retryKey]);
   const loader = React.useCallback((signal: AbortSignal) => api.getList(eventId, statusFilter, signal),
     [api, eventId, statusFilter]);
   const result = useApiResult(loader, key, refreshKey);
@@ -110,5 +122,6 @@ export function EventVideos({ eventId, api, quickApproveAction }: VideosProps): 
     return <p role="status" aria-busy="true" className="fn-public-container fn-page">読み込み中...</p>;
   }
   return <EventVideosContent eventId={eventId} statusFilter={statusFilter} result={result}
-    refresh={() => setRefreshKey(n => n + 1)} quickApproveAction={quickApproveAction} />;
+    refresh={() => setRefreshKey(n => n + 1)} retry={() => setRetryKey(n => n + 1)}
+    quickApproveAction={quickApproveAction} />;
 }

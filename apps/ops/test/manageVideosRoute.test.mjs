@@ -119,3 +119,85 @@ test("MIG-0724 U03b: invalid review read receipts never display private rows or 
     } finally { await ui.cleanup(); }
   }
 });
+
+test("MIG-0724 U03b: same-scope provider rotation and explicit retry retire review receipts", async () => {
+  for (const scenario of [
+    { name:"list", suffix:"", component:ManageVideosRoute, fixture:listFixture,
+      path:"/api/manage/events/event%2F1/videos?status=review&offset=0",
+      body:(data,title)=>({...data,rows:[{...data.rows[0],title}]}) },
+    { name:"detail", suffix:"/vid%2F1", component:ManageVideoDetailRoute, fixture:detailFixture,
+      path:"/api/manage/events/event%2F1/videos/vid%2F1",
+      body:(data,title)=>({...data,video:{...data.video,title}}) },
+  ]) {
+    const pending=[], frames=[];
+    const provider = label => (path,init) => new Promise(resolve => pending.push({label,path,init,resolve}));
+    const a=provider("A"), b=provider("B");
+    const target=document.createElement("div");
+    document.body.append(target);
+    const root=createRoot(target);
+    const path="/manage/events/event%2F1/videos"+scenario.suffix;
+    const pattern="/manage/events/:id/videos"+(scenario.suffix?"/:videoId":"");
+    const markers=["PRIVATE_REVIEW_OLD","PRIVATE_REVIEW_RETIRED","FRESH_REVIEW","AFTER_RETRY"];
+    const show = fetchFn => React.act(async () => root.render(React.createElement(MemoryRouter,{initialEntries:[path]},
+      React.createElement(React.Profiler,{id:scenario.name,onRender:()=>frames.push(target.textContent)},
+        React.createElement(Routes,null,React.createElement(Route,{path:pattern,
+          element:React.createElement(scenario.component,{fetchFn})}))))));
+    const settle=(i,status,body)=>React.act(async()=>pending[i].resolve(response(status,body)));
+    const body=i=>scenario.body(scenario.fixture(),markers[i]);
+    const hidden=(start,...indices)=>{
+      for(const frame of frames.slice(start)) for(const i of indices) assert.ok(!frame.includes(markers[i]),scenario.name+" retired frame "+i);
+    };
+    const clickRetry=()=>React.act(async()=>{
+      const button=[...target.querySelectorAll("button")].find(b=>b.textContent==="再取得");
+      assert.ok(button,scenario.name+" retry");
+      button.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true,button:0}));
+    });
+    try {
+      await show(a);
+      assert.equal(pending.length,1,scenario.name);
+      await settle(0,200,body(0));
+      assert.match(target.textContent,/PRIVATE_REVIEW_OLD/);
+      await show(a);
+      assert.equal(pending.length,1,"stable API and scope");
+      let start=frames.length;
+      await show(b);
+      assert.equal(pending.length,2);
+      assert.equal(pending[0].init.signal.aborted,true);
+      hidden(start,0);
+      assert.match(target.textContent,/読み込み中/);
+      start=frames.length;
+      await show(a);
+      assert.equal(pending.length,3,"A-B-A must start a new read");
+      assert.equal(pending[1].init.signal.aborted,true);
+      await settle(1,200,body(1));
+      hidden(start,0,1);
+      assert.match(target.textContent,/読み込み中/);
+      await settle(2,200,body(2));
+      assert.match(target.textContent,/FRESH_REVIEW/);
+      hidden(start,0,1);
+      start=frames.length;
+      await show(b);
+      assert.equal(pending.length,4);
+      await settle(3,503,{});
+      hidden(start,0,1,2);
+      assert.ok(target.querySelector('[role="alert"]'));
+      await clickRetry();
+      assert.equal(pending.length,5);
+      assert.equal(pending[3].init.signal.aborted,true);
+      assert.match(target.textContent,/読み込み中/);
+      assert.equal(target.querySelectorAll("form").length,0);
+      await settle(4,200,body(3));
+      assert.match(target.textContent,/AFTER_RETRY/);
+      hidden(start,0,1,2);
+      assert.equal(target.querySelectorAll("form").length,0);
+      await show(a);
+      assert.equal(pending.length,6);
+      await settle(5,404,{});
+      assert.doesNotMatch(target.textContent,/PRIVATE_REVIEW_OLD|PRIVATE_REVIEW_RETIRED|FRESH_REVIEW|AFTER_RETRY/);
+      assert.equal(target.querySelectorAll("form").length,0);
+      assert.deepEqual(pending.map(c=>c.label),["A","B","A","B","B","A"]);
+      assert.ok(pending.every(c=>c.path===scenario.path&&c.init.method==="GET"&&c.init.cache==="no-store"&&
+        c.init.credentials==="same-origin"&&c.init.redirect==="error"));
+    } finally { await React.act(async()=>root.unmount());target.remove(); }
+  }
+});
