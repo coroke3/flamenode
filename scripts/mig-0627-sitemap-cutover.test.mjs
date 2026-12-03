@@ -411,9 +411,29 @@ test("MIG-0627 U02a T18: large manifests do not amplify candidate-driven snapsho
     assert.ok(payloads.has(key), "unrelated or blocked manifest key must not trigger a read");
     return payloads.get(key);
   };
-  const pages = await loadSitemapCanonicalVideoPages(
-    fixture.access, new Set(["vid-aaa", "bad/path", "vid-blocked", "vid-bbb", "long".repeat(30)]),
-  );
+  // Count only full manifest array validation calls, not unrelated array
+  // operations. Restore the intrinsic even on a failed read.
+  const originalEvery = Array.prototype.every;
+  const fullAllowedFirst = fixture.access.options.manifest.allowedKeys[0];
+  const fullBlockedFirst = fixture.access.options.manifest.blockedKeys[0];
+  let allowedChecks = 0, blockedChecks = 0;
+  let pages;
+  try {
+    Array.prototype.every = function (...args) {
+      if (this.length > 1000 && this[0] === fullAllowedFirst) allowedChecks++;
+      if (this.length > 1000 && this[0] === fullBlockedFirst) blockedChecks++;
+      return Reflect.apply(originalEvery, this, args);
+    };
+    pages = await loadSitemapCanonicalVideoPages(
+      fixture.access, new Set(["vid-aaa", "bad/path", "vid-blocked", "vid-bbb", "long".repeat(30)]),
+    );
+  } finally {
+    Array.prototype.every = originalEvery;
+  }
+  // Exactly one initial full-policy validation and one final drift check.
+  // readVerifiedPayload must receive only the privately admitted detail key.
+  assert.equal(allowedChecks, 2);
+  assert.equal(blockedChecks, 2);
   assert.deepEqual(pages.map((page) => page.videoId), ["vid-aaa", "vid-bbb"]);
   assert.deepEqual(fixture.reads, [keyA, keyB]);
   assert.deepEqual(

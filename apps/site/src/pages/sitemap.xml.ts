@@ -143,8 +143,9 @@ export async function loadSitemapCanonicalVideoPages(
     !blockedKeys.every((key) => typeof key === "string")) {
     throw new Error("[sitemap] configured snapshot manifest is invalid");
   }
-  const pinnedManifest = { schemaVersion: 1 as const, generation, allowedKeys, blockedKeys };
-  const pinnedOptions = { ...options, generation, manifest: pinnedManifest };
+  // Keep the full pinned manifest for the one-time admission and final
+  // stability check, but never rescan it in each verified detail loader.
+  const pinnedOptions = { ...options, generation };
   const pinnedSource = { read: (key: string) => sourceRead.call(source, key) };
   const assertStableAccess = (checkContents = false): void => {
     if (access.source !== source || source.read !== sourceRead || access.options !== options ||
@@ -170,7 +171,13 @@ export async function loadSitemapCanonicalVideoPages(
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
     const key = `snapshot/video-detail/${id}.json`;
     if (!allowed.has(key) || blocked.has(key)) continue;
-    const payload = await loadVideoDetailPayload(pinnedSource, key, pinnedOptions);
+    // The full validated policy admitted this exact key above. Narrow the
+    // loader's private manifest to that key only; it still checks generation,
+    // visibility, envelope key, byte cap and digest. No other key is admitted.
+    const payload = await loadVideoDetailPayload(pinnedSource, key, {
+      ...pinnedOptions,
+      manifest: { schemaVersion: 1, generation, allowedKeys: [key], blockedKeys: [] },
+    });
     assertStableAccess();
     pages.push(canonicalVideoPage(id, payload, key));
   }
