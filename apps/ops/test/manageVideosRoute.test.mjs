@@ -82,6 +82,8 @@ test("MIG-0724 U03b: mounted detail reads correct scope and leaves status edits 
   try {
     assert.deepEqual(calls.map(x => x.path), ["/api/manage/events/event%2F1/videos/vid%2F1"]);
     assert.match(ui.target.textContent, /PRIVATE_REVIEW_DETAIL/);
+    assert.equal([...ui.target.querySelectorAll(".video-review-actions a")]
+      .find(a=>a.textContent.trim()==="公開ページ")?.getAttribute("href"),"/list");
     assert.match(ui.target.textContent, /API移行の検証完了後に有効/);
     assert.equal(ui.target.querySelectorAll("form").length, 0);
     assert.equal(calls[0].init.method, "GET");

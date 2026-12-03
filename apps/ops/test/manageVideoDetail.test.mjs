@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import { createManageVideoDetailApi, validManageVideoDetailReceipt } from "../.test-dist/apps/ops/src/api/manageVideoDetail.js";
 import { EventVideoDetailContent, safeReviewNextHref } from "../.test-dist/apps/ops/src/routes/manage/EventVideoDetail.js";
+import { videoReviewPublicHref } from "../.test-dist/apps/ops/src/components/videoReview/shared.js";
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const video = (over = {}) => ({
@@ -85,6 +86,54 @@ test("MIG-0724 U03 T05: staff without video.status sees details but no status bu
   assert.ok(document.querySelector('a[href="/AbCdEfGhI12"]'));
   assert.equal(document.querySelectorAll('a[href^="/admin/videos/"]').length, 0);
 });
+
+test("MIG-0724 U03: public review link follows CURRENT normalized YouTube or safe internal ID", () => {
+  const yt = "AbCdEfGhI12";
+  const accepted = [yt," "+yt+" ","https://youtu.be/"+yt+"?t=3",
+    "https://www.youtube.com/watch?v="+yt,"https://m.youtube.com/shorts/"+yt,
+    "https://www.youtube.com/embed/"+yt,"https://youtube.com/live/"+yt,
+    "http://youtube.com/v/"+yt,"https://youtube.com/watch?other=1&v="+yt];
+  const rejected = [null,undefined,""," ","short","https://evil.test/watch?v="+yt,
+    "ftp://youtube.com/watch?v="+yt,"//youtube.com/watch?v="+yt,
+    "https://youtu.be/short","https://youtube.com/watch?v=short","/admin","https://youtube.com.evil.test/watch?v="+yt,
+    "bad/id","https://youtube.com/watch?v="+yt+"x"];
+  const ids = ["video-1","a_b-9","a".repeat(128),"a".repeat(129),"vid/1","a?b","a#b","日本語","%2F",".","..",""," a ","\\host"];
+  for (const id of ids) {
+    for (const youtube_video_id of accepted) {
+      assert.equal(videoReviewPublicHref({id,youtube_video_id}),"/"+yt);
+    }
+    const fallback=/^[A-Za-z0-9_-]{1,128}$/.test(id)?"/"+id:"/list";
+    for (const youtube_video_id of rejected) {
+      assert.equal(videoReviewPublicHref({id,youtube_video_id}),fallback);
+    }
+  }
+});
+
+test("MIG-0724 U03: rendered public destination remains canonical without changing protected links", () => {
+  const yt="AbCdEfGhI12";
+  for (const isAdmin of [false,true]) for (const [id,youtube_video_id,expected] of [
+    ["vid/1","https://youtu.be/"+yt+"?t=3","/"+yt],
+    ["video-1","https://www.youtube.com/watch?v="+yt,"/"+yt],
+    ["video-1","https://youtube.com/shorts/"+yt,"/"+yt],
+    ["video-1",null,"/video-1"],
+    ["vid/1",null,"/list"],
+    ["日本語","https://evil.test/watch?v="+yt,"/list"],
+    ["a".repeat(129),"short","/list"],
+  ]) {
+    const document=render({status:"ok",data:fixture({isAdmin,video:video({id,youtube_video_id})})},{videoId:id});
+    try {
+      const links=[...document.querySelectorAll(".video-review-actions a")];
+      const publicLink=links.find(a=>a.textContent.trim()==="公開ページ");
+      assert.equal(publicLink?.getAttribute("href"),expected);
+      assert.equal(links.find(a=>a.textContent.trim()==="作品内容を確認")?.getAttribute("href"),
+        "/dashboard/edit/"+encodeURIComponent(id)+"?privileged=event");
+      assert.equal(links.find(a=>a.textContent.trim()==="管理者用詳細")?.getAttribute("href"),
+        isAdmin?"/admin/videos/"+encodeURIComponent(id):undefined);
+      assert.equal(document.querySelectorAll("form").length,0);
+    } finally {document.defaultView.close();}
+  }
+});
+
 test("MIG-0724 U03: admin and staff edit UI depends on audit-verified injected callbacks", () => {
   const data = fixture({ isAdmin: true, canReview: true });
   const readOnly = render({ status: "ok", data });

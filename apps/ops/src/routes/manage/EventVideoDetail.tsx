@@ -7,7 +7,7 @@ import type { ManageVideoDetailResponse } from "@flamenode/contracts";
 import type { OpsResult } from "../../api/read.js";
 import { validManageVideoDetailReceipt, type ManageVideoDetailApi } from "../../api/manageVideoDetail.js";
 import type { ReviewAction } from "../../components/videoReview/shared.js";
-import { youtubeThumbUrl } from "../../components/videoReview/shared.js";
+import { videoReviewPublicHref } from "../../components/videoReview/shared.js";
 import { VideoReviewDetailPanel } from "../../components/videoReview/VideoReviewDetailPanel.js";
 import { VideoApproveActions } from "../../components/videoReview/VideoApproveActions.js";
 import { ManageVideoStatusForm } from "../../components/videoReview/VideoStatusForm.js";
@@ -82,8 +82,6 @@ export function EventVideoDetailContent({
     if (destination) navigate(destination);
     else refresh();
   };
-  const externalVideoId = youtubeThumbUrl(video.youtube_video_id, "default")
-    ? video.youtube_video_id?.trim() : null;
 
   const statusForm = !canReview ? (
     <p className="fn-muted fn-text-sm">
@@ -130,7 +128,7 @@ export function EventVideoDetailContent({
       footerLinks={<>
         <OpsLink href={`/dashboard/edit/${encodedVideo}?privileged=event`}
           className="fn-btn fn-btn-primary fn-btn-sm"><Icon name="edit" size={11} aria-hidden /> 作品内容を確認</OpsLink>
-        <OpsLink href={`/${encodeURIComponent(externalVideoId ?? video.id)}`}
+        <OpsLink href={videoReviewPublicHref(video)}
           className="fn-btn fn-btn-ghost fn-btn-sm">公開ページ</OpsLink>
         {isAdmin ? <OpsLink href={`/admin/videos/${encodedVideo}`}
           className="fn-btn fn-btn-ghost fn-btn-sm">管理者用詳細</OpsLink> : null}

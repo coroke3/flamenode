@@ -70,6 +70,15 @@ function extractYoutubeId(input: string | null | undefined): string | null {
   }
   return null;
 }
+// CURRENT videoPageHref: use the normalized YouTube ID, not the raw URL.
+// Unsupported internal IDs must not become a different public route.
+const SAFE_INTERNAL_VIDEO_ID = /^[A-Za-z0-9_-]{1,128}$/;
+export function videoReviewPublicHref(video: { id: string; youtube_video_id?: string | null }): string {
+  const youtubeId = extractYoutubeId(video.youtube_video_id);
+  if (youtubeId) return `/${youtubeId}`;
+  return SAFE_INTERNAL_VIDEO_ID.test(video.id) ? `/${video.id}` : "/list";
+}
+
 export function youtubeThumbUrl(id: string | null | undefined, size: "default" | "maxresdefault"): string {
   const youtubeId = extractYoutubeId(id);
   return youtubeId ? `/api/youtube-thumbnail/${youtubeId}/${size}` : "";
