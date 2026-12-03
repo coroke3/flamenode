@@ -2,8 +2,10 @@
  * MIG-0656 U03d — complete CURRENT videos before-image for strict audit.
  * Schema source: packages/db/src/schema/canonical.ts (videos, 30 columns).
  * Read inside SA-056/057's THIRD existing D1 SELECT, no additional I/O.
- * Reject absent, shortened and wrongly typed snapshots before any D1 batch.
+ * Reject absent, shortened, wrongly typed and non-lossless text snapshots before any D1 batch.
  */
+import { isLosslessAuditText } from "./slotWriteScopedRead.ts";
+
 /** Explicit local mirror of canonical videos 30-column read shape.
  * apps/api/src/routes may NOT import @flamenode/db directly (CI boundary).
  * Keep this type and the runtime column list in sync with canonical.ts.
@@ -85,9 +87,9 @@ export function parseSubmittedVideoAuditBefore(
   for (const name of SUBMITTED_VIDEO_AUDIT_COLUMNS) {
     const value = row[name];
     if (REQUIRED_TEXT.has(name)) {
-      if (typeof value !== "string") return null;
+      if (!isLosslessAuditText(value)) return null;
     } else if (OPTIONAL_TEXT.has(name)) {
-      if (value !== null && typeof value !== "string") return null;
+      if (value !== null && !isLosslessAuditText(value)) return null;
     } else if (REQUIRED_INTEGER.has(name)) {
       if (!Number.isSafeInteger(value)) return null;
     } else if (OPTIONAL_INTEGER.has(name)) {

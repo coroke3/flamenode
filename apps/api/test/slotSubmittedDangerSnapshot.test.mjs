@@ -13,7 +13,7 @@ import {
   submittedDangerVideoReadId,
   decodeSubmittedDangerReads,
 } from "../src/routes/manage/slotSubmittedDangerSnapshot.ts";
-import { SUBMITTED_VIDEO_AUDIT_COLUMNS } from "../src/routes/manage/slotSubmittedVideoAudit.ts";
+import { SUBMITTED_VIDEO_AUDIT_COLUMNS, parseSubmittedVideoAuditBefore } from "../src/routes/manage/slotSubmittedVideoAudit.ts";
 const cols=[
   "id","event_id","reserved_by_user_id","x_user_id",
   "reserved_x_id_snapshot","display_name","slot_label","start_time",
@@ -138,6 +138,31 @@ test("SA-056/057: three bound SELECTs give complete raw 20-member group and vide
     }
   }finally{db.close();}
 });
+test("SA-056/057: the 30-column video audit rejects unpaired UTF-16 in every text field",()=>{
+  const db=setup();
+  try{
+    const projection=SUBMITTED_VIDEO_AUDIT_COLUMNS.map(name=>'"'+name+'"').join(",");
+    const row=db.prepare("SELECT "+projection+" FROM videos WHERE id = ?").get("vid");
+    assert.ok(parseSubmittedVideoAuditBefore(row));
+    const numeric=new Set(["scheduled_time","app_like_count","score","score_updated_at","created_at","updated_at"]);
+    const textColumns=SUBMITTED_VIDEO_AUDIT_COLUMNS.filter(name=>!numeric.has(name));
+    assert.equal(textColumns.length,24);
+    for(const name of textColumns){
+      assert.equal(parseSubmittedVideoAuditBefore({...row,[name]:"\uD800"}),null,
+        name+" must reject an unpaired high surrogate");
+      assert.equal(parseSubmittedVideoAuditBefore({...row,[name]:"\uDC00"}),null,
+        name+" must reject an unpaired low surrogate");
+    }
+    for(const valid of [
+      {...row,title:"title\u0000with NUL"},
+      {...row,music:"valid \uFFFD replacement character"},
+      {...row,creator_display_name:"valid \uD83D\uDE00 surrogate pair"},
+      {...row,creator_profile_text:null},
+    ]) assert.ok(parseSubmittedVideoAuditBefore(valid));
+    assert.equal(parseSubmittedVideoAuditBefore({...row,title:null}),null);
+  }finally{db.close();}
+});
+
 test("SA-056/057: a 21st raw group member prevents partial 20-member release",()=>{
   const db=setup(Array.from({length:21},(_,i)=>slot("s"+i)));
   try{
