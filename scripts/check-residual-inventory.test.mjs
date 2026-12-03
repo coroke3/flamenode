@@ -159,9 +159,9 @@ test("T17: changing asset routing to Worker-first requires explicit review",()=>
   const changed=web.replace("run_worker_first = false","run_worker_first = true");
   assert.notEqual(changed,web);
   assert.throws(()=>checkResidualInventory({sources:{"wrangler.toml":changed}}),
-    /expected explicit assets\.run_worker_first = false/);
+    /unexpected assets\.run_worker_first/);
   assert.throws(()=>checkResidualInventory({sources:{"wrangler.toml":web.replace("run_worker_first = false","")}}),
-    /expected explicit assets\.run_worker_first = false/);
+    /unexpected assets\.run_worker_first/);
 });
 
 test("T18: malformed unquoted TOML IDs are never echoed in diagnostics",()=>{
@@ -672,7 +672,7 @@ test("T67: tracked observability and placement semantics cannot silently drift",
   const background=fast.replace("[observability]\nenabled = true",
     '[observability]\nenabled = true\n[placement]\nmode = "smart"');
   assert.throws(()=>extractConfigRows(obsOff,"wrangler.toml"),
-    /expected observability.enabled = true/);
+    /unexpected or disabled observability section/);
   assert.throws(()=>extractConfigRows(placementChanged,"wrangler.toml"),
     /unexpected placement.mode/);
   assert.throws(()=>extractConfigRows(withoutObservability,fastPath),
