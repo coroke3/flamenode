@@ -1310,7 +1310,7 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
       const trendingFile = path.join(root, "trending.json");
       fs.writeFileSync(trendingFile, JSON.stringify(TRENDING));
       let scratch, result, manifestWritten = false;
-      let commands = 0, gets = 0, puts = 0;
+      let commands = 0, gets = 0, puts = 0, budgetChecks = 0;
       const fetchFn = async (_url, init) => {
         assert.equal(init.method, "POST");
         const { sql, params } = JSON.parse(init.body);
@@ -1366,7 +1366,7 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
           finally { manifestWritten = fs.existsSync(path.join(scratch, "manifest.json")); }
         },
         run: async () => { commands++; },
-        checkBudget: () => STATIC_ASSET_TEST_REPORT,
+        checkBudget: () => { budgetChecks++; return STATIC_ASSET_TEST_REPORT; },
         apiArtifactBucket: {
           async get() { gets++; throw new Error("unexpected GET"); },
           async put() { puts++; throw new Error("unexpected PUT"); },
@@ -1379,13 +1379,15 @@ test("MIG-0509 regression: every final visibility inventory has a raw-row cap an
         assert.deepEqual(result.manifest.blockedKeys, expectedBlocked.sort());
         assert.deepEqual(result.manifest.allowedKeys, produced.result.manifest.allowedKeys);
         assert.equal(result.report.blockedKeys, expectedBlocked.length);
-        assert.deepEqual([commands, gets, puts], [2, 0, 0]);
+        assert.deepEqual([commands, gets, puts], [1, 0, 0]);
+        assert.equal(budgetChecks, 1, "successful build runs the static-asset preflight exactly once");
       } else {
         await assert.rejects(operation, { message: families[scenario.rejectAt].error });
         assert.deepEqual(inventories, families.slice(0, scenario.rejectAt + 1).map((_, i) => i));
         assert.equal(result, undefined);
         assert.equal(manifestWritten, false);
         assert.deepEqual([commands, gets, puts], [0, 0, 0]);
+        assert.equal(budgetChecks, 0, "rejected snapshot never reaches the static-asset preflight");
       }
       assert.ok(sends.length > 0 && sends.length <= 200);
       assert.ok(scratch);
@@ -1422,6 +1424,7 @@ test("MIG-0509 U03: build:public uses isolated snapshot paths and yields pages i
   // Snapshot E2E must not overwrite the shared default dist read by later parity tests.
   const siteOutput=path.join(fixtureDir,"site-output");
   const commands=[];
+  let budgetChecks=0;
   const isFull=process.env.REQUIRE_BUILT==="1";
   const runner=async command=>{
     commands.push(command);
@@ -1443,10 +1446,11 @@ test("MIG-0509 U03: build:public uses isolated snapshot paths and yields pages i
       "--now",String(NOW),"--generation","gen-1"],{
         env:{...process.env,FLAMENODE_D1_READ_TOKEN:"do-not-pass-to-astro",
           FLAMENODE_R2_READ_TOKEN:"do-not-pass-to-astro"},
-        run:runner,keepSnapshotDir:true,checkBudget:()=>STATIC_ASSET_TEST_REPORT,
+        run:runner,keepSnapshotDir:true,checkBudget:()=>{budgetChecks++;return STATIC_ASSET_TEST_REPORT;},
       });
   }finally{console.log=oldLog;}
-  assert.equal(commands.length,2);
+  assert.equal(commands.length,1);
+  assert.equal(budgetChecks,1,"successful build runs the static-asset preflight exactly once");
   assert.ok(report.keys>0);
   assert.ok(report.d1Statements<=200,"snapshot reader query count");
   assert.equal(report.d1ResponseBytes,null,"local SQLite build has no HTTP response-body bytes");
