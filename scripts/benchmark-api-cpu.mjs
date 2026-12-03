@@ -2452,7 +2452,28 @@ const benchXMergeIdentityRows = (source, target, sourceStatus = "approved") => [
 const benchXMergeRequestRow = (id, requestType, source, target, {
   status = "pending", parentId = null, snapshot = null, deadline = null, updatedAt = 60,
 } = {}) => ({
-  sql: "INSERT OR REPLACE INTO x_identity_requests (id,request_type,requested_by_auth_user_id,requested_x_id,source_x_user_id,target_x_user_id,parent_request_id,restore_snapshot_json,revert_deadline_at,status,requested_at,updated_at) VALUES (?,?,'bench-admin',NULL,?,?,?,?,?,?,50,?)",
+  // Re-preparing the same revert fixture must not delete its parent row:
+  // ON DELETE SET NULL would violate the child's required parent shape.
+  // Reset the omitted decision/bind fields to their INSERT defaults, too.
+  sql: `INSERT INTO x_identity_requests (id,request_type,requested_by_auth_user_id,requested_x_id,source_x_user_id,target_x_user_id,parent_request_id,restore_snapshot_json,revert_deadline_at,status,requested_at,updated_at) VALUES (?,?,'bench-admin',NULL,?,?,?,?,?,?,50,?)
+    ON CONFLICT(id) DO UPDATE SET
+      request_type=excluded.request_type,
+      requested_by_auth_user_id=excluded.requested_by_auth_user_id,
+      requested_x_id=excluded.requested_x_id,
+      source_x_user_id=excluded.source_x_user_id,
+      target_x_user_id=excluded.target_x_user_id,
+      parent_request_id=excluded.parent_request_id,
+      restore_snapshot_json=excluded.restore_snapshot_json,
+      revert_deadline_at=excluded.revert_deadline_at,
+      status=excluded.status,
+      requested_at=excluded.requested_at,
+      updated_at=excluded.updated_at,
+      decision_reason=excluded.decision_reason,
+      decided_by_auth_user_id=excluded.decided_by_auth_user_id,
+      decided_at=excluded.decided_at,
+      slot_bind_status=excluded.slot_bind_status,
+      slot_bind_attempt_count=excluded.slot_bind_attempt_count,
+      slot_bind_updated_at=excluded.slot_bind_updated_at`,
   params: [id, requestType, source, target, parentId, snapshot, deadline, status, updatedAt],
 });
 const benchXMergeSnapshot = (source, target) => JSON.stringify({

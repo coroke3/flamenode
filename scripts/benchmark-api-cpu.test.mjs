@@ -7516,7 +7516,12 @@ test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fix
         ["invalid", invalidStatus],
       ]) {
         const spec = scenario.kinds[kind](0, "cpu_merge_" + id + "_" + kind);
-        if (spec.setup) await target.exec(spec.setup);
+        if (spec.setup) {
+          await target.exec(spec.setup);
+          // Same parent+child setup must be replay-safe with real SQLite FKs.
+          // Do this outside the measured request, retaining the HTTP oracle.
+          if (id === "SA-095" || id === "SA-097") await target.exec(spec.setup);
+        }
         const actual = await target.run(spec);
         assert.equal(actual.status, expected, id + "/" + kind + " " + JSON.stringify(actual));
       }
