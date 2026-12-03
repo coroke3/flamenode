@@ -5,13 +5,15 @@ import { buildVideoEditPermissionGrantedNotification, type NotificationUrlEnv } 
 
 const styles = { addPanel: "vcollab-addPanel", badge: "vcollab-badge", badgeAccent: "vcollab-badgeAccent", badgeOk: "vcollab-badgeOk", badgeWarn: "vcollab-badgeWarn", badges: "vcollab-badges", calloutWarn: "vcollab-calloutWarn", candidateBtn: "vcollab-candidateBtn", candidateList: "vcollab-candidateList", dialog: "vcollab-dialog", dialogBackdrop: "vcollab-dialogBackdrop", dialogBody: "vcollab-dialogBody", dialogFooter: "vcollab-dialogFooter", dialogMessage: "vcollab-dialogMessage", dialogNote: "vcollab-dialogNote", dialogTitle: "vcollab-dialogTitle", feedbackErr: "vcollab-feedbackErr", feedbackOk: "vcollab-feedbackOk", fieldRow: "vcollab-fieldRow", intro: "vcollab-intro", previewBox: "vcollab-previewBox", root: "vcollab-root", row: "vcollab-row", rowActions: "vcollab-rowActions", rowHead: "vcollab-rowHead", rowIdentity: "vcollab-rowIdentity", rowList: "vcollab-rowList", rowStatus: "vcollab-rowStatus", rowSub: "vcollab-rowSub", section: "vcollab-section", sectionHint: "vcollab-sectionHint", sectionTitle: "vcollab-sectionTitle" } as const;
 
-type VideoCollabResult = { ok: boolean; message?: string };
+type VideoCollabResult = { ok: boolean; message?: string; sessionLost?: true };
 
 function unwrapWriteResult(r: VideoCollaboratorWriteResult): VideoCollabResult {
   if (r.status === "unavailable") throw new Error("mutation result unknown");
-  if (r.status === "anonymous") return { ok: false, message: "ログインが必要です。" };
+  if (r.status === "anonymous") return { ok: false, sessionLost: true, message: "ログインが必要です。" };
   if (r.status === "invalid") return { ok: false, message: r.message };
-  return r.data;
+  // Only the admitted HTTP status above can classify session loss. A
+  // JSON result may contain unknown fields; never propagate those flags.
+  return { ok: r.data.ok, message: r.data.message };
 }
 
 /**
@@ -58,6 +60,8 @@ interface Props {
   notificationUrlEnv: NotificationUrlEnv & { NODE_ENV: "production" | "development" | "test" };
   /** Inject route-level refetch; never optimistically change owner privileges. */
   onRefresh: () => void;
+  /** Optional owner-scoped callback to retire the enclosing private read. */
+  onSessionLost?: () => void;
 }
 
 type GrantDialogState = {
@@ -274,20 +278,24 @@ function VideoCollabPermsManagerForOwner({
   publicMembers = [],
   editPrivilegeMode = "normal",
   onRefresh,
+  onSessionLost,
   notificationPreview,
 }: Props & { notificationPreview: string | null }): React.ReactElement {
   const activeRef = React.useRef(false);
   const refreshRef = React.useRef(onRefresh);
+  const sessionLostCallbackRef = React.useRef(onSessionLost);
   React.useLayoutEffect(() => {
     activeRef.current = true;
     return () => { activeRef.current = false; };
   }, []);
   React.useLayoutEffect(() => {
     refreshRef.current = onRefresh;
-  }, [onRefresh]);
+    sessionLostCallbackRef.current = onSessionLost;
+  }, [onRefresh, onSessionLost]);
   const [pending, startTransition] = React.useTransition();
   const [writeFence] = React.useState(createPermissionWriteFence);
   const [reloadRequired, setReloadRequired] = React.useState(false);
+  const [sessionLost, setSessionLost] = React.useState(false);
   const [message, setMessage] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [grantDialog, setGrantDialog] = React.useState<GrantDialogState | null>(null);
@@ -342,6 +350,14 @@ function VideoCollabPermsManagerForOwner({
         // The request may already have committed on the server. Do not retry
         // or refresh a different owner; ignore its retired UI completion.
         if (!activeRef.current) return;
+        if (result.sessionLost === true) {
+          // Latch retirement before invoking the host; even an absent or
+          // throwing host must leave the standalone manager noninteractive.
+          blockUntilReload();
+          setSessionLost(true);
+          try { sessionLostCallbackRef.current?.(); } catch { /* Keep local denial. */ }
+          return;
+        }
         if (!result.ok) {
           setError(result.message ?? failureMessage);
           return;
@@ -444,6 +460,8 @@ function VideoCollabPermsManagerForOwner({
       </li>
     );
   };
+
+  if (sessionLost) return <p role="alert" className={styles.feedbackErr}>ログインが必要です。</p>;
 
   return (
     <div id="video-collab-perms" className={styles.root}>

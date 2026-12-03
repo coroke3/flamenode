@@ -210,7 +210,11 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
         response.ok !== (response.status === 200)) {
       throw new Error("unknown collaborator write outcome");
     }
-    return response;
+    // A verified direct 401 is authoritative at the headers. The shared
+    // sender otherwise awaits JSON first; a stalled/forged denial body must
+    // not retain the private editor. Supply a local empty 401 to that sender
+    // without reading the provider body or making another request.
+    return response.status === 401 ? new Response(null, { status: 401 }) : response;
   };
 }
 

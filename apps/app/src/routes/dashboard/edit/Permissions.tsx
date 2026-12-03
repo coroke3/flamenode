@@ -15,7 +15,7 @@ type ManagerHostInput = {
   authorityKey: string;
   notificationUrlEnv: NotificationUrlEnv & { NODE_ENV: NotificationRuntimeMode };
 };
-type ManagerHost = ManagerHostInput & { onRefresh: () => void };
+type ManagerHost = ManagerHostInput & { onRefresh: () => void; onSessionLost?: () => void };
 
 const reloadDocument = () => window.location.reload();
 
@@ -170,13 +170,24 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [refreshing, setRefreshing] = React.useState(false);
   const [refreshFailed, setRefreshFailed] = React.useState(false);
+  const [sessionLost, setSessionLost] = React.useState(false);
+  const sessionLostRef = React.useRef(false);
+  const onSessionLost = React.useCallback(() => {
+    sessionLostRef.current = true;
+    setSessionLost(true);
+    setSnapshot({ loader: load, result: { status: "anonymous" } });
+    setRefreshing(false);
+    setRefreshFailed(false);
+  }, [load]);
   const onRefresh = React.useCallback(() => {
+    if (sessionLostRef.current) return;
     setRefreshing(true);
     setRefreshFailed(false);
     setRefreshKey((value) => value + 1);
   }, []);
 
   React.useEffect(() => {
+    if (sessionLostRef.current) return;
     const controller = new AbortController();
     // A post-write refresh keeps the last committed read view on screen instead
     // of flashing SessionLoading. The manager is hidden while the receipt is
@@ -187,7 +198,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
       .then(() => load({ videoId: id, privilegeModes: modes, signal: controller.signal }))
       .then(
         (result) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || sessionLostRef.current) return;
           // Even an injected loader must supply the same bounded, coherent receipt.
           const ownedResult = result.status === "ok" && !validEditPermissionsReceipt(result.data, id, modes)
             ? { status: "invalid" as const }
@@ -203,7 +214,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
           setRefreshFailed(false);
         },
         () => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || sessionLostRef.current) return;
           if (preservePrevious) {
             setRefreshing(false);
             setRefreshFailed(true);
@@ -218,8 +229,9 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
     // Capture the committed view at the refresh boundary; refreshKey is the trigger.
     // Exact ordered values (including duplicates) are represented by queryKey.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, queryKey, load, refreshKey]);
+  }, [id, queryKey, load, refreshKey, sessionLost]);
 
+  if (sessionLost) return <LoginRequired next={"/dashboard/edit/" + encodeURIComponent(id) + "/permissions"} />;
 
   if (state.status === "loading") return <SessionLoading />;
   if (state.status === "invalid") {
@@ -243,7 +255,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
   if (state.status === "not_found") return <NotFound />;
   // The live route does not pass this adapter until MIG-0650 is DONE.
   const managerHost: ManagerHost | undefined = hostAdapterForTest
-    ? { ...hostAdapterForTest, onRefresh }
+    ? { ...hostAdapterForTest, onRefresh, onSessionLost }
     : undefined;
   return (
     <PermissionsReadView
@@ -359,6 +371,7 @@ export function PermissionsReadView({
                 authorityKey={managerHost.authorityKey}
                 notificationUrlEnv={managerHost.notificationUrlEnv}
                 onRefresh={managerHost.onRefresh}
+                onSessionLost={managerHost.onSessionLost}
               />
             ) : (
               <>

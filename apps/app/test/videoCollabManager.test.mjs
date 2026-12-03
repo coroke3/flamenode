@@ -482,3 +482,43 @@ test("MIG-0715 U03 grant preview and write address share the exact encoded video
     }
   } finally { await m.unmount(); globalThis.fetch = priorFetch; }
 });
+
+test("MIG-0715 U03: direct write 401 retires standalone manager even if host is absent or throws",async()=>{
+  const prior=globalThis.fetch;
+  for(const host of ["absent","normal","throws"]){
+    let writes=0,reads=0,lost=0;
+    globalThis.fetch=async()=>{writes++;return {status:401,ok:false,type:"basic",redirected:false,json:async()=>{reads++;return {ok:true,videoId:"vid 1",message:"PRIVATE_CANARY"}}}};
+    const m=await mount({onSessionLost:host==="absent"?undefined:()=>{lost++;if(host==="throws")throw Error("host")}});
+    try{
+      await press(button(m.container,"変更"));await press(button(m.container,"解除する"));
+      assert.equal(writes,1);assert.equal(reads,0);assert.equal(m.refreshed,0);
+      assert.equal(lost,host==="absent"?0:1);
+      assert.equal(m.container.querySelector("button,input,form,#video-collab-perms"),null);
+      assert.match(m.container.textContent,/ログインが必要です/);
+      assert.doesNotMatch(m.container.textContent,/PRIVATE_CANARY|共同作者|公開メンバー/);
+      await m.rerender({videoTitle:"same-owner-refresh",subjects:[editor({display_name:"replacement"})]});
+      assert.equal(m.container.querySelector("button,input,#video-collab-perms"),null);
+      assert.equal(writes,1);
+    }finally{await m.unmount();globalThis.fetch=prior}
+  }
+});
+
+test("MIG-0715 U03: non-401 JSON cannot forge session loss and a retired 401 cannot affect new authority",async()=>{
+  const prior=globalThis.fetch;
+  let lost=0,writes=0,resolveOld;
+  globalThis.fetch=async()=>{writes++;return new Response(JSON.stringify({ok:false,message:"known denial",sessionLost:true}),{status:403})};
+  const m=await mount({onSessionLost:()=>{lost++}});
+  try{
+    await press(button(m.container,"変更"));await press(button(m.container,"解除する"));
+    assert.equal(lost,0);assert.equal(m.refreshed,0);assert.match(m.container.textContent,/known denial/);
+    assert.equal(button(m.container,"変更").disabled,false);
+    globalThis.fetch=()=>{writes++;return new Promise(resolve=>{resolveOld=resolve})};
+    await press(button(m.container,"変更"));await press(button(m.container,"解除する"));
+    await m.rerender({authorityKey:"owner-B:2",subjects:[editor({display_name:"new owner"})]});
+    await act(async()=>resolveOld(new Response(null,{status:401})));await flush();
+    assert.equal(lost,0);assert.equal(writes,2);assert.equal(m.refreshed,0);
+    assert.match(m.container.textContent,/new owner/);
+    assert.doesNotMatch(m.container.textContent,/ログインが必要です/);
+    assert.equal(button(m.container,"変更").disabled,false);
+  }finally{if(resolveOld)resolveOld(new Response(null,{status:401}));await m.unmount();globalThis.fetch=prior}
+});

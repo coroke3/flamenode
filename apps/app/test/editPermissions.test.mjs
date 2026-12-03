@@ -1605,3 +1605,57 @@ test("MIG-0715 U03b: wrong explicit mode on refresh retires private inventory an
     globalThis.fetch = previousFetch;
   }
 });
+
+test("MIG-0715 SA-082/084: only a direct 401 retires the session without reading its body", async () => {
+  for(const call of [
+    fn=>upsertVideoCollaborator({videoId:"v",xUserId:"valid",displayName:"A",canEdit:true,notify:false},fn),
+    fn=>applyVideoCollaboratorPermissionsBatch({videoId:"v",notify:false,intents:[{x_user_id:"valid",display_name:"A",intent:"off"}]},fn),
+  ]){
+    for(const type of [undefined,"basic","cors","default","opaque","opaqueredirect","error"]){
+      for(const redirected of [false,true])for(const ok of [false,true]){
+        for(const status of [0,200,302,400,401,403,409,500,401.5]){
+          let requests=0,reads=0;
+          const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
+            (status===200||(status>=400&&status<500))&&ok===(status===200);
+          const payload=status===200?{ok:true,videoId:"v"}:{ok:false,message:"PRIVATE_CANARY",sessionLost:true};
+          const result=await call(async(_path,init)=>{
+            requests++;assert.equal(init.redirect,"error");
+            return {type,redirected,ok,status,json:async()=>{reads++;return payload}};
+          });
+          const expected=!direct?{status:"unavailable"}:status===401?{status:"anonymous"}:{status:"ok",data:payload};
+          assert.deepEqual(result,expected);
+          assert.equal(requests,1);
+          assert.equal(reads,direct&&status!==401?1:0);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0715 U03b: direct write 401 evicts the whole permission receipt without a refresh", async () => {
+  for(const operation of ["grant","revoke"]){
+    const previousFetch=globalThis.fetch;
+    let writes=0,loads=0,reads=0;
+    const data=permissionReceipt("A","retired-secret");
+    data.publicMembers=[{x_user_id:"second",display_name:"公開メンバー",role:null,can_edit:0}];
+    const load=async()=>{loads++;return ok(data)};
+    globalThis.fetch=async(_path,init)=>{
+      writes++;assert.equal(init.method,operation==="grant"?"PUT":"POST");
+      return {status:401,ok:false,redirected:false,type:"basic",json:async()=>{reads++;throw Error("PRIVATE_CANARY")}};
+    };
+    const m=await mountPermissions("/dashboard/edit/A/permissions?privileged=admin",load,undefined,managerHostForTest);
+    try{
+      assert.ok(m.container.querySelector("#video-collab-perms"));
+      await press(m.container,operation==="grant"?"公開メンバー @second":"変更");
+      await press(m.container,operation==="grant"?"付与のみ":"解除する");
+      assert.equal(writes,1);assert.equal(loads,1);assert.equal(reads,0);
+      assert.match(m.container.textContent,/ログインが必要です/);
+      assert.doesNotMatch(m.container.textContent,/retired-secret|PRIVATE_CANARY|共同編集者|編集できる人を管理/);
+      assert.equal(m.container.querySelector("#video-collab-perms,button,input,form,nav"),null);
+      const link=m.container.querySelector("a");
+      assert.ok(link);
+      const next=new URL(link.href,"https://flamenode.test").searchParams.get("next");
+      assert.equal(next,"/dashboard/edit/A/permissions");
+    }finally{await m.unmount();globalThis.fetch=previousFetch}
+  }
+});
