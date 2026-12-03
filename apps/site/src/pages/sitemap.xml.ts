@@ -101,14 +101,25 @@ export async function loadSitemapCanonicalVideoPages(
   if (candidateVideoIds && candidateVideoIds.size > 500) {
     throw new RangeError("[sitemap] video candidate limit exceeded (500)");
   }
+  // ReadonlySet is a type-level contract. Capture the admitted candidates
+  // before the first awaited detail read; a retained caller Set can otherwise
+  // grow, lose entries or change iteration order during source I/O.
+  const candidates = candidateVideoIds ? new Set<string>() : undefined;
+  if (candidateVideoIds && candidates) {
+    let count = 0;
+    for (const id of candidateVideoIds) {
+      if (++count > 500) throw new RangeError("[sitemap] video candidate limit exceeded (500)");
+      candidates.add(id);
+    }
+  }
   // A configured build must never silently scan every manifest detail when
   // a caller forgets to pass the verified sitemap index's candidate set.
-  if (access && !candidateVideoIds) {
+  if (access && !candidates) {
     throw new TypeError("[sitemap] verified video candidate set is required");
   }
   if (!access) {
     return Object.entries(FIXTURE_VIDEO_DETAIL_PAYLOADS)
-      .filter(([id]) => !candidateVideoIds || candidateVideoIds.has(id))
+      .filter(([id]) => !candidates || candidates.has(id))
       .map(([id, raw]) => canonicalVideoPage(id, raw, `fixture:${id}`));
   }
   const manifest = access.options.manifest;
@@ -125,7 +136,7 @@ export async function loadSitemapCanonicalVideoPages(
   // validates all published pages and the route map.
   const allowed = new Set(manifest.allowedKeys);
   const blocked = new Set(manifest.blockedKeys);
-  for (const id of candidateVideoIds ?? []) {
+  for (const id of candidates ?? []) {
     // Only keys that could be emitted by the static detail page are eligible.
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
     const key = `snapshot/video-detail/${id}.json`;

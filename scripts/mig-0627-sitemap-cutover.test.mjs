@@ -550,3 +550,57 @@ test("MIG-0627 U02a T23: a broken diagnostic sink cannot mask valid or corrupt s
   assert.deepEqual(unavailable.reads, [SITEMAP_VIDEOS_KEY]);
   assert.equal(warnings, 0);
 });
+
+test("MIG-0627 U02a: sitemap captures the bounded index candidate set before detail I/O", async () => {
+  const original = ["vid-aaa", "vid-bbb"];
+  const extras = Array.from({ length: 501 }, (_, i) => "vid-late-" + i);
+  const detailKey = id => "snapshot/video-detail/" + id + ".json";
+  for (const mutate of [
+    candidates => { for (const id of extras) candidates.add(id); },
+    candidates => { candidates.delete("vid-bbb"); candidates.add(extras[0]); },
+    candidates => { candidates.clear(); for (const id of extras) candidates.add(id); },
+    candidates => { candidates.delete("vid-bbb"); candidates.add("vid-aaa"); },
+  ]) {
+    const fixture = accessWith();
+    const candidates = new Set(original);
+    fixture.access.options.manifest.allowedKeys.push(...[...original, ...extras].map(detailKey));
+    let release, entered;
+    const blocked = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    fixture.access.source.read = async key => {
+      fixture.reads.push(key);
+      if (fixture.reads.length === 1) { entered(); await blocked; }
+      const id = key.slice("snapshot/video-detail/".length, -".json".length);
+      const raw = FIXTURE_VIDEO_DETAIL_PAYLOADS[id];
+      // Any unrelated detail lookup is a regression, not an acceptable skip.
+      if (!raw) throw new Error("unadmitted candidate read");
+      return buildEnvelope(raw, { key });
+    };
+    const pending = loadSitemapCanonicalVideoPages(fixture.access, candidates);
+    await started;
+    try { mutate(candidates); } finally { release(); }
+    const pages = await pending;
+    assert.deepEqual(pages.map(page => page.videoId), original);
+    assert.deepEqual(fixture.reads, original.map(detailKey));
+    assert.equal(fixture.metrics.reads, 2);
+    assert.equal(fixture.metrics.accepted, 2);
+    assert.equal(fixture.metrics.rejected, 0);
+  }
+
+  // The capture itself is bounded even if a nonstandard Set reports a stale
+  // or inconsistent size. Never consume an unbounded iterator before rejecting.
+  for (const access of [null, accessWith().access]) {
+    let yielded = 0;
+    class UnderreportedSet extends Set {
+      get size() { return 1; }
+      *[Symbol.iterator]() {
+        for (const id of extras) { yielded++; yield id; }
+        throw new Error("capture read past cap");
+      }
+    }
+    await assert.rejects(loadSitemapCanonicalVideoPages(access, new UnderreportedSet()),
+      /video candidate limit exceeded \(500\)/);
+    assert.equal(yielded, 501);
+    if (access) assert.equal(access.options.metrics.reads, 0);
+  }
+});
