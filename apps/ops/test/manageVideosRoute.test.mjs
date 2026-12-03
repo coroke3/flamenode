@@ -207,7 +207,7 @@ test("MIG-0724 U02/U03: CURRENT event shell uses admitted title, pending count, 
   for (const scenario of [
     {suffix:"?status=pending",filter:"pending",count:1,admin:false,accent:"#123456",active:"pending"},
     {suffix:"?status=pending",filter:"pending",count:0,admin:true,accent:null,active:"pending"},
-    {suffix:"?status=all",filter:"",count:27,admin:true,accent:" #AbC ",active:"content"},
+    {suffix:"?status=all",filter:"",count:1,admin:true,accent:" #AbC ",active:"content"},
     {suffix:"/vid%2F1",count:0,admin:false,accent:"red; color: blue",active:"content"},
     {suffix:"/vid%2F1",count:12,admin:true,accent:"#12345678",active:"content"},
   ]) {
@@ -294,6 +294,39 @@ test("MIG-0724 U03b: mixed-event detail fails closed and recovers by one explici
       assert.ok(ui.target.querySelector(".manage-event-page-shell"));
       assert.equal(ui.target.querySelectorAll("form,button").length,0);
       assert.ok(calls.every(c=>c.path==="/api/manage/events/event%2F1/videos/vid%2F1"&&c.init.method==="GET"&&c.init.redirect==="error"));
+    }finally{await ui.cleanup()}
+  }
+});
+
+test("MIG-0724 U02: wrong all-filter count or label hides queue until explicit fresh GET", async () => {
+  for(const fault of ["count","label"]){
+    const calls=[];
+    const fetchFn=async(path,init)=>{
+      calls.push({path,init});
+      const data={...listFixture(),statusFilter:"",isReviewFilter:false,filterLabel:"すべて"};
+      if(calls.length===1){
+        data.rows=[{...data.rows[0],title:"INCOHERENT_PRIVATE_ROW"}];
+        if(fault==="count")data.pendingCount=2;else data.filterLabel="無効化";
+      }else data.rows=[{...data.rows[0],title:"RECOVERED_ALL_QUEUE"}];
+      return response(200,data);
+    };
+    const ui=await renderRoute("/manage/events/event%2F1/videos?status=all",{
+      list:React.createElement(ManageVideosRoute,{fetchFn}),detail:React.createElement(ManageVideoDetailRoute,{fetchFn}),
+    });
+    try{
+      assert.ok(ui.target.querySelector('[role="alert"]'));
+      assert.equal(ui.target.querySelector(".manage-event-page-shell"),null);
+      assert.doesNotMatch(ui.target.textContent,/INCOHERENT_PRIVATE_ROW|審査待ちはありません/);
+      assert.equal(ui.target.querySelectorAll("a,form").length,0);
+      assert.equal(calls.length,1);
+      const retry=ui.target.querySelector("button");
+      assert.equal(retry.textContent,"再取得");
+      await React.act(async()=>retry.click());
+      assert.equal(calls.length,2);
+      assert.match(ui.target.textContent,/RECOVERED_ALL_QUEUE/);
+      assert.ok(ui.target.querySelector(".manage-event-page-shell"));
+      assert.equal(ui.target.querySelectorAll("form,button").length,0);
+      assert.ok(calls.every(c=>c.path==="/api/manage/events/event%2F1/videos?status=&offset=0"&&c.init.method==="GET"&&c.init.redirect==="error"));
     }finally{await ui.cleanup()}
   }
 });

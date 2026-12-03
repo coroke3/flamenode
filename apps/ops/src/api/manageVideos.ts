@@ -41,27 +41,58 @@ export function readManageVideoJson(fetchFn: OpsFetch, path: string, signal?: Ab
     return response;
   }, path, signal);
 }
-function validPage(raw: unknown, eventId: string, filter: string, offset: number): ManageVideosResponse | null {
-  const parsed = ManageVideosResponseSchema.safeParse(raw);
-  if (!parsed.success) return null;
-  const page = parsed.data;
-  if (page.event.id !== eventId || page.statusFilter !== filter ||
-    page.offset !== offset || page.pageSize !== PAGE_SIZE || page.rows.length > PAGE_SIZE ||
-    page.pendingCount < 0 || !Number.isSafeInteger(page.pendingCount)) return null;
+// CURRENT distinguishes the group label "無効" from the exact voided status.
+function expectedFilterLabel(filter: string): string | undefined {
+  if (filter === "") return "すべて";
+  if (filter === "pending") return "審査待ち";
+  if (filter === "voided") return "無効化";
+  return VIDEO_FILTERS.find(item => item.value === filter)?.label;
+}
+function validQueueRows(page: ManageVideosResponse, eventId: string, filter: string, offset: number, limit: number): boolean {
+  const label = expectedFilterLabel(filter);
+  if (label === undefined || page.filterLabel !== label ||
+    page.event.id !== eventId || page.statusFilter !== filter ||
+    page.offset !== offset || page.pageSize !== PAGE_SIZE || page.rows.length > limit ||
+    page.pendingCount < 0 || !Number.isSafeInteger(page.pendingCount)) return false;
   // Match CURRENT/Hono group aliases; the all filter also admits legacy statuses.
   const expectedStatus = filter === "review" ? "pending" : filter === "closed" ? "voided" : filter;
-  if (page.isReviewFilter !== (expectedStatus === "pending")) return null;
+  if (page.isReviewFilter !== (expectedStatus === "pending")) return false;
   // Hono derives the pending count and queue in the same SQL statement.
-  // A review page must contain its exact slice of that count, not an
-  // apparent empty/short queue while pending work still exists.
-  if (page.isReviewFilter && page.rows.length !== Math.min(PAGE_SIZE, Math.max(0, page.pendingCount - offset))) return null;
+  // A review page/combined list must contain its exact slice of that count.
+  if (page.isReviewFilter && page.rows.length !== Math.min(limit, Math.max(0, page.pendingCount - offset))) return false;
   // A malformed page must never be interpreted as authorized event data.
   for (const row of page.rows) {
     if ((expectedStatus !== "" && row.visibility_status !== expectedStatus) ||
       encodeManageVideoSegment(row.id) === null || !Number.isSafeInteger(row.created_at) || row.required_unanswered_count < 0 ||
-      !Number.isSafeInteger(row.required_unanswered_count)) return null;
+      !Number.isSafeInteger(row.required_unanswered_count)) return false;
   }
-  return page;
+  return true;
+}
+
+/** The all-filter includes every status, including legacy statuses. At the
+ * CURRENT 200-row cap some pending rows may lie outside the visible prefix.
+ * A short traversal is complete; its pending rows must exactly match count.
+ */
+function validAllPendingCount(filter: string, pendingCount: number, visiblePending: number, complete: boolean): boolean {
+  return filter !== "" || (visiblePending <= pendingCount && (!complete || visiblePending === pendingCount));
+}
+
+/** Defense at the direct presenter seam as well as the actual GET client. */
+export function validManageVideosReceipt(page: ManageVideosResponse, eventId: string, filter: string): boolean {
+  if (!validQueueRows(page, eventId, filter, 0, MAX_ROWS)) return false;
+  const seen = new Set<string>();
+  let pending = 0;
+  for (const row of page.rows) {
+    if (seen.has(row.id)) return false;
+    seen.add(row.id);
+    if (row.visibility_status === "pending") pending += 1;
+  }
+  return validAllPendingCount(filter, page.pendingCount, pending, page.rows.length < MAX_ROWS);
+}
+function validPage(raw: unknown, eventId: string, filter: string, offset: number): ManageVideosResponse | null {
+  const parsed = ManageVideosResponseSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  return validQueueRows(parsed.data, eventId, filter, offset, PAGE_SIZE) ? parsed.data : null;
 }
 function sameHeader(a: ManageVideosResponse, b: ManageVideosResponse): boolean {
   return a.isAdmin === b.isAdmin &&
@@ -97,6 +128,7 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
       let first: ManageVideosResponse | null = null;
       const combined: ManageVideosResponse["rows"] = [];
       const encoder = new TextEncoder();
+      let visiblePending = 0;
       let previous: { createdAt: number; id: Uint8Array } | null = null;
       for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
         if (signal?.aborted) return { status: "unavailable" };
@@ -116,6 +148,10 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
           previous = { createdAt: row.created_at, id };
           seen.add(row.id);
           combined.push(row);
+          if (row.visibility_status === "pending") visiblePending += 1;
+        }
+        if (!validAllPendingCount(filter, page.pendingCount, visiblePending, page.rows.length < PAGE_SIZE)) {
+          return { status: "unavailable" };
         }
         if (page.rows.length < PAGE_SIZE ||
             (page.isReviewFilter && combined.length === page.pendingCount)) break;

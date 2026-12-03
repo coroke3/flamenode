@@ -15,10 +15,11 @@ const row = id => ({
 });
 // Positive pagination fixtures follow the actual SQL descending order.
 const orderedRow = (i, id = `v${i}`) => ({ ...row(id), created_at: 1730000000 - i });
+const filterLabels = {"":"すべて",review:"審査待ち",pending:"審査待ち",public:"公開",private:"非公開",closed:"無効",voided:"無効化"};
 const page = (offset, rows, options = {}) => ({
   isAdmin: false, event: { id: "event/1", title: "イベント", accent_color: null },
   pendingCount: 150, canApproveVideoStatus: true, statusFilter: "review",
-  filterLabel: "審査待ち", isReviewFilter: true,
+  filterLabel: filterLabels[options.statusFilter ?? "review"], isReviewFilter: true,
   offset, pageSize: 100, rows, ...options,
 });
 const create = fn => createManageVideosApi(fn);
@@ -99,7 +100,7 @@ test("MIG-0724 U02 T05: deny approve UI when staff lacks video.status; no previo
   const render = (result, statusFilter = "review", eventId = "event/1") =>
     new JSDOM(renderToStaticMarkup(h(MemoryRouter, null,
       h(EventVideosContent, { eventId, statusFilter, result, refresh() {} })))).window.document;
-  const denied = render({ status: "ok", data: page(0, [row("v1")], { canApproveVideoStatus: false }) });
+  const denied = render({ status: "ok", data: page(0, [row("v1")], { canApproveVideoStatus: false, pendingCount: 1 }) });
   assert.equal(denied.querySelectorAll('a[href*="/videos/v1"]').length, 0);
   assert.equal(denied.querySelectorAll("button").length, 0);
   assert.ok(denied.querySelector('a[href="/dashboard/edit/v1?privileged=event"]'), "non-Ops dashboard edit link must remain a document link");
@@ -108,7 +109,7 @@ test("MIG-0724 U02 T05: deny approve UI when staff lacks video.status; no previo
   assert.doesNotMatch(staleEvent.body.textContent, /secret/);
   const staleFilter = render({ status: "ok", data: page(0, [row("secret")]) }, "");
   assert.doesNotMatch(staleFilter.body.textContent, /secret/);
-  const empty = render({ status: "ok", data: page(0, []) });
+  const empty = render({ status: "ok", data: page(0, [], { pendingCount: 0 }) });
   assert.match(empty.body.textContent, /審査待ちはありません/);
   assert.equal(empty.querySelector('nav[aria-label="公開状態フィルタ"] [aria-current="page"]')?.textContent, "審査待ち");
   const forbidden = render({ status: "forbidden" });
@@ -131,7 +132,7 @@ test("MIG-0724 U02: each selected status receipt and its review flag must match 
             offset === 100 && currentOffset === 0
               ? Array.from({ length: 100 }, (_, i) => ({ ...orderedRow(i), visibility_status: expected || "public" }))
               : [{ ...orderedRow(200, "last"), visibility_status: status }],
-            { ...header, pendingCount: offset === 100 ? 101 : 1 }));
+            { ...header, pendingCount: filter === "" ? (status === "pending" ? 1 : 0) : offset === 100 ? 101 : 1 }));
         });
         const result = await api.getList("event/1", filter);
         const permitted = !expected || expected === status;
@@ -182,7 +183,7 @@ test("MIG-0724 U02: invalid event and video segments fail closed before requests
       assert.deepEqual(result, { status: "unavailable" });
       assert.equal(n, offset === 100 ? 2 : 1);
     }
-    const malformedRow = render("event/1", { status: "ok", data: page(0, [row(id)]) });
+    const malformedRow = render("event/1", { status: "ok", data: page(0, [row(id)], { pendingCount: 1 }) });
     assert.ok(malformedRow.querySelector('[role="alert"]'));
     assert.equal(malformedRow.querySelectorAll("a").length, 0);
     assert.equal(malformedRow.querySelectorAll("button").length, 1);
@@ -282,7 +283,7 @@ test("MIG-0724 U02: complete review pages agree with the same-statement pending 
   // Other status filters do not have a count for their selected subset.
   for (const [filter, status] of [["", "private"], ["public", "public"], ["private", "private"], ["closed", "voided"]]) {
     const result = await create(async () => response(200, page(0, [{ ...row("one"), visibility_status: status }],
-      { statusFilter: filter, isReviewFilter: false, pendingCount: 150 }))).getList("event/1", filter);
+      { statusFilter: filter, isReviewFilter: false, pendingCount: filter === "" ? 0 : 150 }))).getList("event/1", filter);
     assert.equal(result.status, "ok");
     assert.equal(result.data.rows.length, 1);
   }
@@ -306,5 +307,85 @@ test("MIG-0724 U02: direct receipt only for each queue page, stop without parsin
     assert.deepEqual(result, { status: "unavailable" });
     assert.equal(decoded, 0);
     assert.equal(calls, badPage === 0 ? 1 : 2);
+  }
+});
+
+test("MIG-0724 U02: canonical filter labels and complete all-filter count bind both pages", async () => {
+  for (const [filter,label] of Object.entries(filterLabels)) {
+    const status = filter === "review" || filter === "pending" ? "pending" : filter === "closed" ? "voided" : filter || "public";
+    const review = status === "pending";
+    const data = page(0, [{ ...row("video"), visibility_status: status }],
+      { statusFilter:filter, filterLabel:label, isReviewFilter:review, pendingCount:review ? 1 : 0 });
+    for (const badLabel of [label+" ", "", "FOREIGN_LABEL", ...Object.values(filterLabels).filter(x=>x!==label)]) {
+      let calls=0;
+      const api=create(async()=>{calls++;return response(200,{...data,filterLabel:badLabel});});
+      assert.deepEqual(await api.getList("event/1",filter),{status:"unavailable"});
+      assert.equal(calls,1);
+    }
+    assert.equal((await create(async()=>response(200,data)).getList("event/1",filter)).status,"ok");
+  }
+  const allRows=(offset,n,pending)=>Array.from({length:n},(_,i)=>({
+    ...orderedRow(offset+i),visibility_status:i<pending?"pending":i%2?"public":"legacy_unknown",
+  }));
+  for (const [count,firstN,firstP,secondN,secondP,accepted,callsExpected] of [
+    [0,0,0,0,0,true,1],[1,0,0,0,0,false,1],
+    [1,2,1,0,0,true,1],[2,2,1,0,0,false,1],[0,2,1,0,0,false,1],
+    [0,100,1,0,0,false,1],[1,100,1,0,0,true,2],
+    [3,100,1,2,2,true,2],[4,100,1,2,2,false,2],
+    [2,100,1,2,2,false,2],[0,100,0,100,0,true,2],
+    [300,100,1,100,2,true,2],[2,100,1,100,2,false,2],
+  ]) {
+    let calls=0;
+    const result=await create(async()=>{const i=calls++;
+      return response(200,page(i*100,i?allRows(100,secondN,secondP):allRows(0,firstN,firstP),
+        {statusFilter:"",isReviewFilter:false,pendingCount:count}));
+    }).getList("event/1","all");
+    assert.equal(result.status,accepted?"ok":"unavailable");
+    assert.equal(calls,callsExpected);
+    if(accepted)assert.equal(result.data.rows.length,firstN+(calls===2?secondN:0));
+  }
+  for(const filter of ["closed","voided"]){
+    let calls=0;
+    const result=await create(async()=>{const i=calls++;
+      return response(200,page(i*100,Array.from({length:i?1:100},(_,j)=>({
+        ...orderedRow(i*100+j),visibility_status:"voided",
+      })),{statusFilter:filter,isReviewFilter:false,filterLabel:i?filterLabels[filter==="closed"?"voided":"closed"]:filterLabels[filter]}));
+    }).getList("event/1",filter);
+    assert.deepEqual(result,{status:"unavailable"});assert.equal(calls,2);
+  }
+});
+
+test("MIG-0724 U02: direct combined receipt rejects wrong filter, incomplete count and duplicate rows", () => {
+  const render=(data,filter)=>new JSDOM(renderToStaticMarkup(h(MemoryRouter,null,
+    h(EventVideosContent,{eventId:"event/1",statusFilter:filter,result:{status:"ok",data},refresh(){}})))).window.document;
+  const good=page(0,[row("one")],{pendingCount:1});
+  const all=page(0,[row("one"),{...orderedRow(1),visibility_status:"legacy_unknown"}],
+    {statusFilter:"",isReviewFilter:false,pendingCount:1});
+  for(const [data,filter] of [
+    [{...good,filterLabel:"FOREIGN_LABEL"},"review"],
+    [{...good,pendingCount:2},"review"],
+    [{...good,isReviewFilter:false},"review"],
+    [{...good,rows:[{...row("one"),visibility_status:"public"}]},"review"],
+    [{...good,rows:[row("one"),row("one")],pendingCount:2},"review"],
+    [{...good,rows:[{...row("one"),required_unanswered_count:-1}]},"review"],
+    [{...good,offset:100},"review"],
+    [{...good,pageSize:200},"review"],
+    [{...all,pendingCount:0},""],
+    [{...all,pendingCount:2},""],
+    [{...all,statusFilter:"review"},""],
+    [page(0,Array.from({length:201},(_,i)=>orderedRow(i)),{pendingCount:201}),"review"],
+  ]){
+    const doc=render(data,filter);
+    assert.ok(doc.querySelector('[role="alert"]'));
+    assert.equal(doc.querySelector("button")?.textContent,"再取得");
+    assert.equal(doc.querySelectorAll("a,form").length,0);
+    assert.doesNotMatch(doc.body.textContent,/作品・審査|FOREIGN_LABEL|審査待ちはありません/);
+    doc.defaultView.close();
+  }
+  for(const [data,filter] of [[good,"review"],[all,""],[page(0,Array.from({length:200},(_,i)=>({...orderedRow(i),visibility_status:"public"})),{statusFilter:"",isReviewFilter:false,pendingCount:300}),""]]){
+    const doc=render(data,filter);
+    assert.ok(doc.querySelector(".manage-event-page-shell"));
+    assert.equal(doc.querySelector('[role="alert"]'),null);
+    doc.defaultView.close();
   }
 });
