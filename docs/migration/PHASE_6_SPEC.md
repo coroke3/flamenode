@@ -3406,12 +3406,12 @@ npm run check:public-api-leaks
 #### Rollback
 PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・旧 Next は変わらない。
 
-### MIG-0689: shared request-local write admission snapshot (D-19-2, #893 prerequisite)
+### MIG-0689: shared request-local write admission snapshot (2026-11-27 P0 recovery, #893 prerequisite)
 - **Model:** lead
 - **Readiness:** NEEDS_REFINEMENT — 2026-11-27 P0 direction approved; high-risk Lead implementation/evidence still IN_PROGRESS
 - **Recipe:** R-API
 - **Runtime:** S3
-- **Depends on:** MIG-0602 / **Decisions:** D-19-2 (2026-11-27)
+- **Depends on:** MIG-0602 / **Decisions:** [2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain) (D-19-2 applies only to its separate PR ownership coordination)
 - **Coordinates with:** MIG-0638 (#519), MIG-0657 (#512), MIG-0644 (#522), MIG-0603 (#523), MIG-0662 (#690); resource owners retain their own handlers
 - **Verified against:** `86608709455937e6512bc6f413f04f7271f5f440` (2026-11-27)
 
@@ -3478,7 +3478,7 @@ npm run check:project-docs
 - [ ] Focused API guard suite, full API workspace tests, typecheck and project-docs pass.
 - [ ] One-read success path, missing-settings semantics, ToS/CostGuard failure provenance, identity and active-X order pass.
 - [ ] Real-cookie Hono read/bind/batch accounting is recorded for allowed, denied, provider-failure and CAS paths.
-- [ ] Each dependent S3 route independently meets <=3 pre-reads + one atomic audited batch; this task alone cannot mark #893 DONE.
+- [ ] Each dependent S3 route independently meets <=3 pre-reads + one atomic audited batch; this task alone cannot mark #893 DONE. Resource owners may produce exact integrated-candidate evidence before their PRs merge; evidence prerequisites are not reciprocal hard DONE dependencies. MIG-0607 requires MIG-0689 DONE. #954 remains a separate blocked design disposition; no production decoder/actor-snapshot or retention acceptance waiver, no implicit schema/reference adoption.
 - [ ] Non-production `wrangler tail cpuTime` samples meet ZERO_1102 §5 (normal/limit/invalid/true-cold, >=50 each, warm max <8 ms).
 - [ ] Qualified independent review of the final exact SHA.
 
@@ -3498,7 +3498,7 @@ Revert the MIG-0689 source/test commits or close the Draft PR. The change is req
 - **Readiness:** NEEDS_REFINEMENT — Phase Gate はエージェントが自動承認しない
 - **Recipe:** R-EVIDENCE
 - **Runtime:** N
-- **Depends on:** MIG-0606, MIG-0631, MIG-0632, MIG-0634..MIG-0648, MIG-0650..MIG-0664 / **Decisions:** D-14-14, D-15-15, D-16-13, D-17-12
+- **Depends on:** MIG-0606, MIG-0631, MIG-0632, MIG-0634..MIG-0648, MIG-0650..MIG-0664, MIG-0689 / **Decisions:** D-14-14, D-15-15, D-16-13, D-17-12; [2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain)
 - **Verified against:** `a1b910b4` (2026-10-25)
 #### Source snapshot
 - `route-handlers/README.md` の RH-001〜033（33メソッド）。RH-010/011（Auth.js）は Phase 8 まで旧 Next。
@@ -3508,7 +3508,7 @@ Revert the MIG-0689 source/test commits or close the Draft PR. The change is req
 - 変更: `docs/migration/API_MATRIX.md`（33メソッドの移行先・fallback・テスト）, `docs/migration/STATUS.md`（承認後だけ）
 #### Micro-units
 - **U01 matrix**: 33メソッドすべてに Hono の場所、method 単位の routing、契約テスト、未移行の明示的な fallback を記録。SA は担当 MIG と `DOCUMENTED DIFFERENCE`（D-0603-1、D-13-41、MIG-0631 L3/L5、D-13-46、D-13-49）を一覧にする。
-- **U02 review**: 独立レビューと人間の Phase Gate 承認を依頼。
+- **U02 review**: MIG-0689 の独立受入・各 S3 route の実測・最終HEAD必須CIを確認し、2026-11-27 owner policy に従う独立Leadの非本番 Phase Gate レビューを依頼。本番切替は別途明示承認。
 #### Test cases
 | ID | 入力/操作 | 期待 |
 | --- | --- | --- |
@@ -3526,9 +3526,10 @@ npm run check:project-docs
 #### DONE checklist
 - [ ] 33メソッドの disposition が揃っている
 - [ ] RH-017 認証済み `/api/health/deep` が CURRENT の検査本体と一致している（MIG-0626 U07。MIG-0601 の fail-closed 仮実装が残っていない）
-- [ ] 独立レビューの APPROVE と人間の Phase Gate 承認
+- [ ] MIG-0689 が DONE、対象 S3 route ごとの実cookie・D1予算・原子的監査・実Workerd CPU受入が揃っている（共有read削減だけでは不可）
+- [ ] 必須検証と独立Leadの APPROVE（2026-11-27 owner policy）。本番切替は別途明示承認
 #### STOP
-- 人間の承認なしに STATUS を DONE にしない。
+- 必須検証・依存完了・独立Leadレビューなしに STATUS を DONE にしない。本番切替・本番データ/Route/Secrets等は別途明示承認。
 - Auth.js を Hono へ移したと記録しない。
 #### Rollback
 Gate のPRをrevert。
