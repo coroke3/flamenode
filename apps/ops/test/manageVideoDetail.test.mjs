@@ -160,3 +160,30 @@ test("MIG-0724 U03: malformed route IDs fail closed before fetch and ordinary en
   }
   assert.equal(requests.length, 8);
 });
+
+test("MIG-0724 U03: detail refuses redirected/opaque receipts before decoding protected data", async () => {
+  const receipts = [
+    ...[300,301,302,303,304,307,308,399].map(status => ({ status })),
+    { status: 0, type: "opaqueredirect" }, { status: 0, type: "opaque" }, { status: 0, type: "error" },
+    { status: 200, type: "opaque" }, { status: 200, type: "opaqueredirect" },
+    ...[200,401,403,404,501].map(status => ({ status, redirected: true })),
+  ];
+  for (const receipt of receipts) {
+    let calls = 0, decoded = 0;
+    const result = await createManageVideoDetailApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/manage/events/event%2F1/videos/vid%2F1");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.credentials, "same-origin");
+      return { ...receipt, json: async () => { decoded++; return fixture(); } };
+    }).getDetail("event/1", "vid/1");
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(decoded, 0);
+    assert.equal(calls, 1);
+  }
+  const denied = await createManageVideoDetailApi(async (_path, init) => {
+    assert.equal(init.redirect, "error");
+    return json(403, { redirect: "/dashboard" });
+  }).getDetail("event/1", "vid/1");
+  assert.deepEqual(denied, { status: "forbidden", redirect: "/dashboard" });
+});

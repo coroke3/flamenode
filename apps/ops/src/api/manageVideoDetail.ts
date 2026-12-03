@@ -1,6 +1,7 @@
 /** MIG-0724 U03: read-only detail client; Hono permission checks are authoritative. */
 import { ManageVideoDetailResponseSchema, type ManageVideoDetailResponse } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import type { OpsFetch, OpsResult } from "./read.js";
+import { readManageVideoJson } from "./manageVideos.js";
 
 export type ManageVideoDetailApi = ReturnType<typeof createManageVideoDetailApi>;
 
@@ -36,7 +37,7 @@ export function createManageVideoDetailApi(fetchFn: OpsFetch) {
       } catch {
         return { status: "unavailable" };
       }
-      const response = await getJson<unknown>(fetchFn, path, signal);
+      const response = await readManageVideoJson(fetchFn, path, signal);
       if (response.status !== "ok") return response;
       if (signal?.aborted) return { status: "unavailable" };
       const data = validateDetail(response.data, eventId, videoId);

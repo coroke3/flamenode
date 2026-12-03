@@ -26,6 +26,21 @@ export function encodeManageVideoSegment(value: string): string | null {
   if (typeof value !== "string" || !value || value === "." || value === "..") return null;
   try { return encodeURIComponent(value); } catch { return null; }
 }
+/** These protected reads must be receipts from the requested endpoint,
+ * not a followed login redirect, an opaque response or a synthetic 3xx.
+ * Keep the common direct HTTP status mapping (including 401/403/404).
+ */
+export function readManageVideoJson(fetchFn: OpsFetch, path: string, signal?: AbortSignal): Promise<OpsResult<unknown>> {
+  return getJson<unknown>(async (input, init) => {
+    const response = await fetchFn(input, { ...init, redirect: "error" });
+    if (response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || response.status === 0 ||
+        (response.status >= 300 && response.status < 400)) {
+      throw new Error("Unexpected manage video read redirect or opaque receipt");
+    }
+    return response;
+  }, path, signal);
+}
 function validPage(raw: unknown, eventId: string, filter: string, offset: number): ManageVideosResponse | null {
   const parsed = ManageVideosResponseSchema.safeParse(raw);
   if (!parsed.success) return null;
@@ -36,6 +51,10 @@ function validPage(raw: unknown, eventId: string, filter: string, offset: number
   // Match CURRENT/Hono group aliases; the all filter also admits legacy statuses.
   const expectedStatus = filter === "review" ? "pending" : filter === "closed" ? "voided" : filter;
   if (page.isReviewFilter !== (expectedStatus === "pending")) return null;
+  // Hono derives the pending count and queue in the same SQL statement.
+  // A review page must contain its exact slice of that count, not an
+  // apparent empty/short queue while pending work still exists.
+  if (page.isReviewFilter && page.rows.length !== Math.min(PAGE_SIZE, Math.max(0, page.pendingCount - offset))) return null;
   // A malformed page must never be interpreted as authorized event data.
   for (const row of page.rows) {
     if ((expectedStatus !== "" && row.visibility_status !== expectedStatus) ||
@@ -82,7 +101,7 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
       for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
         if (signal?.aborted) return { status: "unavailable" };
         const url = `/api/manage/events/${eventPath}/videos?status=${encodeURIComponent(filter)}&offset=${offset}`;
-        const result = await getJson<unknown>(fetchFn, url, signal);
+        const result = await readManageVideoJson(fetchFn, url, signal);
         if (result.status !== "ok") return result;
         const page = validPage(result.data, eventId, filter, offset);
         if (!page || (first && !sameHeader(first, page))) return { status: "unavailable" };
@@ -98,7 +117,8 @@ export function createManageVideosApi(fetchFn: OpsFetch) {
           seen.add(row.id);
           combined.push(row);
         }
-        if (page.rows.length < PAGE_SIZE) break;
+        if (page.rows.length < PAGE_SIZE ||
+            (page.isReviewFilter && combined.length === page.pendingCount)) break;
       }
       if (!first || signal?.aborted) return { status: "unavailable" };
       return { status: "ok", data: { ...first, offset: 0, rows: combined } };

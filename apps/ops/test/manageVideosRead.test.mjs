@@ -46,12 +46,12 @@ test("MIG-0724 U02 T01: 150 rows require exactly two sequential GETs and no more
 test("MIG-0724 U02: 200 exactly stops after two, 0 needs one", async () => {
   let n = 0;
   const exact = await create(async () => response(200,
-    page(n++ * 100, Array.from({ length: 100 }, (_, i) => orderedRow(n * 100 + i))))).getList("event/1", "review");
+    page(n++ * 100, Array.from({ length: 100 }, (_, i) => orderedRow(n * 100 + i)), { pendingCount: 200 }))).getList("event/1", "review");
   assert.equal(n, 2);
   assert.equal(exact.status, "ok");
   assert.equal(exact.data.rows.length, 200);
   let emptyCalls = 0;
-  const empty = await create(async () => { emptyCalls++; return response(200, page(0, [])); }).getList("event/1", "review");
+  const empty = await create(async () => { emptyCalls++; return response(200, page(0, [], { pendingCount: 0 })); }).getList("event/1", "review");
   assert.equal(emptyCalls, 1);
   assert.equal(empty.status, "ok");
 });
@@ -129,7 +129,8 @@ test("MIG-0724 U02: each selected status receipt and its review flag must match 
           return response(200, page(currentOffset,
             offset === 100 && currentOffset === 0
               ? Array.from({ length: 100 }, (_, i) => ({ ...orderedRow(i), visibility_status: expected || "public" }))
-              : [{ ...orderedRow(200, "last"), visibility_status: status }], header));
+              : [{ ...orderedRow(200, "last"), visibility_status: status }],
+            { ...header, pendingCount: offset === 100 ? 101 : 1 }));
         });
         const result = await api.getList("event/1", filter);
         const permitted = !expected || expected === status;
@@ -175,7 +176,7 @@ test("MIG-0724 U02: invalid event and video segments fail closed before requests
       const result = await create(async () => {
         const current = n++ * 100;
         return response(200, current === 0 && offset === 100
-          ? first : page(current, [orderedRow(100, id)]));
+          ? { ...first, pendingCount: 101 } : page(current, [orderedRow(100, id)], { pendingCount: offset === 100 ? 101 : 1 }));
       }).getList("event/1", "review");
       assert.deepEqual(result, { status: "unavailable" });
       assert.equal(n, offset === 100 ? 2 : 1);
@@ -198,7 +199,7 @@ test("MIG-0724 U02: invalid event and video segments fail closed before requests
     assert.equal(init.method, "GET");
     assert.equal(init.credentials, "same-origin");
     assert.equal(init.cache, "no-store");
-    const result = await create(async () => response(200, page(0, [row(id)]))).getList("event/1", "review");
+    const result = await create(async () => response(200, page(0, [row(id)], { pendingCount: 1 }))).getList("event/1", "review");
     assert.equal(result.status, "ok");
     assert.equal(result.data.rows[0].id, id);
     const valid = render("event/1", result);
@@ -212,7 +213,9 @@ test("MIG-0724 U02: queue preserves SQL descending timestamps and binary ID ties
     let calls = 0;
     const api = create(async () => {
       const index = calls++;
-      return response(200, page(index * 100, index === 0 ? first : second));
+      return response(200, page(index * 100, index === 0 ? first : second, {
+        pendingCount: first.length + second.length,
+      }));
     });
     const result = await api.getList("event/1", "review");
     assert.equal(result.status, expected);
@@ -240,4 +243,65 @@ test("MIG-0724 U02: queue preserves SQL descending timestamps and binary ID ties
   await invoke(first, [{ ...anchor }], "unavailable", 2);
   const full = Array.from({ length: 200 }, (_, i) => orderedRow(i));
   await invoke(full.slice(0, 100), full.slice(100), "ok", 2);
+});
+
+test("MIG-0724 U02: complete review pages agree with the same-statement pending count", async () => {
+  for (const filter of ["review", "pending"]) {
+    for (const count of [0, 1, 99, 100, 101, 150, 199, 200, 201, 500]) {
+      const offsets = [];
+      const result = await create(async (path, init) => {
+        const offset = offsets.length * 100;
+        offsets.push(offset);
+        assert.equal(path, "/api/manage/events/event%2F1/videos?status=" + filter + "&offset=" + offset);
+        assert.equal(init.redirect, "error");
+        return response(200, page(offset, Array.from({ length: Math.min(100, Math.max(0, count - offset)) },
+          (_, i) => orderedRow(offset + i)), { statusFilter: filter, pendingCount: count }));
+      }).getList("event/1", filter);
+      assert.equal(result.status, "ok");
+      assert.equal(result.data.rows.length, Math.min(count, 200));
+      assert.deepEqual(offsets, count > 100 ? [0, 100] : [0]);
+    }
+    for (const [count, first, second, expectedCalls] of [
+      [1, 0, 0, 1], [0, 1, 0, 1], [100, 99, 0, 1], [99, 100, 0, 1],
+      [101, 100, 0, 2], [150, 100, 49, 2], [150, 100, 51, 2],
+      [200, 100, 99, 2], [201, 100, 99, 2],
+    ]) {
+      let calls = 0;
+      const result = await create(async () => {
+        const offset = calls++ * 100;
+        return response(200, page(offset, Array.from({ length: offset === 0 ? first : second },
+          (_, i) => orderedRow(offset + i)), { statusFilter: filter, pendingCount: count }));
+      }).getList("event/1", filter);
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(calls, expectedCalls);
+    }
+  }
+  // Other status filters do not have a count for their selected subset.
+  for (const [filter, status] of [["", "private"], ["public", "public"], ["private", "private"], ["closed", "voided"]]) {
+    const result = await create(async () => response(200, page(0, [{ ...row("one"), visibility_status: status }],
+      { statusFilter: filter, isReviewFilter: false, pendingCount: 150 }))).getList("event/1", filter);
+    assert.equal(result.status, "ok");
+    assert.equal(result.data.rows.length, 1);
+  }
+});
+test("MIG-0724 U02: direct receipt only for each queue page, stop without parsing or another GET", async () => {
+  const receipts = [
+    ...[300,301,302,303,304,307,308,399].map(status => ({ status })),
+    { status: 0, type: "opaqueredirect" }, { status: 0, type: "opaque" }, { status: 0, type: "error" },
+    { status: 200, type: "opaque" }, { status: 200, type: "opaqueredirect" },
+    ...[200,401,403,404,501].map(status => ({ status, redirected: true })),
+  ];
+  for (const badPage of [0, 100]) for (const receipt of receipts) {
+    let calls = 0, decoded = 0;
+    const result = await create(async (path, init) => {
+      const offset = calls++ * 100;
+      assert.equal(init.redirect, "error");
+      assert.equal(init.credentials, "same-origin");
+      const data = page(offset, Array.from({ length: offset === 0 ? 100 : 50 }, (_, i) => orderedRow(offset + i)));
+      return offset === badPage ? { ...receipt, json: async () => { decoded++; return data; } } : response(200, data);
+    }).getList("event/1", "review");
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(decoded, 0);
+    assert.equal(calls, badPage === 0 ? 1 : 2);
+  }
 });

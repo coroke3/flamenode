@@ -95,3 +95,27 @@ test("MIG-0724 U03b: source router mounts both routes only inside existing Ops m
   assert.match(source, /path="events\/:id\/videos" element=\{<ManageVideosRoute \/>}/);
   assert.match(source, /path="events\/:id\/videos\/:videoId" element=\{<ManageVideoDetailRoute \/>}/);
 });
+
+test("MIG-0724 U03b: invalid review read receipts never display private rows or review forms", async () => {
+  for (const [suffix, payload, forwarded] of [
+    ["", listFixture(), true], ["/vid%2F1", detailFixture(), true],
+    ["", { ...listFixture(), rows: [] }, false],
+  ]) {
+    let calls = 0;
+    const fetchFn = async (_path, init) => {
+      calls++;
+      assert.equal(init.redirect, "error");
+      const result = response(200, payload);
+      if (forwarded) Object.defineProperty(result, "redirected", { value: true });
+      return result;
+    };
+    const ui = await renderRoute("/manage/events/event%2F1/videos" + suffix,
+      { list: React.createElement(ManageVideosRoute, { fetchFn }), detail: React.createElement(ManageVideoDetailRoute, { fetchFn }) });
+    try {
+      assert.ok(ui.target.querySelector('[role="alert"]'));
+      assert.doesNotMatch(ui.target.textContent, /READ_ONLY_VIDEO|PRIVATE_REVIEW_DETAIL|審査待ちはありません/);
+      assert.equal(ui.target.querySelectorAll("form").length, 0);
+      assert.equal(calls, 1);
+    } finally { await ui.cleanup(); }
+  }
+});
