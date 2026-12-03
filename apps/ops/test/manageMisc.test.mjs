@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
+import { createRoot } from "react-dom/client";
+import { JSDOM } from "jsdom";
 import {
   notificationCenterPath, readManageNotifications,
 } from "../.test-dist/apps/ops/src/api/manageNotifications.js";
 import {
-  ManageNotificationsBody, manageNotificationsRedirect, notificationTypePresentation, previewPayload,
+  ManageNotifications, ManageNotificationsBody, manageNotificationsRedirect, notificationTypePresentation, previewPayload,
 } from "../.test-dist/apps/ops/src/routes/manage/ManageNotifications.js";
 
 const fixture = {
@@ -456,4 +458,106 @@ test("MIG-0725 U03: notification center consumes the shared summary safely", () 
   assert.match(inheritedHtml, /constructor/);
   assert.match(inheritedHtml, /__proto__/);
   assert.match(inheritedHtml, /その他/);
+});
+
+test("MIG-0725 U02: selected event outside the bounded navigation projection stays selected", () => {
+  const full = Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i }));
+  for (const managedEvents of [[], full]) {
+    for (const id of ["outside/日本語 & %", "constructor", "__proto__", '<img src=x onerror="bad()">']) {
+      for (const ownTitle of [false, true]) {
+        const title = '<script>Title & name</script>';
+        const eventTitles = ownTitle ? Object.fromEntries([[id, title]]) : {};
+        const dom = new JSDOM(render({ ...fixture, eventFilter: id, managedEvents, eventTitles }));
+        try {
+          const doc = dom.window.document;
+          const select = doc.querySelector('select[name="event"]');
+          assert.equal(select.value, id);
+          assert.equal(select.options.length, managedEvents.length + 2);
+          assert.equal(select.selectedOptions.length, 1);
+          assert.equal(select.selectedOptions[0].textContent.trim(), (ownTitle ? title : id) + "（候補一覧外）");
+          assert.equal(select.options[0].selected, false);
+          assert.equal(doc.querySelectorAll("script,img").length, 0);
+        } finally { dom.window.close(); }
+      }
+    }
+  }
+  for (const [eventFilter, isAdmin] of [["", false], ["event-0", false], ["outside", true]]) {
+    const dom = new JSDOM(render({ ...fixture, eventFilter, isAdmin, managedEvents: isAdmin ? [] : full }));
+    try {
+      const select = dom.window.document.querySelector('select[name="event"]');
+      if (isAdmin) assert.equal(select, null);
+      else {
+        assert.equal(select.value, eventFilter);
+        assert.equal(select.options.length, 101);
+        assert.doesNotMatch(select.textContent, /候補一覧外/);
+      }
+    } finally { dom.window.close(); }
+  }
+});
+
+test("MIG-0725 U02: capped selector preserves exact event across filter changes and back navigation", async () => {
+  const oldWindow = globalThis.window, oldDocument = globalThis.document, oldAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid" });
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  const outside = "outside/日本語 & %";
+  const managedEvents = Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i }));
+  const eventTitles = Object.fromEntries(managedEvents.map(item => [item.id, item.title]));
+  const query = (event, notif) => new URLSearchParams({ event, notif, status: "failed" }).toString();
+  const calls = [];
+  const fetchFn = async (path, init) => {
+    calls.push(path);
+    assert.equal(init.method, "GET");
+    assert.equal(init.cache, "no-store");
+    const params = new URL(path, "https://flamenode.invalid").searchParams;
+    return response(200, {
+      ...fixture, managedEvents, eventTitles, eventFilter: params.get("event") ?? "",
+      notifFilter: params.get("notif") ?? "all", statusFilter: params.get("status") ?? "",
+    });
+  };
+  function Back() {
+    const navigate = useNavigate();
+    return React.createElement("button", { onClick: () => navigate(-1) }, "Back");
+  }
+  const select = name => target.querySelector('select[name="' + name + '"]');
+  const change = async (name, value) => React.act(async () => {
+    const field = select(name);
+    field.value = value;
+    field.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+  const back = async () => React.act(async () => target.querySelector("button").click());
+  const assertScope = (event, notif, count) => {
+    assert.equal(select("event").value, event);
+    assert.equal(select("notif").value, notif);
+    assert.equal(select("status").value, "failed");
+    assert.equal(select("event").options.length, event === outside ? 102 : 101);
+    assert.equal(calls.length, count, "only the explicit navigation fetches");
+    assert.equal(calls.at(-1), "/api/manage/notifications?" + query(event, notif));
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(MemoryRouter, {
+      initialEntries: ["/manage/notifications?" + query(outside, "video")],
+    }, React.createElement(Back), React.createElement(ManageNotifications, { fetchFn }))));
+    assertScope(outside, "video", 1);
+    await change("notif", "slot");
+    assertScope(outside, "slot", 2);
+    await change("event", "event-0");
+    assertScope("event-0", "slot", 3);
+    await change("event", "");
+    assertScope("", "slot", 4);
+    await back();
+    assertScope("event-0", "slot", 5);
+    await back();
+    assertScope(outside, "slot", 6);
+    assert.match(select("event").selectedOptions[0].textContent, /候補一覧外/);
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+    if (oldAct === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = oldAct;
+  }
 });

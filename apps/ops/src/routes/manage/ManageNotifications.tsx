@@ -123,6 +123,14 @@ export function ManageNotificationsBody({ data, change }: {
               onChange={(event) => change("event", event.currentTarget.value)}>
               <option value="">すべての担当イベント</option>
               {data.managedEvents.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+              {/* The authorized eventFilter can be outside the bounded 100-event
+                  navigation projection. Keep the actual active filter selected,
+                  without broadening scope or inventing another event lookup. */}
+              {data.eventFilter && !data.managedEvents.some(item => item.id === data.eventFilter) ? (
+                <option value={data.eventFilter}>
+                  {ownLabel(data.eventTitles, data.eventFilter) ?? data.eventFilter}（候補一覧外）
+                </option>
+              ) : null}
             </select>
           </label>
         ) : null}
