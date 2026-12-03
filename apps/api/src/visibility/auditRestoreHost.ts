@@ -88,6 +88,50 @@ function releaseFailedAuditManifestRead(object: R2ObjectBody): void {
   try { void cancelR2BodyBestEffort(object).catch(() => undefined); } catch { /* best effort */ }
 }
 
+// Native R2 size is a raw-byte count, not a re-encoded text count.
+// Allocate at most the admitted size; read chunks before UTF-8 decoding.
+// The caller owns the reader until this helper releases it.
+async function readAuditManifestRawText(reader: ReadableStreamDefaultReader<Uint8Array>, size: number | undefined): Promise<string> {
+  try {
+    // With no metadata, grow only as admitted chunks arrive, never beyond the raw cap.
+    let bytes = new Uint8Array(size ?? 0);
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) {
+        throw new Error("public_visibility_manifest_malformed");
+      }
+      if (value.byteLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES - received) {
+        throw new Error("public_visibility_manifest_too_large");
+      }
+      if (size !== undefined && value.byteLength > size - received) {
+        throw new Error("public_visibility_manifest_malformed");
+      }
+      const next = received + value.byteLength;
+      if (next > bytes.byteLength) {
+        const grown = new Uint8Array(Math.min(PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES,
+          Math.max(next, 4096, bytes.byteLength * 2)));
+        grown.set(bytes.subarray(0, received));
+        bytes = grown;
+      }
+      bytes.set(value, received);
+      received = next;
+    }
+    if (size !== undefined && received !== size) {
+      throw new Error("public_visibility_manifest_malformed");
+    }
+    // Match text() decoding: one leading BOM is removed and invalid UTF-8
+    // is replaced, not interpreted as a raw-byte metadata mismatch.
+    return new TextDecoder().decode(bytes.subarray(0, received));
+  } catch (error) {
+    try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+    throw error;
+  } finally {
+    try { reader.releaseLock(); } catch { /* preserve original result */ }
+  }
+}
+
 // A real R2 GET returns null only for absence. An existing object without
 // a usable ETag must not masquerade as a first-create snapshot. Validate
 // before consuming its body, and reuse this port for every CAS reread.
@@ -118,13 +162,34 @@ function auditManifestReadPort(bucket: R2Bucket) {
           size,
           get body() { return object.body; },
           text: async () => {
+            let readerOwnsCleanup = false;
             try {
-              const text = await object.text();
+              let text: string;
+              // Native R2ObjectBody exposes arrayBuffer and a byte stream.
+              // Do not call arrayBuffer(): a contradictory size must not
+              // force an unbounded allocation. Even if size is absent,
+              // stream-capable objects must remain inside the raw read budget.
+              // Keep the existing text-only adapter path.
+              if (typeof object.arrayBuffer === "function") {
+                const body = object.body;
+                if (!(body instanceof ReadableStream)) {
+                  throw new Error("public_visibility_manifest_malformed");
+                }
+                const reader = body.getReader();
+                readerOwnsCleanup = true;
+                // Only a known-size, byte-exact native receipt satisfies
+                // CURRENT's metadata contract. Without size, the shared
+                // reader still checks the decoded byte ceiling.
+                text = await readAuditManifestRawText(reader, size);
+                if (size !== undefined) return text;
+              } else {
+                text = await object.text();
+              }
               if (typeof text !== "string") {
                 throw new Error("public_visibility_manifest_malformed");
               }
-              // The shared reader trusts a supplied size and skips its
-              // decoded-body cap. A contradictory receipt must not bypass it.
+              // The text-only adapter has no raw-byte proof. Keep its
+              // existing decoded-body cap even when it reports a size.
               // At most three UTF-8 bytes per UTF-16 code unit; avoid encoding
               // the small common case and the obviously oversized case.
               // With no size the shared reader already checks actual bytes.
@@ -137,7 +202,7 @@ function auditManifestReadPort(bucket: R2Bucket) {
               }
               return text;
             } catch (error) {
-              releaseFailedAuditManifestRead(object);
+              if (!readerOwnsCleanup) releaseFailedAuditManifestRead(object);
               throw error;
             }
           },

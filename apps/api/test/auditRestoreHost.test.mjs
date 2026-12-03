@@ -1129,3 +1129,237 @@ test("MIG-0662 U03: integrated manifest CAS preserves duplicate fences and refus
     assert.deepEqual(manifest.entities, [own], "never mutate caller receipt during retry");
   }
 });
+
+test("U01 CAS native UTF-8 decoding can change byte length without a contradictory R2 receipt", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [{
+    entity_type: "video", entity_id: "v1", fence_token: "token1",
+    blocked_at: 1, reason: "PLACEHOLDER",
+  }] };
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const marker = Buffer.from("PLACEHOLDER");
+  const position = encoded.indexOf(marker);
+  assert.ok(position >= 0);
+  const replaceReason = bytes => Buffer.concat([
+    encoded.subarray(0, position), bytes, encoded.subarray(position + marker.length),
+  ]);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  // Native Blob.text() and Response.text() decode a leading BOM away and
+  // replace malformed UTF-8 with U+FFFD. R2 size describes the raw object.
+  // Never infer contradictory metadata solely from re-encoding decoded text.
+  const paddingPrefix = Buffer.from(JSON.stringify(manifest).slice(0, -1) + ',"padding":"');
+  const paddingSuffix = Buffer.from('"}');
+  const capBody = Buffer.concat([bom, paddingPrefix,
+    Buffer.alloc(max - bom.length - paddingPrefix.length - paddingSuffix.length, 0x61),
+    paddingSuffix]);
+  assert.equal(capBody.length, max);
+  for (const raw of [
+    Buffer.concat([bom, encoded]),
+    replaceReason(Buffer.from([0xff])),
+    replaceReason(Buffer.from([0xe2, 0x82])),
+    capBody,
+  ]) {
+    const text = await new Blob([raw]).text();
+    assert.notEqual(Buffer.byteLength(text), raw.length, "coherent raw size can differ after native decode");
+    const expected = { ...manifest, entities: JSON.parse(text).entities };
+    for (const mode of ["direct", "create", "update"]) {
+      let gets = 0, puts = 0, cancels = 0, mutations = 0;
+      const current = host({ BUCKET: {
+        get: async () => {
+          gets++;
+          return { etag: "existing", size: raw.length,
+            text: async () => new Blob([raw]).text(),
+            body: { cancel: async () => { cancels++; } } };
+        },
+        put: async (_key, value, opts) => {
+          puts++;
+          if (puts === 1) {
+            if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+            else assert.equal(opts.onlyIf.etagMatches, "stale");
+            return null;
+          }
+          assert.equal(opts.onlyIf.etagMatches, "existing");
+          assert.deepEqual(JSON.parse(value), expected);
+          return { etag: "new" };
+        },
+      } });
+      if (mode === "direct") {
+        assert.deepEqual(await current.manifest.read(), { manifest: expected, etag: "existing" });
+      } else {
+        await current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; assert.deepEqual(latest, expected); return latest; },
+        });
+      }
+      assert.equal(gets, 1);
+      assert.equal(puts, mode === "direct" ? 0 : 2);
+      assert.equal(mutations, mode === "direct" ? 0 : 1);
+      assert.equal(cancels, 0);
+    }
+  }
+});
+
+test("U01 CAS raw stream size proof preserves native UTF-8 and rejects contradictory bytes", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [{
+    entity_type: "video", entity_id: "v1", fence_token: "token1", blocked_at: 1, reason: "PLACEHOLDER",
+  }] };
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const pos = encoded.indexOf("PLACEHOLDER");
+  assert.ok(pos >= 0);
+  const reason = bytes => Buffer.concat([encoded.subarray(0, pos), bytes, encoded.subarray(pos + "PLACEHOLDER".length)]);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  const pre = Buffer.from(JSON.stringify(manifest).slice(0, -1) + ',"padding":"');
+  const suf = Buffer.from('"}');
+  const cap = Buffer.concat([bom, pre, Buffer.alloc(max - bom.length - pre.length - suf.length, 0x61), suf]);
+  // CURRENT limits the raw native bytes, not replacement-expanded UTF-8
+  // in a decoded string. Extra JSON padding is ignored by normalization;
+  // every existing fence and the canonical retry PUT must remain identical.
+  const capExpanded = [max - 1, max].flatMap(rawSize =>
+    [Buffer.alloc(0), bom].flatMap(prefix => [1, 2, 1000].map(invalidBytes =>
+      Buffer.concat([prefix, pre, Buffer.alloc(invalidBytes, 0xff),
+        Buffer.alloc(rawSize - prefix.length - pre.length - invalidBytes - suf.length, 0x61), suf]))));
+  assert.ok(capExpanded.some(raw => raw.length === max &&
+    Buffer.byteLength(new TextDecoder().decode(raw)) > max));
+  for (const raw of [encoded, Buffer.concat([bom, encoded]), reason(Buffer.from([0xff])),
+    reason(Buffer.from([0xe2, 0x82])), reason(Buffer.from("日本😀")), cap, ...capExpanded]) {
+    const expected = { ...manifest, entities: JSON.parse(await new Blob([raw]).text()).entities };
+    for (const size of [raw.length, raw.length - 1, raw.length + 1].filter(n => n <= max)) {
+      for (const mode of ["direct", "create", "update"]) {
+        let gets = 0, puts = 0, mutations = 0, texts = 0, buffers = 0;
+        const streams = [];
+        const current = host({ BUCKET: {
+          get: async () => {
+            gets++;
+            const body = new Blob([raw]).stream();
+            streams.push(body);
+            return { etag: "existing", size, body,
+              text: async () => { texts++; throw Error("unexpected text"); },
+              arrayBuffer: async () => { buffers++; throw Error("unexpected buffer"); } };
+          },
+          put: async (_key, value, opts) => {
+            puts++;
+            if (size !== raw.length || puts === 1) {
+              if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+              else assert.equal(opts.onlyIf.etagMatches, "stale");
+              return null;
+            }
+            assert.equal(opts.onlyIf.etagMatches, "existing");
+            assert.deepEqual(JSON.parse(value), expected);
+            return { etag: "new" };
+          },
+        } });
+        const run = () => mode === "direct" ? current.manifest.read() : current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; assert.deepEqual(latest, expected); return latest; },
+        });
+        if (size === raw.length) {
+          const result = await run();
+          if (mode === "direct") assert.deepEqual(result, { manifest: expected, etag: "existing" });
+          assert.equal(gets, 1);
+          assert.equal(puts, mode === "direct" ? 0 : 2);
+          assert.equal(mutations, mode === "direct" ? 0 : 1);
+        } else {
+          await assert.rejects(run, { message: "public_visibility_manifest_malformed" });
+          assert.equal(gets, mode === "direct" ? 1 : 3);
+          assert.equal(puts, mode === "direct" ? 0 : 3);
+          assert.equal(mutations, 0);
+        }
+        assert.equal(texts, 0);
+        assert.equal(buffers, 0);
+        assert.ok(streams.every(stream => !stream.locked));
+      }
+    }
+  }
+  for (const cancelMode of ["ok", "reject", "stall"]) {
+    let cancels = 0;
+    const body = new ReadableStream({
+      start(c) { c.enqueue(new Uint8Array(max + 1)); },
+      cancel() {
+        cancels++;
+        if (cancelMode === "reject") return Promise.reject(Error("private cleanup"));
+        if (cancelMode === "stall") return new Promise(() => {});
+      },
+    });
+    const current = host({ BUCKET: { get: async () => ({
+      etag: "existing", size: max, body,
+      text: async () => { throw Error("unexpected text"); },
+      arrayBuffer: async () => { throw Error("unexpected buffer"); },
+    }) } });
+    await assert.rejects(current.manifest.read(), { message: "public_visibility_manifest_too_large" });
+    assert.equal(cancels, 1);
+    assert.equal(body.locked, false);
+  }
+});
+
+test("U01 CAS stream-capable objects without size cannot bypass bounded raw reads", async () => {
+  const manifest = {schema_version:1,revision:7,generated_at:1,entities:[{
+    entity_type:"video",entity_id:"v1",fence_token:"token1",blocked_at:1,
+  }]};
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  const prefix = Buffer.from(JSON.stringify(manifest).slice(0,-1)+',"padding":"');
+  const suffix = Buffer.from('"}');
+  const at = (length, invalid = false) => Buffer.concat([prefix,
+    Buffer.alloc(length-prefix.length-suffix.length, invalid ? 0xff : 0x61),suffix]);
+  const fixtures = [
+    [encoded,null],
+    [Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),encoded]),null],
+    [at(max-1),null],[at(max),null],
+    [at(max+1),"public_visibility_manifest_too_large"],
+    [at(max,true),"public_visibility_manifest_too_large"],
+  ];
+  for (const [raw, failure] of fixtures) {
+    for (const mode of ["direct","create","update"]) {
+      let gets=0, puts=0, texts=0, buffers=0, mutations=0, cancels=0;
+      const streams=[];
+      const current=host({BUCKET:{
+        get:async()=>{
+          gets++;
+          let offset=0;
+          const body=new ReadableStream({
+            pull(c) {
+              if(offset===raw.length){c.close();return}
+              const end=Math.min(raw.length,offset+16381);
+              c.enqueue(raw.subarray(offset,end));offset=end;
+            },
+            cancel(){cancels++},
+          });
+          streams.push(body);
+          return {etag:"existing",body,
+            text:async()=>{texts++;throw Error("unexpected text")},
+            arrayBuffer:async()=>{buffers++;throw Error("unexpected buffer")}};
+        },
+        put:async(_key,value,opts)=>{
+          puts++;
+          if(puts===1||failure){
+            if(mode==="create")assert.equal(opts.onlyIf.get("If-None-Match"),"*");
+            else assert.equal(opts.onlyIf.etagMatches,"stale");
+            return null;
+          }
+          assert.equal(opts.onlyIf.etagMatches,"existing");
+          assert.deepEqual(JSON.parse(value),manifest);
+          return {etag:"new"};
+        },
+      }});
+      const run=()=>mode==="direct"?current.manifest.read():current.manifest.write(manifest,{
+        ifMatchEtag:mode==="create"?null:"stale",
+        mutateOnConflict:latest=>{mutations++;assert.deepEqual(latest,manifest);return latest},
+      });
+      if(failure) await assert.rejects(run,{message:failure});
+      else {
+        const result=await run();
+        if(mode==="direct")assert.deepEqual(result,{manifest,etag:"existing"});
+      }
+      assert.equal(gets,mode==="direct"||!failure?1:3);
+      assert.equal(puts,mode==="direct"?0:failure?3:2);
+      assert.equal(mutations,mode==="direct"||failure?0:1);
+      assert.equal(texts,0);
+      assert.equal(buffers,0);
+      assert.ok(streams.every(body=>!body.locked));
+      // An oversize chunk starts cancellation; an already drained
+      // decoded-cap rejection is owned by the shared reader.
+      if(!failure)assert.equal(cancels,0);
+    }
+  }
+});
