@@ -226,3 +226,13 @@ Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の
 - Storageは`datetime`ごとに同時刻のbucket payload + metadataを合算し、UTC日ごとにアカウント全体の最大値（daily peak）を採用する。異なる時刻のbucket peakを単純合算しない。日内のdatetime間で観測bucket集合が一致しない場合は`incomplete_storage_timestamp_coverage`でfail closedし、欠損bucket/dayをゼロにしない。Cloudflareの30-day billing basis（各日のpeakを合計して30で割る）でGB-monthのlower boundを表示する。`datetime`はGraphQL queryの厳密なstart/end範囲内で検証し、同一bucket・同一timestampの重複はfail closed。Bucketは100,000件まで含まれるが、10,000行のanalytics上限と空bucket省略があるためbucket数はNOT_VERIFIED。公式Metrics例でstorage dimensionsとして確認できるのは`datetime`であり、Standard / Infrequent Accessの帰属はintrospection / Dashboard照合が済むまで未確認のため、storage比較は常に `NOT_VERIFIED`。
 - レポート全体は常に `NOT_VERIFIED`。Class A/Bのaccount-wide推計が月次枠を超えた場合はstorage class帰属の照合が必要なpotential warningを出すが、下回ってもPASSではない。ownerが同じbilling periodをDashboard Metricsとusage/billing viewで照合し、画面値・差異・確認時刻を記録する。CostGuard / `operation_mode` は自動変更しない。
 - Free tierはStandard storageのみ。egressはfree。R2 pricing / metricsの最新値とbilling正本を優先する。
+
+
+### Cloudflare Queues 使用量レポート（read-only）
+
+- 実行: `node scripts/report-free-tier-queue-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-queue-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
+- 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。対象Accountに限定し、`Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
+- GraphQLの `queueMessageOperationsAdaptiveGroups` だけを照会し、account全体の `billableOperations` とbytesをQueue ID・Write / Read / Delete別に集計する。Queue REST API、Queue binding、message、consumer、DLQの作成・変更は行わない。
+- Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、message retention 24時間。1 operationは64KBごとのwrite/read/delete単位で、batch sizeにかかわらずmessage単位。retryのread、DLQへのwriteも含む。128KB超のmessageは送受信・削除の各段階で複数operationになり得る。
+- Analyticsはadaptive estimateであり請求正本ではない。欠損dataset、未知action、malformed row、GraphQL/API error、10,000行上限到達は全体を `NOT_VERIFIED` にする。10,000 operationsを超える観測はpotential warningに留め、下回ってもPASSにしない。
+- Queue ID数は操作の観測があったQueueだけの下限。未使用Queueはdatasetに出ない可能性がある。backlogとconsumer concurrencyはこのレポートでは照会しない。ownerが同じUTC日をDashboard / usage billing viewと照合して記録するまで受入判定は `NOT_VERIFIED`。CostGuard / `operation_mode` は自動変更しない。

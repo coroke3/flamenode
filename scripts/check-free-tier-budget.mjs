@@ -21,6 +21,7 @@ import {
 } from "../src/lib/queues/wakeBudget.ts";
 import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
+import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
@@ -28,7 +29,7 @@ const OFFICIAL_FREE_LIMITS = Object.freeze({
   workersCpuMsPerRequest: 10,
   workerCronTriggersPerAccount: 5,
   d1StatementsPerInvocation: 50,
-  queueOperationsPerDay: 10_000,
+  queueOperationsPerDay: QUEUE_FREE_TIER_LIMITS.operationsPerDay,
 });
 
 
@@ -113,6 +114,12 @@ console.log(
       },
       workersCpuMsPerRequest: OFFICIAL_FREE_LIMITS.workersCpuMsPerRequest,
       staticAssetsRunWorkerFirst: false,
+      queueUsage: {
+        status: "NOT_VERIFIED",
+        limits: QUEUE_FREE_TIER_LIMITS,
+        reportCommand: "node scripts/report-free-tier-queue-usage.mjs",
+        reason: "Queue GraphQL analytics are adaptive estimates; reconcile the same UTC day with Dashboard and billing before acceptance.",
+      },
       r2: {
         status: "NOT_VERIFIED",
         limits: R2_FREE_TIER_LIMITS,

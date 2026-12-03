@@ -128,6 +128,12 @@ Durable Object が危険水位に入った場合は即停止ではなく、閲�
 
 Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。アプリ内collector、自動しきい値判定、DB/KVへの使用量履歴保存は引き続き行わず、`cost_usage_snapshots` テーブルも作らない。運用者は `node scripts/report-free-tier-r2-usage.mjs` と `node scripts/report-free-tier-kv-usage.mjs` でread-only GraphQL analyticsを取得できるが、どちらもadaptive estimateでbilling-authoritativeではない。レポートは常に `NOT_VERIFIED` とし、ownerが同じbilling period / UTC日をDashboard / billingと照合して記録するまで受入PASSにしない。R2のstorage-class帰属・空bucket・samplingとKVの空namespace・same-key write rate・invocation単位の上限は別途未検証として残す。`operation_mode` は変更しない。
 
+### Queue 使用量レポート（read-only）
+
+`node scripts/report-free-tier-queue-usage.mjs` は前日UTCを既定対象とし、完了済みUTC日を `--date YYYY-MM-DD` で指定できる。Cloudflare GraphQLの `queueMessageOperationsAdaptiveGroups` を1回だけ照会し、account全体のbillable operations / bytesをQueue ID・Write / Read / Delete別に集計する。tokenはAccount Analytics: Readのみとし、Queue REST API・binding・message・consumer・DLQの変更は行わない。
+
+Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、retention 24時間。64KBごとにwrite/read/deleteが各operationとなり、retry readとDLQ writeも消費する。Analyticsはadaptive estimateで請求正本ではないため、欠損・未知データ・10,000行上限は `NOT_VERIFIED`。Queue ID数は操作が観測されたQueueだけの下限で、backlog / concurrencyは未計測。ownerが同じUTC日をDashboard / billingと照合するまでPASSにせず、CostGuardや `operation_mode` は変更しない。
+
 ## 7. 管理画面
 
 `/admin/cost-guard` に手動コストガードパネルを置く。
@@ -210,3 +216,4 @@ Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。ア�
 - Cloudflare Workers KV Metrics and analytics: https://developers.cloudflare.com/kv/observability/metrics-analytics/
 - Cloudflare GraphQL Analytics API authentication: https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/
 - Cloudflare Queues Pricing: https://developers.cloudflare.com/queues/platform/pricing/
+- Cloudflare Queues Metrics: https://developers.cloudflare.com/queues/observability/metrics/
