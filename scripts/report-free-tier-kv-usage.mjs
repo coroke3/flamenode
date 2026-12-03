@@ -23,6 +23,7 @@ export const KV_FREE_TIER_LIMITS = Object.freeze({
 });
 
 export const MAX_KV_ANALYTICS_ROWS = 10_000;
+export const KV_ANALYTICS_TIMEOUT_MS = 15_000;
 
 export const KV_ANALYTICS_QUERY = [
   "query FlameNodeKvBudget($accountTag: string!, $start: Date!, $end: Date!) {",
@@ -262,12 +263,15 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
   };
 }
 
-export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = globalThis.fetch }) {
+export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = globalThis.fetch, timeoutMs = KV_ANALYTICS_TIMEOUT_MS }) {
   if (typeof accountId !== "string" || accountId.trim() === "" ||
       typeof apiToken !== "string" || apiToken.trim() === "") {
     return baseReport(date, "missing_account_id_or_api_token");
   }
   if (typeof fetchImpl !== "function") return baseReport(date, "fetch_unavailable");
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
+    return baseReport(date, "invalid_timeout");
+  }
 
   const normalizedAccountId = accountId.trim();
   const normalizedApiToken = apiToken.trim();
@@ -284,6 +288,7 @@ export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = 
         query: KV_ANALYTICS_QUERY,
         variables: { accountTag: normalizedAccountId, start: date, end: date },
       }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return baseReport(date, "analytics_request_failed");

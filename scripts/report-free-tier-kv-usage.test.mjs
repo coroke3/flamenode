@@ -4,6 +4,7 @@ import {
   KV_ANALYTICS_QUERY,
   KV_FREE_TIER_LIMITS,
   MAX_KV_ANALYTICS_ROWS,
+  KV_ANALYTICS_TIMEOUT_MS,
   buildKvUsageReport,
   fetchKvAnalytics,
   getPreviousUtcDate,
@@ -25,6 +26,7 @@ test("Cloudflare KV analytics query uses its case-sensitive lowercase string sca
 
 
 test("exposes Cloudflare KV hard limits separately from Free daily quotas", () => {
+  assert.equal(KV_ANALYTICS_TIMEOUT_MS, 15_000);
   assert.equal(KV_FREE_TIER_LIMITS.keysPerNamespace, "unlimited");
   assert.equal(KV_FREE_TIER_LIMITS.keySizeBytes, 512);
   assert.equal(KV_FREE_TIER_LIMITS.keyMetadataJsonBytes, 1_024);
@@ -242,6 +244,8 @@ test("GraphQL success with errors:null is read-only and never echoes the API tok
   });
   assert.equal(request.options.method, "POST");
   assert.equal(request.options.redirect, "error");
+  assert.ok(request.options.signal instanceof AbortSignal, "GraphQL request is bounded by an abort signal");
+  assert.equal(request.options.signal.aborted, false);
   assert.equal(request.options.headers.Authorization, "Bearer sensitive-token");
   assert.match(request.url, /\/graphql$/);
   const requestBody = JSON.parse(request.options.body);
@@ -328,4 +332,33 @@ test("analytics datasets at the hard row cap are discarded as incomplete", () =>
     rowLimit: MAX_KV_ANALYTICS_ROWS,
   });
   assert.equal(storageReport.analytics, null);
+});
+
+
+test("KV GraphQL analytics request timeout remains sanitized and NOT_VERIFIED", async () => {
+  const report = await fetchKvAnalytics({
+    accountId: "account-id",
+    apiToken: "sensitive-token",
+    date: DATE,
+    timeoutMs: 1,
+    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(new Error("synthetic timeout sensitive-token")), { once: true });
+    }),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "analytics_request_failed");
+  assert.doesNotMatch(JSON.stringify(report), /sensitive-token|synthetic timeout/);
+});
+
+test("KV GraphQL analytics timeout configuration is bounded", async () => {
+  for (const timeoutMs of [0, -1, 60_001, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const report = await fetchKvAnalytics({
+      accountId: "account-id",
+      apiToken: "sensitive-token",
+      date: DATE,
+      timeoutMs,
+      fetchImpl: async () => { throw new Error("must not fetch"); },
+    });
+    assert.equal(report.reason, "invalid_timeout");
+  }
 });
