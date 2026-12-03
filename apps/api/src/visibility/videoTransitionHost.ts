@@ -38,6 +38,83 @@ export type VideoVisibilityHostOptions = {
   dropIsolateEntry?: (key: string) => void;
 };
 
+// Align the future shared host with the MIG-0662 native byte-read contract.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const byteChunkTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const byteChunkLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+
+async function readVideoManifestRawText(reader: ReadableStreamDefaultReader<Uint8Array>, size: number | undefined): Promise<string> {
+  try {
+    // With no metadata, grow only as admitted chunks arrive, never beyond the raw cap.
+    let bytes = new Uint8Array(size ?? 0);
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (byteChunkTag.call(value) !== "Uint8Array") {
+        throw new Error("public_visibility_manifest_malformed");
+      }
+      const chunkLength: number = byteChunkLength.call(value);
+      if (chunkLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES - received) {
+        throw new Error("public_visibility_manifest_too_large");
+      }
+      if (size !== undefined && chunkLength > size - received) {
+        throw new Error("public_visibility_manifest_malformed");
+      }
+      const next = received + chunkLength;
+      if (next > bytes.byteLength) {
+        const grown = new Uint8Array(Math.min(PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES,
+          Math.max(next, 4096, bytes.byteLength * 2)));
+        grown.set(bytes.subarray(0, received));
+        bytes = grown;
+      }
+      bytes.set(value, received);
+      received = next;
+    }
+    if (size !== undefined && received !== size) {
+      throw new Error("public_visibility_manifest_malformed");
+    }
+    // Match text() decoding: one leading BOM is removed and invalid UTF-8
+    // is replaced, not interpreted as a raw-byte metadata mismatch.
+    return new TextDecoder().decode(bytes.subarray(0, received));
+  } catch (error) {
+    try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+    throw error;
+  } finally {
+    try { reader.releaseLock(); } catch { /* preserve original result */ }
+  }
+}
+
+/** Exact UTF-8 cap without allocating an encoded body.
+ * Unpaired UTF-16 surrogates use TextEncoder's three-byte replacement;
+ * a valid pair costs four bytes total.
+ */
+function videoManifestTextFits(text: string): boolean {
+  const max = PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES;
+  let bytes = text.length;
+  if (bytes > max) return false;
+  if (bytes * 3 <= max) return true;
+  // Every UTF-16 code unit in the ASCII prefix already costs one byte.
+  // Native search avoids a JS loop over long ASCII-only JSON prefixes.
+  const firstNonAscii = text.search(/[^\x00-\x7f]/);
+  if (firstNonAscii < 0) return true;
+  for (let i = firstNonAscii; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) continue;
+    if (code < 0x800) {
+      bytes += 1;
+    } else {
+      bytes += 2;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+    }
+    if (bytes > max) return false;
+  }
+  return true;
+}
+
 // Read the same validated receipt for initial reads and CAS conflict recovery.
 function videoManifestReadPort(bucket: VisibilityManifestBucket): Pick<VisibilityManifestBucket, "get"> {
   return {
@@ -67,26 +144,36 @@ function videoManifestReadPort(bucket: VisibilityManifestBucket): Pick<Visibilit
           size,
           get body() { return object.body; },
           text: async () => {
+            let readerOwnsCleanup = false;
             try {
-              const text = await object.text();
+              let text: string;
+              // Native R2ObjectBody has both arrayBuffer and a byte stream.
+              // Use the bounded stream rather than materializing an unchecked
+              // body. Preserve the text-only port for existing test adapters.
+              const nativeObject = object as typeof object & { arrayBuffer?: unknown };
+              if (typeof nativeObject.arrayBuffer === "function") {
+                const body = object.body;
+                if (!(body instanceof ReadableStream)) {
+                  throw new Error("public_visibility_manifest_malformed");
+                }
+                const reader = body.getReader();
+                readerOwnsCleanup = true;
+                text = await readVideoManifestRawText(reader, size);
+                // Known-size raw-byte proof is CURRENT's native R2 contract;
+                // replacement decoding can legitimately expand UTF-8 length.
+                if (size !== undefined) return text;
+              } else {
+                text = await object.text();
+              }
               if (typeof text !== "string") {
                 throw new Error("public_visibility_manifest_malformed");
               }
-              // Independently enforce the decoded-body cap even when the
-              // adapter omits size. Reject obviously oversized strings before
-              // the shared reader can allocate an encoded copy, and clean up
-              // rejected bodies at this host boundary. At most three UTF-8
-              // bytes per UTF-16 code unit; encode only ambiguous lengths.
-              if (
-                text.length > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES ||
-                (text.length * 3 > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES &&
-                  new TextEncoder().encode(text).byteLength > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)
-              ) {
+              if (!videoManifestTextFits(text)) {
                 throw new Error("public_visibility_manifest_too_large");
               }
               return text;
             } catch (error) {
-              cleanup();
+              if (!readerOwnsCleanup) cleanup();
               throw error;
             }
           },

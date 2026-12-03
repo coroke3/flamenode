@@ -637,3 +637,175 @@ test("MIG-0603: manifest boundary redacts provider diagnostics and preserves kno
     await assert.rejects(enforce.manifest.read(), { message: "public_visibility_manifest_bucket_missing" });
   } finally { console.warn = saved; }
 });
+
+// Keep the future U04 restore host and visibility-status host on the same
+// native R2 byte and retry contract. These fixtures mirror MIG-0662.
+const u04Host = env => createVideoVisibilityTransitionHost({ env });
+
+test("MIG-0603 / MIG-0662 U04 CAS raw stream size proof preserves native UTF-8 and rejects contradictory bytes", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [{
+    entity_type: "video", entity_id: "v1", fence_token: "token1", blocked_at: 1, reason: "PLACEHOLDER",
+  }] };
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const pos = encoded.indexOf("PLACEHOLDER");
+  assert.ok(pos >= 0);
+  const reason = bytes => Buffer.concat([encoded.subarray(0, pos), bytes, encoded.subarray(pos + "PLACEHOLDER".length)]);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  const max = 1024 * 1024;
+  const pre = Buffer.from(JSON.stringify(manifest).slice(0, -1) + ',"padding":"');
+  const suf = Buffer.from('"}');
+  const cap = Buffer.concat([bom, pre, Buffer.alloc(max - bom.length - pre.length - suf.length, 0x61), suf]);
+  // CURRENT limits the raw native bytes, not replacement-expanded UTF-8
+  // in a decoded string. Extra JSON padding is ignored by normalization;
+  // every existing fence and the canonical retry PUT must remain identical.
+  const capExpanded = [max - 1, max].flatMap(rawSize =>
+    [Buffer.alloc(0), bom].flatMap(prefix => [1, 2, 1000].map(invalidBytes =>
+      Buffer.concat([prefix, pre, Buffer.alloc(invalidBytes, 0xff),
+        Buffer.alloc(rawSize - prefix.length - pre.length - invalidBytes - suf.length, 0x61), suf]))));
+  assert.ok(capExpanded.some(raw => raw.length === max &&
+    Buffer.byteLength(new TextDecoder().decode(raw)) > max));
+  for (const raw of [encoded, Buffer.concat([bom, encoded]), reason(Buffer.from([0xff])),
+    reason(Buffer.from([0xe2, 0x82])), reason(Buffer.from("日本😀")), cap, ...capExpanded]) {
+    const expected = { ...manifest, entities: JSON.parse(await new Blob([raw]).text()).entities };
+    for (const size of [raw.length, raw.length - 1, raw.length + 1].filter(n => n <= max)) {
+      for (const mode of ["direct", "create", "update"]) {
+        let gets = 0, puts = 0, mutations = 0, texts = 0, buffers = 0;
+        const streams = [];
+        const current = u04Host({ BUCKET: {
+          get: async () => {
+            gets++;
+            const body = new Blob([raw]).stream();
+            streams.push(body);
+            return { etag: "existing", size, body,
+              text: async () => { texts++; throw Error("unexpected text"); },
+              arrayBuffer: async () => { buffers++; throw Error("unexpected buffer"); } };
+          },
+          put: async (_key, value, opts) => {
+            puts++;
+            if (size !== raw.length || puts === 1) {
+              if (mode === "create") assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+              else assert.equal(opts.onlyIf.etagMatches, "stale");
+              return null;
+            }
+            assert.equal(opts.onlyIf.etagMatches, "existing");
+            assert.deepEqual(JSON.parse(value), expected);
+            return { etag: "new" };
+          },
+        } });
+        const run = () => mode === "direct" ? current.manifest.read() : current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict: latest => { mutations++; assert.deepEqual(latest, expected); return latest; },
+        });
+        if (size === raw.length) {
+          const result = await run();
+          if (mode === "direct") assert.deepEqual(result, { manifest: expected, etag: "existing" });
+          assert.equal(gets, 1);
+          assert.equal(puts, mode === "direct" ? 0 : 2);
+          assert.equal(mutations, mode === "direct" ? 0 : 1);
+        } else {
+          await assert.rejects(run, { message: "public_visibility_manifest_malformed" });
+          assert.equal(gets, mode === "direct" ? 1 : 3);
+          assert.equal(puts, mode === "direct" ? 0 : 3);
+          assert.equal(mutations, 0);
+        }
+        assert.equal(texts, 0);
+        assert.equal(buffers, 0);
+        assert.ok(streams.every(stream => !stream.locked));
+      }
+    }
+  }
+  for (const cancelMode of ["ok", "reject", "stall"]) {
+    let cancels = 0;
+    const body = new ReadableStream({
+      start(c) { c.enqueue(new Uint8Array(max + 1)); },
+      cancel() {
+        cancels++;
+        if (cancelMode === "reject") return Promise.reject(Error("private cleanup"));
+        if (cancelMode === "stall") return new Promise(() => {});
+      },
+    });
+    const current = u04Host({ BUCKET: { get: async () => ({
+      etag: "existing", size: max, body,
+      text: async () => { throw Error("unexpected text"); },
+      arrayBuffer: async () => { throw Error("unexpected buffer"); },
+    }) } });
+    await assert.rejects(current.manifest.read(), { message: "public_visibility_manifest_too_large" });
+    assert.equal(cancels, 1);
+    assert.equal(body.locked, false);
+  }
+});
+
+test("MIG-0603 / MIG-0662 U04 CAS stream-capable objects without size cannot bypass bounded raw reads", async () => {
+  const manifest = {schema_version:1,revision:7,generated_at:1,entities:[{
+    entity_type:"video",entity_id:"v1",fence_token:"token1",blocked_at:1,
+  }]};
+  // Keep the wire fixture missing reason; the shared CURRENT normalizer
+  // emits reason: null for that legacy input, including CAS rereads.
+  const expected = { ...manifest, entities: manifest.entities.map(entry => ({ ...entry, reason: null })) };
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const max = 1024 * 1024;
+  const prefix = Buffer.from(JSON.stringify(manifest).slice(0,-1)+',"padding":"');
+  const suffix = Buffer.from('"}');
+  const at = (length, invalid = false) => Buffer.concat([prefix,
+    Buffer.alloc(length-prefix.length-suffix.length, invalid ? 0xff : 0x61),suffix]);
+  const fixtures = [
+    [encoded,null],
+    [Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),encoded]),null],
+    [at(max-1),null],[at(max),null],
+    [at(max+1),"public_visibility_manifest_too_large"],
+    [at(max,true),"public_visibility_manifest_too_large"],
+  ];
+  for (const [raw, failure] of fixtures) {
+    for (const mode of ["direct","create","update"]) {
+      let gets=0, puts=0, texts=0, buffers=0, mutations=0, cancels=0;
+      const streams=[];
+      const current=u04Host({BUCKET:{
+        get:async()=>{
+          gets++;
+          let offset=0;
+          const body=new ReadableStream({
+            pull(c) {
+              if(offset===raw.length){c.close();return}
+              const end=Math.min(raw.length,offset+16381);
+              c.enqueue(raw.subarray(offset,end));offset=end;
+            },
+            cancel(){cancels++},
+          });
+          streams.push(body);
+          return {etag:"existing",body,
+            text:async()=>{texts++;throw Error("unexpected text")},
+            arrayBuffer:async()=>{buffers++;throw Error("unexpected buffer")}};
+        },
+        put:async(_key,value,opts)=>{
+          puts++;
+          if(puts===1||failure){
+            if(mode==="create")assert.equal(opts.onlyIf.get("If-None-Match"),"*");
+            else assert.equal(opts.onlyIf.etagMatches,"stale");
+            return null;
+          }
+          assert.equal(opts.onlyIf.etagMatches,"existing");
+          assert.deepEqual(JSON.parse(value),expected);
+          return {etag:"new"};
+        },
+      }});
+      const run=()=>mode==="direct"?current.manifest.read():current.manifest.write(manifest,{
+        ifMatchEtag:mode==="create"?null:"stale",
+        mutateOnConflict:latest=>{mutations++;assert.deepEqual(latest,expected);return latest},
+      });
+      if(failure) await assert.rejects(run,{message:failure});
+      else {
+        const result=await run();
+        if(mode==="direct")assert.deepEqual(result,{manifest:expected,etag:"existing"});
+      }
+      assert.equal(gets,mode==="direct"||!failure?1:3);
+      assert.equal(puts,mode==="direct"?0:failure?3:2);
+      assert.equal(mutations,mode==="direct"||failure?0:1);
+      assert.equal(texts,0);
+      assert.equal(buffers,0);
+      assert.ok(streams.every(body=>!body.locked));
+      // An oversize chunk starts cancellation; an already drained
+      // decoded-cap rejection is owned by the shared reader.
+      if(!failure)assert.equal(cancels,0);
+    }
+  }
+});
