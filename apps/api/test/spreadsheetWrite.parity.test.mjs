@@ -2742,6 +2742,108 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 U02: software_aliases combined receipt validates FK set and complete before-image matrix before cache publication", async () => {
+    const { resolveSpreadsheetSoftwareAliasesImportUpsert, resolveSpreadsheetWriteTableContext } =
+      await import("../src/routes/admin/spreadsheet/write.ts");
+    resetAllCaches();
+    const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+    const originalPrepare = honoD1.prepare;
+    const originalError = console.error;
+    const prefix = "__mig0638$software_aliases$";
+    const inputs = [
+      { software_id: "sw-base", normalized_alias: "base alias", alias: "Changed first" },
+      { software_id: "sw-second", normalized_alias: "base alias", alias: "Changed second" },
+    ];
+    let getterCalls = 0;
+    function intercept(fault) {
+      honoD1.prepare = statement => {
+        const stmt = originalPrepare(statement);
+        if (!statement.includes(prefix + "snapshot_count")) return stmt;
+        return { ...stmt, bind(...params) {
+          const bound = stmt.bind(...params);
+          return { ...bound, async all() {
+            const receipt = await bound.all();
+            return { ...receipt, results: fault(receipt.results) };
+          } };
+        } };
+      };
+    }
+    try {
+      insert(honoSqlite, "software_catalog", {
+        id: "sw-second", name: "Second Soft", normalized_name: "second soft", created_at: 100, updated_at: 100,
+      });
+      for (const row of inputs) insert(honoSqlite, "software_aliases", { ...row, alias: "Before " + row.software_id });
+      const request = { table: "software_aliases", mode: "upsert", rows: inputs };
+      const preview = await callHono("POST", "/import", { ...request, dryRun: true });
+      assert.equal(preview.status, 200);
+      const apply = { ...request, previewToken: preview.body.previewToken };
+      const snapshot = () => ({
+        rows: honoSqlite.prepare("SELECT * FROM software_aliases ORDER BY software_id, normalized_alias").all(),
+        nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
+        audits: allAudits(honoSqlite), queue: allQueueRows(honoSqlite),
+      });
+      const before = snapshot();
+      const beforeWrites = honoD1.stats.writes;
+      const beforeBatches = honoD1.stats.batches;
+      const faults = [
+        rows => rows.map(row => ({ ...row, [prefix + "fk_values_json"]: '["sw-base","sw-base"]' })),
+        rows => rows.map(row => ({ ...row, [prefix + "fk_values_json"]: '["sw-base","unrequested"]' })),
+        rows => {
+          assert.equal(rows[0][prefix + "cid"], rows[1][prefix + "cid"]);
+          assert.notEqual(rows[0].software_id, rows[1].software_id);
+          return [rows[0], rows[0], ...rows.slice(2)];
+        },
+        rows => rows.map((row, i) => {
+          if (i !== 0) return row;
+          const copy = { ...row };
+          Object.defineProperty(copy, "alias", { get() { getterCalls++; throw Error("preview_required"); } });
+          return copy;
+        }),
+        rows => rows.map((row, i) => i === 0 ? { ...row, alias: "different before" } : row),
+      ];
+      console.error = () => {};
+      for (const warm of [false, true]) {
+        for (const fault of faults) {
+          honoD1.prepare = originalPrepare;
+          resetAllCaches();
+          const prior = warm ? await resolveSpreadsheetWriteTableContext(honoD1, "software_aliases") : null;
+          intercept(fault);
+          const reads = honoD1.stats.reads;
+          const response = await callHono("POST", "/import", apply);
+          assert.equal(response.status, 500, response.text);
+          assert.deepEqual(response.body, { error: "internal_error" });
+          assert.match(response.headers.get("cache-control"), /private.*no-store/);
+          assert.equal(honoD1.stats.reads - reads, 4);
+          assert.equal(honoD1.stats.writes, beforeWrites);
+          assert.equal(honoD1.stats.batches, beforeBatches);
+          assert.deepEqual(snapshot(), before);
+          honoD1.prepare = originalPrepare;
+          const resolved = await resolveSpreadsheetWriteTableContext(honoD1, "software_aliases");
+          assert.equal(resolved.fromCache, warm);
+          if (prior) assert.equal(resolved.ctx, prior.ctx);
+        }
+      }
+      resetAllCaches();
+      intercept(rows => rows.map(row => ({ ...row, alias: "not an absent row" })));
+      await assert.rejects(resolveSpreadsheetSoftwareAliasesImportUpsert(honoD1,
+        [{ software_id: "sw-base", normalized_alias: "absent alias", alias: "New" }]), /invalid_snapshot/);
+      honoD1.prepare = originalPrepare;
+      assert.equal((await resolveSpreadsheetWriteTableContext(honoD1, "software_aliases")).fromCache, false);
+      assert.equal(getterCalls, 0);
+      assert.deepEqual(snapshot(), before);
+      const recovered = await callHono("POST", "/import", apply);
+      assert.equal(recovered.status, 200, recovered.text);
+      assert.equal(recovered.body.updated, 2);
+      assert.equal(honoD1.stats.batches, beforeBatches + 1);
+    } finally {
+      honoD1.prepare = originalPrepare;
+      console.error = originalError;
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 U02: software_aliases composite-key UPSERT combines snapshot and FK receipt", async () => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();

@@ -721,7 +721,7 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
   }
 
   const metadataByCid = new Map<number, WriteColumnRow>();
-  const snapshotRows: Record<string, unknown>[] = [];
+  const snapshotRows: Array<{ row: Record<string, unknown>; cid: number }> = [];
   let previousCid = -1;
   let snapshotCount: number | null = null;
   let fkValuesJson: string | null = null;
@@ -732,8 +732,10 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
         throw new Error("invalid_snapshot");
       }
       const row = candidate as Record<string, unknown>;
-      if (!Object.values(aliases).every(alias => Object.hasOwn(row, alias)) ||
-          !Object.hasOwn(row, "software_id") || !Object.hasOwn(row, "normalized_alias")) {
+      if (![...Object.values(aliases), "software_id", "normalized_alias"].every(key => {
+        const property = Object.getOwnPropertyDescriptor(row, key);
+        return property !== undefined && Object.hasOwn(property, "value");
+      })) {
         throw new Error("invalid_snapshot");
       }
       const count = row[aliases.snapshotCount];
@@ -791,8 +793,8 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
         if (snapshotCount === 0 || rawSoftwareId == null || rawNormalizedAlias == null) {
           throw new Error("invalid_snapshot");
         }
-        snapshotRows.push(row);
       }
+      snapshotRows.push({ row, cid: cid as number });
     }
   } catch {
     // Provider-supplied getters/proxies must never choose a public API error code.
@@ -813,7 +815,26 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
   } catch {
     throw new Error("invalid_snapshot");
   }
-  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
+  let parsedFkValues: unknown;
+  try {
+    parsedFkValues = JSON.parse(fkValuesJson);
+  } catch {
+    throw new Error("invalid_snapshot");
+  }
+  if (!Array.isArray(parsedFkValues) || parsedFkValues.length !== fkCount ||
+      parsedFkValues.some(value => typeof value !== "string" || !fkIds.has(value)) ||
+      new Set(parsedFkValues).size !== parsedFkValues.length) {
+    throw new Error("invalid_snapshot");
+  }
+  const fkRows = Object.freeze(parsedFkValues.map(value =>
+    Object.freeze({ value: value as string }),
+  ));
+
+  // The canonical combined receipt must be admitted in full before it can
+  // publish a schema cache entry. Keep the catalog-only fallback for genuine
+  // schema drift; that path does not consume these projected before-images.
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  const publishCatalog = () => writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
   if (ctx.columns.length !== metadataByCid.size) throw new Error("invalid_snapshot");
 
   // Only the current composite PK and single software_catalog FK use this
@@ -824,36 +845,19 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
       foreignKeys[0]!.column !== "software_id" ||
       foreignKeys[0]!.referencedTable !== "software_catalog" ||
       foreignKeys[0]!.referencedColumn !== "id") {
+    publishCatalog();
     return null;
   }
-  const fkLookups = buildSpreadsheetForeignKeyLookups(foreignKeys, rows);
-  if (fkLookups.length !== 1 ||
-      fkLookups[0]!.values.length !== fkIdValues.length ||
-      fkLookups[0]!.values.some(value => !fkIds.has(value))) {
-    return null;
-  }
-
-  let parsedFkValues: unknown;
-  try {
-    parsedFkValues = JSON.parse(fkValuesJson);
-  } catch {
-    throw new Error("invalid_snapshot");
-  }
-  if (!Array.isArray(parsedFkValues) || parsedFkValues.length !== fkCount ||
-      parsedFkValues.some(value => typeof value !== "string")) {
-    throw new Error("invalid_snapshot");
-  }
-  const fkRows = Object.freeze(parsedFkValues.map(value =>
-    Object.freeze({ value: value as string }),
-  ));
 
   const existingRowsByPk = new Map<string, Record<string, unknown>>();
+  const seenByCid = new Map<number, Set<string | null>>();
   try {
-    for (const candidate of snapshotRows) {
+    for (const { row: candidate, cid } of snapshotRows) {
       const cells: Array<[string, string | number | null]> = [];
       for (const column of ctx.columns) {
-        if (!Object.hasOwn(candidate, column.name)) throw new Error("invalid_snapshot");
-        const value = candidate[column.name];
+        const property = Object.getOwnPropertyDescriptor(candidate, column.name);
+        if (!property || !Object.hasOwn(property, "value")) throw new Error("invalid_snapshot");
+        const value = property.value;
         if (value !== null && typeof value !== "string" && typeof value !== "number") {
           throw new Error("invalid_snapshot");
         }
@@ -863,29 +867,50 @@ export async function resolveSpreadsheetSoftwareAliasesImportUpsert(
         cells.push([column.name, value]);
       }
       const snapshot = Object.freeze(Object.fromEntries(cells));
-      const rawSoftwareId = snapshot.software_id;
-      const rawNormalizedAlias = snapshot.normalized_alias;
-      if (rawSoftwareId == null || rawNormalizedAlias == null) throw new Error("invalid_snapshot");
-      const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, {
-        software_id: String(rawSoftwareId),
-        normalized_alias: String(rawNormalizedAlias),
-      });
-      const fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
-      if (!requestedFingerprints.has(fingerprint)) throw new Error("invalid_snapshot");
-      const before = snapshotSpreadsheetRawRow(ctx, normalized, snapshot);
-      const prior = existingRowsByPk.get(fingerprint);
-      if (prior) {
-        if (ctx.columns.some(column => !Object.is(prior[column.name], before[column.name]))) {
-          throw new Error("invalid_snapshot");
-        }
+      let fingerprint: string | null = null;
+      if (snapshotCount === 0) {
+        if (cells.some(([, value]) => value !== null)) throw new Error("invalid_snapshot");
       } else {
-        existingRowsByPk.set(fingerprint, before);
+        const rawSoftwareId = snapshot.software_id;
+        const rawNormalizedAlias = snapshot.normalized_alias;
+        if (rawSoftwareId == null || rawNormalizedAlias == null) throw new Error("invalid_snapshot");
+        const normalized = normalizeSpreadsheetPrimaryKey(ctx.primaryKeys, {
+          software_id: String(rawSoftwareId),
+          normalized_alias: String(rawNormalizedAlias),
+        });
+        fingerprint = spreadsheetImportPrimaryKeyFingerprint(normalized);
+        if (!requestedFingerprints.has(fingerprint)) throw new Error("invalid_snapshot");
+        const before = snapshotSpreadsheetRawRow(ctx, normalized, snapshot);
+        const prior = existingRowsByPk.get(fingerprint);
+        if (prior) {
+          if (ctx.columns.some(column => !Object.is(prior[column.name], before[column.name]))) {
+            throw new Error("invalid_snapshot");
+          }
+        } else {
+          existingRowsByPk.set(fingerprint, before);
+        }
       }
+      const seen = seenByCid.get(cid) ?? new Set<string | null>();
+      if (seen.has(fingerprint)) throw new Error("invalid_snapshot");
+      seen.add(fingerprint);
+      seenByCid.set(cid, seen);
     }
   } catch {
     throw new Error("invalid_snapshot");
   }
-  if (existingRowsByPk.size !== snapshotCount) throw new Error("invalid_snapshot");
+  if (existingRowsByPk.size !== snapshotCount ||
+      seenByCid.size !== metadataByCid.size ||
+      [...seenByCid.values()].some(seen => seen.size !== Math.max(1, snapshotCount!))) {
+    throw new Error("invalid_snapshot");
+  }
+  const fkLookups = buildSpreadsheetForeignKeyLookups(foreignKeys, rows);
+  if (fkLookups.length !== 1 ||
+      fkLookups[0]!.values.length !== fkIdValues.length ||
+      fkLookups[0]!.values.some(value => !fkIds.has(value))) {
+    publishCatalog();
+    return null;
+  }
+  publishCatalog();
   return {
     ctx,
     foreignKeys,
