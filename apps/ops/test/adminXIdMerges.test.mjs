@@ -540,24 +540,34 @@ test("MIG-0732 U02a: explicit authorization loss clears mounted X merge data on 
     let resolveDenied;
     globalThis.fetch = (path, init) => {
       routeCalls.push({ path, method: init.method, signal: init.signal });
-      return routeCalls.length === 1
-        ? Promise.resolve(json(200, privateSnapshot))
-        : new Promise(resolve => { resolveDenied = resolve; });
+      if(routeCalls.length===1) return Promise.resolve(json(200,{
+        ...privateSnapshot,requests:privateSnapshot.requests.map(row=>({...row,request_type:"alias"})),
+      }));
+      if(routeCalls.length===2) return Promise.resolve(json(200,privateSnapshot));
+      return new Promise(resolve => { resolveDenied = resolve; });
     };
     await actWithDiagnostics(async () => {
       root.render(React.createElement(MemoryRouter, {
         key: "actual-route", initialEntries: ["/admin/x-id-merges?impact=mg1"],
       }, React.createElement(AdminXIdMerges)));
     });
+    assert.match(target.textContent,/データを取得できませんでした/);
+    assert.doesNotMatch(target.textContent,/PRIVATE_MERGE_PREVIEW|@alice/);
+    assert.equal(target.querySelector("table"),null);
+    assert.equal(routeCalls.length,1);
+    await actWithDiagnostics(async()=>target.querySelector("button").click());
+    assert.equal(routeCalls.length,2);
     assert.match(target.textContent, /PRIVATE_MERGE_PREVIEW_VIDEO/);
     const link = target.querySelector('a[href="/admin/x-id-merges?view=reverts"]');
     assert.ok(link);
     await actWithDiagnostics(async () => {
       link.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
     });
-    assert.equal(routeCalls.length, 2);
+    assert.equal(routeCalls.length, 3);
     assert.equal(routeCalls[0].signal.aborted, true);
+    assert.equal(routeCalls[1].signal.aborted, true);
     assert.deepEqual(routeCalls.map(({ path, method }) => [path, method]), [
+      ["/api/admin-read/x-id-merges?impact=mg1", "GET"],
       ["/api/admin-read/x-id-merges?impact=mg1", "GET"],
       ["/api/admin-read/x-id-merges?view=reverts", "GET"],
     ]);
@@ -614,5 +624,74 @@ test("MIG-0732 U02a: CURRENT request/revert badge, JST minute and missing-deadli
     assert.equal(html.includes("（期限切れ）"), expired);
     if (!deadline) assert.match(html, /—（期限切れ）/);
     assert.doesNotMatch(html, /name="confirm"|<form\b|restore_snapshot_json/);
+  }
+});
+
+
+test("MIG-0732 U02a: merge request scope, newest-first order and impact labels match the producer", async () => {
+  const read = async (rows, selected = "mg1") => {
+    let calls = 0;
+    const api = createXIdMergesApi(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/x-id-merges" + (selected ? "?impact=" + encodeURIComponent(selected) : ""));
+      assert.equal(init.method, "GET");
+      assert.equal(init.redirect, "error");
+      return json(200, { ...requests, selectedImpactId: selected, requests: rows });
+    });
+    const result = await api.get("requests", selected);
+    assert.equal(calls, 1);
+    return result;
+  };
+  const unselected = { ...merge, id: "other", impact: [], preview: [] };
+  for (const type of ["new_link","existing_link","alias","revert_merge","MERGE","merge ","","unknown"]) {
+    for (const rows of [[{ ...merge, request_type: type }], [merge,{ ...unselected, request_type: type }]]) {
+      assert.deepEqual(await read(rows), { status: "unavailable" });
+    }
+  }
+  for (const updated_at of [merge.updated_at - 1,merge.updated_at,merge.updated_at + 1]) {
+    for (const order of [0,1]) {
+      const rows = [merge,{ ...unselected,updated_at }];
+      if(order) rows.reverse();
+      assert.equal((await read(rows)).status,rows[0].updated_at >= rows[1].updated_at ? "ok" : "unavailable");
+    }
+  }
+  // The bounded list can legitimately omit a requested row; legacy status
+  // values and tie order are not part of the producer's SQL filter.
+  assert.equal((await read([{ ...unselected,status:"legacy" }])).status,"ok");
+  assert.equal((await read([])).status,"ok");
+  for (const [index,item] of merge.impact.entries()) {
+    for (const label of ["",item.label+" ",...IMPACT_SPECS.filter(([key])=>key!==item.key).map(([,label])=>label)]) {
+      const row = {...merge,impact:merge.impact.map((value,i)=>i===index?{...value,label}:value)};
+      assert.deepEqual(await read([row]),{status:"unavailable"});
+    }
+  }
+  assert.equal((await read([merge])).status,"ok");
+  assert.equal((await read([{ ...merge, impact:[...merge.impact].reverse() }])).status,"ok");
+});
+
+test("MIG-0732 U02a: only coherent final readable GET receipts reach schema or authorization mapping", async () => {
+  for(const [view,impact,payload] of [["requests","mg1",requests],["reverts","",reverts]]){
+    for(const status of [0,200,201,202,204,299,301,401,403,404,409,500,501,503,599,600]){
+      for(const ok of [false,true]){
+        for(const type of ["basic","opaque","opaqueredirect","error"]){
+          for(const redirected of [false,true]){
+            let calls=0,reads=0;
+            const api=createXIdMergesApi(async(_path,init)=>{
+              calls++;
+              assert.equal(init.method,"GET");
+              assert.equal(init.cache,"no-store");
+              assert.equal(init.redirect,"error");
+              return {status,ok,type,redirected,json:async()=>{reads++;return payload}};
+            });
+            const direct=!redirected&&type==="basic"&&(status===200||status>=400&&status<=599)&&ok===(status===200);
+            const expected=direct?({200:"ok",401:"anonymous",403:"forbidden",404:"notFound",501:"unsupported"}[status]??"unavailable"):"unavailable";
+            const out=await api.get(view,impact);
+            assert.equal(out.status,expected);
+            assert.equal(calls,1);
+            assert.equal(reads,direct&&(status===200||status===403)?1:0);
+          }
+        }
+      }
+    }
   }
 });

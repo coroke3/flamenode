@@ -9,20 +9,20 @@ const READ_PATH = "/api/admin-read/x-id-merges";
 // The current admin-read API always emits all 13 count keys for an eligible
 // selected request, even when every count is zero. A partial set is not a
 // completed impact check. Keep aligned with adminRead/xIdMerges IMPACT_SPECS.
-const X_MERGE_IMPACT_KEYS = new Set([
-  "videos.creator_x_user_id",
-  "video_members.x_user_id",
-  "video_chapters.x_user_id",
-  "video_interactions.x_user_id",
-  "x_user_account_links.x_user_id",
-  "event_staff.x_user_id",
-  "x_user_aliases.x_user_id",
-  "x_user_aliases.alias_x_id",
-  "slots.x_user_id",
-  "slot_reservation_groups.x_user_id",
-  "slots.reserved_x_id_snapshot",
-  "video_moderation_cases.related_x_user_id",
-  "user.active_x_user_id",
+const X_MERGE_IMPACT_LABELS = new Map([
+  ["videos.creator_x_user_id", "作品投稿者"],
+  ["video_members.x_user_id", "合作メンバー"],
+  ["video_chapters.x_user_id", "チャプター"],
+  ["video_interactions.x_user_id", "いいね/保存"],
+  ["x_user_account_links.x_user_id", "認証ユーザー紐付け"],
+  ["event_staff.x_user_id", "イベントスタッフ"],
+  ["x_user_aliases.x_user_id", "alias所有"],
+  ["x_user_aliases.alias_x_id", "alias参照"],
+  ["slots.x_user_id", "予約枠"],
+  ["slot_reservation_groups.x_user_id", "連続枠グループ"],
+  ["slots.reserved_x_id_snapshot", "予約主体スナップショット"],
+  ["video_moderation_cases.related_x_user_id", "審査・モデレーション案件"],
+  ["user.active_x_user_id", "利用中のActive X"],
 ]);
 
 type XMergeReadPlan = { path: string; selected: string };
@@ -65,22 +65,29 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
   if (view === "reverts" && data.requests.length !== 0) return false;
   if (view === "requests" && data.reverts.length !== 0) return false;
   const ids = new Set<string>();
+  let previousUpdatedAt = Infinity;
   for (const row of data.requests) {
-    if (!row.id || ids.has(row.id)) return false;
+    // CURRENT and Hono both query only merge rows, newest update first.
+    // Equal timestamps have no specified tie order.
+    if (!row.id || ids.has(row.id) || row.request_type !== "merge") return false;
     ids.add(row.id);
-    if (!validCount(row.updated_at) || row.impact.length > X_MERGE_IMPACT_KEYS.size ||
+    if (!validCount(row.updated_at) || row.updated_at > previousUpdatedAt || row.impact.length > X_MERGE_IMPACT_LABELS.size ||
         row.preview.length > X_MERGE_LIMITS.preview) return false;
+    previousUpdatedAt = row.updated_at;
     const eligible = row.id === selected && !!row.source_x_user_id &&
       (row.status === "pending" || row.status === "approved");
     if (!eligible && (row.impact.length !== 0 || row.preview.length !== 0)) return false;
-    if (eligible && row.impact.length !== X_MERGE_IMPACT_KEYS.size) return false;
+    if (eligible && row.impact.length !== X_MERGE_IMPACT_LABELS.size) return false;
     // The server's fixed impact keys and grouped video IDs are unique.
     // Refuse duplicates rather than rendering an inflated summary or ambiguous React rows.
     const impactKeys = new Set<string>();
     const impactCounts = new Map<string, number>();
     let total = 0;
     for (const item of row.impact) {
-      if (!X_MERGE_IMPACT_KEYS.has(item.key) || impactKeys.has(item.key) || !validCount(item.count)) return false;
+      // A correct count under another category's label misrepresents the
+      // impact to the operator. Bind labels to the same producer keys.
+      if (X_MERGE_IMPACT_LABELS.get(item.key) !== item.label ||
+          impactKeys.has(item.key) || !validCount(item.count)) return false;
       impactKeys.add(item.key);
       impactCounts.set(item.key, item.count);
       total += item.count;
@@ -129,7 +136,13 @@ export function createXIdMergesApi(fetchFn: OpsFetch) {
       // Do not classify or parse data from a followed admin-read redirect.
       const response = await getJson<unknown>(async (input, init) => {
         const receipt = await fetchFn(input, { ...init, redirect: "error" });
-        if (receipt.redirected) throw new Error("admin_x_id_merges_redirected");
+        if (receipt.redirected || receipt.type === "opaque" ||
+            receipt.type === "opaqueredirect" || receipt.type === "error" ||
+            !Number.isInteger(receipt.status) ||
+            (receipt.status !== 200 && (receipt.status < 400 || receipt.status > 599)) ||
+            receipt.ok !== (receipt.status === 200)) {
+          throw new Error("unexpected admin X ID merge receipt");
+        }
         return receipt;
       }, path, signal);
       if (response.status !== "ok") return response;
