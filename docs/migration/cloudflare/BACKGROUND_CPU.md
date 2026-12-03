@@ -195,3 +195,29 @@ Revert PR #455. Only local scripts and docs changed; no Worker, `wrangler.toml`,
 The local background benchmark harness now fails closed on unsuccessful D1 fixture DELETE/batch receipts, validates every `SELECT 1 AS x` calibration result for the only supported counts (1 and 17), and requires the host seed request to receive HTTP 200 with the exact `{ok:true}` JSON acknowledgement. Persisted campaign completeness now includes per-worker baseline receipts; the report gate recomputes noise and profiler resolution from those receipts instead of trusting summary fields. Missing baseline receipts in historical campaign-shaped reports remain LEGACY/diagnostic; malformed supplied receipts are INVALID. The D1 trace recorder rejects non-enumerable data fields on admitted plain records/arrays before `structuredClone`, so replay cannot silently omit fields observed during capture.
 
 Bounded evidence from the prepared source/test candidate: isolated V8 seed/calibration/baseline checks 51 + 63 + 126 assertions PASS; reduced native Node 22.16.0 helper/structuredClone tests 2,084 cases / 8,333 assertions PASS. These do not represent the full repository test module, a live D1 provider, Workerd, G18 or a CPU measurement. Historical MIG-0609 simulator-inclusive numbers above remain historical and are not upgraded by this harness work. The actual MIG-0610 T00 D1-replay campaign, every-job 50+ sample measurement and strict max <8ms acceptance remain NOT_RUN.
+
+
+## 2026-12-03 — page-render recovery named-job fixture (functional only)
+
+The named-job harness now includes `page-render-recovery` on the fast-jobs Worker. It imports the real `runPageRenderRecoveryStage` from `workers/fast-jobs/index.ts`, executes it against local SQLite using migration 0066, and records doorbells in a bounded in-memory Queue sender. It does not provision a Cloudflare Queue or use remote D1.
+
+The fixture checks:
+- no pending rows: one bounded SELECT, zero doorbells, completed rows excluded by version comparison even if timestamps appear pending;
+- one pending row: one correctly ordered `render-page` doorbell;
+- six pending rows: exactly five doorbells (the recovery cap);
+- exact five-row boundary;
+- exact entity kind / ID / message shape and no extra or missing messages;
+- one D1 execution request when the optional queue sender exists, and zero D1 requests when the optional binding is absent;
+- malformed D1 count receipts are rejected by the sample validator.
+
+The command for a local diagnostic after exact-head CI passes is:
+
+```sh
+node scripts/benchmark-background-cpu.mjs --dry-run
+node scripts/benchmark-background-cpu.mjs --run --only page-render-recovery --samples 50 --cold-samples 50 --warmup 10 --out /tmp/mig-0411-page-render-recovery.json
+node scripts/benchmark-background-cpu.mjs --render /tmp/mig-0411-page-render-recovery.json
+```
+
+This local named-job profiler is diagnostic only. It is not the formal ZERO_1102 B-add receipt and cannot be used to claim CPU PASS. Formal B-add still requires the same non-production fast-jobs build and fixtures with the recovery Queue binding absent (baseline) and present (after), at least 10 discarded warmups and 50 matched samples per condition, exact Worker version, raw `wrangler tail` integer `cpuTime` events, at least 4 seconds between samples, no dropped tail events, and `max(after - before) <= 2 ms`. The whole-worker B-new warm max <8 ms is a separate gate. Any missing, mismatched, truncated or failed sample is NOT_MEASURED / INVALID, never zero.
+
+No production Queue binding, Cron, Worker config, D1, R2, KV, Secret, route or deployment was changed. This section records test coverage and the owner handoff, not a CPU measurement.
