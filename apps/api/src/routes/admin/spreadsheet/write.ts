@@ -1123,6 +1123,7 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
     ...aliases.fkValuesJson, ...aliases.fkCount,
   ];
   const metadataByCid = new Map<number, WriteColumnRow>();
+  const requestIndexesByCid = new Map<number, Set<number>>();
   const rowsByRequestIndex: Array<Record<string, unknown>[]> =
     normalizedRows.map(() => []);
   const snapshotCounts: Array<number | null> = normalizedRows.map(() => null);
@@ -1136,9 +1137,10 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
         throw new Error("invalid_snapshot");
       }
       const row = candidate as Record<string, unknown>;
-      if (!requiredAliases.every(alias => Object.hasOwn(row, alias)) ||
-          !Object.hasOwn(row, "id") ||
-          !Object.hasOwn(row, requestIndexAlias)) {
+      if (![...requiredAliases, "id", requestIndexAlias].every(key => {
+        const property = Object.getOwnPropertyDescriptor(row, key);
+        return property !== undefined && Object.hasOwn(property, "value");
+      })) {
         throw new Error("invalid_snapshot");
       }
 
@@ -1178,6 +1180,11 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
       if (!Number.isSafeInteger(cid) || (cid as number) < 0) {
         throw new Error("invalid_snapshot");
       }
+      // Prove every catalog-CID/request-index pair occurs exactly once.
+      const requestIndexes = requestIndexesByCid.get(cid as number) ?? new Set<number>();
+      if (requestIndexes.has(requestIndexNumber)) throw new Error("invalid_snapshot");
+      requestIndexes.add(requestIndexNumber);
+      requestIndexesByCid.set(cid as number, requestIndexes);
       const metadata: WriteColumnRow = {
         name: row[aliases.name] as string,
         type: row[aliases.type] as string | null,
@@ -1216,7 +1223,9 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
   }
   const expectedResultRows = metadataByCid.size * normalizedRows.length;
   if (resultRows.length !== expectedResultRows ||
-      rowsByRequestIndex.some(requestRows => requestRows.length !== metadataByCid.size)) {
+      rowsByRequestIndex.some(requestRows => requestRows.length !== metadataByCid.size) ||
+      requestIndexesByCid.size !== metadataByCid.size ||
+      [...requestIndexesByCid.values()].some(indexes => indexes.size !== normalizedRows.length)) {
     throw new Error("invalid_snapshot");
   }
 
@@ -1226,9 +1235,11 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
   } catch {
     throw new Error("invalid_snapshot");
   }
-  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
-  if (ctx.columns.length !== metadataByCid.size ||
-      ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+  // A rejected canonical combined receipt must not publish a catalog cache.
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  const publishCatalog = () => writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+  if (ctx.columns.length !== metadataByCid.size) throw new Error("invalid_snapshot");
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
       foreignKeys.length !== expectedReferences.length ||
       new Set(foreignKeys.map(fk => fk.column)).size !== foreignKeys.length ||
       expectedReferences.some(expected => !foreignKeys.some(actual =>
@@ -1241,6 +1252,8 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
         const column = ctx.columns.find(item => item.name === expected.column);
         return !column || column.defaultValue != null;
       })) {
+    // Genuine schema drift retains the catalog-only fallback.
+    publishCatalog();
     return null;
   }
 
@@ -1277,8 +1290,9 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
       for (const row of requestRows) {
         const cells: Array<[string, string | number | null]> = [];
         for (const column of ctx.columns) {
-          if (!Object.hasOwn(row, column.name)) throw new Error("invalid_snapshot");
-          const value = row[column.name];
+          const property = Object.getOwnPropertyDescriptor(row, column.name);
+          if (!property || !Object.hasOwn(property, "value")) throw new Error("invalid_snapshot");
+          const value = property.value;
           if (value !== null && typeof value !== "string" && typeof value !== "number") {
             throw new Error("invalid_snapshot");
           }
@@ -1316,10 +1330,12 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
     } catch {
       throw new Error("invalid_snapshot");
     }
+    const requestedFkValues = new Set(rowFkValues.map(values => values[index])
+      .filter(value => value !== null && value !== undefined && value !== ""));
     if (!Array.isArray(parsed) ||
         parsed.length !== fkCountsByIndex[index] ||
         parsed.length > normalizedRows.length ||
-        parsed.some(value => typeof value !== "string") ||
+        parsed.some(value => typeof value !== "string" || !requestedFkValues.has(value)) ||
         new Set(parsed).size !== parsed.length) {
       throw new Error("invalid_snapshot");
     }
@@ -1367,6 +1383,7 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
   const fkSnapshot = validateSpreadsheetImportSnapshotFkReceipt(
     ctx, foreignKeys, fkLookup, { success: true, results: syntheticRows },
   );
+  publishCatalog();
   return {
     ctx,
     foreignKeys,

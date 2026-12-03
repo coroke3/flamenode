@@ -1175,6 +1175,8 @@ if (runUnderRootTsx(import.meta.url)) {
   test("MIG-0638 U02: video_chapters Import UPSERT fails closed on both FK groups and malformed snapshot receipts", async () => {
     resetAllCaches();
     const { honoSqlite, honoD1, callHono } = createFixture();
+    const { resolveSpreadsheetWriteTableContext } = await import("../src/routes/admin/spreadsheet/write.ts");
+    const prefix = "__mig0638_video_chapters_";
     const snapshot = () => ({
       chapters: honoSqlite.prepare("SELECT * FROM video_chapters ORDER BY id").all(),
       nonces: honoSqlite.prepare("SELECT * FROM spreadsheet_import_runs ORDER BY nonce").all(),
@@ -1183,7 +1185,8 @@ if (runUnderRootTsx(import.meta.url)) {
     });
 
     const originalPrepare = honoD1.prepare;
-    let corruptReceipt = false;
+    let corruptReceipt = null;
+    let getterCalls = 0;
     honoD1.prepare = (sql) => {
       const statement = originalPrepare(sql);
       if (!corruptReceipt || !sql.startsWith("WITH catalog AS (") ||
@@ -1198,11 +1201,7 @@ if (runUnderRootTsx(import.meta.url)) {
               const receipt = await bound.all();
               return {
                 ...receipt,
-                results: receipt.results.map((row) => {
-                  const copy = { ...row };
-                  delete copy["__mig0638_video_chapters_fk_0_values_json"];
-                  return copy;
-                }),
+                results: corruptReceipt(receipt.results),
               };
             },
           };
@@ -1242,14 +1241,14 @@ if (runUnderRootTsx(import.meta.url)) {
     const malformedBody = {
       table: "video_chapters",
       mode: "upsert",
-      rows: [{
-        id: "chapter-malformed-receipt",
+      rows: [0, 1].map(index => ({
+        id: "chapter-malformed-receipt-" + index,
         video_id: "av-pending-1",
-        chapter_time: "21",
+        chapter_time: String(21 + index),
         chapter_label: "Malformed receipt",
         created_at: "111",
         updated_at: "111",
-      }],
+      })),
     };
     const malformedPreview = await callHono("POST", "/import", { ...malformedBody, dryRun: true });
     assert.equal(malformedPreview.status, 200);
@@ -1257,15 +1256,61 @@ if (runUnderRootTsx(import.meta.url)) {
     const beforeMalformed = snapshot();
     const writesBeforeMalformed = honoD1.stats.writes;
     const batchesBeforeMalformed = honoD1.stats.batches;
-    corruptReceipt = true;
-    const malformed = await callHono("POST", "/import", malformedApply);
-    corruptReceipt = false;
-    assert.equal(malformed.status, 500);
-    assert.deepEqual(malformed.body, { error: "internal_error" });
-    assert.deepEqual(snapshot(), beforeMalformed,
-      "malformed snapshot receipt must fail before nonce/audit/Queue mutation");
-    assert.equal(honoD1.stats.writes, writesBeforeMalformed);
-    assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+    const faults = [
+      rows => rows.map(({ [prefix + "fk_0_values_json"]: _omitted, ...row }) => row),
+      rows => {
+        assert.equal(rows[0][prefix + "snapshot_request_index"], 0);
+        assert.equal(rows[2][prefix + "snapshot_request_index"], 0);
+        assert.notEqual(rows[0][prefix + "cid"], rows[2][prefix + "cid"]);
+        // Keep both the global and per-request row counts unchanged.
+        return [rows[0], rows[1], rows[0], ...rows.slice(3)];
+      },
+      rows => rows.map((row, index) => {
+        if (index !== 0) return row;
+        const copy = { ...row };
+        Object.defineProperty(copy, prefix + "name", {
+          get() { getterCalls++; throw Error("preview_required"); },
+        });
+        return copy;
+      }),
+      rows => rows.map((row, index) => {
+        if (index !== 0) return row;
+        const copy = { ...row };
+        Object.defineProperty(copy, "chapter_label", {
+          get() { getterCalls++; throw Error("preview_required"); },
+        });
+        return copy;
+      }),
+      rows => rows.map(row => ({ ...row, chapter_label: "not an absent row" })),
+      rows => rows.map(row => ({ ...row, [prefix + "fk_0_values_json"]: '["unrequested-video"]' })),
+    ];
+    for (const warm of [false, true]) {
+      for (const fault of faults) {
+        corruptReceipt = null;
+        resetAllCaches();
+        const prior = warm ? await resolveSpreadsheetWriteTableContext(honoD1, "video_chapters") : null;
+        corruptReceipt = fault;
+        const reads = honoD1.stats.reads;
+        const malformed = await callHono("POST", "/import", malformedApply);
+        corruptReceipt = null;
+        assert.equal(malformed.status, 500, malformed.text);
+        assert.deepEqual(malformed.body, { error: "internal_error" });
+        assert.match(malformed.headers.get("cache-control"), /private.*no-store/);
+        assert.equal(honoD1.stats.reads - reads, 4);
+        assert.deepEqual(snapshot(), beforeMalformed,
+          "malformed snapshot receipt must fail before nonce/audit/Queue mutation");
+        assert.equal(honoD1.stats.writes, writesBeforeMalformed);
+        assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
+        const resolved = await resolveSpreadsheetWriteTableContext(honoD1, "video_chapters");
+        assert.equal(resolved.fromCache, warm);
+        if (prior) assert.equal(resolved.ctx, prior.ctx);
+      }
+    }
+    assert.equal(getterCalls, 0);
+    const recovered = await callHono("POST", "/import", malformedApply);
+    assert.equal(recovered.status, 200, recovered.text);
+    assert.equal(recovered.body.inserted, 2);
+    assert.equal(honoD1.stats.batches, batchesBeforeMalformed + 1);
     } finally {
       honoD1.prepare = originalPrepare;
     }
