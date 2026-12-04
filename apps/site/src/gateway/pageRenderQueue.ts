@@ -277,6 +277,14 @@ export async function processPageRender(
 
   let route = await lookup(key);
   if (!route) throw new Error("page render: route data unavailable");
+  // A missing or malformed generation is not an authoritative route receipt,
+  // even when its resolution is null. Match the public gateway's admission
+  // rule before any KV lookup, R2 DELETE or tracker closure.
+  if (typeof route !== "object" || Array.isArray(route) ||
+      typeof route.generation !== "string" || !route.generation.trim()) {
+    throw new Error("page render: invalid route generation");
+  }
+  const generation = route.generation;
   if (route.resolution !== null && !isValidResolution(route.resolution)) {
     throw new Error("page render: invalid route resolution");
   }
@@ -288,7 +296,7 @@ export async function processPageRender(
       throw new Error("page render: invalid video alias target");
     }
     const target = await lookup(slugKey);
-    if (!target || target.generation !== route.generation ||
+    if (!target || typeof target !== "object" || Array.isArray(target) || target.generation !== generation ||
         !isValidResolution(target.resolution) || target.resolution.type !== "canonical" ||
         target.resolution.kind !== kind || canonicalEntityId(kind, target.resolution.id) !== entityId) {
       throw new Error("page render: video alias identity unavailable");

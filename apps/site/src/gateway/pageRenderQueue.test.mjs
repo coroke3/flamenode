@@ -480,6 +480,29 @@ test("MIG-0411: route identity conflicts cannot delete canonical HTML or close p
     [bell, [receipt(alias("/"))]],
     [bell, [receipt(alias("/slug")),receipt({type:"canonical",kind:"video",id:"old-id"})]],
   ];
+  // An absent route is authoritative only within a valid build generation.
+  // Both sides of a video alias must refer to the same admitted generation.
+  for (const generation of [undefined,null,""," ","\t\n",0,1,false,{},[]]) {
+    const bad = resolution => ({generation,resolution});
+    cases.push(
+      [direct,[bad(null)]],
+      [direct,[bad(canonical("video","old-id","/slug"))]],
+      [bell,[bad(alias("/slug")),bad(canonical("video","old-id","/slug"))]],
+      [bell,[receipt(alias("/slug")),bad(canonical("video","old-id","/slug"))]],
+      [{type:"render-page",kind:"event",id:"old-id"},[bad(null)]],
+      [{type:"render-page",kind:"user",id:"Old-ID"},[bad(canonical("user","old-id","/user/old-id"))]],
+    );
+  }
+  const arrayReceipt = Object.assign([],receipt(null));
+  const arrayTarget = Object.assign([],receipt(canonical("video","old-id","/slug")));
+  cases.push([direct,[arrayReceipt]],[bell,[receipt(alias("/slug")),arrayTarget]]);
+  // Alias comparison uses the admitted first generation, not a mutable
+  // adapter receipt read again after the target lookup.
+  const mutable = receipt(alias("/slug"));
+  const moved = receipt(canonical("video","old-id","/slug"),"g2");
+  const routes = [mutable,moved];
+  Object.defineProperty(routes,1,{get(){mutable.generation="g2";return moved;}});
+  cases.push([bell,routes]);
   for (const [body, routes] of cases) {
     let reads=0,writes=0,kv=0,lookups=0;
     const deleted=[],callbacks=[];
