@@ -98,6 +98,32 @@ export function validEditCustomAnswers(answers: unknown, singlePage = false): bo
     Array.isArray(answer) ? answer.every(validText) : validText(answer));
 }
 
+// CURRENT readStagePermissionCustomAnswers and Hono stagePermissionInitialOf
+// emit null for no answers or a version-1 receipt with at most four cleaned
+// answers. Do not let the legacy form parser silently discard malformed
+// wire answers. Keep exact order and repeated normalized IDs: different
+// events can intentionally share a stage question key.
+export function validEditStageAnswers(raw: unknown): boolean {
+  if (raw === null) return true;
+  if (typeof raw !== "string") return false;
+  try {
+    const receipt: unknown = JSON.parse(raw);
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
+        !("version" in receipt) || receipt.version !== 1 ||
+        !("answers" in receipt) || !Array.isArray(receipt.answers) ||
+        receipt.answers.length < 1 || receipt.answers.length > 4) return false;
+    const validText = (value: unknown): boolean =>
+      typeof value === "string" && value.length > 0 && value.trim() === value;
+    return receipt.answers.every(answer =>
+      answer !== null && typeof answer === "object" && !Array.isArray(answer) &&
+      typeof answer.id === "string" && answer.id.length > 0 && answer.id.length <= 64 &&
+      !/[^A-Za-z0-9_-]/.test(answer.id) &&
+      validText(answer.label) && validText(answer.value));
+  } catch {
+    return false;
+  }
+}
+
 function sameAnswer(previous: CustomAnswer, next: CustomAnswer): boolean {
   if (typeof previous === "string" || typeof next === "string") return previous === next;
   return previous.length === next.length && previous.every((value, index) => value === next[index]);
@@ -200,7 +226,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     if (result.status !== "ok") return result;
     const page = result.data;
     if (page.kind !== "ready" || page.customAnswersTruncated || page.attachedOptionsTruncated ||
-        !validEditCustomAnswers(page.customAnswers, true) ||
+        !validEditCustomAnswers(page.customAnswers, true) || !validEditStageAnswers(page.stagePermissionAnswers) ||
         page.readScope !== scope.readScope ||
         (firstPage !== undefined && (page.optionsSnapshotAt !== firstPage.optionsSnapshotAt ||
           page.stagePermissionAnswers !== firstPage.stagePermissionAnswers))) return UNAVAILABLE;

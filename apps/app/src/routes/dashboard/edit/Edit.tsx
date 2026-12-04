@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { EditAccess, EditNotice, EditPageResponse } from "@flamenode/contracts";
-import { createVideoEditApi, validEditCustomAnswers, validEditPickerOptions, validJoinedEditOptions, type VideoEditApi, type VideoEditResult } from "../../../api/videoEdit.js";
+import { createVideoEditApi, validEditCustomAnswers, validEditStageAnswers, validEditPickerOptions, validJoinedEditOptions, type VideoEditApi, type VideoEditResult } from "../../../api/videoEdit.js";
 import type { VideoForm } from "../../../components/forms/VideoForm.js";
 import type { VideoEditPermissionViewModel } from "../../../lib/permissionUnlockHint.js";
 import type { VideoFieldPermission } from "../../../lib/videoEditPermissionView.js";
@@ -117,7 +117,7 @@ export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: str
       !validEditAccessSummary(page) || !validEditMemberInventory(page) || options.kind !== "ready" ||
       options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
-      !validEditCustomAnswers(options.customAnswers) ||
+      !validEditCustomAnswers(options.customAnswers) || !validEditStageAnswers(options.stagePermissionAnswers) ||
       !validJoinedEditOptions(page, options.eventOptions) ||
       !validEditPickerOptions(options, video.creator_x_user_id)) return null;
   const schedulingType = video.scheduling_type;
@@ -211,7 +211,7 @@ export async function readEditSnapshot({ api, videoId, mode, signal }: {
   if (options.kind !== "ready" || options.readScope !== page.readScope ||
       options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
-      !validEditCustomAnswers(options.customAnswers) ||
+      !validEditCustomAnswers(options.customAnswers) || !validEditStageAnswers(options.stagePermissionAnswers) ||
       !validJoinedEditOptions(page, options.eventOptions) ||
       !validEditPickerOptions(options, page.video.creator_x_user_id)) return UNAVAILABLE;
   return { status: "ok", data: { kind: "editable", page, options } };

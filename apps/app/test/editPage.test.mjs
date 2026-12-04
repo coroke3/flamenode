@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { act } from "react";
 import { dom, user } from "./helpers.mjs";
-import { createVideoEditApi, validEditCustomAnswers, validEditPickerOptions, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
+import { createVideoEditApi, validEditCustomAnswers, validEditStageAnswers, validEditPickerOptions, validJoinedEditOptions } from "../.test-dist/apps/app/src/api/videoEdit.js";
 import { Edit, readEditSnapshot, buildEditFormInput } from "../.test-dist/apps/app/src/routes/dashboard/edit/Edit.js";
 
 const { flushSync } = await import("react-dom");
@@ -1054,7 +1054,7 @@ test("MIG-0717 U02c: join actual page/options reads and project all CURRENT form
     canEditEvents:true,canChangeSubmitter:false,softwareLabel:"Tool",defaultProfile:{display_name:"既定",icon_url:null,
       profile_text:null,youtube_channel_url:null,other_social_links:null},xIdOptions:[{id:"viewer",x_name:"Viewer"}]});
   const first=options({eventOptions:[{...eventOption("e/1"),title:"所属"},eventOption("e/2")],truncated:true,nextOffset:1,
-    customAnswers:{"e/1:q":"one"},stagePermissionAnswers:'{"stage_permission":"yes"}',
+    customAnswers:{"e/1:q":"one"},stagePermissionAnswers:'{"version":1,"answers":[{"id":"stage_permission","label":"権利確認","value":"yes"}]}',
     softwareSuggestions:["Tool"],iconCandidates:["/icon"],channelCandidates:["https://www.youtube.com/@creator"]});
   const last=options({eventOptions:[eventOption("e/3")],customAnswers:{"e/3:q":["two","three"]},
     stagePermissionAnswers:first.stagePermissionAnswers,softwareSuggestions:["ignored"]});
@@ -1604,6 +1604,81 @@ test("MIG-0717 U01b: invalid answer page suppresses the private shell and fresh 
   assert.equal(container.querySelector("h1").textContent,"PRIVATE_EDIT_TITLE");
   assert.equal(container.querySelector("form"),null);
   assert.deepEqual(calls.filter(isOptions).map(offsetOf),[0,1]);
+});
+
+test("MIG-0717 U01b/U02c: complete stage answer receipts survive traversal and form projection without repair", async () => {
+  const row = { id: "stage_permission", label: "権利確認", value: "許可済み" };
+  const pack = answers => JSON.stringify({ version: 1, answers });
+  const variants = [
+    [null, true], [pack([row]), true],
+    [pack([row, { ...row, value: "別イベントの回答" }]), true],
+    [pack(Array.from({ length: 4 }, (_, i) => ({ ...row, id: "stage_permission_" + i }))), true],
+    [pack([{ ...row, id: "a".repeat(64), value: "内部 空白\n改行" }]), true],
+    [JSON.stringify({ version: 1, answers: [row], extra: "future" }), true],
+    ["", false], ["{", false], ["null", false], ["[]", false], ["{}", false],
+    ['{"stage_permission":"yes"}', false],
+    [JSON.stringify({ answers: [row] }), false],
+    [JSON.stringify({ version: 2, answers: [row] }), false],
+    [JSON.stringify({ version: "1", answers: [row] }), false],
+    [pack(null), false], [pack([]), false], [pack([null]), false], [pack([[]]), false],
+    [pack(Array.from({ length: 5 }, () => row)), false],
+    ...["", " a", "a\n", "a/b", "日本語", "a".repeat(65)].map(id => [pack([{ ...row, id }]), false]),
+    ...["label", "value"].flatMap(key => ["", " ", " x", "x\u3000", null, 1, []]
+      .map(value => [pack([{ ...row, [key]: value }]), false])),
+    ...Object.keys(row).map(key => { const missing = { ...row }; delete missing[key]; return [pack([missing]), false]; }),
+  ];
+  const page = editPage();
+  const first = options({ eventOptions: [eventOption("first")], truncated: true, nextOffset: 1 });
+  const terminal = options({ eventOptions: [eventOption("last")] });
+  for (const [raw, accepted] of variants) {
+    assert.equal(validEditStageAnswers(raw), accepted);
+    for (const placement of ["single", "first", "later", "repeated"]) {
+      const pages = placement === "single" ? [{ ...terminal, stagePermissionAnswers: raw }]
+        : [{ ...first, stagePermissionAnswers: placement === "later" ? null : raw },
+          { ...terminal, stagePermissionAnswers: placement === "first" ? null : raw }];
+      const calls = [];
+      const api = createVideoEditApi(async (path, init) => {
+        calls.push(offsetOf(path));
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        return json(pages[calls.length - 1]);
+      });
+      const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS);
+      const coherent = placement === "single" || placement === "repeated" || raw === null;
+      assert.equal(result.status, accepted && coherent ? "ok" : "unavailable");
+      assert.deepEqual(calls, placement === "single" || (!accepted && placement !== "later") ? [0] : [0, 1]);
+      if (accepted && coherent) assert.equal(result.data.stagePermissionAnswers, raw);
+    }
+    const complete = options({ stagePermissionAnswers: raw });
+    const api = { getPage: async () => ({ status: "ok", data: page }),
+      getFormOptions: async () => ({ status: "ok", data: complete }) };
+    const joined = await readEditSnapshot({ api, videoId: "video-1", mode: "normal", signal: new AbortController().signal });
+    assert.equal(joined.status, accepted ? "ok" : "unavailable");
+    const input = buildEditFormInput({ kind: "editable", page, options: complete }, "https://public.example.invalid");
+    assert.equal(input !== null, accepted);
+    if (accepted) assert.equal(input.initial.custom_question_answers_json, raw ?? undefined);
+  }
+});
+
+test("MIG-0717 U01b: malformed stage answers suppress the edit shell before continuation; fresh read recovers", async t => {
+  const calls = [];
+  const stage = JSON.stringify({ version: 1, answers: [{ id: "stage_permission", label: "権利確認", value: "回答" }] });
+  const make = valid => createVideoEditApi(async path => {
+    calls.push(path);
+    if (!isOptions(path)) return json(editPage({ video: { ...editPage().video, title: "PRIVATE_STAGE_EDIT" } }));
+    const offset = offsetOf(path);
+    return json(options({ stagePermissionAnswers: valid ? stage : '{"version":1,"answers":[{"id":"stage_permission"}]}',
+      ...(offset === 0 ? { eventOptions: [eventOption("first")], truncated: true, nextOffset: 1 } : {}) }));
+  });
+  const { container, render } = await mountEdit(t, make(false));
+  assertUnavailableEditShell(container);
+  assert.doesNotMatch(container.textContent, /PRIVATE_STAGE_EDIT/);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0]);
+  calls.length = 0;
+  await render({ api: make(true) });
+  assert.equal(container.querySelector("h1")?.textContent, "PRIVATE_STAGE_EDIT");
+  assert.equal(container.querySelector("form"), null);
+  assert.deepEqual(calls.filter(isOptions).map(offsetOf), [0, 1]);
 });
 
 test("MIG-0717 U02c: CURRENT public member inventory stays bounded and distinct from hidden editors", async () => {
