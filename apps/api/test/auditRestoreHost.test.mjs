@@ -1535,6 +1535,56 @@ test("MIG-0662 U01: event export cache keys preserve Unicode and continue after 
   }
 });
 
+test("U01 CAS native raw reads preserve sliced byte views, empty chunks and split UTF-8 sequences", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [{
+    entity_type: "video", entity_id: "v1", fence_token: "token1", blocked_at: 1,
+    reason: "\u65e5\u672c\u{1f600}e\u0301PLACEHOLDER",
+  }] };
+  const encoded = Buffer.from(JSON.stringify(manifest));
+  const marker = Buffer.from("PLACEHOLDER");
+  const position = encoded.indexOf(marker);
+  assert.ok(position >= 0);
+  const partial = Buffer.concat([encoded.subarray(0, position), Buffer.from([0xe2, 0x82]),
+    encoded.subarray(position + marker.length)]);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  for (const raw of [encoded, Buffer.concat([bom, encoded]), partial, Buffer.concat([bom, partial])]) {
+    const expected = JSON.parse(await new Blob([raw]).text());
+    for (const size of [undefined, raw.length]) {
+      for (const width of [1, 2, 3, 7]) {
+        for (const makeBytes of [n => new Uint8Array(n), n => Buffer.alloc(n)]) {
+          let gets = 0, texts = 0, buffers = 0, cancels = 0;
+          let offset = 0;
+          const body = new ReadableStream({
+            pull(controller) {
+              if (offset === raw.length) { controller.close(); return; }
+              const n = Math.min(width, raw.length - offset);
+              // Surround the actual slice with unrelated backing-buffer bytes.
+              const backing = makeBytes(n + 14).fill(0xff);
+              backing.set(raw.subarray(offset, offset + n), 7);
+              controller.enqueue(backing.subarray(7, 7));
+              controller.enqueue(backing.subarray(7, 7 + n));
+              offset += n;
+            },
+            cancel() { cancels++; },
+          }, { highWaterMark: 0 });
+          const current = host({ BUCKET: { get: async () => {
+            gets++;
+            return { etag: "existing", size, body,
+              text: async () => { texts++; throw Error("unexpected text"); },
+              arrayBuffer: async () => { buffers++; throw Error("unexpected buffer"); } };
+          } } });
+          assert.deepEqual(await current.manifest.read(), { manifest: expected, etag: "existing" });
+          assert.equal(gets, 1);
+          assert.equal(texts, 0);
+          assert.equal(buffers, 0);
+          assert.equal(cancels, 0);
+          assert.equal(body.locked, false);
+        }
+      }
+    }
+  }
+});
+
 test("U01 CAS native stream interruption releases reader and retries only with a complete snapshot", async () => {
   const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [] };
   const raw = Buffer.from(JSON.stringify({ ...manifest, padding: "日本😀".repeat(2300) }));
