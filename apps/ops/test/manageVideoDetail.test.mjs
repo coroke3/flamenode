@@ -25,7 +25,7 @@ const fixture = (over = {}) => ({
 });
 const render = (result, extra = {}) => new JSDOM(renderToStaticMarkup(h(MemoryRouter, null,
   h(EventVideoDetailContent, {
-    eventId: "event/1", videoId: "vid/1", result, refresh() {}, navigate() {}, ...extra,
+    eventId: "event/1", videoId: result.status === "ok" ? result.data.video.id : "vid/1", result, refresh() {}, navigate() {}, ...extra,
   })
 ))).window.document;
 

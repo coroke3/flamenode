@@ -219,7 +219,7 @@ test("MIG-0724 U02/U03: CURRENT event shell uses admitted title, pending count, 
     data.isAdmin=scenario.admin;
     data.pendingCount=scenario.count;
     if(isDetail){
-      data.canReview=false;
+      data.canReview=scenario.admin;
       if(!scenario.count)data.video={...data.video,visibility_status:"public"};
     } else {
       data.statusFilter=scenario.filter;
