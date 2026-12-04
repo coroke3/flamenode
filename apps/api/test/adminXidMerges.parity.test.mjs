@@ -94,7 +94,7 @@ if (runUnderRootTsx(import.meta.url)) {
   ]);
   function readTableHints(sqlText) {
     const hints = new Set();
-    for (const m of sqlText.matchAll(/\b(?:FROM|JOIN)\s+(?:"([a-z_]+)"|([a-z_]+))/gi)) {
+    for (const m of sqlText.matchAll(/\b(?:FROM|JOIN)\s+(?:"([a-z_]+)"|([a-z_][a-z_0-9$]*)(?![a-z_0-9$\u0080-\uFFFF.]))/gi)) {
       const name = (m[1] ?? m[2]).toLowerCase();
       if (TRACE_TABLES.has(name)) hints.add(name);
     }
@@ -237,6 +237,18 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.deepEqual(readTableHints("SELECT 1 FROM PUBLIC_VISIBILITY_FENCES"), ["public_visibility_fences"]);
     assert.deepEqual(readTableHints('SELECT 1 FROM "public_visibility_fences" JOIN "x_users" ON 1 = 1'), ["public_visibility_fences", "x_users"]);
     assert.deepEqual(readTableHints("SELECT 1 FROM public_visibility_fences_archive"), ["other"]);
+    // A bare identifier can include digits, dollar signs or non-ASCII
+    // characters. Never attribute a distinct table to its known prefix.
+    for (const table of TRACE_TABLES) {
+      for (const suffix of ["0", "2", "99", "$archive", "_archive", "é", "あ"]) {
+        const distinct = table + suffix;
+        assert.deepEqual(readTableHints("SELECT 1 FROM " + distinct), ["other"]);
+        assert.deepEqual(readTableHints('SELECT 1 FROM "' + distinct + '"'), ["other"]);
+        assert.deepEqual(readTableHints("SELECT 1 FROM " + distinct.toUpperCase()), ["other"]);
+      }
+    }
+    assert.deepEqual(readTableHints("SELECT 1 FROM videos2 JOIN x_users ON 1=1"), ["x_users"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM videos JOIN x_users9 ON 1=1"), ["videos"]);
   });
 
   function createMemoryBucket() {
