@@ -481,6 +481,43 @@ function assertNoEmitterStaging(f) {
     fs.existsSync(f.output) ? ["input.json", "output.ts"] : ["input.json"]);
 }
 
+test("U02b atomic emitter rejects output aliases without replacing the input snapshot", t => {
+  const f = boundedEmitterFixture(t);
+  const dir = path.dirname(f.input);
+  const inputBytes = snapshot(statsA);
+  fs.writeFileSync(f.input, inputBytes);
+  fs.writeFileSync(f.output, "previous descriptor");
+  const nested = path.join(dir, "nested");
+  fs.mkdirSync(nested);
+  const hard = path.join(dir, "hard.json");
+  fs.linkSync(f.input, hard);
+  const aliases = [f.input, path.join(nested, "..", "input.json"), hard];
+  if (process.platform !== "win32") {
+    const fileAlias = path.join(dir, "link.json");
+    fs.symlinkSync(f.input, fileAlias);
+    const dirAlias = path.join(dir, "dir-link");
+    fs.symlinkSync(dir, dirAlias, "dir");
+    aliases.push(fileAlias, path.join(dirAlias, "input.json"));
+  }
+  const names = fs.readdirSync(dir).sort();
+  const originalStat = fs.statSync(f.input, { bigint: true });
+  for (const outputPath of aliases) {
+    assert.throws(() => emitAboutStatsBundlePrototype({
+      snapshotPath: f.input, outputPath, activationEpoch: 7,
+    }), /output aliases input snapshot/);
+    assert.equal(fs.readFileSync(f.input, "utf8"), inputBytes);
+    assert.equal(fs.readFileSync(outputPath, "utf8"), inputBytes);
+    assert.equal(fs.statSync(outputPath, { bigint: true }).ino, originalStat.ino);
+    assert.equal(fs.readFileSync(f.output, "utf8"), "previous descriptor");
+    assert.deepEqual(fs.readdirSync(dir).sort(), names);
+  }
+  const emitted = f.call();
+  assert.equal(emitted.descriptor.payloadJson, JSON.stringify(statsA));
+  assert.equal(fs.readFileSync(f.input, "utf8"), inputBytes);
+  assert.ok(fs.readFileSync(f.output, "utf8").includes(emitted.descriptor.contentId));
+  assert.deepEqual(fs.readdirSync(dir).sort(), names);
+});
+
 test("U02b atomic emitter publishes the complete replacement and removes staging", t => {
   const f = atomicEmitterFixture(t);
   const result = f.call();
