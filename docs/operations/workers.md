@@ -232,10 +232,10 @@ Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の
 
 - 実行: `node scripts/report-free-tier-queue-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-queue-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
 - 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。対象Accountに限定し、`Account Analytics: Read` のみを付与する。trusted shell / secret managerから注入し、repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
-- GraphQLの `queueMessageOperationsAdaptiveGroups` だけを照会し、account全体の `billableOperations` とbytesをQueue ID・Write / Read / Delete別に集計する。Queue REST API、Queue binding、message、consumer、DLQの作成・変更は行わない。
-- Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、message retention 24時間。1 operationは64KBごとのwrite/read/delete単位で、batch sizeにかかわらずmessage単位。retryのread、DLQへのwriteも含む。128KB超のmessageは送受信・削除の各段階で複数operationになり得る。
-- Analyticsはadaptive estimateであり請求正本ではない。欠損dataset、未知action、malformed row、GraphQL/API error、10,000行上限到達は全体を `NOT_VERIFIED` にする。10,000 operationsを超える観測はpotential warningに留め、下回ってもPASSにしない。
-- Queue ID数は操作の観測があったQueueだけの下限。未使用Queueはdatasetに出ない可能性がある。backlogとconsumer concurrencyはこのレポートでは照会しない。ownerが同じUTC日をDashboard / usage billing viewと照合して記録するまで受入判定は `NOT_VERIFIED`。CostGuard / `operation_mode` は自動変更しない。
+- 1回のread-only GraphQL requestで `queueMessageOperationsAdaptiveGroups`、`queueBacklogAdaptiveGroups`、`queueConsumerMetricsAdaptiveGroups` を照会し、account全体の `billableOperations` / bytes、Queue別backlog平均（messages / bytes）、consumer concurrency平均を集計する。Queue REST API、Queue binding、message、consumer、DLQの作成・変更は行わない。
+- Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、message retention 24時間。1 operationは64KBごとのwrite/read/delete単位で、batch sizeにかかわらずmessage単位。retryのread、DLQへのwriteも含む。128KB超のmessageは送受信・削除の各段階で複数operationになり得る。共通platform limitはper-queue backlog 25GB、push-based consumer concurrency 250。
+- Analyticsはadaptive estimateであり請求正本ではない。欠損dataset / inactive queue、未知action、malformed row、GraphQL/API error、いずれかの10,000行上限到達は `NOT_VERIFIED` にする。backlog / concurrencyは平均値であり、リアルタイム値・ピーク値の証明には使わない。10,000 operationsを超える観測はpotential warningに留め、下回ってもPASSにしない。
+- Queue ID数は操作・backlog・consumer metricsで観測できたQueueの下限。inactive / 未使用Queueはdatasetに出ない可能性がある。backlog datasetはwrite/readのないQueueを、backlogが残っていても返さない場合がある。backlog / concurrencyはadaptive averageであり、ピーク値・現在値・空Queueの証明ではない。リアルタイムbacklogはQueue REST `/metrics` が別途提供するが、このreportは呼び出さない。ownerが同じUTC日をDashboard / usage billing viewと照合して記録するまで受入判定は `NOT_VERIFIED`。CostGuard / `operation_mode` は自動変更しない。
 
 
 ### Cloudflare D1 Free Tier 使用量レポート（read-only）
