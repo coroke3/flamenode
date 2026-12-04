@@ -48,7 +48,9 @@ test("Workers Free request, CPU, subrequest, Cron and asset limits are independe
     staticAssetFileBytes: 25 * 1024 * 1024,
     versionRetentionDays: 30,
   });
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersCpuUsage[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersRequestsPerDay[\s\S]*?NOT_VERIFIED/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersInvocationLimits[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /externalSubrequestsPerInvocation/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /internalServiceSubrequestsPerInvocation/);
 });
