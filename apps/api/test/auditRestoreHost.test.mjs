@@ -1534,3 +1534,74 @@ test("MIG-0662 U01: event export cache keys preserve Unicode and continue after 
     else globalThis.caches = prior;
   }
 });
+
+test("U01 CAS native stream interruption releases reader and retries only with a complete snapshot", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [] };
+  const raw = Buffer.from(JSON.stringify({ ...manifest, padding: "日本😀".repeat(2300) }));
+  for (const size of [undefined, raw.length]) {
+    for (const split of [257, 4095, 16381]) {
+      for (const prefix of [0, 1, 4096, raw.length]) {
+        for (const [mode, recovery] of [
+          ["direct", false], ["create", false], ["update", false],
+          ["create", true], ["update", true],
+        ]) {
+          let gets = 0, puts = 0, mutations = 0, texts = 0, buffers = 0;
+          const streams = [];
+          const current = host({ BUCKET: {
+            get: async () => {
+              gets++;
+              const fail = !recovery || gets === 1;
+              const bound = fail ? prefix : raw.length;
+              let offset = 0;
+              const body = new ReadableStream({
+                pull(controller) {
+                  if (offset === bound) {
+                    if (fail) controller.error(Error("synthetic private stream failure"));
+                    else controller.close();
+                    return;
+                  }
+                  const end = Math.min(bound, offset + split);
+                  controller.enqueue(raw.subarray(offset, end));
+                  offset = end;
+                },
+              }, { highWaterMark: 0 });
+              streams.push(body);
+              return { etag: "existing", size, body,
+                text: async () => { texts++; throw Error("unexpected text"); },
+                arrayBuffer: async () => { buffers++; throw Error("unexpected buffer"); } };
+            },
+            put: async (_key, value, options) => {
+              puts++;
+              if (!recovery || puts < 3) {
+                if (mode === "create") assert.equal(options.onlyIf.get("If-None-Match"), "*");
+                else assert.equal(options.onlyIf.etagMatches, "stale");
+                return null;
+              }
+              assert.equal(options.onlyIf.etagMatches, "existing");
+              assert.deepEqual(JSON.parse(value), manifest);
+              return { etag: "committed" };
+            },
+          } });
+          const run = () => mode === "direct" ? current.manifest.read() : current.manifest.write(manifest, {
+            ifMatchEtag: mode === "create" ? null : "stale",
+            mutateOnConflict(latest) {
+              mutations++;
+              assert.deepEqual(latest, manifest);
+              return latest;
+            },
+          });
+          if (recovery) await run();
+          else await assert.rejects(run, {
+            message: mode === "direct" ? "public_visibility_manifest_read_failed" : "public_visibility_manifest_put_failed",
+          });
+          assert.equal(gets, mode === "direct" ? 1 : recovery ? 2 : 3);
+          assert.equal(puts, mode === "direct" ? 0 : 3);
+          assert.equal(mutations, recovery ? 1 : 0);
+          assert.equal(texts, 0);
+          assert.equal(buffers, 0);
+          assert.ok(streams.every(body => !body.locked));
+        }
+      }
+    }
+  }
+});
