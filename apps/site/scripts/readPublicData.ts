@@ -671,6 +671,13 @@ export async function readD1HttpJsonResponse(
     return null;
   }
   const decoder = new TextDecoder("utf-8");
+  // Count and copy the actual view, not shadowable byteLength/subarray
+  // properties of a transport adapter. Preserve Buffer and offset views.
+  const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  const tag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+  const byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+  const byteOffset = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteOffset")!.get!;
+  const buffer = Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer")!.get!;
   const chunks: string[] = [];
   // Transport segmentation is not a resource bound: tiny and empty chunks
   // could otherwise grow the decoded-string array independently of byte count.
@@ -688,12 +695,18 @@ export async function readD1HttpJsonResponse(
         complete = true;
         break;
       }
-      if (!(value instanceof Uint8Array)) return null;
-      bytes += value.byteLength;
+      if (tag.call(value) !== "Uint8Array") return null;
+      const size = byteLength.call(value) as number;
+      bytes += size;
       if (bytes > maxBytes) return null;
-      for (let offset = 0; offset < value.byteLength;) {
-        const take = Math.min(decodeBlock.length - used, value.byteLength - offset);
-        decodeBlock.set(value.subarray(offset, offset + take), used);
+      const storage = buffer.call(value) as ArrayBufferLike;
+      const start = byteOffset.call(value) as number;
+      // Construct a plain view so instance methods/species cannot substitute
+      // other bytes. Construction also rejects detached backing storage.
+      const chunk = new Uint8Array(storage, start, size);
+      for (let offset = 0; offset < size;) {
+        const take = Math.min(decodeBlock.length - used, size - offset);
+        decodeBlock.set(chunk.subarray(offset, offset + take), used);
         used += take;
         offset += take;
         if (used === decodeBlock.length) {

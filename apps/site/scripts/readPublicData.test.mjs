@@ -1641,6 +1641,63 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("D1 JSON byte admission uses actual view length and backing bytes", async () => {
+    const encoder = new TextEncoder();
+    const raw = encoder.encode('{"ok":true} trailing');
+    const prefix = encoder.encode('{"ok":true}');
+    const run = async (chunks, cap) => {
+      let reads=0,cancels=0,releases=0;
+      const bytes=[];
+      const response={body:{getReader(){return {
+        async read(){const i=reads++;return i<chunks.length?{done:false,value:chunks[i]}:{done:true};},
+        cancel(){cancels++;return new Promise(()=>{});},
+        releaseLock(){releases++;},
+      };}}};
+      const result=await MIGRATED.readD1HttpJsonResponse(response,cap,n=>bytes.push(n));
+      return {result,bytes,reads,cancels,releases};
+    };
+    for(const make of [
+      bytes=>new Uint8Array(bytes),
+      bytes=>Buffer.from(bytes),
+      bytes=>new Uint8Array([0,...bytes,0]).subarray(1,bytes.length+1),
+    ]){
+      for(const shadow of [0,prefix.length,raw.length+1,NaN,-1,"11"]){
+        const corrupt=make(raw);
+        Object.defineProperty(corrupt,"byteLength",{value:shadow});
+        Object.defineProperty(corrupt,"subarray",{value:()=>prefix});
+        const overflow=await run([corrupt],prefix.length);
+        assert.deepEqual(overflow,{result:null,bytes:[raw.length],reads:1,cancels:1,releases:1});
+        const complete=await run([corrupt],raw.length);
+        assert.deepEqual(complete,{result:null,bytes:[raw.length],reads:2,cancels:0,releases:1});
+        const valid=make(prefix);
+        Object.defineProperty(valid,"byteLength",{get(){throw Error("shadow length");}});
+        Object.defineProperty(valid,"byteOffset",{value:0});
+        Object.defineProperty(valid,"buffer",{value:new ArrayBuffer(0)});
+        Object.defineProperty(valid,"subarray",{value(){throw Error("shadow subarray");}});
+        assert.deepEqual(await run([valid],prefix.length),
+          {result:{ok:true},bytes:[prefix.length],reads:2,cancels:0,releases:1});
+      }
+    }
+    for(const invalid of [Object.create(Uint8Array.prototype),new Uint16Array(2),
+      Object.assign(Object.create(null),{[Symbol.toStringTag]:"Uint8Array",byteLength:2})]){
+      assert.deepEqual(await run([invalid],100),
+        {result:null,bytes:[0],reads:1,cancels:1,releases:1});
+    }
+    const detached=encoder.encode('{"ok":true}');
+    structuredClone(detached.buffer,{transfer:[detached.buffer]});
+    assert.deepEqual(await run([detached],100),
+      {result:null,bytes:[0],reads:1,cancels:1,releases:1});
+    const body=new ReadableStream({start(controller){
+      const view=encoder.encode('{"ok":true}');
+      Object.defineProperty(view,"byteLength",{value:1});
+      controller.enqueue(view);controller.close();
+    }});
+    const consumed=[];
+    assert.deepEqual(await MIGRATED.readD1HttpJsonResponse(new Response(body),prefix.length,n=>consumed.push(n)),{ok:true});
+    assert.deepEqual(consumed,[prefix.length]);
+    assert.equal(body.locked,false);
+  });
+
   it("D1 REST row receipts aggregate rows_read and rows_written by fixed scope", async () => {
     const reader = openD1HttpReader({
       accountId: ACCOUNT,
