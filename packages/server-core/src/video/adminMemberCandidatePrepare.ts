@@ -206,6 +206,7 @@ export async function prepareAdminVideoMemberCandidateWrite(
     members: captured.members,
     chaptersByIndex: captured.chaptersByIndex,
     actorUserId,
+    fusePublicChapterRead: true,
   });
   const assembly = await assembleAdminVideoMemberAtomicPlan(db, {
     target: capturedTarget,

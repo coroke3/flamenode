@@ -131,6 +131,108 @@ function managedChapterOwnerPredicate(memberIds: string[]) {
   )`;
 }
 
+
+/** Staged Hono-only read fusion. The same bounded public snapshot feeds the
+ * managed chapter lookup. ASCII ID eligibility is decided from the actual
+ * SQLite rows, before any chapter rows are transferred; legacy IDs retain
+ * the existing separate JS-derived predicate. CURRENT does not opt in.
+ * No change to the member/chapter CAS, audit, or batch construction.
+ */
+async function readFusedPublicMemberChapterSnapshot(db: ServerCoreDb, videoId: string) {
+  // Each arm returns its own complete schema projection; unused fields are
+  // NULL and must not be included in the other arm's typed row.
+  const rows = await db.select({
+    kind: sql<number>`"receipt"."kind"`,
+    eligible: sql<number>`"receipt"."eligible"`,
+    id: sql<string>`"receipt"."id"`,
+    video_id: sql<string>`"receipt"."video_id"`,
+    x_user_id: sql<string | null>`"receipt"."x_user_id"`,
+    name: sql<string>`"receipt"."name"`,
+    role: sql<string | null>`"receipt"."role"`,
+    comment: sql<string | null>`"receipt"."comment"`,
+    order_index: sql<number>`"receipt"."order_index"`,
+    can_edit: sql<number>`"receipt"."can_edit"`,
+    is_public_member: sql<number>`"receipt"."is_public_member"`,
+    edit_granted_by_auth_user_id: sql<string | null>`"receipt"."edit_granted_by_auth_user_id"`,
+    edit_granted_at: sql<number | null>`"receipt"."edit_granted_at"`,
+    edit_updated_at: sql<number | null>`"receipt"."edit_updated_at"`,
+    chapter_time: sql<number>`"receipt"."chapter_time"`,
+    chapter_label: sql<string>`"receipt"."chapter_label"`,
+    note: sql<string | null>`"receipt"."note"`,
+    visibility: sql<"private" | "public">`"receipt"."visibility"`,
+    created_at: sql<number>`"receipt"."created_at"`,
+    updated_at: sql<number>`"receipt"."updated_at"`,
+  }).from(sql`(
+    WITH public_members AS MATERIALIZED (
+      SELECT id, video_id, x_user_id, name, role, comment, order_index,
+        can_edit, is_public_member, edit_granted_by_auth_user_id,
+        edit_granted_at, edit_updated_at
+      FROM video_members
+      WHERE video_id = ${videoId} AND is_public_member = 1
+      ORDER BY order_index, id
+      LIMIT ${MAX_VIDEO_MEMBERS + 1}
+    ), bounds AS MATERIALIZED (
+      SELECT COUNT(*) AS member_count, CASE WHEN COALESCE(MAX(CASE
+        WHEN typeof(id) = 'text' AND length(CAST(id AS BLOB)) = length(id)
+          AND id NOT GLOB '*[^ -~]*' AND instr(id, ':member') = 0
+          AND instr(id, ':legacy') = 0 THEN 0 ELSE 1 END), 0) = 0
+        THEN 1 ELSE 0 END AS eligible
+      FROM public_members
+    )
+    SELECT 0 AS kind, bounds.eligible, m.id, m.video_id, m.x_user_id,
+      m.name, m.role, m.comment, m.order_index, m.can_edit, m.is_public_member,
+      m.edit_granted_by_auth_user_id, m.edit_granted_at, m.edit_updated_at,
+      NULL AS chapter_time, NULL AS chapter_label, NULL AS note,
+      NULL AS visibility, NULL AS created_at, NULL AS updated_at
+    FROM public_members m CROSS JOIN bounds
+    UNION ALL
+    SELECT 1, bounds.eligible, c.id, c.video_id, c.x_user_id,
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+      c.chapter_time, c.chapter_label, c.note, c.visibility, c.created_at, c.updated_at
+    FROM bounds CROSS JOIN video_chapters c
+    WHERE bounds.eligible = 1 AND bounds.member_count BETWEEN 1 AND ${MAX_VIDEO_MEMBERS}
+      AND c.video_id = ${videoId}
+      AND (
+        (instr(c.id, ':member:') > 0
+          AND CAST(substr(c.id, 1, instr(c.id, ':member:') - 1) AS TEXT)
+            IN (SELECT id FROM public_members)
+          AND instr(c.id, substr(c.id, 1, instr(c.id, ':member:') - 1) || ':member:') = 1)
+        OR
+        (instr(c.id, ':legacy:') > 0
+          AND CAST(substr(c.id, 1, instr(c.id, ':legacy:') - 1) AS TEXT)
+            IN (SELECT id FROM public_members)
+          AND instr(c.id, substr(c.id, 1, instr(c.id, ':legacy:') - 1) || ':legacy:') = 1)
+      )
+  ) AS "receipt"`).orderBy(
+    sql`"receipt"."kind"`, sql`"receipt"."order_index"`,
+    sql`"receipt"."chapter_time"`, sql`"receipt"."id"`,
+  );
+  const members: (typeof videoMembers.$inferSelect)[] = [];
+  const chapters: (typeof videoChapters.$inferSelect)[] = [];
+  let eligible: number | undefined;
+  for (const row of rows) {
+    const { kind, eligible: flag, chapter_time, chapter_label, note,
+      visibility, created_at, updated_at, ...member } = row;
+    if ((flag !== 0 && flag !== 1) ||
+        (eligible !== undefined && eligible !== flag)) {
+      throw new Error("video_member_chapter_snapshot_invalid");
+    }
+    eligible = flag;
+    if (kind === 0) members.push(member);
+    else if (kind === 1 && flag === 1) chapters.push({
+      id: member.id, video_id: member.video_id, x_user_id: member.x_user_id,
+      chapter_time, chapter_label, note, visibility, created_at, updated_at,
+    });
+    else throw new Error("video_member_chapter_snapshot_invalid");
+  }
+  // Keep the original 101st-public-row refusal and do not return chapters
+  // for overflow. A null chapter result requests the existing legacy read.
+  if (members.length > MAX_VIDEO_MEMBERS) {
+    throw new Error("video_member_existing_limit_exceeded");
+  }
+  return { members, chapters: eligible === 0 ? null : chapters };
+}
+
 export async function buildReplaceVideoMembersPlan(
   db: ServerCoreDb,
   args: {
@@ -138,6 +240,8 @@ export async function buildReplaceVideoMembersPlan(
     members: MemberInput[];
     chaptersByIndex?: Map<number, ParsedMemberChapter[]>;
     actorUserId: string;
+    /** Unmounted Hono candidate only; CURRENT retains its original reads. */
+    fusePublicChapterRead?: boolean;
   },
 ): Promise<VideoAtomicWritePlan> {
   if (args.members.length > MAX_VIDEO_MEMBERS) {
@@ -152,7 +256,9 @@ export async function buildReplaceVideoMembersPlan(
       : "";
   };
 
-  const existing = await db
+  const fused = args.fusePublicChapterRead === true
+    ? await readFusedPublicMemberChapterSnapshot(db, args.videoId) : null;
+  const existing = fused?.members ?? await db
     .select()
     .from(videoMembers)
     .where(
@@ -168,7 +274,7 @@ export async function buildReplaceVideoMembersPlan(
   }
 
   const existingMemberIds = existing.map((row) => row.id);
-  const existingManagedChapters = existingMemberIds.length > 0
+  const existingManagedChapters = fused?.chapters ?? (existingMemberIds.length > 0
     ? await db
         .select()
         .from(videoChapters)
@@ -179,7 +285,7 @@ export async function buildReplaceVideoMembersPlan(
           )!,
         )
         .orderBy(asc(videoChapters.chapter_time), asc(videoChapters.id))
-    : [];
+    : []);
 
   const xIds = Array.from(
     new Set(

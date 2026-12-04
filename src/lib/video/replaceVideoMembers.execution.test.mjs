@@ -411,4 +411,63 @@ if (runTestWithTsx(import.meta.url)) {
       assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, overflowBefore);
     } finally { sqlite.close(); }
   });
+
+  test("MIG-0650 U03 S3: opt-in fused public/member chapter snapshot preserves legacy plans", async () => {
+    const sqlite = createDatabase();
+    try {
+      const insertMember = sqlite.prepare(
+        "INSERT INTO video_members (id,video_id,x_user_id,name,order_index,is_public_member) VALUES (?,?, 'x_0','Member',?,?)",
+      );
+      const insertChapter = sqlite.prepare(
+        "INSERT INTO video_chapters (id,video_id,x_user_id,chapter_time,chapter_label,note,visibility,created_at,updated_at) VALUES (?,?,'x_0',?,'Chapter',?,'public',1,2)",
+      );
+      for (const reverse of [0,1]) {
+        sqlite.exec("PRAGMA reverse_unordered_selects = " + reverse);
+        for (const count of [0,1,8,100,101]) {
+          for (const [prefix, ordinary] of [
+            ["vm-",true],["v_% ~",true],["root:member:branch-",false],
+            ["root:legacy-",false],["日本😀-",false],["\tvm-",false],
+          ]) {
+            sqlite.exec("DELETE FROM video_members; DELETE FROM video_chapters;");
+            insertMember.run("hidden","video-1",-1,0);
+            insertMember.run("foreign","video-2",-1,1);
+            insertChapter.run("hidden:member:0","video-1",0,"decoy");
+            insertChapter.run("foreign:legacy:0","video-1",0,"decoy");
+            for(let i=0;i<count;i++) {
+              const id=prefix+i;
+              insertMember.run(id,"video-1",i%3,1);
+              insertChapter.run(id+":member:0","video-1",1,"note");
+              insertChapter.run(id+":legacy:0","video-1",0,null);
+              insertChapter.run(id+":manual:0","video-1",-1,"decoy");
+              insertChapter.run(id+":member:foreign","video-2",-1,"decoy");
+            }
+            const before=sqlite.prepare("SELECT total_changes() AS n").get().n;
+            const args={videoId:"video-1",members:[],actorUserId:"operator-1"};
+            const oldCalls=[],newCalls=[];
+            const old=()=>buildReplaceVideoMembersPlan(makeDb(sqlite,oldCalls),args);
+            const fused=()=>buildReplaceVideoMembersPlan(makeDb(sqlite,newCalls),
+              {...args,fusePublicChapterRead:true});
+            if(count>100) {
+              await assert.rejects(old,/video_member_existing_limit_exceeded/);
+              await assert.rejects(fused,/video_member_existing_limit_exceeded/);
+              assert.equal(oldCalls.length,1);
+              assert.equal(newCalls.length,1);
+            } else {
+              const expected=await old();
+              const actual=await fused();
+              assert.deepEqual(actual.audits,expected.audits);
+              assert.deepEqual(actual.expectedChanges,expected.expectedChanges);
+              assert.deepEqual(actual.statements.map(queryOf),expected.statements.map(queryOf));
+              assert.equal(oldCalls.length,count===0?1:2);
+              assert.equal(newCalls.length,count===0||ordinary?1:2);
+            }
+            assert.match(newCalls[0].query,/WITH public_members AS MATERIALIZED/i);
+            assert.equal(newCalls[0].params.length,4);
+            assert.ok(newCalls.every(call=>/^\s*select\b/i.test(call.query)));
+            assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,before);
+          }
+        }
+      }
+    } finally { sqlite.close(); }
+  });
 }
