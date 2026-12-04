@@ -130,6 +130,7 @@ type StatusControlsProps = {
   onRefresh: () => void;
   onNext: (href: string) => void;
   actions: ReturnType<typeof createAdminVideoStatusActions>;
+  writeBlocked?: boolean;
 };
 
 export function StatusControls(props: StatusControlsProps): React.ReactElement {
@@ -138,7 +139,7 @@ export function StatusControls(props: StatusControlsProps): React.ReactElement {
 }
 
 function VideoStatusControls({
-  data, eventId, onRefresh, onNext, actions,
+  data, eventId, onRefresh, onNext, actions, writeBlocked = false,
 }: StatusControlsProps): React.ReactElement {
   const v = data.video;
   const [selected, setSelected] = React.useState(v.visibility_status);
@@ -159,7 +160,7 @@ function VideoStatusControls({
   React.useEffect(() => { setSelected(v.visibility_status); }, [v.id, v.visibility_status]);
   async function run(action: AdminVideoMutation, form: FormData, allowNext = false): Promise<void> {
     const scope = liveScope.current;
-    if (!scope || inFlight.current) return;
+    if (!scope || inFlight.current || writeBlocked) return;
     inFlight.current = true;
     setPending(true);
     setMessage(null);
@@ -202,7 +203,7 @@ function VideoStatusControls({
   }
   function statusForm(event: React.FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (selected === v.visibility_status) return;
+    if (writeBlocked || selected === v.visibility_status) return;
     if (selected === "voided" && !reason.trim()) {
       setMessage({ ok: false, text: "このステータスへ変更するには理由が必要です。" }); return;
     }
@@ -223,29 +224,29 @@ function VideoStatusControls({
       <p>登録: {formatAdminVideoUnix(v.created_at)}</p>
       {v.visibility_status === "pending" ? (
         <div className="fn-panel-actions">
-          <button type="button" className="fn-btn fn-btn-primary" disabled={pending}
+          <button type="button" className="fn-btn fn-btn-primary" disabled={pending || writeBlocked}
             onClick={() => { const fd = new FormData(); void run(actions.approve, fd); }}>承認</button>
-          <button type="button" className="fn-btn fn-btn-ghost" disabled={pending}
+          <button type="button" className="fn-btn fn-btn-ghost" disabled={pending || writeBlocked}
             onClick={() => { const fd = new FormData(); void run(actions.approveAndNext, fd, true); }}>承認して次へ</button>
         </div>
       ) : null}
       <form onSubmit={statusForm} style={{ display: "grid", gap: 8 }}>
         <label>変更先ステータス
-          <select className="fn-select" value={selected} onChange={e => setSelected(e.target.value)} disabled={pending}>
+          <select className="fn-select" value={selected} onChange={e => setSelected(e.target.value)} disabled={pending || writeBlocked}>
             {STATUS_OPTIONS.map(s => <option key={s} value={s}>{adminVideoStatusOptionLabel(s)}</option>)}
           </select>
         </label>
         {selected === "voided" && v.visibility_status !== "voided" ? (
           <>
             <label>無効化カテゴリ
-              <select className="fn-select" value={category} onChange={e => setCategory(e.target.value)} disabled={pending}>
+              <select className="fn-select" value={category} onChange={e => setCategory(e.target.value)} disabled={pending || writeBlocked}>
                 {VOID_CATEGORIES.map(x => <option key={x} value={x}>{adminVideoVoidReasonLabel(x)}</option>)}
               </select>
             </label>
             <label>理由 (必須)
               <textarea className="fn-input" rows={3} maxLength={500} value={reason}
                 placeholder="例: 重複投稿のため無効化 / X ID の本人確認が必要"
-                onChange={e => setReason(e.target.value)} disabled={pending} />
+                onChange={e => setReason(e.target.value)} disabled={pending || writeBlocked} />
             </label>
           </>
         ) : null}
@@ -255,7 +256,7 @@ function VideoStatusControls({
             : "voided解除には open な moderation case が必要です。先にケースを確認してください。"}</p>
         ) : null}
         <button className="fn-btn fn-btn-primary" type="submit" aria-busy={pending}
-          disabled={pending || selected === v.visibility_status ||
+          disabled={pending || writeBlocked || selected === v.visibility_status ||
             (v.visibility_status === "voided" && selected !== "voided" && !openCase)}>
           適用
         </button>
@@ -269,10 +270,11 @@ function VideoStatusControls({
   );
 }
 
-function ModerationCases({ data, create, onRefresh }: {
+function ModerationCases({ data, create, onRefresh, writeBlocked }: {
   data: AdminVideoDetailResponse;
   create: AdminVideoMutation;
   onRefresh: () => void;
+  writeBlocked: boolean;
 }): React.ReactElement {
   return (
     <section className="fn-card" aria-label="モデレーションケース" style={{ marginTop: 24 }}>
@@ -307,10 +309,18 @@ function ModerationCases({ data, create, onRefresh }: {
           ))}
         </div>
       ) : <p className="fn-muted" style={{ marginBottom: 14, fontSize: 12 }}>この作品のケースはまだありません。</p>}
-      <CreateModerationCaseForm videoId={data.video.id} action={create} onRefresh={onRefresh} />
+      <CreateModerationCaseForm videoId={data.video.id} action={create} onRefresh={onRefresh} writeBlocked={writeBlocked} />
     </section>
   );
 }
+
+// A same-key transient read failure retains the preceding snapshot in
+// useApiResult. Associate each admitted receipt with the refresh request
+// that produced it; a retained snapshot is never a fresh write baseline.
+export function adminVideoReadbackPending(receiptRefreshKey: number, requestedRefreshKey: number): boolean {
+  return receiptRefreshKey !== requestedRefreshKey;
+}
+type AdminVideoDetailSnapshot = { detail: AdminVideoDetailResponse; refreshKey: number };
 
 /**
  * MIG-0729 U02: isolated admin detail consumer.
@@ -329,9 +339,12 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
       // An unreadable or invalid 200 must replace the cached snapshot, unlike a
       // transient unavailable response. Null is a local, non-renderable
       // snapshot; do not widen the shared Ops read or change other screens.
-      return receipt.status === "invalid" ? { status: "ok" as const, data: null } : receipt;
+      if (receipt.status === "invalid") return { status: "ok" as const, data: null };
+      if (receipt.status === "ok") return { status: "ok" as const,
+        data: { detail: receipt.data, refreshKey } };
+      return receipt;
     },
-    [fetchFn, id, eventId],
+    [fetchFn, id, eventId, refreshKey],
   );
   // useApiResult's key identifies an admitted private snapshot. A replaced
   // transport must get a new generation even when the URL is unchanged or
@@ -343,7 +356,7 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
     setReadScope({ fetchFn, generation });
   }
   const [retryKey, setRetryKey] = React.useState(0);
-  const result = useApiResult<AdminVideoDetailResponse | null>(
+  const result = useApiResult<AdminVideoDetailSnapshot | null>(
     load, JSON.stringify([generation, id, eventId, retryKey]), refreshKey);
   // Explicit GET recovery differs from a silent post-mutation refresh.
   const retry = () => setRetryKey(value => value + 1);
@@ -365,7 +378,8 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
     </section>
   );
 
-  const data = result.data;
+  const data = result.data.detail;
+  const writeBlocked = adminVideoReadbackPending(result.data.refreshKey, refreshKey);
   const video = data.video;
   const slug = encodeURIComponent(video.id);
   const publicHref = adminVideoPublicHref(video);
@@ -378,10 +392,16 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
       </header>
       <AdminVideoTabs videoId={video.id} youtubeVideoId={video.youtube_video_id} active="detail" />
       {data.truncated ? <p role="status">一部の項目は件数上限により省略されています。</p> : null}
+      {writeBlocked ? <section role="status" className="fn-card">
+        <p>最新の作品状態を確認できるまで、変更操作を停止しています。表示中の情報は前回取得時点のものです。</p>
+        <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={refresh}>
+          最新の作品詳細を再取得
+        </button>
+      </section> : null}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))", gap: 20 }}>
         <InfoPanel data={data} />
         <aside>
-          <StatusControls data={data} eventId={eventId} onRefresh={refresh}
+          <StatusControls data={data} eventId={eventId} onRefresh={refresh} writeBlocked={writeBlocked}
             onNext={href => { void navigate(href); }} actions={actions} />
           <nav aria-label="作品の関連画面" className="fn-panel-actions">
             <a href={publicHref} target="_blank" rel="noopener noreferrer">公開ページ</a>
@@ -390,7 +410,7 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
           </nav>
         </aside>
       </div>
-      <ModerationCases data={data} create={createCase} onRefresh={refresh} />
+      <ModerationCases data={data} create={createCase} onRefresh={refresh} writeBlocked={writeBlocked} />
     </section>
   );
 }

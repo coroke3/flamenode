@@ -1050,7 +1050,42 @@ test("MIG-0729 U01/U02: same-URL transport rotation retires old private list and
   }
 });
 
-test("MIG-0729 U02: same-key invalid detail refresh evicts private content and controls but 503 retains CURRENT state", async () => {
+test("MIG-0729 U02: pending moderation readback blocks both mutation surfaces until a fresh receipt", async () => {
+  for (const result of [{ok:true,message:"CASE_SAVED"}, {ok:false,message:"CASE_UNKNOWN",retryable:true}]) {
+    await withMutationDom(async ({dom,root}) => {
+      const second=deferredReceipt(), gets=[],posts=[];
+      const fetchFn=async(path,init)=>{
+        if(init.method==="POST"){posts.push(path);return json(200,result);}
+        gets.push(path);
+        return gets.length===1?json(200,detail):second.promise;
+      };
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,{
+        initialEntries:["/admin/videos/video-1?event=event%2F1"],
+      },React.createElement(Routes,null,React.createElement(Route,{
+        path:"/admin/videos/:id",element:React.createElement(AdminVideoDetail,{fetchFn}),
+      })))));
+      const findApprove=()=>[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()==="承認");
+      const caseForm=dom.window.document.querySelector('[name="private_note"]').closest("form");
+      await React.act(async()=>caseForm.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true})));
+      assert.deepEqual(posts,["/api/admin/moderation/cases"]);
+      assert.equal(gets.length,2);
+      assert.ok(findApprove()?.disabled);
+      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,true);
+      assert.match(dom.window.document.body.textContent,/変更操作を停止しています/);
+      await React.act(async()=>caseForm.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true})));
+      await React.act(async()=>findApprove().dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true})));
+      assert.deepEqual(posts,["/api/admin/moderation/cases"]);
+      await React.act(async()=>second.resolve(json(200,{...detail,video:{...detail.video,title:"FRESH_READBACK"}})));
+      assert.match(dom.window.document.body.textContent,/FRESH_READBACK/);
+      assert.doesNotMatch(dom.window.document.body.textContent,/変更操作を停止しています/);
+      assert.equal(findApprove().disabled,false);
+      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,false);
+      assert.equal(gets.length,2);
+    });
+  }
+});
+
+test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 retains CURRENT snapshot read-only", async () => {
   for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect",
     "redirected-200", "opaque", "status-zero", "partial-206", "empty-204", "503", "network", "403"]) {
     await withMutationDom(async ({ dom, root }) => {
@@ -1124,8 +1159,25 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content and c
         assert.match(content, /PREVIOUS_PRIVATE_TITLE/);
         assert.match(content, /PREVIOUS_PRIVATE_CONTENT/);
         assert.match(content, /APPROVED_RECEIPT/);
-        assert.ok(findApprove());
-        assert.ok(dom.window.document.querySelector('[name="private_note"]'));
+        assert.match(content, /変更操作を停止しています/);
+        assert.ok(findApprove()?.disabled);
+        assert.ok(dom.window.document.querySelector('[name="private_note"]')?.disabled);
+        // Even synthetic submit dispatch must not bypass disabled form controls.
+        for (const form of dom.window.document.querySelectorAll("form")) {
+          await React.act(async () => form.dispatchEvent(
+            new dom.window.Event("submit", { bubbles: true, cancelable: true })));
+        }
+        assert.deepEqual(posts, ["/api/admin/videos/video-1/status"]);
+        const retry = [...dom.window.document.querySelectorAll("button")]
+          .find(b => b.textContent.trim() === "最新の作品詳細を再取得");
+        assert.ok(retry);
+        await React.act(async () => retry.click());
+        assert.deepEqual(gets, Array(3).fill("/api/admin-read/videos/video-1?event=event-a"));
+        assert.deepEqual(posts, ["/api/admin/videos/video-1/status"]);
+        assert.match(dom.window.document.body.textContent, /RECOVERED_CURRENT_TITLE/);
+        assert.doesNotMatch(dom.window.document.body.textContent, /変更操作を停止しています/);
+        assert.ok(findApprove() && !findApprove().disabled);
+        assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled, false);
       } else {
         assert.match(content, failure === "403" ? /管理者権限がありません/ : /作品詳細を取得できませんでした/);
         assert.doesNotMatch(content, /PREVIOUS_PRIVATE_TITLE|PREVIOUS_PRIVATE_CONTENT|APPROVED_RECEIPT|PRIVATE_PROVIDER_DETAIL/);

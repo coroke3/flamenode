@@ -7,6 +7,7 @@ type CreateModerationCaseFormProps = {
   videoId: string;
   action: AdminVideoMutation;
   onRefresh: () => void;
+  writeBlocked?: boolean;
 };
 
 export function CreateModerationCaseForm(props: CreateModerationCaseFormProps): React.ReactElement {
@@ -14,7 +15,7 @@ export function CreateModerationCaseForm(props: CreateModerationCaseFormProps): 
 }
 
 function VideoModerationCaseForm({
-  videoId, action, onRefresh,
+  videoId, action, onRefresh, writeBlocked = false,
 }: CreateModerationCaseFormProps): React.ReactElement {
   const formRef = React.useRef<HTMLFormElement>(null);
   const inFlight = React.useRef(false);
@@ -29,7 +30,7 @@ function VideoModerationCaseForm({
   function submit(event: React.FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     const scope = liveScope.current;
-    if (!scope || inFlight.current) return;
+    if (!scope || inFlight.current || writeBlocked) return;
     inFlight.current = true;
     setPending(true);
     setError(null);
@@ -70,7 +71,7 @@ function VideoModerationCaseForm({
     <form ref={formRef} onSubmit={submit} style={{ display: "grid", gap: 8 }}>
       <input type="hidden" name="video_id" value={videoId} />
       <label>種別
-        <select name="case_type" className="fn-select" defaultValue="rights" disabled={pending}>
+        <select name="case_type" className="fn-select" defaultValue="rights" disabled={pending || writeBlocked}>
           <option value="rights">rights: 権利・楽曲・素材確認</option>
           <option value="duplicate">duplicate: 重複投稿</option>
           <option value="void">void: 一時停止・確認中</option>
@@ -80,21 +81,21 @@ function VideoModerationCaseForm({
       </label>
       <label>公開理由
         <textarea name="public_reason" className="fn-input" rows={2} maxLength={1000}
-          placeholder="ユーザーに見せてもよい理由" disabled={pending} />
+          placeholder="ユーザーに見せてもよい理由" disabled={pending || writeBlocked} />
       </label>
       <label>内部メモ
         <textarea name="private_note" className="fn-input" rows={2} maxLength={2000}
-          placeholder="運営内メモ" disabled={pending} />
+          placeholder="運営内メモ" disabled={pending || writeBlocked} />
       </label>
       <label>期限
-        <input name="due_at" type="datetime-local" className="fn-input" disabled={pending} />
+        <input name="due_at" type="datetime-local" className="fn-input" disabled={pending || writeBlocked} />
       </label>
       <label>関連X ID
         <input name="related_x_user_id" className="fn-input" maxLength={40}
-          placeholder="@x_id" disabled={pending} />
+          placeholder="@x_id" disabled={pending || writeBlocked} />
       </label>
       <label>起票時の作品状態
-        <select name="video_status" className="fn-select" defaultValue="" disabled={pending}>
+        <select name="video_status" className="fn-select" defaultValue="" disabled={pending || writeBlocked}>
           <option value="">変更しない</option>
           <option value="voided">voided: 一時的に公開停止</option>
           <option value="pending">pending: 再確認待ち</option>
@@ -107,7 +108,7 @@ function VideoModerationCaseForm({
           pendingPublicReflection={success.pendingPublicReflection}
         />
       ) : null}
-      <button className="fn-btn fn-btn-primary" type="submit" disabled={pending}
+      <button className="fn-btn fn-btn-primary" type="submit" disabled={pending || writeBlocked}
         aria-busy={pending} aria-label="モデレーションケースを作成">
         {pending ? "作成中..." : "ケースを作成"}
       </button>
