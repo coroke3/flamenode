@@ -473,7 +473,7 @@ test("MIG-0716 U01a: actual child props preserve references, all non-null blocks
     const base = formPageData(kind), extraId = "other ?&+%";
     const eventOptions = [{ ...base.eventOptions[0], id: extraId, title: "先頭の別イベント",
       parts_json: '["C"]', required_video_fields_json: '["music"]',
-      ...(kind === "slotted" ? { video_form_settings_json: '{"stage_permission":{"enabled":true}}' } : {}),
+      ...(kind === "slotted" ? { video_form_settings_json: '{"stage_permissions":[{"id":"stage_permission","enabled":true,"required":false,"label":"権利確認","description":"","placeholder":""}]}' } : {}),
       custom_questions: [{ id: "q1", event_id: extraId, question_key: "answer", label: "非公開質問", description: null,
         type: "select", required: true, options: ["A", "B"], placeholder: "選択", max_length: 12,
         sort_order: 3, is_active: true, visibility: "private" }] }, base.eventOptions[0]];
@@ -624,6 +624,23 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
     }
     const slotted = formPageData("slotted");
     const fixed = slotted.eventOptions[0];
+    const completeStage = { id: "stage_permission", enabled: true, required: true,
+      label: "PRIVATE_STAGE_QUESTION", description: "", placeholder: "" };
+    for (const [i, video_form_settings_json] of [
+      "", "{", "null", "{}", '{"stage_permission":{"enabled":true}}',
+      JSON.stringify({ stage_permissions: [] }),
+      JSON.stringify({ stage_permissions: [null] }),
+      JSON.stringify({ stage_permissions: [completeStage, completeStage] }),
+      JSON.stringify({ stage_permissions: [{ ...completeStage, required: "true" }] }),
+      JSON.stringify({ stage_permissions: [{ ...completeStage, id: "ordinary" }] }),
+      JSON.stringify({ stage_permissions: Array.from({ length: 101 }, (_, n) =>
+        ({ ...completeStage, id: "stage_permission_" + n })) }),
+    ].entries()) {
+      guarded.push(React.createElement(Slotted, {
+        key: "malformed-stage-" + i,
+        ...pageProps(formPageData("slotted", { eventOptions: [{ ...fixed, video_form_settings_json }] })),
+      }));
+    }
     const unrelated = { ...fixed, id: "unrelated-event" };
     const malformed = [
       { eventOptions: [] },

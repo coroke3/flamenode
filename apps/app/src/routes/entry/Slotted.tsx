@@ -2,7 +2,7 @@
 import * as React from "react";
 import { Navigate } from "react-router-dom";
 import type { SlottedEntryResponse } from "@flamenode/contracts";
-import { validEntryFormIdentity, validEntryFormCandidates, validEntryQuestionOption, validSlottedEntrySummary } from "../../api/personal.js";
+import { validEntryFormIdentity, validEntryFormCandidates, validSlottedEntryOption, validSlottedEntrySummary } from "../../api/personal.js";
 import { VideoForm } from "../../components/forms/VideoForm.js";
 import type { VideoFormPorts } from "../../components/forms/videoSubmitAdapter.js";
 import { StatusPanel } from "../../components/ui/StatusPanel.js";
@@ -40,7 +40,7 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
   // never mount the form (including draft storage and submission ports).
   const optionIds = new Set(data.eventOptions.map(option => option.id));
   if (!validSlottedEntrySummary(data) || optionIds.size !== data.eventOptions.length ||
-      optionIds.has("") || !data.eventOptions.every(validEntryQuestionOption)) return <AuthUnavailable />;
+      optionIds.has("") || !data.eventOptions.every(validSlottedEntryOption)) return <AuthUnavailable />;
   let origin: string;
   try {
     const configured = new URL(publicOrigin);

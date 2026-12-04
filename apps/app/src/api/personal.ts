@@ -187,6 +187,42 @@ export function validEntryQuestionOption(option: EntryQuestionOption): boolean {
   return true;
 }
 
+// Hono stageSettingsJsonByEvent emits null for no rows, otherwise one
+// nonempty, bounded array with every stage field explicitly present.
+// CURRENT's permissive settings parser is appropriate for legacy drafts,
+// but must not silently turn an incomplete wire receipt into no questions.
+const MAX_ENTRY_STAGE_QUESTIONS = 100;
+type SlottedOption = Extract<SlottedEntryResponse, { kind: "ready" }>["eventOptions"][number];
+export function validSlottedEntryOption(option: SlottedOption): boolean {
+  if (!validEntryQuestionOption(option)) return false;
+  const raw = option.video_form_settings_json;
+  if (raw === null) return true;
+  if (typeof raw !== "string") return false;
+  try {
+    const settings: unknown = JSON.parse(raw);
+    if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
+        !("stage_permissions" in settings) || !Array.isArray(settings.stage_permissions) ||
+        settings.stage_permissions.length === 0 ||
+        settings.stage_permissions.length > MAX_ENTRY_STAGE_QUESTIONS) return false;
+    const ids = new Set<string>();
+    for (const row of settings.stage_permissions) {
+      if (!row || typeof row !== "object" || Array.isArray(row) ||
+          typeof row.id !== "string" ||
+          (row.id !== "stage_permission" && !row.id.startsWith("stage_permission_")) ||
+          ids.has(row.id) ||
+          typeof row.enabled !== "boolean" || typeof row.required !== "boolean" ||
+          typeof row.label !== "string" || typeof row.description !== "string" ||
+          typeof row.placeholder !== "string") return false;
+      ids.add(row.id);
+    }
+    // Keep CURRENT's normalization and shared stage-answer semantics.
+    // In particular, separate events may intentionally use the same ID.
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // CURRENT and Hono present exactly these two eligibility labels. The
 // option selector renders the supplied string verbatim, so an unknown
 // label is not a legitimate candidate receipt. This does not establish
@@ -332,7 +368,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       // event exactly once, even if the first page is already complete.
       if (!slot || initial.slot.id !== slot || !validSlottedEntrySummary(initial) ||
           !validEntryFormIdentity(initial) || !validEntryFormCandidates(initial) ||
-          !appendUniqueOptions([], seen, options)) {
+          !appendUniqueOptions([], seen, options, validSlottedEntryOption)) {
         return { status: "unavailable" };
       }
       // The fixed event is included once in page zero, possibly prepended.
@@ -384,7 +420,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
             (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset > MAX_ENTRY_OFFSET)) {
           return { status: "unavailable" };
         }
-        if (!appendUniqueOptions(options, seen, page.eventOptions)) return { status: "unavailable" };
+        if (!appendUniqueOptions(options, seen, page.eventOptions, validSlottedEntryOption)) return { status: "unavailable" };
 
         if (!page.truncated) {
           return { status: "ok", data: { ...initial, eventOptions: options, truncated: false, nextOffset: null } };

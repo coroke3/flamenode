@@ -731,6 +731,64 @@ test("MIG-0716 U01b: general question receipts match the selected event on every
   }
 });
 
+test("MIG-0716 U01b: complete Hono stage-question settings are required on every slotted page", async () => {
+  const stage = (id = "stage_permission", extra = {}) => ({
+    id, enabled: true, required: true, label: "権利確認", description: "", placeholder: "", ...extra,
+  });
+  const pack = rows => JSON.stringify({ stage_permissions: rows });
+  const row = stage();
+  const cases = [
+    [null, true],
+    [pack([row]), true],
+    [pack([stage("stage_permission_legacy/a", { enabled: false, required: false, label: "" })]), true],
+    [pack(Array.from({ length: 100 }, (_, i) => stage("stage_permission_" + i))), true],
+    [JSON.stringify({ stage_permissions: [row], additive: "v2" }), true],
+    ["", false], ["{", false], ["null", false], ["[]", false], ["{}", false],
+    [JSON.stringify({ stage_permission: { enabled: true } }), false],
+    [pack(null), false], [pack([]), false], [pack([null]), false], [pack([[]]), false],
+    [pack([stage("ordinary_question")]), false], [pack([stage("stage_permissionX")]), false],
+    [pack([stage("")]), false], [pack([row, row]), false],
+    [pack([stage("stage_permission", { enabled: "true" })]), false],
+    [pack([stage("stage_permission", { required: 1 })]), false],
+    [pack([stage("stage_permission", { label: null })]), false],
+    [pack(Array.from({ length: 101 }, (_, i) => stage("stage_permission_" + i))), false],
+    ...Object.keys(row).map(key => {
+      const incomplete = { ...row }; delete incomplete[key];
+      return [pack([incomplete]), false];
+    }),
+  ];
+  for (const phase of ["single", "first", "later"]) {
+    for (const [raw, accepted] of cases) {
+      const first = slottedRead();
+      const fixed = first.eventOptions[0];
+      const option = (id, settings) => ({ ...fixed, id, title: id, video_form_settings_json: settings });
+      first.eventOptions = [
+        { ...fixed, video_form_settings_json: phase === "later" ? pack([row]) : raw },
+        option("first", pack([row])),
+      ];
+      first.truncated = phase !== "single";
+      first.nextOffset = phase === "single" ? null : 1;
+      const later = { ...slottedRead(), eventOptions: [option("later", raw)] };
+      const pages = phase === "single" ? [first] : [first, later];
+      const offsets = [];
+      const result = await createPersonalApi(async (target, init) => {
+        offsets.push(Number(new URL(target, "https://flamenode.test").searchParams.get("offset") ?? 0));
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        return respond(200, pages[offsets.length - 1]);
+      }).getSlottedEntry("slot_1");
+      assert.deepEqual(offsets, phase === "single" || (!accepted && phase === "first") ? [0] : [0, 1]);
+      if (!accepted) assert.deepEqual(result, { status: "unavailable" });
+      else {
+        assert.equal(result.status, "ok");
+        assert.deepEqual(result.data.eventOptions, pages.flatMap(page => page.eventOptions));
+        assert.equal(result.data.truncated, false);
+        assert.equal(result.data.nextOffset, null);
+      }
+    }
+  }
+});
+
 test("MIG-0716 U01b: post-enabled form identity and approved X choices match the producer", async () => {
   for (const [method,fixture,query,slotted] of [
     ["getSlottedEntry",slottedRead,"slot_1",true],
