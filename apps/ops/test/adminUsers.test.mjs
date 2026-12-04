@@ -791,8 +791,8 @@ test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-close
   }
   const conflict = createAdminUserEditMutations(async () => response(409, { ok: false, message: "conflict" }));
   assert.deepEqual(await conflict.setRole("u1", "user"), {
-    status: "ok", data: { ok: false, message: "conflict" },
-  }, "known atomic conflict remains an ordinary application error");
+    status: "conflict", message: "conflict",
+  }, "known atomic conflict needs a fresh user snapshot, not an uncertain-write acknowledgement");
   const denial = createAdminUserEditMutations(async () => response(401, {}));
   assert.deepEqual(await denial.setRole("u1", "admin"), { status: "anonymous" });
   const malformed = createAdminUserEditMutations(async () => response(200, { ok: "yes" }));
@@ -1558,6 +1558,17 @@ test("MIG-0731 U02: editor uses CURRENT save notice only for successful write re
         assert.equal(target.querySelector("button"), null);
         assert.equal(target.textContent, reply.destination);
         if (i + 1 < replies.length) await mountEditor();
+      } else if (reply.status === 409) {
+        assert.equal(button.disabled, true);
+        const retry = [...target.querySelectorAll("button")].find(node => node.textContent === "再取得");
+        assert.ok(retry);
+        assert.equal(saved, before, "no automatic readback after a known conflict");
+        await React.act(async () => button.click());
+        assert.equal(requests.length, i + 1);
+        await React.act(async () => retry.click());
+        assert.equal(saved, before + 1, "explicit recovery uses only the read callback");
+        assert.equal(button.disabled, false);
+        assert.equal(target.querySelector('[role="alert"]'), null);
       } else assert.equal(button.disabled, false);
     }
   } finally {
@@ -1963,6 +1974,57 @@ test("MIG-0731 U02: real editor route locks until fresh GET, preserves confirmed
     for (const name of names) {
       if (previous[name]) Object.defineProperty(globalThis, name, previous[name]); else delete globalThis[name];
     }
+  }
+});
+
+test("MIG-0731 U02: known atomic conflict blocks stale toggles until explicit authorized GET", async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users/u1/edit" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "FormData", "IS_REACT_ACT_ENVIRONMENT", "fetch"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  const requests = [];
+  const data = (canCreate = 0) => ({ user: { id:"u1", name:"Tester", role:"user", is_banned:0,
+    can_create_events:canCreate, is_notification_enabled:1 }, xUserIds:["x1"], truncated:false });
+  const fakeFetch = (path, init) => new Promise(resolve => requests.push({ path, init, resolve }));
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true, writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "fetch" ? fakeFetch : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root"), root = createRoot(target);
+  const button = label => [...target.querySelectorAll("button")].find(node => node.textContent === label);
+  const settle = (index,status,body) => React.act(async()=>requests[index].resolve(response(status,body)));
+  const press = label => React.act(async()=>{const node=button(label);assert.ok(node,label);node.click();node.click();});
+  try {
+    await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:["/admin/users/u1/edit"]},
+      React.createElement(Routes,null,React.createElement(Route,{path:"/admin/users/:id/edit",element:React.createElement(AdminUserEdit)})))));
+    await settle(0,200,data());
+    await press("開催権限OFF");
+    assert.deepEqual(JSON.parse(requests[1].init.body),{can_create_events:1});
+    await settle(1,409,{ok:false,message:"更新が競合しました。"});
+    assert.equal(requests.length,2);
+    assert.equal(target.querySelector('.fn-success[role="status"]'),null);
+    assert.match(target.textContent,/更新が競合しました/);
+    assert.match(target.textContent,/最新状態を再取得するまで変更操作を停止/);
+    assert.ok(button("開催権限OFF").disabled && button("moderator").disabled);
+    await press("開催権限OFF");
+    assert.equal(requests.length,2);
+    await press("再取得");
+    await settle(2,503,{});
+    assert.ok(button("開催権限OFF").disabled);
+    await press("再取得");
+    await settle(3,200,data(1));
+    assert.equal(target.querySelector('[role="alert"]'),null);
+    assert.equal(button("開催権限ON").disabled,false);
+    await press("開催権限ON");
+    assert.deepEqual(JSON.parse(requests[4].init.body),{can_create_events:0},"toggle must use refreshed state");
+    await settle(4,400,{ok:false,message:"入力エラー"});
+    assert.equal(button("開催権限ON").disabled,false,"ordinary validation error is not a conflict");
+    assert.deepEqual(requests.map(c=>c.init.method),["GET","POST","GET","GET","POST"]);
+    assert.deepEqual(requests.map(c=>c.path),[
+      "/api/admin-read/users/u1/edit","/api/admin/users/u1/can-create-events",
+      "/api/admin-read/users/u1/edit","/api/admin-read/users/u1/edit","/api/admin/users/u1/can-create-events"]);
+  }finally{
+    await React.act(async()=>root.unmount());dom.window.close();
+    for(const name of names){if(previous[name])Object.defineProperty(globalThis,name,previous[name]);else delete globalThis[name];}
   }
 });
 
@@ -2545,10 +2607,12 @@ test("MIG-0731 U04: user and policy writes require coherent complete HTTP receip
         const user=createAdminUserEditMutations(fetchFn);
         const policy=createEditableFieldsMutations(fetchFn);
         const coherent=ok===(status===200)&&range===null;
-        for(const invoke of [()=>user.setRole("u1","moderator"),()=>policy.save(payload)]){
+        for(const [kind,invoke] of [["user",()=>user.setRole("u1","moderator")],["policy",()=>policy.save(payload)]]){
           const result=await invoke();
-          assert.equal(result.status,coherent?"ok":"unverified");
-          if(coherent)assert.equal(result.data.ok,status===200);
+          const conflict=coherent&&kind==="user"&&status===409;
+          assert.equal(result.status,coherent?(conflict?"conflict":"ok"):"unverified");
+          if(conflict)assert.deepEqual(result,{status:"conflict",message:"VALIDATION"});
+          else if(coherent)assert.equal(result.data.ok,status===200);
           else assert.deepEqual(result,{status:"unverified"});
         }
         assert.equal(calls,2);

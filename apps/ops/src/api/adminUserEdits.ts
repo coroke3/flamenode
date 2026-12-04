@@ -7,7 +7,10 @@ import type { OpsFetch } from "./read.js";
 export type UserAdminRole = "user" | "moderator" | "admin";
 export type AdminGuardedWriteResult<T extends { ok: boolean }> =
   OpsWriteResult<T> | { status: "forbidden" } | { status: "unverified" };
-export type UserEditResult = AdminGuardedWriteResult<AdminOpsResult>;
+// A known atomic conflict is not an ambiguous commit, but the displayed
+// user snapshot is no longer a reliable basis for the next mutation.
+export type UserEditResult = AdminGuardedWriteResult<AdminOpsResult> |
+  { status: "conflict"; message: string };
 
 /**
  * Keep generic Ops send() untouched (MIG-0707 ownership). A privileged 403
@@ -19,6 +22,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   method: "POST" | "PUT",
   path: string,
   body: object,
+  observeStatus?: (status: number) => void,
 ): Promise<AdminGuardedWriteResult<T>> {
   let forbidden = false;
   let unverified = false;
@@ -30,6 +34,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     const response = await fetchFn(url, { ...init, redirect: "error" });
     const status = response.status;
     responseStatus = status;
+    observeStatus?.(status);
     if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
         response.type === "error" || status === 0 || (status >= 300 && status < 400)) {
       unverified = true;
@@ -90,10 +95,20 @@ export function encodeAdminXIconId(id: string): string | null {
 export function createAdminUserEditMutations(fetchFn: OpsFetch = (path, init) => fetch(path, init)) {
   const write = async (path: string | null, body: object): Promise<UserEditResult> => {
     if (path === null) return { status: "unavailable" };
-    const result = await sendAdminGuardedWrite<AdminOpsResult>(fetchFn, "POST", path, body);
+    let conflict = false;
+    const result = await sendAdminGuardedWrite<AdminOpsResult>(
+      fetchFn, "POST", path, body, status => { conflict = status === 409; },
+    );
     if (result.status !== "ok") return result;
     const parsed = AdminOpsResultSchema.safeParse(result.data);
-    if (parsed.success) return { status: "ok", data: parsed.data };
+    if (parsed.success) {
+      if (conflict && !parsed.data.ok) return { status: "conflict",
+        message: parsed.data.message ?? "更新が競合しました。最新状態を再取得してください。" };
+      return { status: "ok", data: parsed.data };
+    }
+    // An unreadable conflict cannot certify either a fresh baseline or a
+    // schema-valid rejection; retain the existing uncertain-write fence.
+    if (conflict) return { status: "unverified" };
     // A 200 {ok:true} with a contract-invalid receipt may follow a committed write.
     return result.data.ok ? { status: "unverified" } : { status: "unavailable" };
   };

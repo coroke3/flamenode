@@ -67,6 +67,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
       if (lifetimeRef.current !== lifetime) return;
       refreshFailedRef.current = false;
       setRefreshFailed(false);
+      setError("");
     } catch {
       if (lifetimeRef.current !== lifetime) return;
       // The write is confirmed; failure to re-read is NOT a failed write.
@@ -90,6 +91,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
     if (!lifetime || !addressable || unverifiedRef.current || refreshFailedRef.current ||
         !acquireAdminUserWriteLock(busyRef)) return;
     setBusy(true);
+    setBanConfirmReason(null);
     setError("");
     setSuccess(null);
     try {
@@ -101,6 +103,15 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
       }
       if (result.status === "forbidden") {
         onAccessRevoked("/dashboard");
+        return;
+      }
+      if (result.status === "conflict") {
+        // The backend refused an atomic mutation. Its preflight/CAS snapshot
+        // can differ from the current UI, so do not recompute another toggle
+        // from this old data. Recovery is an explicit GET, never a replay.
+        refreshFailedRef.current = true;
+        setRefreshFailed(true);
+        setError(result.message);
         return;
       }
       if (result.status === "unverified") {
@@ -151,7 +162,9 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
         style={{ color: "var(--accent-primary)", fontSize: 12 }}
       /> : null}
       {refreshFailed ? <div role="alert">
-        <p>保存後の最新状態を取得できませんでした。変更操作を停止しています。</p>
+        <p>{success
+          ? "保存後の最新状態を取得できませんでした。変更操作を停止しています。"
+          : "更新結果の競合を確認しました。最新状態を再取得するまで変更操作を停止しています。"}</p>
         <button type="button" className="fn-btn fn-btn-ghost" disabled={busy}
           onClick={() => { void retryRead(); }}>再取得</button>
       </div> : null}
