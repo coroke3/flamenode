@@ -6194,9 +6194,21 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(baseline.body.results.find((r) => r.id === config.first).samples, [config.firstSample("seed")]);
       assert.deepEqual(baseline.body.results.find((r) => r.id === config.second).samples, [config.secondSample("seed")]);
       const exact = "a".repeat(limit - size(baseline) + "seed".length);
+      // Cover both sides of the printable-ASCII fast path, including a
+      // surrogate pair at the chunk boundary and escaped ASCII characters.
+      const plain = Array.from({ length: 95 }, (_, i) => String.fromCharCode(i + 32))
+        .filter(ch => ch !== '"' && ch !== "\\").join("");
+      const plainExact = plain.repeat(Math.floor(exact.length / plain.length))
+        + plain.slice(0, exact.length % plain.length);
+      const mixedPrefix = "a".repeat(4095) + "😀\"\\\u0001\u007f\u0080\u2028\uD800";
+      const mixedExact = mixedPrefix + "a".repeat(exact.length - (Buffer.byteLength(JSON.stringify(mixedPrefix)) - 2));
       for (const [label, first, second, accepted] of [
         ["exact limit", exact, "seed", true],
         ["one byte over", exact + "a", "seed", false],
+        ["all unescaped printable ASCII", plainExact, "seed", true],
+        ["all unescaped printable ASCII one over", plainExact + "~", "seed", false],
+        ["mixed ASCII and escaped Unicode exact", mixedExact, "seed", true],
+        ["mixed ASCII and escaped Unicode one over", mixedExact + "a", "seed", false],
         ["oversized ASCII", "private-diagnostic-" + "a".repeat(70_000), "seed", false],
         ["multibyte", "private-diagnostic-" + "あ".repeat(22_000), "seed", false],
         ["escaped controls", "private-diagnostic-" + "\u0001".repeat(11_000), "seed", false],
@@ -6222,7 +6234,7 @@ if (runUnderRootTsx(import.meta.url)) {
               : r.id === config.second ? { ...r, samples: [config.secondSample(second)] } : r),
           };
           assert.deepEqual(receipt.body, expected, context);
-          if (label === "exact limit" || label === "escaped exact byte boundary") assert.equal(size(receipt), limit, context);
+          if (label === "exact limit" || label === "escaped exact byte boundary" || label === "all unescaped printable ASCII" || label === "mixed ASCII and escaped Unicode exact") assert.equal(size(receipt), limit, context);
         } else {
           assert.deepEqual(receipt.body, { error: "unavailable" }, context);
           assert.doesNotMatch(receipt.text, /private-diagnostic-|seed-ref/);

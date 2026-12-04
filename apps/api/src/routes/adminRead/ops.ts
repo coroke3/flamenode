@@ -77,6 +77,13 @@ function boundedDiagnosticStringsFit(shell: unknown, strings: readonly string[],
   // Each UTF-16 unit occupies at most six escaped JSON bytes.
   if (textUnits * 6 <= remaining) return true;
   for (const value of strings) {
+    // Ordinary printable ASCII (except JSON quote/backslash) is already
+    // exact on the wire. Avoid temporary serialization and UTF-8 allocation.
+    if (!/[^\x20-\x21\x23-\x5b\x5d-\x7e]/.test(value)) {
+      remaining -= value.length;
+      if (remaining < 0) return false;
+      continue;
+    }
     for (let offset = 0; offset < value.length;) {
       let end = Math.min(offset + 4096, value.length);
       // Keep surrogate pairs together; JSON.stringify escapes lone surrogates.
