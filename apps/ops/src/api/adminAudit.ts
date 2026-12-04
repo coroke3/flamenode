@@ -356,7 +356,7 @@ function withAuditMutationBodyDeadline(fetchFn: OpsFetch, deadlineMs: number): O
   };
 }
 
-export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init, responseBodyDeadlineMs = AUDIT_MUTATION_BODY_DEADLINE_MS): AuditAuditApi {
+export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init), responseBodyDeadlineMs = AUDIT_MUTATION_BODY_DEADLINE_MS): AuditAuditApi {
   const boundedMutationFetch = withAuditMutationBodyDeadline(fetchFn, responseBodyDeadlineMs);
   // All five admin-read endpoints return complete JSON envelopes, including
   // each application-level payload chunk. HTTP partial responses are not
