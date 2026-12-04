@@ -18,7 +18,7 @@ export function Unslotted({ data, publicOrigin, ports, onRefresh }: {
   onRefresh: () => void;
 }): React.ReactElement {
   useDocumentTitle("枠なし投稿");
-  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data) ||
+  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data, "unslotted") ||
       !validEntryFormCandidates(data)) return <AuthUnavailable />;
   // Match the CURRENT 120-option prefix and the HTTP aggregator at the
   // direct presenter seam. A genuine empty option list remains usable.

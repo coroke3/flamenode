@@ -34,7 +34,7 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
     }
     return to.split(/[?#]/, 1)[0] === "/entry" ? <Navigate to={to} replace /> : <ExternalRedirect to={to} />;
   }
-  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data) ||
+  if (data.truncated || data.nextOffset !== null || !validEntryFormIdentity(data, "slotted") ||
       !validEntryFormCandidates(data)) return <AuthUnavailable />;
   // The fixed slot event is mandatory in CURRENT. A malformed ready DTO must
   // never mount the form (including draft storage and submission ports).

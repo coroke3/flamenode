@@ -811,7 +811,12 @@ test("MIG-0716 U01b: post-enabled form identity and approved X choices match the
       [{xIdOptions:[option("foreign")]},false],
       [{submitBlock:"no_active_x",user:{...base.user,active_x_user_id:null},
         activeXId:slotted?"reserved_x":null,xIdOptions:[]},true],
-      [{submitBlock:"not_approved",xIdOptions:[]},true],
+      [{submitBlock:"not_approved",xIdOptions:slotted?[]:base.xIdOptions},true],
+      [{submitBlock:"not_approved",activeXId:"foreign"},false],
+      [{submitBlock:"no_active_x"},false],
+      [{submitBlock:"not_linked",xIdOptions:[]},!slotted],
+      [{submitBlock:"pending"},slotted],
+      [{submitBlock:"rejected"},slotted],
       [{submitBlock:"no_active_x",xIdOptions:[option("duplicate"),option("duplicate")]},false],
     ];
     for(const [patch,accepted] of cases){
@@ -1151,6 +1156,43 @@ test("MIG-0716 U01b: banned or noncanonical session flags cannot supply an Entry
           const result=await createPersonalApi(async()=>respond(200,payloads[calls++]))[method](query);
           assert.equal(result.status,flag===0?"ok":"unavailable");
           assert.equal(calls,phase==="single"||(phase==="first"&&flag!==0)?1:2);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0716 U01b: blocked initial entry identity must agree with the route-specific producer", async () => {
+  for (const [method,fixture,query,slotted] of [
+    ["getSlottedEntry",slottedRead,"slot_1",true],
+    ["getUnslottedEntry",unslottedRead,"合成 %_",false],
+  ]) {
+    const base = fixture();
+    const extra = { id:"extra", title:"extra", parts_json:null, youtube_description_template:null,
+      required_video_fields_json:null, custom_questions:[],
+      ...(slotted?{video_form_settings_json:null}:{status_label:"終了済"}) };
+    const eventOptions = slotted ? [...base.eventOptions,extra] : [extra];
+    for(const active of [null,"","active_x"]) for(const display of [null,"","active_x","reserved_x"]) {
+      for(const linked of [false,true]) for(const submitBlock of [null,"no_active_x","not_linked","pending","rejected","not_approved"]) {
+        const xIdOptions = linked ? [{id:"active_x",x_name:"X"}] : [];
+        const data = {...base,user:{...base.user,active_x_user_id:active},activeXId:display,xIdOptions,submitBlock,eventOptions};
+        const expected = slotted ?
+          (!active ? submitBlock==="no_active_x" : display===active &&
+            (submitBlock===null ? linked : ["pending","rejected","not_approved"].includes(submitBlock))) :
+          display===active && (!active ? submitBlock==="no_active_x" :
+            linked ? submitBlock===null||submitBlock==="not_approved" : submitBlock==="not_linked");
+        for(const paged of [false,true]) {
+          const first={...data,truncated:paged,nextOffset:paged?1:null};
+          const terminal={...data,eventOptions:[],truncated:false,nextOffset:null};
+          let calls=0;
+          const result=await createPersonalApi(async(_url,init)=>{
+            assert.equal(init.method,"GET");
+            assert.equal(init.credentials,"same-origin");
+            return respond(200,[first,terminal][calls++]);
+          })[method](query);
+          assert.equal(result.status,expected?"ok":"unavailable");
+          assert.equal(calls,expected&&paged?2:1);
+          if(expected){assert.equal(result.data.activeXId,display);assert.equal(result.data.submitBlock,submitBlock);}
         }
       }
     }

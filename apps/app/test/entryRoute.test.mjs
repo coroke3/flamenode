@@ -477,11 +477,15 @@ test("MIG-0716 U01a: actual child props preserve references, all non-null blocks
       custom_questions: [{ id: "q1", event_id: extraId, question_key: "answer", label: "非公開質問", description: null,
         type: "select", required: true, options: ["A", "B"], placeholder: "選択", max_length: 12,
         sort_order: 3, is_active: true, visibility: "private" }] }, base.eventOptions[0]];
-    for (const submitBlock of [null, "no_active_x", "not_linked", "pending", "rejected", "not_approved"]) {
-      // A post-enabled receipt must name the actual approved active X.
-      // Blocked cases intentionally retain a reservation/display snapshot.
+    for (const submitBlock of kind === "slotted"
+      ? [null, "no_active_x", "pending", "rejected", "not_approved"]
+      : [null, "no_active_x", "not_linked", "not_approved"]) {
+      // Keep only the actual route-specific receipt families. Slotted may
+      // retain a reservation snapshot when the current active X is absent.
       const data = formPageData(kind, { eventOptions, submitBlock,
-        user: user({ active_x_user_id: submitBlock === null ? "active_x" : null }) });
+        user: user({ active_x_user_id: submitBlock === "no_active_x" ? null : "active_x" }),
+        activeXId: kind === "unslotted" && submitBlock === "no_active_x" ? null : "active_x",
+        xIdOptions: submitBlock === "not_linked" ? [] : base.xIdOptions });
       for (const profileValue of [null, ""]) {
         data.initialProfile = { display_name: "", icon_url: profileValue, profile_text: profileValue,
           youtube_channel_url: profileValue, other_social_links: profileValue };
@@ -491,7 +495,7 @@ test("MIG-0716 U01a: actual child props preserve references, all non-null blocks
         assert.equal(child.props.onRefresh, refresh);
         for (const name of ["xIdOptions", "softwareSuggestions", "iconCandidates", "channelCandidates"]) assert.equal(child.props[name], data[name]);
         assert.equal(child.props.draftAuthUserId, data.user.id);
-        assert.equal(child.props.activeXId, data.activeXId, "slot snapshot is presentation identity, never local authorization");
+        assert.equal(child.props.activeXId, data.activeXId ?? undefined, "slot snapshot is presentation identity, never local authorization");
         assert.equal(typeof child.props.submitBlockedReason, submitBlock === null ? "undefined" : "string");
         if (submitBlock !== null) assert.ok(child.props.submitBlockedReason.length > 0);
         for (const [name, value] of Object.entries(data.initialProfile)) {
@@ -591,6 +595,14 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
         {xIdOptions:[...original.xIdOptions,...original.xIdOptions]},
         {xIdOptions:[...original.xIdOptions,...Array.from({length:100},(_,n)=>({id:"x"+n,x_name:"X"+n}))]},
         {submitBlock:"no_active_x",xIdOptions:[...original.xIdOptions,...original.xIdOptions]},
+        {submitBlock:"not_approved",activeXId:"foreign"},
+        {submitBlock:"no_active_x"},
+        {submitBlock:"not_linked"},
+        ...(kind === "unslotted" ? [
+          {submitBlock:"pending"}, {submitBlock:"rejected"},
+          {submitBlock:"not_approved",xIdOptions:[]},
+          {submitBlock:"no_active_x",user:{...original.user,active_x_user_id:null},activeXId:"foreign"},
+        ] : []),
       ].entries()) {
         guarded.push(React.createElement(Page, {
           key:kind+"-malformed-identity-"+i,...pageProps(formPageData(kind,override)),

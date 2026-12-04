@@ -126,17 +126,35 @@ function entryFormContextKey(page: EntryFormContext): string {
 // Its resolved user active X comes from those same rows. A post-enabled
 // receipt must therefore name that exact identity (including slotted, whose
 // producer redirects when a nonempty slot X differs from the active X).
-// Blocked forms deliberately keep their CURRENT display snapshot; their
-// reservation X may remain non-null with no current active identity.
-export function validEntryFormIdentity(page: EntryFormContext): boolean {
+// Blocked forms deliberately keep their CURRENT display snapshot; a slotted
+// reservation X may remain non-null with no current active identity. The
+// unslotted producer has no such exception.
+export function validEntryFormIdentity(page: EntryFormContext, mode: "slotted" | "unslotted"): boolean {
   // requireAuth rejects banned users before the Entry handlers. Session
   // projection normalizes is_banned to 0/1; a ready receipt must be 0.
   // Reject a contradictory ready receipt even when posting is X-blocked.
   if (page.user.is_banned !== 0) return false;
   const ids = new Set(page.xIdOptions.map(option => option.id));
   if (page.xIdOptions.length > 100 || ids.size !== page.xIdOptions.length || ids.has("")) return false;
-  if (page.submitBlock !== null) return true;
-  return !!page.activeXId && page.activeXId === page.user.active_x_user_id && ids.has(page.activeXId);
+  const active = page.user.active_x_user_id;
+  if (mode === "unslotted") {
+    // Both identity and the no-active/not-linked ladder are derived from
+    // this same context. Even a disabled form mounts draft/profile ports.
+    if (page.activeXId !== active) return false;
+    if (!active) return page.submitBlock === "no_active_x";
+    if (!ids.has(active)) return page.submitBlock === "not_linked";
+    return page.submitBlock === null || page.submitBlock === "not_approved";
+  }
+  // With a current active identity, the slotted SQL owner predicate admits
+  // only its exact X or NULL (which projects active). Without one, the
+  // reservation's historical identity is intentionally retained.
+  if (!active) return page.submitBlock === "no_active_x";
+  if (page.activeXId !== active) return false;
+  if (page.submitBlock === null) return ids.has(active);
+  // Approval lookup and linked rows can reflect separate D1 observations;
+  // do not infer pending/rejected/not_approved from the approved list.
+  return page.submitBlock === "pending" || page.submitBlock === "rejected" ||
+    page.submitBlock === "not_approved";
 }
 
 // CURRENT/Hono bounds these form pickers to 80 software suggestions and
@@ -367,7 +385,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       // A ready response must belong to the requested slot and include the fixed
       // event exactly once, even if the first page is already complete.
       if (!slot || initial.slot.id !== slot || !validSlottedEntrySummary(initial) ||
-          !validEntryFormIdentity(initial) || !validEntryFormCandidates(initial) ||
+          !validEntryFormIdentity(initial, "slotted") || !validEntryFormCandidates(initial) ||
           !appendUniqueOptions([], seen, options, validSlottedEntryOption)) {
         return { status: "unavailable" };
       }
@@ -446,7 +464,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
       if (initial.eventQuery !== expectedEntryEventQuery(target)) return { status: "unavailable" };
       const options = [...initial.eventOptions];
       const seen = new Set<string>();
-      if (!validEntryFormIdentity(initial) || !validEntryFormCandidates(initial) ||
+      if (!validEntryFormIdentity(initial, "unslotted") || !validEntryFormCandidates(initial) ||
           !appendUniqueOptions([], seen, options, validUnslottedEntryOption)) return { status: "unavailable" };
       if (options.length > ENTRY_PAGE_ROWS) return { status: "unavailable" };
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
