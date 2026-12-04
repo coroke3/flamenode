@@ -96,3 +96,50 @@ test("MIG-0651 U02: null optional fields and blank part are retained, no input m
   assert.equal(data.part, "   ");
   assert.notStrictEqual(first, second);
 });
+
+test("MIG-0651 SA-086: exact CREATE row JSON preserves CURRENT field order and nullish semantics", () => {
+  const fields = ["profile_text", "music", "credit", "music_reference_url", "closing_comment",
+    "intro_comment", "highlights", "production_story"];
+  const values = [undefined, null, "", " \t", "日本語😀", "a\r\n\"b\""];
+  const partValues = [undefined, null, "", "\u00a0\u3000", "  終章😀 \t", " \r\npart \uFEFF"];
+  for (let phase = 0; phase < values.length; phase++) {
+    for (let rotation = 0; rotation < fields.length; rotation++) {
+      for (const eventId of [null, "event-2"]) {
+        for (const is_collab of [false, true]) {
+          const data = { display_name: "Creator 日本", title: "Video \"title\"", is_collab,
+            part: partValues[(phase + rotation) % partValues.length] };
+          fields.forEach((field, i) => {
+            const value = values[(phase + i + rotation) % values.length];
+            if (value !== undefined || rotation % 2 === 0) data[field] = value;
+          });
+          const args = { ...defaultArgs, videoId: "v-" + rotation, eventId, data,
+            iconUrl: phase % 2 ? "/api/media/icon.jpg" : null,
+            creatorYoutubeChannelUrl: phase % 2 ? "https://www.youtube.com/@creator" : null,
+            creatorOtherSocialLinks: phase % 2 ? '[{"type":"Website","url":"https://example.org/"}]' : null,
+            scheduledTime: now + phase, now: now + rotation };
+          Object.freeze(data);
+          Object.freeze(args);
+          const expected = {
+            id: args.videoId, primary_event_id: eventId, creator_x_user_id: args.activeX,
+            submitted_by_user_id: args.userId, collaboration_type: is_collab ? "collab" : "individual",
+            part: data.part?.trim() || null, source_type: "youtube",
+            creator_display_name: data.display_name, creator_display_name_yomi: null,
+            creator_icon_url: args.iconUrl, creator_youtube_channel_url: args.creatorYoutubeChannelUrl,
+            creator_profile_text: data.profile_text ?? null, creator_other_social_links: args.creatorOtherSocialLinks,
+            title: data.title, music: data.music ?? null, credit: data.credit ?? null,
+            music_reference_url: data.music_reference_url ?? null, closing_comment: data.closing_comment ?? null,
+            youtube_video_id: args.youtubeId, intro_comment: data.intro_comment ?? null,
+            highlights: data.highlights ?? null, production_story: data.production_story ?? null,
+            visibility_status: "public", scheduling_type: "manual", scheduled_time: args.scheduledTime,
+            app_like_count: 0, score: 0, score_updated_at: null, created_at: args.now, updated_at: args.now,
+          };
+          const actual = buildFreeVideoRow(args);
+          assert.deepEqual(actual, expected);
+          assert.equal(JSON.stringify(actual), JSON.stringify(expected));
+          assert.equal(Object.keys(actual).length, 30);
+          assert.notStrictEqual(buildFreeVideoRow(args), actual);
+        }
+      }
+    }
+  }
+});

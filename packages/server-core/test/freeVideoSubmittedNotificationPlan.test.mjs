@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { createSqlite, insert } from "../../../apps/api/test/support/personalHarness.mjs";
-import { buildFreeVideoSubmittedNotificationPlan } from "../src/video/freeVideoSubmittedNotificationPlan.ts";
+import { buildFreeVideoSubmittedNotificationPlan, prepareFreeVideoSubmittedNotificationPlan } from "../src/video/freeVideoSubmittedNotificationPlan.ts";
 import { buildFreeVideoSubmittedNotificationPlan as publicPlan } from "@flamenode/server-core/video/unslottedEventPlans";
 import { D1_MAX_BIND_PARAMETERS } from "../src/audit/mutateBudget.ts";
 
@@ -263,4 +263,51 @@ test("MIG-0651 notification: the video + DM outbox are rolled back together", as
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE id='v-test'").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);
   } finally { sqlite.close(); }
+});
+
+test("MIG-0651 notification: exact UTF-8 and content limits capture immutable deferred receipts", () => {
+  const bytes = value => Buffer.byteLength(JSON.stringify(value), "utf8");
+  const units = ["a", "日本", "😀", "\n", "\u0000", "\"\\"];
+  for (const eventId of [null, "event-a"]) {
+    for (const unit of units) {
+      for (const contentLength of [1999, 2000, 2001]) {
+        for (const byteLimit of [8191, 8192, 8193]) {
+          const supplied = {
+            ...payload(), content: "a".repeat(contentLength - 2) + "😀",
+            benign_metadata: "",
+          };
+          const unitBytes = bytes(unit) - bytes("");
+          const remaining = byteLimit - bytes(supplied);
+          supplied.benign_metadata = unit.repeat(Math.floor(remaining / unitBytes))
+            + "a".repeat(remaining % unitBytes);
+          assert.equal(supplied.content.length, contentLength);
+          assert.equal(bytes(supplied), byteLimit);
+          const { db, state } = planDb();
+          const input = args({ eventId, payload: supplied });
+          if (contentLength > 2000 || byteLimit > 8192) {
+            assert.throws(() => prepareFreeVideoSubmittedNotificationPlan(db, input),
+              { message: contentLength > 2000
+                  ? "free_video_submitted_notification_invalid"
+                  : "free_video_submitted_notification_payload_too_large" });
+            assert.deepEqual(state, { reads: 0, writes: 0, prepared: 0 });
+            continue;
+          }
+          const expected = JSON.stringify(supplied);
+          const prepare = prepareFreeVideoSubmittedNotificationPlan(db, input);
+          assert.deepEqual(state, { reads: 0, writes: 0, prepared: 0 });
+          // Caller-owned values may change before deferred SQL construction.
+          supplied.content = "later";
+          supplied.benign_metadata = "later";
+          input.eventId = "later";
+          const plan = prepare();
+          const q = compiled(plan);
+          assert.deepEqual(state, { reads: 0, writes: 0, prepared: 1 });
+          assert.equal(q.params.filter(value => value === expected).length, 1);
+          assert.ok(q.params.includes(eventId));
+          assert.ok(q.params.includes("video_submitted:v-test"));
+          assert.ok(!q.params.includes("later"));
+        }
+      }
+    }
+  }
 });
