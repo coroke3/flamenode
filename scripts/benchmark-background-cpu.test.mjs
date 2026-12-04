@@ -3130,6 +3130,46 @@ test("MIG-0610: HTTP response receipts count actual UTF-8 bytes and reject malfo
   }
 });
 
+test("MIG-0610: scoped campaign receipt cannot exceed its bounded HTTP reader", () => {
+  const cap = 2 * 1024 * 1024;
+  for (const glyph of ["x", "日", "😀", "\\", "\u0001"]) {
+    const width = Buffer.byteLength(glyph);
+    const prefix = glyph.repeat(Math.floor(cap / width));
+    const exact = prefix + "x".repeat(cap - Buffer.byteLength(prefix));
+    const base = { cpuMs: 1, resolutionMs: 0.1 };
+    for (const [text, fits] of [[exact.slice(0,-1),true],[exact,true],[exact+"x",false]]) {
+      assert.equal(validBackgroundReceipt({ ...base, responseText: text,
+        bytes: Buffer.byteLength(text) }), fits);
+    }
+  }
+  for (const [only,id] of [
+    [["cache-cleanup"],"cache-cleanup"],
+    [["page-render-recovery"],"page-render-recovery"],
+    [null,"fast.scheduled"],
+  ]) {
+    for (const kind of ["normal","limit","invalid","cold"]) {
+      for (const [bytes, expected] of [[cap-1,only===null?"FULL":"PARTIAL"],
+        [cap,only===null?"FULL":"PARTIAL"],[cap+1,"INVALID"]]) {
+        const report = campaignFixture(only);
+        const row = [...report.jobs,...report.triggers].find(r=>r.id===id);
+        row.summary.kinds[kind].maxBytes = bytes;
+        const persisted = JSON.parse(JSON.stringify(report));
+        assert.equal(backgroundCampaignReceipt(persisted),expected);
+        assert.equal(emitBackgroundReport(persisted,{only},()=>{},()=>{}),
+          expected==="INVALID"?2:0);
+        const line = renderMarkdown(persisted).split("\n").find(line=>
+          line.startsWith("| \x60"+id+"\x60 | "+row.worker+" |"));
+        assert.ok(line?.includes(expected==="INVALID"?"**INVALID**":"**PASS**"),line);
+        if(expected==="INVALID") assert.ok(line.endsWith(" | - |"),line);
+      }
+    }
+  }
+  const historical = campaignFixture(["cache-cleanup"]);
+  historical.jobs[0].summary.kinds.normal.maxBytes = cap+1;
+  delete historical.campaign;
+  assert.equal(backgroundCampaignReceipt(historical),"LEGACY");
+});
+
 test("MIG-0610: unsafe and oversized phase counts fail before target acquisition", () => {
   const modes = [["--run"], ["--dry-run"], ["--run", "--probe", "--only", "score-recalc"]];
   for (const mode of modes) {

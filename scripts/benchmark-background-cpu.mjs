@@ -3012,7 +3012,10 @@ export function decodeBackgroundResponseBody(body) {
 
 export function validBackgroundReceipt(r) {
   return r != null && typeof r.responseText === "string"
-    && Number.isSafeInteger(r.bytes) && r.bytes === Buffer.byteLength(r.responseText, "utf8")
+    // The ordinary HTTP reader cannot yield more than the wire cap. Reject
+    // impossible claimed sizes before another full UTF-8 byte count.
+    && Number.isSafeInteger(r.bytes) && r.bytes >= 0 && r.bytes <= D1_TRACE_PART_BUDGET
+    && r.responseText.length <= r.bytes && r.bytes === Buffer.byteLength(r.responseText, "utf8")
     && Number.isFinite(r.cpuMs) && r.cpuMs >= 0
     && Number.isFinite(r.resolutionMs) && r.resolutionMs >= 0.1;
 }
@@ -3245,7 +3248,10 @@ function backgroundReportRowVerdict(row, report) {
         (receipt.p99 !== undefined && (!Number.isFinite(receipt.p99) ||
           receipt.p99 < receipt.p95 || receipt.p99 > receipt.max)) ||
         (receipt.maxBytes !== undefined && (!Number.isSafeInteger(receipt.maxBytes) ||
-          receipt.maxBytes < 0))) return "INVALID";
+          receipt.maxBytes < 0 ||
+          // Historical unscoped reports remain diagnostic; scoped campaigns
+          // cannot claim a response larger than their bounded HTTP reader.
+          (report.campaign !== undefined && receipt.maxBytes > D1_TRACE_PART_BUDGET)))) return "INVALID";
     if (expectedD1 !== undefined) {
       if (receipt.maxD1Statements !== expectedD1) return "INVALID";
       // A historical max-only receipt cannot establish exact per-sample
