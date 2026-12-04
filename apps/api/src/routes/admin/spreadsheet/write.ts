@@ -4675,6 +4675,132 @@ async function resolveSlotInsertWithCatalog(
   return { ctx, foreignKeys, plan };
 }
 
+// RH-004: canonical slots event_id PATCH, one bounded cold read. The
+// catalog is a scalar JSON array, so large before-image fields appear once.
+const COLD_SLOT_PATCH_FKS = [
+  ["event_id", "events"], ["reserved_by_user_id", "user"],
+  ["x_user_id", "x_users"], ["video_id", "videos"],
+] as const;
+
+export function buildColdSlotEventPatchRead(id: string, eventId: string) {
+  const prefix = "__mig0638_";
+  const metadata = ["name", "type", "not_null", "pk", "dflt_value", "hidden",
+    "foreign_keys_json", "primary_keys_json"];
+  const jsonColumns = metadata.flatMap(key => ["'" + key + "'", "c." + quoteIdent(key)]).join(", ");
+  const effective = COLD_SLOT_PATCH_FKS.map(([column], index) =>
+    (index === 0 ? "?" : "s." + quoteIdent(column)) +
+      " AS " + quoteIdent(prefix + "fk_" + index + "_value"));
+  const ctes = [
+    'snapshot AS (SELECT * FROM "slots" WHERE "id" = ? LIMIT 2)',
+    'snapshot_count AS (SELECT COUNT(*) AS "count" FROM snapshot)',
+    'snapshot_one AS (SELECT * FROM snapshot LIMIT 1)',
+    "effective AS (SELECT " + effective.join(", ") + " FROM snapshot_one s)",
+    ...COLD_SLOT_PATCH_FKS.map(([, table], index) => {
+      const alias = quoteIdent(prefix + "fk_" + index + "_value");
+      return 'fk_' + index + ' AS (SELECT "id" AS value FROM ' + quoteIdent(table) +
+        ' WHERE "id" IN (SELECT ' + alias + ' FROM effective WHERE ' + alias +
+        " IS NOT NULL AND " + alias + " <> '') LIMIT 2)";
+    }),
+    "catalog AS MATERIALIZED (" + TABLE_WRITE_COLUMNS_SQL.replace(
+      "SELECT x.name AS name", "SELECT x.cid AS cid, x.name AS name",
+    ) + " LIMIT 65)",
+  ];
+  const projection = COLD_SLOT_PATCH_FKS.flatMap((_, index) => [
+    "(SELECT " + quoteIdent(prefix + "fk_" + index + "_value") + " FROM effective LIMIT 1) AS " +
+      quoteIdent(prefix + "fk_" + index + "_expected"),
+    "(SELECT COUNT(*) FROM fk_" + index + ") AS " + quoteIdent(prefix + "fk_" + index + "_count"),
+    "(SELECT MAX(value) FROM fk_" + index + ") AS " + quoteIdent(prefix + "fk_" + index + "_found"),
+  ]);
+  const statement = "WITH " + ctes.join(",\n") + "\n" +
+    'SELECT s.*, sc."count" AS "__mig0638_snapshot_count", ' + projection.join(", ") +
+    ', (SELECT COUNT(*) FROM catalog) AS "__mig0638_catalog_count", ' +
+    "(SELECT json_group_array(json_object(" + jsonColumns +
+    ')) FROM (SELECT * FROM catalog ORDER BY cid LIMIT 65) c) AS "__mig0638_catalog_json"' +
+    " FROM snapshot_count sc LEFT JOIN snapshot_one s ON 1=1 LIMIT 1";
+  return { statement, binds: Object.freeze([id, eventId, "slots", "slots", "slots", "slots"]) };
+}
+
+async function resolveColdSlotEventPatchWithCatalog(
+  db: D1Database,
+  body: ReturnType<typeof parseSpreadsheetCrudBody>,
+  operatorId: string,
+  now = Date.now(),
+): Promise<{
+  ctx: SpreadsheetWriteTableContext;
+  foreignKeys: readonly SpreadsheetForeignKey[];
+  plan: SpreadsheetAuditedSqlPlan;
+} | null> {
+  if (body.table !== "slots" || body.method !== "PATCH" || body.column !== "event_id" ||
+      typeof body.value !== "string" || body.value.length === 0 ||
+      body.value.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS ||
+      /[\u0000\uD800-\uDFFF]/u.test(body.value) ||
+      Object.keys(body.primaryKey).length !== 1 || !Object.hasOwn(body.primaryKey, "id")) return null;
+  const id = body.primaryKey.id;
+  if (typeof id !== "string" || id.trim() === "" ||
+      id.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS || /[\u0000\uD800-\uDFFF]/u.test(id)) return null;
+  const def = buildSpreadsheetTableDefs(["slots"], SPREADSHEET_SCHEMA_TABLES)[0];
+  if (!def || def.mode !== "editable") return null;
+  const hit = writeContextCache.get(def.table);
+  if (hit && now - hit.cachedAt < WRITE_CACHE_TTL_MS) return null;
+
+  const query = buildColdSlotEventPatchRead(id, body.value);
+  const own = (object: object, key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(object, key);
+    if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_snapshot");
+    return field.value;
+  };
+  let catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog>;
+  let row: object;
+  try {
+    const receipt = await db.prepare(query.statement).bind(...query.binds).all<unknown>();
+    if (!receipt || own(receipt, "success") !== true) throw new Error("invalid_snapshot");
+    const rows = own(receipt, "results");
+    if (!Array.isArray(rows) || own(rows, "length") !== 1) throw new Error("invalid_snapshot");
+    const first = own(rows, "0");
+    if (!first || typeof first !== "object" || Array.isArray(first)) throw new Error("invalid_snapshot");
+    row = first;
+    const count = own(row, "__mig0638_catalog_count");
+    const json = own(row, "__mig0638_catalog_json");
+    if (!Number.isSafeInteger(count) || (count as number) < 1 || (count as number) > 64 ||
+        typeof json !== "string" || json.length > 128 * 1024) throw new Error("invalid_snapshot");
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed) || parsed.length !== count) throw new Error("invalid_snapshot");
+    catalog = snapshotSpreadsheetWriteCatalog(parsed);
+  } catch {
+    throw new Error("spreadsheet_catalog_read_failed");
+  }
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      ctx.columns.some(column => column.name.startsWith("__mig0638_")) ||
+      foreignKeys.length !== COLD_SLOT_PATCH_FKS.length ||
+      COLD_SLOT_PATCH_FKS.some(([column, table]) => !foreignKeys.some(fk =>
+        fk.column === column && fk.referencedTable === table && fk.referencedColumn === "id"))) return null;
+
+  const prepared = prepareSpreadsheetGuardedCrudMutation(ctx, body, operatorId);
+  // Map fixed SQL aliases to the live catalog order before invoking the
+  // same strict receipt decoder used by the existing warm-path lookup.
+  let normalized: Record<string, unknown>;
+  try {
+    const cells = ctx.columns.map(column => [column.name, own(row, column.name)]);
+    cells.push(["__mig0638_snapshot_count", own(row, "__mig0638_snapshot_count")]);
+    for (let i = 0; i < foreignKeys.length; i++) {
+      const index = COLD_SLOT_PATCH_FKS.findIndex(([column]) => column === foreignKeys[i]!.column);
+      for (const field of ["expected", "count", "found"]) {
+        cells.push(["__mig0638_fk_" + i + "_" + field, own(row, "__mig0638_fk_" + index + "_" + field)]);
+      }
+    }
+    normalized = Object.fromEntries(cells);
+  } catch {
+    throw new Error("invalid_snapshot");
+  }
+  const before = validateSpreadsheetSnapshotFkLookupReceipt(
+    ctx, foreignKeys, prepared, { success: true, results: [normalized] },
+  );
+  const plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(ctx, prepared, before, operatorId);
+  writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+  return { ctx, foreignKeys, plan };
+}
+
 async function handleCrudWrite(
   c: Context<AppEnv>,
   method: SpreadsheetCrudMethod,
@@ -4694,7 +4820,9 @@ async function handleCrudWrite(
     const countedDb = countingRawDb(rawDb, readCounter);
     const catalogSnapshot = await resolveSoftwareCatalogWriteContextWithSnapshot(countedDb, crudBody, user.id);
     const slotInsert = await resolveSlotInsertWithCatalog(countedDb, crudBody, user.id);
-    const { ctx, foreignKeys } = slotInsert ?? catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
+    const slotPatch = await resolveColdSlotEventPatchWithCatalog(countedDb, crudBody, user.id);
+    const slotPlan = slotInsert ?? slotPatch;
+    const { ctx, foreignKeys } = slotPlan ?? catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
       countedDb,
       crudBody.table,
     );
@@ -4703,8 +4831,8 @@ async function handleCrudWrite(
     let eventIdsByVideo: Map<string, string[]>;
     let videoReads = 0;
 
-    if (slotInsert) {
-      plan = slotInsert.plan;
+    if (slotPlan) {
+      plan = slotPlan.plan;
       eventIdsByVideo = new Map();
     } else if (catalogSnapshot) {
       plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(

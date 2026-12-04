@@ -2458,7 +2458,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(preview.status, 200);
     contracts.AdminSpreadsheetImportDryRunResponseSchema.parse(preview.body);
     const apply = { ...upsert, previewToken: preview.body.previewToken };
-    const patch = { table: "slots", primaryKey: { id: "slot-base" }, column: "event_id", value: "a-open" };
+    const patch = { table: "slots", primaryKey: { id: "slot-base" }, column: "slot_label", value: "catalog fixture" };
     const snapshot = () => ({
       software: honoSqlite.prepare("SELECT * FROM software_catalog ORDER BY id").all(),
       slots: honoSqlite.prepare("SELECT * FROM slots ORDER BY id").all(),
@@ -2548,7 +2548,7 @@ if (runUnderRootTsx(import.meta.url)) {
     contracts.AdminSpreadsheetImportApplyResponseSchema.parse(recovered.body);
     assert.equal(recovered.body.updated, 1);
     assert.equal(honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-base'").get().name, "Catalog recovered");
-    const missing = await callHono("PATCH", "/data", { ...patch, value: "not-present" });
+    const missing = await callHono("PATCH", "/data", { ...patch, column: "event_id", value: "not-present" });
     assert.equal(missing.status, 400);
     assert.deepEqual(missing.body, { error: "foreign_key_violation" });
     assert.equal(honoD1.stats.batches, beforeBatches + 1);
@@ -2849,8 +2849,8 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(dDel.batches, 1);
     assert.equal(dDel.reads, 4, "warm DELETE adds 1 before-image read (4 total) + 1 atomic batch");
 
-    // Single-key FK-bearing CRUD combines the fresh before-image and all FK
-    // lookups. Cold still pays one catalog read; warm pays only the CTE read.
+    // Canonical event_id PATCH combines the catalog, before-image and FK
+    // lookup on cold requests; warm requests use the existing CTE.
     resetAllCaches();
     const s3 = snap();
     const rSlotCold = await callHono("PATCH", "/data", {
@@ -2862,7 +2862,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(rSlotCold.status, 200);
     const dSlotCold = diff(s3, snap());
     assert.equal(dSlotCold.batches, 1);
-    assert.equal(dSlotCold.reads, 5, "cold slots PATCH uses 3 middleware + catalog + combined snapshot/FK reads");
+    assert.equal(dSlotCold.reads, 4, "cold slots PATCH uses 3 middleware + one combined catalog/snapshot/FK read");
 
     const s4 = snap();
     const rSlotWarm = await callHono("PATCH", "/data", {
@@ -3906,6 +3906,85 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 RH-004: cold slot event PATCH catalog receipt, CURRENT parity and failure recovery", async () => {
+    const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+    const originalPrepare = honoD1.prepare;
+    const state = () => ({
+      rows: honoSqlite.prepare("SELECT * FROM slots ORDER BY id").all(),
+      audits: allAudits(honoSqlite), queue: allQueueRows(honoSqlite),
+    });
+    const payload = { table: "slots", primaryKey: { id: "slot-base" }, column: "event_id", value: "a-ended" };
+    let combined = 0, getterCalls = 0;
+    const faults = [
+      row => ({ ...row, __mig0638_catalog_count: 65 }),
+      row => ({ ...row, __mig0638_catalog_json: "[" }),
+      row => ({ ...row, __mig0638_catalog_json: "[]" }),
+      row => Object.defineProperty({ ...row }, "__mig0638_catalog_json", {
+        get() { getterCalls++; return row.__mig0638_catalog_json; },
+      }),
+      row => ({ ...row, __mig0638_catalog_json: JSON.stringify(
+        JSON.parse(row.__mig0638_catalog_json).map((item, index) =>
+          index === 0 ? { ...item, pk: 2 } : item)) }),
+    ];
+    try {
+      for (const fault of faults) {
+        resetAllCaches();
+        const before = state(), stats = { ...honoD1.stats }, previous = combined;
+        honoD1.prepare = statement => {
+          const stmt = originalPrepare(statement);
+          if (!statement.includes('AS "__mig0638_catalog_json"')) return stmt;
+          return { ...stmt, bind(...args) {
+            const bound = stmt.bind(...args);
+            return { ...bound, async all() {
+              combined++;
+              const receipt = await bound.all();
+              assert.equal(receipt.results.length, 1);
+              return { ...receipt, results: receipt.results.map(fault) };
+            } };
+          } };
+        };
+        const rejected = await callHono("PATCH", "/data", payload);
+        assert.equal(rejected.status, 500, rejected.text);
+        assert.deepEqual(rejected.body, { error: "internal_error" });
+        assert.equal(combined, previous + 1);
+        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.batches, stats.batches);
+        assert.equal(honoD1.stats.writes, stats.writes);
+        assert.deepEqual(state(), before);
+      }
+      assert.equal(getterCalls, 0);
+      // Do not clear the cache after the last malformed catalog.
+      honoD1.prepare = statement => {
+        if (statement.includes('AS "__mig0638_catalog_json"')) combined++;
+        return originalPrepare(statement);
+      };
+      const stats = { ...honoD1.stats }, previous = combined;
+      const cur = await callCurrent(currentDataRoute, "PATCH", "/data", payload);
+      const hono = await callHono("PATCH", "/data", payload);
+      assert.equal(hono.status, 200, hono.text);
+      assert.equal(hono.status, cur.status);
+      assert.deepEqual(hono.body, cur.body);
+      assert.equal(combined, previous + 1);
+      assert.equal(honoD1.stats.reads - stats.reads, 4);
+      assert.equal(honoD1.stats.batches - stats.batches, 1);
+      assert.equal(honoD1.stats.writes, stats.writes);
+      assert.deepEqual(honoSqlite.prepare("SELECT * FROM slots ORDER BY id").all(),
+        curSqlite.prepare("SELECT * FROM slots ORDER BY id").all());
+      for (const field of ["table_name", "target_id", "operation", "before_json", "after_json",
+        "changed_keys_json", "inverse_patch_json", "actor_user_id", "retention_class",
+        "context", "payload_size_bytes"]) {
+        assert.equal(latestAudit(honoSqlite)[field], latestAudit(curSqlite)[field], field);
+      }
+      assert.deepEqual(allQueueRows(honoSqlite), allQueueRows(curSqlite));
+    } finally {
+      honoD1.prepare = originalPrepare;
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
@@ -3977,7 +4056,7 @@ if (runUnderRootTsx(import.meta.url)) {
         await crud("slots FK PATCH " + event, "PATCH", { table: "slots", primaryKey: { id: "slot-base" }, column: "event_id", value: event }, cold, 4,
           (_body, _queue) => {
             assert.equal(tableRows("slots").find(row => row.id === "slot-base").event_id, event);
-          });
+          }, 0);
       }
 
       for (const cold of [true, false]) {
