@@ -15,10 +15,10 @@ const CHECK_FREE_TIER_BUDGET_SOURCE = fs.readFileSync(
 test("Queue operations cap is independently pinned and reporter drift fails the guard", () => {
   assert.equal(OFFICIAL_QUEUE_OPERATIONS_PER_DAY, 10_000);
   assert.equal(QUEUE_FREE_TIER_LIMITS.operationsPerDay, OFFICIAL_QUEUE_OPERATIONS_PER_DAY);
-  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueOperationsPerDay:\\s*OFFICIAL_QUEUE_OPERATIONS_PER_DAY/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueOperationsPerDay:\s*OFFICIAL_QUEUE_OPERATIONS_PER_DAY/);
   assert.match(
     CHECK_FREE_TIER_BUDGET_SOURCE,
-    /assert\\.equal\\(\\s*QUEUE_FREE_TIER_LIMITS\\.operationsPerDay,\\s*OFFICIAL_FREE_LIMITS\\.queueOperationsPerDay/,
+    /assert\.equal\(\s*QUEUE_FREE_TIER_LIMITS\.operationsPerDay,\s*OFFICIAL_FREE_LIMITS\.queueOperationsPerDay/,
   );
 });
 
