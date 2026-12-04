@@ -238,12 +238,23 @@ export function reconcileCheckpointReservations(next,entries){
   const selected=next.candidates.find(id=>!owned.has(id)&&!reservedByCheckpoint.has(id))??null;
   return {...next,selected,reservedByCheckpoint};
 }
+export function readSelectorWorkItems(root){
+  // Reuse the canonical reader's directory/regular-file validation first.
+  const entries=readWorkItems(root);
+  // Its Markdown-only filter omits renamed checkpoint-shaped entries.
+  // Reserve the MIG- filename namespace without rejecting unrelated files.
+  for(const name of fs.readdirSync(path.join(root,"docs","migration","work-items"))){
+    if(/^mig-/i.test(name)&&!/^MIG-\d{4}\.md$/.test(name))
+      throw new Error("Invalid checkpoint filename: "+name+"; reconcile before claiming");
+  }
+  return entries;
+}
 export function getNextTaskContext(root=ROOT,owners=readOpenPrOwners(root),{smallOnly=false}={}){
   if (!owners.live && !owners.offline) throw new Error("Open PRs could not be read with gh. Read the head branch of every open PR with the GitHub MCP (list_pull_requests state=open) and rerun with --open-pr-branches \"<branch>,<branch>\" (\"\" when none), or stop. --offline is for docs/CI checks only");
   const eligible=smallOnly?(id=>getWorkOrder(id,root).smallReady):()=>true;
   const next=reconcileCheckpointReservations(
     pickNextTask(read(root,"docs/migration/STATUS.md"),read(root,"docs/migration/OPEN_DECISIONS.md"),owners.owned,eligible),
-    readWorkItems(root));
+    readSelectorWorkItems(root));
   const ownedNote=next.ownedByPr.map(id=>id+"=PR#"+owners.owned.get(id)).join(",");
   const checkpointNote=[...next.reservedByCheckpoint].map(([id,{state,pr}])=>id+"="+state+"/"+pr).join(",");
   if(!next.selected){

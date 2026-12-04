@@ -31,7 +31,7 @@ test("unknown or malformed task is rejected",()=>{
  assert.throws(()=>getTaskContext("all tasks"),/exact MIG/);
 });
 
-import { pickNextTask, reconcileCheckpointReservations } from "./print-migration-task-context.mjs";
+import { pickNextTask, reconcileCheckpointReservations, readSelectorWorkItems } from "./print-migration-task-context.mjs";
 
 test("next-task advisory prioritizes performance without requiring D-08 for nonvisual PoC",()=>{
  const status=[
@@ -376,4 +376,42 @@ test("next-task checkpoint reservations fail closed on noncanonical ledger filen
  const live={...next,ownedByPr:["MIG-0644"]};
  assert.equal(reconcileCheckpointReservations(live,{"MIG-0644.md":active}).reservedByCheckpoint.size,0);
  assert.equal(reconcileCheckpointReservations(live,{"MIG-0644.md":active}).selected,"MIG-0645");
+});
+
+test("next-task selector rejects omitted checkpoint aliases at directory ingestion",()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),"migration-selector-"));
+ try{
+  const dir=path.join(root,"docs","migration","work-items");
+  fs.mkdirSync(dir,{recursive:true});
+  const next={selected:"MIG-0644",candidates:["MIG-0644","MIG-0645"],ownedByPr:[]};
+  const active="Task: MIG-0644\nState: IN_PROGRESS\nPR: #522\nOwner: agent\nBranch: migration/mig-0644-x\n";
+  const ready=id=>"Task: "+id+"\nState: READY\nPR: none\nOwner: none\nBranch: none\n";
+  fs.writeFileSync(path.join(dir,"MIG-0645.md"),ready("MIG-0645"));
+  for(const name of ["README.md","TEMPLATE.md","notes.txt"])fs.writeFileSync(path.join(dir,name),"auxiliary");
+  const canonical=path.join(dir,"MIG-0644.md");
+  fs.writeFileSync(canonical,active);
+  assert.equal(reconcileCheckpointReservations(next,readSelectorWorkItems(root)).selected,"MIG-0645");
+  for(const name of ["MIG-0644.MD","mig-0644.Md","MIG-0644.md.bak","MIG-0644","MIG-0644.txt","MIG-0644.md~"]){
+   const alias=path.join(dir,name);
+   fs.rmSync(canonical);
+   fs.writeFileSync(alias,active);
+   assert.throws(()=>readSelectorWorkItems(root),/Invalid checkpoint filename:.*reconcile before claiming/);
+   // Case-only names may share a path on case-insensitive filesystems.
+   if(!fs.existsSync(canonical)){
+    fs.writeFileSync(canonical,ready("MIG-0644"));
+    assert.throws(()=>readSelectorWorkItems(root),/Invalid checkpoint filename:.*reconcile before claiming/);
+    fs.rmSync(canonical);
+   }
+   fs.rmSync(alias);
+   fs.writeFileSync(canonical,active);
+  }
+  fs.writeFileSync(canonical,ready("MIG-0644"));
+  assert.equal(reconcileCheckpointReservations(next,readSelectorWorkItems(root)).selected,"MIG-0644");
+  fs.writeFileSync(canonical,active);
+  const live={...next,ownedByPr:["MIG-0644"]};
+  assert.equal(reconcileCheckpointReservations(live,readSelectorWorkItems(root)).selected,"MIG-0645");
+  fs.rmSync(canonical);
+  fs.mkdirSync(canonical);
+  assert.throws(()=>readSelectorWorkItems(root),/not a regular file/);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
