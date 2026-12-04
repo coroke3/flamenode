@@ -130,11 +130,11 @@ test("R2 storage separates composite maxima from individual component warnings",
   const limit=300_000_000_000;
   const warning="POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION";
   for(const [rows,composite,component,basis] of [
-    [[["a",window.start,limit/2+1,limit/2,1,0]],limit+1,limit/2+1,"COMPOSITE_DAILY_ESTIMATES_ONLY_EXCEED_LIMIT"],
-    [[["a",window.start,limit/2+1,0,1,0],["b",window.start,limit/2,0,1,0]],limit+1,limit/2+1,"COMPOSITE_DAILY_ESTIMATES_ONLY_EXCEED_LIMIT"],
-    [[["a",window.start,limit+1,0,1,0]],limit+1,limit+1,"LARGEST_REPORTED_COMPONENT_DAILY_ESTIMATES_EXCEED_LIMIT"],
-    [[["a",window.start,limit/2,limit/2,1,0]],limit,limit/2,"COMPOSITE_DAILY_ESTIMATES_AT_OR_BELOW_LIMIT"],
-    [[["a",window.start,limit/2+1,0,1,0],["a","2026-12-01T12:00:00Z",1,limit/2,1,0],["a","2026-12-02T00:00:00Z",0,limit/2,1,0]],limit+1,limit+1,"LARGEST_REPORTED_COMPONENT_DAILY_ESTIMATES_EXCEED_LIMIT"],
+    [[["bucket-a",window.start,limit/2+1,limit/2,1,0]],limit+1,limit/2+1,"COMPOSITE_DAILY_ESTIMATES_ONLY_EXCEED_LIMIT"],
+    [[["bucket-a",window.start,limit/2+1,0,1,0],["bucket-b",window.start,limit/2,0,1,0]],limit+1,limit/2+1,"COMPOSITE_DAILY_ESTIMATES_ONLY_EXCEED_LIMIT"],
+    [[["bucket-a",window.start,limit+1,0,1,0]],limit+1,limit+1,"LARGEST_REPORTED_COMPONENT_DAILY_ESTIMATES_EXCEED_LIMIT"],
+    [[["bucket-a",window.start,limit/2,limit/2,1,0]],limit,limit/2,"COMPOSITE_DAILY_ESTIMATES_AT_OR_BELOW_LIMIT"],
+    [[["bucket-a",window.start,limit/2+1,0,1,0],["bucket-a","2026-12-01T12:00:00Z",1,limit/2,1,0],["bucket-a","2026-12-02T00:00:00Z",0,limit/2,1,0]],limit+1,limit+1,"LARGEST_REPORTED_COMPONENT_DAILY_ESTIMATES_EXCEED_LIMIT"],
   ]){
     const report=buildR2UsageReport({window,operationsRows:operations(),storageRows:storage(rows)});
     const result=report.analytics.storage;
@@ -606,12 +606,12 @@ test("R2 storage warns from exact byte-days, never from rounded GB-month or oper
     // contributes too; lower observations within day 1 must not be added.
     const first=Math.floor(total/2);
     const rows=storage([
-      ["a","2026-12-01T00:00:00Z",first-7,5,1,0],
-      ["b","2026-12-01T00:00:00Z",1,0,1,0],
-      ["a","2026-12-01T12:00:00Z",first-6,5,1,0],
-      ["b","2026-12-01T12:00:00Z",1,0,1,0],
-      ["a","2026-12-02T00:00:00Z",total-first-2,1,1,0],
-      ["b","2026-12-02T00:00:00Z",1,0,1,0],
+      ["bucket-a","2026-12-01T00:00:00Z",first-7,5,1,0],
+      ["bucket-b","2026-12-01T00:00:00Z",1,0,1,0],
+      ["bucket-a","2026-12-01T12:00:00Z",first-6,5,1,0],
+      ["bucket-b","2026-12-01T12:00:00Z",1,0,1,0],
+      ["bucket-a","2026-12-02T00:00:00Z",total-first-2,1,1,0],
+      ["bucket-b","2026-12-02T00:00:00Z",1,0,1,0],
     ]);
     for(const [operationRows,opOver] of [
       [operations(),false],
@@ -633,7 +633,7 @@ test("R2 storage warns from exact byte-days, never from rounded GB-month or oper
   // An over-limit value which still displays as 10 is a warning, even
   // through the read-only HTTP/stream path. No extra analytics request.
   let calls=0;
-  const rows=storage([["a",window.start,limit,1,1,0]]);
+  const rows=storage([["bucket-a",window.start,limit,1,1,0]]);
   const report=await fetchR2Analytics({accountId:"account-id",apiToken:"fixture-token",window,
     fetchImpl:async()=>{calls++;return Response.json({data:{viewer:{accounts:[{
       r2OperationsAdaptiveGroups:operations(),r2StorageAdaptiveGroups:rows,
@@ -645,8 +645,8 @@ test("R2 storage warns from exact byte-days, never from rounded GB-month or oper
   assert.equal(report.analytics.storage.compositeEstimatedGbMonth,10);
   assert.equal(report.analytics.storage.comparisonStatus,"NOT_VERIFIED");
   const overflow=buildR2UsageReport({window,operationsRows:operations(),storageRows:storage([
-    ["a",window.start,Number.MAX_SAFE_INTEGER,0,1,0],
-    ["a","2026-12-02T00:00:00Z",1,0,1,0],
+    ["bucket-a",window.start,Number.MAX_SAFE_INTEGER,0,1,0],
+    ["bucket-a","2026-12-02T00:00:00Z",1,0,1,0],
   ])});
   assert.equal(overflow.status,"NOT_VERIFIED");
   assert.equal(overflow.reason,"storage_count_overflow");
@@ -655,7 +655,7 @@ test("R2 storage warns from exact byte-days, never from rounded GB-month or oper
 
 
 test("R2 raw GraphQL numeric tokens cannot round fractional counts into valid integers", async () => {
-  const payload={data:{viewer:{accounts:[{r2OperationsAdaptiveGroups:operations([["PutObject",200,0]]),r2StorageAdaptiveGroups:storage([["a",window.start,0,0,0,0]])}]}}};
+  const payload={data:{viewer:{accounts:[{r2OperationsAdaptiveGroups:operations([["PutObject",200,0]]),r2StorageAdaptiveGroups:storage([["bucket-a",window.start,0,0,0,0]])}]}}};
   const render=(field,token)=>{
     const data=JSON.stringify(payload);
     const pattern=new RegExp('"'+field+'":'+(field==="responseStatusCode"?"200":"0"));
