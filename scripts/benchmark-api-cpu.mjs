@@ -373,6 +373,27 @@ export function requireInspectorResult(reply, method) {
   return reply.result;
 }
 
+// Correlate the stopped profiler's execution context with the HTTP receipt.
+// Evaluate only AFTER the measured request and Profiler.stop, including cold
+// acquisition. Do not initialize an isolate with a pre-request evaluation.
+export async function requireBenchmarkInspectorIdentity(call, receipt) {
+  const { workerBuild, requestOrdinal } = receipt ?? {};
+  if (typeof workerBuild !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(workerBuild)
+    || !Number.isSafeInteger(requestOrdinal) || requestOrdinal < 1) {
+    throw new Error("benchmark inspector identity: invalid HTTP receipt");
+  }
+  const evaluation = requireInspectorResult(await call("Runtime.evaluate", {
+    expression: '(() => { const v = globalThis.__flamenodeBenchIdentity; return v && typeof v.build === "string" && Number.isSafeInteger(v.requests) ? v.build + ":" + v.requests : null; })()',
+    returnByValue: true,
+    silent: true,
+  }), "Runtime.evaluate");
+  const remote = evaluation.result;
+  if (Object.hasOwn(evaluation, "exceptionDetails") || remote?.type !== "string"
+    || remote.value !== workerBuild + ":" + requestOrdinal) {
+    throw new Error("benchmark inspector identity: worker build or request ordinal mismatch");
+  }
+}
+
 /**
  * Convert one complete V8 CPUProfile into busy milliseconds and the largest
  * observed sample interval. Busy CPU uses non-idle samples only, but uncertainty
@@ -4842,19 +4863,24 @@ async function createWranglerTarget(plan, opts) {
       headers.set("x-bench-script", id);
     }
     requireInspectorResult(await call("Profiler.start"), "Profiler.start");
-    const res = await fetchWithDeadline(base + spec.path, {
-      method: spec.method, headers, body: spec.body,
-      ...(spec.expectAuthJsSession != null ? { redirect: "manual" } : {}),
-    }, {
-      timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "measured benchmark request",
-    });
-    // Explicit cold starts retain the independent first-request diagnostic,
-    // while ordinary measurements require an established consecutive anchor.
-    const requestProvenance = firstBuild !== null
-      ? requests.anchor(res, "measured benchmark request", `b${build}`)
-      : requests.accept(res, "measured benchmark request", `b${build}`);
-    const buf = await res.arrayBuffer();
-    const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
+    let res, requestProvenance, buf, stopResult;
+    try {
+      res = await fetchWithDeadline(base + spec.path, {
+        method: spec.method, headers, body: spec.body,
+        ...(spec.expectAuthJsSession != null ? { redirect: "manual" } : {}),
+      }, {
+        timeoutMs: BENCHMARK_REQUEST_TIMEOUT_MS, label: "measured benchmark request",
+      });
+      // Explicit cold starts retain the independent first-request diagnostic,
+      // while ordinary measurements require an established consecutive anchor.
+      requestProvenance = firstBuild !== null
+        ? requests.anchor(res, "measured benchmark request", `b${build}`)
+        : requests.accept(res, "measured benchmark request", `b${build}`);
+      buf = await res.arrayBuffer();
+    } finally {
+      stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");
+    }
+    await requireBenchmarkInspectorIdentity(call, requestProvenance);
     const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile, SAMPLING_US);
     // Publish the sampling uncertainty only after the entire profile has validated.
     if (countQuantum && profileSummary.resolutionMs > quantumMs) quantumMs = profileSummary.resolutionMs;

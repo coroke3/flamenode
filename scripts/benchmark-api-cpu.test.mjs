@@ -13,7 +13,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
-  requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery,
+  requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery, requireBenchmarkInspectorIdentity,
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
@@ -6015,15 +6015,18 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
   const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "benchmark-api-cpu.mjs"), "utf8");
   const runStart = source.indexOf('const run = async (spec, rec = null, firstBuild = null) => {');
   const start = source.indexOf('requireInspectorResult(await call("Profiler.start"), "Profiler.start");', runStart);
-  const request = source.indexOf('const res = await fetchWithDeadline(base + spec.path, {', start);
-  const body = source.indexOf('const buf = await res.arrayBuffer();', request);
-  const stop = source.indexOf('const stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");', body);
-  const sampled = source.indexOf("const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile, SAMPLING_US);", stop);
+  const request = source.indexOf('res = await fetchWithDeadline(base + spec.path, {', start);
+  const body = source.indexOf('buf = await res.arrayBuffer();', request);
+  const stop = source.indexOf('stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");', body);
+  const identity = source.indexOf("await requireBenchmarkInspectorIdentity(call, requestProvenance);", stop);
+  const sampled = source.indexOf("const profileSummary = summarizeMeasuredCpuProfile(stopResult.profile, SAMPLING_US);", identity);
   const quantum = source.indexOf("if (countQuantum && profileSummary.resolutionMs > quantumMs) quantumMs = profileSummary.resolutionMs;", sampled);
   const receipt = source.indexOf("cpuMs: profileSummary.busyMs", quantum);
   assert.ok(runStart >= 0 && start > runStart && request > start && body > request && stop > body,
     "the complete measured request body must be enclosed by validated Profiler start/stop");
-  assert.ok(sampled > stop && quantum > sampled && receipt > quantum,
+  assert.ok(source.slice(body, stop).includes("} finally {"), "admitted start must attempt stop on request failure");
+  assert.ok(!source.slice(runStart, stop).includes("requireBenchmarkInspectorIdentity("), "no pre-cold identity evaluation");
+  assert.ok(identity > stop && sampled > identity && quantum > sampled && receipt > quantum,
     "positive sampled-time eligibility and uncovered-tail uncertainty precede resolution and measured CPU publication");
 });
 
@@ -7977,4 +7980,72 @@ test("MIG-0639: inspector discovery admits one bounded local target without redi
   assert.equal((await (await fetchWithDeadline("http://stub", {}, {
     fetchImpl: async () => new Response(new Uint8Array(65537)),
   })).arrayBuffer()).byteLength, 65537);
+});
+
+
+test("MIG-0639: profiler execution context matches completed HTTP build and ordinal", async () => {
+  const receipt = { workerBuild: "b61", requestOrdinal: 1 };
+  const result = value => ({ id: 1, result: { result: { type: "string", value } } });
+  for (const invalid of [
+    null, {}, {workerBuild:"b61",requestOrdinal:0}, {workerBuild:"b61",requestOrdinal:"1"},
+    {workerBuild:"b61",requestOrdinal:1.5}, {workerBuild:"b61",requestOrdinal:9007199254740992},
+    {workerBuild:"b:61",requestOrdinal:1},
+  ]) {
+    let calls=0;
+    await assert.rejects(() => requireBenchmarkInspectorIdentity(async () => {calls++;}, invalid), /invalid HTTP receipt/);
+    assert.equal(calls,0);
+  }
+  for (const reply of [
+    null, {}, {id:1,error:{}}, {id:1,result:{}}, result("b60:1"), result("b61:2"),
+    result("b61:01"), result("b61:1\\n"), {id:1,result:{result:{type:"number",value:"b61:1"}}},
+    {id:1,result:{result:{type:"string",value:"b61:1"},exceptionDetails:{}}},
+    {id:1,result:{result:{type:"object",subtype:"null",value:null}}},
+  ]) {
+    const calls=[];
+    await assert.rejects(() => requireBenchmarkInspectorIdentity(async (method,params) => {
+      calls.push([method,params]); return reply;
+    }, receipt), /Runtime.evaluate failed|worker build or request ordinal mismatch/);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0][0],"Runtime.evaluate");
+    assert.equal(calls[0][1].returnByValue,true);
+  }
+  const calls=[];
+  await requireBenchmarkInspectorIdentity(async (method,params) => {
+    calls.push([method,params]);return result("b61:1");
+  },receipt);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][1].silent,true);
+  await assert.rejects(() => requireBenchmarkInspectorIdentity(async () => {throw Error("transport closed");},receipt), /transport closed/);
+});
+
+test("MIG-0639: native Inspector identity evaluation is outside CPU profile", async () => {
+  const {Session} = await import("node:inspector/promises");
+  const session=new Session(), previous=globalThis.__flamenodeBenchIdentity;
+  const trace=[];
+  session.connect();
+  let id=0;
+  const call=async (method,params={}) => {
+    trace.push(method);
+    return {id:++id,result:await session.post(method,params)};
+  };
+  try {
+    await call("Profiler.enable");
+    for (const [build,ordinal] of [["b0",40],["b61",1],["b62",1]]) {
+      globalThis.__flamenodeBenchIdentity={build,requests:ordinal-1};
+      await call("Profiler.start");
+      // Simulate a request increment in this real Node execution context.
+      globalThis.__flamenodeBenchIdentity.requests++;
+      await call("Profiler.stop");
+      await requireBenchmarkInspectorIdentity(call,{workerBuild:build,requestOrdinal:ordinal});
+      assert.deepEqual(trace.slice(-3),["Profiler.start","Profiler.stop","Runtime.evaluate"]);
+      await assert.rejects(() => requireBenchmarkInspectorIdentity(call,{workerBuild:build,requestOrdinal:ordinal+1}),/ordinal mismatch/);
+      await assert.rejects(() => requireBenchmarkInspectorIdentity(call,{workerBuild:build+"stale",requestOrdinal:ordinal}),/ordinal mismatch/);
+    }
+    delete globalThis.__flamenodeBenchIdentity;
+    await assert.rejects(() => requireBenchmarkInspectorIdentity(call,{workerBuild:"b62",requestOrdinal:1}),/ordinal mismatch/);
+  } finally {
+    session.disconnect();
+    if(previous===undefined) delete globalThis.__flamenodeBenchIdentity;
+    else globalThis.__flamenodeBenchIdentity=previous;
+  }
 });
