@@ -8,6 +8,7 @@ export const D1_FREE_TIER_LIMITS = Object.freeze({
   rowsReadPerDay: 5_000_000,
   rowsWrittenPerDay: 100_000,
   storageBytesPerAccount: 5_000_000_000,
+  maxDatabaseSizeBytes: 500_000_000,
   databasesPerAccount: 10,
 });
 
@@ -161,15 +162,22 @@ function partialD1Warning(analytics, storage) {
     if (totals.rowsWritten > D1_FREE_TIER_LIMITS.rowsWrittenPerDay) {
       warning.rowsWritten = { observedEstimate: totals.rowsWritten, dailyLimit: D1_FREE_TIER_LIMITS.rowsWrittenPerDay };
     }
-  } else if (totals.storageBytesPeaks > D1_FREE_TIER_LIMITS.storageBytesPerAccount) {
+  } else {
     let largest = 0;
     for (const size of byDatabase.values()) largest = Math.max(largest, size);
-    warning.storage = {
-      observedSumOfDatabaseDailyPeaksBytes: totals.storageBytesPeaks,
-      largestObservedDatabaseDailyPeakBytes: largest,
-      totalLimitBytes: D1_FREE_TIER_LIMITS.storageBytesPerAccount,
-      interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT",
-    };
+    const accountOverLimit = totals.storageBytesPeaks > D1_FREE_TIER_LIMITS.storageBytesPerAccount;
+    const databaseOverLimit = largest > D1_FREE_TIER_LIMITS.maxDatabaseSizeBytes;
+    if (accountOverLimit || databaseOverLimit) {
+      warning.storage = {
+        observedSumOfDatabaseDailyPeaksBytes: totals.storageBytesPeaks,
+        largestObservedDatabaseDailyPeakBytes: largest,
+        totalLimitBytes: D1_FREE_TIER_LIMITS.storageBytesPerAccount,
+        maxDatabaseSizeBytes: D1_FREE_TIER_LIMITS.maxDatabaseSizeBytes,
+        accountObservedStatus: accountOverLimit ? "POTENTIAL_OVER_LIMIT" : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS",
+        perDatabaseObservedStatus: databaseOverLimit ? "POTENTIAL_OVER_LIMIT" : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS",
+        interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT",
+      };
+    }
   }
   if (byDatabase.size > D1_FREE_TIER_LIMITS.databasesPerAccount) {
     warning.databases = { observedLowerBoundDatabaseCount: byDatabase.size, includedPerAccount: D1_FREE_TIER_LIMITS.databasesPerAccount };
@@ -218,7 +226,16 @@ export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
   const rowsWrittenStatus = totals.rowsWritten > D1_FREE_TIER_LIMITS.rowsWrittenPerDay
     ? "POTENTIAL_OVER_LIMIT"
     : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
-  const storageStatus = totals.storageBytesPeaks > D1_FREE_TIER_LIMITS.storageBytesPerAccount
+  const largestObservedDatabaseDailyPeakBytes = [...storageByDatabase.values()]
+    .reduce((largest, size) => Math.max(largest, size), 0);
+  const accountStorageStatus = totals.storageBytesPeaks > D1_FREE_TIER_LIMITS.storageBytesPerAccount
+    ? "POTENTIAL_OVER_LIMIT"
+    : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
+  const perDatabaseStorageStatus = largestObservedDatabaseDailyPeakBytes > D1_FREE_TIER_LIMITS.maxDatabaseSizeBytes
+    ? "POTENTIAL_OVER_LIMIT"
+    : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
+  const storageStatus = accountStorageStatus === "POTENTIAL_OVER_LIMIT" ||
+    perDatabaseStorageStatus === "POTENTIAL_OVER_LIMIT"
     ? "POTENTIAL_OVER_LIMIT"
     : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
   // Either dataset can expose a database; their union is the defensible lower bound.
@@ -257,7 +274,11 @@ export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
       },
       storage: {
         observedSumOfDatabaseDailyPeaksBytes: totals.storageBytesPeaks,
+        largestObservedDatabaseDailyPeakBytes,
         totalLimitBytes: D1_FREE_TIER_LIMITS.storageBytesPerAccount,
+        maxDatabaseSizeBytes: D1_FREE_TIER_LIMITS.maxDatabaseSizeBytes,
+        accountObservedStatus: accountStorageStatus,
+        perDatabaseObservedStatus: perDatabaseStorageStatus,
         observedStatus: storageStatus,
         interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT",
       },
@@ -278,7 +299,7 @@ export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
       },
     },
     details: {},
-    caveat: "D1 Free allowances are 5,000,000 rows read/day, 100,000 rows written/day, 5 GB total storage across databases, and 10 databases/account. Daily row limits reset at 00:00 UTC. Storage reports the sum of each database's maximum sampled size during the UTC day; it can conservatively overstate simultaneous usage and cannot prove complete account inventory. Reconcile with Dashboard Row Metrics and billing. A result at or below limits is not PASS.",
+    caveat: "D1 Free allowances are 5,000,000 rows read/day, 100,000 rows written/day, 500 MB maximum per database, 5 GB total storage across databases, and 10 databases/account. Daily row limits reset at 00:00 UTC. Storage reports the sum of each database's maximum sampled size during the UTC day; it can conservatively overstate simultaneous usage and cannot prove complete account inventory. Reconcile with Dashboard Row Metrics and billing. A result at or below limits is not PASS.",
   };
 }
 

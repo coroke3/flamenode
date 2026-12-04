@@ -34,6 +34,7 @@ test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
     rowsReadPerDay: 5_000_000,
     rowsWrittenPerDay: 100_000,
     storageBytesPerAccount: 5_000_000_000,
+    maxDatabaseSizeBytes: 500_000_000,
     databasesPerAccount: 10,
   });
   assert.deepEqual(OFFICIAL_KV_FREE_LIMITS, {
@@ -52,6 +53,7 @@ test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
     valueSizeBytes: 25 * 1024 * 1024,
     minCacheTtlSeconds: 30,
     maxCacheTtlSeconds: Number.MAX_SAFE_INTEGER,
+    minExpirationTtlSeconds: 60,
   });
   assert.deepEqual(OFFICIAL_R2_FREE_LIMITS, {
     standardStorageGbMonth: 10,
@@ -70,8 +72,8 @@ test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
   };
   assert.equal(assertOfficialResourceReporterLimits(reporters), true);
   assert.throws(() => assertOfficialResourceReporterLimits({
-    ...reporters, d1: { ...reporters.d1, rowsReadPerDay: 1 },
-  }), /D1 reporter limit drift: rowsReadPerDay/);
+    ...reporters, d1: { ...reporters.d1, maxDatabaseSizeBytes: 1 },
+  }), /D1 reporter limit drift: maxDatabaseSizeBytes/);
   assert.throws(() => assertOfficialResourceReporterLimits({
     ...reporters, kv: { ...reporters.kv, writesToDifferentKeysPerDay: 2 },
   }), /KV reporter limit drift: writesToDifferentKeysPerDay/);

@@ -44,6 +44,7 @@ test("query covers account-wide D1 rows and storage with bounded daily datasets"
   assert.equal(D1_FREE_TIER_LIMITS.rowsReadPerDay, 5_000_000);
   assert.equal(D1_FREE_TIER_LIMITS.rowsWrittenPerDay, 100_000);
   assert.equal(D1_FREE_TIER_LIMITS.storageBytesPerAccount, 5_000_000_000);
+  assert.equal(D1_FREE_TIER_LIMITS.maxDatabaseSizeBytes, 500_000_000);
   assert.equal(D1_FREE_TIER_LIMITS.databasesPerAccount, 10);
 });
 
@@ -81,6 +82,30 @@ test("potential daily row or storage overages are warnings, never PASS", () => {
   assert.equal(report.analytics.rowsRead.observedStatus, "POTENTIAL_OVER_LIMIT");
   assert.equal(report.analytics.rowsWritten.observedStatus, "POTENTIAL_OVER_LIMIT");
   assert.equal(report.analytics.storage.observedStatus, "POTENTIAL_OVER_LIMIT");
+});
+
+test("the 500 MB per-database cap is enforced independently of the 5 GB account cap", () => {
+  const atLimit = buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([[DB_A, DATE, 1, 0]]),
+    storageRows: storageRows([[DB_A, DATE, 500_000_000]]),
+  });
+  assert.equal(atLimit.status, "NOT_VERIFIED");
+  assert.equal(atLimit.analytics.storage.accountObservedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+  assert.equal(atLimit.analytics.storage.perDatabaseObservedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+  assert.equal(atLimit.analytics.storage.observedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+
+  const overLimit = buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows([[DB_A, DATE, 1, 0]]),
+    storageRows: storageRows([[DB_A, DATE, 500_000_001]]),
+  });
+  assert.equal(overLimit.status, "NOT_VERIFIED");
+  assert.equal(overLimit.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(overLimit.analytics.storage.accountObservedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+  assert.equal(overLimit.analytics.storage.perDatabaseObservedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(overLimit.analytics.storage.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(overLimit.analytics.storage.maxDatabaseSizeBytes, 500_000_000);
 });
 
 test("database count uses the union of analytics and storage IDs as a lower bound", () => {
@@ -195,14 +220,22 @@ test("D1 daily group identity is canonical and partial positive warnings survive
     });
     assert.equal(report(analyticsRows([[DB_A, DATE, 5_000_000, 100_000]]), s).partialWarning, undefined);
   }
+  const singleDatabaseOver = storageRows([[DB_A, DATE, 500_000_001]]);
   for (const a of badAnalytics) {
+    const perDatabaseOnly = report(a, singleDatabaseOver);
+    assert.equal(perDatabaseOnly.status, "NOT_VERIFIED");
+    assert.equal(perDatabaseOnly.partialWarning?.observedStatus, "POTENTIAL_OVER_LIMIT");
+    assert.equal(perDatabaseOnly.partialWarning?.storage?.accountObservedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+    assert.equal(perDatabaseOnly.partialWarning?.storage?.perDatabaseObservedStatus, "POTENTIAL_OVER_LIMIT");
     const r = report(a, highStorage);
     assert.equal(r.status, "NOT_VERIFIED");
     assert.equal(r.analytics, null);
     assert.deepEqual(r.partialWarning, {
       dataset: "d1StorageAdaptiveGroups", status: "NOT_VERIFIED", observedStatus: "POTENTIAL_OVER_LIMIT",
       storage: { observedSumOfDatabaseDailyPeaksBytes: 5_000_000_002, largestObservedDatabaseDailyPeakBytes: 2_500_000_001,
-        totalLimitBytes: 5_000_000_000, interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT" },
+        totalLimitBytes: 5_000_000_000, maxDatabaseSizeBytes: 500_000_000,
+        accountObservedStatus: "POTENTIAL_OVER_LIMIT", perDatabaseObservedStatus: "POTENTIAL_OVER_LIMIT",
+        interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT" },
       databases: { observedLowerBoundDatabaseCount: 11, includedPerAccount: 10 },
     });
     assert.equal(report(a, storageRows([[DB_A, DATE, 5_000_000_000]])).partialWarning, undefined);
