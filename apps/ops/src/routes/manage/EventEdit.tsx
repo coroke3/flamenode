@@ -67,18 +67,29 @@ type EventEditWrite = EventFormProps["updateEvent"];
 
 // One admitted edit snapshot has three mutation families. This local gate
 // complements, but never replaces, server authorization/CAS/idempotency.
-export function createEventEditMutationGate(publish: (phase: EventEditMutationPhase) => void) {
+export function createEventEditMutationGate(publish?: (phase: EventEditMutationPhase) => void) {
   let phase: EventEditMutationPhase = "idle";
   let active: object | null = null;
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    if (active === null) return;
+    publish?.(phase);
+    for (const listener of listeners) listener();
+  };
   const setPhase = (next: EventEditMutationPhase) => {
     phase = next;
-    if (active !== null) publish(next);
+    notify();
   };
   return {
+    getPhase: () => phase,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     activate() {
       const lifetime = {};
       active = lifetime;
-      publish(phase);
+      notify();
       return () => { if (active === lifetime) active = null; };
     },
     async run(port: EventEditWrite, formData: FormData) {
@@ -117,8 +128,11 @@ function EventEditRead({
     signal => readManageEventEdit(id, fetchFn, signal),
     "manage-event-edit:" + id,
   );
-  const [mutationPhase, setMutationPhase] = React.useState<EventEditMutationPhase>("idle");
-  const [gate] = React.useState(() => createEventEditMutationGate(setMutationPhase));
+  const [gate] = React.useState(() => createEventEditMutationGate());
+  // Child writes start inside React transitions. A synchronous external
+  // store keeps sibling submit controls current even while those transitions
+  // are pending; the actual port admission is independently synchronous.
+  const mutationPhase = React.useSyncExternalStore(gate.subscribe, gate.getPhase, gate.getPhase);
   React.useLayoutEffect(() => gate.activate(), [gate]);
   const guardedUpdate = React.useCallback((data: FormData) => gate.run(updateEvent, data), [gate, updateEvent]);
   const guardedRename = React.useMemo(() => renameEvent === undefined ? undefined :

@@ -2435,3 +2435,25 @@ test("MIG-0721 U02d: sibling event forms stay blocked until shared readback", as
       assert.ok(buttons().every(b=>!b.disabled));
     });
 });
+
+test("MIG-0721 U02d: gate synchronously notifies sibling controls and ignores retired settlements", async () => {
+  const gate=createEventEditMutationGate();
+  const observed=[];
+  const unsubscribe=gate.subscribe(()=>observed.push(gate.getPhase()));
+  let deactivate=gate.activate();
+  let finish;
+  const pending=gate.run(()=>new Promise(resolve=>{finish=resolve}),{});
+  assert.equal(gate.getPhase(),"pending");
+  assert.deepEqual(observed,["idle","pending"]);
+  let calls=0;
+  assert.equal((await gate.run(async()=>{calls++;return {ok:false}},{})).ok,false);
+  assert.equal(calls,0);
+  deactivate();finish({ok:false});await pending;
+  assert.deepEqual(observed,["idle","pending"],"no retired publication");
+  deactivate=gate.activate();
+  assert.deepEqual(observed,["idle","pending","readback"]);
+  assert.equal(gate.getPhase(),"readback");
+  unsubscribe();deactivate();
+  gate.activate()();
+  assert.equal(observed.length,3);
+});
