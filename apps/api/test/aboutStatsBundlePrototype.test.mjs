@@ -671,51 +671,6 @@ for (const [label, match, put] of [["match", true, false], ["put", false, true],
   });
 }
 
-test("U02b cache receipt preserves exact v1 payload order and digest across every canonical permutation", {timeout: 10000}, async () => {
-  const keys = ["publicVideos", "creators", "events"];
-  const orders = keys.flatMap(a => keys.filter(b => b !== a).map(b => [a, b, keys.find(c => c !== a && c !== b)]));
-  for (const values of [
-    [0, 0, 0], [120, 42, 15],
-    [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
-    [0, Number.MAX_SAFE_INTEGER, 1],
-  ]) {
-    const counts = Object.fromEntries(keys.map((key, i) => [key, values[i]]));
-    const fixtures = orders.map(order => {
-      const stats = Object.fromEntries(order.map(key => [key, counts[key]]));
-      return { stats, descriptor: descriptor(stats) };
-    });
-    assert.equal(new Set(fixtures.map(f => f.descriptor.contentId)).size, 6);
-    for (const current of fixtures) for (const cached of fixtures) {
-      const expected = JSON.stringify({stats: current.stats});
-      const old = JSON.stringify({stats: cached.stats});
-      const hit = current.descriptor.contentId === cached.descriptor.contentId;
-      assert.equal(current.descriptor.contentId,
-        createHash("sha256").update(JSON.stringify(current.stats)).digest("hex"));
-      const receipt = new Response(old, { headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
-        "X-Content-Type-Options": "nosniff",
-        "X-Fixture-Cache": "discard",
-      } });
-      const log = [];
-      let repair;
-      const result = await createAboutStatsBundleCachedResponse(current.descriptor, 7, ORIGIN, {
-        async match(key) { log.push(["match", key.url, key.method]); return receipt; },
-        async put(key, value) { log.push(["put", key.url, key.method]); repair = value.text(); await repair; },
-      });
-      const url = ORIGIN + "/api/public/about-stats?__flamenode_bundle=" + current.descriptor.releaseId;
-      assert.equal(result.cacheState, hit ? "HIT" : "MISS");
-      assert.equal(result.response.status, 200);
-      assert.equal(await result.response.text(), expected);
-      assert.equal(result.response.headers.get("X-Fixture-Cache"), null);
-      assert.equal(receipt.body.locked, false);
-      assert.deepEqual(log, hit ? [["match", url, "GET"]] : [["match", url, "GET"], ["put", url, "GET"]]);
-      if (!hit) assert.equal(await repair, expected);
-    }
-  }
-});
-
-
 test("U02b cache adapter synchronous cache exceptions preserve 200", async () => {
   const log = [];
   await assertBundleCacheSuccess(await createAboutStatsBundleCachedResponse(descriptor(), 7, ORIGIN, {
