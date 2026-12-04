@@ -34,6 +34,11 @@ export function DeleteEventForm({
   // A committed lifetime token also survives StrictMode cleanup/setup correctly.
   const activeLifetimeRef = React.useRef<object | null>(null);
   const submitInFlightRef = React.useRef(false);
+  // A destructive operation may commit even when its receipt or navigation
+  // fails. Never resend from the same mounted, previously admitted form.
+  // EventEdit remounts this subtree only with a new authorized read scope.
+  const readbackRequiredRef = React.useRef(false);
+  const [readbackRequired, setReadbackRequired] = React.useState(false);
   React.useLayoutEffect(() => {
     const lifetime = {};
     activeLifetimeRef.current = lifetime;
@@ -44,7 +49,7 @@ export function DeleteEventForm({
 
   const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || submitInFlightRef.current) return;
+    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;
     const lifetime = activeLifetimeRef.current;
     if (!lifetime) return;
     if (confirm !== eventId) {
@@ -57,6 +62,7 @@ export function DeleteEventForm({
     formData.set("confirm", confirm);
     submitInFlightRef.current = true;
     startTransition(async () => {
+      let committed = false;
       try {
         const result = await deleteEvent(formData);
         if (activeLifetimeRef.current !== lifetime) return;
@@ -78,11 +84,19 @@ export function DeleteEventForm({
         if (result.eventId !== undefined && result.eventId !== eventId) {
           throw new Error("event archive receipt identity mismatch");
         }
+        committed = true;
+        readbackRequiredRef.current = true;
+        setReadbackRequired(true);
         onNavigate(redirectHref);
       } catch {
-        // A rejected transport receipt does not establish rollback.
+        // A failed transport does not prove rollback; a failed navigation
+        // after a confirmed receipt does not undo the committed operation.
         if (activeLifetimeRef.current === lifetime) {
-          setError("処理結果を確認できませんでした。画面を再取得して状態を確認してください。");
+          readbackRequiredRef.current = true;
+          setReadbackRequired(true);
+          setError(committed
+            ? "処理は完了しましたが、画面を更新できませんでした。再送信せず、画面を再取得してください。"
+            : "処理結果を確認できませんでした。再送信せず、画面を再取得して状態を確認してください。");
         }
       } finally {
         submitInFlightRef.current = false;
@@ -135,10 +149,10 @@ export function DeleteEventForm({
       <button
         type="submit"
         className="fn-btn fn-btn-danger fn-btn-sm"
-        disabled={busy || confirm !== eventId}
+        disabled={busy || readbackRequired || confirm !== eventId}
       >
         <Icon name="trash" size={12} />
-        {busy ? "非公開化中…" : "イベントを非公開にする"}
+        {busy ? "非公開化中…" : readbackRequired ? "再取得が必要です" : "イベントを非公開にする"}
       </button>
     </form>
   );

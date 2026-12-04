@@ -29,6 +29,11 @@ export function RenameEventIdForm({
   // A committed lifetime token also survives StrictMode cleanup/setup correctly.
   const activeLifetimeRef = React.useRef<object | null>(null);
   const submitInFlightRef = React.useRef(false);
+  // A destructive operation may commit even when its receipt or navigation
+  // fails. Never resend from the same mounted, previously admitted form.
+  // EventEdit remounts this subtree only with a new authorized read scope.
+  const readbackRequiredRef = React.useRef(false);
+  const [readbackRequired, setReadbackRequired] = React.useState(false);
   React.useLayoutEffect(() => {
     const lifetime = {};
     activeLifetimeRef.current = lifetime;
@@ -39,7 +44,7 @@ export function RenameEventIdForm({
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || submitInFlightRef.current) return;
+    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;
     const lifetime = activeLifetimeRef.current;
     if (!lifetime) return;
     const formData = new FormData(event.currentTarget);
@@ -55,6 +60,7 @@ export function RenameEventIdForm({
     setError(null);
     submitInFlightRef.current = true;
     startTransition(async () => {
+      let committed = false;
       try {
         const result = await renameEvent(formData);
         if (activeLifetimeRef.current !== lifetime) return;
@@ -76,12 +82,20 @@ export function RenameEventIdForm({
         if (result.eventId !== nextId) {
           throw new Error("event rename receipt identity mismatch");
         }
+        committed = true;
+        readbackRequiredRef.current = true;
+        setReadbackRequired(true);
         onReplace("/manage/events/" + encodeURIComponent(nextId) + "/edit");
         if (activeLifetimeRef.current === lifetime) onRefresh();
       } catch {
-        // Do not infer rollback or automatically repeat a destructive write.
+        // A failed transport does not prove rollback; a failed navigation
+        // after a confirmed receipt does not undo the committed operation.
         if (activeLifetimeRef.current === lifetime) {
-          setError("処理結果を確認できませんでした。画面を再取得して状態を確認してください。");
+          readbackRequiredRef.current = true;
+          setReadbackRequired(true);
+          setError(committed
+            ? "処理は完了しましたが、画面を更新できませんでした。再送信せず、画面を再取得してください。"
+            : "処理結果を確認できませんでした。再送信せず、画面を再取得して状態を確認してください。");
         }
       } finally {
         submitInFlightRef.current = false;
@@ -89,7 +103,7 @@ export function RenameEventIdForm({
     });
   };
 
-  const canSubmit = !busy && validNewEventId(newId, eventId) && confirm === eventId;
+  const canSubmit = !busy && !readbackRequired && validNewEventId(newId, eventId) && confirm === eventId;
 
   return (
     <form onSubmit={submit} style={{ display: "grid", gap: 12, marginTop: 16 }}>
@@ -143,7 +157,7 @@ export function RenameEventIdForm({
           className="fn-btn fn-btn-danger"
           disabled={!canSubmit}
         >
-          {busy ? "変更中…" : "イベントIDを変更"}
+          {busy ? "変更中…" : readbackRequired ? "再取得が必要です" : "イベントIDを変更"}
         </button>
       </div>
     </form>

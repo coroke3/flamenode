@@ -640,6 +640,55 @@ test("MIG-0721 U03a: missing, unknown and invalid snapshots retain selection met
   }
 });
 
+test("MIG-0721 U03a: selected template name/settings receipt matches the joined row and UTF-8 byte cap", async () => {
+  const jsonWithBytes = (character, count, padding = "") =>
+    JSON.stringify({ explanation: character.repeat(count) + padding });
+  const prefixBytes = Buffer.byteLength(jsonWithBytes("x", 0));
+  const limit = 64 * 1024;
+  const ascii = jsonWithBytes("a", limit - prefixBytes);
+  const japaneseCount = Math.floor((limit - prefixBytes) / 3);
+  const japanese = jsonWithBytes("あ", japaneseCount, "a".repeat(limit - prefixBytes - 3 * japaneseCount));
+  const emojiCount = Math.floor((limit - prefixBytes) / 4);
+  const emoji = jsonWithBytes("😀", emojiCount, "a".repeat(limit - prefixBytes - 4 * emojiCount));
+  for (const raw of [ascii, japanese, emoji]) assert.equal(Buffer.byteLength(raw), limit);
+  const cases = [
+    ["", null, null, true],
+    ["", "orphan name", null, false],
+    ["", null, "{}", false],
+    ["", "orphan name", "{}", false],
+    ["t1", null, null, true],
+    ["t1", "", null, true],
+    ["t1", "Selected", null, true],
+    ["t1", null, "{}", false],
+    ["t1", "", "{}", true],
+    ["t1", "Selected", "{", true],
+    ...[ascii, japanese, emoji].flatMap(raw => [
+      ["t1", "Selected", raw, true],
+      ["t1", "Selected", raw + " ", false],
+    ]),
+  ];
+  for (const [templateId, templateName, templateSettingsJson, accepted] of cases) {
+    for (const guardOk of [true, false]) {
+      const body = { ...eventNew, templateId, templateName, templateSettingsJson,
+        guardOk, templates: guardOk ? eventNew.templates : [] };
+      let calls = 0;
+      const result = await readAdminEventNew(templateId, async (path, init) => {
+        calls++;
+        assert.equal(path, "/api/admin-read/events/new" + (templateId ? "?template=" + templateId : ""));
+        assert.equal(init.redirect, "error");
+        return json(200, body);
+      });
+      assert.equal(calls, 1);
+      assert.equal(result.status, accepted ? "ok" : "unavailable");
+      if (accepted) {
+        assert.equal(result.data.templateSettingsJson, templateSettingsJson);
+        assert.equal(result.data.templateName, templateName);
+        assert.equal(result.data.formProps.draftAuthUserId, body.userId);
+      } else assert.equal("data" in result, false);
+    }
+  }
+});
+
 test("MIG-0721 U03a: guard-denied template lists keep selected settings and server draft ownership", async () => {
   const body = { ...eventNew, guardOk: false, templates: [], userId: "other-admin" };
   const result = await readAdminEventNew("t1", async () => json(200, body));
@@ -1645,20 +1694,22 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
   const replacements = [];
   const refreshes = [];
   await withDom("https://flamenode.test/manage/events/event-1/edit", async ({ dom, container, root }) => {
-    await React.act(async () => root.render(React.createElement(RenameEventIdForm, {
-      eventId: "event-1",
+    let generation = 0;
+    const mount = () => React.act(async () => root.render(React.createElement(RenameEventIdForm, {
+      key: ++generation, eventId: "event-1",
       renameEvent: async formData => { submitted.push(formData); return nextResult; },
       onReplace: href => replacements.push(href),
       onRefresh: () => refreshes.push("refresh"),
     })));
+    await mount();
     const setValue = (input, value) => {
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
       input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
     };
-    const form = container.querySelector("form");
-    const newId = container.querySelector("#admin-new-event-id");
-    const confirm = container.querySelector("#admin-event-id-confirm");
-    const button = form.querySelector('button[type="submit"]');
+    let form = container.querySelector("form");
+    let newId = container.querySelector("#admin-new-event-id");
+    let confirm = container.querySelector("#admin-event-id-confirm");
+    let button = form.querySelector('button[type="submit"]');
     assert.ok(form && newId && confirm && button);
     assert.equal(button.disabled, true);
     await React.act(async () => {
@@ -1687,6 +1738,12 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
       { ok: true, eventId: "new-event", pendingPublicReflection: "true" },
       { ok: false, message: {} },
     ]) {
+      await mount();
+      form = container.querySelector("form");
+      newId = container.querySelector("#admin-new-event-id");
+      confirm = container.querySelector("#admin-event-id-confirm");
+      button = form.querySelector('button[type="submit"]');
+      await React.act(async () => { setValue(newId, "new-event"); setValue(confirm, "event-1"); });
       nextResult = receipt;
       const before = submitted.length;
       await React.act(async () => {
@@ -1699,7 +1756,19 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
       assert.equal(submitted.length, before + 1, "no automatic replay");
       assert.equal(newId.value, "new-event");
       assert.equal(confirm.value, "event-1");
+      assert.equal(button.disabled, true);
+      await React.act(async () => {
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      assert.equal(submitted.length, before + 1, "unknown receipt fences even direct submit");
     }
+    await mount();
+    form = container.querySelector("form");
+    newId = container.querySelector("#admin-new-event-id");
+    confirm = container.querySelector("#admin-event-id-confirm");
+    button = form.querySelector('button[type="submit"]');
+    await React.act(async () => { setValue(newId, "new-event"); setValue(confirm, "event-1"); });
     nextResult = { ok: true, eventId: "new-event", pendingPublicReflection: true };
     const before = submitted.length;
     await React.act(async () => {
@@ -1709,6 +1778,9 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
     assert.deepEqual(replacements, ["/manage/events/new-event/edit"]);
     assert.deepEqual(refreshes, ["refresh"]);
     assert.equal(submitted.length, before + 1);
+    assert.equal(button.disabled, true, "confirmed write cannot be repeated before navigation/readback");
+    await React.act(async () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })));
+    assert.equal(submitted.length, before + 1);
   });
 });
 
@@ -1717,19 +1789,21 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
   const submitted = [];
   const navigations = [];
   await withDom("https://flamenode.test/manage/events/event-1/edit", async ({ dom, container, root }) => {
-    await React.act(async () => root.render(React.createElement(DeleteEventForm, {
-      eventId: "event-1",
+    let generation = 0;
+    const mount = () => React.act(async () => root.render(React.createElement(DeleteEventForm, {
+      key: ++generation, eventId: "event-1",
       redirectHref: "/manage",
       deleteEvent: async formData => { submitted.push(formData); return nextResult; },
       onNavigate: href => navigations.push(href),
     })));
+    await mount();
     const setValue = (input, value) => {
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
       input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
     };
-    const form = container.querySelector("form");
-    const input = form.querySelector("input");
-    const button = form.querySelector('button[type="submit"]');
+    let form = container.querySelector("form");
+    let input = form.querySelector("input");
+    let button = form.querySelector('button[type="submit"]');
     assert.ok(form && input && button);
     assert.equal(button.disabled, true);
     await React.act(async () => setValue(input, "event-2"));
@@ -1756,6 +1830,11 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
       { ok: true, eventId: "another-event" }, { ok: true, eventId: null },
       { ok: true, pendingPublicReflection: 1 }, { ok: false, message: {} },
     ]) {
+      await mount();
+      form = container.querySelector("form");
+      input = form.querySelector("input");
+      button = form.querySelector('button[type="submit"]');
+      await React.act(async () => setValue(input, "event-1"));
       nextResult = receipt;
       const before = submitted.length;
       await React.act(async () => {
@@ -1766,7 +1845,18 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
       assert.deepEqual(navigations, []);
       assert.equal(submitted.length, before + 1, "no automatic replay");
       assert.equal(input.value, "event-1");
+      assert.equal(button.disabled, true);
+      await React.act(async () => {
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+        form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+      });
+      assert.equal(submitted.length, before + 1, "unknown receipt fences even direct submit");
     }
+    await mount();
+    form = container.querySelector("form");
+    input = form.querySelector("input");
+    button = form.querySelector('button[type="submit"]');
+    await React.act(async () => setValue(input, "event-1"));
     nextResult = { ok: true };
     const before = submitted.length;
     await React.act(async () => {
@@ -1774,6 +1864,9 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
       await Promise.resolve();
     });
     assert.deepEqual(navigations, ["/manage"]);
+    assert.equal(submitted.length, before + 1);
+    assert.equal(button.disabled, true, "confirmed write cannot be repeated before navigation/readback");
+    await React.act(async () => form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true })));
     assert.equal(submitted.length, before + 1);
   });
 });
@@ -1788,14 +1881,19 @@ test("MIG-0721 U02d: danger forms reject invalid and duplicate submits, and reti
     await withDom("https://flamenode.test/manage/events/event-1/edit", async ({ dom, container, root }) => {
       const requests = [];
       const effects = [];
+      let navigationFails = false;
+      const navigate = effect => {
+        effects.push(effect);
+        if (navigationFails) throw new Error("navigation unavailable");
+      };
       const write = formData => new Promise((resolve, reject) => requests.push({ formData, resolve, reject }));
       const mount = key => React.act(async () => root.render(React.createElement(React.StrictMode, null,
         React.createElement(scenario.component, {
           key, eventId: "event-1", redirectHref: "/manage",
           [scenario.port]: write,
-          onReplace: href => effects.push("replace:" + href),
-          onRefresh: () => effects.push("refresh"),
-          onNavigate: href => effects.push("navigate:" + href),
+          onReplace: href => navigate("replace:" + href),
+          onRefresh: () => navigate("refresh"),
+          onNavigate: href => navigate("navigate:" + href),
         }))));
       const setValue = (input, value) => {
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
@@ -1859,10 +1957,34 @@ test("MIG-0721 U02d: danger forms reject invalid and duplicate submits, and reti
       assert.deepEqual(effects, []);
       assert.equal(requests.length, 3, "never automatically retry an unknown write outcome");
       await submit(2);
-      assert.equal(requests.length, 4, "explicit retry is possible after the request settles");
+      assert.equal(requests.length, 3, "unknown outcome cannot be retried in the same form");
+      assert.equal(container.querySelector('button[type="submit"]').disabled, true);
+
+      // A newly admitted read lifetime may submit; confirmed success with
+      // failed navigation stays locked and is not reported as unknown.
+      await mount("fresh-read");
+      await fill("event-1");
+      navigationFails = true;
+      await submit();
+      assert.equal(requests.length, 4);
       await React.act(async () => requests[3].resolve(scenario.success));
+      assert.deepEqual(effects, scenario.expected.slice(0, 1));
+      assert.match(alert().textContent, /処理は完了しましたが、画面を更新できませんでした/);
+      assert.equal(container.querySelector('button[type="submit"]').disabled, true);
+      await submit(2);
+      assert.equal(requests.length, 4);
+      effects.length = 0;
+      navigationFails = false;
+      await mount("another-fresh-read");
+      await fill("event-1");
+      await submit();
+      assert.equal(requests.length, 5);
+      await React.act(async () => requests[4].resolve(scenario.success));
       assert.deepEqual(effects, scenario.expected);
       assert.equal(alert(), null);
+      assert.equal(container.querySelector('button[type="submit"]').disabled, true);
+      await submit(2);
+      assert.equal(requests.length, 5);
     });
   }
 });
@@ -2201,6 +2323,8 @@ test("MIG-0721 U03b: invalid new-event owner or picker never mounts an initial d
   const template=id=>({...templates.templates[0],id});
   for(const patch of [
     {userId:""},{userId:" admin-account "},
+    {templateName:null},
+    {templateSettingsJson: JSON.stringify({explanation:"あ".repeat(22000)})},
     {guardOk:false,templates:[template("t1")]},
     {templates:[template("t1"),template("t1")]},
     {templates:[template("\uD800")]},
@@ -2209,7 +2333,7 @@ test("MIG-0721 U03b: invalid new-event owner or picker never mounts an initial d
     const calls=[],writes=[];
     const fetchFn=async(path,init)=>{
       calls.push({path,init});
-      return json(200,calls.length===1?{...eventNew,...patch,templateName:"INVALID_NEW_EVENT"}:eventNew);
+      return json(200,calls.length===1?{...eventNew,templateName:"INVALID_NEW_EVENT",...patch}:eventNew);
     };
     await withEventNew({...eventNewPorts,fetchFn,
       createEvent:async fd=>{writes.push(fd);return {ok:false}},
