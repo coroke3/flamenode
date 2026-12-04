@@ -213,3 +213,52 @@ test("RH-002 CURRENT: compact question projection retains last duplicate and rep
     }
   }
 });
+
+test("RH-002 budget: mixed errors preserve CURRENT order, grouping and staff-overflow precedence", () => {
+  const plan = emptyPlan();
+  plan.events.push({ id: "staff-over", title: "日".repeat(45000) }, { id: "event-bytes", title: "日".repeat(45000) });
+  plan.eventStaff = Array.from({ length: 65 }, (_, i) => ({ id: "s" + i, event_id: "staff-over" }));
+  plan.videos.push({ id: "clean" }, { id: "video-over" });
+  for (const [field, count] of [["videoEvents", 17], ["videoMembers", 65], ["videoChapters", 129], ["videoSoftwares", 33]]) {
+    plan[field] = Array.from({ length: count }, (_, i) => ({ id: field + i, video_id: "video-over" }));
+    plan[field].push({ id: field + "-unrelated", video_id: "unrelated" });
+  }
+  // Each referenced question contributes to the byte envelope, including duplicates.
+  // Missing question IDs and unrelated answers do not add a question row.
+  plan.eventCustomQuestions.push({ id: "q", label: "日".repeat(23000) });
+  plan.videoCustomAnswers.push({ video_id: "video-over", question_id: "q" },
+    { video_id: "video-over", question_id: "q" },
+    { video_id: "video-over", question_id: "missing" },
+    { video_id: "unrelated", question_id: "q" });
+  const expected = [
+    "イベント staff-over の運営メンバーは1回の取込で最大64件です。",
+    "イベント event-bytes の1ステップデータが128KBを超えています。内容または対象範囲を分割してください。",
+    "作品 video-over の所属イベントは1回の取込で最大16件です。",
+    "作品 video-over の参加メンバーは1回の取込で最大64件です。",
+    "作品 video-over のチャプターは1回の取込で最大128件です。",
+    "作品 video-over の使用ソフトは1回の取込で最大32件です。",
+    "作品 video-over の1ステップデータが128KBを超えています。メンバー・チャプター等を整理してください。",
+  ];
+  assert.deepEqual(sharedCpuBudgetErrors(plan), expected);
+  plan.videoCustomAnswers.splice(1, 1);
+  assert.deepEqual(sharedCpuBudgetErrors(plan), expected.slice(0, -1),
+    "one referenced question plus small rows stays below 128 KiB");
+});
+
+test("RH-002 budget: error ceiling keeps the first 100 CURRENT messages, not an arbitrary subset", () => {
+  const plan = emptyPlan();
+  const expected = [];
+  for (let index = 0; index < 26; index += 1) {
+    const id = "v" + index;
+    plan.videos.push({ id });
+    for (const [field, label, limit] of [
+      ["videoEvents", "所属イベント", 16], ["videoMembers", "参加メンバー", 64],
+      ["videoChapters", "チャプター", 128], ["videoSoftwares", "使用ソフト", 32],
+    ]) {
+      plan[field].push(...Array.from({ length: limit + 1 }, (_, i) => ({ id: field + id + i, video_id: id })));
+      expected.push(`作品 ${id} の${label}は1回の取込で最大${limit}件です。`);
+    }
+  }
+  assert.equal(expected.length, 104);
+  assert.deepEqual(sharedCpuBudgetErrors(plan), expected.slice(0, 100));
+});
