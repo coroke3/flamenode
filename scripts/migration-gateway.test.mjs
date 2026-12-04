@@ -1180,3 +1180,56 @@ test("MIG-0411 T06: rejected and synchronously throwing sends do not suppress th
   assert.equal(sameWindow.rebuild, undefined, "the newer success retains its dedup marker");
   assert.equal(sends, 2);
 });
+
+test("MIG-0411 follow-up: bounded-map eviction and same-time marker reuse preserve the newer retry", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  const r2 = { get: async () => null };
+  let rejectFirst;
+  let sends = 0;
+  const queue = {
+    send: () => {
+      sends++;
+      if (sends === 1) return new Promise((_, reject) => { rejectFirst = reject; });
+      return Promise.resolve();
+    },
+  };
+  resetRebuildMemory();
+  try {
+    const first = await loadR2PrebuiltHtml(r2, decision, "GET", queue, 2000);
+    await Promise.resolve(); // start the first Queue send, which remains pending
+    assert.equal(sends, 1);
+    assert.equal(typeof rejectFirst, "function");
+
+    // Fill the 256-entry isolate map. The 256th distinct key evicts the first
+    // pending marker for the original decision key.
+    for (let index = 0; index < 256; index++) {
+      const other = {
+        ...decision,
+        id: "evict-" + index,
+        key: "event/evict-" + index,
+      };
+      const result = await loadR2PrebuiltHtml(r2, other, "GET", queue, 2000);
+      await result.rebuild;
+    }
+    assert.equal(sends, 257);
+
+    // The original key is admitted again in the exact same millisecond. Its
+    // marker has the same numeric timestamp but a different identity.
+    const replacement = await loadR2PrebuiltHtml(r2, decision, "GET", queue, 2000);
+    await replacement.rebuild;
+    assert.equal(sends, 258);
+
+    // A late failure from the evicted attempt must not delete the replacement.
+    rejectFirst(new Error("late failure from evicted attempt"));
+    await first.rebuild;
+    const deduplicated = await loadR2PrebuiltHtml(r2, decision, "GET", queue, 2000);
+    assert.equal(deduplicated.rebuild, undefined);
+    assert.equal(sends, 258);
+  } finally {
+    resetRebuildMemory();
+  }
+});
+
