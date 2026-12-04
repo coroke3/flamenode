@@ -2018,3 +2018,71 @@ test("T96: supported single-line TOML strings and arrays admit tabs and trailing
   assert.equal(r.legacyQueueDependencies.length,4);
   assert.equal(hasBlockingInventoryDrift(r),false);
 });
+
+
+test("T97: signed decimal syntax preserves audited Queue bounds and retirement inventory",()=>{
+  const allSources={"wrangler.toml":web,[sitePath]:site,[apiPath]:api,[appPath]:app,[opsPath]:ops,
+    [fastPath]:fast,[contentPath]:content,[syncPath]:sync};
+  const baseline=checkResidualInventory({sources:allSources});
+  assert.equal(baseline.declaredCount,51);
+  assert.equal(baseline.documentedCount,51);
+  assert.equal(baseline.unknown.length,31);
+  assert.equal(baseline.legacyServiceDependencies.length,1);
+  assert.equal(baseline.legacyQueueDependencies.length,4);
+  assert.equal(hasBlockingInventoryDrift(baseline),false);
+  const fields=["max_batch_size","max_batch_timeout","max_retries","retry_delay","max_concurrency"];
+  for(const path of [fastPath,contentPath,syncPath]){
+    const source=allSources[path],rows=extractConfigRows(source,path);
+    let signed=source;
+    for(const field of fields){
+      const line=new RegExp("^"+field+" = ([0-9]+)$","m");
+      const value=line.exec(source)?.[1];
+      assert.ok(value,path+" "+field);
+      const changed=source.replace(line,field+" = +"+value);
+      assert.notEqual(changed,source);
+      assert.deepEqual(extractConfigRows(changed,path),rows);
+      assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:changed}}),baseline);
+      signed=signed.replace(line,field+" = +"+value);
+      for(const bad of ["+"+("0"+value),"0"+value,"-0"+value,"+ 1","++1","+-1","+1.0","+1e0","+"]){
+        const invalid=source.replace(line,field+" = "+bad);
+        assert.notEqual(invalid,source);
+        assert.throws(()=>extractConfigRows(invalid,path),/unsupported TOML value/);
+      }
+      for(const bad of ["+9007199254740992","-9007199254740992"]){
+        assert.throws(()=>extractConfigRows(source.replace(line,field+" = "+bad),path),/unsafe TOML integer/);
+      }
+      assert.throws(()=>extractConfigRows(source.replace(line,field+" = -1"),path),/invalid consumer limit range/);
+      const above={max_batch_size:101,max_batch_timeout:61,max_retries:101,retry_delay:86401,max_concurrency:251}[field];
+      assert.throws(()=>extractConfigRows(source.replace(line,field+" = +"+above),path),/consumer limit exceeds documented maximum/);
+    }
+    assert.deepEqual(extractConfigRows(signed,path),rows);
+    assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:signed}}),baseline);
+    for(const field of ["max_concurrency","max_batch_size"]){
+      const line=new RegExp("^"+field+" = [0-9]+$","m");
+      assert.throws(()=>extractConfigRows(source.replace(line,field+" = +0"),path),/invalid consumer limit range/);
+    }
+    for(const field of ["max_concurrency","max_batch_timeout"]){
+      const line=new RegExp("^"+field+" = [0-9]+$","m");
+      assert.throws(()=>extractConfigRows(source.replace(line,field+" = +2"),path),/existing doorbell consumer requires concurrency 1 and timeout 1/);
+    }
+    for(const field of ["max_retries","retry_delay"]){
+      const line=new RegExp("^"+field+" = [0-9]+$","m");
+      const zero=source.replace(line,field+" = 0");
+      assert.deepEqual(extractConfigRows(source.replace(line,field+" = +0"),path),extractConfigRows(zero,path));
+      assert.deepEqual(extractConfigRows(source.replace(line,field+" = -0"),path),extractConfigRows(zero,path));
+    }
+  }
+  for(const [path,source] of Object.entries(allSources)){
+    const withVar=value=>source.includes("\n[vars]\n")
+      ? source.replace("\n[vars]\n","\n[vars]\nINVENTORY_TEST_SIGN = "+value+"\n")
+      : source+"\n[vars]\nINVENTORY_TEST_SIGN = "+value+"\n";
+    for(const value of ["+0","-0","+42","-42","+9007199254740991"]){
+      const changed=withVar(value);
+      assert.deepEqual(extractConfigRows(changed,path),extractConfigRows(source,path));
+      assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:changed}}),baseline);
+    }
+    for(const value of ["+01","-01","+9007199254740992","+-1","+ 1"]){
+      assert.throws(()=>extractConfigRows(withVar(value),path),error=>/invalid vars TOML value \(redacted\)/.test(error.message)&&!error.message.includes(value));
+    }
+  }
+});

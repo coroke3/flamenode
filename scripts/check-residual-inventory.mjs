@@ -303,8 +303,8 @@ function scalar(value) {
     if(/['\u0000-\u0008\u000a-\u001f\u007f]/.test(inner)) throw Error("invalid TOML literal string");
     return inner;
   }
-  // TOML decimal integers cannot have leading zeros (01 / -01).
-  if(/^-?(?:0|[1-9]\d*)$/.test(value)) {
+  // TOML decimal integers allow either sign but no leading zeros (01 / +01 / -01).
+  if(/^[+-]?(?:0|[1-9]\d*)$/.test(value)) {
     // TOML supports 64-bit integers, but JavaScript Number rounds values
     // above MAX_SAFE_INTEGER. Never silently treat distinct Queue limits
     // as the same documented value after a lossy conversion.
