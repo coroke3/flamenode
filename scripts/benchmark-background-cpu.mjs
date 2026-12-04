@@ -1807,6 +1807,11 @@ export function parseArgs(args) {
   for (const k of ["samples", "coldSamples", "warmup"])
     if (opts[k] > MAX_BACKGROUND_PHASE_SAMPLES) throw Error(k + " exceeds phase sample cap " + MAX_BACKGROUND_PHASE_SAMPLES);
   if (!opts.probe && (opts.samples < MIN_SAMPLES || opts.coldSamples < MIN_SAMPLES)) throw Error("50+ samples per kind required");
+  // An ordinary campaign with fewer than the required discarded warmups
+  // cannot qualify even if all measured samples succeed. Reject it before
+  // acquiring a Worker target; retain the small diagnostic probe and dry run.
+  if (opts.run && !opts.probe && !validBackgroundWarmupCount(opts.warmup))
+    throw Error(MIN_BACKGROUND_WARMUP + "+ warmups per warm kind required for a campaign");
   if (opts.probe && !opts.run) throw Error("--probe requires --run");
   if (opts.probe && opts.only === null) throw Error("--probe requires explicit --only measured jobs");
   if (opts.only !== null) {

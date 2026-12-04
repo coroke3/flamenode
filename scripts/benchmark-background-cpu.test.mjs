@@ -2909,6 +2909,37 @@ test("MIG-0610: unsafe and oversized phase counts fail before target acquisition
 });
 
 
+test("MIG-0610: standard campaigns reject insufficient warmup before target acquisition", () => {
+  // Below ten, no ordinary full or scoped campaign can obtain a FULL/PARTIAL
+  // receipt, regardless of measured CPU. Keep probe and dry-run diagnostics.
+  for (const warmup of Array.from({ length: MAX_BACKGROUND_PHASE_SAMPLES + 1 }, (_, i) => i)) {
+    const flag = ["--warmup", String(warmup)];
+    for (const args of [["--run"], ["--run", "--only", "score-recalc"],
+      ["--run", "--only", "score-recalc,cache-cleanup"]]) {
+      if (warmup < 10) assert.throws(() => parseArgs([...args, ...flag]), /10\+ warmups per warm kind required/);
+      else assert.equal(parseArgs([...args, ...flag]).warmup, warmup);
+    }
+    for (const args of [["--dry-run"], ["--run", "--probe", "--only", "score-recalc"]]) {
+      assert.equal(parseArgs([...args, ...flag]).warmup, warmup);
+    }
+  }
+  for (const mode of [["--run"], ["--run", "--only", "score-recalc"], ["--dry-run"],
+    ["--run", "--probe", "--only", "score-recalc"]]) {
+    assert.equal(parseArgs(mode).warmup, 10);
+    for (const invalid of ["-1", "1.5", "NaN", "Infinity"]) {
+      assert.throws(() => parseArgs([...mode, "--warmup", invalid]), /non-negative integer within the safe range/);
+    }
+    assert.throws(() => parseArgs([...mode, "--warmup", String(MAX_BACKGROUND_PHASE_SAMPLES + 1)]),
+      /exceeds phase sample cap/);
+  }
+  assert.equal(parseArgs(["--run", "--probe", "--only", "score-recalc", "--samples", "1",
+    "--cold-samples", "0", "--warmup", "0"]).samples, 1);
+  assert.equal(parseArgs(["--score-diagnostic"]).scoreDiagnostic, true);
+  assert.equal(parseArgs(["--audit-cleanup-diagnostic"]).auditCleanupDiagnostic, true);
+  assert.equal(parseArgs(["--page-render-diagnostic"]).pageRenderDiagnostic, true);
+  assert.equal(parseArgs(["--render", "report.json"]).render, "report.json");
+});
+
 test("MIG-0610: background D1 execution requests preserve native receiver and batch identity", async () => {
   const events = [], natives = new WeakSet();
   const provider = {
