@@ -1197,6 +1197,65 @@ for (const [name, mutate] of [
   }
 }
 
+
+test("U02b manifest handoff tolerates short reads and rejects post-stat size changes at every boundary", async t => {
+  for (const stage of [1, 2, 3, 4]) {
+    for (const mode of ["fragmented", "truncate", "append", "read-error"]) {
+      await t.test(stage + ":" + mode, async sub => {
+        const original = { open: fs.openSync, read: fs.readSync, close: fs.closeSync };
+        let manifestPath, targetFd, manifestOpens = 0, targetReads = 0, targetCloses = 0;
+        const f = await bundleBuildFixture(sub, {
+          mutateProduced: ({ manifestFile }) => { manifestPath = manifestFile; },
+        });
+        fs.openSync = function (file, ...args) {
+          const fd = original.open.call(this, file, ...args);
+          if (file === manifestPath && args[0] === (fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+            && ++manifestOpens === stage) targetFd = fd;
+          return fd;
+        };
+        fs.readSync = function (fd, buffer, offset, length, position) {
+          if (fd !== targetFd) return original.read.call(this, fd, buffer, offset, length, position);
+          targetReads++;
+          assert.ok(length <= 64 * 1024);
+          const count = original.read.call(this, fd, buffer, offset, Math.min(length, 7), position);
+          if (targetReads === 1) {
+            if (mode === "truncate") fs.truncateSync(manifestPath, count);
+            if (mode === "append") fs.appendFileSync(manifestPath, " ");
+            if (mode === "read-error") throw new Error("injected manifest read error");
+          }
+          return count;
+        };
+        fs.closeSync = function (fd, ...args) {
+          if (fd === targetFd) { targetFd = undefined; targetCloses++; }
+          return original.close.call(this, fd, ...args);
+        };
+        try {
+          if (mode === "fragmented") {
+            const emitted = await f.call();
+            assert.equal(emitted.contentId, descriptor().contentId);
+            assert.equal(emitted.packageVerified, false);
+            assert.equal(f.runs.length, 2);
+            assert.equal(fs.existsSync(f.scratch), false);
+            assert.ok(fs.readFileSync(f.output, "utf8").includes(emitted.releaseId));
+            assert.ok(targetReads > 2);
+          } else {
+            await assert.rejects(f.call(), /producer manifest file mismatch/);
+            assertBundleBuildFailure(f, Math.min(stage - 1, 2));
+          }
+          assert.equal(targetCloses, 1);
+          assert.equal(targetFd, undefined);
+          assert.equal(manifestOpens, mode === "fragmented" ? 4 : stage);
+          assert.ok(targetReads >= 1);
+        } finally {
+          fs.openSync = original.open;
+          fs.readSync = original.read;
+          fs.closeSync = original.close;
+        }
+      });
+    }
+  }
+});
+
 test("U02b build handoff preserves prior module on a failing build command", async t => {
   const f = await bundleBuildFixture(t, { mutateAfterRun: () => { throw new Error("injected build failure"); } });
   await assert.rejects(f.call(), /injected build failure/);
