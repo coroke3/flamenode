@@ -272,3 +272,46 @@ test("SA-059: nullable legacy sort_order is selected and deleted without rewriti
     } finally {db.close();}
   }
 });
+
+
+test("SA-059 later-chunk stale before-image preserves prior commits and untouched rows", () => {
+  const drifts = [
+    ["id", "z-late"], ["event_id", "other"], ["reserved_by_user_id", "person"],
+    ["x_user_id", "x"], ["reserved_x_id_snapshot", "old_x"], ["display_name", "changed"],
+    ["slot_label", "changed"], ["start_time", 0], ["sort_order", null],
+    ["reservation_group_id", "group"], ["video_id", "video"], ["status", "reserved"],
+    ["updated_at", 101], ["version", 2],
+  ];
+  for (const target of ["d", "e", "f"]) for (const [column, value] of drifts) {
+    const { db } = setup([
+      ...[..."abcdefg"].map(id => slot(id)),
+      slot("keep-foreign", { event_id: "other" }),
+      slot("keep-reserved", { status: "reserved" }),
+    ]);
+    try {
+      const all = () => db.prepare("SELECT * FROM slots ORDER BY id").all().map(row => ({ ...row }));
+      const initial = read(db);
+      assert.equal(initial.ok, true);
+      assert.deepEqual(initial.rows.map(row => row.id), ["a", "b", "c"]);
+      assert.equal(commitChunk(db, initial).changed, 3);
+      const later = read(db);
+      assert.equal(later.ok, true);
+      assert.equal(later.hasMore, true);
+      assert.deepEqual(later.rows.map(row => row.id), ["d", "e", "f"]);
+      // Closed fixture column list; model a concurrent change after this read.
+      assert.equal(db.prepare("UPDATE slots SET " + column + "=? WHERE id=?").run(value, target).changes, 1);
+      const before = all();
+      assert.throws(() => commitChunk(db, later), /exact_changed_rows_mismatch/);
+      assert.deepEqual(all(), before);
+      assert.deepEqual(all().filter(row => ["a", "b", "c"].includes(row.id)), []);
+      // A fresh snapshot is a distinct fixture command, not an automatic retry
+      // or a proof of durable operation-level continuation.
+      const eligible = before.filter(row => row.event_id === "ev" && row.status === "available");
+      const expected = eligible.slice(0, 3);
+      const fresh = read(db);
+      assert.deepEqual(fresh, { ok: true, rows: expected, hasMore: eligible.length > 3 });
+      assert.equal(commitChunk(db, fresh).changed, expected.length);
+      assert.deepEqual(all(), before.filter(row => !expected.some(item => item.id === row.id)));
+    } finally { db.close(); }
+  }
+});
