@@ -323,3 +323,44 @@ test("U01b: reader release failure cannot replace an established body rejection"
     }
   }
 });
+
+test("U01b: interrupted stream after a partial JSON read preserves rejection and releases the lock", async () => {
+  const encoder = new TextEncoder();
+  const prefixes = [
+    [new Uint8Array(0)],
+    [encoder.encode('{"title":'), encoder.encode('"partial')],
+    [encoder.encode('{"title":"'), new Uint8Array([0xe3, 0x81])],
+  ];
+  for (const chunks of prefixes) {
+    for (const releaseFails of [false, true]) {
+      let pulls = 0, reads = 0, cancels = 0, releases = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (pulls < chunks.length) controller.enqueue(chunks[pulls++]);
+          else { pulls++; controller.error(new Error("fixture interrupted body")); }
+        },
+      }, { highWaterMark: 0 });
+      const fake = {
+        headers: new Headers({ "content-type": "application/json" }),
+        body: { getReader() {
+          const reader = stream.getReader();
+          return {
+            read() { reads++; return reader.read(); },
+            cancel() { cancels++; return reader.cancel(); },
+            releaseLock() {
+              releases++;
+              reader.releaseLock();
+              if (releaseFails) throw new Error("fixture cleanup failure");
+            },
+          };
+        } },
+      };
+      await assert.rejects(readSpreadsheetJsonBody(fake), { message: "invalid_json" });
+      assert.equal(pulls, chunks.length + 1);
+      assert.equal(reads, chunks.length + 1);
+      assert.equal(cancels, 1);
+      assert.equal(releases, 1);
+      assert.equal(stream.locked, false);
+    }
+  }
+});
