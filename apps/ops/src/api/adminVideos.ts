@@ -65,11 +65,14 @@ export function parseAdminVideoFilters(search: string): AdminVideoFilters {
     Number.isSafeInteger(candidate) && Number.isSafeInteger(offset) &&
     offset >= 0;
   const page = valid ? candidate : 1;
-  const rawStatus = params.get("status") ?? "";
+  // CURRENT firstSearchParamValue trims the first value only, even when
+  // duplicate keys follow it. The Hono reader uses the supplied strings
+  // literally, so normalize at this UI boundary before requesting its DTO.
+  const rawStatus = (params.get("status") ?? "").trim();
   return {
-    q: params.get("q") ?? "",
+    q: (params.get("q") ?? "").trim(),
     status: FILTERS.has(rawStatus) ? rawStatus : "",
-    event: params.get("event") ?? "",
+    event: (params.get("event") ?? "").trim(),
     page,
   };
 }
@@ -89,7 +92,7 @@ export function buildAdminVideoHref(
 
 /** React Router GET form navigation: only q/status/event survive a filter change; page resets to 1. */
 export function adminVideoFilterHref(fields: Pick<FormData, "get">): string {
-  const value = (key: string) => String(fields.get(key) ?? "");
+  const value = (key: string) => String(fields.get(key) ?? "").trim();
   const status = value("status");
   return buildAdminVideoHref({
     q: value("q"),

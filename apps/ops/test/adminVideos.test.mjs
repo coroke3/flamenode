@@ -104,6 +104,62 @@ test("MIG-0729 U01: first query values, status normalization, overflow and page 
   assert.equal(parseAdminVideoFilters("?status=pending").status, "pending");
 });
 
+test("MIG-0729 U01: CURRENT trims only the first q/status/event value before the Hono GET", async () => {
+  const cases = [
+    [" \u3000作者\u00a0", "\t review \n", "\u3000event-1 ", "作者", "review", "event-1"],
+    ["  a + b & c  ", " pending ", " event/1 ", "a + b & c", "pending", "event/1"],
+    [" \t\u3000", " \t\u3000", " \t\u3000", "", "", ""],
+    ["  q  ", "  invalid  ", "  ev  ", "q", "", "ev"],
+    ["a  b", " voided ", "e  f", "a  b", "voided", "e  f"],
+  ];
+  for (const [q,status,event,expectedQ,expectedStatus,expectedEvent] of cases) {
+    const query = new URLSearchParams([
+      ["q",q], ["q","ignored-query"], ["status",status], ["status","public"],
+      ["event",event], ["event","ignored-event"], ["page","0003"], ["page","7"],
+    ]);
+    const expected = {q:expectedQ,status:expectedStatus,event:expectedEvent,page:3};
+    assert.deepEqual(parseAdminVideoFilters("?"+query),expected);
+    const form = new FormData();
+    for (const [key,value] of query) form.append(key,value);
+    assert.equal(adminVideoFilterHref(form),buildAdminVideoHref(expected),
+      "filter submission uses CURRENT normalization and drops page");
+    assert.deepEqual(parseAdminVideoFilters(adminVideoFilterHref(form).split("?")[1]??""),
+      {...expected,page:1});
+  }
+
+  const search = "?"+new URLSearchParams([
+    ["q"," \u3000作者\u00a0"], ["q","ignored-query"],
+    ["status"," review "], ["status","public"],
+    ["event"," event-1\u3000"], ["event","ignored-event"], ["page","3"],
+  ]);
+  const normalized = "/api/admin-read/videos?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
+  let calls=0;
+  const valid = await loadAdminVideos(async (path,init)=>{
+    calls++;
+    assert.equal(path,normalized);
+    assert.equal(init.method,"GET");
+    assert.equal(init.credentials,"same-origin");
+    assert.equal(init.cache,"no-store");
+    return json(fixture);
+  },search);
+  assert.deepEqual(valid,{status:"ok",data:fixture});
+  assert.equal(calls,1);
+  for(const invalid of [
+    {...fixture,q:" \u3000作者\u00a0"},
+    {...fixture,status:" review "},
+    {...fixture,event:" event-1\u3000"},
+  ]){
+    let rejectedCalls=0;
+    const result=await loadAdminVideos(async path=>{
+      rejectedCalls++;
+      assert.equal(path,normalized);
+      return json(invalid);
+    },search);
+    assert.deepEqual(result,{status:"unavailable"});
+    assert.equal(rejectedCalls,1);
+  }
+});
+
 test("MIG-0729 T05: page 3 preserves CURRENT q/status/event query and link ordering", () => {
   const filters = { q: "a & b", status: "review", event: "event/1" };
   assert.equal(
