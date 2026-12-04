@@ -7738,6 +7738,19 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
     { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
 
+  // The new initial native uncertainty must obey the same acquisition
+  // grid and lower bound as the final one. An old v1 report without this
+  // optional field remains valid, as checked above.
+  assert.deepEqual(verifyBenchmarkAcceptanceReport({
+    ...report, meta: { ...report.meta, baselinePreflightResolutionMs: 0.1 },
+  }, approved), { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+  for (const initial of [null, undefined, false, "0.1", -1, 0, 0.001, 0.099, 0.0995,
+    0.1005, 0.101, NaN, Infinity, 1e100]) {
+    assert.throws(() => verifyBenchmarkAcceptanceReport({
+      ...report, meta: { ...report.meta, baselinePreflightResolutionMs: initial },
+    }, approved), /baseline preflight resolution is not on the acquisition grid or outside the sampling bounds/);
+  }
+
   // The actual acquisition-method description must agree with the replay
   // campaign. A self-consistent diagnostic receipt alone is not attestation.
   for (const cpuSource of [
@@ -7831,9 +7844,15 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       const revisedEvidence = applyBudgetVerdicts(results, { ...opts, resolutionMs });
       const complete = JSON.parse(JSON.stringify(createBenchmarkJsonReport(
         { ...meta, ...revisedEvidence, resolutionMs }, results)));
-      if (resolutionMs === 0.101) assert.deepEqual(verifyBenchmarkAcceptanceReport(complete, approved),
-        { localBudgetConsistency: true, commit: sha, scenarioCount: plan.length });
-      else assert.throws(() => verifyBenchmarkAcceptanceReport(complete, approved),
+      if (resolutionMs === 0.101) {
+        for (const initial of [0.1, 0.101]) assert.deepEqual(verifyBenchmarkAcceptanceReport({
+          ...complete, meta: { ...complete.meta, baselinePreflightResolutionMs: initial },
+        }, approved), { localBudgetConsistency: true, commit: sha, scenarioCount: plan.length });
+        // A fractional microsecond within the otherwise valid bounds is impossible.
+        assert.throws(() => verifyBenchmarkAcceptanceReport({
+          ...complete, meta: { ...complete.meta, baselinePreflightResolutionMs: 0.1005 },
+        }, approved), /baseline preflight resolution is not on the acquisition grid or outside the sampling bounds/);
+      } else assert.throws(() => verifyBenchmarkAcceptanceReport(complete, approved),
         /resolution is not on the acquisition microsecond grid/);
     } finally {
       applyBudgetVerdicts(results, opts);

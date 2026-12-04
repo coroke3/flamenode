@@ -1100,6 +1100,16 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     return us !== null && us / 1000 === value;
   };
   if (!onAcquisitionGrid(meta.resolutionMs)) fail("resolution is not on the acquisition microsecond grid");
+  // The initial native sampling uncertainty is also an observed integer
+  // microsecond bound. It cannot be finer than the requested sampling
+  // interval or greater than the accumulated final uncertainty. Historical
+  // v1 receipts without this additional field retain their prior checks.
+  if (Object.hasOwn(meta, "baselinePreflightResolutionMs")) {
+    const initial = meta.baselinePreflightResolutionMs;
+    if (!onAcquisitionGrid(initial) || initial < meta.samplingUs / 1000 || initial > meta.resolutionMs) {
+      fail("baseline preflight resolution is not on the acquisition grid or outside the sampling bounds");
+    }
+  }
   verifyBenchmarkCalibrationReceipt(meta.clockCalibration);
   const plan = buildBenchmarkCampaignScenarios({ adminToken: "report-verification-only" }, inputs);
   if (!same(expectedScenarioIds, plan.map(row => row.id))
