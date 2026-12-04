@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/d1";
 import * as schema from "@flamenode/db/schema";
 import { loadPermissionMembersRead } from "../src/video/permissionMembersRead.ts";
+import { loadPermissionGrantProfiles } from "../src/video/permissionProfiles.ts";
 
 const columns = [
   "id", "video_id", "x_user_id", "name", "role", "comment",
@@ -310,4 +311,44 @@ test("MIG-0650 Hono fused receipt scope follows real SQLite ASCII folding, not d
     }
     assert.equal(reads.length,values.length);
   } finally { sqlite.close(); }
+});
+
+test("MIG-0650 Hono fused read preserves ordered grant-profile parity across SQLite scan plans", async () => {
+  for (const indexed of [false, true]) {
+    for (const reverse of [false, true]) {
+      const { sqlite, db, reads, insert } = fixture();
+      try {
+        sqlite.exec("INSERT INTO x_users VALUES ('alice','approved'),('ALICE','pending'),('Alice',NULL),('aLiCe','rejected'),('bob','approved'),('BOB','pending'),('other','approved')");
+        if (indexed) {
+          sqlite.exec("CREATE INDEX fixture_profile_fold ON x_users(lower(id),approval_status); CREATE INDEX fixture_member_fold ON video_members(video_id,lower(x_user_id))");
+        }
+        sqlite.exec("PRAGMA reverse_unordered_selects=" + (reverse ? "ON" : "OFF"));
+        const selected = ["alice", "bob", "missing"];
+        for (const count of [0, 200, 201]) {
+          sqlite.exec("DELETE FROM video_members");
+          for (let i = 0; i < count; i++) insert("m-" + i, "v1", i % 2 ? "alice" : "ALICE", i % 2);
+          insert("foreign", "v2", "alice", 0);
+          for (const grants of [[], ["alice"], ["alice", "bob"], ["missing"]]) {
+            const context = JSON.stringify({ indexed, reverse, count, grants });
+            const before = reads.length;
+            const legacyMembers = await loadPermissionMembersRead(db, "v1", selected);
+            const legacyProfiles = legacyMembers.ok ? await loadPermissionGrantProfiles(db, grants) : [];
+            assert.equal(reads.length - before, 1 + (legacyMembers.ok && grants.length ? 1 : 0), context);
+            const beforeFused = reads.length;
+            const fused = await loadPermissionMembersRead(db, "v1", selected, grants);
+            assert.equal(reads.length - beforeFused, 1, context);
+            if (!legacyMembers.ok) {
+              assert.deepEqual(fused, legacyMembers, context);
+              continue;
+            }
+            assert.equal(fused.ok, true, context);
+            const { grantProfiles, ...members } = fused;
+            // Do not sort: the legacy profile vector is consumed in order by preflight.
+            assert.deepEqual(grantProfiles, legacyProfiles, context);
+            assert.deepEqual(members, legacyMembers, context);
+          }
+        }
+      } finally { sqlite.close(); }
+    }
+  }
 });
