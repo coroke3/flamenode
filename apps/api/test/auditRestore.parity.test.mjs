@@ -175,6 +175,17 @@ function restoreD1BudgetCounters(stats, readTrace) {
   const preReads = readTrace.filter(row => row.phase === "pre_batch").length;
   const laterReads = readTrace.filter(row => row.phase === "at_or_after_batch_start").length;
   assert.equal(preReads + laterReads, stats.reads, "every read must have an observed phase");
+  // This fixture counts batches at submission, before executing members.
+  // A phase transition is irreversible within a request's accumulated trace.
+  assert.ok(stats.batches !== 0 || (stats.batchStatements === 0 && laterReads === 0),
+    "batch members or post-batch reads require a submitted batch");
+  let sawBatchPhase = false;
+  for (const row of readTrace) {
+    if (row.phase === "at_or_after_batch_start") sawBatchPhase = true;
+    else assert.ok(!sawBatchPhase, "read phase cannot return to pre-batch");
+  }
+  const logicalUpperBound = stats.reads + stats.standaloneRuns + stats.batchStatements;
+  assert.ok(Number.isSafeInteger(logicalUpperBound), "invalid logical statement upper bound");
   return {
     d1_reads: stats.reads,
     d1_pre_batch_reads: preReads,
@@ -183,7 +194,7 @@ function restoreD1BudgetCounters(stats, readTrace) {
     d1_batches: stats.batches,
     d1_submitted_batch_members: stats.batchStatements,
     // A rejected batch may not actually execute all its submitted members.
-    d1_logical_statement_upper_bound: stats.reads + stats.standaloneRuns + stats.batchStatements,
+    d1_logical_statement_upper_bound: logicalUpperBound,
     // Do not weaken the existing conservative all-read gate. Any standalone
     // run is an unclassified non-batch execution requiring owner disposition.
     over_s3_budget: stats.reads > 3 || stats.batches > 1 || stats.standaloneRuns > 0,
@@ -2717,4 +2728,45 @@ test("MIG-0662 restore budget receipt separates read phases, submitted members a
     assert.throws(() => restoreD1BudgetCounters(stats, trace.map(row => ({...row, phase: "unknown"}))),
       /every read must have an observed phase/);
   } finally { sqlite.close(); }
+});
+
+test("MIG-0662 budget receipt rejects impossible accumulated phases and batch counts", () => {
+  const pre = { phase: "pre_batch" };
+  const later = { phase: "at_or_after_batch_start" };
+  const counts = (reads, batches, batchStatements, standaloneRuns = 0) =>
+    ({ reads, batches, batchStatements, standaloneRuns });
+  for (const [stats, trace, error] of [
+    [counts(1, 0, 0), [later], /require a submitted batch/],
+    [counts(0, 0, 1), [], /require a submitted batch/],
+    [counts(3, 1, 1), [pre, later, pre], /cannot return to pre-batch/],
+    [counts(1, 1, Number.MAX_SAFE_INTEGER), [pre], /invalid logical statement upper bound/],
+    [counts(0, 1, Number.MAX_SAFE_INTEGER, 1), [], /invalid logical statement upper bound/],
+  ]) {
+    assert.throws(() => restoreD1BudgetCounters(stats, trace), error);
+  }
+  // A failed batch still counts as submitted. No assumption that all members
+  // executed or that a batch with zero members made a successful mutation.
+  for (let before = 0; before <= 5; before++) {
+    for (let after = 0; after <= 5; after++) {
+      for (let batches = 0; batches <= 2; batches++) {
+        for (let members = 0; members <= 4; members++) {
+          if (batches === 0 && (after > 0 || members > 0)) continue;
+          for (let standalone = 0; standalone <= 2; standalone++) {
+            const stats = counts(before + after, batches, members, standalone);
+            const trace = [...Array(before).fill(pre), ...Array(after).fill(later)];
+            assert.deepEqual(restoreD1BudgetCounters(stats, trace), {
+              d1_reads: before + after,
+              d1_pre_batch_reads: before,
+              d1_at_or_after_batch_start_reads: after,
+              d1_standalone_runs: standalone,
+              d1_batches: batches,
+              d1_submitted_batch_members: members,
+              d1_logical_statement_upper_bound: before + after + members + standalone,
+              over_s3_budget: before + after > 3 || batches > 1 || standalone > 0,
+            });
+          }
+        }
+      }
+    }
+  }
 });
