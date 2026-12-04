@@ -2049,7 +2049,7 @@ test("MIG-0729 U02: last pending video returns to the scoped review queue withou
       assert.equal(dom.window.document.querySelector('form [name="private_note"]'),null);
       assert.deepEqual(requests,[["GET","/api/admin-read/videos/video-1"+(eventId?"?event="+encodeURIComponent(eventId):"")],
         ["POST","/api/admin/videos/video-1/status"],
-        ["GET","/api/admin-read/videos?status=review"+eventQuery+"&page=1"]]);
+        ["GET","/api/admin-read/videos?"+new URLSearchParams({status:"review",...(eventId?{event:eventId}:{}),page:"1"}).toString()]]);
     });
   }
 });
