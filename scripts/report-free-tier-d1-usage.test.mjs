@@ -238,7 +238,11 @@ test("D1 daily group identity is canonical and partial positive warnings survive
         interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT" },
       databases: { observedLowerBoundDatabaseCount: 11, includedPerAccount: 10 },
     });
-    assert.equal(report(a, storageRows([[DB_A, DATE, 5_000_000_000]])).partialWarning, undefined);
+    const accountAtLimitDatabaseOver = report(a, storageRows([[DB_A, DATE, 5_000_000_000]]));
+    assert.equal(accountAtLimitDatabaseOver.status, "NOT_VERIFIED");
+    assert.equal(accountAtLimitDatabaseOver.partialWarning?.observedStatus, "POTENTIAL_OVER_LIMIT");
+    assert.equal(accountAtLimitDatabaseOver.partialWarning?.storage?.accountObservedStatus, "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS");
+    assert.equal(accountAtLimitDatabaseOver.partialWarning?.storage?.perDatabaseObservedStatus, "POTENTIAL_OVER_LIMIT");
   }
   for (const a of badAnalytics) for (const s of badStorage) {
     const r = report(a, s);
