@@ -1510,7 +1510,7 @@ test("MIG-0715 U01: GET enforces producer list bounds and subject identity invar
         fetchFn: async (path, init) => {
           calls++;
           assert.equal(path, "/api/personal/edit/A/permissions");
-          assert.equal(init.redirect, "error");
+          assert.equal(init.redirect, "manual");
           return res(200, data);
         },
       });
@@ -1616,7 +1616,7 @@ test("MIG-0715 U01: private permission receipts cannot switch an explicit privil
           videoId: "A", privilegeModes: modes,
           fetchFn: async (path, init) => {
             calls++;
-            assert.equal(init.redirect, "error");
+            assert.equal(init.redirect, "manual");
             return res(200, data);
           },
         });
