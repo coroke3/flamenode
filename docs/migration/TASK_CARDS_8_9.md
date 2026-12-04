@@ -62,7 +62,7 @@
 ### MIG-0908 — code-side residual inventory (Workers / Cron / Queue / bindings)
 - 読む: legacy root + `apps/{site,api,app,ops}/wrangler.toml` + `workers/{fast-jobs,content-jobs,sync-jobs}/wrangler.toml` の8 deployment template、MIG-0901 / 0904 / 0907 の Work Order。U07 local probe JSONC は別枠。
 - 変更: `+docs/migration/RESIDUAL_INVENTORY.md` §1、`+scripts/check-residual-inventory.mjs` と test、CI 1 行。
-- 試験: T01〜T06（表に無い cron / queue / binding、未定警告）、T75〜T78（apps config discovery / symlink / routing / exposure）、T82（static-only resource）を含む既存 T01〜T95 全件。表に無い宣言で exit 1、「未定」は警告。
+- 試験: T01〜T06（表に無い cron / queue / binding、未定警告）、T75〜T78（apps config discovery / symlink / routing / exposure）、T82（static-only resource）、T96〜T98（既存 TOML grammar）を含む `check-residual-inventory.test.mjs` の全登録ケース（枝番・追加ケースを含む）。表に無い宣言で exit 1、「未定」は警告。
 - DONE: 全項目が表にあり、既存 suite が PASS、本番ログや account を読んでいない。
 
 ### MIG-0901 — evidence-based residual dependency inventory
