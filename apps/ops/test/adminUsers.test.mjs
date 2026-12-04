@@ -897,6 +897,7 @@ test("MIG-0731 U02b: an open BAN confirmation stays cancelable and freezes under
     const reason = target.querySelector('input[aria-label="BAN 理由"]');
     const valueSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
     await React.act(async () => {
+      reason.focus();
       valueSetter.call(reason, "policy violation");
       reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
       // React DOM is imported before this test installs JSDOM globals, so
