@@ -678,6 +678,32 @@ test("U03 renderMarkdown prints per-kind p50/p95/max and the cap only for jobs o
       assert.ok(rendered.endsWith("| " + cap + " |"), rendered);
     }
   }
+  // Idle Cron timings measure trigger overhead, not a one-item job cost.
+  const idle = { id: "content.scheduled", worker: "content", noiseMs: 0.4,
+    validMeasure: true, summary: summary(20, 2, 20, 1, 5) };
+  for (const trigger of [idle, {...idle, id:"historical-trigger", limitItems:100}]) {
+    const row = renderMarkdown({...report, jobs:[], triggers:[trigger]}).split("\n")
+      .find(line => line.startsWith("| `" + trigger.id + "` | content |"));
+    assert.ok(row?.includes("**FAIL**"), row);
+    assert.ok(row.endsWith("| - |"), row);
+  }
+  for (const limitItems of [undefined, null, 0, -1, 1.5, "100"]) {
+    const missingLimit = {...report.jobs[0], limitItems};
+    const row = renderMarkdown({...report,jobs:[missingLimit]}).split("\n")
+      .find(line => line.startsWith("| `slow` | sync |"));
+    assert.ok(row?.includes("**FAIL**"), row);
+    assert.ok(row.endsWith("| - |"), row);
+  }
+  const full = campaignFixture();
+  const trigger = full.triggers[0];
+  trigger.summary.kinds.limit.max = 20;
+  trigger.summary.overallMax = 20;
+  trigger.summary.verdict = "FAIL";
+  assert.equal(backgroundCampaignReceipt(full), "FULL");
+  const fullRow = renderMarkdown(full).split("\n")
+    .find(line => line.startsWith("| `" + trigger.id + "` | " + trigger.worker + " |"));
+  assert.ok(fullRow?.includes("**FAIL**"), fullRow);
+  assert.ok(fullRow.endsWith("| - |"), fullRow);
   const legacy = {...report.jobs[1], summary:{...report.jobs[1].summary}};
   delete legacy.summary.resolutionMs;
   assert.match(renderMarkdown({...report,jobs:[legacy]}), /\*\*NOT_MEASURED\*\*/);
