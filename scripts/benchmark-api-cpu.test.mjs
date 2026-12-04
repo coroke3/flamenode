@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
@@ -6071,12 +6072,15 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
     timeoutMs: 10, label: "test body",
     fetchImpl: async (_url, init) => ({
       status: 200, statusText: "OK", headers: new Headers(),
-      arrayBuffer: () => new Promise((_resolve, reject) => {
-        bodySignal = init.signal;
-        if (bodySignal.aborted) reject(bodySignal.reason);
-        else bodySignal.addEventListener("abort", () => reject(bodySignal.reason), { once: true });
-        markBodyStarted();
-      }),
+      body: { getReader: () => ({
+        read: () => new Promise((_resolve, reject) => {
+          bodySignal = init.signal;
+          if (bodySignal.aborted) reject(bodySignal.reason);
+          else bodySignal.addEventListener("abort", () => reject(bodySignal.reason), { once: true });
+          markBodyStarted();
+        }),
+        cancel: async () => {}, releaseLock() {},
+      }) },
     }),
     setTimer: bodyClock.setTimer, clearTimer: bodyClock.clearTimer,
   });
@@ -6111,11 +6115,14 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
     timeoutMs: 10, label: "test uncooperative body",
     fetchImpl: async (_url, init) => ({
       status: 200, statusText: "OK", headers: new Headers(),
-      arrayBuffer: () => {
-        uncooperativeBodySignal = init.signal;
-        markUncooperativeBodyStarted();
-        return new Promise(() => {});
-      },
+      body: { getReader: () => ({
+        read: () => {
+          uncooperativeBodySignal = init.signal;
+          markUncooperativeBodyStarted();
+          return new Promise(() => {});
+        },
+        cancel: async () => {}, releaseLock() {},
+      }) },
     }),
     setTimer: uncooperativeBodyClock.setTimer, clearTimer: uncooperativeBodyClock.clearTimer,
   });
@@ -6136,7 +6143,10 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
   earlyClock.runAll();
   releaseFetch({
     status: 200, statusText: "OK", headers: new Headers(),
-    arrayBuffer: async () => { earlyBodyCalls++; return new ArrayBuffer(0); },
+    body: {
+      getReader() { earlyBodyCalls++; throw new Error("late body must not be read"); },
+      cancel: async () => {},
+    },
   });
   await assert.rejects(pendingEarly, /timed out/);
   assert.equal(earlyBodyCalls, 0);
@@ -7582,5 +7592,140 @@ test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fix
     await target.close();
     if (previousBenchDebug === undefined) delete process.env.BENCH_DEBUG;
     else process.env.BENCH_DEBUG = previousBenchDebug;
+  }
+});
+
+test('MIG-0639: benchmark HTTP requests never follow redirects or admit followed receipts', async () => {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    req.resume();
+    const code = Number(req.url.slice(1));
+    if ([301,302,303,307,308].includes(code)) {
+      res.writeHead(code, { Location: '/destination', 'Content-Type': 'text/plain' });
+      res.end('original redirect');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('destination');
+    }
+  });
+  try {
+    await new Promise((resolve,reject) => {
+      server.once('error',reject);
+      server.listen(0,'127.0.0.1',resolve);
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    for (const method of ['GET','POST']) {
+      for (const status of [301,302,303,307,308]) {
+        for (const redirect of [undefined,'follow','manual']) {
+          const start = requests.length;
+          const response = await fetchWithDeadline(base+'/'+status, {
+            method, ...(method==='POST'?{body:'synthetic'}:{}), redirect,
+          });
+          assert.equal(response.status,status);
+          assert.equal(response.headers.get('location'),'/destination');
+          assert.equal(await response.text(),'original redirect');
+          assert.deepEqual(requests.slice(start),[[method,'/'+status]]);
+        }
+      }
+    }
+    const start = requests.length;
+    const normal = await fetchWithDeadline(base+'/normal');
+    assert.equal(normal.status,200);
+    assert.equal(await normal.text(),'destination');
+    assert.deepEqual(requests.slice(start),[['GET','/normal']]);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve=>server.close(resolve));
+  }
+  let drains=0,cancels=0;
+  await assert.rejects(fetchWithDeadline('http://127.0.0.1:1/fixture',{}, {
+    fetchImpl: async (_url,init)=>{
+      assert.equal(init.redirect,'manual');
+      return {redirected:true,body:{cancel(){cancels++;return new Promise(()=>{});}},
+        arrayBuffer(){drains++;return Promise.resolve(new ArrayBuffer(0));}};
+    },
+  }),error=>error.cause?.message==='benchmark transport followed a redirect');
+  assert.equal(drains,0);
+  assert.equal(cancels,1);
+});
+
+test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late or rejected bodies", { timeout: 10000 }, async () => {
+  const request = (body, init={}) => fetchWithDeadline("http://127.0.0.1:1/fixture", {}, {
+    fetchImpl:async()=>new Response(body,{status:200,...init}),
+  });
+  const byteLimit=16*1024*1024, chunkLimit=65536;
+  for(const extra of [0,1]) {
+    let sent=0,cancels=0;
+    const body=new ReadableStream({pull(c){
+      if(sent===2+extra){c.close();return;}
+      c.enqueue(new Uint8Array(sent++===2?1:byteLimit/2));
+    },cancel(){cancels++;return new Promise(()=>{});}}, {highWaterMark:0});
+    if(extra) {
+      await assert.rejects(request(body),e=>e.cause?.message==="benchmark response exceeds byte limit");
+      assert.equal(cancels,1);
+    } else {
+      assert.equal((await (await request(body)).arrayBuffer()).byteLength,byteLimit);
+      assert.equal(cancels,0);
+    }
+    assert.equal(body.locked,false);
+  }
+  for(const extra of [0,1]) {
+    let sent=0,cancels=0;
+    const body=new ReadableStream({pull(c){
+      if(sent===chunkLimit+extra){c.close();return;}
+      sent++;c.enqueue(new Uint8Array(0));
+    },cancel(){cancels++;throw new Error("cancel failed");}}, {highWaterMark:0});
+    if(extra) {
+      await assert.rejects(request(body),e=>e.cause?.message==="benchmark response exceeds chunk limit");
+      assert.equal(cancels,1);
+    } else {
+      assert.equal((await (await request(body)).arrayBuffer()).byteLength,0);
+      assert.equal(cancels,0);
+    }
+    assert.equal(body.locked,false);
+  }
+  for(const phase of ["request","body"])for(const rejectLate of [false,true]) {
+    let expire,enter,resolveLate,rejectLatePromise,cancels=0,reads=0,releases=0,clears=0;
+    const entered=new Promise(r=>{enter=r;});
+    const late=new Promise((r,j)=>{resolveLate=r;rejectLatePromise=j;});
+    const response={status:200,headers:new Headers(),body:{
+      cancel(){cancels++;return new Promise(()=>{});},
+      getReader(){return {read(){reads++;enter();return late;},
+        cancel(){cancels++;return new Promise(()=>{});},releaseLock(){releases++;}};},
+    }};
+    const pending=fetchWithDeadline("http://127.0.0.1:1/fixture",{}, {
+      fetchImpl:async()=>{if(phase==="request"){enter();return late;}return response;},
+      setTimer(fn){expire=fn;return 1;},clearTimer(){clears++;},
+    });
+    await entered;expire();
+    await assert.rejects(pending,/timed out/);
+    if(rejectLate)rejectLatePromise(new Error("late rejection"));
+    else resolveLate(phase==="request"?response:{done:false,value:new Uint8Array([1])});
+    await new Promise(r=>setImmediate(r));
+    assert.equal(reads,phase==="body"?1:0);
+    assert.equal(releases,phase==="body"?1:0);
+    assert.equal(cancels,phase==="body"||!rejectLate?1:0);
+    assert.equal(clears,1);
+  }
+  // Default readers must report an explicit boolean done and no value at EOF.
+  // A prefix matching the expected response is not a complete byte receipt.
+  for(const receipt of [null, [], {}, {done:1}, {done:"false"}, {done:true,value:new Uint8Array([3])}]) {
+    let reads=0,cancels=0,releases=0;
+    const response={status:200,headers:new Headers(),body:{getReader(){return {
+      read:async()=>reads++===0?{done:false,value:new Uint8Array([1,2])}:receipt,
+      cancel(){cancels++;return new Promise(()=>{});},releaseLock(){releases++;}
+    };}}};
+    await assert.rejects(fetchWithDeadline("http://127.0.0.1:1/fixture",{}, {fetchImpl:async()=>response}),
+      error=>error.cause?.message==="benchmark response has invalid stream receipt");
+    assert.equal(reads,2);assert.equal(cancels,1);assert.equal(releases,1);
+  }
+  const normal=await request(new Uint8Array([0,255,1]),{headers:{"content-length":"3","content-encoding":"gzip","transfer-encoding":"chunked","x-bench":"receipt"}});
+  assert.deepEqual([...new Uint8Array(await normal.arrayBuffer())],[0,255,1]);
+  assert.equal(normal.headers.get("x-bench"),"receipt");
+  for(const name of ["content-length","content-encoding","transfer-encoding"])assert.equal(normal.headers.get(name),null);
+  for(const status of [204,304]){
+    const response=await request(null,{status});
+    assert.equal(response.status,status);assert.equal(response.body,null);
   }
 });

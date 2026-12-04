@@ -4147,6 +4147,14 @@ const WORKER_EXIT_TIMEOUT_MS = 10_000;
 // Report provenance commands run outside measured requests; a failed child cannot erase the receipts.
 const DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS = { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 };
 
+// Diagnostic admission limits, not application or provider size limits.
+export const MAX_BENCHMARK_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const MAX_BENCHMARK_RESPONSE_CHUNKS = 65_536;
+
+function discardBenchmarkBody(response) {
+  try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch {}
+}
+
 export async function fetchWithDeadline(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? BENCHMARK_REQUEST_TIMEOUT_MS;
   const label = options.label ?? "benchmark request";
@@ -4156,6 +4164,8 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
   const controller = new AbortController();
   let timedOut = false;
   let rejectDeadline;
+  let request, response, reader;
+  let complete = false;
   // Abort is cooperative: injected transports and nonstandard response bodies may
   // ignore the signal. Race both header acquisition and body drain against a
   // rejecting deadline so the advertised timeout remains a hard upper bound.
@@ -4167,12 +4177,42 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
     rejectDeadline(error);
   }, timeoutMs);
   try {
-    const response = await Promise.race([
-      fetchImpl(url, { ...init, signal: controller.signal }),
-      deadline,
-    ]);
+    // Every measured/control request must observe exactly its first HTTP
+    // response. Following a redirect would dispatch an unmeasured second
+    // route (possibly outside the local Worker) in the same profile.
+    request = Promise.resolve(fetchImpl(url, { ...init, redirect: "manual", signal: controller.signal }));
+    response = await Promise.race([request, deadline]);
     if (timedOut) throw new Error(label + " timed out");
-    const bytes = await Promise.race([response.arrayBuffer(), deadline]);
+    if (response.redirected === true) {
+      throw new Error("benchmark transport followed a redirect");
+    }
+    const drain = async () => {
+      if (response.body === null) { complete = true; return Buffer.alloc(0); }
+      reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const receipt = await reader.read();
+        if (timedOut) throw new Error(label + " timed out");
+        if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)
+          || typeof receipt.done !== "boolean" || (receipt.done && receipt.value !== undefined)) {
+          throw new Error("benchmark response has invalid stream receipt");
+        }
+        const { done, value } = receipt;
+        if (done) { complete = true; break; }
+        if (chunks.length === MAX_BENCHMARK_RESPONSE_CHUNKS) {
+          throw new Error("benchmark response exceeds chunk limit");
+        }
+        if (!(value instanceof Uint8Array)) throw new Error("benchmark response has invalid byte chunk");
+        if (value.byteLength > MAX_BENCHMARK_RESPONSE_BYTES - total) {
+          throw new Error("benchmark response exceeds byte limit");
+        }
+        total += value.byteLength;
+        chunks.push(Buffer.from(value));
+      }
+      return Buffer.concat(chunks, total);
+    };
+    const bytes = await Promise.race([drain(), deadline]);
     if (timedOut) throw new Error(label + " timed out");
     const headers = new Headers(response.headers);
     headers.delete("content-length");
@@ -4185,6 +4225,17 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
     throw new Error(label + (timedOut ? " timed out" : " failed"), { cause: error });
   } finally {
     cancel(timer);
+    if (reader) {
+      if (!complete) {
+        try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+      }
+      try { reader.releaseLock(); } catch {}
+    } else if (response && !complete) {
+      discardBenchmarkBody(response);
+    } else if (timedOut && request && !response) {
+      // A late response cannot be used as evidence, even if abort was ignored.
+      void request.then(discardBenchmarkBody, () => {});
+    }
   }
 }
 
