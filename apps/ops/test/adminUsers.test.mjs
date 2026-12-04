@@ -518,6 +518,29 @@ test("MIG-0731: privileged user reads reject followed and opaque receipts before
   assert.equal(calls, 0);
 });
 
+test("MIG-0731: privileged read deadline aborts a stalled final JSON body", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let beginBody, signal, calls = 0, reads = 0;
+  const bodyStarted = new Promise(resolve => { beginBody = resolve; });
+  const api = createAdminUsersApi(async (_path, init) => {
+    calls++;
+    signal = init.signal;
+    assert.ok(signal instanceof AbortSignal);
+    return {
+      status: 200, ok: true, type: "basic", redirected: false,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: () => { reads++; beginBody(); return new Promise(() => {}); },
+    };
+  });
+  const pending = api.getUsers({ view: "discord" });
+  await bodyStarted;
+  t.mock.timers.tick(5_000);
+  assert.equal(signal.aborted, true, "receipt deadline aborts the private read body");
+  assert.deepEqual(await pending, { status: "unavailable" });
+  assert.equal(calls, 1);
+  assert.equal(reads, 1);
+});
+
 test("MIG-0731: list receipt uses the sent query even if caller filters mutate during fetch", async () => {
   for (const [payload, expected] of [[fixture, "ok"], [{ ...fixture, q: "other" }, "unavailable"]]) {
     const query = { view: "discord", q: "test", page: "1" };
