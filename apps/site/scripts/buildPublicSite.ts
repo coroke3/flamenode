@@ -52,14 +52,23 @@ export function buildPublicSiteArgs(argv:readonly string[], env:Record<string,st
   return generationIndex<0?[...argv,"--generation",generation!]:[...argv];
 }
 export function safeBuildEnv(original:NodeJS.ProcessEnv,snapshotDir:string,generation:string):NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv={...original,
-    FLAMENODE_SNAPSHOT_DIR:snapshotDir,
-    FLAMENODE_SNAPSHOT_MANIFEST_FILE:path.join(snapshotDir,"manifest.json"),
-    FLAMENODE_SNAPSHOT_GENERATION:generation,
-  };
-  // Do not inherit a previous build's terms artifact. An absent rules snapshot
-  // must use CURRENT's built-in terms, not an unrelated/stale external file.
-  delete env.FLAMENODE_RULES_SNAPSHOT_FILE;
+  const env: NodeJS.ProcessEnv={...original};
+  // Windows resolves environment names case-insensitively. Remove every
+  // spelling of these managed keys before assigning a single canonical key.
+  // In particular, a lower-case inherited rules path must not survive when
+  // the current build has no rules artifact. Apply on every host so injected
+  // env objects have the same deterministic contract as native process.env.
+  const managedKeys = new Set([
+    "FLAMENODE_SNAPSHOT_DIR", "FLAMENODE_SNAPSHOT_MANIFEST_FILE",
+    "FLAMENODE_SNAPSHOT_GENERATION", "FLAMENODE_RULES_SNAPSHOT_FILE",
+  ]);
+  for (const key of Object.keys(env)) {
+    if (managedKeys.has(key.toUpperCase())) delete env[key];
+  }
+  env.FLAMENODE_SNAPSHOT_DIR=snapshotDir;
+  env.FLAMENODE_SNAPSHOT_MANIFEST_FILE=path.join(snapshotDir,"manifest.json");
+  env.FLAMENODE_SNAPSHOT_GENERATION=generation;
+  // An absent current rules artifact must use CURRENT's built-in terms.
   const rules=path.join(snapshotDir,"rules-current.json");
   if(fs.existsSync(rules))env.FLAMENODE_RULES_SNAPSHOT_FILE=rules;
   // The snapshot producer uses credentials, but the Astro build and its budget

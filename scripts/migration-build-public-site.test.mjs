@@ -159,6 +159,61 @@ test("MIG-0509 regression: each build selects its own rules snapshot, never an i
 });
 
 
+test("MIG-0509 regression: managed snapshot environment names are case-insensitive and unique", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "mig0509-env-casing-"));
+  try {
+    const snapshotDir = path.join(base, "new-build");
+    fs.mkdirSync(snapshotDir);
+    const oldRules = path.join(base, "old-rules.json");
+    fs.writeFileSync(oldRules, "{}");
+    const expected = {
+      FLAMENODE_SNAPSHOT_DIR: snapshotDir,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: path.join(snapshotDir, "manifest.json"),
+      FLAMENODE_SNAPSHOT_GENERATION: "new-generation",
+    };
+    const rulesKey = "FLAMENODE_RULES_SNAPSHOT_FILE";
+    const managed = [...Object.keys(expected), rulesKey];
+    const inherited = { PATH: "/fixture/bin", OTHER_SAFE: "keep", FLAMENODE_SNAPSHOT_DIR_EXTRA: "unmanaged" };
+    for (const key of managed) {
+      for (const spelling of [key, key.toLowerCase(), key.slice(0, 4) + key.slice(4).toLowerCase()]) {
+        inherited[spelling] = key === rulesKey ? oldRules : "old-value";
+      }
+    }
+    inherited.cloudflare_api_token = "fixture-secret";
+    const original = { ...inherited };
+    function assertManaged(env, currentRules) {
+      const actual = Object.keys(env).filter(key => managed.includes(key.toUpperCase())).sort();
+      const want = currentRules === undefined ? expected : { ...expected, [rulesKey]: currentRules };
+      assert.deepEqual(actual, Object.keys(want).sort());
+      for (const [key, value] of Object.entries(want)) assert.equal(env[key], value);
+      assert.equal(env[rulesKey], currentRules);
+      assert.equal(env.cloudflare_api_token, undefined);
+      assert.equal(env.PATH, inherited.PATH);
+      assert.equal(env.OTHER_SAFE, inherited.OTHER_SAFE);
+      assert.equal(env.FLAMENODE_SNAPSHOT_DIR_EXTRA, inherited.FLAMENODE_SNAPSHOT_DIR_EXTRA);
+      assert.deepEqual(inherited, original);
+    }
+    assertManaged(safeBuildEnv(inherited, snapshotDir, "new-generation"), undefined);
+    const currentRules = path.join(snapshotDir, "rules-current.json");
+    fs.writeFileSync(currentRules, "{}");
+    assertManaged(safeBuildEnv(inherited, snapshotDir, "new-generation"), currentRules);
+    // A later build without rules must not retain the previous build's path,
+    // regardless of the casing used by the supplied environment.
+    const previous = safeBuildEnv(inherited, snapshotDir, "new-generation");
+    const nextDir = path.join(base, "next-build");
+    fs.mkdirSync(nextDir);
+    const next = safeBuildEnv({ ...previous, [rulesKey.toLowerCase()]: currentRules }, nextDir, "next-generation");
+    assert.equal(next[rulesKey], undefined);
+    assert.equal(next[rulesKey.toLowerCase()], undefined);
+    assert.equal(next.FLAMENODE_SNAPSHOT_DIR, nextDir);
+    assert.equal(next.FLAMENODE_SNAPSHOT_MANIFEST_FILE, path.join(nextDir, "manifest.json"));
+    assert.equal(next.FLAMENODE_SNAPSHOT_GENERATION, "next-generation");
+    assert.equal(previous[rulesKey], currentRules);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test("MIG-0509 regression: Astro and budget children never inherit unrelated credentials", () => {
   const inherited = {
     FLAMENODE_D1_READ_TOKEN: "d1-secret",
