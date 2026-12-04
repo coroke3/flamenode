@@ -58,8 +58,7 @@ export function parseSpreadsheetPaste(
     return { delimiter, mappedColumns: [], rows: [], warnings: ["行がありません"] };
   }
 
-  let dataRows = grid;
-  let columnIndexMap: Array<string | null> = tableColumns.map((c) => c);
+  let columnIndexMap: Array<string | null>;
 
   if (options.hasHeader) {
     const headerCells = grid[0] ?? [];
@@ -80,12 +79,14 @@ export function parseSpreadsheetPaste(
       }
       return column;
     });
-    dataRows = grid.slice(1);
-  } else if (grid[0] && grid[0].length > tableColumns.length) {
-    invalidColumns.push("__extra_columns__");
-    warnings.push(
-      `列数がテーブルより多いです (${grid[0].length} > ${tableColumns.length})`,
-    );
+  } else {
+    columnIndexMap = tableColumns.map((c) => c);
+    if (grid[0] && grid[0].length > tableColumns.length) {
+      invalidColumns.push("__extra_columns__");
+      warnings.push(
+        `列数がテーブルより多いです (${grid[0].length} > ${tableColumns.length})`,
+      );
+    }
   }
 
   const mappedColumns = columnIndexMap.filter((c): c is string => c != null);
@@ -95,7 +96,10 @@ export function parseSpreadsheetPaste(
   // caller-supplied schema names. Ordinary positional columns need one pass.
   const legacyPositionalPass = !options.hasHeader &&
     tableColumns.some(col => !col || col === "__proto__");
-  for (const line of dataRows) {
+  // parseDelimited produces dense rows. Skip the header by index instead
+  // of allocating another array of all data-row references.
+  for (let index = options.hasHeader ? 1 : 0; index < grid.length; index++) {
+    const line = grid[index]!;
     if (line.every((c) => !String(c ?? "").trim())) continue;
     const row: Record<string, string | null> = {};
     if (options.hasHeader || legacyPositionalPass) {

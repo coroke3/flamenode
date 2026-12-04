@@ -1050,6 +1050,28 @@ test("U02 paste mapping retains CURRENT first-match and positional semantics", a
 });
 
 
+test("U02 header row skipping and mapping preserve CURRENT output at the preview boundary", async () => {
+  const { parseSpreadsheetPaste: target } = await import("../src/routes/admin/spreadsheet/paste.ts");
+  const { parseSpreadsheetPaste: current } = await import("../../../src/lib/admin/spreadsheet/paste.ts");
+  for (const delimiter of ["csv", "tsv", "auto"]) {
+    const separator = delimiter === "tsv" ? "\t" : ",";
+    for (const hasHeader of [false, true]) {
+      const header = [" ID ", "id", " unknown ", "notes"].join(separator);
+      const lines = Array.from({ length: 501 }, (_, i) =>
+        i % 19 === 0 ? separator.repeat(3)
+          : [String(i), "second-" + i, "ignored", i % 2 ? "NULL" : '"line\nnext"'].join(separator)
+      );
+      for (const maxRows of [undefined, 0, 1, 499, 500, 501]) {
+        for (const columns of [["id", "ID", "notes"], ["", "id", "id", "notes"]]) {
+          const text = [header, ...lines].join("\r\n");
+          const options = { delimiter, hasHeader, maxRows };
+          assert.deepEqual(target(text, columns, options), current(text, columns, options));
+        }
+      }
+    }
+  }
+});
+
 test("U02 cell NULL recognition preserves CURRENT whitespace and Unicode behavior", async () => {
   const { parseSpreadsheetCellInput: target } = await import("../src/routes/admin/spreadsheet/cellFormat.ts");
   const { parseSpreadsheetCellInput: current } = await import("../../../src/lib/admin/spreadsheet/cellFormat.ts");
