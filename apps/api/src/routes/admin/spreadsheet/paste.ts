@@ -92,6 +92,18 @@ export function parseSpreadsheetPaste(
   const mappedColumns = columnIndexMap.filter((c): c is string => c != null);
   const rows: Record<string, string | null>[] = [];
 
+  // For wide, mostly unmapped headers, build the original ascending index
+  // list once instead of scanning every unknown/blank column on each row.
+  // Keep dense/single-row inputs on the existing path. Duplicate mapped
+  // columns must still be visited in header order (last assignment wins).
+  const sparseHeaderIndices: number[] | null = options.hasHeader && grid.length > 2 &&
+    mappedColumns.length * 2 < columnIndexMap.length ? [] : null;
+  if (sparseHeaderIndices) {
+    for (let i = 0; i < columnIndexMap.length; i++) {
+      if (columnIndexMap[i]) sparseHeaderIndices.push(i);
+    }
+  }
+
   // Preserve the legacy two-pass insertion/prototype behavior for unusual
   // caller-supplied schema names. Ordinary positional columns need one pass.
   const legacyPositionalPass = !options.hasHeader &&
@@ -102,7 +114,11 @@ export function parseSpreadsheetPaste(
     const line = grid[index]!;
     if (line.every((c) => !String(c ?? "").trim())) continue;
     const row: Record<string, string | null> = {};
-    if (options.hasHeader || legacyPositionalPass) {
+    if (sparseHeaderIndices) {
+      for (const i of sparseHeaderIndices) {
+        row[columnIndexMap[i]!] = parseSpreadsheetCellInput(line[i]);
+      }
+    } else if (options.hasHeader || legacyPositionalPass) {
       for (let i = 0; i < columnIndexMap.length; i++) {
         const col = columnIndexMap[i];
         if (!col) continue;

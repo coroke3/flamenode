@@ -4403,3 +4403,38 @@ test("RH-008 import trim reuse preserves original-size and supplied-row preceden
     assert.throws(() => prepare({ ...opts, text: " ".repeat(2_000_001) }), /payload_too_large/);
   }
 });
+
+test("U02 sparse wide header mapping preserves duplicate order, missing cells and CURRENT warnings", async () => {
+  const { parseSpreadsheetPaste: target } = await import("../src/routes/admin/spreadsheet/paste.ts");
+  const { parseSpreadsheetPaste: current } = await import("../../../src/lib/admin/spreadsheet/paste.ts");
+  for (const delimiter of ["csv", "tsv", "auto"]) {
+    const sep = delimiter === "tsv" ? "\t" : ",";
+    for (const width of [8, 32, 129]) {
+      for (const headers of [[" ID ", "id", "Notes"], ["", "id", "id"], ["__proto__", "constructor", "ID"], ["unknown", "", "else"]]) {
+        const columns = Object.freeze(["id", "ID", "notes", "__proto__", "constructor"]);
+        const head = Array.from({ length: width }, (_, i) => {
+          if (i === 0 || i === Math.floor(width / 2) || i === width - 1) return headers[i === 0 ? 0 : i === width - 1 ? 2 : 1];
+          return i % 3 ? "unknown_" + i : "";
+        });
+        const rows = Array.from({ length: 19 }, (_, i) => {
+          if (i % 7 === 0) return Array(width).fill(" ").join(sep);
+          const cells = Array.from({ length: i % 3 === 0 ? 1 : i % 3 === 1 ? Math.floor(width / 2) + 1 : width }, (_, j) =>
+            j % 5 === 0 ? "NULL" : j % 5 === 1 ? '"日😀\nnext"' : "r" + i + "c" + j);
+          return cells.join(sep);
+        });
+        for (const maxRows of [undefined, 0, 1, 2, 5, 20]) {
+          const text = [head.join(sep), ...rows].join("\r\n");
+          const options = { hasHeader: true, delimiter, maxRows };
+          const actual = target(text, columns, options);
+          const expected = current(text, columns, options);
+          assert.deepEqual(actual, expected);
+          assert.equal(actual.rows.length, expected.rows.length);
+          for (let i = 0; i < actual.rows.length; i++) {
+            assert.deepEqual(Object.keys(actual.rows[i]), Object.keys(expected.rows[i]));
+            assert.strictEqual(Object.getPrototypeOf(actual.rows[i]), Object.getPrototypeOf(expected.rows[i]));
+          }
+        }
+      }
+    }
+  }
+});
