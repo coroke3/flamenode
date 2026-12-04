@@ -153,6 +153,17 @@ async function post(
       (target.operation === "extend" ? result.slotId === target.slotId : result.slotId !== target.slotId)) {
     throw new TypeError("Invalid slot reservation response: slot identity mismatch");
   }
+  // Successful extension adds one slot to an existing reservation;
+  // merge combines both nonempty neighbor groups and the gap.
+  // Enforce the lower bound on each present count without requiring
+  // provisional omitted fields before U04 canonical schema adoption.
+  if (result.ok) {
+    const minimum = target.operation === "extend" ? 2 : target.operation === "merge" ? 3 : 1;
+    if ((result.slotCount !== undefined && result.slotCount < minimum) ||
+        (result.groupSize !== undefined && result.groupSize < minimum)) {
+      throw new TypeError("Invalid slot reservation response: impossible operation group size");
+    }
+  }
   return { status: response.status, result };
 }
 

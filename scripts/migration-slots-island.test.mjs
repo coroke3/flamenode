@@ -165,6 +165,8 @@ test("U02 malformed JSON, missing boolean ok and inconsistent HTTP status fail c
   await assert.rejects(extendSlot("e", "s", { direction: "forward" }, throwingFetcher), SyntaxError);
 });
 
+// Match the canonical producer's successful extension and merge counts.
+const minimumSuccessSize = id => id === "SA-067" ? 2 : id === "SA-068" ? 3 : 1;
 const slotMutationCalls = [
   ["SA-065", fetcher => reserveSlot("e", "s", { display_name: "制作者", consecutive_count: 2 }, fetcher)],
   ["SA-066", fetcher => releaseSlot("e", "s", fetcher)],
@@ -184,7 +186,9 @@ test("U03d SA-065..068 preserve complete success and guard/race DTOs through rea
   for (const [id, mutate] of slotMutationCalls) {
     for (const [status, payload] of cases) {
       let requests = 0;
-      const receipt = status === 200 && id === "SA-067" ? { ...payload, slotId: "neighbor" } : payload;
+      const size = status === 200 ? Math.max(payload.slotCount, minimumSuccessSize(id)) : null;
+      const receipt = status === 200 ? { ...payload, slotId: id === "SA-067" ? "neighbor" : payload.slotId,
+        slotCount: size, groupSize: size } : payload;
       const result = await mutate(async () => {
         requests++;
         return Response.json(receipt, { status });
@@ -255,7 +259,9 @@ test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a r
     for (const [status, payload] of [[200, payloads[0]], [401, { ok: false, reason: "unauthenticated" }],
       [403, payloads[1]], [409, { ok: false, message: "競合" }],
       [503, { ok: false, reason: "db_unavailable" }]]) {
-      const receipt = status === 200 && id === "SA-067" ? { ...payload, slotId: "neighbor" } : payload;
+      const size = status === 200 ? Math.max(payload.slotCount, minimumSuccessSize(id)) : null;
+      const receipt = status === 200 ? { ...payload, slotId: id === "SA-067" ? "neighbor" : payload.slotId,
+        slotCount: size, groupSize: size } : payload;
       assert.deepEqual(await mutate(async () => Response.json(receipt, { status })), { status, result: receipt });
     }
   }
@@ -263,7 +269,8 @@ test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a r
 
 test("MIG-0514: only complete JSON HTTP 200 receipts can acknowledge reservation mutations", async () => {
   for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
-    const body = { ok: true, slotId: id === "SA-067" ? "neighbor" : "s", slotCount: 1, groupSize: 1 };
+    const size = minimumSuccessSize(id);
+    const body = { ok: true, slotId: id === "SA-067" ? "neighbor" : "s", slotCount: size, groupSize: size };
     for (const headers of [
       {},
       { "content-type": "text/html" },
@@ -320,9 +327,10 @@ test("MIG-0514: integrated typed preflight and receipt admission retain one-shot
     }, fetcher), "s"],
   ];
   for (const [name, call, slotId] of ops) {
+    const size = name === "extend" ? 2 : name === "merge" ? 3 : 1;
     for (const invalid of [false, true]) {
       for (const [status, mime, range, payload, accepted] of [
-        [200, "application/json", null, { ok: true, slotId, groupSize: 1, slotCount: 1 }, true],
+        [200, "application/json", null, { ok: true, slotId, groupSize: size, slotCount: size }, true],
         [200, "application/json; charset=UTF-8", null, { ok: true, slotId }, true],
         [200, "text/html", null, { ok: true, slotId }, false],
         [200, "application/json", "bytes 0-9/10", { ok: true, slotId }, false],
@@ -411,8 +419,10 @@ test("U03y provisional optional fields and unknown additive fields retain CURREN
   for (const [id, mutate] of slotMutationCalls) {
     for (const [status, body] of cases) {
       let requests = 0;
-      const receipt = status === 200 && id === "SA-067" && body.slotId !== undefined
-        ? { ...body, slotId: "neighbor" } : body;
+      const receipt = status === 200 && body.slotId !== undefined
+        ? { ...body, slotId: id === "SA-067" ? "neighbor" : body.slotId,
+          slotCount: Math.max(body.slotCount, minimumSuccessSize(id)),
+          groupSize: Math.max(body.groupSize, minimumSuccessSize(id)) } : body;
       const actual = await mutate(async () => {
         requests++;
         return Response.json(receipt, { status });
@@ -429,7 +439,7 @@ test("MIG-0514 U03al: real mutation ports reject mismatched slot and group recei
     const wrong = id === "SA-067" ? "s" : "foreign-slot";
     const valid = [
       {ok:true}, {ok:true,slotId:confirmed},
-      {ok:true,slotCount:2}, {ok:true,groupSize:3},
+      {ok:true,slotCount:Math.max(2,minimumSuccessSize(id))}, {ok:true,groupSize:3},
       {ok:true,slotId:confirmed,slotCount:3,groupSize:3,pendingPublicReflection:true},
       // A reserve idempotent success or release can report an existing group.
       {ok:true,slotId:confirmed,slotCount:1200,groupSize:1200},
@@ -475,6 +485,37 @@ test("MIG-0514 U03al: real mutation ports reject mismatched slot and group recei
     return Response.json({ok:true,slotId:"gap /日本",slotCount:3,groupSize:3});
   });
   assert.equal(result.result.slotId,"gap /日本");
+});
+
+test("MIG-0514: operation-specific minimum group sizes reject impossible acknowledgements without replay", async () => {
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const minimum = minimumSuccessSize(id);
+    const slotId = id === "SA-067" ? "new-neighbor" : "s";
+    for (const count of [1, 2, 3, 20, 1200]) {
+      for (const fields of [{ slotCount: count }, { groupSize: count }, { slotCount: count, groupSize: count }]) {
+        const payload = { ok: true, slotId, ...fields, pendingPublicReflection: true };
+        let calls = 0, reads = 0;
+        const outcome = await runSlotMutation(settlementPresentations[index], () => mutate(async (_path, init) => {
+          calls++;
+          assert.equal(init.method, "POST");
+          assert.equal(init.redirect, "error");
+          return { status: 200, ok: true, redirected: false, headers: new Headers({ "content-type": "application/json" }),
+            json: async () => { reads++; return payload; } };
+        }), () => assert.fail("successful or ambiguous mutation must not navigate"));
+        assert.equal(outcome.kind, count < minimum ? "communication-error" : "success", id);
+        assert.equal(outcome.refresh, true);
+        assert.equal(calls, 1);
+        assert.equal(reads, 1);
+        if (count >= minimum) assert.equal(outcome.slotId, slotId);
+      }
+    }
+    for (const payload of [{ ok: true }, { ok: true, slotId }]) {
+      assert.deepEqual(await mutate(async () => Response.json(payload)), { status: 200, result: payload },
+        "retain provisional omitted-field behavior until U04");
+    }
+    const denial = { ok: false, message: "競合", reason: "conflict" };
+    assert.deepEqual(await mutate(async () => Response.json(denial, { status: 409 })), { status: 409, result: denial });
+  }
 });
 
 // A real loopback server is necessary: a fake fetch sees only one invocation
@@ -574,7 +615,8 @@ const settlementPath = "/event/e/slots?part=2";
 test("U03g SA-065..068 successful settlement requests one read refresh and preserves receipt", async () => {
   for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
     for (const flag of [undefined, false, true]) {
-      const payload = { ok: true, slotId: id === "SA-067" ? "confirmed-neighbor" : "s", slotCount: 2, groupSize: 2,
+      const size = Math.max(2, minimumSuccessSize(id));
+      const payload = { ok: true, slotId: id === "SA-067" ? "confirmed-neighbor" : "s", slotCount: size, groupSize: size,
         ...(flag === undefined ? {} : { pendingPublicReflection: flag }) };
       let requests = 0;
       const result = await runSlotMutation(settlementPresentations[index],
