@@ -949,6 +949,56 @@ test("T77: gateway Worker-first and static-only SPA fallback settings are pinned
   }
 });
 
+
+test("T77b: invalid comment code units and malformed UTF-8 cannot pass the source inventory",()=>{
+  const allSources={"wrangler.toml":web,[sitePath]:site,[apiPath]:api,[appPath]:app,[opsPath]:ops,
+    [fastPath]:fast,[contentPath]:content,[syncPath]:sync};
+  const secret="never-print-comment-fixture";
+  for(const [path,source] of Object.entries(allSources)) {
+    const baseline=extractConfigRows(source,path);
+    for(const cp of [...Array.from({length:9},(_,i)=>i),
+      ...Array.from({length:22},(_,i)=>i+10).filter(n=>n!==10),127]) {
+      for(const changed of [
+        source+"\n# "+secret+String.fromCharCode(cp)+"x\n",
+        "# "+secret+String.fromCharCode(cp)+"x\n"+source
+      ]) {
+        assert.throws(()=>extractConfigRows(changed,path),
+          error=>error.message.includes("invalid TOML comment character")&&!error.message.includes(secret));
+      }
+    }
+    for(const surrogate of ["\ud800","\udfff"]) {
+      for(const suffix of ["\n# "+surrogate+"\n","\n# x"+surrogate+"x\n"]) {
+        assert.throws(()=>extractConfigRows(source+suffix,path),/invalid TOML Unicode source/);
+      }
+    }
+    assert.deepEqual(extractConfigRows(source+"\n# valid\t日本語😀\ufffd\n",path),baseline);
+    assert.deepEqual(extractConfigRows(source.replaceAll("\n","\r\n"),path),baseline);
+  }
+  const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-utf8-"));
+  try {
+    // Supply other sources unchanged; read just one actual file through
+    // the production loader. No temporary config is a deployable Worker.
+    for(const [file,source] of Object.entries(allSources)) {
+      const target=resolve(temp,file);
+      mkdirSync(dirname(target),{recursive:true});
+      const remaining={...allSources};
+      delete remaining[file];
+      for(const tail of [
+        [0x80],[0xc0,0xaf],[0xed,0xa0,0x80],[0xf4,0x90,0x80,0x80],[0xe3,0x81]
+      ]) {
+        writeFileSync(target,Buffer.concat([Buffer.from(source+"\n# "+secret),Buffer.from(tail)]));
+        assert.throws(()=>checkResidualInventory({root:temp,markdown:docs,sources:remaining}),
+          error=>error.message.includes(file+": invalid TOML UTF-8")&&!error.message.includes(secret));
+      }
+      writeFileSync(target,source+"\n# valid\t日本語😀\ufffd\n");
+      const result=checkResidualInventory({root:temp,markdown:docs,sources:remaining});
+      assert.deepEqual(result.missing,[]);
+      assert.deepEqual(result.stale,[]);
+      assert.equal(result.declaredCount,51);
+    }
+  } finally {rmSync(temp,{recursive:true,force:true});}
+});
+
 test("T78: app template Worker exposure, migration paths and static-only shape fail closed",()=>{
   const exposed=site.replace("workers_dev = false","workers_dev = true");
   assert.throws(()=>extractConfigRows(exposed,sitePath),

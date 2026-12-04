@@ -251,7 +251,13 @@ function removeComment(line) {
     if(quote) {if(c===quote) quote="";continue;}
     if(/\s/u.test(c) && c!==" " && c!=="\t") throw Error("invalid TOML whitespace (value redacted)");
     if(c==='"'||c==="'") quote=c;
-    else if(c==="#") return line.slice(0,i).trim();
+    else if(c==="#") {
+      // Comments are ignored semantically, but still belong to TOML syntax.
+      // A malformed comment must not make an invalid file inventory-clean.
+      if(/[\u0000-\u0008\u000a-\u001f\u007f]/.test(line.slice(i+1)))
+        throw Error("invalid TOML comment character (value redacted)");
+      return line.slice(0,i).trim();
+    }
   }
   if(quote) throw Error("unclosed TOML string");
   return line.trim();
@@ -320,6 +326,10 @@ function required(fields,key,where) {
 }
 export function extractConfigRows(source,config) {
   if(!CONFIGS.includes(config)) throw Error("unsupported config: "+config);
+  // Injected sources must satisfy the same Unicode scalar boundary as
+  // files decoded from strict UTF-8. Valid supplementary characters remain.
+  if(typeof source!=="string" || /[\uD800-\uDFFF]/u.test(source))
+    throw Error(config+": invalid TOML Unicode source (value redacted)");
   // TOML bare keys may equal Object.prototype names. Store fields in
   // dictionaries without inherited setters so duplicate and Env collision
   // checks also see __proto__ as an ordinary own property.
@@ -639,12 +649,20 @@ export function readInventoryRows(markdown) {
     throw Error("inventory row after count marker");
   return rows;
 }
+function readConfigSource(base,file) {
+  const bytes=readFileSync(resolve(base,file));
+  // Buffer's utf8 decoding silently replaces malformed bytes. In a
+  // comment or an inert var this could leave every inventory row intact.
+  // Preserve BOM handling for the existing TOML grammar checks.
+  try {return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
+  catch {throw Error(file+": invalid TOML UTF-8 (value redacted)");}
+}
 export function checkResidualInventory({root,markdown,sources}={}) {
   const base=resolve(root??dirname(dirname(fileURLToPath(import.meta.url))));
   const untracked=findUntrackedWorkerConfigs(base);
   if(untracked.length) throw Error("unreviewed Worker Wrangler configs: "+untracked.join(", "));
   const docs=readInventoryRows(markdown??readFileSync(resolve(base,"docs/migration/RESIDUAL_INVENTORY.md"),"utf8"));
-  const code=CONFIGS.flatMap(file=>extractConfigRows(sources?.[file]??readFileSync(resolve(base,file),"utf8"),file));
+  const code=CONFIGS.flatMap(file=>extractConfigRows(sources?.[file]??readConfigSource(base,file),file));
   // MIG-0908 / PHASE_8_9_SPEC: enforce the project's Free Tier
   // design ceiling even when a changed inventory matches the source.
   // Count expressions, not firings or distinct expression strings:
