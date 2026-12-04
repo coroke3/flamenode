@@ -232,6 +232,30 @@ test("MIG-0411: Cron passes its lease signal into the page render recovery stage
   assert.match(call,/runPageRenderRecoveryStage\(budgetEnv, signal\)/);
 });
 
+test("MIG-0411: Cron refuses lossy UTF-16 identities before any Queue send", async () => {
+  const bad = ["\uD800", "\uDFFF", "a\uD800b", "a\uDC00b", "\uD800\uD800",
+    "\uDC00\uD800", "\uD83D\uDE00\uD800"];
+  const good = {entity:"event",entity_id:"valid"};
+  for (const entity of ["video","event","user"]) {
+    for (const entity_id of bad) {
+      let reads=0,sends=0;
+      const db={prepare(){reads++;return{bind(limit){
+        assert.equal(limit,5);
+        return{all:async()=>({success:true,results:[good,{entity,entity_id}]})};
+      }}}};
+      await assert.rejects(recoverPendingPageRenders(db,{async send(){sends++;}}),/invalid D1 result/);
+      assert.deepEqual([reads,sends],[1,0]);
+    }
+  }
+  const rows=[{entity:"event",entity_id:"a\uD83D\uDE00b"},
+    {entity:"video",entity_id:"\uD800\uDC00"},{entity:"user",entity_id:"\uDBFF\uDFFF"}];
+  const sent=[];
+  assert.equal(await recoverPendingPageRenders({prepare(){return{bind(){return{
+    all:async()=>({success:true,results:rows})
+  }}}}},{async send(m){sent.push(m);}}),rows.length);
+  assert.deepEqual(sent,rows.map(({entity,entity_id})=>({type:"render-page",kind:entity,id:entity_id})));
+});
+
 test("MIG-0411: Cron rejects URL structural delimiters before the first recovered send", async () => {
   const good={entity:"video",entity_id:"valid"};
   const invalid=[".","a?b","a#b","?","#","?x=1","#fragment","name?","name#"];

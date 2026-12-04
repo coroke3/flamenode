@@ -756,7 +756,8 @@ test("MIG-0411: URL structural delimiters never become page tracker or Queue rou
   const calls=[];
   const statement={bind(...args){calls.push(args);return this;}};
   const db={prepare(){calls.push("prepare");return statement;}};
-  const invalid=[".","a?b","a#b","?","#","?x=1","#fragment","name?","name#"];
+  const invalid=[".","a?b","a#b","?","#","?x=1","#fragment","name?","name#",
+    "\uD800","\uDFFF","a\uD800b","a\uDC00b","\uD800\uD800","\uDC00\uD800","\uD83D\uDE00\uD800"];
   for(const kind of ["video","user","event"]){
     for(const id of invalid){
       assert.equal(canonicalRouteKey(kind,id),null);
@@ -768,7 +769,7 @@ test("MIG-0411: URL structural delimiters never become page tracker or Queue rou
     }
     // Interior dots, ordinary punctuation previously allowed by the cleanup
     // contract, and legacy mixed-case/Unicode identities remain compatible.
-    for(const id of ["a.b","a:b","Mixed_Case","é","_a","-a"]){
+    for(const id of ["a.b","a:b","Mixed_Case","é","_a","-a","\uD83D\uDE00","a\uD83D\uDE00b"]){
       calls.length=0;
       const key=canonicalRouteKey(kind,id);
       assert.equal(key,kind==="video"?id:kind+"/"+(kind==="user"?id.toLowerCase():id));
@@ -778,7 +779,7 @@ test("MIG-0411: URL structural delimiters never become page tracker or Queue rou
     }
     calls.length=0;
   }
-  for(const id of ["@.","@@."," @. ","@a?b","@a#b"]){
+  for(const id of ["@.","@@."," @. ","@a?b","@a#b","@\uD800"," @a\uDC00 "]){
     assert.equal(canonicalRouteKey("user",id),null);
     assert.equal(parsePageRenderMessage(doorbell("user",id)),null);
     assert.throws(()=>requestPageRenderStatement(db,"user",id,1000),/invalid tracker request/);

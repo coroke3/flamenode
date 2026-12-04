@@ -13,7 +13,11 @@ export function isPageRenderEntityId(id: unknown): id is string {
   return typeof id === "string" && id.length > 0 && id.length <= 128 &&
     // A literal dot segment is normalized away by URL parsing; query and
     // fragment delimiters cannot be route IDs in the build manifest.
-    id !== "." && !id.includes("..") && !/[/\\%?#\x00-\x20\x7f]/.test(id);
+    id !== "." && !id.includes("..") && !/[/\\%?#\x00-\x20\x7f]/.test(id) &&
+    // In Unicode mode this range matches lone UTF-16 surrogates only,
+    // not valid supplementary code points. UTF-8/URL conversion must
+    // never silently replace an invalid tracker identity with U+FFFD.
+    !/[\uD800-\uDFFF]/u.test(id);
 }
 
 
