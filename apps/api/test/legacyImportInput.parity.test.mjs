@@ -83,6 +83,32 @@ test("RH-002 U02 input boundary: decisions preserve CURRENT strict allowlist/err
   }
   f.set("video_custom_field_decisions", "あ".repeat(5462));
   assert.throws(() => parseLegacyImportVideoFieldDecisions(f), /大きすぎます/, "UTF-8 byte ceiling comes before JSON parsing");
+  // Build valid JSON at each byte boundary, not merely invalid text above it.
+  const cap = 16 * 1024;
+  const encoder = new TextEncoder();
+  for (const symbol of ["a", "é", "あ", "😀", "\\", "\"","\n","\u0000","\ud800"]) {
+    const base = { source_key: "", action: "ignore" };
+    const overhead = encoder.encode(JSON.stringify([base])).byteLength;
+    const cost = encoder.encode(JSON.stringify(symbol).slice(1, -1)).byteLength;
+    for (const target of [cap - 1, cap, cap + 1]) {
+      const n = Math.floor((target - overhead) / cost);
+      const source_key = symbol.repeat(n) + "a".repeat(target - overhead - n * cost);
+      const raw = JSON.stringify([{ ...base, source_key }]);
+      assert.equal(encoder.encode(raw).byteLength, target);
+      f.set("video_custom_field_decisions", raw);
+      if (target > cap) {
+        assert.throws(() => parseLegacyImportVideoFieldDecisions(f), /大きすぎます/);
+      } else {
+        assert.deepEqual(parseLegacyImportVideoFieldDecisions(f), [{ ...base, source_key }]);
+      }
+    }
+  }
+  for (const bytes of [cap - 1, cap, cap + 1]) {
+    f.set("video_custom_field_decisions", "x".repeat(bytes));
+    assert.throws(() => parseLegacyImportVideoFieldDecisions(f),
+      bytes > cap ? /大きすぎます/ : /JSONとして読み取れません/);
+  }
+
 });
 
 test("RH-002 U02 input boundary: CURRENT origin and guard precede multipart parsing (not mounted)", async () => {

@@ -70,7 +70,11 @@ export function validateLegacyImportSelectedRows(rowCount: number): LegacyImport
 export function parseLegacyImportVideoFieldDecisions(formData: FormData): LegacyVideoFieldDecision[] {
   const raw = legacyImportStringField(formData, "video_custom_field_decisions");
   if (!raw) return [];
-  if (new TextEncoder().encode(raw).byteLength > LEGACY_IMPORT_MAX_FIELD_DECISIONS_BYTES) {
+  // UTF-8 is bounded by one to three bytes per UTF-16 code unit.
+  // Avoid allocating a byte array when these bounds already decide the limit.
+  if (raw.length > LEGACY_IMPORT_MAX_FIELD_DECISIONS_BYTES ||
+      (raw.length * 3 > LEGACY_IMPORT_MAX_FIELD_DECISIONS_BYTES &&
+        new TextEncoder().encode(raw).byteLength > LEGACY_IMPORT_MAX_FIELD_DECISIONS_BYTES)) {
     throw new Error("動画の未対応項目の指定が大きすぎます。");
   }
 
