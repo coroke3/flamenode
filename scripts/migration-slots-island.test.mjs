@@ -3776,3 +3776,74 @@ test("MIG-0514 U03k failed public readback blocks new writes until explicit reco
     dom.window.close();
   }
 });
+
+test("MIG-0514: stalled mutation bodies reconcile both reads without acknowledging, navigating or replaying", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expected = {kind:"communication-error",
+    message:"通信エラーが発生しました。状態を再取得してもう一度お試しください。",refresh:true};
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const presentation = settlementPresentations[index];
+    for (const status of [200,401,403,409,503]) {
+      for (const late of ["resolve","reject"]) {
+        let release, reject, enter, calls=0, reads=0, paths=0;
+        const entered = new Promise(resolve => { enter=resolve; });
+        const body = new Promise((resolve, failure) => { release=resolve; reject=failure; });
+        const payload = status===200 ? {ok:true,slotId:id==="SA-067"?"neighbor":"s",
+          slotCount:minimumSuccessSize(id),groupSize:minimumSuccessSize(id),pendingPublicReflection:true}
+          : {ok:false,reason:status===401?"unauthenticated":status===403?"tos_required":
+            status===503?"cost_guard_blocked":"conflict",message:"guard"};
+        const pending = runSlotMutation(presentation, () => mutate(async (_url, init) => {
+          calls++;
+          assert.equal(init.method,"POST");
+          return {status,ok:status===200,type:"basic",redirected:false,
+            headers:new Headers({"content-type":"application/json"}),
+            json:()=>{reads++;enter();return body;}};
+        }),()=>{paths++;return settlementPath;});
+        await entered;
+        t.mock.timers.tick(5_000);
+        assert.deepEqual(await pending,expected,id+" "+status+" "+late);
+        if(late==="resolve")release(payload);
+        else reject(new Error("late PRIVATE_PROVIDER"));
+        await Promise.resolve();
+        assert.deepEqual(await pending,expected);
+        assert.equal(calls,1,"no POST replay");
+        assert.equal(reads,1);
+        assert.equal(paths,0,"no navigation on unverified body");
+      }
+    }
+  }
+});
+
+test("MIG-0514: timely mutation receipts preserve canonical success, guards and conflicts", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [index,[id,mutate]] of slotMutationCalls.entries()) {
+    const presentation=settlementPresentations[index];
+    for (const status of [200,401,403,409,503]) {
+      let release,enter,calls=0,paths=0;
+      const entered=new Promise(resolve=>{enter=resolve;});
+      const body=new Promise(resolve=>{release=resolve;});
+      const payload=status===200?{ok:true,slotId:id==="SA-067"?"neighbor":"s",
+        slotCount:minimumSuccessSize(id),groupSize:minimumSuccessSize(id),pendingPublicReflection:true}
+        :{ok:false,reason:status===401?"unauthenticated":status===403?"tos_required":
+          status===503?"cost_guard_blocked":"conflict",message:"guard"};
+      const pending=runSlotMutation(presentation,()=>mutate(async()=>{
+        calls++;
+        return {status,ok:status===200,type:"basic",redirected:false,
+          headers:new Headers({"content-type":"application/json"}),
+          json:()=>{enter();return body;}};
+      }),()=>{paths++;return settlementPath;});
+      await entered;
+      t.mock.timers.tick(4_999);
+      release(payload);
+      const result=await pending;
+      const expected=status===200?{...describeSlotMutationResult(presentation,payload),slotId:payload.slotId,refresh:true}
+        :status===401||status===403?{kind:"redirect",
+          path:(status===401?"/entry":"/onboarding")+"?next="+encodeURIComponent(settlementPath),refresh:false}
+        :{...describeSlotMutationResult(presentation,payload),refresh:status===409};
+      assert.deepEqual(result,expected);
+      assert.equal(paths,status===200?0:1);
+      t.mock.timers.tick(1);
+      assert.equal(calls,1);
+    }
+  }
+});

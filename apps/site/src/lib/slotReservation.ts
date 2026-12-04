@@ -96,6 +96,25 @@ type SlotReceiptTarget = {
   slotId: string;
 };
 
+// A final status alone is not a typed reservation acknowledgement. Bound
+// receipt decoding after headers; expiry is an unknown mutation outcome,
+// not a rollback, guard redirect or permission to replay the POST.
+const SLOT_MUTATION_RECEIPT_TIMEOUT_MS = 5_000;
+async function readMutationReceipt(response: Response): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => response.json()),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new TypeError("Slot reservation receipt timed out")),
+          SLOT_MUTATION_RECEIPT_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function post(
   path: string,
   body: Record<string, unknown> | undefined,
@@ -137,7 +156,7 @@ async function post(
       throw new TypeError("Invalid slot reservation response: incomplete JSON receipt");
     }
   }
-  const result = parseResult(await response.json());
+  const result = parseResult(await readMutationReceipt(response));
   // The staged MIG-0657 Hono producer returns 200 only for a successful
   // mutation; every typed denial uses a non-200 status. A contradictory
   // envelope in either direction cannot settle the mutation or redirect.
