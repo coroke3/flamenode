@@ -153,3 +153,43 @@ test("MIG-0650 U03d-2e: shared core is the single source and Next caller control
   assert.doesNotMatch(source, /const permissionCarryByXId = new Map/);
   assert.doesNotMatch(source, /const hiddenCarryRows = carryRows\.filter/);
 });
+
+test("MIG-0650 U03d-2e: canonical carry memoization is local to each completed snapshot", () => {
+  const rows = Object.freeze([
+    row("a", { x_user_id: "alias", is_public_member: 0, can_edit: 1 }),
+    row("日", { x_user_id: "alias", is_public_member: 1, can_edit: 1 }),
+    row("😀", { x_user_id: "alpha", is_public_member: 0 }),
+    row("z", { x_user_id: "beta", is_public_member: 0, can_edit: 1 }),
+    row("blank", { x_user_id: "", is_public_member: 0 }),
+    row("null", { x_user_id: null, is_public_member: 0 }),
+  ].map(Object.freeze));
+  for (const order of [rows, Object.freeze([...rows].reverse())]) {
+    for (const submitted of [[], ["alpha"], ["beta"], ["alpha", "beta"]]) {
+      const ids = new Set(submitted);
+      const saved = [];
+      for (const target of ["alpha", "", "beta", "alpha"]) {
+        // Each invocation receives its own completed, pure resolver snapshot.
+        const resolver = raw => raw === "alias" ? target : raw ?? "";
+        const expected = currentSelection(order, ids, resolver);
+        const actual = selectVideoMemberPermissionCarry(order, ids, resolver);
+        assert.deepEqual(actual.hiddenCarryRows.map(entry => entry.id), expected.hiddenIds);
+        assert.deepEqual([...actual.permissionCarryByXId].map(([key, entry]) => [key, entry.id]),
+          expected.preferredIds);
+        for (const previous of saved) {
+          assert.notStrictEqual(actual.hiddenCarryRows, previous.hiddenCarryRows);
+          assert.notStrictEqual(actual.permissionCarryByXId, previous.permissionCarryByXId);
+        }
+        assert.ok(actual.hiddenCarryRows.every(entry => order.includes(entry)));
+        assert.ok([...actual.permissionCarryByXId.values()].every(entry => order.includes(entry)));
+        saved.push(actual);
+      }
+      // Later invocations must neither reuse nor mutate earlier result containers.
+      for (const [index, target] of ["alpha", "", "beta", "alpha"].entries()) {
+        const expected = currentSelection(order, ids, raw => raw === "alias" ? target : raw ?? "");
+        assert.deepEqual(saved[index].hiddenCarryRows.map(entry => entry.id), expected.hiddenIds);
+        assert.deepEqual([...saved[index].permissionCarryByXId].map(([key, entry]) => [key, entry.id]),
+          expected.preferredIds);
+      }
+    }
+  }
+});
