@@ -320,6 +320,61 @@ function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse 
   }
 }
 
+// Staged, not routed: retain both independent CURRENT LIMITs and order.
+// The aggregate first checks raw bytes and scalar storage before estimating
+// the selected JSON projections. Oversized/unsupported receipts carry only
+// an invalid-count header, never a silently shortened list. One extra comma
+// per list is a conservative reservation. Valid UTF-8/safe integer SQLite
+// fixtures only: native D1 decoding, wire overhead, SQL CPU and the legacy
+// oversized-result disposition require Lead acceptance before adoption.
+export const STAGED_API_ENDPOINTS_BOUNDED_SQL = `WITH enabled AS MATERIALIZED (
+  SELECT id, public_api_enabled, updated_at, created_at, title, visibility_status
+  FROM events WHERE public_api_enabled = 1
+  ORDER BY updated_at DESC, created_at DESC LIMIT ?
+), options AS MATERIALIZED (
+  SELECT id, title, public_api_enabled, created_at FROM events
+  WHERE visibility_status = 'public' ORDER BY created_at DESC LIMIT ?
+), selected AS MATERIALIZED (
+SELECT -1 AS kind, NULL AS id, NULL AS title, NULL AS public_api_enabled,
+  NULL AS updated_at, NULL AS created_at, NULL AS visibility_status,
+  (SELECT count(*) FROM enabled) AS enabled_count, (SELECT count(*) FROM options) AS option_count
+UNION ALL
+SELECT 0 AS kind, id, title, public_api_enabled, updated_at, created_at, visibility_status, NULL, NULL FROM enabled
+UNION ALL
+SELECT 1 AS kind, id, title, public_api_enabled, NULL, created_at, NULL, NULL, NULL FROM options
+), raw_budget AS MATERIALIZED (
+  SELECT COALESCE(SUM(COALESCE(length(CAST(id AS BLOB)), 0) +
+    COALESCE(length(CAST(title AS BLOB)), 0) +
+    COALESCE(length(CAST(visibility_status AS BLOB)), 0)), 0) AS raw_bytes,
+    SUM(CASE WHEN kind = -1 THEN 0 WHEN
+      typeof(id) = 'text' AND typeof(title) = 'text' AND
+      (visibility_status IS NULL OR typeof(visibility_status) = 'text') AND
+      instr(CAST(id AS BLOB), x'00') = 0 AND instr(CAST(title AS BLOB), x'00') = 0 AND
+      COALESCE(instr(CAST(visibility_status AS BLOB), x'00'), 0) = 0 AND
+      typeof(created_at) = 'integer' AND created_at BETWEEN -9007199254740991 AND 9007199254740991 AND
+      (updated_at IS NULL OR (typeof(updated_at) = 'integer' AND updated_at BETWEEN -9007199254740991 AND 9007199254740991)) AND
+      (public_api_enabled IS NULL OR (typeof(public_api_enabled) = 'integer' AND public_api_enabled BETWEEN -9007199254740991 AND 9007199254740991))
+      THEN 0 ELSE 1 END) AS bad
+  FROM selected
+), admitted AS MATERIALIZED (
+  SELECT CASE WHEN raw_bytes > 49152 OR bad <> 0 THEN 0 ELSE (
+    SELECT CASE WHEN 2 + SUM(1 + length(CAST(json_object(
+      'kind', kind, 'id', id, 'title', title, 'public_api_enabled', public_api_enabled,
+      'updated_at', updated_at, 'created_at', created_at, 'visibility_status', visibility_status,
+      'enabled_count', enabled_count, 'option_count', option_count) AS BLOB))) <= 49152
+      AND 29 + SUM(CASE kind WHEN 0 THEN 1 + length(CAST(json_object(
+        'id', id, 'event_id', id, 'public_api_enabled', public_api_enabled,
+        'updated_at', updated_at, 'created_at', created_at, 'event_title', title,
+        'event_visibility_status', visibility_status) AS BLOB)) WHEN 1 THEN 1 + length(CAST(json_object(
+        'id', id, 'title', title, 'enabled', public_api_enabled) AS BLOB)) ELSE 0 END) <= 65536
+      THEN 1 ELSE 0 END FROM selected
+  ) END AS ok FROM raw_budget
+)
+SELECT kind, id, title, public_api_enabled, updated_at, created_at, visibility_status,
+  CASE WHEN kind = -1 AND ok = 0 THEN -1 ELSE enabled_count END AS enabled_count, option_count
+FROM selected CROSS JOIN admitted WHERE kind = -1 OR ok = 1
+ORDER BY kind, updated_at DESC, created_at DESC`;
+
 adminSettingsRoutes.get("/api-endpoints", async (c) => {
   // Keep both CURRENT predicates, sort keys and limits independent, but read
   // both lists in one statement snapshot. No JSON aggregation of titles.

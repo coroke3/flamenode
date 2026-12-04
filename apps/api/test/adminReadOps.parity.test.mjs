@@ -3653,6 +3653,75 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0626 U06 staged API endpoint lists bound both selected projections before transfer", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { STAGED_API_ENDPOINTS_BOUNDED_SQL } = await import("../src/routes/adminRead/settings.ts");
+    const fixture = new DatabaseSync(":memory:");
+    try {
+      fixture.exec("CREATE TABLE events(id TEXT PRIMARY KEY, title TEXT, public_api_enabled INTEGER, updated_at INTEGER, created_at INTEGER, visibility_status TEXT)");
+      const insert = fixture.prepare("INSERT INTO events VALUES (?,?,?,?,?,?)");
+      const query = fixture.prepare(STAGED_API_ENDPOINTS_BOUNDED_SQL);
+      const before = fixture.prepare(`WITH enabled AS MATERIALIZED (
+  SELECT id, public_api_enabled, updated_at, created_at, title, visibility_status
+  FROM events WHERE public_api_enabled = 1
+  ORDER BY updated_at DESC, created_at DESC LIMIT ?
+), options AS MATERIALIZED (
+  SELECT id, title, public_api_enabled, created_at FROM events
+  WHERE visibility_status = 'public' ORDER BY created_at DESC LIMIT ?
+)
+SELECT -1 AS kind, NULL AS id, NULL AS title, NULL AS public_api_enabled,
+  NULL AS updated_at, NULL AS created_at, NULL AS visibility_status,
+  (SELECT count(*) FROM enabled) AS enabled_count, (SELECT count(*) FROM options) AS option_count
+UNION ALL
+SELECT 0 AS kind, id, title, public_api_enabled, updated_at, created_at, visibility_status, NULL, NULL FROM enabled
+UNION ALL
+SELECT 1 AS kind, id, title, public_api_enabled, NULL, created_at, NULL, NULL, NULL FROM options
+ORDER BY kind, updated_at DESC, created_at DESC`);
+      const bytes = value => Buffer.byteLength(JSON.stringify(value), "utf8");
+      const dto = rows => ({
+        rows: rows.filter(row => row.kind === 0).map(row => ({
+          id: row.id, event_id: row.id, public_api_enabled: row.public_api_enabled,
+          updated_at: row.updated_at, created_at: row.created_at, event_title: row.title,
+          event_visibility_status: row.visibility_status,
+        })),
+        eventOptions: rows.filter(row => row.kind === 1).map(row => ({
+          id: row.id, title: row.title, enabled: row.public_api_enabled,
+        })),
+      });
+      for (const [count, glyph, repeat, fits] of [
+        [0,"",0,true], [2,"日",5,true], [240,"日",5,true],
+        [240,"日",100,false], [240,"😀",100,false], [240,"\u0001",100,false],
+        [2,"x",50000,false], [240,"\"",5,true], [240,"\\",5,true],
+      ]) {
+        fixture.exec("DELETE FROM events");
+        for (let i = 0; i < count; i++) insert.run("api-" + String(i).padStart(3,"0"),
+          glyph.repeat(repeat), i % 4 ? 1 : 0, 1700000000 + count - i,
+          1700000000 + i, i % 3 ? "public" : "private");
+        const expected = before.all(100,100);
+        const actual = query.all(100,100);
+        if (fits) {
+          assert.deepEqual(actual, expected);
+          assert.ok(bytes(actual) <= 48 * 1024);
+          assert.ok(bytes(dto(actual)) <= 64 * 1024);
+        } else {
+          assert.ok(bytes(expected) > 48 * 1024 || bytes(dto(expected)) > 64 * 1024);
+          assert.equal(actual.length, 1);
+          assert.equal(actual[0].enabled_count, -1);
+          assert.equal(actual[0].title, null);
+        }
+      }
+      for (const mutate of ["title = CAST(x'610062' AS TEXT)", "title = x'FF'", "created_at = 'bad'"]) {
+        fixture.exec("DELETE FROM events");
+        insert.run("id","title",1,1700000000,1700000001,"public");
+        fixture.exec("UPDATE events SET " + mutate);
+        const actual = query.all(100,100);
+        assert.equal(actual.length, 1);
+        assert.equal(actual[0].enabled_count, -1);
+      }
+    } finally { fixture.close(); }
+  });
+
   test("MIG-0626 U06: fused API endpoint lists reject incomplete receipts and preserve empty projections", async () => {
     const d1Request = async (mutate = rows => rows) => {
       const d1 = createD1(sqlite);
