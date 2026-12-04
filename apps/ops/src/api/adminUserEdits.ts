@@ -57,7 +57,8 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     // Otherwise an injected/proxy 4xx with ok=true could promote a
     // success-shaped body to a confirmed save.
     if (status !== 401 && (response.ok !== (status === 200) ||
-        response.headers?.get("content-range") != null)) {
+        response.headers?.get("content-range") != null ||
+        response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
       unverified = true;
       throw new Error("incomplete_admin_write_receipt");
     }

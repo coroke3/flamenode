@@ -930,7 +930,7 @@ test("MIG-0731 U03: staged moderation mutation rejects incomplete or contradicto
         assert.equal(path,"/api/admin/moderation/cases/case%2F1/status");
         assert.equal(init.method,"POST");assert.equal(init.redirect,"error");
         assert.deepEqual(JSON.parse(init.body),command);
-        return {status,ok:metadata.ok,type:metadata.type,headers:{get:()=>metadata.range},
+        return {status,ok:metadata.ok,type:metadata.type,headers:{get:name=>name==="content-type"?"application/json":metadata.range},
           json:async()=>{reads++;return status===200?{ok:true}:{ok:false,message:"VALIDATION"}}};
       });
       const coherent=metadata.ok===(status===200)&&metadata.type==="basic"&&metadata.range===null;
@@ -939,6 +939,28 @@ test("MIG-0731 U03: staged moderation mutation rejects incomplete or contradicto
       if(coherent)assert.equal(result.data.ok,status===200);
       else assert.deepEqual(result,{status:"unverified"});
       assert.equal(calls,1);assert.equal(reads,coherent?1:0);
+    }
+  }
+});
+
+test("MIG-0731 U03: staged moderation never accepts a non-JSON write receipt", async () => {
+  const command = { status: "resolved", video_status: "", private_note: "private fixture" };
+  for (const status of [200,400,401,403,409,503]) {
+    for (const mime of [null,"text/html","application/jsonp","application/json","Application/JSON; charset=UTF-8"]) {
+      let calls=0, reads=0;
+      const api=createAdminModerationApi(async (path,init)=>{
+        calls++;
+        assert.equal(path,"/api/admin/moderation/cases/case%2F1/status");
+        assert.equal(init.redirect,"error");
+        const headers=new Headers();
+        if(mime!==null)headers.set("content-type",mime);
+        return {status,ok:status===200,type:"basic",headers,
+          json:async()=>{reads++;return status===200?{ok:true}:{ok:false,message:"VALIDATION"}}};
+      });
+      const admitted=[200,400,409].includes(status)&&mime!==null&&mime.toLowerCase().startsWith("application/json")&&mime!=="application/jsonp";
+      const got=await api.resolveCase("case/1",command);
+      assert.equal(got.status,status===401?"anonymous":status===403?"forbidden":admitted?"ok":"unverified");
+      assert.equal(calls,1);assert.equal(reads,admitted?1:0);
     }
   }
 });

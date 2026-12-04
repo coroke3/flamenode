@@ -248,7 +248,8 @@ export async function getAdminReadJson(
         // A successful private read must be a complete, coherent HTTP receipt.
         // Preserve direct authorization/not-found statuses in shared getJson.
         (response.status === 200 && (response.ok !== true ||
-          response.headers?.get("content-range") != null))) {
+          response.headers?.get("content-range") != null ||
+          response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"))) {
       throw new Error("unexpected_admin_read_receipt");
     }
     return response;

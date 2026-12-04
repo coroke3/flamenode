@@ -9,6 +9,7 @@ import {
   normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams, adminUserDetailRouteHref,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
+import { AdminUserTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
 import { AdminUsers, DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
 import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
@@ -477,8 +478,11 @@ test("MIG-0731: privileged user reads reject followed and opaque receipts before
       { status: 200, ok: false, type: "basic" },
       { status: 200, ok: "true", type: "basic" },
       { status: 200, ok: 1, type: "basic" },
-      { status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Range": "bytes 0-9/100" }) },
-      { status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Range": "" }) },
+      { status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Range": "bytes 0-9/100", "Content-Type": "application/json" }) },
+      { status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Range": "", "Content-Type": "application/json" }) },
+      { status: 200, ok: true, type: "basic", headers: new Headers({}) },
+      ...["text/html", "text/plain", "application/jsonp", "application/problem+json"].map(mime =>
+        ({ status: 200, ok: true, type: "basic", headers: new Headers({ "Content-Type": mime }) })),
     ]) {
       let calls = 0, bodyReads = 0;
       const api = createAdminUsersApi(async (_path, init) => {
@@ -1435,6 +1439,39 @@ test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a tru
   assert.deepEqual(await api.getUserDetail("u1"),{status:"unavailable"});
 });
 
+
+test("MIG-0731 U02: unsafe user resource tabs cannot navigate to a different subject", () => {
+  const navFrom = html => html.split('aria-label="ユーザー管理メニュー"')[1].split("</nav>")[0];
+  function assertAuditOnly(html, id) {
+    const nav = navFrom(html);
+    const links = [...nav.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
+    assert.equal(links.length, 1);
+    assert.ok(links[0][1].includes('href="/admin/audit?actor=' + encodeURIComponent(id) + '"'));
+    assert.ok(links[0][2].includes("操作履歴"));
+    assert.doesNotMatch(nav, /href="\/admin\/users\//);
+    assert.doesNotMatch(nav, /ユーザー詳細|設定編集|aria-current="page"/);
+  }
+  for (const id of ["u%2F1", "u%2f1", "%2F", ".", "..", "u\u0000x"]) {
+    assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserTabs, {
+      userId: id, active: "detail",
+    })), id);
+  }
+  for (const id of ["", "\ud800", "\udc00"]) {
+    assert.equal(renderToStaticMarkup(adminPageElement(AdminUserTabs, {
+      userId: id, active: "edit",
+    })), "");
+  }
+  // The detail/edit components must use the guarded tabs, not rebuild paths.
+  const id = "u%2F1";
+  assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
+    data: { ...detailFixture, user: { ...detailFixture.user, id } },
+  })), id);
+  assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
+    data: { user: { id, name: "Tester", role: "user", is_banned: 0,
+      can_create_events: 0, is_notification_enabled: 1 }, xUserIds: [], truncated: false },
+    onSaved() {}, onAccessRevoked() {},
+  })), id);
+});
 
 test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded audit actor", () => {
   const id = "u/a&b?x#%";
@@ -2601,7 +2638,7 @@ test("MIG-0731 U04: user and policy writes require coherent complete HTTP receip
         const fetchFn=async(path,init)=>{
           calls++;
           assert.equal(init.redirect,"error");
-          return {status,ok,type:"basic",redirected:false,headers:{get:()=>range},
+          return {status,ok,type:"basic",redirected:false,headers:{get:name=>name==="content-type"?"application/json":range},
             json:async()=>{reads++;return status===200?canonical:{ok:false,message:"VALIDATION"}}};
         };
         const user=createAdminUserEditMutations(fetchFn);
@@ -2629,5 +2666,64 @@ test("MIG-0731 U04: user and policy writes require coherent complete HTTP receip
     });
     assert.deepEqual(await user.setRole("u1","moderator"),{status:status===401?"anonymous":"forbidden"});
     assert.deepEqual(calls,[["/api/admin/users/u1/role","POST"]]);
+  }
+});
+
+test("MIG-0731: complete JSON media type is required before privileged read or write receipt admission", async () => {
+  const edit = { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
+    can_create_events: 1, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false };
+  for (const [invoke, payload] of [
+    [api => api.getUsers({ view: "discord", q: "test" }), fixture],
+    [api => api.getUserDetail("u1"), detailFixture],
+    [api => api.getUserEdit("u1"), edit],
+  ]) {
+    for (const mime of [null, "", "text/plain", "text/html", "application/jsonp", "application/problem+json",
+      "application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
+      const valid = mime !== null && mime.split(";")[0].trim().toLowerCase() === "application/json";
+      let reads = 0, calls = 0;
+      const api = createAdminUsersApi(async (_path, init) => {
+        calls++;
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        const headers = new Headers();
+        if (mime !== null) headers.set("content-type", mime);
+        return { status: 200, ok: true, type: "basic", headers,
+          json: async () => { reads++; return payload; } };
+      });
+      assert.equal((await invoke(api)).status, valid ? "ok" : "unavailable");
+      assert.equal(reads, valid ? 1 : 0);
+      assert.equal(calls, 1);
+    }
+  }
+  const canonical = { ok: true, message: "CONFIRMED", settings: {
+    default_editable_fields: "title", upcoming_editable_fields: "chapters" } };
+  const payload = permissionsPayload(new Set(["title"]), new Set(["chapters"]));
+  for (const status of [200,400,401,403,404,409,413,503]) {
+    for (const mime of [null, "", "text/plain", "text/html", "application/jsonp", "application/problem+json",
+      "application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
+      const valid = mime !== null && mime.split(";")[0].trim().toLowerCase() === "application/json";
+      let reads = 0, calls = 0;
+      const fetchFn = async (_path, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        const headers = new Headers();
+        if (mime !== null) headers.set("content-type", mime);
+        return { status, ok: status === 200, type: "basic", headers,
+          json: async () => { reads++; return status === 200 ? canonical : { ok: false, message: "VALIDATION" }; } };
+      };
+      const user = createAdminUserEditMutations(fetchFn);
+      const policy = createEditableFieldsMutations(fetchFn);
+      const admitted = valid && [200,400,404,409,413].includes(status);
+      for (const [kind, invoke] of [["user", () => user.setRole("u1", "moderator")],
+        ["policy", () => policy.save(payload)]]) {
+        const got = await invoke();
+        assert.equal(got.status, status === 401 ? "anonymous" : status === 403 ? "forbidden" :
+          admitted ? kind === "user" && status === 409 ? "conflict" : "ok" : "unverified");
+        if (got.status === "conflict") assert.equal(got.message, "VALIDATION");
+        if (got.status === "ok") assert.equal(got.data.ok, status === 200);
+      }
+      assert.equal(calls, 2);
+      assert.equal(reads, admitted ? 2 : 0);
+    }
   }
 });
