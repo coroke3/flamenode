@@ -33,6 +33,7 @@ export const R2_ANALYTICS_QUERY = [
 ].join("\n");
 
 const GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql";
+const R2_BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const DAY_MS = 86_400_000;
 const CLASS_A_ACTIONS = new Set([
   "ListBuckets",
@@ -215,7 +216,7 @@ function summarizeStorage(rows, window) {
     const bucket = row?.dimensions?.bucketName;
     const datetime = row?.dimensions?.datetime;
     const instant = parseUtcInstant(datetime);
-    if (typeof bucket !== "string" || bucket.trim() === "" || bucket !== bucket.trim() || !instant ||
+    if (typeof bucket !== "string" || !R2_BUCKET_NAME.test(bucket) || !instant ||
         instant.timestamp < startMs || instant.timestamp > endMs) {
       return { error: "malformed_storage_dimension" };
     }

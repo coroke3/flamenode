@@ -174,8 +174,12 @@ test("storage rejects timestamps outside the exact UTC query window even on an i
   assert.equal(report.reason, "malformed_storage_dimension");
 });
 
-test("storage rejects blank and padded bucket identities", () => {
-  for (const bucketName of ["", " ", "\tbucket-a", "bucket-a "]) {
+test("storage rejects noncanonical R2 bucket names and preserves valid boundaries", () => {
+  const invalidNames = [
+    "", " ", "\tbucket-a", "bucket-a ", "Bucket-A", "bucket_name",
+    "bucket.name", "-bucket-a", "bucket-a-", "ab", "a".repeat(64),
+  ];
+  for (const bucketName of invalidNames) {
     const report = buildR2UsageReport({
       window,
       operationsRows: operations(),
@@ -184,6 +188,16 @@ test("storage rejects blank and padded bucket identities", () => {
     assert.equal(report.status, "NOT_VERIFIED", JSON.stringify(bucketName));
     assert.equal(report.reason, "malformed_storage_dimension", JSON.stringify(bucketName));
     assert.equal(report.analytics, null, JSON.stringify(bucketName));
+  }
+
+  for (const bucketName of ["abc", "a".repeat(63), "bucket-a", "bucket--a"]) {
+    const report = buildR2UsageReport({
+      window,
+      operationsRows: operations(),
+      storageRows: storage([[bucketName, "2026-12-01T00:00:00Z", 1, 0, 1, 0]]),
+    });
+    assert.ok(report.analytics, JSON.stringify(bucketName));
+    assert.equal(report.analytics.storage.observedBuckets, 1, JSON.stringify(bucketName));
   }
 });
 
