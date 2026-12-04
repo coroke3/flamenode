@@ -653,6 +653,31 @@ test("U03 renderMarkdown prints per-kind p50/p95/max and the cap only for jobs o
   assert.match(md, /\*\*INVALID\*\*/);
   const coarse = {...report.jobs[1], summary: summary(6,1,6,1,2,3)};
   assert.match(renderMarkdown({...report,jobs:[coarse]}), /\*\*INCONCLUSIVE\*\*/);
+  // A noisy or borderline over-budget max is not a confirmed failure. Keep
+  // the diagnostic row but do not recommend a cap from an inconclusive sample.
+  for (const scoped of [false, true]) {
+    for (const [noise, max, expected, cap] of [
+      [4, 9, "INCONCLUSIVE", "-"], [4, 12, "INCONCLUSIVE", "-"],
+      [0.5, 8.2, "INCONCLUSIVE", "-"], [0.4, 20, "FAIL", "3"],
+    ]) {
+      const sample = campaignFixture(["cache-cleanup"]);
+      const row = sample.jobs[0];
+      row.noiseMs = noise;
+      row.summary.noiseMs = noise;
+      row.summary.kinds.normal.max = 2;
+      row.summary.kinds.limit.max = max;
+      row.summary.overallMax = max;
+      row.summary.verdict = expected;
+      for (const entry of sample.baselineReceipts)
+        for (const receipt of entry.samples) receipt.cpuMs = noise;
+      if (!scoped) delete sample.campaign;
+      assert.equal(backgroundCampaignReceipt(sample), scoped ? "PARTIAL" : "LEGACY");
+      const rendered = renderMarkdown(sample).split("\n").find(line =>
+        line.startsWith("| `cache-cleanup` | content |"));
+      assert.ok(rendered?.includes("**" + expected + "**"), rendered);
+      assert.ok(rendered.endsWith("| " + cap + " |"), rendered);
+    }
+  }
   const legacy = {...report.jobs[1], summary:{...report.jobs[1].summary}};
   delete legacy.summary.resolutionMs;
   assert.match(renderMarkdown({...report,jobs:[legacy]}), /\*\*NOT_MEASURED\*\*/);

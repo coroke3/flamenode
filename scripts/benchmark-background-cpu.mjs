@@ -3258,7 +3258,8 @@ export function renderMarkdown(report) {
     // campaign's baseline, inventory, golden result or other evidence is
     // incomplete. Preserve adverse diagnostics but withhold recommendations.
     const verdict = scoped && !eligible && rowVerdict === "PASS" ? "NOT_MEASURED" : rowVerdict;
-    const cap = (!scoped || eligible) && !["INVALID", "NOT_MEASURED"].includes(verdict) &&
+    // An inconclusive CPU observation cannot justify an execution cap.
+    const cap = (!scoped || eligible) && verdict === "FAIL" &&
       overall >= BUDGET_MS ? limitRecommendation(one) : null;
     lines.push("| `" + r.id + "` | " + r.worker + " | " + (r.limitItems ?? "-") + " | " + fmt(r.noiseMs) + " | " + fmt(one) + " | " + fmt(overall) + " | **" + verdict + "** | " + (cap == null ? "-" : cap) + " |");
   }
