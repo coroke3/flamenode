@@ -1410,6 +1410,35 @@ test("MIG-0662 SA-010/011 scalar audit restore text follows native CURRENT FormD
   }
 });
 
+test("MIG-0662 SA-010/011 reason length rejection follows CURRENT FormData", async () => {
+  const ctx = setup({ useRealSessionMiddleware: true });
+  try {
+    seedRestorableAnnouncement(ctx.sqlite);
+    const before = changes(ctx.sqlite);
+    const reasons = [
+      " \t\r\n", "\u3000\u00a0",
+      "界".repeat(501), "😀".repeat(250) + "x", "😀".repeat(251),
+      "  " + "界".repeat(500) + "x  ", "😀".repeat(249) + "abc",
+    ];
+    for (const [index, reason] of reasons.entries()) {
+      const form = new FormData();
+      form.set("reason", reason);
+      const length = form.get("reason").trim().length;
+      assert.ok(length === 0 || length > 500, "CURRENT trimmed length: " + index);
+      for (const path of ["/api/admin/audit/dry-run", RESTORE]) {
+        const label = path + "/" + index;
+        const response = await ctx.request(body({ reason }), undefined, {}, path);
+        assert.equal(response.status, 400, label);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store", label);
+        assert.equal((await response.json()).ok, false, label);
+        assert.equal(ctx.stats.batches, 0, label);
+        assert.equal(ctx.stats.standaloneRuns, 0, label);
+        assert.deepEqual(changes(ctx.sqlite), before, label);
+      }
+    }
+  } finally { ctx.sqlite.close(); }
+});
+
 test("T03 missing audit log matches CURRENT 200 ok:false and no restore row", async () => {
   const ctx = setup();
   const res = await ctx.request({ audit_id: "missing", reason: "test", confirm_text: "RESTORE missing" });
