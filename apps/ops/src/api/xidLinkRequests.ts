@@ -7,7 +7,9 @@ export interface LinkRequestMutationResult { ok: boolean; message?: string }
 // A canonical 503 may mean the decision committed but slot reflection is
 // pending. Keep its diagnostic without classifying it as a known rejection.
 export type LinkRequestMutationOutcome = OpsWriteResult<LinkRequestMutationResult> |
-  { status: "unverified"; message?: string };
+  { status: "unverified"; message?: string } |
+  { status: "forbidden" } |
+  { status: "stale"; message?: string };
 
 export function linkRequestMutationSegment(id: string): string | null {
   // Hono trims the path parameter. Do not silently address a different row.
@@ -30,10 +32,14 @@ async function reviewLinkRequest(
         receipt.type === "error" || ![200,400,401,403,404,409,413,503].includes(receipt.status) ||
         receipt.ok !== (receipt.status === 200)) throw new Error("unexpected X link review receipt");
     httpStatus = receipt.status;
+    // Review authority is determined by the direct denial status. Do not
+    // wait for, expose, or trust a denial body (it may never settle).
+    if (httpStatus === 403) throw new Error("X link review forbidden");
     return receipt;
   };
   const result = await send<LinkRequestMutationResult>(directFetch, "POST",
     "/api/xid/link-requests/" + segment + "/" + operation, body);
+  if (httpStatus === 403) return { status: "forbidden" };
   if (result.status !== "ok") return result;
   const data = result.data;
   // Match the staged closed response schema without importing an unmerged
@@ -42,6 +48,9 @@ async function reviewLinkRequest(
       (data.message !== undefined && typeof data.message !== "string") ||
       data.ok !== (httpStatus === 200)) return { status: "unavailable" };
   if (httpStatus === 503) return { status: "unverified", message: data.message };
+  // Missing/processed/changed requests are not a fresh pending-queue
+  // baseline. Require a new authorized read rather than retrying a row.
+  if (httpStatus === 404 || httpStatus === 409) return { status: "stale", message: data.message };
   return result;
 }
 

@@ -169,8 +169,10 @@ test("MIG-0732 U01: staged review transport requires closed final receipts and e
       [200,success,{status:"ok",data:success}],
       [200,{ok:true},{status:"ok",data:{ok:true}}],
       [200,denied,unavailable],[202,success,unavailable],[201,success,unavailable],
-      [400,denied,{status:"ok",data:denied}],[403,denied,{status:"ok",data:denied}],
-      [404,denied,{status:"ok",data:denied}],[409,denied,{status:"ok",data:denied}],
+      [400,denied,{status:"ok",data:denied}],[403,denied,{status:"forbidden"}],
+      [404,denied,{status:"stale",message:denied.message}],[409,denied,{status:"stale",message:denied.message}],
+      [404,{ok:false},{status:"stale",message:undefined}],[409,{ok:false},{status:"stale",message:undefined}],
+      [403,success,{status:"forbidden"}],
       [413,denied,{status:"ok",data:denied}],
       [401,success,{status:"anonymous"}],[409,success,unavailable],
       [503,reflection,{status:"unverified",message:reflection.message}],
@@ -202,6 +204,18 @@ test("MIG-0732 U01: staged review transport requires closed final receipts and e
       assert.deepEqual(await api[operation]("request-1","reason"),unavailable);
       assert.equal(calls,1);assert.equal(reads,0);
     }
+  }
+});
+
+test("MIG-0732 U01: direct review denial does not depend on a body", async () => {
+  for(const operation of ["approve","reject"]) for(const status of [401,403]){
+    let calls=0,reads=0;
+    const api=createXidLinkRequestsApi(async(path,init)=>{
+      calls++;assert.equal(init.redirect,"error");
+      return {status,ok:false,type:"basic",redirected:false,json:async()=>{reads++;throw Error("DENIED_BODY")}};
+    },true);
+    assert.deepEqual(await api[operation]("request-1","reason"),{status:status===401?"anonymous":"forbidden"});
+    assert.equal(calls,1);assert.equal(reads,0);
   }
 });
 
@@ -510,6 +524,67 @@ test("MIG-0732 U01: opt-in queue preserves partial approval feedback and stops u
     await render();assert.ok(approve().every(b=>b.disabled));
     assert.equal(calls.length,2);
     assert.ok(calls.every(([,init])=>init.method==="POST"&&init.body==="{}"&&init.redirect==="error"));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());dom.window.close();
+    for(const k of keys){if(previous[k])Object.defineProperty(globalThis,k,previous[k]);else delete globalThis[k];}
+  }
+});
+
+test("MIG-0732 U01: pending queue retires denial or blocks stale decisions until reloaded", async()=>{
+  const dom=new JSDOM("<!doctype html><div id='root'></div>",{url:"https://flamenode.test/admin/x-link-requests"});
+  const keys=["window","document","navigator","HTMLElement","Node","IS_REACT_ACT_ENVIRONMENT","ResizeObserver"];
+  const previous=Object.fromEntries(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  class ResizeObserver { observe(){} unobserve(){} disconnect(){} }
+  let root;
+  try{
+    for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,
+      value:k==="ResizeObserver"?ResizeObserver:k==="IS_REACT_ACT_ENVIRONMENT"?true:k==="window"?dom.window:dom.window[k]});
+    const target=document.getElementById("root");root=createRoot(target);
+    const rows=[{...pending,discord_name:"PRIVATE_PENDING_APPLICANT"},{...pending,id:"request-2"}];
+    for(const status of [403,404,409,400]) for(const operation of ["approve","reject"]){
+      const calls=[];let changed=0,bodyReads=0;
+      const api=createXidLinkRequestsApi(async(path,init)=>{
+        calls.push([path,init]);
+        return {status,ok:false,type:"basic",redirected:false,json:async()=>{
+          bodyReads++;return {ok:false,message:"DECISION_REJECTED"};
+        }};
+      },true);
+      const render=(active=true)=>React.act(async()=>root.render(React.createElement(XLinkRequestTable,
+        {key:status+operation,rows,api,onChanged:()=>{changed++},allowMutations:active})));
+      const buttons=label=>[...target.querySelectorAll("button")].filter(b=>b.textContent===label);
+      await render();
+      assert.match(target.textContent,/PRIVATE_PENDING_APPLICANT/);
+      if(operation==="reject")await React.act(async()=>buttons("却下")[0].click());
+      const btn=buttons(operation==="approve"?"承認":"理由を添えて却下")[0];
+      assert.ok(btn);
+      await React.act(async()=>btn.click());
+      assert.equal(calls.length,1);assert.equal(changed,0);
+      assert.equal(calls[0][0],"/api/xid/link-requests/request-1/"+operation);
+      assert.equal(calls[0][1].method,"POST");
+      assert.equal(bodyReads,status===403?0:1);
+      if(status===403){
+        assert.doesNotMatch(target.textContent,/PRIVATE_PENDING_APPLICANT|DECISION_REJECTED/);
+        assert.match(target.textContent,/権限を確認できません/);
+        assert.equal(target.querySelector("table"),null);
+        assert.equal(target.querySelector("button"),null);
+        await render(false);await render(true);
+        assert.equal(target.querySelector("table"),null);
+      }else if(status===404||status===409){
+        assert.match(target.textContent,/DECISION_REJECTED/);
+        assert.match(target.textContent,/再送信せず/);
+        assert.equal(target.querySelector("textarea"),null);
+        assert.ok(buttons("承認").every(b=>b.disabled));
+        assert.ok(buttons("却下").every(b=>b.disabled));
+        await React.act(async()=>buttons("承認")[1].click());
+        await render(false);await render(true);
+        assert.ok(buttons("承認").every(b=>b.disabled));
+      }else {
+        assert.match(target.textContent,/DECISION_REJECTED/);
+        assert.doesNotMatch(target.textContent,/再送信せず/);
+        assert.ok(buttons("承認").every(b=>!b.disabled));
+      }
+      assert.equal(calls.length,1,"denial/stale receipt must not dispatch or replay");
+    }
   }finally{
     if(root)await React.act(async()=>root.unmount());dom.window.close();
     for(const k of keys){if(previous[k])Object.defineProperty(globalThis,k,previous[k]);else delete globalThis[k];}

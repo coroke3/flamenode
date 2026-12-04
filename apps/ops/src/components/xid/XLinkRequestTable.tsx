@@ -65,6 +65,7 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
   const inFlight = React.useRef(false);
   const completedIds = React.useRef(new Set<string>());
   const [needsReadback, setNeedsReadback] = React.useState(false);
+  const [accessLost, setAccessLost] = React.useState(false);
   const readbackRequired = React.useRef(false);
   const lifetimeRef = React.useRef<object | null>(null);
   React.useLayoutEffect(() => {
@@ -95,20 +96,34 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
     setMessage(null);
     try {
       const result = operation === "approve" ? await api.approve(id) : await api.reject(id, rejectReason);
-      if (result.status === "unavailable" || result.status === "unverified") requireReadback();
+      if (result.status === "unavailable" || result.status === "unverified" ||
+          result.status === "stale" || result.status === "anonymous" ||
+          result.status === "forbidden") requireReadback();
       if (result.status === "ok" && result.data.ok) completedIds.current.add(id);
       if (lifetimeRef.current !== lifetime) {
         // A new authority may have read the queue before the old decision.
         if (result.status === "ok" && result.data.ok) requireReadback();
         return;
       }
-      if (result.status === "anonymous") {
-        window.location.assign("/entry");
+      if (result.status === "anonymous" || result.status === "forbidden") {
+        // Retire this queue before a reload/navigation can complete.
+        // 403 means review authority was denied; it does not prove that
+        // the broader admin-read authority was revoked. Do not redirect
+        // it to an arbitrary destination from the response.
+        setAccessLost(true);
+        setRejectingId(null);
+        setRejectReason("");
+        if (result.status === "anonymous") window.location.assign("/entry");
         return;
       }
       if (result.status !== "ok") {
-        setMessage(result.status === "unverified" && result.message
-          ? result.message : "申請の処理結果を確認できません。");
+        setMessage((result.status === "unverified" || result.status === "stale") && result.message
+          ? result.message : result.status === "stale"
+            ? "申請の最新状態を確認してください。" : "申請の処理結果を確認できません。");
+        if (result.status === "stale") {
+          setRejectingId(null);
+          setRejectReason("");
+        }
         return;
       }
       setMessage(result.data.message ?? (result.data.ok ? "処理しました。" : "処理に失敗しました。"));
@@ -126,6 +141,9 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
     }
   }
 
+  if (accessLost) return <p role="alert">
+    申請を審査する権限を確認できません。ページを再読み込みして現在の権限を確認してください。
+  </p>;
   return <div>
     {needsReadback ? <p role="alert">再送信せず、ページを再読み込みして申請・処理履歴と現在の連携状態を確認してください。</p> : null}
     {message ? <p role="status" style={{ marginBottom: 12, fontSize: 13, color: "var(--text-secondary)" }}>{message}</p> : null}
