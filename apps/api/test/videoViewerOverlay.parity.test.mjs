@@ -74,6 +74,18 @@ if (runUnderRootTsx(import.meta.url)) {
   const { drizzle } = await import("drizzle-orm/sqlite-proxy");
   const { schema } = await import("@flamenode/db");
   const { app } = await import("../src/app.ts");
+  const { Hono } = await import("hono");
+  const { createVideoViewerOverlayRoutes } = await import("../src/routes/videos/viewerOverlay.ts");
+  // Isolate RH-031's D1 projection from the earlier Hono session guard. The
+  // authSession suite covers that guard; this app still executes the real Hono
+  // route and the real SQLite-backed first D1 JSON projection.
+  const viewerOverlayProjectionApp = new Hono();
+  viewerOverlayProjectionApp.route("/api/videos", createVideoViewerOverlayRoutes({
+    session: async (c, next) => {
+      c.set("user", { id: "u_alice", role: "user", is_banned: 0 });
+      await next();
+    },
+  }));
   const { GET: currentViewerOverlayGet } = await import("../../../app/api/videos/[id]/viewer-overlay/route.ts");
   const { VideoViewerOverlayResponseSchema } = await import("@flamenode/contracts");
   const { resetOperationModeCachesForTests } = await import("../src/routes/live/operationMode.ts");
@@ -1461,6 +1473,32 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(d1.stats.statements <= 3, "reject must not add an extra D1 read");
   });
 
+  // Both the isolated first-row projection and the normal mounted route must
+  // keep the same private fail-closed response, including after SEC-713 moves
+  // invalid selected-ID detection earlier into the real session resolver.
+  async function assertInvalidSelectedActiveXResponse(response) {
+    assert.equal(response.status, 503, "invalid selected X must not become anonymous or switch identity");
+    assert.equal(response.headers.get("Cache-Control"),
+      "private, no-store, no-cache, must-revalidate");
+    assert.equal(response.headers.get("Retry-After"), "3");
+    assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" });
+  }
+
+  async function assertMountedInvalidSelectedActiveX(env, d1, originalPrepare) {
+    // Remove the projection interceptor before the normal request: the session
+    // guard may correctly reject before reaching that SQL.
+    env.DB.prepare = originalPrepare;
+    const before = { ...d1.stats };
+    const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+      headers: { cookie: "authjs.session-token=tok-alice" },
+    }, env);
+    await assertInvalidSelectedActiveXResponse(response);
+    const statements = d1.stats.statements - before.statements;
+    assert.ok(statements >= 1 && statements <= 3, "mounted route must use its real D1-backed session and stay within budget");
+    assert.equal(d1.stats.batches, before.batches, "mounted failure is read-only");
+    assert.equal(d1.stats.writes, before.writes, "mounted failure is read-only");
+  }
+
   test("Issue #709: legacy giant selected Active X ID is bounded at the D1 projection", async () => {
     const { env, sqlite, d1 } = setupTestEnv();
     const hugeActiveXId = "legacy_active_x_".repeat(12_000);
@@ -1500,16 +1538,17 @@ if (runUnderRootTsx(import.meta.url)) {
     };
 
     d1.stats.statements = 0;
-    const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+    d1.stats.batches = 0;
+    d1.stats.writes = 0;
+    const response = await viewerOverlayProjectionApp.request("/api/videos/vid-pub/viewer-overlay", {
       headers: { cookie: "authjs.session-token=tok-alice" },
     }, env);
     assert.equal(checkedRealD1Row, true, "must execute real SQLite/Hono route");
-    assert.equal(response.status, 503, "invalid selected X ID must fail closed");
-    assert.equal(response.headers.get("Cache-Control"),
-      "private, no-store, no-cache, must-revalidate");
-    assert.equal(response.headers.get("Retry-After"), "3");
-    assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" });
-    assert.ok(d1.stats.statements <= 3, "do not issue another D1 query");
+    await assertInvalidSelectedActiveXResponse(response);
+    assert.equal(d1.stats.statements, 1, "isolated projection must stop after its first read");
+    assert.equal(d1.stats.batches, 0);
+    assert.equal(d1.stats.writes, 0);
+    await assertMountedInvalidSelectedActiveX(env, d1, originalPrepare);
   });
 
   test("Issue #709: legacy giant approved X ID is not serialized into auth D1 JSON", async () => {
@@ -1661,22 +1700,26 @@ if (runUnderRootTsx(import.meta.url)) {
       const { env, sqlite, d1 } = setupTestEnv();
       sqlite.prepare('UPDATE "user" SET "active_x_user_id" = ? WHERE "id" = ?')
         .run(malformedId, "u_alice");
+      const originalPrepare = env.DB.prepare.bind(env.DB);
       const inspected = inspectFirstUserProjection(env, (authJson, rawJson) => {
         assert.equal(authJson.active_x_id, null);
         assert.equal(authJson.invalid_active_x_id, 1,
           "NUL-bearing identities must not pass the invalidity sentinel");
-        assert.equal(rawJson.includes(malformedId), false);
+        assert.equal(rawJson.includes(JSON.stringify(malformedId)), false,
+          "escaped NUL-bearing identity must not be present in the JSON receipt");
       });
       d1.stats.statements = 0;
-      const response = await app.request("/api/videos/vid-pub/viewer-overlay", {
+      d1.stats.batches = 0;
+      d1.stats.writes = 0;
+      const response = await viewerOverlayProjectionApp.request("/api/videos/vid-pub/viewer-overlay", {
         headers: { cookie: "authjs.session-token=tok-alice" },
       }, env);
       inspected();
-      assert.equal(response.status, 503, "do not fall back to another approved identity");
-      assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
-      assert.equal(response.headers.get("Retry-After"), "3");
-      assert.deepEqual(await response.json(), { error: "viewer_overlay_unavailable" });
-      assert.ok(d1.stats.statements <= 3);
+      await assertInvalidSelectedActiveXResponse(response);
+      assert.equal(d1.stats.statements, 1, "isolated projection must stop after its first read");
+      assert.equal(d1.stats.batches, 0);
+      assert.equal(d1.stats.writes, 0);
+      await assertMountedInvalidSelectedActiveX(env, d1, originalPrepare);
     });
 
     test("Issue #715: invalid linked approved X ID (" + name + ") is bounded in D1 JSON", async () => {
