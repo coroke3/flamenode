@@ -47,7 +47,11 @@ async function validatedDiagnosticRead<T>(
         !Number.isInteger(status) ||
         (status !== 200 && (status < 400 || status > 599)) ||
         response.ok !== (status === 200) ||
-        (received200 && response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+        (received200 && (
+          response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json" ||
+          // Catalog and selected-check JSON are whole application receipts.
+          // A Content-Range header cannot certify a complete diagnosis.
+          response.headers.get("content-range") !== null))) {
       untrustedReceipt = true;
       throw new Error("untrusted diagnostic receipt");
     }

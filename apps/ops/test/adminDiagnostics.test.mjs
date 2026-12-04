@@ -1925,6 +1925,54 @@ test("MIG-0736 diagnostic transport refuses unexpected 2xx, redirected and non-J
   }
 });
 
+test("MIG-0736 U01/U02: a ranged HTTP 200 invalidates rather than retains a previous diagnosis", async () => {
+  const cases = [
+    [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results: operationalResults, error: null }],
+    [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results: deepResults, error: null }],
+    [(fn, signal) => getAdminSecurity(fn, true, signal), { status: "all", ran: true, results: securityResults, error: null }],
+    [(fn, signal) => getAdminWorkers(fn, signal), { snapshot: workerMonitoringFixture(), error: null }],
+    [(fn, signal) => getAdminIntegrity(fn, true, signal), { ran: false, results: [] }],
+  ];
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  for (const [read, dto] of cases) {
+    for (const range of ["", "bytes 0-9/100", "bytes 0-9/10", "items 0-4/5", "invalid"]) {
+      let calls = 0, decoded = 0;
+      assert.deepEqual(await read(async (_url, init) => {
+        calls++;
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.cache, "no-store");
+        return { status: 200, ok: true, type: "basic", redirected: false,
+          headers: new Headers({ "content-type": "application/json", "content-range": range }),
+          json: async () => { decoded++; return dto; } };
+      }), invalid);
+      assert.equal(calls, 1);
+      assert.equal(decoded, 0);
+    }
+    for (const mime of ["application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
+      const result = await read(async () => new Response(JSON.stringify(dto), {
+        status: 200, headers: { "content-type": mime },
+      }));
+      assert.equal(result.status, "ok");
+      assert.equal(result.data.diagnosticError, undefined);
+    }
+    for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
+      assert.deepEqual(await read(async () => new Response("{}", {
+        status, headers: { "content-type": "application/json", "content-range": "invalid" },
+      })), { status: expected });
+    }
+    const controller = new AbortController();
+    let decoded = 0;
+    assert.deepEqual(await read(async () => ({
+      status: 200, ok: true, headers: { get(name) {
+        if (name === "content-type") return "application/json";
+        controller.abort(); return "bytes 0-9/10";
+      } }, json: async () => { decoded++; return dto; }
+    }), controller.signal), { status: "unavailable" });
+    assert.equal(decoded, 0);
+  }
+});
+
 test("MIG-0736 U01/U02a security and worker reads reject catalog fields before schema projection", async () => {
   const cases = [
     [(fn, signal) => getAdminSecurity(fn, true, signal), "/api/admin-read/ops/security?run=1",
@@ -2058,6 +2106,9 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
           () => new Response(null, { status: 204 }),
           () => response(201, healthy("invalid-private")),
           () => response(206, healthy("invalid-private")),
+          ...["", "bytes 0-9/100", "bytes 0-9/10"].map(range =>
+            () => new Response(JSON.stringify(healthy("invalid-private")), { status: 200,
+              headers: { "content-type": "application/json", "content-range": range } })),
           () => new Response(JSON.stringify(healthy("invalid-private")), { status: 200, headers: { "content-type": "text/html" } }),
           () => ({ status: 0, type: "opaqueredirect", headers: new Headers(), json: async () => healthy("invalid-private") }),
           () => ({ status: 200, redirected: true, headers: new Headers({ "content-type": "application/json" }), json: async () => healthy("invalid-private") }),
@@ -2250,6 +2301,22 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
       assert.deepEqual(actual,invalid);
       assert.deepEqual(called,paths.slice(0,index+1));
       assert.equal(reads,0);
+    }
+  }
+  for (const index of [0, 1, 12, 22]) {
+    for (const range of ["", "bytes 0-9/100", "bytes 0-9/10", "invalid"]) {
+      let reads = 0;
+      const called = [];
+      const actual = await getAdminDeepHealthCandidate(async path => {
+        const i = called.length; called.push(path);
+        const dto = i === 0 ? catalog : valid(deepResults[i - 1]);
+        return i === index ? { status: 200, ok: true, headers: new Headers({
+          "content-type": "application/json", "content-range": range,
+        }), json: async () => { reads++; return dto; } } : response(200, dto);
+      });
+      assert.deepEqual(actual, invalid);
+      assert.deepEqual(called, paths.slice(0, index + 1));
+      assert.equal(reads, 0);
     }
   }
   for (const stopAt of [-1, 0, 1, 12, 22]) {
@@ -2546,6 +2613,16 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
     const aborted = new AbortController();
     const actual = await run(i => { if (i === step) aborted.abort(); }, aborted.signal);
     assert.deepEqual(actual, { called: paths.slice(0, step + 1), result: { status: "unavailable" } });
+  }
+  for (const step of [0, 1, 19, 36]) {
+    for (const range of ["", "bytes 0-9/100", "bytes 0-9/10", "invalid"]) {
+      let reads = 0;
+      assert.deepEqual(await run(i => i === step ? { status: 200, ok: true,
+        headers: new Headers({ "content-type": "application/json", "content-range": range }),
+        json: async () => { reads++; return i === 0 ? catalog : receipt(dirtyRows[i - 1]); }
+      } : undefined), { called: paths.slice(0, step + 1), result: invalid });
+      assert.equal(reads, 0);
+    }
   }
   const aborted = new AbortController();
   aborted.abort();
