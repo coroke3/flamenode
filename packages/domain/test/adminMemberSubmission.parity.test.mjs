@@ -198,11 +198,20 @@ test("MIG-0650 SA-085 U03b: full submit rejects invalid time, duplicate X ID, an
   }
 });
 
-test("MIG-0650 SA-085 U03b: active Next submission entry delegates only members validation to domain", async () => {
-  const nextSource = await readFile(new URL("../../../src/lib/video/submissionValidation.ts", import.meta.url), "utf8");
-  const domainExport = await readFile(new URL("../package.json", import.meta.url), "utf8");
-  assert.match(nextSource, /export \{ validateVideoMemberSubmission \} from "@flamenode\/domain\/video\/adminMemberSubmission"/);
-  assert.match(nextSource, /export type \{ ValidatedMemberSubmission \}/);
+test("MIG-0650 SA-085 U03b: Next and Hono admin member hosts use the same dedicated domain adapter", async () => {
+  const [nextSource, adminSource, honoSource, domainExport] = await Promise.all([
+    readFile(new URL("../../../src/lib/video/submissionValidation.ts", import.meta.url), "utf8"),
+    readFile(new URL("../../../src/lib/actions/video/adminMembers.ts", import.meta.url), "utf8"),
+    readFile(new URL("../../../apps/api/src/routes/videos/adminMembers.ts", import.meta.url), "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+  // MIG-0651 owns the generic submission bridge. SA-085 must not change
+  // its input contract merely because that separate bridge is migrated.
+  for (const source of [adminSource, honoSource]) {
+    assert.match(source, /import \{ validateVideoMemberSubmission \} from "@flamenode\/domain\/video\/adminMemberSubmission"/);
+    assert.doesNotMatch(source, /from "@\/lib\/video\/submissionValidation"/);
+    assert.match(source, /validateVideoMemberSubmission\(/);
+  }
   assert.match(nextSource, /export async function validateCustomAnswersForEvents/);
   assert.doesNotMatch(nextSource, /function validateVideoMemberSubmission\s*\(/);
   assert.equal(

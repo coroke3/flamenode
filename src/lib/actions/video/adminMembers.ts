@@ -12,7 +12,8 @@ import { buildReplaceVideoMembersPlan } from "@/lib/video/replaceVideoMembers";
 import {
   deriveAdminVideoMemberSaveEffects,
 } from "@/lib/video/memberAggregationFanOut";
-import { validateVideoMemberSubmission } from "@/lib/video/submissionValidation";
+// SA-085 must use the same input adapter as its Hono counterpart, independent of SA-086/088/089.
+import { validateVideoMemberSubmission } from "@flamenode/domain/video/adminMemberSubmission";
 import type { VideoActionResult } from "@/lib/video/types";
 import {
   appendVideoAtomicWritePlan,
