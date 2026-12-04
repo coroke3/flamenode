@@ -87,6 +87,63 @@ test("RH-002 shared R2 preview: create v4 and owner-bound claim with CAS, then r
   assert.equal(reclaimed.attempt, 2);
 });
 
+test("RH-002 CURRENT and shared R2 preview: invalid GET ETag never downgrades a lifecycle CAS to a blind PUT", async () => {
+  const current = await import("../../../src/lib/import/legacy/previewStore.ts");
+  const shared = { createLegacyImportPreview, claimLegacyImportPreview, LegacyImportPreviewError };
+  const now = 1700000000;
+  for (const store of [current, shared]) {
+    for (const operation of ["claim", "advance", "complete", "release"]) {
+      for (const etag of [undefined, null, "", " \t", 0, {}, false]) {
+        const { bucket, records, calls } = bucketFixture();
+        const input = previewInput();
+        const credential = await store.createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+        const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+        const [key, initial] = [...records.entries()][0];
+        assert.deepEqual(calls.filter(([method]) => method === "put"), [["put", key, null]]);
+        // Exercise the explicit completion path using a retained terminal
+        // cursor, rather than advance(), which normally completes directly.
+        if (operation === "complete") {
+          const record = JSON.parse(initial.data);
+          record.progress.stage = "complete";
+          records.set(key, { ...initial, data: JSON.stringify(record) });
+        }
+        const claim = operation === "claim" ? null :
+          await store.claimLegacyImportPreview(bucket, lookup, { now: now + 1, claimId: CLAIM });
+        const run = () => operation === "claim"
+          ? store.claimLegacyImportPreview(bucket, lookup, { now: now + 1, claimId: CLAIM })
+          : operation === "advance" ? claim.advance({ ...claim.progress, stage: "x_users", index: 0 })
+          : operation === "complete" ? claim.complete()
+          : claim.release();
+        const get = bucket.get.bind(bucket);
+        let reads = 0;
+        bucket.get = async getKey => {
+          reads++;
+          const receipt = await get(getKey);
+          return { ...receipt, etag };
+        };
+        const before = records.get(key);
+        const putCount = () => calls.filter(([method]) => method === "put").length;
+        const puts = putCount();
+        await assert.rejects(run(), error =>
+          error instanceof store.LegacyImportPreviewError && error.code === "claim_conflict");
+        assert.equal(reads, 1);
+        assert.equal(putCount(), puts, "invalid CAS receipt must stop before any PUT");
+        assert.deepEqual(records.get(key), before);
+        bucket.get = get;
+        // The same operation is still retryable on a valid fresh receipt.
+        await run();
+        assert.equal(putCount(), puts + 1);
+        assert.deepEqual(calls.filter(([method]) => method === "put").at(-1), ["put", key, before.etag]);
+        const saved = JSON.parse(records.get(key).data);
+        assert.equal(saved.status, operation === "claim" ? "claimed" :
+          operation === "complete" ? "completed" : "ready");
+        assert.equal(saved.progress.stage, operation === "advance" ? "x_users" :
+          operation === "complete" ? "complete" : "system_user");
+      }
+    }
+  }
+});
+
 test("RH-002 shared R2 preview: conditional progress PUT conflict preserves the stored cursor", async () => {
   const { bucket, records, calls } = bucketFixture();
   const input = previewInput();

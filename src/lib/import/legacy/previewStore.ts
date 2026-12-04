@@ -467,9 +467,14 @@ async function readStoredPreviewObject(object: R2ObjectBody): Promise<StoredPrev
 
 /** MIG-0645: exact CURRENT R2 stored-preview size estimator now shared with Hono. */
 export { estimateLegacyImportStoredPlanBytes } from "@flamenode/server-core/legacyImport/previewEstimate";
-function putOptions(record: StoredPreview, etagMatches?: string): R2PutOptions {
+function putOptions(record: StoredPreview, ...expected: [] | [etagMatches: string]): R2PutOptions {
+  // Only initial creation may omit the condition. A malformed GET receipt
+  // must not turn a claim/progress/completion/release CAS into a blind PUT.
+  if (expected.length === 1 && (typeof expected[0] !== "string" || expected[0].trim() === "")) {
+    throw new LegacyImportPreviewError("preview planの更新条件を確認できません。再度お試しください。", "claim_conflict");
+  }
   return {
-    ...(etagMatches ? { onlyIf: { etagMatches } } : {}),
+    ...(expected.length === 1 ? { onlyIf: { etagMatches: expected[0] } } : {}),
     httpMetadata: { contentType: "application/json; charset=utf-8" },
     customMetadata: {
       preview_version: String(PREVIEW_VERSION),
