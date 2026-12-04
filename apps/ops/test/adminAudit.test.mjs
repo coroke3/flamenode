@@ -1478,7 +1478,7 @@ test("MIG-0733 U03: 50-run history shows status, audit target and error, empty s
   assert.ok(html.includes("word-break:break-word"),"CURRENT wraps long reasons");
   assert.ok(html.includes("color:var(--accent-danger)"),"CURRENT highlights restore errors");
   assert.ok(html.includes('href="/admin/audit">監査一覧'));
-  assert.ok(html.includes('href="/admin/audit/restore" aria-current="page">復元履歴'));
+  assert.match(html, /<a(?=[^>]*href="\/admin\/audit\/restore")(?=[^>]*aria-current="page")[^>]*>復元履歴<\/a>/);
   assert.ok(html.includes('href="/admin/audit/settings">監査設定'));
   assert.ok(html.includes('<span class="fn-badge fn-badge-danger">failed</span>'));
   const boundaryRuns=Array.from({length:51},(_,i)=>({
@@ -1930,7 +1930,7 @@ test("MIG-0733 U04: audit settings route is read-only until mutation acceptance"
   assert.match(view,/設定変更は移行準備中/);
   assert.ok(view.includes('href="/admin/audit">監査一覧'));
   assert.ok(view.includes('href="/admin/audit/restore">復元履歴'));
-  assert.ok(view.includes('href="/admin/audit/settings" aria-current="page">監査設定'));
+  assert.match(view, /<a(?=[^>]*href="\/admin\/audit\/settings")(?=[^>]*aria-current="page")[^>]*>監査設定<\/a>/);
   for (const label of ["通常ログ保持","復元可能ログ保持","長期監査ログ保持","最大ペイロード","コンパクト化"]) {
     assert.ok(view.includes(label), "CURRENT read-only label: " + label);
   }
@@ -2462,8 +2462,15 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
   const globals=Object.fromEntries(["window","document","navigator","HTMLElement","HTMLInputElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
   globals.IS_REACT_ACT_ENVIRONMENT=true;
   const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  const inputPrototype=dom.window.HTMLInputElement.prototype;
+  const previousAttachEvent=inputPrototype.attachEvent;
+  const previousDetachEvent=inputPrototype.detachEvent;
   let root;
   try {
+    // ReactDOM was imported before this test's JSDOM globals, so its legacy
+    // ChangeEventPlugin may use attachEvent/propertychange for text inputs.
+    inputPrototype.attachEvent??=function(name,handler){this.addEventListener(name.replace(/^on/,""),handler);};
+    inputPrototype.detachEvent??=function(name,handler){this.removeEventListener(name.replace(/^on/,""),handler);};
     for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
     const target=document.getElementById("root");
     for(const [writeStatus,refreshStatus] of [
@@ -2486,7 +2493,11 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
       assert.ok(old);
       const field=old.querySelector('input[type="number"]');
       await React.act(async()=>{
+        field.focus();
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field),"value").set.call(field,"312");
+        const propertyChange=new dom.window.Event("propertychange",{bubbles:true});
+        Object.defineProperty(propertyChange,"propertyName",{value:"value"});
+        field.dispatchEvent(propertyChange);
         field.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
       });
       await React.act(async()=>{submit(old);submit(old);});
@@ -2540,6 +2551,8 @@ test("MIG-0733 U03: acknowledged settings save requires a fresh authorized GET, 
     }
   }finally{
     if(root)await React.act(async()=>root.unmount());
+    if(previousAttachEvent)inputPrototype.attachEvent=previousAttachEvent;else delete inputPrototype.attachEvent;
+    if(previousDetachEvent)inputPrototype.detachEvent=previousDetachEvent;else delete inputPrototype.detachEvent;
     for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
     dom.window.close();
   }
