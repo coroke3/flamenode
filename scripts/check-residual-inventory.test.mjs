@@ -892,6 +892,51 @@ test("T75: apps configs are scanned, U07 probe is allowlisted, and dependency tr
   }
 });
 
+test("T75b: case-aliased Wrangler config names and scan roots require review",()=>{
+  const fixtures=[
+    ["Wrangler.toml","Wrangler.toml"],
+    ["WRANGLER.JSON","WRANGLER.JSON"],
+    ["wrangler.JSONC","wrangler.JSONC"],
+    ["Apps/site/wrangler.toml","Apps"],
+    ["WORKERS/fast-jobs/wrangler.toml","WORKERS"],
+    ["apps/site/WRANGLER.TOML","apps/site/WRANGLER.TOML"],
+    ["apps/ops/Wrangler.Json","apps/ops/Wrangler.Json"],
+    ["workers/fast-jobs/wrangler.JSONC","workers/fast-jobs/wrangler.JSONC"],
+    ["apps/Site/wrangler.toml","apps/Site/wrangler.toml"],
+    ["apps/site/scripts/queue-cpu-probe/WRANGLER.JSONC","apps/site/scripts/queue-cpu-probe/WRANGLER.JSONC"],
+  ];
+  // Use fresh directories per case: both spellings need not be able to
+  // coexist on the host filesystem for a lookalike to require review.
+  for(const [name,expected] of fixtures) {
+    const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-casing-"));
+    try {
+      const file=resolve(temp,name);
+      mkdirSync(dirname(file),{recursive:true});
+      writeFileSync(file,'name = "synthetic"\n');
+      assert.deepEqual(findUntrackedWorkerConfigs(temp),[expected],name);
+    } finally {rmSync(temp,{recursive:true,force:true});}
+  }
+  const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-casing-controls-"));
+  try {
+    const names=["wrangler.toml","apps/site/wrangler.toml","workers/fast-jobs/wrangler.toml",
+      "apps/site/scripts/queue-cpu-probe/wrangler.jsonc",
+      "apps/site/node_modules/example/WRANGLER.JSON","workers/fast-jobs/dist/Wrangler.toml",
+      "apps/site/wrangler.toml.example","workers/fast-jobs/not-wrangler.json"];
+    for(const name of names) {
+      const file=resolve(temp,name);
+      mkdirSync(dirname(file),{recursive:true});
+      writeFileSync(file,"fixture");
+    }
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),[]);
+    // Config-shaped directories are rejected even when an alias has
+    // no regular file or contents to examine.
+    const dir=resolve(temp,"apps/ops/WRANGLER.JSONC");
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(resolve(dir,"wrangler.toml"),"fixture");
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),["apps/ops/WRANGLER.JSONC"]);
+  } finally {rmSync(temp,{recursive:true,force:true});}
+});
+
 test("T76: a symlinked apps root is rejected without traversing an external directory",
   {skip:process.platform==="win32"},()=>{
     const temp=mkdtempSync(resolve(tmpdir(),"flamenode-inventory-apps-root-"));

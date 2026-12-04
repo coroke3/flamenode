@@ -201,17 +201,21 @@ const record = (config,kind,setting,value) => ({config,kind,setting,value});
 export function findUntrackedWorkerConfigs(root) {
   const files=[];
   const scanRoots=["workers","apps"];
+  const isWranglerConfigName=name=>/^wrangler\.(?:toml|json|jsonc)$/i.test(name);
   const rootEntries=readdirSync(root,{withFileTypes:true});
   const rootByName=new Map(rootEntries.map(item=>[item.name,item]));
   // Root JSON/JSONC can shadow the legacy TOML. Both apps/ and workers/ are
   // deployment-config namespaces, so neither root may be a symlink.
   for(const item of rootEntries) {
-    if(scanRoots.includes(item.name)&&!item.isDirectory()) files.push(item.name);
+    const folded=item.name.toLowerCase();
+    // Case aliases can resolve to the canonical path on case-insensitive
+    // filesystems. Reject them everywhere instead of silently skipping a
+    // deployment namespace or allowing an alternate config to shadow it.
+    if(scanRoots.includes(folded)&&(item.name!==folded||!item.isDirectory())) files.push(item.name);
     // A tracked config must be a regular file. Reject special files (e.g.
     // FIFOs) before readFileSync can block, and flag any alternate root
     // config entry even when it is not a file.
-    if(item.name==="wrangler.toml"&&!item.isFile()) files.push(item.name);
-    if(item.name==="wrangler.json"||item.name==="wrangler.jsonc") files.push(item.name);
+    if(isWranglerConfigName(item.name)&&(item.name!=="wrangler.toml"||!item.isFile())) files.push(item.name);
   }
   function visit(dir,relative) {
     for(const item of readdirSync(dir,{withFileTypes:true})) {
@@ -219,7 +223,7 @@ export function findUntrackedWorkerConfigs(root) {
       if(IGNORED_SCAN_DIRS.has(item.name)) continue;
       // Check configuration-shaped entries before recursing or following
       // any metadata: tracked and allowlisted paths must be regular files.
-      if(/^wrangler\.(?:toml|json|jsonc)$/.test(item.name)) {
+      if(isWranglerConfigName(item.name)) {
         if(!item.isFile()||(!CONFIGS.includes(local)&&!LOCAL_PROBE_CONFIGS.has(local)))
           files.push(local);
         continue;
