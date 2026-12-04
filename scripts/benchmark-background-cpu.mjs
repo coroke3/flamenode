@@ -1836,9 +1836,25 @@ export function limitRecommendation(oneItemMaxMs) {
  * 4-12 ms the number is not trustworthy -> INCONCLUSIVE (never an approval).
  */
 export function backgroundVerdict(maxMs, noiseMs = 0, resolutionMs = 0) {
-  const base = judge(maxMs, BUDGET_MS, { kind: "lt", noiseMs, resolutionMs });
   if (maxMs != null && noiseMs >= 4 && maxMs >= 4 && maxMs <= 12) return "INCONCLUSIVE";
-  return base;
+  // cpuFromProfile emits integer microseconds divided by 1000. Preserve
+  // those exact receipts at the strict budget boundary; a decimal
+  // subtraction such as 8.001 - 0.001 can round below 8 in binary64.
+  // Do not quantize arbitrary historical non-microsecond observations.
+  const exactUs = ms => {
+    if (!Number.isFinite(ms) || ms < 0) return null;
+    const us = Math.round(ms * 1000);
+    return Number.isSafeInteger(us) && us / 1000 === ms ? us : null;
+  };
+  const maxUs = exactUs(maxMs), noiseUs = exactUs(noiseMs), resolutionUs = exactUs(resolutionMs);
+  if (maxUs !== null && noiseUs !== null && resolutionUs !== null) {
+    const budgetUs = BUDGET_MS * 1000;
+    // Subtract from the bounded budget rather than adding large integers.
+    if (maxUs < budgetUs - resolutionUs) return "PASS";
+    if (maxUs - noiseUs >= budgetUs) return "FAIL";
+    return "INCONCLUSIVE";
+  }
+  return judge(maxMs, BUDGET_MS, { kind: "lt", noiseMs, resolutionMs });
 }
 export function judgeBackground(values, noiseMs = 0, resolutionMs = 0) {
   const stats = summarize(values);

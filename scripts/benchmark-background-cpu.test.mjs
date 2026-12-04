@@ -4743,3 +4743,43 @@ test("MIG-0610: ordinary profiler build identity is checked outside the sample w
   assert.ok(checks[0] < run.indexOf('call("Profiler.start"'));
   assert.ok(checks[1] > run.indexOf('call("Profiler.stop"'));
 });
+
+test("MIG-0610: exact microsecond verdict preserves strict upper and noise-subtracted budget boundaries", () => {
+  const fromUs = (max, noise, resolution) =>
+    backgroundVerdict(max / 1000, noise / 1000, resolution / 1000);
+  const oracle = (max, noise, resolution) =>
+    noise >= 4000 && max >= 4000 && max <= 12000 ? "INCONCLUSIVE" :
+      max + resolution < 8000 ? "PASS" :
+        max - noise >= 8000 ? "FAIL" : "INCONCLUSIVE";
+  // All integer microsecond pairs immediately below, at, and above the
+  // strict upper boundary, including the observed resolution floor.
+  for (let max = 0; max <= 7901; max++) {
+    for (const delta of [-1, 0, 1]) {
+      const resolution = 8000 - max + delta;
+      if (resolution < 100) continue;
+      assert.equal(fromUs(max, 0, resolution), oracle(max, 0, resolution));
+    }
+  }
+  // Every baseline from 0 to 8 ms at the exact net-failure boundary;
+  // preserve the D-14-1 noise guard's inclusive 4..12 ms window.
+  for (let noise = 0; noise <= 8000; noise++) {
+    for (const delta of [-1, 0, 1]) {
+      const max = 8000 + noise + delta;
+      for (const resolution of [100, 101, 1000, 4000]) {
+        assert.equal(fromUs(max, noise, resolution), oracle(max, noise, resolution));
+      }
+    }
+  }
+  // Non-microsecond historical diagnostics retain the original judge.
+  for (const [max, noise, resolution] of [
+    [7.8999, 0.1, 0.1], [8.0004, 0.0004, 0.1],
+    [7.8, 0.1, 0.20001], [12.0001, 4, 0.1],
+    [null, 0, 0.1],
+  ]) {
+    assert.equal(backgroundVerdict(max, noise, resolution),
+      judge(max, BUDGET_MS, { kind: "lt", noiseMs: noise, resolutionMs: resolution }));
+  }
+  assert.equal(fromUs(8001, 1, 100), "FAIL");
+  assert.equal(fromUs(12000, 4000, 100), "INCONCLUSIVE");
+  assert.equal(fromUs(12001, 4001, 100), "FAIL");
+});
