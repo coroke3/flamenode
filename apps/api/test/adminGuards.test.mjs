@@ -890,6 +890,16 @@ test("combined admission read fallback preserves ToS and CostGuard failure class
     seedBase(d1.sqlite);
     seedCookieSession(d1.sqlite);
     if (failure === "banned") d1.sqlite.exec('UPDATE "user" SET is_banned = 1');
+    if (failure === "tos-required" || failure === "banned-and-tos" || failure === "moderator-and-tos") {
+      d1.sqlite.exec('UPDATE "user" SET is_tos_accepted = 0');
+    }
+    if (failure === "tos-reaccept" || failure === "moderator-and-reaccept") {
+      d1.sqlite.exec("INSERT INTO terms_versions VALUES ('major-new', 'major', 100, 1)");
+    }
+    if (failure === "banned-and-tos") d1.sqlite.exec('UPDATE "user" SET is_banned = 1');
+    if (failure === "moderator" || failure === "moderator-and-tos" || failure === "moderator-and-reaccept") {
+      d1.sqlite.exec('UPDATE "user" SET role = \'moderator\'');
+    }
     if (failure === "disabled" || failure === "active-exception") {
       const padded = "[ " + " ".repeat(100000) + JSON.stringify("admin_announcement_broadcast") + " ]";
       const exception = failure === "active-exception";
@@ -982,6 +992,22 @@ test("combined admission read fallback preserves ToS and CostGuard failure class
   assert.equal((await identityFailure.response.json()).reason, "banned");
   assert.equal(identityFailure.reads, 2, "session and ToS; no CostGuard fallback after identity denial");
   assert.equal(identityFailure.attempts, 3);
+  // The joined-read fallback must stop at every identity denial, not just BAN.
+  // Count attempts as well as successful reads; no resource mutation or audit.
+  for (const [failure, reason] of [
+    ["tos-required", "tos_required"],
+    ["tos-reaccept", "tos_reaccept_required"],
+    ["moderator", "forbidden"],
+    ["banned-and-tos", "banned"],
+    ["moderator-and-tos", "tos_required"],
+    ["moderator-and-reaccept", "tos_reaccept_required"],
+  ]) {
+    const denied = await run(failure);
+    assert.equal(denied.response.status, 403, failure);
+    assert.equal((await denied.response.json()).reason, reason, failure);
+    assert.equal(denied.reads, 2, failure + ": session and ToS only");
+    assert.equal(denied.attempts, 3, failure + ": include failed joined read");
+  }
 });
 
 test("requiredRole default is admin (moderator denied); null allows any authenticated user", async () => {
