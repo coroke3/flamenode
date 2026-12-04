@@ -11,6 +11,7 @@ import { extractYoutubeId } from "../../../../src/lib/youtube/id.ts";
 import { isCanonicalXId, normalizeXId } from "../../../../src/lib/utils/xid.ts";
 import { normalizeStaticVideoDetail } from "../../../../src/lib/publicData/staticVideoDetailCore.ts";
 import { snapshotAccessFromEnv, type SnapshotAccess } from "../lib/snapshotEnv.ts";
+import { assertSitemapBuildSources } from "../lib/sitemapBuildSource.ts";
 import {
   loadSitemapVideosSnapshot,
   loadVideoDetailPayload,
@@ -260,6 +261,12 @@ export async function GET(): Promise<Response> {
     loadUserBuildData(),
   ]);
   const { videos, videoPages } = videoBuild;
+  // Event and user builders memoize independently. Refuse to compose a fixture
+  // result with configured snapshots (or vice versa) in one public sitemap.
+  assertSitemapBuildSources(access ? "snapshot" : "fixture", [
+    { name: "events", source: events.source },
+    { name: "users", source: users.source },
+  ]);
   // The user page builder already loaded, verified and normalized users/index.
   // Reuse its generation timestamp; a second source read can race an in-progress
   // snapshot publish and doubles the build-time artifact read for this key.

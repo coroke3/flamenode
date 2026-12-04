@@ -8,6 +8,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { assertSitemapBuildSources } from "./sitemapBuildSource.ts";
 
 const DIST_ROOT = fileURLToPath(new URL("../../dist/", import.meta.url));
 
@@ -112,4 +113,24 @@ test("MIG-0627 U02a: built sitemap metadata helpers reject duplicate canonical a
   assert.throws(() => canonicalHref(canonical + canonical.replace("/v1", "/v2"), "fixture"), /exactly one canonical/);
   assert.throws(() => openGraphType(type + type), /must not repeat og:type/);
   assert.throws(() => openGraphType(type + type.replace("video.other", "website")), /must not repeat og:type/);
+});
+
+
+test("MIG-0627 U02a: sitemap composition refuses mixed fixture/snapshot source modes", () => {
+  assert.doesNotThrow(() => assertSitemapBuildSources("fixture", [
+    { name: "events", source: "fixture" },
+    { name: "users", source: "fixture" },
+  ]));
+  assert.doesNotThrow(() => assertSitemapBuildSources("snapshot", [
+    { name: "events", source: "snapshot" },
+    { name: "users", source: "snapshot" },
+  ]));
+  assert.throws(() => assertSitemapBuildSources("snapshot", [
+    { name: "events", source: "fixture" },
+    { name: "users", source: "snapshot" },
+  ]), /events build source/);
+  assert.throws(() => assertSitemapBuildSources("fixture", [
+    { name: "events", source: "fixture" },
+    { name: "users", source: "snapshot" },
+  ]), /users build source/);
 });
