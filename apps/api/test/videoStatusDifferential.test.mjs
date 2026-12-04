@@ -186,6 +186,62 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0603 review queue: SQLite BINARY cursor ordering and related-event membership across UTF-8 IDs", async () => {
+    const { findNextPendingReviewVideoId } = await import("@flamenode/server-core/video/reviewQueueOrder");
+    const sqlite = createSqlite();
+    seed(sqlite);
+    try {
+      const scopes = ["scope A", "scope B", "missing", undefined];
+      for (const id of scopes.slice(0, 2)) {
+        sqlite.prepare("INSERT INTO events (id,title,visibility_status,created_at,updated_at) VALUES (?,?,'public',1,1)").run(id, id);
+      }
+      const keys = ["A", "a", "a-", "a_", "z", "é", "e\u0301", "日", "\ue000", "\u{10000}", "😀", "🧩"];
+      const rows = [], links = new Map();
+      const times = [-1, 0, 1000];
+      for (let n = 0; n < times.length; n++) for (let j = 0; j < keys.length; j++) {
+        const id = keys[j] + ":" + n, created_at = times[n];
+        const status = (j + n) % 4 !== 0 ? "pending" : ["public", "private", "voided"][n];
+        const primary = scopes[j % 2], related = [];
+        if (j % 3 !== 0) related.push(primary);
+        if (j % 3 === 1) related.push(scopes[1 - j % 2]);
+        sqlite.prepare(`INSERT INTO videos (
+          id,primary_event_id,creator_x_user_id,submitted_by_user_id,creator_display_name,
+          title,visibility_status,created_at,updated_at
+        ) VALUES (?,?,'x_creator','u-recipient','Creator',?,?,?,?)`).run(id, primary, id, status, created_at, created_at);
+        for (const eventId of related) sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES (?,?)").run(id, eventId);
+        rows.push({ id, created_at, status });
+        links.set(id, related);
+      }
+      const snapshot = () => [
+        sqlite.prepare("SELECT id,primary_event_id,visibility_status,created_at,updated_at FROM videos ORDER BY id").all(),
+        sqlite.prepare("SELECT video_id,event_id FROM video_events ORDER BY video_id,event_id").all(),
+      ];
+      const saved = snapshot();
+      const d1 = createVideoStatusD1(sqlite), db = drizzle(d1, { schema });
+      // SQLite UTF-8 BINARY order differs from JS UTF-16 order for some
+      // supplementary-plane IDs; use a byte comparator, not localeCompare.
+      const compare = (a, b) => a.created_at - b.created_at || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id));
+      const cursors = [...rows, ...[-2,-1,0,1,999,1000,1001].flatMap(created_at =>
+        ["", "\ue000", "\u{10000}", "zzzz"].map(id => ({ id, created_at })))];
+      let found = 0, empty = 0;
+      for (const current of cursors) for (const eventId of scopes) {
+        const expected = rows.filter(row => row.status === "pending" &&
+          compare(row, current) < 0 && (eventId === undefined || links.get(row.id).includes(eventId)))
+          .sort((a,b) => compare(b,a))[0]?.id ?? null;
+        const before = d1.stats.statements;
+        const actual = await findNextPendingReviewVideoId(db, current, eventId === undefined ? undefined : { eventId });
+        assert.equal(actual, expected);
+        assert.equal(d1.stats.statements - before, 1);
+        if (actual === null) empty++; else found++;
+      }
+      assert.deepEqual([found, empty], [170, 86]);
+      assert.deepEqual(snapshot(), saved);
+      assert.equal(d1.stats.batches, 0);
+      assert.equal(d1.stats.writes, 0);
+    } finally { sqlite.close(); }
+  });
+
   // Execute the planned D1 writes against the migrated SQLite schema.
   // This tests persistence, not the full audit/R2 action adapter.
   function applyMutationPlan(sqlite, plan) {
