@@ -369,7 +369,7 @@ test("MIG-0721 U03b: picker cancel, confirm, hash and history preserve the exist
   });
 });
 
-test("MIG-0721 U03b: one injected create call retains a failed draft and success clears it before navigation", async () => {
+test("MIG-0721 U03b: one injected create call retains a failed draft and blocks replay after an unverified success", async () => {
   const writes = [], destinations = [];
   let navigate;
   const ports = { ...eventNewPorts,
@@ -399,13 +399,38 @@ test("MIG-0721 U03b: one injected create call retains a failed draft and success
     assert.equal(container.querySelector('[name="title"]').value, "New event title");
     assert.ok(dom.window.localStorage.getItem(key));
     assert.deepEqual(destinations, []);
+    assert.equal(container.querySelector('button[type="submit"]')?.disabled, true,
+      "a success-shaped receipt with a mismatched event ID requires readback before retry");
     await React.act(async () => submit());
-    assert.equal(writes.length, 3);
-    await React.act(async () => writes[2].resolve({ ok: true, eventId: "new-event" }));
+    assert.equal(writes.length, 2, "unknown create outcome must not be replayed");
+    assert.deepEqual(destinations, []);
+  });
+});
+
+
+test("MIG-0721 U03b: confirmed create clears its draft before navigating to the event editor", async () => {
+  const writes = [], destinations = [];
+  let navigate;
+  const ports = { ...eventNewPorts,
+    createEvent: data => new Promise(resolve => writes.push({ data, resolve })),
+    router: { push: href => { destinations.push(href); void navigate(href); }, refresh() { assert.fail("create with eventId must push"); } },
+  };
+  await withEventNew({ ...ports, fetchFn: async () => json(200, eventNew) }, async ({ dom, container, router, change }) => {
+    navigate = href => router.navigate(href);
+    await change("id", "new-event");
+    await change("title", "New event title");
+    await React.act(async () => dom.window.dispatchEvent(new dom.window.Event("pagehide")));
+    const key = eventDraftKey("admin-account");
+    assert.ok(dom.window.localStorage.getItem(key));
+    await React.act(async () => {
+      container.querySelector("form").dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].data.get("title"), "New event title");
+    await React.act(async () => writes[0].resolve({ ok: true, eventId: "new-event" }));
     assert.deepEqual(destinations, ["/manage/events/new-event/edit"]);
     assert.equal(container.querySelector("form"), null);
     assert.equal(dom.window.document.querySelector('[role="alertdialog"]'), null);
-    await React.act(async () => dom.window.dispatchEvent(new dom.window.Event("pagehide")));
     assert.equal(dom.window.localStorage.getItem(key), null);
   });
 });
