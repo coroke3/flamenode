@@ -14,6 +14,7 @@ for (const key of ["window", "document", "navigator", "HTMLElement", "Node"]) {
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { createRoot } = await import("react-dom/client");
+const { flushSync } = await import("react-dom");
 const json = (status, body) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const preview = {
@@ -33,6 +34,7 @@ async function mount(props) {
   await React.act(async () => root.render(React.createElement(AdminSpreadsheetImportPreview, props)));
   return {
     host,
+    rerenderSync: (nextProps) => flushSync(() => root.render(React.createElement(AdminSpreadsheetImportPreview, nextProps))),
     rerender: async (nextProps) => {
       await React.act(async () => root.render(React.createElement(AdminSpreadsheetImportPreview, nextProps)));
       await flush();
@@ -136,6 +138,107 @@ test("MIG-0737 U01: apply is single-use, sends preview token only after explicit
     assert.doesNotMatch(ui.host.innerHTML, /SECRET_PREVIEW_TOKEN_12345/);
     assert.match(ui.host.textContent, /反映完了/);
   } finally { await ui.cleanup(); }
+});
+
+test("MIG-0737 RH-008: confirmation cannot spend a retired preview or reenter an apply", async () => {
+  for (const scenario of ["table", "transport", "aba", "input", "reenter", "throw", "cancel", "normal"]) {
+    const requests = [];
+    let confirmations = 0, imported = 0;
+    let ui;
+    const fetchFn = async (_, init) => {
+      const body = JSON.parse(init.body); requests.push(["original", body]);
+      return json(200, body.dryRun ? preview : result);
+    };
+    const otherFetch = async (_, init) => {
+      const body = JSON.parse(init.body); requests.push(["replacement", body]);
+      return json(200, body.dryRun ? preview : result);
+    };
+    const props = { table: "videos", tableLabel: "動画", fetchFn,
+      onImported: () => { imported++; },
+      confirmApply: () => {
+        confirmations++;
+        if (confirmations > 1) return true;
+        if (scenario === "table" || scenario === "aba") {
+          ui.rerenderSync({ ...props, table: "events", tableLabel: "イベント" });
+          if (scenario === "aba") ui.rerenderSync(props);
+        } else if (scenario === "transport") {
+          ui.rerenderSync({ ...props, fetchFn: otherFetch });
+        } else if (scenario === "input") {
+          const input = ui.host.querySelector("textarea");
+          const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+          flushSync(() => {
+            setter.call(input, "id,title\n2,changed");
+            input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+          });
+        } else if (scenario === "reenter") {
+          const button = [...ui.host.querySelectorAll("button")].find(b => b.textContent.trim() === "確認後に反映");
+          button.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+        } else if (scenario === "throw") throw Error("PRIVATE_CONFIRM_FAILURE");
+        return scenario !== "cancel";
+      } };
+    ui = await mount(props);
+    try {
+      await typeText(ui, "id,title\n1,alpha");
+      await click(ui, "サーバーで確認");
+      await click(ui, "確認後に反映");
+      const expected = scenario === "reenter" || scenario === "normal" ? 1 : 0;
+      assert.equal(confirmations, 1, scenario);
+      assert.equal(requests.filter(([,body]) => !body.dryRun).length, expected, scenario);
+      assert.equal(imported, expected, scenario);
+      assert.doesNotMatch(ui.host.innerHTML, /SECRET_PREVIEW_TOKEN|PRIVATE_CONFIRM_FAILURE/);
+      if (["table", "transport", "aba", "input"].includes(scenario)) {
+        assert.equal(ui.host.querySelector('[aria-label="サーバープレビュー"]'), null, scenario);
+        assert.equal(ui.host.querySelectorAll("button")[1].disabled, true, scenario);
+        // Fresh explicit preview in the new scope is permitted.
+        await click(ui, "サーバーで確認");
+        assert.equal(requests.length, 2);
+        assert.equal(requests[1][0], scenario === "transport" ? "replacement" : "original");
+        assert.equal(requests[1][1].table, scenario === "table" ? "events" : "videos");
+        assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+      }
+      if (scenario === "throw") {
+        assert.match(ui.host.textContent, /確認操作を完了できませんでした/);
+        assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+      }
+      if (scenario === "cancel") assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+      if (expected) {
+        assert.match(ui.host.textContent, /反映完了/);
+        assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+      }
+    } finally { await ui.cleanup(); }
+  }
+});
+
+test("MIG-0737 RH-008: acknowledged write with failed refresh stays acknowledged and cannot be replayed", async () => {
+  for (const asyncFailure of [false, true]) {
+    const requests = [];
+    let refreshes = 0;
+    const ui = await mount({ table: "videos", tableLabel: "動画", confirmApply: () => true,
+      fetchFn: async (_, init) => {
+        const body = JSON.parse(init.body); requests.push(body);
+        return json(200, body.dryRun ? preview : { ...result, pendingPublicReflection: true });
+      },
+      onImported: () => {
+        refreshes++;
+        if (asyncFailure) return Promise.reject(Error("PRIVATE_REFRESH_FAILURE"));
+        throw Error("PRIVATE_REFRESH_FAILURE");
+      } });
+    try {
+      await typeText(ui, "id,title\n1,alpha");
+      await click(ui, "サーバーで確認");
+      await click(ui, "確認後に反映");
+      assert.equal(refreshes, 1);
+      assert.equal(requests.length, 2);
+      assert.match(ui.host.textContent, /反映完了.*公開ページへの反映/);
+      assert.match(ui.host.querySelector('[role="alert"]').textContent, /反映は完了しましたが、一覧を再取得できませんでした/);
+      assert.doesNotMatch(ui.host.innerHTML, /SECRET_PREVIEW_TOKEN|PRIVATE_REFRESH_FAILURE/);
+      assert.equal(ui.host.querySelector("textarea").value, "");
+      const apply = ui.host.querySelectorAll("button")[1];
+      assert.equal(apply.disabled, true);
+      await React.act(async () => apply.click());
+      assert.equal(requests.length, 2);
+    } finally { await ui.cleanup(); }
+  }
 });
 
 test("MIG-0737 U01: failed or oversized preview never unlocks apply", async () => {

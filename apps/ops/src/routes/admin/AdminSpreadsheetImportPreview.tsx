@@ -11,6 +11,7 @@ import {
 } from "../../api/adminSpreadsheetImport.js";
 
 type PreviewSnapshot = {
+  generation: number;
   draftFingerprint: string;
   fetchFn: OpsFetch;
   data: SpreadsheetImportPreview;
@@ -42,6 +43,12 @@ export function AdminSpreadsheetImportPreview({
   const requestId = React.useRef(0);
   const inFlight = React.useRef(false);
   const pendingRequest = React.useRef<AbortController | null>(null);
+  const confirming = React.useRef(false);
+  const scopeRef = React.useRef<{ table: string; fetchFn: OpsFetch } | null>(null);
+  function currentScope() {
+    const scope = scopeRef.current;
+    return scope && scope.table === table && scope.fetchFn === fetchFn ? scope : null;
+  }
 
   const draft = React.useMemo<SpreadsheetImportDraft>(
     () => ({ table, text, hasHeader, delimiter, mode }),
@@ -50,7 +57,8 @@ export function AdminSpreadsheetImportPreview({
   const fingerprint = spreadsheetImportFingerprint(draft);
   // Guard on render as well as in effects: a changed table/transport must never display
   // a preview from the previous table or authenticated session, even transiently.
-  const currentPreview = preview && preview.draftFingerprint === fingerprint && preview.fetchFn === fetchFn
+  const currentPreview = preview && preview.generation === requestId.current &&
+    preview.draftFingerprint === fingerprint && preview.fetchFn === fetchFn
     ? preview.data : null;
   const applyLimit = currentPreview
     ? Math.min(currentPreview.applyMaxRows, MAX_IMPORT_APPLY_ROWS) : MAX_IMPORT_APPLY_ROWS;
@@ -67,17 +75,21 @@ export function AdminSpreadsheetImportPreview({
     setMessage(null);
     setError(null);
   }
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
+    // A committed table/transport lifetime must retire synchronously, including
+    // A -> B -> A or unmount inside the host's confirmation callback.
+    const scope = { table, fetchFn };
+    scopeRef.current = scope;
     resetPreview();
-    // A table/identity change invalidates in-memory previews and in-flight requests.
     return () => {
+      if (scopeRef.current === scope) scopeRef.current = null;
       requestId.current += 1;
       pendingRequest.current?.abort();
     };
   }, [table, fetchFn]);
 
   async function readFile(file: File | null): Promise<void> {
-    if (!file || busy || inFlight.current) return;
+    if (!file || !currentScope() || busy || inFlight.current || confirming.current) return;
     resetPreview();
     const id = requestId.current;
     if (file.size > MAX_IMPORT_FILE_BYTES) {
@@ -104,7 +116,7 @@ export function AdminSpreadsheetImportPreview({
   }
 
   async function dryRun(): Promise<void> {
-    if (inFlight.current) return;
+    if (!currentScope() || inFlight.current || confirming.current || busy) return;
     if (!draft.text.trim() || draft.text.length > MAX_IMPORT_TEXT_CHARS) {
       setError("入力が空か、文字数の上限を超えています。");
       return;
@@ -123,7 +135,7 @@ export function AdminSpreadsheetImportPreview({
       if (result.status !== "ok") {
         setError("サーバー確認に失敗しました。権限、機能設定、入力内容を確認してください。");
       } else {
-        setPreview({ draftFingerprint: fingerprint, fetchFn, data: result.data });
+        setPreview({ generation: id, draftFingerprint: fingerprint, fetchFn, data: result.data });
         const limit = Math.min(result.data.applyMaxRows, MAX_IMPORT_APPLY_ROWS);
         setMessage(result.data.rowCount > limit
           ? `プレビューは有効です。反映は${limit}行以下に分割してください。`
@@ -139,12 +151,27 @@ export function AdminSpreadsheetImportPreview({
   }
 
   async function apply(): Promise<void> {
-    if (!preview || !canApply || inFlight.current || preview.fetchFn !== fetchFn) return;
+    const scope = currentScope();
+    if (!scope || !preview || !canApply || inFlight.current || confirming.current ||
+        preview.fetchFn !== fetchFn || preview.generation !== requestId.current) return;
     const issued = preview;
-    if (!confirmApply(`${mode === "upsert" ? "UPSERT" : "INSERT"} で ${issued.data.rowCount} 行を反映します。続行しますか？`)) {
+    const generation = requestId.current;
+    let confirmed = false;
+    confirming.current = true;
+    try {
+      confirmed = confirmApply(`${mode === "upsert" ? "UPSERT" : "INSERT"} で ${issued.data.rowCount} 行を反映します。続行しますか？`);
+    } catch {
+      if (currentScope() === scope && generation === requestId.current) {
+        setError("確認操作を完了できませんでした。反映は実行していません。");
+      }
       return;
+    } finally {
+      confirming.current = false;
     }
-    if (issued.draftFingerprint !== spreadsheetImportFingerprint(draft)) return;
+    // The callback can synchronously retire this view, edit its input, or
+    // try to invoke a second action. A captured draft is not a live receipt.
+    if (!confirmed || currentScope() !== scope || generation !== requestId.current ||
+        inFlight.current || issued.draftFingerprint !== spreadsheetImportFingerprint(draft)) return;
     inFlight.current = true;
     const controller = new AbortController();
     pendingRequest.current = controller;
@@ -173,7 +200,15 @@ export function AdminSpreadsheetImportPreview({
         ? summary + "。公開ページへの反映は、静的データの再生成が完了するまでしばらく時間がかかることがあります。"
         : summary);
       setText("");
-      await onImported?.();
+      try {
+        await onImported?.();
+      } catch {
+        // The canonical write has already been acknowledged. A refresh
+        // failure is not a failed write and must not revive the token.
+        if (id === requestId.current && currentScope() === scope) {
+          setError("反映は完了しましたが、一覧を再取得できませんでした。再反映せず、最新の一覧を確認してください。");
+        }
+      }
     } finally {
       if (pendingRequest.current === controller) {
         pendingRequest.current = null;
