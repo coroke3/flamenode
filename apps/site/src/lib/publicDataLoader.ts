@@ -142,6 +142,9 @@ function publicUrl(value: unknown): string | undefined {
   const url = value.trim();
   if (!url || url.length > 2048) return undefined;
   if (url.startsWith("/")) {
+    // Network-path references can match the synthetic base origin while
+    // still selecting a different host when rendered on the real site.
+    if (url.startsWith("//")) return undefined;
     // WHATWG URL strips embedded tabs/CR/LF, so "/\\t/evil.example" resolves
     // to "//evil.example" unless forbidden characters are rejected first.
     if (/[\\\u0000-\u0020\u007f]/.test(url)) return undefined;

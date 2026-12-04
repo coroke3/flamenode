@@ -113,6 +113,36 @@ test("MIG-0403 regression: URL-parser control characters cannot turn snapshot pa
  }
 });
 
+test("MIG-0403 regression: network-path references never pass the synthetic base origin check",async()=>{
+ const unsafe=[];
+ for(const prefix of ["//","///","////","/////"]){
+  for(const host of ["snapshot.invalid","SNAPSHOT.INVALID","snapshot.invalid:443","username@snapshot.invalid","snapshot.invalid:0443","%73napshot.invalid"]){
+   for(const suffix of ["/img.png","?x=1","#frag",""])unsafe.push(prefix+host+suffix);
+  }
+ }
+ for(const url of unsafe){
+  for(const [kind,fields] of [
+   ["video",["creatorIconUrl","creatorYoutubeChannelUrl"]],
+   ["user",["iconUrl","youtubeChannelUrl"]],
+   ["event",["iconUrl","imageUrl"]],
+  ]){
+   const base={kind,id:"public_demo",title:"Public"};
+   const dto=await loadAs({...base,...Object.fromEntries(fields.map(field=>[field,url]))});
+   assert.deepEqual(dto,base,JSON.stringify(url));
+  }
+ }
+ for(const url of ["/","/brand/icon.png?size=128&theme=dark","/path//internal","/%2F%2Fsnapshot.invalid",
+  "https://snapshot.invalid/icon.png","http://example.com/i.png"]){
+  const dto=await loadAs({kind:"event",id:"public_demo",title:"Public",iconUrl:url,imageUrl:url});
+  assert.equal(dto.iconUrl,url);
+  assert.equal(dto.imageUrl,url);
+ }
+ const trimmed=await loadAs({kind:"user",id:"public_demo",title:"Public",
+  iconUrl:"  //snapshot.invalid/a  ",youtubeChannelUrl:"  /brand/icon.png  "});
+ assert.equal(trimmed.iconUrl,undefined);
+ assert.equal(trimmed.youtubeChannelUrl,"/brand/icon.png");
+});
+
 test("MIG-0403 regression: ordinary site-relative paths and HTTPS sources retain their original values",async()=>{
  const user=await loadAs({
   kind:"user",id:"user_icon",title:"User",
