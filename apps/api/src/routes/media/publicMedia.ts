@@ -13,11 +13,15 @@ function safePublicErrorSummary(error: unknown): string {
 }
 
 export const MAX_PUBLIC_MEDIA_BYTES = 5 * 1024 * 1024;
+// Local cache-read work bound, not a measured Workers CPU limit.
+export const MAX_CACHED_MEDIA_CHUNKS = 65_536;
 /**
- * 公開メディア画像はエッジおよびブラウザで効率的にキャッシュし、D1/R2リクエストを抑制する。
+ * URL may stop being public when its owner/event/video is unpublished.
+ * Browsers and shared CDNs must revalidate at the origin on every request.
  */
-export const PUBLIC_MEDIA_CACHE_CONTROL =
-  "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400";
+export const PUBLIC_MEDIA_CACHE_CONTROL = "no-store";
+/** Cache API stores bytes only; every origin hit still performs a fresh D1 ACL check. */
+const PUBLIC_MEDIA_INTERNAL_CACHE_CONTROL = "public, max-age=0, s-maxage=604800";
 
 const PUBLIC_MEDIA_NAMESPACES = [
   "video-icons",
@@ -39,6 +43,18 @@ const MEDIA_UNAVAILABLE_HEADERS = {
   "cache-control": "no-store",
   "retry-after": "30",
 };
+
+/** Denial or missing R2 bytes can be temporary: a republished URL must not
+ * remain a cached 404 at browsers or shared CDN edges. */
+function mediaNotFoundResponse(): Response {
+  return new Response("Not found", {
+    status: 404,
+    headers: {
+      "cache-control": PUBLIC_MEDIA_CACHE_CONTROL,
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
 
 function mediaUnavailableResponse(message: string): Response {
   return new Response(message, {
@@ -144,97 +160,182 @@ function getEdgeCache(): Cache | null {
   }
 }
 
-function getMediaCacheKey(
+export function getMediaByteCacheKey(
   request: Request | undefined,
   rawKey: string,
+  kind: "public" | "slot",
 ): Request | null {
-  if (!request) return null;
+  if (!request || !rawKey || rawKey.length > 1024) return null;
   try {
     const url = new URL(request.url);
-    // Keep the request's real zone hostname, but drop cache-buster query strings.
-    const encodedKey = rawKey.split("/").map(encodeURIComponent).join("/");
-    const normalizedUrl = `${url.origin}/api/media/${encodedKey}`;
-    return new Request(normalizedUrl, { method: "GET" });
+    // Encode exact UTF-16 units into a URL-normalization-safe alphabet. Never
+    // reuse legacy path-based cache entries or change the ACL/R2 raw key.
+    let encodedKey = "";
+    for (let i = 0; i < rawKey.length; i++) {
+      encodedKey += rawKey.charCodeAt(i).toString(16).padStart(4, "0");
+    }
+    return new Request(`${url.origin}/_flamenode_internal/media-cache-v2/${kind}/${encodedKey}`, { method: "GET" });
   } catch {
     return null;
   }
 }
 
-type MediaAccessCacheEntry = {
-  allowed: boolean;
-  expiresAt: number;
-};
+/**
+ * Compatibility test hook. There is deliberately no isolate ACL cache:
+ * a public -> private transition must be visible to the next origin request.
+ */
+export function clearPublicMediaAccessCacheForTest(): void {}
 
-const ACCESS_CHECK_CACHE_MAX_ENTRIES = 2_000;
-const ACCESS_CHECK_CACHE_TTL_MS = 10 * 60 * 1_000;
-const ACCESS_CHECK_NEGATIVE_CACHE_TTL_MS = 60 * 1_000;
-
-const globalState = globalThis as typeof globalThis & {
-  __flamenodePublicMediaAccessCache?: Map<string, MediaAccessCacheEntry>;
-};
-const accessCache =
-  globalState.__flamenodePublicMediaAccessCache ?? new Map<string, MediaAccessCacheEntry>();
-globalState.__flamenodePublicMediaAccessCache = accessCache;
-
-export function clearPublicMediaAccessCacheForTest(): void {
-  accessCache.clear();
+/** Called only AFTER the request's fresh D1 visibility check. Cached bytes are not authorization. */
+/** Discard only an unused, unlocked Cache API body. Never wait on a tee sibling. */
+export function discardUnusedCacheResponseBody(response: Response | null | undefined): void {
+  try {
+    const body = response?.body;
+    if (body && !body.locked && !response.bodyUsed) {
+      void body.cancel().catch(() => undefined);
+    }
+  } catch {
+    // Cache body cleanup is best effort, not an authorization or origin error.
+  }
 }
 
-function getCachedAccess(rawKey: string, now: number): boolean | null {
-  const entry = accessCache.get(rawKey);
-  if (!entry) return null;
-  if (entry.expiresAt <= now) {
-    accessCache.delete(rawKey);
+/** Read an untrusted Cache API body with bounded retained byte storage.
+ * A cap on bytes alone does not bound the number of transport chunks.
+ * Copy each admitted chunk immediately, and never wait for cancellation.
+ * Authorization, metadata and response policy remain with the caller.
+ */
+export async function readCachedMediaBytes(body: ReadableStream<Uint8Array>, lengthHeader: string | null = null) {
+  // A missing Content-Length is allowed, but a present one must describe
+  // exactly the cached representation. Never reuse truncated bytes or its ETag.
+  let limit = MAX_PUBLIC_MEDIA_BYTES;
+  if (lengthHeader !== null) {
+    if (!/^[0-9]+$/.test(lengthHeader)) return null;
+    limit = Number(lengthHeader);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PUBLIC_MEDIA_BYTES) return null;
+  }
+  const reader = body.getReader();
+  let buffer = new Uint8Array(0);
+  let totalBytes = 0;
+  let chunks = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      // Count empty chunks too. Exact-cap bodies still require an EOF receipt.
+      if (++chunks > MAX_CACHED_MEDIA_CHUNKS) throw new Error("cache body exceeds chunk budget");
+      if (!(value instanceof Uint8Array)) throw new TypeError("invalid cache body chunk");
+      const nextBytes = totalBytes + value.byteLength;
+      if (nextBytes > limit) throw new Error("cache body exceeds admitted length");
+      if (value.byteLength === 0) continue;
+      if (nextBytes > buffer.length) {
+        const grown = new Uint8Array(Math.min(limit,
+          Math.max(4096, buffer.length * 2, nextBytes)));
+        grown.set(buffer.subarray(0, totalBytes));
+        buffer = grown;
+      }
+      buffer.set(value, totalBytes);
+      totalBytes = nextBytes;
+    }
+    if (lengthHeader !== null && totalBytes !== limit) return null;
+    return totalBytes > 0 ? buffer.subarray(0, totalBytes) : null;
+  } catch {
+    try { void reader.cancel().catch(() => undefined); } catch {}
     return null;
+  } finally {
+    reader.releaseLock();
   }
-  return entry.allowed;
 }
 
-function setCachedAccess(rawKey: string, allowed: boolean, now: number): void {
-  while (accessCache.size >= ACCESS_CHECK_CACHE_MAX_ENTRIES) {
-    const firstKey = accessCache.keys().next().value;
-    if (!firstKey) break;
-    accessCache.delete(firstKey);
-  }
-  const ttl = allowed ? ACCESS_CHECK_CACHE_TTL_MS : ACCESS_CHECK_NEGATIVE_CACHE_TTL_MS;
-  accessCache.set(rawKey, { allowed, expiresAt: now + ttl });
+/** Cache bytes must describe a complete identity-coded representation.
+ * We rebuild headers rather than forwarding Content-Range/Content-Encoding;
+ * dropping either from a partial or coded representation changes its meaning.
+ */
+export function isCompleteCachedMediaRepresentation(headers: Headers): boolean {
+  return !headers.has("content-range") && isIdentityMediaContentEncoding(headers.get("content-encoding"));
 }
 
-/** Cache API hitはCloudflare binding取得やD1/R2照合より前に返す。 */
-export async function getCachedPublicMediaResponse(
+/** Both the R2 origin and cache rebuild image headers without Content-Encoding.
+ * Only a complete identity-coded representation may use those headers.
+ * R2 omits absent metadata (undefined); Headers.get uses null.
+ */
+export function isIdentityMediaContentEncoding(encoding: unknown): boolean {
+  return encoding == null ||
+    (typeof encoding === "string" && encoding.trim().toLowerCase() === "identity");
+}
+
+// RFC entity-tags contain an opaque quoted string, which may itself contain
+// commas or asterisks. Cached metadata must contain exactly one valid tag.
+export function isValidMediaEtag(value: string | null | undefined): value is string {
+  return typeof value === "string" && /^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+}
+
+/** Weak comparison for conditional GET; validate the entire list before 304. */
+export function matchesMediaIfNoneMatch(condition: string | null | undefined, etag: string): boolean {
+  if (!condition || !isValidMediaEtag(etag)) return false;
+  const value = condition.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (value === "*") return true;
+  const expected = etag.replace(/^W\//, "");
+  const token = /(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/y;
+  let offset = 0;
+  let matched = false;
+  while (offset < value.length) {
+    // HTTP list syntax permits empty members and optional SP/HTAB.
+    if (value[offset] === " " || value[offset] === "\t" || value[offset] === ",") {
+      offset++;
+      continue;
+    }
+    token.lastIndex = offset;
+    const tag = token.exec(value);
+    if (!tag) return false;
+    if (tag[0].replace(/^W\//, "") === expected) matched = true;
+    offset = token.lastIndex;
+    while (value[offset] === " " || value[offset] === "\t") offset++;
+    if (offset === value.length) break;
+    if (value[offset] !== ",") return false;
+    offset++;
+  }
+  return matched;
+}
+
+async function getCachedPublicMediaResponse(
   request: Request,
   rawKey: string,
 ): Promise<Response | null> {
   if (!isValidPublicMediaKey(rawKey)) return null;
   const cache = getEdgeCache();
-  const cacheKey = getMediaCacheKey(request, rawKey);
+  const cacheKey = getMediaByteCacheKey(request, rawKey, "public");
   if (!cache || !cacheKey) return null;
 
+  let cached: Response | null | undefined;
   try {
-    const cached = await cache.match(cacheKey);
-    if (!cached) return null;
-    const ifNoneMatch = request.headers.get("If-None-Match");
+    cached = await cache.match(cacheKey);
+    if (!cached || cached.status !== 200 || !isCompleteCachedMediaRepresentation(cached.headers)) return null;
+    // Edge Cache API entries are byte hints, not trusted response metadata.
+    // Old/poisoned entries must not forward redirects, cookies, or other
+    // headers that were never produced by the current public media contract.
+    const contentType = normalizePublicMediaContentType(cached.headers.get("content-type"));
     const cachedEtag = cached.headers.get("etag");
-    if (
-      ifNoneMatch &&
-      cachedEtag &&
-      ifNoneMatch.split(",").some((candidate) => {
-        const normalized = candidate.trim();
-        return (
-          normalized === "*" ||
-          normalized.replace(/^W\//, "") === cachedEtag.replace(/^W\//, "")
-        );
-      })
-    ) {
-      return new Response(null, {
-        status: 304,
-        headers: new Headers(cached.headers),
-      });
+    if (!contentType || !isValidMediaEtag(cachedEtag)) return null;
+    // Validate the actual bytes and any declared length before serving or 304.
+    if (!cached.body) return null;
+    const cachedBytes = await readCachedMediaBytes(cached.body, cached.headers.get("content-length"));
+    if (!cachedBytes) return null;
+    const safeHeaders = new Headers({
+      "content-type": contentType,
+      "etag": cachedEtag,
+      "cache-control": PUBLIC_MEDIA_CACHE_CONTROL,
+      "x-content-type-options": "nosniff",
+    });
+    const ifNoneMatch = request.headers.get("If-None-Match");
+    if (matchesMediaIfNoneMatch(ifNoneMatch, cachedEtag)) {
+      return new Response(null, { status: 304, headers: safeHeaders });
     }
-    return cached;
+    return new Response(cachedBytes, { status: 200, headers: safeHeaders });
   } catch {
     // Cache miss / lookup error, continue to D1/R2 on the origin path.
     return null;
+  } finally {
+    discardUnusedCacheResponseBody(cached);
   }
 }
 
@@ -242,43 +343,37 @@ export async function servePublicMedia(
   env: PublicMediaEnv,
   rawKey: string,
   request?: Request,
-  options?: { skipEdgeCacheLookup?: boolean; waitUntil?: (promise: Promise<unknown>) => void },
+  options?: { waitUntil?: (promise: Promise<unknown>) => void },
 ): Promise<Response> {
-  if (!isValidPublicMediaKey(rawKey)) return new Response("Not found", { status: 404 });
+  if (!isValidPublicMediaKey(rawKey)) return mediaNotFoundResponse();
 
   const namespace = getPublicMediaNamespace(rawKey)!;
 
   const ifNoneMatch = request?.headers.get("If-None-Match");
   const cache = getEdgeCache();
-  const cacheKey = getMediaCacheKey(request, rawKey);
+  const cacheKey = getMediaByteCacheKey(request, rawKey, "public");
 
-  if (request && !options?.skipEdgeCacheLookup) {
+  // Access status is mutable. A cached 200 or 304 may NEVER bypass this read.
+  const publicUrl = `/api/media/${rawKey}`;
+  let allowed: { allowed: number } | null;
+  try {
+    allowed = await env.DB.prepare(PUBLIC_MEDIA_ACCESS_SQL)
+      .bind(rawKey, namespace, publicUrl)
+      .first<{ allowed: number }>();
+  } catch (error) {
+    console.error(
+      "[public-media] D1 access check failed",
+      safePublicErrorSummary(error),
+    );
+    return mediaUnavailableResponse("Media access check unavailable");
+  }
+  if (allowed?.allowed !== 1) return mediaNotFoundResponse();
+
+  // Reuse immutable image bytes without reusing the cached ACL or public HTTP headers.
+  if (request) {
     const cached = await getCachedPublicMediaResponse(request, rawKey);
     if (cached) return cached;
   }
-
-  const now = Date.now();
-  let isAllowed = getCachedAccess(rawKey, now);
-
-  if (isAllowed === null) {
-    const publicUrl = `/api/media/${rawKey}`;
-    let allowed: { allowed: number } | null = null;
-    try {
-      allowed = await env.DB.prepare(PUBLIC_MEDIA_ACCESS_SQL)
-        .bind(rawKey, namespace, publicUrl)
-        .first<{ allowed: number }>();
-    } catch (error) {
-      console.error(
-        "[public-media] D1 access check failed",
-        safePublicErrorSummary(error),
-      );
-      return mediaUnavailableResponse("Media access check unavailable");
-    }
-    isAllowed = allowed?.allowed === 1;
-    setCachedAccess(rawKey, isAllowed, now);
-  }
-
-  if (!isAllowed) return new Response("Not found", { status: 404 });
 
   let obj: R2ObjectBody | null;
   try {
@@ -290,37 +385,48 @@ export async function servePublicMedia(
     );
     return mediaUnavailableResponse("Media storage unavailable");
   }
-  if (!obj) return new Response("Not found", { status: 404 });
+  if (!obj) return mediaNotFoundResponse();
 
-  const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
-  if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
-    await cancelR2BodyBestEffort(obj);
-    return new Response("Not found", { status: 404 });
+  let response: Response;
+  try {
+    const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
+    // R2 stores HTTP encoding metadata separately from the body. This route
+    // does not decode it or forward that header. Reject before returning any
+    // bytes, validating an ETag, or creating a public cache copy.
+    if (!isIdentityMediaContentEncoding(obj.httpMetadata?.contentEncoding)) {
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return mediaNotFoundResponse();
+    }
+    if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return mediaNotFoundResponse();
+    }
+
+    const headers = new Headers();
+    headers.set("content-type", contentType);
+    headers.set("etag", obj.httpEtag);
+    headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
+    headers.set("x-content-type-options", "nosniff");
+    if (matchesMediaIfNoneMatch(ifNoneMatch, obj.httpEtag)) {
+      // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
+      // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return new Response(null, { status: 304, headers });
+    }
+
+    response = new Response(obj.body, { headers });
+  } catch (error) {
+    // Header/response construction failed before ownership was transferred to the response.
+    // Do not await cancellation here: a pending cleanup must not delay the original failure.
+    void cancelR2BodyBestEffort(obj).catch(() => undefined);
+    throw error;
   }
-
-  const headers = new Headers();
-  headers.set("content-type", contentType);
-  headers.set("etag", obj.httpEtag);
-  headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
-  headers.set("x-content-type-options", "nosniff");
-  if (
-    ifNoneMatch &&
-    ifNoneMatch.split(",").some((candidate) => {
-      const normalized = candidate.trim();
-      return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag;
-    })
-  ) {
-    // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
-    // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
-    await cancelR2BodyBestEffort(obj);
-    return new Response(null, { status: 304, headers });
-  }
-
-  const response = new Response(obj.body, { headers });
   if (cache && cacheKey) {
     try {
       const waitUntil = options?.waitUntil;
-      const putPromise = cache.put(cacheKey, response.clone()).catch(() => undefined);
+      const cacheCopy = response.clone();
+      cacheCopy.headers.set("cache-control", PUBLIC_MEDIA_INTERNAL_CACHE_CONTROL);
+      const putPromise = cache.put(cacheKey, cacheCopy).catch(() => undefined);
       if (waitUntil) {
         waitUntil(putPromise);
       } else {
