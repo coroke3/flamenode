@@ -277,6 +277,27 @@ test("MIG-0651 / MIG-0652 shared stage-question predicate is exact, case-sensiti
     put("near-prefix", "stage_permissionX");
     put("case-mismatch", "Stage_permission_2");
     put("general", "general");
+    // Match CURRENT's exact equality/startsWith classifier, not LIKE,
+    // case folding, trimming, Unicode normalization or an active-only key rule.
+    const boundaryCases = [
+      ["stage-empty-suffix", "stage_permission_", true, 1],
+      ["stage-extra-underscore", "stage_permission__", true, 1],
+      ["stage-nul-suffix", "stage_permission_\0", true, 1],
+      ["stage-composed", "stage_permission_\u00e9", true, 1],
+      ["stage-decomposed", "stage_permission_e\u0301", true, 1],
+      ["stage-supplementary", "stage_permission_\u{1f600}", true, 1],
+      ["stage-extra-inactive", "stage_permission_legacy", true, 0],
+      ["general-nul-exact", "stage_permission\0", false, 1],
+      ["general-nul-prefix", "stage_permi\0ssion_2", false, 1],
+      ["general-leading-space", " stage_permission", false, 1],
+      ["general-trailing-space", "stage_permission ", false, 1],
+      ["general-fullwidth-underscore", "stage_permission\uff3f2", false, 1],
+      ["general-upper-prefix", "STAGE_permission_2", false, 1],
+      ["general-inactive", "general_legacy", false, 0],
+    ];
+    for (const [id, key, , active] of boundaryCases) {
+      put(id, key, { is_active: active });
+    }
 
     const rows = await db.select({ id: eventCustomQuestions.id })
       .from(eventCustomQuestions)
@@ -285,10 +306,18 @@ test("MIG-0651 / MIG-0652 shared stage-question predicate is exact, case-sensiti
 
     assert.deepEqual(rows.map(row => row.id).sort(), [
       "stage-exact-inactive", "stage-prefixed",
-    ]);
+      ...boundaryCases.filter(([, , stage]) => stage).map(([id]) => id),
+    ].sort());
     assert.equal(statements.length, 1);
     assert.ok(statements[0].params.includes("stage_permission"));
     assert.ok(statements[0].params.includes("stage_permission_"));
+
+    const generalRows = await loadGeneralCustomQuestionsForFreeVideo(db, "ev-stage");
+    assert.deepEqual(generalRows.map(row => row.id).sort(), [
+      "near-prefix", "case-mismatch", "general",
+      ...boundaryCases.filter(([, , stage, active]) => !stage && active === 1).map(([id]) => id),
+    ].sort());
+    assert.equal(statements.length, 2, "key predicate and active general read each use one SELECT");
   } finally {
     sqlite.close();
   }
