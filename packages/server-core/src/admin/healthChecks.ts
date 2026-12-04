@@ -367,9 +367,12 @@ const LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES = 256;
 const MAX_SAFE_DIAGNOSTIC_INTEGER = 9007199254740991;
 
 function readDiagnosticRowField(row: unknown, index: number, name: string): unknown {
-  if (Array.isArray(row)) return row[index];
-  if (row && typeof row === "object") return (row as Record<string, unknown>)[name];
-  throw new Error("invalid diagnostic row");
+  if (!row || typeof row !== "object") throw new Error("invalid diagnostic row");
+  // D1 projects ordinary own data fields. Missing or accessor-backed
+  // columns cannot establish a complete provider receipt.
+  const field = Object.getOwnPropertyDescriptor(row, Array.isArray(row) ? String(index) : name);
+  if (!field || !("value" in field)) throw new Error("invalid diagnostic row field");
+  return field.value;
 }
 
 function diagnosticNonNegativeSafeInteger(value: unknown): number {
@@ -671,7 +674,7 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
     LIMIT 5
   `) as unknown[];
 
-  if (rows.length === 0) throw new Error("missing diagnostic summary");
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error("missing diagnostic summary");
   const first = rows[0];
   const invalidCount = diagnosticNonNegativeSafeInteger(readDiagnosticRowField(first, 0, "invalid_count"));
   if (invalidCount !== 0) throw new Error("invalid like-count diagnostic input");

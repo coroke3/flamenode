@@ -5499,6 +5499,76 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U06: staged health receipt fields must be own data columns", async () => {
+    const {
+      runBoundedReservationGroupUserMixCandidate,
+      runBoundedSlotDuplicateStartTimeCandidate,
+      runBoundedLikeCountDriftCandidate,
+      runBoundedNotificationFailedVolumeCandidate,
+      runBoundedAuditRetentionCandidate,
+    } = await import("@flamenode/server-core/admin/healthChecks");
+    const cases = [
+      [runBoundedReservationGroupUserMixCandidate,
+        ["reservation_group_id", "total_count", "sample_ok"], ["g", 1, 1], [null, 0, 1], 1],
+      [runBoundedSlotDuplicateStartTimeCandidate,
+        ["left_id", "right_id", "total_count", "sample_ok"], ["a", "b", 1, 1], [null, null, 0, 1], 1],
+      [runBoundedLikeCountDriftCandidate,
+        ["invalid_count", "drift_count", "id", "id_bytes", "stored", "actual", "diff",
+          "threshold", "ratio_threshold", "ratio_triggered"],
+        ["0", "1", "v", 1, "6", "0", "6", "5", "0", 0],
+        ["0", "0", null, null, null, null, null, null, null, null], 1],
+      [runBoundedNotificationFailedVolumeCandidate,
+        ["notification_id", "notification_type", "total_count", "sample_ok", "seq"],
+        ["n", "video_bulk", 1, 1, 1], [null, null, 0, 1, null], 1],
+      [runBoundedAuditRetentionCandidate,
+        ["id", "table_name", "total_candidates", "sample_ok"], ["a", "seed", 1, 1], [null, null, 0, 1], 2],
+    ];
+    let getterCalls = 0;
+    for (const [runner, keys, full, empty, expectedReads] of cases) {
+      const execute = async (receipt, accepted, count) => {
+        let reads = 0;
+        const db = {
+          all: async () => { reads++; return receipt; },
+          select: () => ({ from: () => ({ limit: async () => { reads++; return []; } }) }),
+        };
+        if (accepted) {
+          const result = await runner(db);
+          assert.equal(result.count, count);
+          assert.equal(result.samples.length, count);
+        } else {
+          await assert.rejects(() => runner(db), /diagnostic/);
+        }
+        assert.equal(reads, expectedReads);
+      };
+      for (const [values, count] of [[full, 1], [empty, 0]]) {
+        const named = () => Object.fromEntries(keys.map((key, index) => [key, values[index]]));
+        for (const row of [Object.freeze([...values]), Object.freeze(named()),
+          Object.assign(Object.create(null), named())]) {
+          await execute([row], true, count);
+        }
+        for (let index = 0; index < keys.length; index++) {
+          for (const positional of [false, true]) {
+            const field = positional ? String(index) : keys[index];
+            const make = () => positional ? [...values] : named();
+            const missing = make();
+            delete missing[field];
+            await execute([missing], false, count);
+            const accessor = make();
+            Object.defineProperty(accessor, field, { get() { getterCalls++; return values[index]; } });
+            await execute([accessor], false, count);
+            const inherited = make();
+            delete inherited[field];
+            const proto = Object.create(Object.getPrototypeOf(inherited));
+            Object.defineProperty(proto, field, { value: values[index] });
+            Object.setPrototypeOf(inherited, proto);
+            await execute([inherited], false, count);
+          }
+        }
+      }
+    }
+    assert.equal(getterCalls, 0);
+  });
+
   test("MIG-0626 U06: retention diagnosis bounds the entire UTF-8 JSON response without changing samples or count", async () => {
     const path = "/api/admin-read/ops/health/checks/audit_logs_retention_candidates";
     const prefix = "retention-byte-bound-";
