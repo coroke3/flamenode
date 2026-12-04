@@ -22,6 +22,10 @@ export function isInvalidDiagnosticReceipt(data: object): data is InvalidDiagnos
   return "diagnosticError" in data && data.diagnosticError === "invalid_receipt";
 }
 
+// Diagnostics require one complete JSON media type, not an arbitrary suffix.
+// Keep the strict receipt grammar aligned with the existing MIG-0804 benchmark.
+const DIAGNOSTIC_JSON_MEDIA_TYPE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*[!#$%&'*+.^_`|~0-9a-z-]+[ \t]*=[ \t]*(?:[!#$%&'*+.^_`|~0-9a-z-]+|"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"))*[ \t]*$/i;
+
 async function validatedDiagnosticRead<T>(
   fetchFn: OpsFetch,
   path: string,
@@ -48,7 +52,7 @@ async function validatedDiagnosticRead<T>(
         (status !== 200 && (status < 400 || status > 599)) ||
         response.ok !== (status === 200) ||
         (received200 && (
-          response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json" ||
+          !DIAGNOSTIC_JSON_MEDIA_TYPE.test(response.headers.get("content-type") ?? "") ||
           // Catalog and selected-check JSON are whole application receipts.
           // A Content-Range header cannot certify a complete diagnosis.
           response.headers.get("content-range") !== null))) {

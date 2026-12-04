@@ -1964,6 +1964,57 @@ test("MIG-0736 diagnostic transport refuses unexpected 2xx, redirected and non-J
   }
 });
 
+test("MIG-0736 diagnostic transport requires a complete singleton JSON media type", async () => {
+  const cases = [
+    [(fn) => getAdminHealth(fn, false), { status: "all", results: operationalResults, error: null }],
+    [(fn) => getAdminHealth(fn, true), { status: "all", results: deepResults, error: null }],
+    [(fn) => getAdminSecurity(fn, true), { status: "all", ran: true, results: securityResults, error: null }],
+    [(fn) => getAdminWorkers(fn), { snapshot: workerMonitoringFixture(), error: null }],
+    [(fn) => getAdminIntegrity(fn, true), { ran: false, results: [] }],
+  ];
+  const validTypes = [
+    "application/json", "Application/JSON; charset=UTF-8",
+    "application/json ; charset=utf-8", 'application/json; note="a,b;c"',
+    'application/json; charset="utf-8"; version=2',
+  ];
+  const invalidTypes = [
+    "application/json;", "application/json; charset", "application/json; charset=",
+    'application/json; note="unfinished', "application/json; charset=utf-8, text/html",
+    "application/json; charset=utf-8, application/json",
+  ];
+  const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
+  for (const [read, dto] of cases) {
+    for (const mime of validTypes) {
+      let calls = 0, decoded = 0;
+      const receipt = await read(async () => {
+        calls++;
+        return { status: 200, ok: true, type: "basic", redirected: false,
+          headers: new Headers({ "content-type": mime }),
+          json: async () => { decoded++; return dto; } };
+      });
+      assert.equal(receipt.status, "ok");
+      assert.equal(receipt.data.diagnosticError, undefined);
+      assert.equal(calls, 1);
+      assert.equal(decoded, 1);
+    }
+    const malformed = invalidTypes.map(mime => new Headers({ "content-type": mime }));
+    const combined = new Headers();
+    combined.append("content-type", "application/json; charset=utf-8");
+    combined.append("content-type", "application/json");
+    malformed.push(combined);
+    for (const headers of malformed) {
+      let calls = 0, decoded = 0;
+      assert.deepEqual(await read(async () => {
+        calls++;
+        return { status: 200, ok: true, type: "basic", redirected: false, headers,
+          json: async () => { decoded++; return dto; } };
+      }), invalid);
+      assert.equal(calls, 1);
+      assert.equal(decoded, 0);
+    }
+  }
+});
+
 test("MIG-0736 U01/U02: a ranged HTTP 200 invalidates rather than retains a previous diagnosis", async () => {
   const cases = [
     [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results: operationalResults, error: null }],
