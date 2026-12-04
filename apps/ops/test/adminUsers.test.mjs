@@ -470,10 +470,10 @@ test("MIG-0731: privileged user reads reject followed and opaque receipts before
   ];
   for (const [invoke, payload] of operations) {
     for (const metadata of [
-      ...[200, 401, 403, 404, 501].map(status => ({ status, redirected: true })),
-      ...[301, 302, 303, 307, 308].map(status => ({ status, redirected: false })),
-      { status: 0, type: "opaque" }, { status: 200, type: "opaque" },
-      { status: 200, type: "opaqueredirect" },
+      ...[200, 401, 403, 404, 501].map(status => ({ status, ok: status >= 200 && status < 300, redirected: true })),
+      ...[301, 302, 303, 307, 308].map(status => ({ status, ok: false, redirected: false })),
+      { status: 0, ok: false, type: "opaque" }, { status: 200, ok: true, type: "opaque" },
+      { status: 200, ok: true, type: "opaqueredirect" },
       { status: 200, ok: true, type: "error" },
       { status: 200, ok: false, type: "basic" },
       { status: 200, ok: "true", type: "basic" },
@@ -2789,5 +2789,41 @@ test("MIG-0731 U02/U04: timely final receipt retains success, CAS conflict and a
       assert.equal(reads,1);
     }
     assert.equal(calls,1);
+  }
+});
+
+
+test("MIG-0731 U02: every privileged read status must agree with the native HTTP ok flag", async () => {
+  const operations = [
+    api => api.getUsers({ view: "discord", q: "test" }),
+    api => api.getUserDetail("u1"),
+    api => api.getUserEdit("u1"),
+  ];
+  const invalid = [
+    { status: 200, ok: false },
+    { status: 401, ok: true },
+    { status: 403, ok: true },
+    { status: 404, ok: true },
+    { status: 501, ok: true },
+    { status: 503, ok: true },
+    { status: 0, ok: false },
+    { status: 600, ok: false },
+    { status: 200.5, ok: false },
+  ];
+  for (const invoke of operations) {
+    for (const scenario of invalid) {
+      let calls = 0, bodyReads = 0;
+      const api = createAdminUsersApi(async () => {
+        calls++;
+        return {
+          ...scenario, redirected: false, type: "basic",
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => { bodyReads++; return fixture; },
+        };
+      });
+      assert.deepEqual(await invoke(api), { status: "unavailable" }, JSON.stringify(scenario));
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0, "contradictory status metadata is rejected before body parsing");
+    }
   }
 });
