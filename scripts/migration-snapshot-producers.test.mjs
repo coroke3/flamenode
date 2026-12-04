@@ -1987,6 +1987,81 @@ test("SEC-558: snapshot read budget counts executions, not preparations or reuse
   } finally { sqlite.close(); }
 });
 
+test("SEC-558: overlay preserves independent remote bindings and counts terminal attempts", async () => {
+  const log = [], localLog = [];
+  const source = {
+    prepare(sql) {
+      return {
+        bind(...values) {
+          return {
+            async all() {
+              log.push({ sql, values });
+              return { results: values.length ? [{ id: values[0] }] : [] };
+            },
+          };
+        },
+      };
+    },
+  };
+  const local = {
+    prepare(sql) {
+      localLog.push(sql);
+      return { bind() { return { async all() { return { results: [{ id: 9 }] }; } }; } };
+    },
+  };
+  const counter = { n: 0 };
+  const routed = overlayDb(limitedDb(source, counter, 4), local);
+  const sql = "SELECT ? AS id";
+  const unbound = routed.prepare(sql);
+  const first = unbound.bind(1), second = first.bind(2), third = unbound.bind(3);
+  assert.notEqual(first, second);
+  assert.notEqual(first, unbound);
+  assert.equal(counter.n, 0);
+  assert.deepEqual(log, []);
+  const results = await Promise.all([first.first(), second.all(), third.first(), first.all()]);
+  assert.deepEqual(results, [{ id: 1 }, { results: [{ id: 2 }] }, { id: 3 }, { results: [{ id: 1 }] }]);
+  assert.deepEqual(log, [1, 2, 3, 1].map(id => ({ sql, values: [id] })));
+  assert.equal(counter.n, 4);
+  await assert.rejects(second.all(), /request budget of 4 statements exceeded/);
+  assert.equal(counter.n, 4);
+  assert.equal(log.length, 4);
+  assert.deepEqual(localLog, []);
+  assert.deepEqual(await routed.prepare("SELECT id FROM static_artifacts").bind().all(), { results: [{ id: 9 }] });
+  assert.deepEqual(localLog, ["SELECT id FROM static_artifacts"]);
+  assert.equal(counter.n, 4);
+});
+
+
+test("SEC-558: overlay rebinds preserve an unresolved or failed sibling read and unbound identity", async () => {
+  const counter={n:0}, issued=[], pending=[];
+  const db={prepare(sql){return {bind(...params){return {all(){
+    issued.push({sql,params});
+    return new Promise((resolve,reject)=>pending.push({resolve,reject}));
+  }};}};}};
+  const routed=overlayDb(limitedDb(db,counter,5),{prepare(){throw Error("unexpected scratch");}});
+  const base=routed.prepare("SELECT ? AS id");
+  const a=base.bind(1), b=a.bind(2);
+  const p=a.first(), q=b.all(), unbound=base.all();
+  const later=a.bind(3), r=later.first();
+  assert.deepEqual(issued.map(x=>x.params),[[1],[2],[],[3]]);
+  assert.equal(counter.n,4);
+  pending[3].resolve({results:[{id:3}]});
+  pending[1].reject(Error("synthetic read failure"));
+  pending[2].resolve({results:[]});
+  pending[0].resolve({results:[{id:1}]});
+  assert.equal((await r).id,3);
+  await assert.rejects(q,/synthetic read failure/);
+  assert.deepEqual(await unbound,{results:[]});
+  assert.deepEqual(await p,{id:1});
+  const retry=b.first();
+  assert.deepEqual(issued[4].params,[2]);
+  pending[4].resolve({results:[]});
+  assert.equal(await retry,null);
+  assert.equal(counter.n,5);
+  await assert.rejects(a.all(),/request budget of 5 statements exceeded/);
+  assert.equal(issued.length,5);
+});
+
 test("SEC-558: terminal budget accounts failed reads and leaves local tracking available", async () => {
   const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
   const scratch = new DatabaseSync(":memory:");
@@ -2004,8 +2079,7 @@ test("SEC-558: terminal budget accounts failed reads and leaves local tracking a
     });
     const counter = { n: 0 };
     const routed = overlayDb(limitedDb(reader.db, counter, 2), d1(scratch));
-    const read = routed.prepare("SELECT ? AS id");
-    read.bind(1);
+    const read = routed.prepare("SELECT ? AS id").bind(1);
     await assert.rejects(read.first(), /D1 API request failed/);
     assert.equal(counter.n, 1);
     assert.equal(reader.statements(), 1);

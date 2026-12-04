@@ -474,21 +474,27 @@ export function overlayDb(remote: D1Like, local: D1Like): D1Like {
     prepare(sql: string) {
       if (isLocalTrackingStatement(sql)) return local.prepare(sql);
       const base = remote.prepare(sql);
-      let bound: { all(): Promise<{ results?: unknown[] }> } | null = null;
-      const statement = {
+      // Preserve limitedDb's independent bind receipts through the overlay.
+      // A later bind must not change the parameters of an earlier statement.
+      type RemoteStatement = {
+        bind(...values: unknown[]): RemoteStatement;
+        all(): Promise<{ results?: unknown[] }>;
+        first(): Promise<unknown>;
+      };
+      const statement = (params: unknown[] = []): RemoteStatement => ({
         bind(...values: unknown[]) {
-          bound = base.bind(...values) as typeof bound;
-          return statement;
+          return statement(values);
         },
         async all() {
-          return (bound ?? (base.bind() as typeof bound))!.all();
+          const bound = base.bind(...params) as { all(): Promise<{ results?: unknown[] }> };
+          return bound.all();
         },
         async first() {
-          const rows = (await statement.all()).results ?? [];
+          const rows = (await (base.bind(...params) as { all(): Promise<{ results?: unknown[] }> }).all()).results ?? [];
           return rows[0] ?? null;
         },
-      };
-      return statement as never;
+      });
+      return statement() as never;
     },
   };
 }
