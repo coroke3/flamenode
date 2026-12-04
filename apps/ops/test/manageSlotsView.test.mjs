@@ -6,8 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { groupDisplaySlots, partLabels } from "../.test-dist/apps/ops/src/routes/manage/slotParts.js";
 import { SlotList, slotStatusLabel, slotTimeLabel, slotVideoHref, validateSlotListOperation } from "../.test-dist/apps/ops/src/routes/manage/SlotList.js";
-import { EventSlots, EventSlotsView, bindSlotWriteIntents } from "../.test-dist/apps/ops/src/routes/manage/EventSlots.js";
-import { createManageSlotListActionPort } from "../.test-dist/apps/ops/src/api/manageSlotListWrites.js";
+import { EventSlots, EventSlotsView, bindSlotWriteIntents, selectSlotWriteActions, createCanonicalSlotRowPort } from "../.test-dist/apps/ops/src/routes/manage/EventSlots.js";
 
 const slot = (id, opts = {}) => ({
   id, event_id: "ev id", slot_label: null, start_time: null, sort_order: 0,
@@ -1709,10 +1708,79 @@ test("MIG-0722 U03a: submitted row intent requires literal true at both view and
   }
 });
 
+test("MIG-0722 U03c row-only scope is explicit, exact and mutually exclusive with the full bundle", () => {
+  let calls = 0;
+  const fetchFn = async () => { calls++; throw Error("no request during admission"); };
+  const other = async () => { calls++; throw Error("wrong provider"); };
+  const full = { onGenerate: async () => ({ok:true}), onClearAvailable: async () => ({ok:true}),
+    onAction: async () => ({ok:true}), canManageSubmittedSlots:true };
+  for (const authority of [undefined, null, {}, {eventId:"ev2",fetchFn,canManageSubmittedSlots:true},
+    {eventId:"ev1",fetchFn:other,canManageSubmittedSlots:true},
+    {eventId:"ev1",fetchFn,canManageSubmittedSlots:"true"},
+    {eventId:"ev1",fetchFn}]) {
+    assert.equal(createCanonicalSlotRowPort("ev1",fetchFn,authority),undefined);
+  }
+  for (const eventId of [""," ev1","ev1 ",".","a/b","日本語","a".repeat(65)]) {
+    assert.equal(createCanonicalSlotRowPort(eventId,fetchFn,{eventId,fetchFn,canManageSubmittedSlots:true}),undefined);
+  }
+  for (const capability of [false,true]) {
+    const row=createCanonicalSlotRowPort("ev1",fetchFn,{eventId:"ev1",fetchFn,canManageSubmittedSlots:capability});
+    assert.equal(row.canManageSubmittedSlots,capability);
+    assert.equal(selectSlotWriteActions(full,row),null);
+    assert.equal(selectSlotWriteActions({onAction:full.onAction},undefined),null);
+    assert.equal(selectSlotWriteActions(undefined,row).batch,undefined);
+    assert.equal(selectSlotWriteActions(full,undefined).batch,full);
+    const html=render(React.createElement(EventSlotsView,{eventId:"ev id",status:"all",data:data(),rowWriteActions:row}));
+    assert.match(html,/すべて選択/);
+    assert.doesNotMatch(html,/一括生成|空き枠を全削除/);
+    assert.equal(/作品のみ解放/.test(html),capability);
+    const ambiguous=render(React.createElement(EventSlotsView,{eventId:"ev id",status:"all",data:data(),writeActions:full,rowWriteActions:row}));
+    assert.doesNotMatch(ambiguous,/すべて選択|一括生成|空き枠を全削除/);
+    const empty=render(React.createElement(EventSlotsView,{eventId:"ev id",status:"all",data:data({
+      total:0,counts:{available:0,reserved:0,submitted:0},slots:[]}),rowWriteActions:row}));
+    assert.match(empty,/枠の追加機能は移行中/);
+    assert.doesNotMatch(empty,/上のフォームから作成/);
+  }
+  assert.equal(calls,0);
+});
+
+test("MIG-0722 U03c candidate authority rotation retires confirmations and rejects an old provider", async () => {
+  await withSlotDom(async (dom,root)=>{
+    const initial=data();
+    const canonical={...initial,event:{...initial.event,id:"ev1"},slots:initial.slots.map(row=>({...row,event_id:"ev1"}))};
+    const calls=[];
+    const port=name=>async(path,init)=>{
+      calls.push([name,init.method,path]);
+      assert.equal(init.method,"GET","no write from stale confirmation");
+      return new Response(JSON.stringify(canonical),{status:200,headers:{"content-type":"application/json"}});
+    };
+    const a=port("A"),b=port("B"),authority={eventId:"ev1",fetchFn:a,canManageSubmittedSlots:true};
+    const button=text=>[...dom.window.document.querySelectorAll("button")].find(x=>x.textContent.trim()===text);
+    const draw=(fetchFn,rowWriteAuthority)=>React.act(async()=>root.render(React.createElement(MemoryRouter,null,
+      React.createElement(EventSlots,{eventId:"ev1",fetchFn,rowWriteAuthority}))));
+    const wait=async predicate=>{
+      for(let i=0;i<10&&!predicate();i++)await React.act(async()=>{await new Promise(r=>setImmediate(r))});
+      assert.ok(predicate());
+    };
+    await draw(a,authority);
+    await wait(()=>!!button("削除"));
+    await React.act(async()=>button("削除").click());
+    assert.ok(button("実行する"));
+    await draw(b,authority);
+    await wait(()=>dom.window.document.body.textContent.includes("User <name>"));
+    assert.equal(button("削除"),undefined);
+    assert.equal(button("実行する"),undefined);
+    await draw(b,{eventId:"ev1",fetchFn:b,canManageSubmittedSlots:false});
+    await wait(()=>!!button("削除"));
+    assert.equal(button("作品のみ解放"),undefined);
+    assert.equal(button("実行する"),undefined);
+    assert.doesNotMatch(dom.window.document.body.textContent,/一括生成|空き枠を全削除/);
+    assert.deepEqual(calls.map(x=>x.slice(0,2)),[["A","GET"],["B","GET"]]);
+  });
+});
+
 test("MIG-0722 U03c: real row transport settles through the authorized readback lifecycle", async () => {
-  // Test-only whole-operation sentinels satisfy the existing all-or-nothing
-  // view contract. They are never invoked; no generate/clear implementation
-  // or protected route is implied by this staged integration test.
+  // Real row-only candidate: no fake generate/clear callbacks or route activation.
   const knownConflict="対象に空き枠以外または存在しない枠があります。";
   for(const [writeStatus,readStatus,conflictMessage,invalidHeaders] of [[200,200],[409,200],
     [409,200,knownConflict],[409,403,knownConflict],[503,200],[403,403],[503,503],
@@ -1742,9 +1810,7 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
           {ok:true,message:"CANONICAL_SUCCESS",created:1,pendingPublicReflection:true}:
           {ok:false,message:conflictMessage??"PRIVATE_PROVIDER"}),{status:writeStatus,headers:invalidHeaders??{"content-type":"application/json"}});
       };
-      const port=createManageSlotListActionPort(fetchFn,"ev1",true);
-      const writeActions={...port,onGenerate:async()=>assert.fail("unimplemented generate"),
-        onClearAvailable:async()=>assert.fail("unimplemented clear")};
+      const rowWriteAuthority={eventId:"ev1",fetchFn,canManageSubmittedSlots:true};
       const body=()=>dom.window.document.body.textContent;
       const button=text=>[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()===text);
       const waitFor=async predicate=>{
@@ -1752,8 +1818,10 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
         assert.ok(predicate(),body());
       };
       await React.act(async()=>root.render(React.createElement(MemoryRouter,null,
-        React.createElement(EventSlots,{eventId:"ev1",fetchFn,writeActions}))));
+        React.createElement(EventSlots,{eventId:"ev1",fetchFn,rowWriteAuthority}))));
       await waitFor(()=>body().includes("User <name>"));
+      assert.doesNotMatch(body(), /一括生成|空き枠を全削除/);
+      assert.ok(button("作品のみ解放"));
       await React.act(async()=>button("削除").click());
       assert.equal(requests.length,1);
       await React.act(async()=>button("実行する").click());

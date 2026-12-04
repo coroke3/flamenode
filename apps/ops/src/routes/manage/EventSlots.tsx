@@ -7,14 +7,52 @@ import { listSlots, normalizeSlotFilter, validCombinedManageSlots, type ManageSl
 import { SlotList, type SlotListOperation, type SlotListActionResult } from "./SlotList.js";
 import { SlotBatchForm, slotBatchSuccessMessage, type SlotGenerateRequest, type SlotMutationResult } from "./SlotBatchForm.js";
 import { planSlotGenerate, planSlotClearAvailable, planSlotListAction, type SlotWriteIntent } from "../../api/slotWriteIntent.js";
+import { createManageSlotListActionPort, isManageSlotWritePathId } from "../../api/manageSlotListWrites.js";
 
-/** U02b only: explicit, all-or-nothing callback injection; no HTTP write client. */
-export type SlotWriteActions = {
+/** Preserve the legacy complete callback bundle, and separately support
+ * the seven canonical row operations without inventing whole-operation ports.
+ */
+type SlotBatchWriteActions = {
   onGenerate: (request: SlotGenerateRequest) => Promise<SlotMutationResult>;
   onClearAvailable: () => Promise<SlotMutationResult>;
+};
+export type SlotRowWriteActions = {
   onAction: (operation: SlotListOperation) => Promise<SlotListActionResult>;
   canManageSubmittedSlots?: boolean;
 };
+export type SlotWriteActions = SlotBatchWriteActions & SlotRowWriteActions;
+
+/** Explicit candidate-only grant from the future trusted host. The actual
+ * server still independently authorizes every write. The read and write
+ * transport must be the same current, event-scoped provider.
+ */
+export type SlotRowWriteAuthority = {
+  eventId: string;
+  fetchFn: OpsFetch;
+  canManageSubmittedSlots: boolean;
+};
+
+export function selectSlotWriteActions(
+  full: SlotWriteActions | undefined, row: SlotRowWriteActions | undefined,
+): { row: SlotRowWriteActions; batch?: SlotBatchWriteActions } | null {
+  // Do not treat a malformed partial legacy bundle as an opt-in, or combine
+  // two competing sources of authority.
+  if (full !== undefined) {
+    if (row !== undefined || !full || typeof full.onGenerate !== "function" ||
+        typeof full.onClearAvailable !== "function" || typeof full.onAction !== "function") return null;
+    return { row: full, batch: full };
+  }
+  return row && typeof row.onAction === "function" ? { row } : null;
+}
+
+export function createCanonicalSlotRowPort(
+  eventId: string, fetchFn: OpsFetch | undefined, authority: SlotRowWriteAuthority | undefined,
+): SlotRowWriteActions | undefined {
+  if (!authority || !isManageSlotWritePathId(eventId) ||
+      authority.eventId !== eventId || typeof fetchFn !== "function" ||
+      authority.fetchFn !== fetchFn || typeof authority.canManageSubmittedSlots !== "boolean") return undefined;
+  return createManageSlotListActionPort(fetchFn, eventId, authority.canManageSubmittedSlots);
+}
 
 const INVALID_SLOT_WRITE_MESSAGE = "枠操作の入力を確認してください。";
 
@@ -44,24 +82,12 @@ function slotListOperationFromIntent(intent: SlotWriteIntent): SlotListOperation
  * adapter can observe them. This only stages a validated in-memory intent;
  * it does not construct URLs or dispatch HTTP requests.
  */
-export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions): SlotWriteActions {
+function bindSlotRowWriteIntents(eventId: string, actions: SlotRowWriteActions): SlotRowWriteActions {
   // A typed/injected port is not server authorization. Require explicit
   // true capability at the same dispatch boundary as the staged HTTP client.
   const submittedCapability = actions.canManageSubmittedSlots;
   const allowSubmitted = submittedCapability === true;
   return {
-    onGenerate: request => {
-      const intent = planSlotGenerate(eventId, request);
-      return intent?.action === "generateSlotsBatch"
-        ? actions.onGenerate(intent.body)
-        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
-    },
-    onClearAvailable: () => {
-      const intent = planSlotClearAvailable(eventId);
-      return intent?.action === "deleteAvailableSlots"
-        ? actions.onClearAvailable()
-        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
-    },
     onAction: operation => {
       // Operations originate from confirmed row identities, not free-form IDs.
       const intent = planSlotListAction(eventId, operation, true);
@@ -79,6 +105,24 @@ export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions)
   };
 }
 
+export function bindSlotWriteIntents(eventId: string, actions: SlotWriteActions): SlotWriteActions {
+  return {
+    onGenerate: request => {
+      const intent = planSlotGenerate(eventId, request);
+      return intent?.action === "generateSlotsBatch"
+        ? actions.onGenerate(intent.body)
+        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
+    },
+    onClearAvailable: () => {
+      const intent = planSlotClearAvailable(eventId);
+      return intent?.action === "deleteAvailableSlots"
+        ? actions.onClearAvailable()
+        : Promise.resolve({ ok: false, message: INVALID_SLOT_WRITE_MESSAGE });
+    },
+    ...bindSlotRowWriteIntents(eventId, actions),
+  };
+}
+
 const FILTERS = [
   ["all", "すべて"],
   ["available", "空き"],
@@ -92,36 +136,31 @@ function countFor(data: ManageSlotsList, status: string): number {
     ? data.counts[status] ?? 0 : 0;
 }
 
-/** U02b view composition. Without all three explicit handlers it is read-only. */
-export function EventSlotsView({ eventId, status, data, writeActions, onChanged, onClearFailure,
+/** U02/U03 view: default read-only; explicitly scoped row-only or complete bundle. */
+export function EventSlotsView({ eventId, status, data, writeActions, rowWriteActions, onChanged, onClearFailure,
   writeBlocked = false, canStartWrite }: {
   eventId: string; status: string; data: ManageSlotsList;
-  writeActions?: SlotWriteActions; onChanged?: (failure?: string) => void;
+  writeActions?: SlotWriteActions; rowWriteActions?: SlotRowWriteActions; onChanged?: (failure?: string) => void;
   onClearFailure?: () => void;
   writeBlocked?: boolean;
   canStartWrite?: () => boolean;
 }): React.ReactElement {
-  // Even dynamically assembled/partially configured callers must fail closed.
-  const writes = writeActions &&
-    typeof writeActions.onGenerate === "function" &&
-    typeof writeActions.onClearAvailable === "function" &&
-    typeof writeActions.onAction === "function" ? writeActions : null;
+  const writes = selectSlotWriteActions(writeActions, rowWriteActions);
   // Preserve callback identity while the parent toggles its busy/receipt
   // state. SlotList and SlotBatchForm use these callbacks as a committed
   // operation-generation fence; recreating them here suppresses transport
   // errors from the still-current request.
-  const writeGenerate = writes?.onGenerate;
-  const writeClearAvailable = writes?.onClearAvailable;
-  const writeAction = writes?.onAction;
-  const canManageSubmittedSlots = writes?.canManageSubmittedSlots;
+  const writeGenerate = writes?.batch?.onGenerate;
+  const writeClearAvailable = writes?.batch?.onClearAvailable;
+  const writeAction = writes?.row.onAction;
+  const canManageSubmittedSlots = writes?.row.canManageSubmittedSlots;
   const preparedWrites = React.useMemo(() => {
-    if (!writeGenerate || !writeClearAvailable || !writeAction) return null;
-    return bindSlotWriteIntents(eventId, {
-      onGenerate: writeGenerate,
-      onClearAvailable: writeClearAvailable,
-      onAction: writeAction,
-      ...(canManageSubmittedSlots === undefined ? {} : { canManageSubmittedSlots }),
-    });
+    if (!writeAction) return null;
+    const row = { onAction: writeAction,
+      ...(canManageSubmittedSlots === undefined ? {} : { canManageSubmittedSlots }) };
+    return writeGenerate && writeClearAvailable
+      ? bindSlotWriteIntents(eventId, { ...row, onGenerate: writeGenerate, onClearAvailable: writeClearAvailable })
+      : bindSlotRowWriteIntents(eventId, row);
   }, [eventId, writeGenerate, writeClearAvailable, writeAction, canManageSubmittedSlots]);
   if (!validCombinedManageSlots(data, eventId, status)) {
     return <p role="alert">枠一覧を取得できませんでした。権限と通信状態を確認してください。</p>;
@@ -129,6 +168,8 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
   // CURRENT permits global admins AND event.slots staff to use submitted-slot
   // operations. Authorized GET grants event access; every future Hono write
   // still requires independent server-side authorization and audit.
+  const preparedBatch = preparedWrites && "onGenerate" in preparedWrites
+    ? preparedWrites as SlotWriteActions : null;
   const selected = normalizeSlotFilter(status);
   const url = "/manage/events/" + encodeURIComponent(eventId);
   // CURRENT's event shell is already ported by MIG-0720. Use the admitted
@@ -147,15 +188,15 @@ export function EventSlotsView({ eventId, status, data, writeActions, onChanged,
         </Link>
       ))}
     </nav>
-    {preparedWrites && <section className="manage-section">
+    {preparedBatch && <section className="manage-section">
       <SlotBatchForm eventId={eventId} totalSlots={data.total}
-        onGenerate={preparedWrites.onGenerate} onClearAvailable={preparedWrites.onClearAvailable}
+        onGenerate={preparedBatch.onGenerate} onClearAvailable={preparedBatch.onClearAvailable}
         onChanged={onChanged} writeBlocked={writeBlocked} canStartWrite={canStartWrite} />
     </section>}
     <section className="manage-section" aria-label="枠一覧">
       <h2 className="fn-console-eyebrow">{`枠一覧 (${data.slots.length})`}</h2>
       {data.total === 0 ? <EmptyState tone="warning" title="枠はまだありません"
-        description={writes ? "上のフォームから作成してください。" : "枠の追加機能は移行中です。"}
+        description={preparedBatch ? "上のフォームから作成してください。" : "枠の追加機能は移行中です。"}
         actions={[{ href: url, label: "イベント概要へ", variant: "ghost" }]} />
         : <SlotList eventId={eventId} slots={data.slots}
           partGapMinutes={data.event.slot_part_gap_minutes} parts={data.event.parts}
@@ -173,15 +214,25 @@ type TaggedResult = { context: ReadContext; result: OpsResult<ManageSlotsList> }
 type MutationReceipt = { kind: "success" | "failure"; message: string; pendingPublicReflection?: boolean };
 
 /** Intended to be mounted by MIG-0719's router owner after U02–U04 are complete. */
-export function EventSlots({ eventId, fetchFn, writeActions }: {
+export function EventSlots({ eventId, fetchFn, writeActions, rowWriteAuthority }: {
   eventId: string; fetchFn?: OpsFetch; writeActions?: SlotWriteActions;
+  rowWriteAuthority?: SlotRowWriteAuthority;
 }): React.ReactElement {
   const [search] = useSearchParams();
   // CURRENT accepts only a scalar status; repeated keys fall back to "all".
   const statusValues = search.getAll("status");
   const status = normalizeSlotFilter(statusValues.length === 1 ? statusValues[0] : null);
   const [request, setRequest] = React.useState<TaggedResult | null>(null);
-  const { onGenerate, onClearAvailable, onAction, canManageSubmittedSlots } = writeActions ?? {};
+  // Only explicit exact event/transport authority can select the concrete
+  // row-only port. Supplying both forms is ambiguous and remains read-only.
+  const canonicalRowPort = React.useMemo(() => writeActions === undefined
+    ? createCanonicalSlotRowPort(eventId, fetchFn, rowWriteAuthority) : undefined,
+  [eventId, fetchFn, writeActions, rowWriteAuthority]);
+  const selectedPorts = selectSlotWriteActions(
+    rowWriteAuthority === undefined ? writeActions : undefined, canonicalRowPort,
+  );
+  const { onGenerate, onClearAvailable } = selectedPorts?.batch ?? {};
+  const { onAction, canManageSubmittedSlots } = selectedPorts?.row ?? {};
   // Keep the current mutation receipt across a fresh authorized read, not across
   // navigation, adapter replacement or capability changes (including A-B-A).
   const feedbackScope = React.useMemo(() => ({
@@ -242,9 +293,10 @@ export function EventSlots({ eventId, fetchFn, writeActions }: {
     writeView.pending === 0 && !writeView.refreshNeeded && !writeView.refreshScheduled,
   [writeView]);
 
-  const trackedWrites = React.useMemo<SlotWriteActions | undefined>(() => {
-    if (typeof onGenerate !== "function" || typeof onClearAvailable !== "function" ||
-        typeof onAction !== "function") return undefined;
+  const trackedWrites = React.useMemo<{
+    writeActions?: SlotWriteActions; rowWriteActions?: SlotRowWriteActions;
+  }>(() => {
+    if (typeof onAction !== "function") return {};
     const flush = (view: typeof writeView) => {
       if (committedWriteView.current !== view || !view.canInvalidate ||
           view.pending !== 0 || !view.refreshNeeded || view.refreshScheduled) return;
@@ -304,15 +356,21 @@ export function EventSlots({ eventId, fetchFn, writeActions }: {
         }
       }
     };
-    return {
-      onGenerate: request => track(() => onGenerate(request), false,
-        result => slotBatchSuccessMessage(result, "generate")),
-      onClearAvailable: () => track(onClearAvailable, false,
-        result => slotBatchSuccessMessage(result, "clear")),
+    const row: SlotRowWriteActions = {
       onAction: operation => track(() => onAction(operation), true,
         () => "枠を更新しました。"),
       canManageSubmittedSlots,
     };
+    if (typeof onGenerate !== "function" || typeof onClearAvailable !== "function") {
+      return { rowWriteActions: row };
+    }
+    return { writeActions: {
+      ...row,
+      onGenerate: request => track(() => onGenerate(request), false,
+        result => slotBatchSuccessMessage(result, "generate")),
+      onClearAvailable: () => track(onClearAvailable, false,
+        result => slotBatchSuccessMessage(result, "clear")),
+    } };
   }, [writeView, canStartWrite, onGenerate, onClearAvailable, onAction, canManageSubmittedSlots]);
 
   if (validRequest === null) return <p role="status" aria-busy="true">枠を読み込み中...</p>;
@@ -334,6 +392,6 @@ export function EventSlots({ eventId, fetchFn, writeActions }: {
       {receipt.message}{receipt.pendingPublicReflection ? " 公開画面への反映は処理中です。" : ""}
     </p>}
     <EventSlotsView eventId={eventId} status={status} data={validRequest.data}
-      writeActions={trackedWrites} writeBlocked={busyView === writeView} canStartWrite={canStartWrite} />
+      {...trackedWrites} writeBlocked={busyView === writeView} canStartWrite={canStartWrite} />
   </>;
 }

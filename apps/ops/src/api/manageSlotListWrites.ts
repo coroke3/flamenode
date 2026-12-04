@@ -76,6 +76,9 @@ async function readConflictMessage(response: Response, allowed: readonly string[
 }
 
 const PATH_ID = /^[A-Za-z0-9_-]{1,64}$/;
+export function isManageSlotWritePathId(value: unknown): value is string {
+  return typeof value === "string" && PATH_ID.test(value);
+}
 // One event's list writes can affect the same reservation group. This local
 // in-flight guard is not server CAS, a cross-tab lock or an idempotency key.
 const activeEvents = new Set<string>();
@@ -89,11 +92,11 @@ function normalizeSlotFormText(value: string): string {
 function planRequest(eventId: string, operation: SlotListOperation, allowSubmitted: boolean): RequestPlan | null {
   // The staged Hono event/single-slot path parser is ASCII 1..64. Do not
   // turn a visible legacy ID into a different resource or rely on routing.
-  if (typeof eventId !== "string" || !PATH_ID.test(eventId)) return null;
+  if (!isManageSlotWritePathId(eventId)) return null;
   const intent = planSlotListAction(eventId, operation, true);
   if (!intent) return null;
   const root = "/api/manage/events/" + encodeURIComponent(eventId) + "/slots";
-  if ("slotId" in intent && !PATH_ID.test(intent.slotId)) return null;
+  if ("slotId" in intent && !isManageSlotWritePathId(intent.slotId)) return null;
   switch (intent.action) {
     case "deleteSlot":
       return { path: root + "/" + intent.slotId, method: "DELETE", deletedCount: 1, conflicts: CONFLICT_MESSAGES.available };
@@ -209,8 +212,9 @@ function slotListActionResult(result: ManageSlotListWriteResult): SlotListAction
 }
 
 /** Only the row-operation portion of the future authorized host's ports.
- * EventSlots still requires real whole-operation generate/clear providers;
- * this must not be mounted alone or used as proof of account authority.
+ * EventSlots may explicitly stage these seven operations without fabricating
+ * generate/clear callbacks. Production route activation and trusted host
+ * authority are still separate gates; this adapter is not authorization.
  * The host owns receipt retirement and the post-action GET, not this adapter.
  */
 export function createManageSlotListActionPort(fetchFn: OpsFetch, eventId: string, allowSubmitted = false): {
