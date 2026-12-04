@@ -83,6 +83,13 @@ const REQUIRED_RETAINED_QUEUES = new Map([
     ["queue.consumer","flamenode-youtube-sync-wake",null]
   ]]
 ]);
+// The retained DLQs are also pinned by docs/operations/workers.md. Keep
+// their drift separate from topology diagnostics so a reviewer can still
+// see all direct/indirect legacy dependencies before rejecting the change.
+const REQUIRED_RETAINED_DLQS = new Map([
+  ["flamenode-notification-wake","flamenode-notification-dlq"],
+  ["flamenode-youtube-sync-wake","flamenode-youtube-sync-dlq"]
+]);
 // Preserve the data bindings of the retained application and background
 // templates. They are still used by the gateway visibility fence, API,
 // job dispatch and cleanup. A matching inventory edit is not a migration
@@ -681,6 +688,11 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     }
     for(const name of visiting) checkedQueues.add(name);
   }
+  const retainedQueueDlqDrifts=[];
+  for(const [queue,expected] of REQUIRED_RETAINED_DLQS) {
+    const actual=deadLetterDestinations.get(queue);
+    if(actual!==expected) retainedQueueDlqDrifts.push({config:consumerOwners.get(queue),queue,expected,actual});
+  }
   const documentation=new Set(docs.map(signature)), declaration=new Set(code.map(signature));
   // A target template is not necessarily independent of CURRENT. Derive
   // direct dependencies from source, not from free-form retirement cells.
@@ -758,8 +770,12 @@ export function checkResidualInventory({root,markdown,sources}={}) {
     indirectLegacyServiceDependencies,
     legacyQueueDependencies,
     indirectLegacyQueueDependencies,
+    retainedQueueDlqDrifts,
     declaredCount:code.length,documentedCount:docs.length
   };
+}
+export function hasBlockingInventoryDrift(report) {
+  return report.missing.length>0||report.stale.length>0||report.retainedQueueDlqDrifts.length>0;
 }
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   try {
@@ -779,7 +795,9 @@ if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
     if(r.indirectLegacyQueueDependencies.length)
       console.warn("WARN: "+r.indirectLegacyQueueDependencies.length+
         " indirect legacy static-rebuild Queue references via tracked DLQ edges (source only; MIG-0907 retirement NOT_VERIFIED)");
-    if(r.missing.length||r.stale.length) process.exitCode=1;
+    for(const drift of r.retainedQueueDlqDrifts)
+      console.error("FAIL: retained Queue DLQ contract "+drift.config+" "+drift.queue+" (expected "+drift.expected+"; review required)");
+    if(hasBlockingInventoryDrift(r)) process.exitCode=1;
     else console.log("PASS: "+r.declaredCount+" tracked config records");
   } catch(e){console.error("FAIL residual inventory: "+e.message);process.exitCode=1;}
 }

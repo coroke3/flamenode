@@ -5,7 +5,7 @@ import {dirname,resolve} from "node:path";
 import {tmpdir} from "node:os";
 import {parseFileRows,collectFiles} from "./check-migration-file-progress.mjs";
 import {fileURLToPath} from "node:url";
-import {checkResidualInventory,extractConfigRows,readInventoryRows,findUntrackedWorkerConfigs} from "./check-residual-inventory.mjs";
+import {checkResidualInventory,extractConfigRows,readInventoryRows,findUntrackedWorkerConfigs,hasBlockingInventoryDrift} from "./check-residual-inventory.mjs";
 
 const root=dirname(dirname(fileURLToPath(import.meta.url)));
 const docs=readFileSync(resolve(root,"docs/migration/RESIDUAL_INVENTORY.md"),"utf8");
@@ -1315,6 +1315,37 @@ test("T88: retained notification and YouTube Queue declarations cannot disappear
     assert.deepEqual(r.stale,[]);
     assert.equal(r.declaredCount,51);
   }
+  // Retained DLQ identities come from docs/operations/workers.md, not
+  // mutable inventory cells. Preserve graph reports, but reject their drift
+  // at the same blocking gate the CLI uses.
+  const baseline=checkResidualInventory();
+  assert.deepEqual(baseline.retainedQueueDlqDrifts,[]);
+  assert.equal(hasBlockingInventoryDrift(baseline),false);
+  for(const [path,source,queue,dlq] of [
+    [fastPath,fast,"flamenode-notification-wake","flamenode-notification-dlq"],
+    [syncPath,sync,"flamenode-youtube-sync-wake","flamenode-youtube-sync-dlq"]
+  ]){
+    const line=docs.split("\n").find(l=>l.includes(path)&&l.includes("| queue.consumer |")&&l.includes(queue));
+    assert.ok(line);
+    const literal=source.replace('dead_letter_queue = "'+dlq+'"',"dead_letter_queue = '"+dlq+"'");
+    assert.notEqual(literal,source);
+    const valid=checkResidualInventory({sources:{[path]:literal}});
+    assert.deepEqual(valid.retainedQueueDlqDrifts,[]);
+    assert.equal(hasBlockingInventoryDrift(valid),false);
+    for(const target of [dlq+"-replacement","external-terminal"]){
+      const changed=source.replace('dead_letter_queue = "'+dlq+'"','dead_letter_queue = "'+target+'"');
+      assert.notEqual(changed,source);
+      const expected=[{config:path,queue,expected:dlq,actual:target}];
+      const unmatched=checkResidualInventory({sources:{[path]:changed}});
+      assert.deepEqual(unmatched.retainedQueueDlqDrifts,expected);
+      assert.equal(hasBlockingInventoryDrift(unmatched),true);
+      const matched=checkResidualInventory({sources:{[path]:changed},markdown:docs.replace(line,line.replace(dlq,target))});
+      assert.deepEqual(matched.missing,[]);
+      assert.deepEqual(matched.stale,[]);
+      assert.deepEqual(matched.retainedQueueDlqDrifts,expected);
+      assert.equal(hasBlockingInventoryDrift(matched),true);
+    }
+  }
   // The legacy content Queue is not made mandatory by this guard; its
   // retirement needs MIG-0907 review but removing source rows must remain
   // representable by the structural checker.
@@ -1494,6 +1525,8 @@ test("T91: matching inventory edits cannot hide a cyclic Queue dead-letter topol
     assert.deepEqual(report.stale,[]);
     assert.equal(report.declaredCount,51);
     assert.equal(report.documentedCount,51);
+    assert.ok(report.retainedQueueDlqDrifts.length>0);
+    assert.equal(hasBlockingInventoryDrift(report),true);
   }
   const chain=checkResidualInventory(change([[0,1],[1,2]]));
   assert.ok(chain.legacyQueueDependencies.some(r=>r.kind==="queue.consumer"&&r.setting===configs[0][2]));
@@ -1555,6 +1588,8 @@ test("T92: indirect DLQ paths keep upstream producers and consumers unresolved b
     assert.deepEqual(keys(queueUnknown),[...expectedDirect,...direct,...indirect].sort());
     assert.equal(report.declaredCount,51);
     assert.equal(report.documentedCount,51);
+    assert.equal(report.retainedQueueDlqDrifts.length,2);
+    assert.equal(hasBlockingInventoryDrift(report),true);
     // An undocumented upstream reference still belongs to the source report.
     if(indirect.length){
       const omitted=markdown.split("\n").find(l=>l.startsWith("|")&&
