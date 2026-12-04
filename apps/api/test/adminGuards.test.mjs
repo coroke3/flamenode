@@ -353,6 +353,37 @@ test("MIG-0689: joined feature-list receipts stay bounded and preserve CostGuard
       assert.equal(projectionDb.prepare(query).get(raw).receipt, receipt);
     }
   }
+  // Exercise every feature rather than only the announcement example. The
+  // projection must preserve both disabled and exception membership and the
+  // exact expiry boundary under each supported SQLite text collation.
+  const featureDb = createAdminD1().sqlite;
+  try {
+    for (const collation of ["BINARY", "NOCASE", "RTRIM"]) {
+      const query = featureDb.prepare(`SELECT ${compactWriteFeatureListSql('s."disabled_features_json"')} AS disabled,
+        ${compactWriteFeatureListSql('s."cost_guard_exception_features_json"')} AS exception
+        FROM (SELECT CAST(? AS TEXT) COLLATE ${collation} AS disabled_features_json,
+                     CAST(? AS TEXT) COLLATE ${collation} AS cost_guard_exception_features_json) s`);
+      for (const [index, key] of WRITE_FEATURE_KEYS.entries()) {
+        const other = WRITE_FEATURE_KEYS[(index + 1) % WRITE_FEATURE_KEYS.length];
+        const matching = JSON.stringify([key]);
+        const escaped = '["' + "\\u" + key.charCodeAt(0).toString(16).padStart(4, "0") + key.slice(1) + '"]';
+        for (const raw of [null, "[]", matching, JSON.stringify([other]), escaped,
+          JSON.stringify([other, key, other]), JSON.stringify([key.toUpperCase()]), JSON.stringify([key + " "])]) {
+          for (const [mode, disabled, exception] of [["normal", raw, "[]"], ["maintenance", matching, raw]]) {
+            const receipt = query.get(disabled, exception);
+            for (const expiry of [100, 101]) {
+              const input = { feature: key, now: 100, operationMode: mode, exceptionUntil: expiry,
+                disabledFeaturesJson: disabled, exceptionFeaturesJson: exception };
+              assert.deepEqual(evaluateCostGuardCore({ ...input, disabledFeaturesJson: receipt.disabled,
+                exceptionFeaturesJson: receipt.exception }), evaluateCostGuardCore(input));
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    featureDb.close();
+  }
   const maxBytes = Buffer.byteLength(JSON.stringify(WRITE_FEATURE_KEYS));
   for (const [operationMode, disabledFeaturesJson, exceptionUntil, exceptionFeaturesJson] of cases) {
     const app = setup({ cookieSession: true });
