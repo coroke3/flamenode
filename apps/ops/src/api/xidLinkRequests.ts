@@ -35,6 +35,12 @@ async function reviewLinkRequest(
     // Review authority is determined by the direct denial status. Do not
     // wait for, expose, or trust a denial body (it may never settle).
     if (httpStatus === 403) throw new Error("X link review forbidden");
+    // Direct 401 is authoritative without a body. Other decisions need
+    // complete JSON before certifying success, stale or known rejection.
+    if (httpStatus !== 401 && (receipt.headers?.get("content-range") != null ||
+        receipt.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+      throw new Error("incomplete X link review receipt");
+    }
     return receipt;
   };
   const result = await send<LinkRequestMutationResult>(directFetch, "POST",
@@ -98,8 +104,17 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
             receipt.ok !== (receipt.status === 200)) {
           throw new Error("unexpected admin X link requests receipt");
         }
+        // A correctly shaped body is not a complete private receipt if its
+        // transport identifies a range or a non-JSON representation.
+        // Direct denial statuses remain authoritative in getJson.
+        if (receipt.status === 200 && (receipt.headers?.get("content-range") != null ||
+            receipt.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+          throw new Error("incomplete admin X ID read receipt");
+        }
         return receipt;
       }, "/api/admin-read/x-link-requests", signal);
+      // The shared mapper may settle just before the awaiting scope is retired.
+      if (signal?.aborted) return { status: "unavailable" };
       if (response.status !== "ok") return response;
       const parsed = AdminXLinkRequestsResponseSchema.safeParse(response.data);
       if (!parsed.success) return { status: "unavailable" };

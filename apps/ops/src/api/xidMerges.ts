@@ -166,8 +166,17 @@ export function createXIdMergesApi(fetchFn: OpsFetch) {
             receipt.ok !== (receipt.status === 200)) {
           throw new Error("unexpected admin X ID merge receipt");
         }
+        // A correctly shaped body is not a complete private receipt if its
+        // transport identifies a range or a non-JSON representation.
+        // Direct denial statuses remain authoritative in getJson.
+        if (receipt.status === 200 && (receipt.headers?.get("content-range") != null ||
+            receipt.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+          throw new Error("incomplete admin X ID read receipt");
+        }
         return receipt;
       }, path, signal);
+      // The shared mapper may settle just before the awaiting scope is retired.
+      if (signal?.aborted) return { status: "unavailable" };
       if (response.status !== "ok") return response;
       const parsed = AdminXIdMergesResponseSchema.safeParse(response.data);
       if (!parsed.success || !validXMergeSnapshot(parsed.data, view, impact)) {

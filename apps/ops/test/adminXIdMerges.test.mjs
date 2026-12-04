@@ -775,7 +775,7 @@ test("MIG-0732 U02a: only coherent final readable GET receipts reach schema or a
               assert.equal(init.method,"GET");
               assert.equal(init.cache,"no-store");
               assert.equal(init.redirect,"error");
-              return {status,ok,type,redirected,json:async()=>{reads++;return payload}};
+              return {status,ok,type,redirected,headers:new Headers({"content-type":"application/json"}),json:async()=>{reads++;return payload}};
             });
             const direct=!redirected&&type==="basic"&&(status===200||status>=400&&status<=599)&&ok===(status===200);
             const expected=direct?({200:"ok",401:"anonymous",403:"forbidden",404:"notFound",501:"unsupported"}[status]??"unavailable"):"unavailable";
@@ -817,4 +817,46 @@ test("MIG-0732 U02a: scalar merge query matches CURRENT and aborts before transp
     assert.deepEqual(await api.get(view,impact,controller.signal),{status:"unavailable"});
   }
   assert.equal(calls,0);
+});
+
+test("MIG-0732 U02a: complete JSON is required for both impact and revert receipts; cancelled scopes retire",async()=>{
+  for(const [view,impact,payload] of [["requests","mg1",requests],["reverts","",reverts]]){
+    for(const [headers,complete] of [
+    [{"content-type":"application/json"},true],
+    [{"content-type":"Application/JSON; charset=UTF-8"},true],
+    [{},false],[{"content-type":"text/plain"},false],
+    [{"content-type":"application/jsonx"},false],
+    [{"content-type":"application/json","content-range":""},false],
+    [{"content-type":"application/json","content-range":"bytes 0-99/100"},false],
+    [{"content-type":"application/json","content-range":"bytes */100"},false],
+  ]){
+      let calls=0,reads=0;
+      const api=createXIdMergesApi(async(path,init)=>{
+        calls++;
+        assert.equal(path,xMergeReadPath(view,impact));
+        assert.equal(init.redirect,"error");
+        return {status:200,ok:true,type:"basic",redirected:false,headers:new Headers(headers),
+          json:async()=>{reads++;return payload;}};
+      });
+      assert.deepEqual(await api.get(view,impact),complete?{status:"ok",data:payload}:{status:"unavailable"});
+      assert.equal(calls,1);assert.equal(reads,complete?1:0);
+    }
+    for(const cancel of [false,true]){
+      const controller=new AbortController();
+      let calls=0,reads=0;
+      const api=createXIdMergesApi(async(_path,init)=>{
+        calls++;
+        assert.equal(init.signal,controller.signal);
+        return {status:200,ok:true,type:"basic",redirected:false,
+          headers:new Headers({"content-type":"application/json"}),json:()=>{
+            reads++;
+            if(cancel)void Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort()));
+            return Promise.resolve(payload);
+          }};
+      });
+      assert.deepEqual(await api.get(view,impact,controller.signal),
+        cancel?{status:"unavailable"}:{status:"ok",data:payload});
+      assert.equal(calls,1);assert.equal(reads,1);assert.equal(controller.signal.aborted,cancel);
+    }
+  }
 });

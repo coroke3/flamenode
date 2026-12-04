@@ -699,7 +699,7 @@ test("MIG-0732 U01: final direct read receipt precedes body and auth mapping", a
         assert.equal(init.redirect,"error");
         assert.equal(init.cache,"no-store");
         assert.equal(init.credentials,"same-origin");
-        return {type,status,redirected,ok,json:async()=>{reads++;return status===403?{}:body}};
+        return {type,status,redirected,ok,headers:new Headers({"content-type":"application/json"}),json:async()=>{reads++;return status===403?{}:body}};
       });
       const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
         (status===200||(status>=400&&status<=599))&&ok===(status===200);
@@ -718,4 +718,77 @@ test("MIG-0732 U01: final direct read receipt precedes body and auth mapping", a
   const api=createXidLinkRequestsApi(async()=>{calls++;return json(200,body)});
   assert.deepEqual(await api.get(controller.signal),{status:"unavailable"});
   assert.equal(calls,0);
+});
+
+test("MIG-0732 U01: link queue accepts only complete JSON receipts and retires post-decode cancellation",async()=>{
+  for(const [headers,complete] of [
+    [{"content-type":"application/json"},true],
+    [{"content-type":"Application/JSON; charset=UTF-8"},true],
+    [{},false],[{"content-type":"text/plain"},false],
+    [{"content-type":"application/jsonx"},false],
+    [{"content-type":"application/json","content-range":""},false],
+    [{"content-type":"application/json","content-range":"bytes 0-99/100"},false],
+    [{"content-type":"application/json","content-range":"bytes */100"},false],
+  ]){
+    let calls=0,reads=0;
+    const api=createXidLinkRequestsApi(async(path,init)=>{
+      calls++;
+      assert.equal(path,"/api/admin-read/x-link-requests");
+      assert.equal(init.redirect,"error");
+      return {status:200,ok:true,type:"basic",redirected:false,headers:new Headers(headers),
+        json:async()=>{reads++;return body;}};
+    });
+    assert.deepEqual(await api.get(),complete?{status:"ok",data:body}:{status:"unavailable"});
+    assert.equal(calls,1);assert.equal(reads,complete?1:0);
+    assert.deepEqual(await api.approve("request-1"),{status:"unavailable"});
+    assert.equal(calls,1);
+  }
+  for(const cancel of [false,true]){
+    const controller=new AbortController();
+    let calls=0,reads=0;
+    const api=createXidLinkRequestsApi(async(_path,init)=>{
+      calls++;
+      assert.equal(init.signal,controller.signal);
+      return {status:200,ok:true,type:"basic",redirected:false,
+        headers:new Headers({"content-type":"application/json"}),json:()=>{
+          reads++;
+          if(cancel)void Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort()));
+          return Promise.resolve(body);
+        }};
+    });
+    assert.deepEqual(await api.get(controller.signal),cancel?{status:"unavailable"}:{status:"ok",data:body});
+    assert.equal(calls,1);assert.equal(reads,1);assert.equal(controller.signal.aborted,cancel);
+  }
+});
+
+test("MIG-0732 U01: incomplete staged decision receipts cannot certify success or a known rejection",async()=>{
+  for(const operation of ["approve","reject"])for(const status of [200,400,401,403,404,409,413,503]){
+    for(const [headers,complete] of [
+    [{"content-type":"application/json"},true],
+    [{"content-type":"Application/JSON; charset=UTF-8"},true],
+    [{},false],[{"content-type":"text/plain"},false],
+    [{"content-type":"application/jsonx"},false],
+    [{"content-type":"application/json","content-range":""},false],
+    [{"content-type":"application/json","content-range":"bytes 0-99/100"},false],
+    [{"content-type":"application/json","content-range":"bytes */100"},false],
+  ]){
+      let calls=0,reads=0;
+      const payload={ok:status===200,message:"decision"};
+      const api=createXidLinkRequestsApi(async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/xid/link-requests/request-1/"+operation);
+        assert.equal(init.method,"POST");
+        assert.equal(init.redirect,"error");
+        assert.equal(init.body,operation==="approve"?"{}":'{"reason":"reason"}');
+        return {status,ok:status===200,type:"basic",redirected:false,
+          headers:new Headers(headers),json:async()=>{reads++;return payload;}};
+      },true);
+      const expected=status===401?{status:"anonymous"}:status===403?{status:"forbidden"}:
+        !complete?{status:"unavailable"}:status===404||status===409?{status:"stale",message:"decision"}:
+        status===503?{status:"unverified",message:"decision"}:{status:"ok",data:payload};
+      assert.deepEqual(await api[operation]("request-1","reason"),expected);
+      assert.equal(calls,1);
+      assert.equal(reads,complete&&status!==401&&status!==403?1:0);
+    }
+  }
 });
