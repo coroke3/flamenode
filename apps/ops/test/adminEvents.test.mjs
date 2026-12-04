@@ -26,7 +26,7 @@ import {
 import { AdminEvents } from "../.test-dist/apps/ops/src/routes/admin/AdminEvents.js";
 import { EventTemplates } from "../.test-dist/apps/ops/src/routes/admin/EventTemplates.js";
 import { EventNew } from "../.test-dist/apps/ops/src/routes/admin/EventNew.js";
-import { EventEdit } from "../.test-dist/apps/ops/src/routes/manage/EventEdit.js";
+import { EventEdit, createEventEditMutationGate } from "../.test-dist/apps/ops/src/routes/manage/EventEdit.js";
 import { RenameEventIdForm } from "../.test-dist/apps/ops/src/routes/manage/RenameEventIdForm.js";
 import { DeleteEventForm } from "../.test-dist/apps/ops/src/routes/manage/DeleteEventForm.js";
 import { buildFormDraftStorageKey } from "../.test-dist/apps/ops/src/lib/useFormDraft.js";
@@ -2355,4 +2355,83 @@ test("MIG-0721 U03b: invalid new-event owner or picker never mounts an initial d
       assert.deepEqual(assigned,[]);
     });
   }
+});
+
+test("MIG-0721 U02d: one edit snapshot serializes all three mutation families", async () => {
+  for (const first of ["update","rename","archive"]) for (const second of ["update","rename","archive"]) {
+    for (const receipt of [{ok:false},{ok:false,pendingPublicReflection:false},{ok:true,eventId:"event-1"},
+      {ok:true,eventId:"new-event"},{ok:true},{ok:false,pendingPublicReflection:true},
+      {ok:false,eventId:7},{ok:false,message:{}},{ok:"false"},null,[],"throw"]) for(const rotate of [false,true]){
+      const phases=[],calls=[],data={};
+      const gate=createEventEditMutationGate(p=>phases.push(p));
+      const dispatch=family=>gate.run(async form=>{calls.push([family,form]);return {ok:false}},data);
+      assert.equal((await dispatch(first)).ok,false);
+      assert.equal(calls.length,0);
+      let stop=gate.activate();
+      let resolve,reject;
+      const pending=gate.run(form=>{calls.push([first,form]);return new Promise((r,j)=>{resolve=r;reject=j})},data);
+      assert.equal(phases.at(-1),"pending");
+      assert.equal((await dispatch(second)).ok,false);
+      assert.equal(calls.length,1);
+      if(rotate){stop();assert.equal((await dispatch(second)).ok,false);stop=gate.activate();}
+      if(receipt==="throw"){reject(Error("offline"));await assert.rejects(pending,/offline/)}
+      else{resolve(receipt);assert.equal(await pending,receipt)}
+      const retryable=!rotate && receipt?.ok===false &&
+        receipt.eventId===undefined && receipt.message===undefined && receipt.pendingPublicReflection!==true;
+      assert.equal(phases.at(-1),retryable?"idle":"readback");
+      assert.equal((await dispatch(second)).ok,false);
+      assert.equal(calls.length,retryable?2:1);
+      assert.ok(calls.every(([,form])=>form===data));
+      stop();const before=calls.length,notifications=phases.length;
+      assert.equal((await dispatch(first)).ok,false);assert.equal(calls.length,before);
+      assert.equal(phases.length,notifications);
+    }
+  }
+});
+
+test("MIG-0721 U02d: sibling event forms stay blocked until shared readback", async () => {
+  const reads=[],writes=[];
+  const write=family=>data=>new Promise((resolve,reject)=>writes.push({family,data,resolve,reject}));
+  const current={...editReadFixture("auth-a","Event revision"),isAdmin:true,
+    editableSections:{basic:true,publish:true,questions:true,slots:true},manageStaffXUserIds:[]};
+  await withEventEdit({...eventNewPorts,updateEvent:write("update"),renameEvent:write("rename"),deleteEvent:write("archive"),
+    authority:editAuthority("auth-a","shared-gate"),fetchFn:(_,init)=>new Promise(resolve=>reads.push({init,resolve}))},
+    async({dom,container,change})=>{
+      const finish=()=>React.act(async()=>reads.at(-1).resolve(json(200,current)));
+      const form=family=>family==="update"?container.querySelector("form"):
+        family==="rename"?container.querySelector('input[name="new_event_id"]').closest("form"):
+        container.querySelector('input[placeholder="event-1"]').closest("form");
+      const submit=family=>form(family).dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+      const buttons=()=>["update","rename","archive"].map(f=>form(f).querySelector('button[type="submit"]'));
+      const prepare=async()=>{
+        await change("new_event_id","new-event");await change("confirm","event-1");
+        await React.act(async()=>{
+          const input=container.querySelector('input[placeholder="event-1"]');
+          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input),"value").set.call(input,"event-1");
+          input.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
+        });
+        assert.ok(buttons().every(b=>!b.disabled));
+      };
+      await finish();await prepare();
+      await React.act(async()=>{submit("update");submit("rename");submit("archive")});
+      assert.deepEqual(writes.map(w=>w.family),["update"]);
+      assert.ok(buttons().every(b=>b.disabled));
+      await React.act(async()=>writes[0].resolve({ok:false,message:"definite refusal"}));
+      assert.ok(buttons().every(b=>!b.disabled));
+      await React.act(async()=>{submit("rename");submit("archive");submit("update")});
+      assert.deepEqual(writes.map(w=>w.family),["update","rename"]);
+      await React.act(async()=>writes[1].reject(Error("unknown outcome")));
+      assert.ok(buttons().every(b=>b.disabled));
+      assert.equal(container.querySelector('input[name="new_event_id"]').value,"new-event");
+      await React.act(async()=>{submit("archive");submit("update");submit("rename")});
+      assert.equal(writes.length,2);assert.equal(reads.length,1);
+      const retry=[...container.querySelectorAll("button")].find(b=>b.textContent==="イベント設定を再取得");
+      assert.ok(retry);await React.act(async()=>retry.click());
+      assert.equal(reads.length,2);assert.equal(container.querySelector("form"),null);
+      await finish();await prepare();
+      await React.act(async()=>submit("archive"));
+      assert.deepEqual(writes.map(w=>w.family),["update","rename","archive"]);
+      await React.act(async()=>writes[2].resolve({ok:false}));
+      assert.ok(buttons().every(b=>!b.disabled));
+    });
 });

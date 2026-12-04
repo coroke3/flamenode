@@ -14,11 +14,13 @@ export function RenameEventIdForm({
   renameEvent,
   onReplace,
   onRefresh,
+  mutationBlocked = false,
 }: {
   eventId: string;
   renameEvent: EventFormProps["updateEvent"];
   onReplace: (href: string) => void;
   onRefresh: () => void;
+  mutationBlocked?: boolean;
 }): React.ReactElement {
   const [newId, setNewId] = React.useState("");
   const [confirm, setConfirm] = React.useState("");
@@ -44,7 +46,7 @@ export function RenameEventIdForm({
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;
+    if (mutationBlocked || busy || submitInFlightRef.current || readbackRequiredRef.current) return;
     const lifetime = activeLifetimeRef.current;
     if (!lifetime) return;
     const formData = new FormData(event.currentTarget);
@@ -103,7 +105,7 @@ export function RenameEventIdForm({
     });
   };
 
-  const canSubmit = !busy && !readbackRequired && validNewEventId(newId, eventId) && confirm === eventId;
+  const canSubmit = !mutationBlocked && !busy && !readbackRequired && validNewEventId(newId, eventId) && confirm === eventId;
 
   return (
     <form onSubmit={submit} style={{ display: "grid", gap: 12, marginTop: 16 }}>

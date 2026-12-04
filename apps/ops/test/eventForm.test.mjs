@@ -50,7 +50,7 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
   assert.match(submitBlock, /pendingReadbackDraftRef\.current = currentDraft/);
   assert.match(target, /React\.useLayoutEffect\(\(\) => \{\s*if \(!readbackRequired\) return;\s*const snapshot = pendingReadbackDraftRef\.current;\s*if \(!snapshot\) return;\s*pendingReadbackDraftRef\.current = null;\s*restoreDraft\(snapshot, false\);\s*\}, \[readbackRequired, restoreDraft\]\);/);
   assert.equal(submitBlock
-    .replace("    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;", "    if (busy || submitInFlightRef.current) return;")
+    .replace("    if (mutationBlocked || busy || submitInFlightRef.current || readbackRequiredRef.current) return;", "    if (busy || submitInFlightRef.current) return;")
     .replace("    // Bind the acknowledgement to this submission, not to newer local edits.\n    const submittedGeneration = editGenerationRef.current;\n    const submittedFingerprint = JSON.stringify(formDataToDraftValue(formData));\n", "")
     .replace("        // Inputs can change while the asynchronous save is pending. Do not\n        // clear those edits, navigate, or resubmit a stale revision/create.\n        const currentForm = formRef.current;\n        const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;\n        if (editGenerationRef.current !== submittedGeneration || currentDraft === null ||\n            JSON.stringify(currentDraft) !== submittedFingerprint) {\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n          dirtyRef.current = true;\n          setDirty(true);\n          if (currentDraft !== null) {\n            pendingReadbackDraftRef.current = currentDraft;\n            flushDraft(currentDraft);\n          }\n          setSuccess({\n            message: mode === \"create\"\n              ? `送信時点の内容でイベント「${result.eventId}」を作成しました。`\n              : \"送信時点の内容を保存しました。\",\n            pendingPublicReflection: result.pendingPublicReflection,\n          });\n          setError(\"送信後の編集内容は未保存です。再送信せず、必要な入力内容を控えてからページを再読み込みし、保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
     .replace("    // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.\n    // Capture before passing the mutable FormData to the asynchronous port.\n    const rawId = formData.getAll(\"id\").at(-1);\n    const submittedId = typeof rawId === \"string\" ? rawId.trim() : \"\";\n", "")
@@ -64,7 +64,7 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
     block(current));
   const renderStart = "  const submitLabel =";
   const targetRender = target.slice(target.indexOf(renderStart))
-    .replaceAll("disabled={busy || readbackRequired}>{submitLabel}", "disabled={busy}>{submitLabel}")
+    .replaceAll("disabled={mutationBlocked || busy || readbackRequired}>{submitLabel}", "disabled={busy}>{submitLabel}")
     .replace("      <style>{eventFormCss}</style>\n", "")
     .replace(/      <ConfirmDialog\n[\s\S]*?      \/>\n/, "")
     .replace("      <ScrollRestoration />\n", "")

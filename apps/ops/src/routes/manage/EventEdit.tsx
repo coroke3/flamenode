@@ -4,7 +4,7 @@ import * as React from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { readManageEventEdit } from "../../api/eventLifecycle.js";
 import type { OpsFetch } from "../../api/read.js";
-import { EventForm, type EventFormInitial, type EventFormProps } from "../../components/event/EventForm.js";
+import { EventForm, validEventSaveReceipt, type EventFormInitial, type EventFormProps } from "../../components/event/EventForm.js";
 import { Icon } from "../../components/shared/Icon.js";
 import { ManageEventPageShell, manageEventAccentStyle } from "../../components/manage/ManageEventPageShell.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
@@ -62,6 +62,49 @@ export function EventEdit(props: EventEditProps): React.ReactElement {
     onReplace={href => navigate(href, { replace: true })} />;
 }
 
+type EventEditMutationPhase = "idle" | "pending" | "readback";
+type EventEditWrite = EventFormProps["updateEvent"];
+
+// One admitted edit snapshot has three mutation families. This local gate
+// complements, but never replaces, server authorization/CAS/idempotency.
+export function createEventEditMutationGate(publish: (phase: EventEditMutationPhase) => void) {
+  let phase: EventEditMutationPhase = "idle";
+  let active: object | null = null;
+  const setPhase = (next: EventEditMutationPhase) => {
+    phase = next;
+    if (active !== null) publish(next);
+  };
+  return {
+    activate() {
+      const lifetime = {};
+      active = lifetime;
+      publish(phase);
+      return () => { if (active === lifetime) active = null; };
+    },
+    async run(port: EventEditWrite, formData: FormData) {
+      const lifetime = active;
+      if (lifetime === null || phase !== "idle") {
+        return { ok: false, message: "別の操作の処理中、または最新状態の確認が必要です。" };
+      }
+      // Acquire synchronously, before the port and before the next render.
+      setPhase("pending");
+      try {
+        const result = await port(formData);
+        // Retain the current provisional well-typed refusal behavior.
+        // Confirmed or unknown settlement requires fresh readback; an old
+        // lifetime cannot reopen controls in a reactivated gate.
+        const rejected = validEventSaveReceipt(result, "edit", "") &&
+          result.ok === false && result.pendingPublicReflection !== true;
+        setPhase(active === lifetime && rejected ? "idle" : "readback");
+        return result;
+      } catch (error) {
+        setPhase("readback");
+        throw error;
+      }
+    },
+  };
+}
+
 function EventEditRead({
   id, authority, fetchFn, createEvent, updateEvent, router, renameEvent, deleteEvent, onRetry, onReplace,
 }: Omit<EventEditProps, "authority"> & {
@@ -74,6 +117,14 @@ function EventEditRead({
     signal => readManageEventEdit(id, fetchFn, signal),
     "manage-event-edit:" + id,
   );
+  const [mutationPhase, setMutationPhase] = React.useState<EventEditMutationPhase>("idle");
+  const [gate] = React.useState(() => createEventEditMutationGate(setMutationPhase));
+  React.useLayoutEffect(() => gate.activate(), [gate]);
+  const guardedUpdate = React.useCallback((data: FormData) => gate.run(updateEvent, data), [gate, updateEvent]);
+  const guardedRename = React.useMemo(() => renameEvent === undefined ? undefined :
+    (data: FormData) => gate.run(renameEvent, data), [gate, renameEvent]);
+  const guardedDelete = React.useMemo(() => deleteEvent === undefined ? undefined :
+    (data: FormData) => gate.run(deleteEvent, data), [gate, deleteEvent]);
   if (result.status === "loading") return loading();
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status === "anonymous") return <p role="alert">ログインが必要です。</p>;
@@ -121,12 +172,22 @@ function EventEditRead({
         <Icon name="chevron-right" size={14} aria-hidden />
       </OpsLink>
     </section>
+    {mutationPhase !== "idle" ? (
+      <section className="manage-section" aria-label="イベント操作の状態">
+        <p role="status">{mutationPhase === "pending" ? "イベント操作を処理中です。" :
+          "別の操作を行う前に、保存先の最新状態を確認してください。ID変更後は新しいIDも確認してください。"}</p>
+        {mutationPhase === "readback" ? (
+          <button type="button" className="fn-btn fn-btn-ghost" onClick={onRetry}>イベント設定を再取得</button>
+        ) : null}
+      </section>
+    ) : null}
     <section className="manage-section">
       <EventForm mode="edit" variant="manage" initial={initial}
         draftAuthUserId={data.draftAuthUserId} editableSections={data.editableSections}
-        createEvent={createEvent} updateEvent={updateEvent} router={router} />
+        createEvent={createEvent} updateEvent={guardedUpdate} router={router}
+        mutationBlocked={mutationPhase !== "idle"} />
     </section>
-    {data.isAdmin && renameEvent && deleteEvent ? (
+    {data.isAdmin && guardedRename && guardedDelete ? (
       <section className="manage-section fn-console-panel fn-console-panel--danger">
         <h2 className="fn-console-panel-title manage-danger-title">危険操作</h2>
         <div className="manage-danger-stack">
@@ -135,8 +196,8 @@ function EventEditRead({
             <p className="fn-muted fn-text-sm manage-danger-copy">
               参照先と公開用データをまとめて移行します。旧URLは無効になります。
             </p>
-            <RenameEventIdForm eventId={data.initial.id} renameEvent={renameEvent}
-              onReplace={onReplace} onRefresh={router.refresh} />
+            <RenameEventIdForm eventId={data.initial.id} renameEvent={guardedRename}
+              mutationBlocked={mutationPhase !== "idle"} onReplace={onReplace} onRefresh={router.refresh} />
           </div>
           <div>
             <strong>イベントを非公開化</strong>
@@ -144,7 +205,7 @@ function EventEditRead({
               イベントを非公開にすると、公開ページと新規募集を停止します。枠・運営設定・作品との紐付けは保持されます。
             </p>
             <DeleteEventForm eventId={data.initial.id} redirectHref="/manage"
-              deleteEvent={deleteEvent} onNavigate={router.push} />
+              deleteEvent={guardedDelete} mutationBlocked={mutationPhase !== "idle"} onNavigate={router.push} />
           </div>
         </div>
       </section>

@@ -19,12 +19,14 @@ export function DeleteEventForm({
   impact,
   deleteEvent,
   onNavigate,
+  mutationBlocked = false,
 }: {
   eventId: string;
   redirectHref?: string;
   impact?: EventDeleteImpact;
   deleteEvent: EventFormProps["updateEvent"];
   onNavigate: (href: string) => void;
+  mutationBlocked?: boolean;
 }): React.ReactElement {
   const [confirm, setConfirm] = React.useState("");
   const [busy, startTransition] = React.useTransition();
@@ -49,7 +51,7 @@ export function DeleteEventForm({
 
   const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;
+    if (mutationBlocked || busy || submitInFlightRef.current || readbackRequiredRef.current) return;
     const lifetime = activeLifetimeRef.current;
     if (!lifetime) return;
     if (confirm !== eventId) {
@@ -149,7 +151,7 @@ export function DeleteEventForm({
       <button
         type="submit"
         className="fn-btn fn-btn-danger fn-btn-sm"
-        disabled={busy || readbackRequired || confirm !== eventId}
+        disabled={mutationBlocked || busy || readbackRequired || confirm !== eventId}
       >
         <Icon name="trash" size={12} />
         {busy ? "非公開化中…" : readbackRequired ? "再取得が必要です" : "イベントを非公開にする"}

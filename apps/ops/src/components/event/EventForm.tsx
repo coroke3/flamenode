@@ -142,6 +142,8 @@ export interface EventFormProps {
   /** Auth user id used to isolate local drafts between accounts. */
   draftAuthUserId?: string;
   variant?: "admin" | "manage";
+  /** A sibling mutation owns the current admitted edit snapshot. */
+  mutationBlocked?: boolean;
 }
 
 const MANAGE_SECTION_NAV = [
@@ -404,6 +406,7 @@ function EventFormInstance({
   editableSections,
   draftAuthUserId,
   variant = "admin",
+  mutationBlocked = false,
 }: EventFormProps): React.ReactElement {
   const location = useLocation();
   const isManage = variant === "manage";
@@ -654,7 +657,7 @@ function EventFormInstance({
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || submitInFlightRef.current || readbackRequiredRef.current) return;
+    if (mutationBlocked || busy || submitInFlightRef.current || readbackRequiredRef.current) return;
     const submitOwner = activeOwnerRef.current;
     if (!submitOwner) return;
     if (canQuestions) {
@@ -1250,10 +1253,10 @@ function EventFormInstance({
       {isManage ? (
         <div className={`${styles.manageSaveBar}${dirty ? ` ${styles.manageSaveBarDirty}` : ""}`} role="status">
           <span className={styles.manageSaveBarStatus}>{dirty ? "未保存の変更があります" : "保存済み"}</span>
-          <button type="submit" className="fn-btn fn-btn-primary" disabled={busy || readbackRequired}>{submitLabel}</button>
+          <button type="submit" className="fn-btn fn-btn-primary" disabled={mutationBlocked || busy || readbackRequired}>{submitLabel}</button>
         </div>
       ) : (
-        <button type="submit" className="fn-btn fn-btn-primary" disabled={busy || readbackRequired}>{submitLabel}</button>
+        <button type="submit" className="fn-btn fn-btn-primary" disabled={mutationBlocked || busy || readbackRequired}>{submitLabel}</button>
       )}
 
       {isManage ? (
