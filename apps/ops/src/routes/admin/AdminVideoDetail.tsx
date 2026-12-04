@@ -2,6 +2,7 @@ import * as React from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import type { AdminVideoDetailResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
+import { adminVideoRowLinks } from "../../api/adminVideos.js";
 import {
   adminVideoBackHref,
   adminVideoThumbnailHref,
@@ -42,25 +43,40 @@ export function adminVideoPublicHref(video: {
     ? `/${video.id}` : "/list";
 }
 
+/** Use the same route-specific admission as the admin list. In particular,
+ * MIG-0730 accepts a narrower member resource ID than the detail reader.
+ * Audit is a query filter, not a resource segment. Never repair an ID.
+ */
+export function adminVideoManagementLinks(videoId: string) {
+  const { detail, members, audit } = adminVideoRowLinks(videoId, "", false);
+  const edit = detail ? "/dashboard/edit/" + encodeURIComponent(videoId) : undefined;
+  return {
+    detail, members, audit,
+    edit: edit ? edit + "?privileged=admin" : undefined,
+    permissions: edit ? edit + "/permissions?privileged=admin" : undefined,
+  };
+}
+
 /** CURRENT AdminVideoTabs: preserve cross-SPA links, icons and active detail state. */
 export function AdminVideoTabs({ videoId, youtubeVideoId, active = "detail" }: {
   videoId: string;
   youtubeVideoId?: string | null;
   active?: "detail" | "members" | "edit" | "permissions" | "public" | "audit";
 }): React.ReactElement {
-  const id = encodeURIComponent(videoId);
+  const links = adminVideoManagementLinks(videoId);
   const publicHref = adminVideoPublicHref({ id: videoId, youtube_video_id: youtubeVideoId });
+  const candidates = [
+    { key: "detail", href: links.detail, label: "管理詳細", icon: "info" },
+    { key: "members", href: links.members, label: "メンバー", icon: "users" },
+    { key: "edit", href: links.edit, label: "内容編集", icon: "edit" },
+    { key: "permissions", href: links.permissions, label: "編集権限", icon: "settings" },
+    { key: "public", href: publicHref, label: "公開ページ", icon: "external" },
+    { key: "audit", href: links.audit, label: "監査ログ", icon: "clock" },
+  ] as const;
   return <AdminResourceTabs
     active={active}
     ariaLabel="作品管理メニュー"
-    tabs={[
-      { key: "detail", href: `/admin/videos/${id}`, label: "管理詳細", icon: "info" },
-      { key: "members", href: `/admin/videos/${id}/members`, label: "メンバー", icon: "users" },
-      { key: "edit", href: `/dashboard/edit/${id}?privileged=admin`, label: "内容編集", icon: "edit" },
-      { key: "permissions", href: `/dashboard/edit/${id}/permissions?privileged=admin`, label: "編集権限", icon: "settings" },
-      { key: "public", href: publicHref, label: "公開ページ", icon: "external" },
-      { key: "audit", href: `/admin/audit?table=videos&record=${id}`, label: "監査ログ", icon: "clock" },
-    ]}
+    tabs={candidates.filter((tab): tab is typeof tab & { href: string } => typeof tab.href === "string")}
   />;
 }
 
@@ -381,7 +397,7 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
   const data = result.data.detail;
   const writeBlocked = adminVideoReadbackPending(result.data.refreshKey, refreshKey);
   const video = data.video;
-  const slug = encodeURIComponent(video.id);
+  const links = adminVideoManagementLinks(video.id);
   const publicHref = adminVideoPublicHref(video);
   return (
     <section className="fn-public-container fn-page">
@@ -405,8 +421,9 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
             onNext={href => { void navigate(href); }} actions={actions} />
           <nav aria-label="作品の関連画面" className="fn-panel-actions">
             <a href={publicHref} target="_blank" rel="noopener noreferrer">公開ページ</a>
-            <a href={`/dashboard/edit/${slug}?privileged=admin`}>編集画面</a>
-            <OpsLink href={`/admin/videos/${slug}/members`}>参加者設定</OpsLink>
+            {links.edit ? <a href={links.edit}>編集画面</a> : null}
+            {links.members ? <OpsLink href={links.members}>参加者設定</OpsLink>
+              : <span className="fn-muted">この作品IDでは参加者設定を開けません。</span>}
           </nav>
         </aside>
       </div>

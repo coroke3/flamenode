@@ -22,7 +22,7 @@ import {
   safeAdminNextHref,
 } from "../.test-dist/apps/ops/src/api/adminVideoStatus.js";
 import { CreateModerationCaseForm } from "../.test-dist/apps/ops/src/routes/admin/CreateModerationCaseForm.js";
-import { StatusControls, AdminVideoTabs, AdminVideoDetail, adminVideoPublicHref } from "../.test-dist/apps/ops/src/routes/admin/AdminVideoDetail.js";
+import { StatusControls, AdminVideoTabs, AdminVideoDetail, adminVideoPublicHref, adminVideoManagementLinks } from "../.test-dist/apps/ops/src/routes/admin/AdminVideoDetail.js";
 import { AdminVideoManagementTabs, AdminVideos, adminVideoReviewPresentation } from "../.test-dist/apps/ops/src/routes/admin/AdminVideos.js";
 import { SaveSuccessNotice } from "../.test-dist/apps/ops/src/components/shared/SaveSuccessNotice.js";
 
@@ -62,15 +62,47 @@ test("MIG-0729 U01/U02: CURRENT tab labels, icons, active state, filter and cros
   assert.equal(nav.querySelector('a[href="/admin/youtube-sync/playlists"]')?.textContent.trim(), "再生リスト同期");
   assert.equal(nav.querySelectorAll("svg").length, 7, "CURRENT resource tabs retain icons");
   const detailHtml = render(React.createElement(AdminVideoTabs, {
-    videoId: "video/1", youtubeVideoId: "AbcD1234567", active: "detail",
-  }), "/admin/videos/video%2F1");
+    videoId: "video-1", youtubeVideoId: "AbcD1234567", active: "detail",
+  }), "/admin/videos/video-1");
   const detailNav = new JSDOM(detailHtml).window.document.querySelector('nav[aria-label="作品管理メニュー"]');
   assert.equal(detailNav.querySelectorAll("a").length, 6);
-  assert.equal(detailNav.querySelector('a[aria-current="page"]')?.getAttribute("href"), "/admin/videos/video%2F1");
-  assert.ok(detailNav.querySelector('a[href="/dashboard/edit/video%2F1?privileged=admin"]'));
-  assert.ok(detailNav.querySelector('a[href="/dashboard/edit/video%2F1/permissions?privileged=admin"]'));
+  assert.equal(detailNav.querySelector('a[aria-current="page"]')?.getAttribute("href"), "/admin/videos/video-1");
+  assert.ok(detailNav.querySelector('a[href="/dashboard/edit/video-1?privileged=admin"]'));
+  assert.ok(detailNav.querySelector('a[href="/dashboard/edit/video-1/permissions?privileged=admin"]'));
   assert.ok(detailNav.querySelector('a[href="/AbcD1234567"]'));
-  assert.ok(detailNav.querySelector('a[href="/admin/audit?table=videos&record=video%2F1"]'));
+  assert.ok(detailNav.querySelector('a[href="/admin/audit?table=videos&record=video-1"]'));
+});
+
+test("MIG-0729 U02/U03: management tabs respect each destination's exact resource ID contract", () => {
+  for (const [id, path, member, audit] of [
+    ["video-1", true, true, true], ["日本語😀", true, true, true],
+    ["a?#%", true, true, true], ["video/1", true, false, true],
+    ["a\\b", true, false, true], ["x".repeat(64), true, true, true],
+    ["x".repeat(65), true, false, true], ["x".repeat(256), true, false, true],
+    ["x".repeat(257), false, false, true], [" a ", true, false, false],
+    [".", false, false, true], ["..", false, false, true],
+    ["video%2f1", false, false, true], ["video%2F1", false, false, true],
+    ["", false, false, false], ["a\nb", false, false, false],
+    ["a\u007fb", false, false, false], ["\uD800", false, false, false],
+  ]) {
+    const links = adminVideoManagementLinks(id);
+    const encoded = path || audit ? encodeURIComponent(id) : "";
+    const expected = {
+      detail: path ? "/admin/videos/" + encoded : undefined,
+      members: member ? "/admin/videos/" + encoded + "/members" : undefined,
+      edit: path ? "/dashboard/edit/" + encoded + "?privileged=admin" : undefined,
+      permissions: path ? "/dashboard/edit/" + encoded + "/permissions?privileged=admin" : undefined,
+      audit: audit ? "/admin/audit?table=videos&record=" + encoded : undefined,
+    };
+    assert.deepEqual(links, expected);
+    const html = renderToStaticMarkup(React.createElement(MemoryRouter, null,
+      React.createElement(AdminVideoTabs, { videoId: id, youtubeVideoId: "AbcD1234567", active: "members" })));
+    const nav = new JSDOM(html).window.document.querySelector('nav[aria-label="作品管理メニュー"]');
+    assert.deepEqual([...nav.querySelectorAll("a")].map(a => a.getAttribute("href")),
+      [expected.detail, expected.members, expected.edit, expected.permissions, "/AbcD1234567", expected.audit].filter(Boolean));
+    assert.equal(nav.querySelectorAll('[aria-current="page"]').length, member ? 1 : 0);
+    assert.equal(nav.querySelectorAll("svg").length, nav.querySelectorAll("a").length);
+  }
 });
 
 test("MIG-0729 U03a: public tab follows CURRENT videoPageHref for YouTube URLs and safe fallback", () => {
@@ -118,7 +150,7 @@ test("MIG-0729 U03a: detail footer and public tab share the CURRENT canonical UR
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const root = createRoot(dom.window.document.getElementById("root"));
   let calls = 0;
-  const payload = { ...detail, event: null, video: { ...detail.video,
+  let payload = { ...detail, event: null, video: { ...detail.video,
     youtube_video_id: "https://youtu.be/dQw4w9WgXcQ?t=30" } };
   try {
     await React.act(async () => root.render(React.createElement(MemoryRouter, {
@@ -140,6 +172,26 @@ test("MIG-0729 U03a: detail footer and public tab share the CURRENT canonical UR
       'nav[aria-label="作品の関連画面"] a[href="/dQw4w9WgXcQ"]');
     assert.equal(footerLink?.getAttribute("target"), "_blank");
     assert.equal(footerLink?.getAttribute("rel"), "noopener noreferrer");
+    assert.ok(dom.window.document.querySelector('nav[aria-label="作品の関連画面"] a[href="/admin/videos/video-1/members"]'));
+    // A real slash-bearing detail ID is valid for the detail API but not for
+    // the current participant endpoint. Neither navigation surface may offer it.
+    payload = { ...payload, video: { ...payload.video, id: "video/1" } };
+    await React.act(async () => root.render(React.createElement(MemoryRouter, {
+      key: "slash", initialEntries: ["/admin/videos/video%2F1"],
+    }, React.createElement(Routes, null, React.createElement(Route, {
+      path: "/admin/videos/:id",
+      element: React.createElement(AdminVideoDetail, {
+        fetchFn: async () => { calls++; return json(200, payload); },
+      }),
+    })))));
+    assert.equal(calls, 2);
+    const navs = [...dom.window.document.querySelectorAll('nav[aria-label="作品の関連画面"], nav[aria-label="作品管理メニュー"]')];
+    assert.equal(navs.length, 2);
+    for (const nav of navs) {
+      assert.equal(nav.querySelector('a[href$="/members"]'), null);
+      assert.ok(nav.querySelector('a[href="/dashboard/edit/video%2F1?privileged=admin"]'));
+    }
+    assert.match(navs.find(nav => nav.getAttribute("aria-label") === "作品の関連画面").textContent, /参加者設定を開けません/);
   } finally {
     await React.act(async () => root.unmount());
     dom.window.close();
