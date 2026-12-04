@@ -318,10 +318,27 @@ export async function fetchD1Analytics({
   } catch {
     return baseReport(date, "analytics_request_failed");
   }
-  if (!response || response.ok !== true) {
+  // Never interpret an HTTP partial/redirected receipt as a complete daily
+  // observation. Drop unused bodies without waiting for provider cleanup.
+  const discardResponse = () => {
+    try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); }
+    catch { /* best effort */ }
+  };
+  if (!response || response.ok !== true || response.status !== 200) {
+    discardResponse();
     return baseReport(date, "analytics_http_error", {
       httpStatus: Number.isInteger(response?.status) ? response.status : null,
     });
+  }
+  let complete = false;
+  try {
+    complete = response.redirected === false &&
+      typeof response.headers?.has === "function" &&
+      response.headers.has("content-range") === false;
+  } catch { /* malformed adapter receipt */ }
+  if (!complete) {
+    discardResponse();
+    return baseReport(date, "analytics_incomplete_http_receipt");
   }
 
   let payload;

@@ -229,7 +229,7 @@ test("GraphQL request is read-only, redirect-safe, date-bounded and does not lea
     fetchImpl: async (url, init) => {
       request = { url, init };
       return {
-        ok: true,
+        ok: true, status: 200, redirected: false, headers: {has: () => false},
         async json() {
           return { data: { viewer: { accounts: [{
             d1AnalyticsAdaptiveGroups: analyticsRows(),
@@ -251,16 +251,79 @@ test("GraphQL request is read-only, redirect-safe, date-bounded and does not lea
   assert.doesNotMatch(JSON.stringify(report), /secret-token/);
 });
 
+test("D1 analytics only admits direct complete HTTP 200 receipts", async () => {
+  const payload = { data: { viewer: { accounts: [{
+    d1AnalyticsAdaptiveGroups: analyticsRows(), d1StorageAdaptiveGroups: storageRows(),
+  }] } }, errors: null };
+  const cases = [
+    ...[201, 202, 203, 206, 226].map(status => [{status}, "analytics_http_error"]),
+    [{redirected: true}, "analytics_incomplete_http_receipt"],
+    [{redirected: undefined}, "analytics_incomplete_http_receipt"],
+    [{headers: undefined}, "analytics_incomplete_http_receipt"],
+    [{headers: {has: () => true}}, "analytics_incomplete_http_receipt"],
+    [{headers: {has: () => {throw Error("private header detail");}}}, "analytics_incomplete_http_receipt"],
+    [{headers: {has: () => null}}, "analytics_incomplete_http_receipt"],
+  ];
+  for (const [patch, reason] of cases) {
+    for (const cleanup of ["resolve", "reject", "throw", "pending"]) {
+      let reads = 0, cancels = 0, requests = 0;
+      const report = await fetchD1Analytics({
+        accountId: "account-id", apiToken: "private-token", date: DATE, now: NOW,
+        fetchImpl: async () => {
+          requests++;
+          return {
+            ok: true, status: 200, redirected: false, headers: {has: () => false},
+            body: {cancel() {
+              cancels++;
+              if (cleanup === "throw") throw Error("private cleanup");
+              if (cleanup === "reject") return Promise.reject(Error("private cleanup"));
+              if (cleanup === "pending") return new Promise(() => {});
+              return Promise.resolve();
+            }},
+            async json() { reads++; return payload; },
+            ...patch,
+          };
+        },
+      });
+      assert.equal(report.status, "NOT_VERIFIED");
+      assert.equal(report.reason, reason);
+      assert.equal(report.analytics, null);
+      assert.equal(report.partialWarning, undefined);
+      assert.equal(reads, 0);
+      assert.equal(cancels, 1);
+      assert.equal(requests, 1);
+      assert.doesNotMatch(JSON.stringify(report), /private-token|private cleanup|private header detail/);
+    }
+  }
+  let reads = 0, cancels = 0, requests = 0;
+  const report = await fetchD1Analytics({
+    accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
+    fetchImpl: async () => {
+      requests++;
+      return {ok: true, status: 200, redirected: false, headers: {has: name => {
+        assert.equal(name, "content-range"); return false;
+      }}, body: {cancel() { cancels++; }},
+      async json() {reads++; return payload;}};
+    },
+  });
+  assert.equal(report.reason, "dashboard_billing_reconciliation_required");
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.rowsRead.observedEstimate, 300);
+  assert.equal(reads, 1);
+  assert.equal(cancels, 0);
+  assert.equal(requests, 1);
+});
+
 test("GraphQL errors, missing account data and HTTP failures remain NOT_VERIFIED", async () => {
   const graphqlError = await fetchD1Analytics({
     accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
-    fetchImpl: async () => ({ ok: true, async json() { return { errors: [{ message: "denied" }] }; } }),
+    fetchImpl: async () => ({ ok: true, status: 200, redirected: false, headers: {has: () => false}, async json() { return { errors: [{ message: "denied" }] }; } }),
   });
   assert.equal(graphqlError.reason, "analytics_graphql_error");
 
   const missing = await fetchD1Analytics({
     accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
-    fetchImpl: async () => ({ ok: true, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
+    fetchImpl: async () => ({ ok: true, status: 200, redirected: false, headers: {has: () => false}, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
   });
   assert.equal(missing.reason, "missing_d1_analytics_dataset");
 

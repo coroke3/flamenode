@@ -241,6 +241,7 @@ Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の
 ### Cloudflare D1 Free Tier 使用量レポート（read-only）
 
 - 実行: `node scripts/report-free-tier-d1-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-d1-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
+- D1 Analytics は直接の HTTP 200 かつ Content-Range なしの応答だけを集計する。部分応答・リダイレクト済み応答・不正な受信証跡は NOT_VERIFIED / analytics:null（追加リトライなし）。同じ完了済みUTC日のDashboard Row Metrics・billingとの照合は別途必要。
 - 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。Account Analytics: Read のみを付与し、trusted shell / secret managerから注入する。repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
 - GraphQLの `d1AnalyticsAdaptiveGroups` からDB別 `rowsRead` / `rowsWritten`、`d1StorageAdaptiveGroups` からDB別 `max.databaseSizeBytes` を読み取り、アカウント全体の観測値を集計する。D1 REST API・SQL・データベースへの書き込みは行わない。
 - DB UUIDは小文字に正規化して両データセット間で照合し、同一データセット内の大小文字違いの重複を拒否する。日別 `date` は指定UTC日（YYYY-MM-DD）との完全一致が必要。片方のデータセットが欠落・不正・上限到達の場合、全体の `analytics: null` / `NOT_VERIFIED` と従来のエラー理由は維持する。独立して妥当な側に上限超過の可能性がある場合のみ `partialWarning` を残す（同時点ストレージ使用量、完全なDB数、請求確定値の証拠ではない）。
