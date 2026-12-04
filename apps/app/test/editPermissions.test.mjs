@@ -122,6 +122,28 @@ test("MIG-0715 U01: private GET validates media type, redirect and resource befo
   }
 });
 
+test("MIG-0715 U01: a 200 Content-Range receipt is invalid before private JSON is consumed", async () => {
+  const body = { kind: "no_access", privilegeMode: "normal" };
+  for (const range of ["bytes 0-9/10", "bytes 0-9/100", "bytes */100", "", "unexpected"]) {
+    let calls = 0, reads = 0;
+    const got = await getEditPermissions({
+      videoId: "A", privilegeModes: [], fetchFn: async (_url, init) => {
+        calls++;
+        assert.equal(init.redirect, "manual");
+        return { status: 200, ok: true, redirected: false,
+          headers: new Headers({ "content-type": "application/json", "Content-Range": range }),
+          json: async () => { reads++; return body; } };
+      },
+    });
+    assert.deepEqual(got, { status: "invalid" }, range);
+    assert.equal(calls, 1);
+    assert.equal(reads, 0);
+  }
+  assert.deepEqual(await getEditPermissions({
+    videoId: "A", privilegeModes: [], fetchFn: async () => res(200, body),
+  }), ok(body));
+});
+
 test("MIG-0715 U01: non-final, opaque and contradictory private GET receipts cannot preserve old authority", async () => {
   const body = { kind: "no_access", privilegeMode: "normal" };
   const invalid = [
@@ -202,6 +224,9 @@ test("MIG-0715 U03b: actual private GET transport evicts old inventory after a n
   const priorFetch = globalThis.fetch;
   for (const invalid of [
     () => res(206, permissionReceipt("A", "partial")),
+    () => new Response(JSON.stringify(permissionReceipt("A", "partial")), {
+      status: 200, headers: { "content-type": "application/json", "Content-Range": "bytes 0-9/100" },
+    }),
     () => res(302, null),
     () => ({ status: 0, ok: false, type: "opaqueredirect", redirected: false,
       json: async () => assert.fail("opaque redirect must not be read") }),
@@ -1257,6 +1282,21 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
       assert.equal(requests, 1);
       assert.equal(reads, 1, "parse the contradictory receipt once");
     }
+    // Even complete-looking JSON with Content-Range cannot acknowledge a write.
+    for (const range of ["bytes 0-9/10", "bytes 0-9/100", "bytes */100", "", "unexpected"]) {
+      for (const ok of [true, false]) {
+        let requests = 0, reads = 0;
+        assert.deepEqual(await call(async (_url, init) => {
+          requests++;
+          assert.equal(init.redirect, "error");
+          return { status: 200, ok: true, redirected: false,
+            headers: new Headers({ "content-type": "application/json", "Content-Range": range }),
+            json: async () => { reads++; return { ok, videoId: "v" }; } };
+        }), { status: "unavailable" });
+        assert.equal(requests, 1);
+        assert.equal(reads, 0);
+      }
+    }
     // Restore the earlier reviewed MIME check without changing 4xx/401 mapping.
     for (const mime of [null, "text/plain", "text/html", "application/jsonp", "application/problem+json"]) {
       let requests = 0, reads = 0;
@@ -1264,7 +1304,7 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
         requests++;
         assert.equal(init.redirect, "error");
         return { status: 200, ok: true, redirected: false,
-          headers: { get: () => mime },
+          headers: { get: name => name === "content-type" ? mime : null },
           json: async () => { reads++; return { ok: true, videoId: "v" }; } };
       }), { status: "unavailable" });
       assert.equal(requests, 1);
@@ -1274,7 +1314,7 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
       const body = { ok: true, videoId: "v", unchanged: 1 };
       let reads = 0;
       assert.deepEqual(await call(async () => ({
-        status: 200, ok: true, redirected: false, headers: { get: () => mime },
+        status: 200, ok: true, redirected: false, headers: { get: name => name === "content-type" ? mime : null },
         json: async () => { reads++; return body; },
       })), { status: "ok", data: body });
       assert.equal(reads, 1);
