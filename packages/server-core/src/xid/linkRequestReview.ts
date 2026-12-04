@@ -2729,17 +2729,24 @@ export function groupXIdSlotBindChunks<T extends { event_id: string }>(
   if (!Number.isSafeInteger(maxRowsPerChunk) || maxRowsPerChunk < 1) {
     throw new Error("Invalid X ID slot-bind chunk size");
   }
-  const byEvent = new Map<string, T[]>();
+  // Keep the CURRENT first-seen event order and in-event row order while
+  // constructing final chunks directly, rather than copying each row from
+  // a full intermediate event array into a second array.
+  const byEvent = new Map<string, T[][]>();
   for (const row of rows) {
-    const current = byEvent.get(row.event_id) ?? [];
-    current.push(row);
-    byEvent.set(row.event_id, current);
+    const eventId = row.event_id;
+    let eventChunks = byEvent.get(eventId);
+    if (!eventChunks) {
+      eventChunks = [];
+      byEvent.set(eventId, eventChunks);
+    }
+    const tail = eventChunks[eventChunks.length - 1];
+    if (!tail || tail.length >= maxRowsPerChunk) eventChunks.push([row]);
+    else tail.push(row);
   }
   const chunks: T[][] = [];
-  for (const eventRows of byEvent.values()) {
-    for (let index = 0; index < eventRows.length; index += maxRowsPerChunk) {
-      chunks.push(eventRows.slice(index, index + maxRowsPerChunk));
-    }
+  for (const eventChunks of byEvent.values()) {
+    for (const chunk of eventChunks) chunks.push(chunk);
   }
   return chunks;
 }

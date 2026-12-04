@@ -1704,6 +1704,50 @@ test("U05x-C slot-bind budget preserves the maximal ordered prefix across event 
   }), { chunks: [], deferred: 1 });
 });
 
+test("U05x-C slot-bind grouping directly retains CURRENT event and row ordering across chunk sizes", () => {
+  const historical = (rows, size) => {
+    const byEvent = new Map();
+    for (const row of rows) {
+      const values = byEvent.get(row.event_id) ?? [];
+      values.push(row); byEvent.set(row.event_id, values);
+    }
+    const chunks = [];
+    for (const values of byEvent.values()) {
+      for (let i = 0; i < values.length; i += size) chunks.push(values.slice(i, i + size));
+    }
+    return chunks;
+  };
+  const keys = ["e0", "e1", "e2", "e3", "日本", "😀", "A", "a", "0", "10"];
+  const distributions = [
+    i => 0, i => i % keys.length, i => i % 2,
+    i => Math.floor(i / 4) % keys.length,
+    i => (i * i + 3 * i) % keys.length,
+    i => (keys.length - 1 - i % keys.length),
+  ];
+  for (let count = 0; count <= 30; count++) for (const keyFor of distributions) {
+    const rows = Object.freeze(Array.from({ length: count }, (_, i) => Object.freeze({
+      event_id: keys[keyFor(i)], id: "s" + i,
+    })));
+    for (const size of [1, 2, 3, 4, 7, 30, 31, Number.MAX_SAFE_INTEGER]) {
+      const expected = historical(rows, size);
+      const actual = groupXIdSlotBindChunks(rows, size);
+      assert.deepEqual(actual, expected);
+      assert.equal(actual.flat().length, count);
+      assert.ok(actual.every(chunk => chunk.length > 0 && chunk.length <= size));
+      assert.ok(actual.every((chunk, i) => chunk.every((row, j) => row === expected[i][j])));
+      // Each returned chunk is independently allocated and never aliases the
+      // caller array, including a single event fitting entirely in one chunk.
+      assert.ok(actual.every(chunk => chunk !== rows));
+      assert.equal(new Set(actual).size, actual.length);
+      for (const chunk of actual) chunk.length = 0;
+      assert.deepEqual(groupXIdSlotBindChunks(rows, size), expected);
+    }
+  }
+  for (const invalid of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => groupXIdSlotBindChunks([], invalid), /Invalid X ID slot-bind chunk size/);
+  }
+});
+
 test("U05x-C slot-bind budget admits the maximal whole-chunk prefix across 0..30 rows", () => {
   const distributions = [
     i => 0, i => i, i => i % 2, i => i % 5, i => Math.floor(i / 4),
