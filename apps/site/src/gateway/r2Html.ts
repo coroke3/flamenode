@@ -96,12 +96,13 @@ export async function loadR2PrebuiltHtml(
   decision: ServeDecision,
   method: string,
   queue?: RebuildQueue,
-  now = Date.now(),
+  // Optional deterministic clock for tests; production samples at rebuild admission.
+  now?: number,
 ): Promise<R2HtmlResult> {
   const fail = (reason: R2HtmlFailure): R2HtmlResult => ({
     action: "unavailable",
     reason,
-    rebuild: requestRebuild(queue, decision, reason, now),
+    rebuild: requestRebuild(queue, decision, reason, now ?? Date.now()),
   });
 
   let object;
@@ -168,7 +169,7 @@ export async function loadR2PrebuiltHtml(
   }
   // An older generation is still this page: serve it and ask for one (deduplicated) rebuild.
   const rebuild = stale
-    ? requestRebuild(queue, decision, "stale_generation", now)
+    ? requestRebuild(queue, decision, "stale_generation", now ?? Date.now())
     : undefined;
   // HEAD sends no body; release the R2 stream instead of leaving it open.
   if (method === "HEAD") cancelUnusedBody();

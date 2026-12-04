@@ -2188,3 +2188,51 @@ test("MIG-0405: concurrent same-shard completion preserves unrelated warm shards
     resetGatewayCaches();
   }
 });
+
+test("MIG-0411: rebuild dedupe starts at admission, not before a delayed R2 read", async (t) => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const decision = { action: "serve", kind: "event", id: "late", key: "event/late", generation: GENERATION };
+  const missing = { get: async () => null };
+  for (const method of ["GET", "HEAD"]) {
+    for (const failure of ["html_missing", "r2_read_failed", "corrupt_data", "stale_generation"]) {
+      for (const delay of [59999, 60000, 60001, 120000]) {
+        resetRebuildMemory();
+        now = 100000;
+        const sent = [];
+        const queue = { async send(message) { sent.push(message); } };
+        let complete, reject;
+        const read = new Promise((resolve, fail) => { complete = resolve; reject = fail; });
+        const delayed = loadR2PrebuiltHtml({ get: () => read }, decision, method, queue);
+        now += delay;
+        if (failure === "r2_read_failed") reject(new Error("synthetic R2 failure"));
+        else if (failure === "html_missing") complete(null);
+        else if (failure === "corrupt_data") complete({});
+        else complete({
+          body: new Response("valid").body, size: 5,
+          customMetadata: { kind: "event", id: "late", key: "event/late", generation: "old" },
+          httpMetadata: { contentType: "text/html" },
+        });
+        const result = await delayed;
+        await result.rebuild;
+        if (failure === "stale_generation") {
+          assert.equal(result.action, "serve");
+          assert.equal(await result.response.text(), method === "HEAD" ? "" : "valid");
+        } else {
+          assert.equal(result.action, "unavailable");
+          assert.equal(result.reason, failure);
+        }
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].reason, failure);
+        const immediate = await loadR2PrebuiltHtml(missing, decision, method, queue);
+        assert.equal(immediate.rebuild, undefined);
+        now += 59999;
+        assert.equal((await loadR2PrebuiltHtml(missing, decision, method, queue)).rebuild, undefined);
+        now += 1;
+        await (await loadR2PrebuiltHtml(missing, decision, method, queue)).rebuild;
+        assert.equal(sent.length, 2);
+      }
+    }
+  }
+  resetRebuildMemory();
+});
