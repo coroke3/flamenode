@@ -3858,7 +3858,10 @@ test("MIG-0610: local page-render recovery executes version-pending SELECT and e
       assert.deepEqual(sqlite.prepare("SELECT * FROM public_page_renders ORDER BY requested_at").all(),before);
       const strictDb={
         prepare(query){return {bind(...args){return {async all(){
-          reads++;return {success:true,results:sqlite.prepare(query).all(...args),meta:{changes:0}};
+          reads++;
+          // node:sqlite returns null-prototype rows; the D1 adapter contract is ordinary records.
+          const rows = sqlite.prepare(query).all(...args);
+          return {success:true,results:rows.map(row => ({...row})),meta:{changes:0}};
         }}}}},
         batch(){throw Error("unexpected recovery batch");},exec(){throw Error("unexpected recovery exec");},
       };
