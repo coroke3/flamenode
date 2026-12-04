@@ -60,7 +60,7 @@ test("GET preserves repeated, explicit and unknown privilege values for server-s
   assert.equal(seen[0].init.method, "GET");
   assert.equal(seen[0].init.credentials, "same-origin");
   assert.equal(seen[0].init.cache, "no-store");
-  assert.equal(seen[0].init.redirect, "error");
+  assert.equal(seen[0].init.redirect, "manual");
   assert.deepEqual(seen[0].init.headers, { accept: "application/json" });
 });
 
@@ -92,7 +92,7 @@ test("MIG-0715 U01: private GET validates media type, redirect and resource befo
     const result = await getEditPermissions({
       videoId: "A", privilegeModes: [],
       fetchFn: async (_url, init) => {
-        assert.equal(init.redirect, "error");
+        assert.equal(init.redirect, "manual");
         const headers = new Headers();
         if (mime !== null) headers.set("content-type", mime);
         return { status: 200, ok: true, redirected: false, headers, json: async () => {
@@ -139,7 +139,7 @@ test("MIG-0715 U01: non-final, opaque and contradictory private GET receipts can
     const result = await getEditPermissions({
       videoId: "A", privilegeModes: [], fetchFn: async (_url, init) => {
         calls++;
-        assert.equal(init.redirect, "error");
+        assert.equal(init.redirect, "manual");
         return { redirected: false, type: "basic", ...meta,
           headers: new Headers({ "content-type": "application/json" }),
           json: async () => { bodyReads++; return body; } };
@@ -167,11 +167,44 @@ test("MIG-0715 U01: non-final, opaque and contradictory private GET receipts can
   assert.deepEqual(result, { status: "unavailable" }, "cancellation retains precedence");
 });
 
+test("MIG-0715: a Fetch redirect is invalid private inventory, not a transient outage", async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    for (const type of ["basic", "opaqueredirect"]) {
+      let requests = 0, reads = 0;
+      const result = await getEditPermissions({
+        videoId: "A", privilegeModes: ["admin"],
+        fetchFn: async (url, init) => {
+          requests++;
+          assert.equal(url, "/api/personal/edit/A/permissions?privileged=admin");
+          assert.equal(init.method, "GET");
+          assert.equal(init.cache, "no-store");
+          assert.equal(init.credentials, "same-origin");
+          // Match Fetch: "error" rejects; browsers can expose opaque
+          // redirects in manual mode, while Node exposes the direct 3xx.
+          if (init.redirect === "error") throw new TypeError("redirect");
+          assert.equal(init.redirect, "manual");
+          return { status: type === "basic" ? status : 0, type,
+            ok: false, redirected: false, json: async () => { reads++; return {}; } };
+        },
+      });
+      assert.deepEqual(result, { status: "invalid" });
+      assert.equal(requests, 1);
+      assert.equal(reads, 0);
+    }
+  }
+  const unavailable = await getEditPermissions({
+    videoId: "A", privilegeModes: [], fetchFn: async () => { throw new TypeError("offline"); },
+  });
+  assert.deepEqual(unavailable, { status: "unavailable" });
+});
+
 test("MIG-0715 U03b: actual private GET transport evicts old inventory after a non-final refresh", async () => {
   const priorFetch = globalThis.fetch;
   for (const invalid of [
     () => res(206, permissionReceipt("A", "partial")),
     () => res(302, null),
+    () => ({ status: 0, ok: false, type: "opaqueredirect", redirected: false,
+      json: async () => assert.fail("opaque redirect must not be read") }),
     () => ({ status: 200, ok: true, type: "opaque", redirected: false,
       json: async () => assert.fail("opaque receipt must not be read") }),
     () => ({ status: 200, ok: false, redirected: false,
@@ -182,7 +215,7 @@ test("MIG-0715 U03b: actual private GET transport evicts old inventory after a n
       reads++;
       assert.equal(url, "/api/personal/edit/A/permissions");
       assert.equal(init.method, "GET");
-      assert.equal(init.redirect, "error");
+      assert.equal(init.redirect, "manual");
       if (reads === 1) return res(200, permissionReceipt("A", "stale"));
       if (reads === 2) return invalid();
       return res(200, permissionReceipt("A", "fresh"));
@@ -1097,7 +1130,7 @@ test("MIG-0715: exact video resource boundary applies to GET, provisional PUT an
       videoId, privilegeModes: ["event", "admin"],
       fetchFn: async (url, init) => { reads.push([url, init.redirect]); return res(200, denied); },
     }), ok(denied));
-    assert.deepEqual(reads, [["/api/personal/edit/" + encoded + "/permissions?privileged=event&privileged=admin", "error"]]);
+    assert.deepEqual(reads, [["/api/personal/edit/" + encoded + "/permissions?privileged=event&privileged=admin", "manual"]]);
     const writes = [];
     const fetchFn = async (url, init) => {
       writes.push([url, init.method, init.redirect, JSON.parse(init.body)]);

@@ -93,7 +93,10 @@ export async function getEditPermissions({
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
-      redirect: "error",
+      // Do not follow redirects. With "error", Fetch rejects a redirect
+      // like an outage; the route could retain stale private inventory.
+      // Manual mode exposes a 3xx or opaque redirect for invalidation below.
+      redirect: "manual",
       headers: { accept: "application/json" },
       signal,
     });
