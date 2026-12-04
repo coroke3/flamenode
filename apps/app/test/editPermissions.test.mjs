@@ -478,6 +478,51 @@ const permissionReceipt = (id, title) => ({
   }], publicMembers: [], truncated: false,
 });
 
+
+test("MIG-0715 U03b: retired effect scopes cannot dispatch deferred private reads", async () => {
+  for (const retireBeforeDispatch of [false, true]) {
+    const container = dom.window.document.createElement("div");
+    const root = createRoot(container);
+    const retirement = createPermissionDocumentRetirement();
+    const events = new dom.window.EventTarget();
+    const requests = [];
+    const load = async options => {
+      requests.push(options);
+      return ok(permissionReceipt("A", "deferred-read"));
+    };
+    function RetireAfterMount() {
+      React.useEffect(() => {
+        if (retireBeforeDispatch) retirement.retire();
+      }, []);
+      return null;
+    }
+    try {
+      await act(async () => {
+        root.render(React.createElement(React.StrictMode, null,
+          React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions"] },
+            React.createElement(Routes, null, React.createElement(Route, {
+              path: "/dashboard/edit/:id/permissions",
+              element: React.createElement(Permissions, {
+                load, reload: () => {}, retirementForTest: retirement, retirementEventsForTest: events,
+              }),
+            }))),
+          React.createElement(RetireAfterMount)));
+      });
+      await flush();
+      assert.equal(requests.length, retireBeforeDispatch ? 0 : 1);
+      assert.ok(requests.every(request => !request.signal.aborted));
+      if (retireBeforeDispatch) {
+        assert.doesNotMatch(container.textContent, /private-deferred-read/);
+        assert.match(container.textContent, /以前の情報と変更操作は非表示/);
+      } else {
+        assert.match(container.textContent, /private-deferred-read/);
+      }
+    } finally {
+      await act(async () => root.unmount());
+    }
+  }
+});
+
 test("MIG-0715 U01: GET refuses a schema-valid receipt for a different video", async () => {
   for (const [returned, expected] of [["A", "ok"], ["B", "invalid"]]) {
     const result = await getEditPermissions({

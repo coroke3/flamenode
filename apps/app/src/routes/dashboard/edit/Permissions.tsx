@@ -152,14 +152,15 @@ export function Permissions({
   // of the test host. An ordinary refetch or new adapter object with the
   // same opaque key does not invalidate the current read.
   const readScope = permissionsReadScopeKey(id, modes, hostAdapterForTest?.authorityKey);
-  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} hostAdapterForTest={hostAdapterForTest} />;
+  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} hostAdapterForTest={hostAdapterForTest} retirement={retirement} />;
 }
 
-function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
+function PermissionsForResource({ id, modes, load, hostAdapterForTest, retirement }: {
   id: string;
   modes: readonly string[];
   load: typeof getEditPermissions;
   hostAdapterForTest?: ManagerHostInput;
+  retirement: PermissionDocumentRetirement;
 }): React.ReactElement {
   const queryKey = JSON.stringify(modes);
   const [snapshot, setSnapshot] = React.useState<{ loader: typeof load; result: LoadState }>({
@@ -180,25 +181,31 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
     setRefreshFailed(false);
   }, [load]);
   const onRefresh = React.useCallback(() => {
-    if (sessionLostRef.current) return;
+    if (sessionLostRef.current || retirement.isRetired()) return;
     setRefreshing(true);
     setRefreshFailed(false);
     setRefreshKey((value) => value + 1);
-  }, []);
+  }, [retirement]);
 
   React.useEffect(() => {
-    if (sessionLostRef.current) return;
+    if (sessionLostRef.current || retirement.isRetired()) return;
     const controller = new AbortController();
+    const inactive = () => controller.signal.aborted || sessionLostRef.current || retirement.isRetired();
     // A post-write refresh keeps the last committed read view on screen instead
     // of flashing SessionLoading. The manager is hidden while the receipt is
     // refreshed; only a fresh authorized, non-truncated receipt re-enables it.
     const preservePrevious = refreshKey > 0 && state.status === "ok";
     if (!preservePrevious) setSnapshot({ loader: load, result: { status: "loading" } });
     Promise.resolve()
-      .then(() => load({ videoId: id, privilegeModes: modes, signal: controller.signal }))
+      .then(() => {
+        // Effect cleanup, session loss or document retirement may happen before
+        // this microtask runs. Never dispatch a read for that retired scope.
+        if (inactive()) return { status: "unavailable" as const };
+        return load({ videoId: id, privilegeModes: modes, signal: controller.signal });
+      })
       .then(
         (result) => {
-          if (controller.signal.aborted || sessionLostRef.current) return;
+          if (inactive()) return;
           // Even an injected loader must supply the same bounded, coherent receipt.
           const ownedResult = result.status === "ok" && !validEditPermissionsReceipt(result.data, id, modes)
             ? { status: "invalid" as const }
@@ -214,7 +221,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
           setRefreshFailed(false);
         },
         () => {
-          if (controller.signal.aborted || sessionLostRef.current) return;
+          if (inactive()) return;
           if (preservePrevious) {
             setRefreshing(false);
             setRefreshFailed(true);
@@ -229,7 +236,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest }: {
     // Capture the committed view at the refresh boundary; refreshKey is the trigger.
     // Exact ordered values (including duplicates) are represented by queryKey.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, queryKey, load, refreshKey, sessionLost]);
+  }, [id, queryKey, load, refreshKey, sessionLost, retirement]);
 
   if (sessionLost) return <LoginRequired next={"/dashboard/edit/" + encodeURIComponent(id) + "/permissions"} />;
 
