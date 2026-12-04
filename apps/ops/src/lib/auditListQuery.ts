@@ -63,6 +63,17 @@ export function auditViewHref(query: AuditListQuery, view: AuditView): string {
   return "/admin/audit?" + params.toString();
 }
 
+/** History links may select any exact table_name, not just the common
+ * CURRENT dropdown options. Preserve the current value until the operator
+ * explicitly changes it; do not silently turn a scoped search into "all".
+ * The label is plain React text, not markup or a new list of database tables.
+ */
+export function auditFilterOptions(value: string, options: readonly [string,string][]): readonly [string,string][] {
+  return value && !options.some(([key]) => key === value)
+    ? [...options, [value, value]]
+    : options;
+}
+
 /** Submit only the visible CURRENT GET form fields, through the same
  * normalization as a direct URL. Do not carry an old operator alias or
  * arbitrary query keys into a new privileged search.

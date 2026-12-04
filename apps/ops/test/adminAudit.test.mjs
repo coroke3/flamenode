@@ -12,7 +12,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
-import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
+import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditFilterOptions, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
 import { createAdminAuditApi, readPinnedAuditPayload, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback, validAuditMutationId } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditList, AuditListContent, AuditDiff, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
@@ -2901,6 +2901,98 @@ test("MIG-0733 U01: submitted audit filters preserve the canonical GET scope", (
     "/admin/audit?limit=25&view=table");
   assert.equal(auditFilterHref(new Map([["actor", { name: "not-text" }], ["operation", "bogus"]])),
     "/admin/audit?limit=50&view=table");
+});
+
+test("MIG-0733 U01/U02: history filters retain uncommon exact table names in the GET form", () => {
+  const options = [["videos","videos"],["events","events"]];
+  assert.equal(auditFilterOptions("",options),options);
+  assert.equal(auditFilterOptions("videos",options),options);
+  for (const table of ["event_custom_questions","event_groups","video_custom_answers",
+    "legacy_table","日本語/履歴","__proto__","a&b+#c","<img src=x onerror=alert(1)>"]) {
+    const query=parseAuditListQuery(new URLSearchParams({table,record:"record/1",view:"cards",limit:"25"}));
+    const html=renderToStaticMarkup(React.createElement(AuditListContent,{query,
+      state:{status:"loading"},api:{}}));
+    const dom=new JSDOM(html);
+    try {
+      const form=dom.window.document.querySelector("form");
+      const select=form.elements.namedItem("table");
+      assert.equal(select.value,table);
+      assert.equal([...select.options].filter(option=>option.value===table).length,1);
+      assert.equal(select.selectedOptions[0].textContent,table);
+      assert.equal(form.querySelector("img"),null);
+      const submitted=parseAuditListQuery(new URL(auditFilterHref(new dom.window.FormData(form)),
+        "https://flamenode.test").search);
+      assert.equal(submitted.table,table);
+      assert.equal(submitted.record,"record/1");
+      assert.equal(submitted.view,"cards");
+      assert.equal(submitted.limit,25);
+      select.value="";
+      assert.equal(parseAuditListQuery(new URL(auditFilterHref(new dom.window.FormData(form)),
+        "https://flamenode.test").search).table,"");
+      select.value="videos";
+      assert.equal(parseAuditListQuery(new URL(auditFilterHref(new dom.window.FormData(form)),
+        "https://flamenode.test").search).table,"videos");
+    } finally {dom.window.close();}
+    assert.deepEqual(auditFilterOptions(table,options),[...options,[table,table]]);
+    assert.deepEqual(options,[["videos","videos"],["events","events"]]);
+  }
+});
+
+test("MIG-0733 U01/U02: mounted history scope survives submit, view switch, retry and explicit clearing", async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.test/admin/audit"});
+  const keys=["window","document","navigator","HTMLElement","Node","Event","FormData","IS_REACT_ACT_ENVIRONMENT"];
+  const previous=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  const table="event_custom_questions",record="legacy/1";
+  const href="/admin/audit?table="+table+"&record="+encodeURIComponent(record)+"&limit=25&view=table";
+  const pending=[];
+  const fetchFn=(url,init)=>new Promise(resolve=>pending.push({url,init,resolve}));
+  let root;
+  try {
+    for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,
+      value:key==="window"?dom.window:key==="IS_REACT_ACT_ENVIRONMENT"?true:dom.window[key]});
+    const target=document.getElementById("root");
+    root=createRoot(target);
+    const submit=()=>React.act(async()=>target.querySelector("form").dispatchEvent(
+      new dom.window.Event("submit",{bubbles:true,cancelable:true})));
+    const click=label=>React.act(async()=>{
+      const link=[...target.querySelectorAll("a,button")].find(el=>el.textContent.trim()===label);
+      assert.ok(link,label);
+      link.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true,button:0}));
+    });
+    const settle=(index,status,body)=>React.act(async()=>pending[index].resolve(new Response(JSON.stringify(body),
+      {status,headers:{"content-type":"application/json"}})));
+    const receipt={...sample,limit:25,rows:[row({table_name:table,target_id:record})]};
+    await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:[href]},
+      React.createElement(AuditList,{fetchFn}))));
+    const exact="/api/admin-read/audit?table="+table+"&record="+encodeURIComponent(record)+"&limit=25";
+    assert.equal(pending[0].url,exact);
+    await settle(0,200,receipt);
+    assert.equal(target.querySelector('select[name="table"]').value,table);
+    await submit();
+    assert.equal(pending.length,2);
+    assert.equal(pending[1].url,exact);
+    assert.equal(pending[0].init.signal.aborted,true);
+    await settle(1,200,receipt);
+    await click("カード");
+    assert.equal(pending[2].url,exact);
+    assert.equal(target.querySelector('select[name="table"]').value,table);
+    await settle(2,503,{});
+    await click("再読み込み");
+    assert.equal(pending[3].url,exact);
+    await settle(3,200,receipt);
+    target.querySelector('select[name="table"]').value="";
+    await submit();
+    assert.equal(pending[4].url,"/api/admin-read/audit?record="+encodeURIComponent(record)+"&limit=25");
+    assert.equal(pending[3].init.signal.aborted,true);
+    assert.equal(target.querySelector('select[name="table"]').value,"");
+    assert.equal([...target.querySelector('select[name="table"]').options].some(o=>o.value===table),false);
+    assert.ok(pending.every(call=>call.init.method==="GET"&&call.init.cache==="no-store"));
+    assert.equal(pending.length,5);
+  } finally {
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
 });
 
 test("MIG-0733 U01: mounted filter, view switch and retry stay inside the audit SPA", async () => {

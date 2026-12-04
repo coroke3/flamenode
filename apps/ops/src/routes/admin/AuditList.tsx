@@ -2,7 +2,7 @@ import * as React from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { createAdminAuditApi, readPinnedAuditPayload, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
-import { auditDetailSegment, auditFilterHref, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
+import { auditDetailSegment, auditFilterHref, auditFilterOptions, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
 import { AuditDiffGrid } from "./AuditDiffGrid.js";
@@ -110,7 +110,7 @@ function FilterSelect({ name, value, options }: {
     <span>{name === "restore_status" ? "復元ステータス" : name === "table" ? "テーブル" : "操作種別"}</span>
     <select name={name} defaultValue={value} className="fn-input">
       <option value="">すべて</option>
-      {options.map(([option, label]) => <option key={option} value={option}>{label}</option>)}
+      {auditFilterOptions(value, options).map(([option, label]) => <option key={option} value={option}>{label}</option>)}
     </select>
   </label>;
 }
