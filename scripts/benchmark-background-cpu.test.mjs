@@ -2763,6 +2763,11 @@ test("MIG-0610: offline report cannot label incomplete or inconsistent CPU evide
     if (expected !== "PASS") assert.ok(!md.includes("**PASS**"), md);
   };
   verdict(row(), "PASS");
+  for (const extraKind of ["other", "", "scheduled-warm", "realtime-warm"]) {
+    const r = row();
+    r.summary.kinds[extraKind] = { ...r.summary.kinds.normal, max: 20 };
+    verdict(r, "INVALID");
+  }
   for (const kind of kinds) {
     for (const n of [0, 49, 51]) {
       const r = row(); r.summary.kinds[kind].n = n;
@@ -2770,7 +2775,9 @@ test("MIG-0610: offline report cannot label incomplete or inconsistent CPU evide
     }
     const missing = row(); delete missing.summary.kinds[kind]; verdict(missing, "NOT_MEASURED");
     for (const fields of [{ unexpectedStatus: 1 }, { max: -1 }, { max: Infinity }, { p95: 2 },
-      { p50: null }, { maxD1Statements: -1 }, { meetsMinSamples: false }]) {
+      { p50: null }, { maxD1Statements: -1 }, { meetsMinSamples: false },
+      { invalidCpuSamples: 1 }, { invalidCpuSamples: -1 }, { invalidCpuSamples: null },
+      { invalidCpuSamples: "0" }]) {
       const r = row(); Object.assign(r.summary.kinds[kind], fields); verdict(r, "INVALID");
     }
   }
@@ -2866,6 +2873,19 @@ test("MIG-0610: background maximum retains all four kinds independently of the s
   const cold = [{kind: "cold", cpuMs: 20, resolutionMs: 0.1, status: 200, unexpected: false}];
   assert.equal(aggregateBackgroundSamples(cold, 0.1, 0.1).overallMax, 20);
   assert.equal(aggregateBackgroundSamples(cold, 0.1, 0.1).verdict, "FAIL");
+  const normal = { ...cold[0], kind: "normal", cpuMs: 1 };
+  for (const kind of ["other", undefined, null, "", "scheduled-warm", "realtime-warm"]) {
+    for (const index of [0, 1]) {
+      const rows = [normal];
+      rows.splice(index, 0, { ...normal, kind, cpuMs: 20 });
+      assert.throws(() => aggregateBackgroundSamples(rows, 0.1, 0.1), /invalid background measurement receipt/);
+    }
+  }
+  const sparse = [normal];
+  sparse.length++;
+  assert.throws(() => aggregateBackgroundSamples(sparse, 0.1, 0.1), /invalid background measurement receipt/);
+  assert.throws(() => aggregateBackgroundSamples([normal, null], 0.1, 0.1), /invalid background measurement receipt/);
+  assert.throws(() => aggregateBackgroundSamples(null, 0.1, 0.1), /invalid background measurement receipt/);
 });
 
 

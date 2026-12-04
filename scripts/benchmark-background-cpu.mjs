@@ -2485,9 +2485,17 @@ export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
 export function aggregateBackgroundSamples(rows, noiseMs, baselineResolutionMs) {
   if (!Number.isFinite(noiseMs) || noiseMs < 0
     || !Number.isFinite(baselineResolutionMs) || baselineResolutionMs < 0.1
-    || !rows.length || rows.some(r => !Number.isFinite(r.cpuMs) || r.cpuMs < 0
-      || !Number.isFinite(r.resolutionMs) || r.resolutionMs < 0.1)) {
+    || !Array.isArray(rows) || !rows.length) {
     throw new Error("invalid background measurement receipt");
+  }
+  // Every observation must belong to the four background measurement kinds.
+  // Array iteration also exposes holes that Array.some would silently skip.
+  for (const row of rows) {
+    if (!row || !["normal", "limit", "invalid", "cold"].includes(row.kind)
+      || !Number.isFinite(row.cpuMs) || row.cpuMs < 0
+      || !Number.isFinite(row.resolutionMs) || row.resolutionMs < 0.1) {
+      throw new Error("invalid background measurement receipt");
+    }
   }
   const resolutionMs = rows.reduce((max, r) => Math.max(max, r.resolutionMs), baselineResolutionMs);
   const summary = aggregate(rows, { runtimeClass: "S3", resolutionMs, noiseMs });
@@ -3104,13 +3112,18 @@ function backgroundReportRowVerdict(row, report) {
   } else if (plan().some(scenario => scenario.kind === "scheduled" && scenario.id === row.id)
       && row.limitItems !== undefined) return "INVALID";
   const expectedD1 = job?.expectedD1;
-  for (const kind of ["normal", "limit", "invalid", "cold"]) {
+  const measuredKinds = ["normal", "limit", "invalid", "cold"];
+  // Do not let an extra persisted kind disappear from the background maximum.
+  if (summary.kinds != null && (typeof summary.kinds !== "object" || Array.isArray(summary.kinds)
+      || Object.keys(summary.kinds).some(kind => !measuredKinds.includes(kind)))) return "INVALID";
+  for (const kind of measuredKinds) {
     const receipt = summary.kinds?.[kind];
     const requested = (kind === "cold" ? report.coldSamples : report.samples) ?? MIN_SAMPLES;
     if (!Number.isSafeInteger(requested) || requested < MIN_SAMPLES) return "INVALID";
     if (!receipt) return "NOT_MEASURED";
     if (!Number.isSafeInteger(receipt.n) || receipt.n < 0 ||
-        receipt.unexpectedStatus !== 0) return "INVALID";
+        receipt.unexpectedStatus !== 0
+        || (receipt.invalidCpuSamples !== undefined && receipt.invalidCpuSamples !== 0)) return "INVALID";
     if (receipt.n < requested) return "NOT_MEASURED";
     if ((kind === "cold" ? report.coldSamples : report.samples) != null && receipt.n !== requested) return "INVALID";
     if (![receipt.p50, receipt.p95, receipt.max].every(v => Number.isFinite(v) && v >= 0) ||
