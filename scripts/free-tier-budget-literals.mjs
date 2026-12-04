@@ -40,6 +40,27 @@ export const OFFICIAL_KV_FREE_LIMITS = Object.freeze({
   minExpirationTtlSeconds: 60,
 });
 
+// Cloudflare Workers Free account/invocation limits, independently pinned
+// from the usage reports. Daily request usage still requires account analytics.
+// https://developers.cloudflare.com/workers/platform/limits/
+export const OFFICIAL_WORKERS_FREE_LIMITS = Object.freeze({
+  requestsPerDay: 100_000,
+  cpuMsPerInvocation: 10,
+  externalSubrequestsPerInvocation: 50,
+  internalServiceSubrequestsPerInvocation: 1_000,
+  simultaneousOutgoingConnectionsPerRequest: 6,
+  cronTriggersPerAccount: 5,
+  workersPerAccount: 100,
+  workerBundleBytes: 64 * 1024 * 1024,
+  workerStartupSeconds: 1,
+  memoryBytes: 128 * 1024 * 1024,
+  environmentVariablesPerWorker: 64,
+  environmentVariableBytes: 5 * 1024,
+  staticAssetFilesPerVersion: 20_000,
+  staticAssetFileBytes: 25 * 1024 * 1024,
+  versionRetentionDays: 30,
+});
+
 export const OFFICIAL_R2_FREE_LIMITS = Object.freeze({
   standardStorageGbMonth: 10,
   storageBillingPeriodDays: 30,

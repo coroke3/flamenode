@@ -25,6 +25,7 @@ import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
 import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
 import {
   OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
+  OFFICIAL_WORKERS_FREE_LIMITS,
   assertOfficialResourceReporterLimits,
   readPositiveIntegerConstant,
 } from "./free-tier-budget-literals.mjs";
@@ -32,8 +33,8 @@ import {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
   // Last checked against the official docs linked from the active guardrails.
-  workersCpuMsPerRequest: 10,
-  workerCronTriggersPerAccount: 5,
+  workersCpuMsPerRequest: OFFICIAL_WORKERS_FREE_LIMITS.cpuMsPerInvocation,
+  workerCronTriggersPerAccount: OFFICIAL_WORKERS_FREE_LIMITS.cronTriggersPerAccount,
   d1StatementsPerInvocation: 50,
   queueOperationsPerDay: OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
 });
@@ -132,6 +133,18 @@ console.log(
         freeLimit: OFFICIAL_FREE_LIMITS.d1StatementsPerInvocation,
       },
       workersCpuMsPerRequest: OFFICIAL_FREE_LIMITS.workersCpuMsPerRequest,
+      workersRequestsPerDay: {
+        status: "NOT_VERIFIED",
+        limit: OFFICIAL_WORKERS_FREE_LIMITS.requestsPerDay,
+        reason: "The 100,000/day quota is account-wide; static source inspection cannot measure all Worker and Pages Functions invocations. Reconcile the same UTC day with Workers Analytics and billing.",
+      },
+      externalSubrequestsPerInvocation: OFFICIAL_WORKERS_FREE_LIMITS.externalSubrequestsPerInvocation,
+      internalServiceSubrequestsPerInvocation: OFFICIAL_WORKERS_FREE_LIMITS.internalServiceSubrequestsPerInvocation,
+      simultaneousOutgoingConnectionsPerRequest: OFFICIAL_WORKERS_FREE_LIMITS.simultaneousOutgoingConnectionsPerRequest,
+      workerMemoryBytes: OFFICIAL_WORKERS_FREE_LIMITS.memoryBytes,
+      workerBundleBytes: OFFICIAL_WORKERS_FREE_LIMITS.workerBundleBytes,
+      staticAssetFilesPerVersion: OFFICIAL_WORKERS_FREE_LIMITS.staticAssetFilesPerVersion,
+      staticAssetFileBytes: OFFICIAL_WORKERS_FREE_LIMITS.staticAssetFileBytes,
       staticAssetsRunWorkerFirst: false,
       d1Usage: {
         status: "NOT_VERIFIED",

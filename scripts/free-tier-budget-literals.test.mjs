@@ -6,6 +6,7 @@ import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
 import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
 import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import {
+  OFFICIAL_WORKERS_FREE_LIMITS,
   OFFICIAL_D1_FREE_LIMITS,
   OFFICIAL_KV_FREE_LIMITS,
   OFFICIAL_R2_FREE_LIMITS,
@@ -27,6 +28,29 @@ test("Queue operations cap is independently pinned and reporter drift fails the 
     CHECK_FREE_TIER_BUDGET_SOURCE,
     /assert\.equal\(\s*QUEUE_FREE_TIER_LIMITS\.operationsPerDay,\s*OFFICIAL_FREE_LIMITS\.queueOperationsPerDay/,
   );
+});
+
+test("Workers Free request, CPU, subrequest, Cron and asset limits are independently pinned", () => {
+  assert.deepEqual(OFFICIAL_WORKERS_FREE_LIMITS, {
+    requestsPerDay: 100_000,
+    cpuMsPerInvocation: 10,
+    externalSubrequestsPerInvocation: 50,
+    internalServiceSubrequestsPerInvocation: 1_000,
+    simultaneousOutgoingConnectionsPerRequest: 6,
+    cronTriggersPerAccount: 5,
+    workersPerAccount: 100,
+    workerBundleBytes: 64 * 1024 * 1024,
+    workerStartupSeconds: 1,
+    memoryBytes: 128 * 1024 * 1024,
+    environmentVariablesPerWorker: 64,
+    environmentVariableBytes: 5 * 1024,
+    staticAssetFilesPerVersion: 20_000,
+    staticAssetFileBytes: 25 * 1024 * 1024,
+    versionRetentionDays: 30,
+  });
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersRequestsPerDay[\s\S]*?NOT_VERIFIED/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /externalSubrequestsPerInvocation/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /internalServiceSubrequestsPerInvocation/);
 });
 
 test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
