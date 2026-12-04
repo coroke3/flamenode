@@ -23,6 +23,7 @@ import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
 import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
 import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
+import { readPositiveIntegerConstant } from "./free-tier-budget-literals.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
@@ -76,11 +77,14 @@ const staticRebuildSource = fs.readFileSync(
   path.join(REPO_ROOT, "packages/server-core/src/staticRebuild/enqueue.ts"),
   "utf8",
 );
-const maxMutationTargets = Number(
-  staticRebuildSource.match(/MAX_STATIC_REBUILD_BATCH_TARGETS\s*=\s*(\d+)/)?.[1],
+const maxMutationTargets = readPositiveIntegerConstant(
+  staticRebuildSource,
+  "MAX_STATIC_REBUILD_BATCH_TARGETS",
+  { max: 256 },
 );
-const d1TargetsPerUpsert = Number(
-  staticRebuildSource.match(/STATIC_REBUILD_BULK_UPSERT_ROWS\s*=\s*(\d+)/)?.[1],
+const d1TargetsPerUpsert = readPositiveIntegerConstant(
+  staticRebuildSource,
+  "STATIC_REBUILD_BULK_UPSERT_ROWS",
 );
 assert.ok(Number.isInteger(maxMutationTargets) && maxMutationTargets <= 256);
 assert.ok(Number.isInteger(d1TargetsPerUpsert) && d1TargetsPerUpsert > 0);
