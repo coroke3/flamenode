@@ -65,7 +65,7 @@ function hasCompleteSecurityResults(results: AdminSecurityResponse["results"]): 
 }
 
 export function AdminSecurityView({
-  data, shouldRun, initialFilter, onRefresh, onRetry = onRefresh, retained = false, refreshing = false,
+  data, shouldRun, initialFilter, onRefresh, onRetry = onRefresh, retained = false, refreshing = false, pending = data.status === "loading" || refreshing,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminSecurityResponse>>;
   shouldRun: boolean;
@@ -74,6 +74,7 @@ export function AdminSecurityView({
   onRetry?: () => void;
   retained?: boolean;
   refreshing?: boolean;
+  pending?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -94,7 +95,7 @@ export function AdminSecurityView({
           <>
             {retained || refreshing ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
             <DiagnosticStatusResults kind="security" results={data.data.results}
-              initialFilter={initialFilter} onRefresh={onRefresh} />
+              initialFilter={initialFilter} refreshPending={pending} onRefresh={onRefresh} />
           </>
         ) : <>
         <DiagnosticErrorNotice>
@@ -105,7 +106,7 @@ export function AdminSecurityView({
           {/* Failed 200 error envelopes and incomplete/contradictory rows
               all permit an explicit retry, never an automatic extra scan. */}
           {(data.status === "unavailable" || data.status === "ok") ? (
-            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRetry}>
+            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={pending} onClick={() => { if (!pending) onRetry(); }}>
               最新状態を再チェック
             </button>
           ) : null}
@@ -125,12 +126,12 @@ export function AdminSecurity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Reac
   const status = params.getAll("status");
   const shouldRun = run.length === 1 && run[0] === "1";
   const initialFilter = normalizeDiagnosticFilter(status.length === 1 ? status[0] : null);
-  const { data, retained, refreshing } = useDiagnosticResult(
+  const { data, retained, refreshing, pending } = useDiagnosticResult(
     (signal) => getAdminSecurity(fetchFn, shouldRun, signal),
     JSON.stringify([shouldRun ? "admin-security:run" : "admin-security:idle", retryKey]),
     fetchFn, refreshKey,
   );
   return <AdminSecurityView data={data} shouldRun={shouldRun} initialFilter={initialFilter}
-    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)}
-    onRetry={() => setRetryKey(key => key + 1)} />;
+    retained={retained} refreshing={refreshing} pending={pending} onRefresh={() => { if (!pending) setRefreshKey((key) => key + 1); }}
+    onRetry={() => { if (!pending) setRetryKey(key => key + 1); }} />;
 }

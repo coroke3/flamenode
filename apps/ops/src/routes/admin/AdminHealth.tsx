@@ -11,7 +11,7 @@ import type { OpsDataState } from "../useApiResult.js";
 import { DiagnosticErrorNotice, DiagnosticRefreshNotice, DiagnosticStatusResults, normalizeDiagnosticFilter, useDiagnosticResult, type DiagnosticFilter } from "./DiagnosticStatusResults.js";
 
 export function AdminHealthView({
-  data, fullRun, initialFilter, onRefresh, onRetry = onRefresh, retained = false, refreshing = false,
+  data, fullRun, initialFilter, onRefresh, onRetry = onRefresh, retained = false, refreshing = false, pending = data.status === "loading" || refreshing,
 }: {
   data: OpsDataState<DiagnosticReceipt<AdminHealthResponse>>;
   fullRun: boolean;
@@ -20,6 +20,7 @@ export function AdminHealthView({
   onRetry?: () => void;
   retained?: boolean;
   refreshing?: boolean;
+  pending?: boolean;
 }): React.ReactElement {
   return (
     <div>
@@ -46,7 +47,7 @@ export function AdminHealthView({
           <>
             {retained || refreshing ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
             <DiagnosticStatusResults kind="health" results={data.data.results}
-              initialFilter={initialFilter} onRefresh={onRefresh} />
+              initialFilter={initialFilter} refreshPending={pending} onRefresh={onRefresh} />
           </>
         ) : (
           <>
@@ -62,7 +63,7 @@ export function AdminHealthView({
           {(data.status === "unavailable" ||
             (data.status === "ok" && (isInvalidDiagnosticReceipt(data.data) ||
               data.data.error !== null || !fullRun || data.data.results.length > 0))) ? (
-            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRetry}>
+            <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={pending} onClick={() => { if (!pending) onRetry(); }}>
               最新状態を再チェック
             </button>
           ) : null}
@@ -89,7 +90,7 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
   // Only the staged serial full-run path discards all previous results on
   // explicit refresh. Operational reads keep the existing same-key semantics.
   const stagedDeep = candidateDeep && fullRun;
-  const { data, retained, refreshing } = useDiagnosticResult(
+  const { data, retained, refreshing, pending } = useDiagnosticResult(
     (signal) => stagedDeep
       ? getAdminDeepHealthCandidate(fetchFn, signal)
       : getAdminHealth(fetchFn, fullRun, signal),
@@ -98,8 +99,8 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
     fetchFn, stagedDeep ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
-    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)}
-    onRetry={() => setRetryKey(key => key + 1)} />;
+    retained={retained} refreshing={refreshing} pending={pending} onRefresh={() => { if (!pending) setRefreshKey((key) => key + 1); }}
+    onRetry={() => { if (!pending) setRetryKey(key => key + 1); }} />;
 }
 
 export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {

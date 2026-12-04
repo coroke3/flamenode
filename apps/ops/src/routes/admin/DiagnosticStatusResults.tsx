@@ -77,6 +77,18 @@ export function useDiagnosticReadKey(key: string, provider: OpsFetch, contract?:
   return JSON.stringify([generation, key]);
 }
 
+/** Even a retained denial or invalid receipt can be refreshing. Do not
+ * start another expensive read until the current key/generation settles. */
+export function isDiagnosticRequestPending(
+  data: { status: string },
+  attempt: { key: string; refreshKey: number } | null,
+  key: string,
+  refreshKey: number,
+): boolean {
+  return data.status === "loading" || attempt === null ||
+    attempt.key !== key || attempt.refreshKey !== refreshKey;
+}
+
 export function useDiagnosticResult<T>(load: OpsLoader<T>, requestKey: string, provider: OpsFetch, refreshKey = 0) {
   const key = useDiagnosticReadKey(requestKey, provider);
   const [attempt, setAttempt] = React.useState<{ key: string; refreshKey: number; receipt: OpsResult<T> } | null>(null);
@@ -90,7 +102,8 @@ export function useDiagnosticResult<T>(load: OpsLoader<T>, requestKey: string, p
     return receipt;
   }, key, refreshKey);
   return { data, retained: isRetainedDiagnosticResult(data, attempt, key),
-    refreshing: isRefreshingDiagnosticResult(data, attempt, key, refreshKey) };
+    refreshing: isRefreshingDiagnosticResult(data, attempt, key, refreshKey),
+    pending: isDiagnosticRequestPending(data, attempt, key, refreshKey) };
 }
 
 export function DiagnosticRefreshNotice({ refreshing = false }: { refreshing?: boolean } = {}): React.ReactElement {
@@ -107,12 +120,13 @@ export function DiagnosticRefreshNotice({ refreshing = false }: { refreshing?: b
 }
 
 export function DiagnosticStatusResults({
-  kind, results, initialFilter = "all", onRefresh,
+  kind, results, initialFilter = "all", onRefresh, refreshPending = false,
 }: {
   kind: DiagnosticKind;
   results: DiagnosticResult[];
   initialFilter?: DiagnosticFilter;
   onRefresh: () => void;
+  refreshPending?: boolean;
 }): React.ReactElement {
   const [filter, setFilter] = React.useState<DiagnosticFilter>(initialFilter);
   // Browser back/forward changes ?status= without fetching from D1 again.
@@ -143,7 +157,7 @@ export function DiagnosticStatusResults({
         ))}
       </nav>
       <div style={{ marginTop: 10 }}>
-        <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={onRefresh}>
+        <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={refreshPending} onClick={() => { if (!refreshPending) onRefresh(); }}>
           最新状態を再チェック
         </button>
       </div>

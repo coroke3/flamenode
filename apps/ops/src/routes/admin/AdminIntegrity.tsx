@@ -195,9 +195,10 @@ export function IntegrityResultsPreview({ results }: {
   </>;
 }
 
-function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
+function IntegrityPageFrame({ shouldRun, onRefresh, pending, children }: {
   shouldRun: boolean;
   onRefresh: () => void;
+  pending: boolean;
   children: React.ReactNode;
 }): React.ReactElement {
   return (
@@ -220,7 +221,7 @@ function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
         <>
           <div style={{ marginTop: 16 }}>
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm"
-              onClick={onRefresh}>最新状態で再チェック</button>
+              disabled={pending} onClick={() => { if (!pending) onRefresh(); }}>最新状態で再チェック</button>
           </div>
           {children}
         </>
@@ -231,14 +232,15 @@ function IntegrityPageFrame({ shouldRun, onRefresh, children }: {
 
 
 /** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
-export function AdminIntegrityView({ data, shouldRun, onRefresh, retained = false, refreshing = false }: {
+export function AdminIntegrityView({ data, shouldRun, onRefresh, retained = false, refreshing = false, pending = data.status === "loading" || refreshing }: {
   data: OpsDataState<DiagnosticReceipt<AdminIntegrityResponse>>;
   shouldRun: boolean;
   onRefresh: () => void;
   retained?: boolean;
   refreshing?: boolean;
+  pending?: boolean;
 }): React.ReactElement {
-  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
+  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh} pending={pending}>
     {(retained || refreshing) && data.status === "ok" && !isInvalidDiagnosticReceipt(data.data)
       ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
 {data.status === "loading" ? <p role="status">読み込み中…</p>
@@ -268,7 +270,7 @@ export function AdminIntegrityCandidateView({ data, shouldRun, onRefresh }: {
   shouldRun: boolean;
   onRefresh: () => void;
 }): React.ReactElement {
-  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh}>
+  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh} pending={data.status === "loading"}>
     {data.status === "loading" ? <p role="status">読み込み中…</p>
       : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) &&
           data.data.ran && hasCompleteIntegrityResults(data.data.results)
@@ -314,7 +316,7 @@ export function AdminIntegrityCandidate({
     readKey,
   );
   return <AdminIntegrityCandidateView data={data} shouldRun={shouldRun}
-    onRefresh={() => setGeneration(key => key + 1)} />;
+    onRefresh={() => { if (data.status !== "loading") setGeneration(key => key + 1); }} />;
 }
 
 export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
@@ -323,11 +325,11 @@ export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): Rea
   // CURRENT rejects array-valued run parameters, including repeated "1".
   const run = params.getAll("run");
   const shouldRun = run.length === 1 && run[0] === "1";
-  const { data, retained, refreshing } = useDiagnosticResult(
+  const { data, retained, refreshing, pending } = useDiagnosticResult(
     (signal) => getAdminIntegrity(fetchFn, shouldRun, signal),
     shouldRun ? "admin-integrity:run" : "admin-integrity:idle",
     fetchFn, refreshKey,
   );
   return <AdminIntegrityView data={data} shouldRun={shouldRun}
-    retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+    retained={retained} refreshing={refreshing} pending={pending} onRefresh={() => { if (!pending) setRefreshKey((key) => key + 1); }} />;
 }

@@ -162,11 +162,12 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
     snapshot.overallMessage === MONITOR_OVERALL_MESSAGES[expectedLevel];
 }
 
-export function AdminWorkersView({ data, onRefresh, retained = false, refreshing = false }: {
+export function AdminWorkersView({ data, onRefresh, retained = false, refreshing = false, pending = data.status === "loading" || refreshing }: {
   data: OpsDataState<DiagnosticReceipt<AdminWorkersResponse>>;
   onRefresh: () => void;
   retained?: boolean;
   refreshing?: boolean;
+  pending?: boolean;
 }): React.ReactElement {
   const receipt = data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) ? data.data : null;
   const receivedSnapshot = receipt?.error === null ? receipt.snapshot : null;
@@ -177,7 +178,7 @@ export function AdminWorkersView({ data, onRefresh, retained = false, refreshing
         description="Cron Worker、通知、静的JSON、YouTube同期、スコア更新の遅延と失敗をD1の内部記録から確認します。" />
       <AdminSectionTabs hub="health" />
       <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <button type="button" className="fn-btn fn-btn-primary fn-btn-sm" onClick={onRefresh}>最新状態へ更新</button>
+        <button type="button" className="fn-btn fn-btn-primary fn-btn-sm" disabled={pending} onClick={() => { if (!pending) onRefresh(); }}>最新状態へ更新</button>
         <Link href="/admin/cost-guard" className="fn-btn fn-btn-ghost fn-btn-sm">operation_mode管理</Link>
         <Link href="/admin/health" className="fn-btn fn-btn-ghost fn-btn-sm">DBヘルスチェック</Link>
       </div>
@@ -201,8 +202,8 @@ export function AdminWorkersView({ data, onRefresh, retained = false, refreshing
 
 export function AdminWorkers({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const { data, retained, refreshing } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", fetchFn, refreshKey);
-  return <AdminWorkersView data={data} retained={retained} refreshing={refreshing} onRefresh={() => setRefreshKey((key) => key + 1)} />;
+  const { data, retained, refreshing, pending } = useDiagnosticResult((signal) => getAdminWorkers(fetchFn, signal), "admin-workers", fetchFn, refreshKey);
+  return <AdminWorkersView data={data} retained={retained} refreshing={refreshing} pending={pending} onRefresh={() => { if (!pending) setRefreshKey((key) => key + 1); }} />;
 }
 
 function queueWakeKindLabel(kind: string): string {

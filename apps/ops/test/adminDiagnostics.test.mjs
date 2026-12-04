@@ -12,8 +12,19 @@ import { AdminHealth, AdminHealthView, AdminHealthCandidate } from "../.test-dis
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
 import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
-import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult, isRefreshingDiagnosticResult } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
+import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult, isRefreshingDiagnosticResult, isDiagnosticRequestPending } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
+
+test("MIG-0736 U02: pending generation is independent of the retained result status", () => {
+  for(const status of ["loading","ok","unavailable","anonymous","forbidden","notFound","unsupported"]){
+    for(const key of ["a","b"])for(const refreshKey of [0,1,2]){
+      for(const attempt of [null,{key:"a",refreshKey:0},{key:"a",refreshKey:1},{key:"b",refreshKey:2}]){
+        assert.equal(isDiagnosticRequestPending({status},attempt,key,refreshKey),
+          status==="loading"||attempt?.key!==key||attempt?.refreshKey!==refreshKey);
+      }
+    }
+  }
+});
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
 const render = (element, path = "/admin/health") =>
@@ -1205,7 +1216,14 @@ test("MIG-0736 integrity explicit run and refresh discard obsolete receipts", as
         [501, {}, "DB整合性診断は現在利用できません。"],
       ]) {
         const stale = await refresh();
-        const active = await refresh();
+        assert.equal(refreshButton().disabled,true);
+        const count=pending.length;
+        await React.act(async()=>refreshButton().click());
+        assert.equal(pending.length,count,"pending diagnostic cannot be restarted");
+        await go(path);
+        await go(path+"?run=1");
+        const active=currentRequest();
+        assert.equal(pending.length,count+1);
         assert.equal(stale.init.signal.aborted, true);
         await finish(active, status, body);
         assertMessage("alert", message);
@@ -1665,6 +1683,18 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
       assert.equal(request.init.signal.aborted, false);
       return request;
     };
+    // Provider changes still cancel obsolete work; duplicate user refreshes do not.
+    const rotate = async () => {
+      const count=pending.length;
+      const button=[...target.querySelectorAll("button")].find(node=>node.textContent.trim()==="最新状態へ更新");
+      assert.ok(button?.disabled);
+      await React.act(async()=>button.click());
+      assert.equal(pending.length,count);
+      await React.act(async()=>root.render(h(MemoryRouter,{initialEntries:["/admin/workers"]},
+        h(AdminWorkers,{fetchFn:(url,init)=>fetchFn(url,init)}))));
+      assert.equal(pending.length,count+1);
+      return pending.at(-1);
+    };
     const finish = async (request, status, body) => {
       await React.act(async () => { request.resolve(response(status, body)); });
     };
@@ -1688,6 +1718,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
       });
       assert.equal(pending.length, 1);
       assert.match(target.textContent, /読み込み中/);
+      assert.equal([...target.querySelectorAll("button")].find(b=>b.textContent.trim()==="最新状態へ更新").disabled,true);
       assert.equal(target.querySelectorAll("table").length, 0);
       await show(pending[0], "private-worker-0");
       const cases = [
@@ -1700,7 +1731,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
         const prior = "private-worker-" + i;
         const late = "obsolete-worker-" + i;
         const obsolete = await refresh();
-        const current = await refresh();
+        const current = await rotate();
         assert.equal(obsolete.init.signal.aborted, true);
         await finish(current, status, body);
         assertNoSnapshot(message, prior, late);
@@ -1711,7 +1742,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
       }
       // A shape-valid but incomplete current snapshot must also clear old data.
       const obsolete = await refresh();
-      const current = await refresh();
+      const current = await rotate();
       assert.equal(obsolete.init.signal.aborted, true);
       await finish(current, 200, {
         snapshot: { ...snapshot("incomplete-worker"), jobs: [] }, error: null,
@@ -1740,7 +1771,7 @@ test("MIG-0736 Worker refresh rejects late receipts after authority loss", async
         const prior = i === 0 ? "recovered-worker" : "valid-worker-" + (i - 1);
         const late = "invalid-late-worker-" + i;
         const older = await refresh();
-        const latest = await refresh();
+        const latest = await rotate();
         assert.equal(older.init.signal.aborted, true);
         await React.act(async () => { latest.resolve(invalidResponse); });
         assertNoSnapshot("監視情報の取得に失敗しました。", prior, late);
@@ -2085,11 +2116,18 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
         await React.act(async () => offline.reject(new Error("offline")));
         confirmHealthy("fresh-receipt-" + invalidReceipts.length);
         assert.match(target.textContent, /前回取得した結果を表示しています/, path);
-        // A newer manual refresh wins over an obsolete malformed response.
+        // Repeated manual refresh is blocked; a new provider still retires the old request.
         const obsolete = await retry();
         assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新の判定ではありません/);
-        const current = await retry();
-        assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新状態を取得中/);
+        const count=pending.length;
+        const pendingButton=[...target.querySelectorAll("button")].find(b=>b.textContent.trim()==="最新状態を再チェック");
+        assert.ok(pendingButton?.disabled);
+        await React.act(async()=>pendingButton.click());
+        assert.equal(pending.length,count,path);
+        await React.act(async()=>root.render(h(MemoryRouter,{initialEntries:[path]},
+          h(Component,{fetchFn:(url,init)=>fetchFn(url,init)}))));
+        assert.equal(pending.length,count+1,path);
+        const current=pending.at(-1);
         assert.equal(obsolete.init.signal.aborted, true);
         await finish(current, response(200, healthy("fresh-after-race")));
         assert.equal(target.querySelector('[role="status"][aria-busy="true"]'), null);
@@ -3121,8 +3159,15 @@ test("MIG-0736 U03b staged integrity controller runs serially only on explicit a
       await refresh();
       const obsolete = held;
       noResults();
+      const pendingButton=[...target.querySelectorAll("button")].find(b=>b.textContent.trim()==="最新状態で再チェック");
+      assert.ok(pendingButton?.disabled);
+      const before=calls.length;
+      await React.act(async()=>pendingButton.click());
+      assert.equal(calls.length,before,"do not restart a 37-request integrity collection");
       mode = "deny";
-      await refresh();
+      await go(path);
+      await go(path+"?run=1");
+      assert.equal(calls.length,before+1);
       assert.equal(obsolete.signal.aborted, true);
       noResults();
       assert.match(target.textContent, /閲覧権限がありません/);
