@@ -22,7 +22,7 @@ import {
   safeAdminNextHref,
 } from "../.test-dist/apps/ops/src/api/adminVideoStatus.js";
 import { CreateModerationCaseForm } from "../.test-dist/apps/ops/src/routes/admin/CreateModerationCaseForm.js";
-import { StatusControls, AdminVideoTabs, AdminVideoDetail, adminVideoPublicHref, adminVideoManagementLinks } from "../.test-dist/apps/ops/src/routes/admin/AdminVideoDetail.js";
+import { StatusControls, AdminVideoTabs, AdminVideoDetail, adminVideoPublicHref, adminVideoManagementLinks, createAdminVideoMutationGate } from "../.test-dist/apps/ops/src/routes/admin/AdminVideoDetail.js";
 import { AdminVideoManagementTabs, AdminVideos, adminVideoReviewPresentation } from "../.test-dist/apps/ops/src/routes/admin/AdminVideos.js";
 import { SaveSuccessNotice } from "../.test-dist/apps/ops/src/components/shared/SaveSuccessNotice.js";
 
@@ -2064,6 +2064,105 @@ test("MIG-0729 U02: injected status controls only navigate for scoped approve-ne
       assert.deepEqual(writes,["video-1"]);
       assert.deepEqual(next,shouldNavigate?[href]:[]);
       assert.equal(refresh.length,shouldNavigate?0:1);
+    });
+  }
+});
+
+test("MIG-0729 U02: one admitted detail gate serializes all four mutation ports and demands post-settlement readback",async()=>{
+  const modes=["approve","approveAndNext","setStatus","createCase"];
+  for(const first of modes)for(const second of modes)for(const settlement of ["success","retryable","refusal","throw"]){
+    const gate=createAdminVideoMutationGate();
+    const observed=[];
+    const unsubscribe=gate.subscribe(()=>observed.push(gate.getPhase()));
+    const retire=gate.activate();
+    gate.observeReadback(2,2);
+    const deferred=deferredReceipt();
+    const calls=[];
+    const start=gate.run(()=>{calls.push(first);return deferred.promise;},{});
+    // Synthetic events need not wait for the sibling disabled render.
+    const blocked=await gate.run(async()=>{calls.push(second);return {ok:true};},{});
+    assert.equal(blocked.ok,false);
+    assert.deepEqual(calls,[first]);
+    assert.equal(gate.getPhase(),"pending");
+    gate.observeReadback(3,3); // read started before settlement cannot unlock
+    assert.equal(gate.getPhase(),"pending");
+    if(settlement==="throw"){
+      deferred.reject(new Error("unknown"));
+      await assert.rejects(start,/unknown/);
+    }else{
+      const result=settlement==="success"?{ok:true}:settlement==="retryable"?{ok:false,retryable:true}:{ok:false,retryable:false};
+      deferred.resolve(result);
+      assert.deepEqual(await start,result);
+    }
+    if(settlement!=="refusal"){
+      assert.equal(gate.getPhase(),"readback");
+      for(const [requested,received] of [[3,3],[4,3],[4,null]]){
+        gate.observeReadback(requested,received);
+        assert.equal(gate.getPhase(),"readback");
+        assert.equal((await gate.run(async()=>{calls.push(second);return {ok:true};},{})).ok,false);
+      }
+      assert.deepEqual(calls,[first]);
+      gate.observeReadback(4,4);
+    }
+    assert.equal(gate.getPhase(),"idle");
+    assert.equal((await gate.run(async()=>{calls.push(second);return {ok:false};},{})).ok,false);
+    assert.deepEqual(calls,[first,second]);
+    assert.equal(observed[0],"pending");
+    retire();unsubscribe();
+  }
+  const gate=createAdminVideoMutationGate();
+  const retired=gate.activate();
+  const deferred=deferredReceipt();
+  const running=gate.run(()=>deferred.promise,{});
+  retired();
+  let calls=0;
+  assert.equal((await gate.run(async()=>{calls++;return {ok:true};},{})).ok,false);
+  deferred.resolve({ok:false});
+  await running;
+  assert.equal(calls,0);
+  assert.equal(gate.getPhase(),"readback");
+});
+
+test("MIG-0729 U02: mounted status and case controls serialize pending writes before readback", async()=>{
+  for(const first of ["approve","case"])for(const unknown of [false,true]){
+    await withMutationDom(async({dom,root})=>{
+      const mutation=deferredReceipt(), fresh=deferredReceipt(), posts=[],gets=[];
+      const fetchFn=async(path,init)=>{
+        if(init.method==="POST"){posts.push(path);return mutation.promise;}
+        gets.push(path);
+        return gets.length===1?json(200,detail):fresh.promise;
+      };
+      await React.act(async()=>root.render(React.createElement(MemoryRouter,{
+        initialEntries:["/admin/videos/video-1?event=event%2F1"],
+      },React.createElement(Routes,null,React.createElement(Route,{
+        path:"/admin/videos/:id",element:React.createElement(AdminVideoDetail,{fetchFn}),
+      })))));
+      const approve=()=>[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()==="承認");
+      const caseForm=()=>dom.window.document.querySelector('[name="private_note"]').closest("form");
+      const click=()=>approve().dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true}));
+      const submit=()=>caseForm().dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+      // Both explicit events within one act, before depending on a rerender.
+      await React.act(async()=>{if(first==="approve"){click();submit();}else{submit();click();}});
+      assert.deepEqual(posts,[first==="approve"?"/api/admin/videos/video-1/status":"/api/admin/moderation/cases"]);
+      assert.equal(gets.length,1);
+      assert.equal(approve().disabled,true);
+      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,true);
+      assert.match(dom.window.document.body.textContent,/作品操作を処理中/);
+      await React.act(async()=>{
+        if(unknown)mutation.reject(new Error("lost receipt"));
+        else mutation.resolve(json(200,{ok:true,message:"SAVED"}));
+      });
+      assert.equal(gets.length,2);
+      assert.equal(approve().disabled,true);
+      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,true);
+      await React.act(async()=>{click();submit();});
+      assert.equal(posts.length,1);
+      await React.act(async()=>fresh.resolve(json(200,{...detail,video:{...detail.video,title:"FRESH"}})));
+      assert.match(dom.window.document.body.textContent,/FRESH/);
+      assert.equal(approve().disabled,false);
+      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,false);
+      assert.equal(posts.length,1);
+      assert.equal(gets.length,2);
     });
   }
 });

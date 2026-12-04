@@ -338,6 +338,61 @@ export function adminVideoReadbackPending(receiptRefreshKey: number, requestedRe
 }
 type AdminVideoDetailSnapshot = { detail: AdminVideoDetailResponse; refreshKey: number };
 
+type AdminVideoMutationPhase = "idle" | "pending" | "readback";
+
+/** Serialize the four mutation ports of one admitted detail view. The
+ * server still owns authorization, CAS and cross-document concurrency.
+ * A successful or uncertain settlement holds the gate until a fresh GET
+ * initiated after settlement is admitted, never a cached read. */
+export function createAdminVideoMutationGate() {
+  let phase: AdminVideoMutationPhase = "idle";
+  let active: object | null = null;
+  let latestRequested = 0;
+  let readbackAfter = 0;
+  const listeners = new Set<() => void>();
+  const setPhase = (next: AdminVideoMutationPhase) => {
+    if (phase === next) return;
+    phase = next;
+    if (active !== null) for (const listener of [...listeners]) listener();
+  };
+  return {
+    getPhase: () => phase,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    activate() {
+      const lifetime = {};
+      active = lifetime;
+      return () => { if (active === lifetime) active = null; };
+    },
+    observeReadback(requested: number, received: number | null) {
+      latestRequested = Math.max(latestRequested, requested);
+      if (active !== null && phase === "readback" &&
+          requested > readbackAfter && received === requested) setPhase("idle");
+    },
+    async run(action: AdminVideoMutation, form: FormData): Promise<AdminVideoMutationResult> {
+      const lifetime = active;
+      if (lifetime === null || phase !== "idle") {
+        return { ok: false, message: "別の作品操作の処理中、または最新状態の確認が必要です。" };
+      }
+      // Acquire before invoking the transport or waiting for React to render.
+      setPhase("pending");
+      try {
+        const result = await action(form);
+        readbackAfter = latestRequested;
+        setPhase(active === lifetime && result.ok === false && !result.retryable
+          ? "idle" : "readback");
+        return result;
+      } catch (error) {
+        readbackAfter = latestRequested;
+        setPhase("readback");
+        throw error;
+      }
+    },
+  };
+}
+
 /**
  * MIG-0729 U02: isolated admin detail consumer.
  * Deliberately UNMOUNTED pending MIG-0603 write API and MIG-0726 Admin shell.
@@ -376,8 +431,25 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
     load, JSON.stringify([generation, id, eventId, retryKey]), refreshKey);
   // Explicit GET recovery differs from a silent post-mutation refresh.
   const retry = () => setRetryKey(value => value + 1);
-  const actions = React.useMemo(() => createAdminVideoStatusActions(fetchFn), [fetchFn]);
-  const createCase = React.useMemo(() => createModerationCaseAction(fetchFn), [fetchFn]);
+  const gate = React.useMemo(() => createAdminVideoMutationGate(), [generation, id, eventId, retryKey]);
+  const phase = React.useSyncExternalStore(gate.subscribe, gate.getPhase, gate.getPhase);
+  React.useLayoutEffect(() => gate.activate(), [gate]);
+  const receiptRefreshKey = result.status === "ok" && result.data !== null ? result.data.refreshKey : null;
+  React.useLayoutEffect(() => {
+    gate.observeReadback(refreshKey, receiptRefreshKey);
+  }, [gate, phase, refreshKey, receiptRefreshKey]);
+  const actions = React.useMemo(() => {
+    const ports = createAdminVideoStatusActions(fetchFn);
+    return {
+      approve: (form: FormData) => gate.run(ports.approve, form),
+      approveAndNext: (form: FormData) => gate.run(ports.approveAndNext, form),
+      setStatus: (form: FormData) => gate.run(ports.setStatus, form),
+    };
+  }, [gate, fetchFn]);
+  const createCase = React.useMemo(() => {
+    const port = createModerationCaseAction(fetchFn);
+    return (form: FormData) => gate.run(port, form);
+  }, [gate, fetchFn]);
 
   if (result.status === "loading") return <section role="status" aria-busy="true">作品詳細を読み込み中...</section>;
   if (result.status !== "ok" || result.data === null) return (
@@ -395,7 +467,8 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
   );
 
   const data = result.data.detail;
-  const writeBlocked = adminVideoReadbackPending(result.data.refreshKey, refreshKey);
+  const readbackPending = phase === "readback" || adminVideoReadbackPending(result.data.refreshKey, refreshKey);
+  const writeBlocked = phase !== "idle" || readbackPending;
   const video = data.video;
   const links = adminVideoManagementLinks(video.id);
   const publicHref = adminVideoPublicHref(video);
@@ -408,7 +481,8 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
       </header>
       <AdminVideoTabs videoId={video.id} youtubeVideoId={video.youtube_video_id} active="detail" />
       {data.truncated ? <p role="status">一部の項目は件数上限により省略されています。</p> : null}
-      {writeBlocked ? <section role="status" className="fn-card">
+      {phase === "pending" ? <p role="status">作品操作を処理中です。他の変更操作は完了まで停止しています。</p> : null}
+      {readbackPending && phase !== "pending" ? <section role="status" className="fn-card">
         <p>最新の作品状態を確認できるまで、変更操作を停止しています。表示中の情報は前回取得時点のものです。</p>
         <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={refresh}>
           最新の作品詳細を再取得
