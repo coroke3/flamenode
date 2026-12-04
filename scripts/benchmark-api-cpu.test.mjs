@@ -5338,6 +5338,43 @@ test("MIG-0639: exact plain-text control receipts gate fixture writes and replay
   assert.match(source, /requireBenchmarkControl\(response, "operation-mode-kv-receipt"\);/);
 });
 
+test("MIG-0639: readiness and native KV controls require complete HTTP 200 acknowledgements", async () => {
+  const operations = ["readiness ping", "operation-mode-kv-seed", "operation-mode-kv-receipt", "exec", "script upload", "r2", "cache-clear"];
+  for (const operation of operations) {
+    const body = operation.startsWith("operation-mode-kv") ? '{"bytes":2}' : "ok";
+    const valid = new Response(body, {status: 200});
+    assert.doesNotThrow(() => requireBenchmarkControl(valid, operation));
+    assert.equal(await valid.text(), body);
+    for (const status of [201, 202, 203, 204, 205, 206, 226, 301, 400, 503]) {
+      const response = new Response([204, 205].includes(status) ? null : body, {status});
+      assert.throws(() => requireBenchmarkControl(response, operation),
+        new RegExp("benchmark " + operation + " failed: HTTP " + status));
+      assert.equal(response.bodyUsed, false);
+    }
+    const partial = new Response(body, {status: 200, headers: {"Content-Range": "bytes 0-1/3"}});
+    assert.throws(() => requireBenchmarkControl(partial, operation), /incomplete control receipt/);
+    assert.equal(partial.bodyUsed, false);
+    for (const receipt of [
+      {ok: true, status: 200, redirected: true, headers: {has: () => false}},
+      {ok: true, status: 200, headers: {has: () => false}},
+      {ok: true, status: 200, redirected: false},
+      {ok: true, status: 200, redirected: false, headers: {has: () => null}},
+    ]) {
+      assert.throws(() => requireBenchmarkControl(receipt, operation), /incomplete control receipt/);
+    }
+  }
+  for (const [status, body, headers] of [
+    [200, "ok", {"Content-Range": "bytes 0-1/3"}], [206, "ok", {}], [200, "not ready", {}],
+  ]) {
+    await assert.rejects(() => requireBenchmarkOkReceipt(new Response(body, {status, headers}), "readiness ping"),
+      /benchmark readiness ping failed/);
+  }
+  await assert.doesNotReject(() => requireBenchmarkOkReceipt(new Response("ok"), "readiness ping"));
+  const source = fs.readFileSync(fileURLToPath(new URL("./benchmark-api-cpu.mjs", import.meta.url)), "utf8");
+  assert.match(source, /await requireBenchmarkOkReceipt\(response, "readiness ping"\);\s*return requests\.anchor/);
+  assert.match(source, /requireBenchmarkControl\(response, "control " \+ method \+ " " \+ p\);\s*requests\.accept/);
+});
+
 test("MIG-0639: failed R2/cache-clear control responses stop benchmark setup", () => {
   assert.doesNotThrow(() => requireBenchmarkControl(new Response("ok"), "r2"));
   assert.throws(

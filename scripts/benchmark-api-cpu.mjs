@@ -4421,8 +4421,14 @@ export function replayEvidenceMismatch(rec, headers) {
 }
 
 export function requireBenchmarkControl(response, operation) {
-  if (!response.ok) {
-    throw new Error("benchmark " + operation + " failed: HTTP " + response.status);
+  // Control endpoints acknowledge a completed operation with HTTP 200.
+  // Partial or followed receipts must not advance request provenance.
+  if (response?.ok !== true || response.status !== 200) {
+    throw new Error("benchmark " + operation + " failed: HTTP " + (response?.status ?? "unknown"));
+  }
+  if (response.redirected !== false || typeof response.headers?.has !== "function"
+    || response.headers.has("content-range") !== false) {
+    throw new Error("benchmark " + operation + " failed: incomplete control receipt");
   }
 }
 
@@ -4610,7 +4616,8 @@ async function createWranglerTarget(plan, opts) {
       const response = await fetchWithDeadline(base + "/__bench/ping", {}, {
         timeoutMs: 2_000, label: "worker readiness ping",
       });
-      return response.ok ? requests.anchor(response, "readiness ping", want) : null;
+      await requireBenchmarkOkReceipt(response, "readiness ping");
+      return requests.anchor(response, "readiness ping", want);
     } catch { return null; }
   };
   const waitBuild = async (want, ms = 60000) => {
@@ -4643,7 +4650,8 @@ async function createWranglerTarget(plan, opts) {
     });
     assertWorkerRunning();
     // A successful control response must belong to the currently selected build.
-    if (response.ok) requests.accept(response, "control " + method + " " + p, `b${build}`);
+    requireBenchmarkControl(response, "control " + method + " " + p);
+    requests.accept(response, "control " + method + " " + p, `b${build}`);
     return response;
   };
   try {
