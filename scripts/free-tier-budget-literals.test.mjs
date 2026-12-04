@@ -53,6 +53,9 @@ test("Workers Free request, CPU, subrequest, Cron and asset limits are independe
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersInvocationLimits[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /externalSubrequestsPerInvocation/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /internalServiceSubrequestsPerInvocation/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersPerAccount/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /environmentVariablesPerWorker/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /versionRetentionDays/);
 });
 
 test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
