@@ -3610,7 +3610,8 @@ test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body a
     for(const type of ["basic","cors","default","opaque","opaqueredirect","error"]){
       for(const status of [0,200,201,204,299,300,302,399,400,401,403,404,409,500,501,503,599,600,401.5]){
         for(const redirected of [false,true])for(const ok of [false,true]){
-          let calls=0,bodyReads=0,headerReads=0;
+          let calls=0,bodyReads=0;
+          const headerReads=[];
           const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
             (status===200||(status>=400&&status<=599))&&ok===(status===200);
           const actual=await invoke(async(url,init)=>{
@@ -3620,7 +3621,7 @@ test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body a
             assert.equal(init.redirect,"manual");
             assert.equal(init.cache,"no-store");
             assert.equal(init.credentials,"same-origin");
-            return {status,type,redirected,ok,headers:{get(){headerReads++;return "application/json"}},
+            return {status,type,redirected,ok,headers:{get(name){headerReads.push(name);return name==="content-type"?"application/json":null}},
               json:async()=>{bodyReads++;return status===403?{redirect:"/dashboard"}:dto}};
           });
           if(!direct)assert.deepEqual(actual,invalid);
@@ -3631,7 +3632,7 @@ test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body a
             status===404?{status:"notFound"}:status===501?{status:"unsupported"}:{status:"unavailable"});
           assert.equal(calls,1);
           assert.equal(bodyReads,direct&&(status===200||status===403)?1:0);
-          assert.equal(headerReads,direct&&status===200?1:0);
+          assert.deepEqual(headerReads,direct&&status===200?["content-type","content-range"]:[]);
         }
       }
     }
