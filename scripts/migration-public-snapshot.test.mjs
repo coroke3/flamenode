@@ -321,3 +321,70 @@ test("MIG-0627: snapshot source distinguishes missing from invalid and measures 
     await run(bad,raw.length,"INVALID_JSON",raw.length);
   }
 });
+
+
+test("MIG-0627: duplicate JSON members cannot disguise snapshot visibility or payload", async () => {
+  const canonical = pack().toString("utf8");
+  const cases = [
+    canonical.replace('"visibility":"public"', '"visibility":"private","visibility":"public"'),
+    canonical.replace('"visibility":"public"', '"visibility":"private","visib\\u0069lity":"public"'),
+    canonical.replace('"generation":', '"generation":"stale","generation":'),
+    canonical.replace('"key":', '"key":"snapshot/video/other.json","key":'),
+    canonical.replace('"schemaVersion":1', '"schemaVersion":2,"schemaVersion":1'),
+    canonical.replace('"sha256":', '"sha256":"invalid","sha256":'),
+    canonical.replace('"payload":', '"payload":null,"payload":'),
+    canonical.replace('"title":', '"title":"DO-NOT-LOG","title":'),
+    canonical.replace('"title":', '"t\\u0069tle":"old","title":'),
+    canonical.replace('"title":', '"title":"Synthetic public video","title":'),
+  ];
+  for (const raw of cases) {
+    assert.notEqual(raw, canonical);
+    assert.deepEqual(JSON.parse(raw), JSON.parse(canonical));
+    const metrics = newSnapshotBuildMetrics();
+    let reads = 0;
+    await assert.rejects(() => loadPublicBuildSnapshot({
+      read: async () => { reads++; return Buffer.from(raw); },
+    }, key, options(manifest(), metrics)), error =>
+      error instanceof SnapshotBuildError && error.code === "INVALID_JSON" &&
+      !error.message.includes("DO-NOT-LOG"));
+    assert.deepEqual([reads, metrics.reads, metrics.bytes, metrics.accepted, metrics.rejected],
+      [1, 1, Buffer.byteLength(raw), 0, 1]);
+  }
+  const k = LIST_FIRST_PAGE_KEY;
+  const wrap = raw => Buffer.from(JSON.stringify({
+    schemaVersion: 1, generation, key: k, visibility: "public", sha256: sha256(JSON.parse(raw)),
+  }).slice(0, -1) + ',"payload":' + raw + '}');
+  for (const raw of [
+    '{"items":[{"id":"old","id":"new"}]}',
+    '{"nested":{"\\u0061":1,"a":2}}',
+    '{"nested":{"\\uD83D\\uDE00":1,"😀":2}}',
+    '{"nested":{"__proto__":1,"__proto__":2}}',
+    '{"nested":{"a\\"b":1,"a\\u0022b":2}}',
+    '{"nested":{"":1,"":2}}',
+    '['.repeat(20000) + '{"x":1,"x":2}' + ']'.repeat(20000),
+  ]) {
+    // The deeply nested case cannot be reserialized by the native engine.
+    // Use an arbitrary well-formed hash: duplicate rejection precedes hashing.
+    const bytes = raw.startsWith("[[[")
+      ? Buffer.from(JSON.stringify({ schemaVersion: 1, generation, key: k, visibility: "public", sha256: "a".repeat(64) }).slice(0, -1) + ',"payload":' + raw + '}')
+      : wrap(raw);
+    const metrics = newSnapshotBuildMetrics();
+    await assert.rejects(() => loadListingPayload(source(bytes), k, options(manifest({allowedKeys:[k]}), metrics)),
+      error => error instanceof SnapshotBuildError && error.code === "INVALID_JSON");
+    assert.deepEqual([metrics.reads, metrics.bytes, metrics.accepted, metrics.rejected],
+      [1, bytes.byteLength, 0, 1]);
+  }
+  for (const raw of [
+    ' {"items":[{"id":"a"},{"id":"b"}],"label":"{\\"a\\":1,\\"a\\":2}"} ',
+    '{"x":1,"nested":{"x":2},"other":[{"x":3},{"x":4}]}',
+    '{"\\u0061":1,"b":2,"a\\\\":3,"a\\"":4,"__proto__":5}',
+    '{"a":1,"A":2,"é":3,"e\\u0301":4,"😀":5}',
+    '["{","}",":","\\\\","\\u0022",null,1]',
+  ]) {
+    const bytes = wrap(raw);
+    const metrics = newSnapshotBuildMetrics();
+    assert.deepEqual(await loadListingPayload(source(bytes), k, options(manifest({allowedKeys:[k]}), metrics)), JSON.parse(raw));
+    assert.deepEqual([metrics.reads, metrics.bytes, metrics.accepted, metrics.rejected],
+      [1, bytes.byteLength, 1, 0]);
+  }
+});

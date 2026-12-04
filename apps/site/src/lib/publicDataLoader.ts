@@ -107,6 +107,39 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const HEX_256 = /^[a-f0-9]{64}$/;
 const decode = new TextDecoder("utf-8", { fatal: true });
 
+// JSON.parse validates syntax but silently retains the last duplicate member.
+// The producer writes JSON.stringify output, so duplicate names (including
+// equivalent escaped spellings) cannot be an unambiguous snapshot receipt.
+// Scan the validated text iteratively; separate objects may reuse names.
+export function parseUniqueSnapshotJson(text: string): unknown {
+  const parsed: unknown = JSON.parse(text);
+  const stack: (Set<string> | null)[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      stack.push(ch === "{" ? new Set() : null);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === '"') {
+      const start = i++;
+      let escaped = false;
+      while (text[i] !== '"') {
+        if (text[i] === "\\") { escaped = true; i++; }
+        i++;
+      }
+      let next = i + 1;
+      while (text[next] === " " || text[next] === "\t" ||
+          text[next] === "\r" || text[next] === "\n") next++;
+      if (text[next] !== ":") continue;
+      const members = stack[stack.length - 1];
+      const key = escaped ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
+      if (!members || members.has(key)) throw new Error("Ambiguous snapshot JSON member");
+      members.add(key);
+    }
+  }
+  return parsed;
+}
+
 export class SnapshotBuildError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -315,7 +348,7 @@ async function readVerifiedPayload(
   const start = performance.now();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(decode.decode(bytes));
+    parsed = parseUniqueSnapshotJson(decode.decode(bytes));
   } catch {
     return reject(metrics, "INVALID_JSON", "Snapshot is not valid JSON/UTF-8");
   } finally {

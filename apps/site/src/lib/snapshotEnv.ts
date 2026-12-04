@@ -5,7 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { MAX_OBJECT_BYTES, type SnapshotLoadOptions, type SnapshotSource } from "./publicDataLoader.ts";
+import { MAX_OBJECT_BYTES, parseUniqueSnapshotJson, type SnapshotLoadOptions, type SnapshotSource } from "./publicDataLoader.ts";
 
 // Local build admission limit, not a Cloudflare quota. A manifest indexes
 // many objects, so it has a separate budget from an individual envelope.
@@ -61,7 +61,7 @@ function readSnapshotManifest(file: string): SnapshotLoadOptions["manifest"] {
   try {
     // Preserve rejection of a leading BOM, and reject malformed UTF-8 rather
     // than silently replacing bytes in the public allow/deny inventory.
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    return parseUniqueSnapshotJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)) as SnapshotLoadOptions["manifest"];
   } catch {
     throw new Error("Snapshot manifest is not valid JSON/UTF-8");
   }

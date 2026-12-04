@@ -237,3 +237,33 @@ test("snapshot object and manifest reject a FIFO substituted after the regular-f
     assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, access.options.manifest);
   });
 });
+
+
+test("snapshot manifest rejects duplicate policy members before any snapshot access", async () => {
+  await fixture(async ({ temp, root, access }) => {
+    const manifestFile = path.join(temp, "manifest.json");
+    const env = {
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    };
+    const canonical = '{"schemaVersion":1,"generation":"generation-1","allowedKeys":["snapshot/video/public.json"],"blockedKeys":[]}';
+    for (const raw of [
+      canonical.replace('"schemaVersion":1', '"schemaVersion":2,"schemaVersion":1'),
+      canonical.replace('"generation":', '"generation":"stale","generation":'),
+      canonical.replace('"allowedKeys":', '"allowedKeys":[],"allowedKeys":'),
+      canonical.replace('"blockedKeys":[]', '"blockedKeys":["snapshot/video/public.json"],"blockedKeys":[]'),
+      canonical.replace('"blockedKeys":[]', '"blockedKeys":["DO-NOT-LOG"],"blocke\\u0064Keys":[]'),
+      canonical.slice(0, -1) + ',"extra":{"x":1,"x":1}}',
+    ]) {
+      fs.writeFileSync(manifestFile, raw);
+      assert.throws(() => snapshotAccessFromEnv(env), { message: "Snapshot manifest is not valid JSON/UTF-8" });
+    }
+    for (const raw of [canonical, canonical.replace('"blockedKeys"', '"blocke\\u0064Keys"'),
+      canonical.slice(0, -1) + ',"extra":[{"x":1},{"x":2}]}']) {
+      fs.writeFileSync(manifestFile, raw);
+      assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, JSON.parse(raw));
+    }
+    assert.deepEqual(access.options.manifest.allowedKeys, []);
+  });
+});
