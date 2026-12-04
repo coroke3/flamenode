@@ -85,6 +85,24 @@ test("MIG-0651 pure custom answers: options JSON matches CURRENT clipping, dedup
     Array.from({ length: 55 }, (_, i) => "v" + i),
   )).length, 50);
   assert.equal(parseSubmissionQuestionOptionsJson(JSON.stringify(["x".repeat(201)]))[0].length, 200);
+
+  // Deduplication and the cap apply to normalized options, not raw rows.
+  // CURRENT trims the dangling high surrogate at the UTF-16 clipping edge.
+  const clipped = "x".repeat(199);
+  const complete = "y".repeat(198) + "\u{1F680}";
+  const middle = Array.from({ length: 48 }, (_, i) => "option-" + i);
+  const raw = JSON.stringify([
+    null, " ", clipped + "\u{1F680}", clipped + "\u{1F600}", clipped,
+    "\uD800", " \uFEFF" + complete + " ", ...middle, "overflow",
+  ]);
+  assert.deepEqual(parseSubmissionQuestionOptionsJson(raw),
+    [clipped, complete, ...middle]);
+  assert.deepEqual(parseSubmissionQuestionOptionsJson(JSON.stringify([
+    "e\u0301", "\u00E9", "\u3000e\u0301\u3000", "e\u0301",
+  ])), ["e\u0301", "\u00E9"]);
+  assert.deepEqual(parseSubmissionQuestionOptionsJson(JSON.stringify([
+    "z".repeat(200) + "a", "z".repeat(200) + "b", "z".repeat(200),
+  ])), ["z".repeat(200)]);
   assert.equal(parseSubmissionQuestionType("invalid"), "textarea");
   assert.equal(parseSubmissionQuestionType("checkbox"), "checkbox");
 });
