@@ -94,7 +94,7 @@ if (runUnderRootTsx(import.meta.url)) {
   ]);
   function readTableHints(sqlText) {
     const hints = new Set();
-    for (const m of sqlText.matchAll(/\b(?:FROM|JOIN)\s+(?:"([a-z_]+)"|([a-z_][a-z_0-9$]*)(?![a-z_0-9$\u0080-\uFFFF.]))/gi)) {
+    for (const m of sqlText.matchAll(/\b(?:FROM|JOIN)\s+(?:"([a-z_]+)"(?!")|([a-z_][a-z_0-9$]*)(?![a-z_0-9$\u0080-\uFFFF]))(?!\s*\.)/gi)) {
       const name = (m[1] ?? m[2]).toLowerCase();
       if (TRACE_TABLES.has(name)) hints.add(name);
     }
@@ -249,6 +249,18 @@ if (runUnderRootTsx(import.meta.url)) {
     }
     assert.deepEqual(readTableHints("SELECT 1 FROM videos2 JOIN x_users ON 1=1"), ["x_users"]);
     assert.deepEqual(readTableHints("SELECT 1 FROM videos JOIN x_users9 ON 1=1"), ["videos"]);
+    // Schema-qualified names are outside this bounded lexical hint contract.
+    // Do not classify a schema or a quoted identifier's escaped prefix as a table.
+    for (const table of TRACE_TABLES) {
+      for (const form of [table, table.toUpperCase(), '"' + table + '"']) {
+        assert.deepEqual(readTableHints("SELECT 1 FROM " + form + " AS t"), [table]);
+        for (const separator of [".", " . ", "\t.\n"]) {
+          assert.deepEqual(readTableHints("SELECT 1 FROM " + form + separator + "other"), ["other"]);
+        }
+      }
+      assert.deepEqual(readTableHints('SELECT 1 FROM "' + table + '""archive"'), ["other"]);
+      assert.deepEqual(readTableHints('SELECT 1 FROM "' + table + '" . other JOIN videos ON 1=1'), ["videos"]);
+    }
   });
 
   function createMemoryBucket() {
