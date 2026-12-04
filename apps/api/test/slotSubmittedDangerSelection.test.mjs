@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
   selectSubmittedDangerSnapshot,
+  completeSubmittedDangerSelection,
 } from "../src/routes/manage/slotSubmittedDangerSelection.ts";
 
 const video = { id:"v1", scheduling_type:"slotted", updated_at:400 };
@@ -186,5 +187,47 @@ test("SA-056/057: distinguish CURRENT domain refusals without relaxing strict re
     }
     assert.equal(selectSubmittedDangerSnapshot(base).ok,true);
     assert.equal(selectSubmittedDangerSnapshot({...base,submittedVideoRefs:[...base.submittedVideoRefs,{id:"other"}]}).shouldDetachVideoSchedulingAtRead,false);
+  }
+});
+
+test("SA-056/057: complete ordered reference receipts and invalid entries",()=>{
+  const invalid="作品を参照する提出済み枠が上限を超えているため中止しました。";
+  for (const kind of ["force-release","keep-reservation"]) {
+    for (let count=1;count<=20;count++) {
+      const rows=Object.freeze(Array.from({length:count},(_,i)=>Object.freeze(slot("s"+i))));
+      const group={ok:true,kind,rows,groupId:"raw",videoId:"v1"};
+      const ids=rows.map(row=>row.id).reverse();
+      const refs=Object.freeze(ids.map(id=>Object.freeze({id})));
+      for (const scheduling_type of ["slotted","manual",null]) {
+        const receipt={videoBefore:{...video,scheduling_type},submittedVideoRefs:refs};
+        const result=completeSubmittedDangerSelection(group,receipt);
+        assert.equal(result.ok,true);
+        assert.deepEqual(result.submittedVideoRefIds,ids);
+        assert.equal(result.shouldDetachVideoSchedulingAtRead,scheduling_type==="slotted");
+        assert.notStrictEqual(result.submittedVideoRefIds,refs);
+        if (count<20) {
+          const more=completeSubmittedDangerSelection(group,{
+            ...receipt,submittedVideoRefs:[...refs,{id:"another"}],
+          });
+          assert.equal(more.ok,true);
+          assert.equal(more.shouldDetachVideoSchedulingAtRead,false);
+          assert.deepEqual(more.submittedVideoRefIds,[...ids,"another"]);
+        }
+      }
+      const invalidReceipts=[null,{},[null],[{id:" "}],[{id:1}],
+        [{id:"s0"},{id:"s0"}],Array(count).fill(undefined)];
+      if(count<20){
+        const sparse=[...refs];sparse.length++;
+        invalidReceipts.push(sparse);
+      }
+      for (const bad of invalidReceipts) {
+        assert.deepEqual(completeSubmittedDangerSelection(group,{
+          videoBefore:video,submittedVideoRefs:bad,
+        }),{ok:false,message:invalid});
+      }
+      if(count>1) assert.equal(completeSubmittedDangerSelection(group,{
+        videoBefore:video,submittedVideoRefs:refs.slice(1),
+      }).ok,false);
+    }
   }
 });

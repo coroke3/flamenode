@@ -167,12 +167,21 @@ export function completeSubmittedDangerSelection(
     return { ok: false, message: kind === "force-release" ? FORCE_REF_LIMIT
       : "作品を参照する提出済み枠が上限を超えているため中止しました。" };
   }
-  if (!Array.isArray(refs) ||
-      refs.some(ref => !ref || typeof ref.id !== "string" || !ref.id.trim()) ||
-      new Set(refs.map(ref => ref.id)).size !== refs.length) {
-    return { ok: false, message: "作品を参照する提出済み枠が上限を超えているため中止しました。" };
+  const invalidRefs = "作品を参照する提出済み枠が上限を超えているため中止しました。";
+  if (!Array.isArray(refs)) return { ok: false, message: invalidRefs };
+  const refIds = new Set<string>();
+  const submittedVideoRefIds: string[] = [];
+  // Each index must carry an explicit receipt. Validate and collect once,
+  // retaining the original reference order for the later atomic assertion.
+  for (let index = 0; index < refs.length; index++) {
+    const ref = refs[index];
+    if (!Object.prototype.hasOwnProperty.call(refs, index) ||
+        !ref || typeof ref.id !== "string" || !ref.id.trim() || refIds.has(ref.id)) {
+      return { ok: false, message: invalidRefs };
+    }
+    refIds.add(ref.id);
+    submittedVideoRefIds.push(ref.id);
   }
-  const refIds = new Set(refs.map(ref => ref.id));
   // Data corruption or an incomplete read should never falsely make the
   // video eligible for manual scheduling. A CAS assertion is still required.
   if (rows.some(row => !refIds.has(row.id))) {
@@ -182,10 +191,10 @@ export function completeSubmittedDangerSelection(
   return {
     ok: true, rows, groupId, videoId, videoBefore: video,
     videoAuditBefore: input.videoAuditBefore ?? null,
-    submittedVideoRefIds: refs.map(ref => ref.id),
+    submittedVideoRefIds,
     shouldDetachVideoSchedulingAtRead:
       video.scheduling_type === "slotted" &&
-      refs.every(ref => selectedIds.has(ref.id)),
+      submittedVideoRefIds.every(id => selectedIds.has(id)),
   };
 }
 
