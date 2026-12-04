@@ -256,6 +256,40 @@ export function isCompleteCachedMediaRepresentation(headers: Headers): boolean {
   return encoding === null || encoding.trim().toLowerCase() === "identity";
 }
 
+// RFC entity-tags contain an opaque quoted string, which may itself contain
+// commas or asterisks. Cached metadata must contain exactly one valid tag.
+export function isValidMediaEtag(value: string | null | undefined): value is string {
+  return typeof value === "string" && /^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+}
+
+/** Weak comparison for conditional GET; validate the entire list before 304. */
+export function matchesMediaIfNoneMatch(condition: string | null | undefined, etag: string): boolean {
+  if (!condition || !isValidMediaEtag(etag)) return false;
+  const value = condition.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (value === "*") return true;
+  const expected = etag.replace(/^W\//, "");
+  const token = /(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/y;
+  let offset = 0;
+  let matched = false;
+  while (offset < value.length) {
+    // HTTP list syntax permits empty members and optional SP/HTAB.
+    if (value[offset] === " " || value[offset] === "\t" || value[offset] === ",") {
+      offset++;
+      continue;
+    }
+    token.lastIndex = offset;
+    const tag = token.exec(value);
+    if (!tag) return false;
+    if (tag[0].replace(/^W\//, "") === expected) matched = true;
+    offset = token.lastIndex;
+    while (value[offset] === " " || value[offset] === "\t") offset++;
+    if (offset === value.length) break;
+    if (value[offset] !== ",") return false;
+    offset++;
+  }
+  return matched;
+}
+
 async function getCachedPublicMediaResponse(
   request: Request,
   rawKey: string,
@@ -274,7 +308,7 @@ async function getCachedPublicMediaResponse(
     // headers that were never produced by the current public media contract.
     const contentType = normalizePublicMediaContentType(cached.headers.get("content-type"));
     const cachedEtag = cached.headers.get("etag");
-    if (!contentType || !cachedEtag) return null;
+    if (!contentType || !isValidMediaEtag(cachedEtag)) return null;
     // Validate the actual bytes and any declared length before serving or 304.
     if (!cached.body) return null;
     const cachedBytes = await readCachedMediaBytes(cached.body, cached.headers.get("content-length"));
@@ -286,17 +320,7 @@ async function getCachedPublicMediaResponse(
       "x-content-type-options": "nosniff",
     });
     const ifNoneMatch = request.headers.get("If-None-Match");
-    if (
-      ifNoneMatch &&
-      cachedEtag &&
-      ifNoneMatch.split(",").some((candidate) => {
-        const normalized = candidate.trim();
-        return (
-          normalized === "*" ||
-          normalized.replace(/^W\//, "") === cachedEtag.replace(/^W\//, "")
-        );
-      })
-    ) {
+    if (matchesMediaIfNoneMatch(ifNoneMatch, cachedEtag)) {
       return new Response(null, { status: 304, headers: safeHeaders });
     }
     return new Response(cachedBytes, { status: 200, headers: safeHeaders });
@@ -369,13 +393,7 @@ export async function servePublicMedia(
     headers.set("etag", obj.httpEtag);
     headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
     headers.set("x-content-type-options", "nosniff");
-    if (
-      ifNoneMatch &&
-      ifNoneMatch.split(",").some((candidate) => {
-        const normalized = candidate.trim();
-        return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag;
-      })
-    ) {
+    if (matchesMediaIfNoneMatch(ifNoneMatch, obj.httpEtag)) {
       // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
       // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
       await cancelR2BodyBestEffort(obj);

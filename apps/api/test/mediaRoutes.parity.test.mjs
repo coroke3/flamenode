@@ -1074,3 +1074,62 @@ test("RH-023/RH-025 Hono: reject partial or encoded cached representations befor
     else delete globalThis.caches;
   }
 });
+
+test("RH-023/RH-025 Hono: strict cache entity-tags and complete conditional lists", async () => {
+  const previous=Object.getOwnPropertyDescriptor(globalThis,"caches");
+  let cached,matches=0;
+  Object.defineProperty(globalThis,"caches",{configurable:true,value:{default:{
+    async match(){matches++;return cached;},
+    async put(_key,response){await response.arrayBuffer();},
+  }}});
+  const payload=Uint8Array.of(9);
+  try {
+    for(const path of ["/api/media/video-icons/owner/icon.png","/api/media/slot-submission-icon/"+SLOT]) {
+      const isPublic=path.startsWith("/api/media/video-icons/");
+      for(const [etag,condition,valid,matched] of [
+        ['"a,b"','"a,b"',true,true],
+        ['W/"a,b"','"a,b"',true,true],
+        ['"a"','"other,*,tag"',true,false],
+        ['"a"','"a", garbage',true,false],
+        ['"a"','*, "a"',true,false],
+        ['"a"','"other", W/"a"',true,true],
+        ['"a"','*',true,true],
+        ['"a", "b"','"a"',false,false],
+        ['unquoted','unquoted',false,false],
+        ['*','*',false,true],
+        ['W/ "a"','"a"',false,false],
+      ]) {
+        for(const revoked of [false,true]) {
+          let reads=0,cancels=0;matches=0;
+          cached=new Response(new ReadableStream({
+            pull(controller){reads++;controller.enqueue(payload);controller.close();},
+            cancel(){cancels++;},
+          },{highWaterMark:0}),{headers:{"content-type":"image/png",etag,"content-length":"1"}});
+          const {env,calls}=bindings(revoked?(isPublic?{allowed:0}:{row:{...validRow,event_visibility_status:"private"}}):{});
+          const result=await request(path,env,{"If-None-Match":condition});
+          const notModified=!revoked&&isPublic&&matched;
+          assert.equal(result.status,revoked?404:notModified?304:200);
+          assert.equal(result.headers.get("cache-control"),"no-store");
+          assert.equal(result.headers.get("etag"),revoked?null:valid?etag:'"test-etag"');
+          assert.equal(calls.queries.length,1);
+          assert.equal(calls.objects.length,!revoked&&!valid?1:0);
+          assert.equal(matches,revoked?0:1);
+          assert.equal(reads,!revoked&&valid?1:0);
+          assert.equal(cancels,!revoked&&!valid?1:0);
+          if(!revoked)assert.deepEqual(new Uint8Array(await result.arrayBuffer()),notModified?new Uint8Array():valid?payload:bytes);
+        }
+      }
+    }
+    for(const [condition,expected] of [['"test-etag"',304],['"other,*,tag"',200],['"test-etag", garbage',200],['*',304]]) {
+      cached=undefined;
+      const {env,calls}=bindings();
+      const result=await request("/api/media/video-icons/owner/icon.png",env,{"If-None-Match":condition});
+      assert.equal(result.status,expected);
+      assert.deepEqual([calls.queries.length,calls.objects.length],[1,1]);
+      assert.deepEqual(new Uint8Array(await result.arrayBuffer()),expected===304?new Uint8Array():bytes);
+    }
+  } finally {
+    if(previous)Object.defineProperty(globalThis,"caches",previous);
+    else delete globalThis.caches;
+  }
+});

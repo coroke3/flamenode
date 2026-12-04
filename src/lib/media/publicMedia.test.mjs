@@ -13,6 +13,8 @@ import {
   servePublicMedia,
   getMediaByteCacheKey,
   readCachedMediaBytes,
+  isValidMediaEtag,
+  matchesMediaIfNoneMatch,
   MAX_CACHED_MEDIA_CHUNKS,
 } from "./publicMedia.ts";
 
@@ -597,6 +599,10 @@ test("RH-023 CURRENT: rejected Cache API bodies are cancelled without delaying R
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "" } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
+      { status: 200, headers: { "content-type": "image/png", etag: "unquoted" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"first", "second"' } },
+      { status: 200, headers: { "content-type": "image/png", etag: "*" } },
+      { status: 200, headers: { "content-type": "image/png", etag: 'W/ "old"' } },
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "bogus" } },
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "5242881" } },
     ];
@@ -729,5 +735,90 @@ test("RH-023/RH-025: cache reader rejects fragment amplification before reusing 
     };}};
     assert.equal(await readCachedMediaBytes(body), null);
     assert.deepEqual([reads,cancels,releases],[MAX_CACHED_MEDIA_CHUNKS+1,1,1]);
+  }
+});
+
+test("RH-023: entity-tag lists use complete opaque quoted tokens and weak comparison", () => {
+  for (const valid of ['"a"', 'W/"a"', '""', '"a,b"', '"a,*,b"', '"a\\b"', '"\xff"']) {
+    assert.equal(isValidMediaEtag(valid), true, valid);
+    assert.equal(matchesMediaIfNoneMatch(valid, valid), true, valid);
+    assert.equal(matchesMediaIfNoneMatch("*", valid), true, valid);
+    const strong = valid.replace(/^W\//, "");
+    assert.equal(matchesMediaIfNoneMatch("W/"+strong, strong), true, valid);
+    assert.equal(matchesMediaIfNoneMatch('"other", , W/'+strong+',', valid), true, valid);
+  }
+  for (const invalid of [null, undefined, "", "*", "a", '"a" "b"', '"a", "b"', 'W/ "a"', 'w/"a"', '"a b"', '"a\tb"', '"a\n"', '"a"\n', '"a\x7f"', '"a\u0100"', '"a']) {
+    assert.equal(isValidMediaEtag(invalid), false, String(invalid));
+    assert.equal(matchesMediaIfNoneMatch("*", invalid), false, String(invalid));
+  }
+  for (const [condition, etag, expected] of [
+    [null, '"a"', false], ["", '"a"', false], [", ,", '"a"', false],
+    ['"other,*,tag"', '"a"', false],
+    ['"other,*,tag"', '"other,*,tag"', true],
+    ['"a,b"', '"a,b"', true], ['W/"a,b"', '"a,b"', true],
+    ['"a,b", W/"a"', '"a"', true],
+    ['"a" "b"', '"a"', false], ['"a", garbage', '"a"', false],
+    ['garbage, "a"', '"a"', false], ['"a", *', '"a"', false],
+    ['*, "a"', '"a"', false], ['"a", "unclosed', '"a"', false],
+    ['w/"a"', '"a"', false], ['W/ "a"', '"a"', false],
+    ['"a", "b"tail', '"a"', false], ['"a,\tb"', '"a"', false],
+    [' \t* \t', '"a"', true], [' \t,\t"a"\t, ', 'W/"a"', true],
+    ['"a\\b"', '"a\\b"', true], ['"a\\"b"', '"a\\b"', false],
+  ]) assert.equal(matchesMediaIfNoneMatch(condition, etag), expected, String(condition));
+});
+
+test("RH-023 CURRENT: malformed conditional lists never produce cached or origin 304", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached, matches = 0;
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { default: {
+    async match() { matches++; return cached; },
+    async put(_key, response) { await response.arrayBuffer(); },
+  } } });
+  try {
+    const key = "video-icons/owner/conditional.png";
+    for (const [etag, condition, accepted, matched] of [
+      ['"a,b"', '"a,b"', true, true],
+      ['W/"a,b"', 'W/"a,b"', true, true],
+      ['"a"', '"other,*,tag"', true, false],
+      ['"a"', '"a", garbage', true, false],
+      ['"a"', '*, "a"', true, false],
+      ['"a"', '"other", W/"a"', true, true],
+      ['"a"', '*', true, true],
+      ['"a", "b"', '"a"', false, false],
+      ['unquoted', 'unquoted', false, false],
+      ['*', '*', false, true],
+    ]) {
+      for (const allowed of [true, false]) {
+        let reads = 0, cancels = 0;
+        cached = new Response(new ReadableStream({
+          pull(controller) { reads++; controller.enqueue(Uint8Array.of(9)); controller.close(); },
+          cancel() { cancels++; },
+        }, { highWaterMark: 0 }), {headers:{"content-type":"image/png",etag,"content-length":"1"}});
+        matches = 0;
+        const req = new Request("https://example.test/api/media/"+key,{headers:{"If-None-Match":condition}});
+        const result = await requestMedia({ key, allowed, request:req });
+        assert.equal(result.response.status, !allowed?404:matched?304:200, condition);
+        assert.equal(result.response.headers.get("cache-control"),"no-store");
+        assert.deepEqual([result.state.prepares,result.state.gets,matches],[1,allowed&&!accepted?1:0,allowed?1:0]);
+        assert.equal(reads,allowed&&accepted?1:0);
+        assert.equal(cancels,allowed&&!accepted?1:0);
+        if(allowed) {
+          assert.equal(result.response.headers.get("etag"),accepted?etag:'"etag"');
+          assert.deepEqual([...new Uint8Array(await result.response.arrayBuffer())],matched?[]:accepted?[9]:[1,2,3]);
+        }
+      }
+    }
+    // A miss must use exactly the same list parser against the origin ETag.
+    for(const [condition,expected] of [['"a,b"',304],['"other,*,tag"',200],['"a,b", garbage',200],['*',304]]) {
+      cached=undefined;
+      const {response,state}=await requestMedia({key,allowed:true,etag:'"a,b"',
+        request:new Request("https://example.test/api/media/"+key,{headers:{"If-None-Match":condition}})});
+      assert.equal(response.status,expected);
+      assert.deepEqual([state.prepares,state.gets],[1,1]);
+      assert.deepEqual([...new Uint8Array(await response.arrayBuffer())],expected===304?[]:[1,2,3]);
+    }
+  } finally {
+    if(previous)Object.defineProperty(globalThis,"caches",previous);
+    else delete globalThis.caches;
   }
 });

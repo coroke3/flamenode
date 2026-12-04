@@ -475,6 +475,10 @@ test("RH-025 CURRENT: rejected Cache API bodies are cancelled without delaying R
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "" } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
+      { status: 200, headers: { "content-type": "image/png", etag: "unquoted" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"first", "second"' } },
+      { status: 200, headers: { "content-type": "image/png", etag: "*" } },
+      { status: 200, headers: { "content-type": "image/png", etag: 'W/ "old"' } },
     ];
     for (const init of invalid) {
       for (const mode of ["ok", "throw", "reject", "pending"]) {

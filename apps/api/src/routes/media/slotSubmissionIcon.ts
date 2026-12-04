@@ -12,6 +12,7 @@ import {
   isPublicMediaObjectSafe,
   readCachedMediaBytes,
   isCompleteCachedMediaRepresentation,
+  isValidMediaEtag,
   normalizePublicMediaContentType,
   PUBLIC_MEDIA_CACHE_CONTROL,
 } from "./publicMedia.ts";
@@ -242,7 +243,7 @@ export async function serveSlotSubmissionIconRow(
         // and enforce the same streamed byte ceiling as the origin media route.
         const contentType = normalizePublicMediaContentType(hit.headers.get("content-type"));
         const etag = hit.headers.get("etag");
-        if (contentType && etag) {
+        if (contentType && isValidMediaEtag(etag)) {
           const bytes = await readCachedMediaBytes(hit.body, hit.headers.get("content-length"));
           if (bytes) {
             return new Response(bytes, {
