@@ -120,7 +120,7 @@ test("MIG-0724 U03: rendered public destination remains canonical without changi
     ["日本語","https://evil.test/watch?v="+yt,"/list"],
     ["a".repeat(129),"short","/list"],
   ]) {
-    const document=render({status:"ok",data:fixture({isAdmin,video:video({id,youtube_video_id})})},{videoId:id});
+    const document=render({status:"ok",data:fixture({isAdmin,canReview:isAdmin,video:video({id,youtube_video_id})})},{videoId:id});
     try {
       const links=[...document.querySelectorAll(".video-review-actions a")];
       const publicLink=links.find(a=>a.textContent.trim()==="公開ページ");

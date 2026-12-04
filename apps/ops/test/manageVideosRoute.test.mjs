@@ -226,7 +226,7 @@ test("MIG-0724 U02/U03: CURRENT event shell uses admitted title, pending count, 
       data.isReviewFilter=scenario.filter==="pending";
       data.filterLabel=data.isReviewFilter?"審査待ち":"すべて";
       if(!scenario.count)data.rows=[];
-      data.canApproveVideoStatus=false;
+      data.canApproveVideoStatus=scenario.admin;
     }
     const calls=[];
     const fetchFn=async(path,init)=>{calls.push({path,init});return response(200,data)};
