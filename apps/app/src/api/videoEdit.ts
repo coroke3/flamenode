@@ -63,6 +63,10 @@ async function read<T>(
     // redirected or unreadable Response from an injected FetchLike either.
     if (signal.aborted || response.redirected || response.type === "opaque" ||
         response.type === "opaqueredirect" || response.type === "error") return UNAVAILABLE;
+    // Fetch's status and ok are one HTTP receipt. Never derive a session,
+    // not-found or editable decision from contradictory injected metadata.
+    if (!Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+        response.ok !== (response.status >= 200 && response.status < 300)) return UNAVAILABLE;
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "banned" };
     if (response.status !== 200 && response.status !== 404) return UNAVAILABLE;

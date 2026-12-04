@@ -166,7 +166,7 @@ test("MIG-0717 U01b: returned redirected or unreadable receipts cannot yield edi
         const api=createVideoEditApi(async(_path,init)=>{
           calls++;
           assert.equal(init.redirect,"error");
-          return {status,redirected:false,type:"basic",...meta,
+          return {status,ok:status>=200&&status<300,redirected:false,type:"basic",...meta,
             headers:new Headers({"content-type":"application/json"}),
             json:async()=>{bodyReads++;return status===404?{error:"not_found"}:payload;}};
         });
@@ -189,7 +189,7 @@ test("MIG-0717 U01b: range-marked edit and options receipts fail closed before J
         let bodyReads = 0, calls = 0;
         const api = createVideoEditApi(async () => {
           calls++;
-          return { status, redirected: false, type: "basic",
+          return { status, ok: status >= 200 && status < 300, redirected: false, type: "basic",
             headers: new Headers({ "content-type": "application/json", "content-range": range }),
             json: async () => { bodyReads++; return status === 404 ? { error: "not_found" } : payload; } };
         });
@@ -205,7 +205,7 @@ test("MIG-0717 U01b: range-marked edit and options receipts fail closed before J
     const offset = offsetOf(path);
     offsets.push(offset);
     if (offset === 0) return json(options({ truncated: true, nextOffset: 1 }));
-    return { status: 200, redirected: false, type: "basic",
+    return { status: 200, ok: true, redirected: false, type: "basic",
       headers: new Headers({ "content-type": "application/json", "content-range": "bytes 0-20/100" }),
       json: async () => { lateBodyReads++; return options(); } };
   });
@@ -1998,4 +1998,41 @@ test("MIG-0717 U02c: denied summary and banned private receipts never render the
   const denied = await readEditSnapshot({ api: createVideoEditApi(async () => json({ error: "Forbidden" }, 403)),
     videoId: "video-1", mode: "normal", signal: new AbortController().signal });
   assert.equal(denied.status, "banned");
+});
+
+
+test("MIG-0717 U01b: contradictory HTTP status and ok receipts cannot authorize, deny or publish edit data", async () => {
+  const signal = new AbortController().signal;
+  const invalid = [
+    { status: 200, ok: false },
+    { status: 401, ok: true },
+    { status: 403, ok: true },
+    { status: 404, ok: true },
+    { status: 503, ok: true },
+    { status: 0, ok: false },
+    { status: 600, ok: false },
+    { status: 200.5, ok: false },
+  ];
+  for (const [method, args, payload] of [
+    ["getPage", ["video-1", "normal", signal], editPage()],
+    ["getFormOptions", ["video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS], options()],
+  ]) {
+    for (const scenario of invalid) {
+      let calls = 0, bodyReads = 0;
+      const api = createVideoEditApi(async () => {
+        calls++;
+        return {
+          status: scenario.status,
+          ok: scenario.ok,
+          redirected: false,
+          type: "basic",
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => { bodyReads++; return scenario.status === 404 ? { error: "not_found" } : payload; },
+        };
+      });
+      assert.deepEqual(await api[method](...args), { status: "unavailable" }, JSON.stringify(scenario));
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0, "contradictory HTTP metadata is rejected before reading private JSON");
+    }
+  }
 });
