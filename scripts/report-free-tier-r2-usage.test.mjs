@@ -349,6 +349,40 @@ test("storage never combines samples or crosses window boundaries by truncating 
 });
 
 
+test("R2 storage rejects out-of-range clocks before UTC day aggregation", () => {
+  for (const datetime of [
+    "2026-12-01T24:00:00Z", "2026-12-01T24:00:00.0000Z",
+    "2026-12-01T24:00:00+09:00", "2026-12-01T24:00:00-05:00",
+    "2026-11-30T24:00:00Z", "2026-12-01T25:00:00Z",
+    "2026-12-01T23:60:00Z", "2026-12-01T23:59:60Z",
+    "2026-12-01T24:00:00.001Z",
+  ]) {
+    const report = buildR2UsageReport({
+      window, operationsRows: operations(),
+      storageRows: storage([["bucket-a", datetime, 400, 0, 1, 0]]),
+    });
+    assert.equal(report.status, "NOT_VERIFIED", datetime);
+    assert.equal(report.reason, "malformed_storage_dimension", datetime);
+    assert.equal(report.analytics, null, datetime);
+  }
+  for (const [datetime, day, instant] of [
+    ["2026-12-01T00:00:00Z", "2026-12-01", "2026-12-01T00:00:00.000Z"],
+    ["2026-11-30T19:00:00-05:00", "2026-12-01", "2026-12-01T00:00:00.000Z"],
+    ["2026-12-01T23:59:59.999Z", "2026-12-01", "2026-12-01T23:59:59.999Z"],
+    ["2026-12-02T00:00:00.0000+09:00", "2026-12-01", "2026-12-01T15:00:00.000Z"],
+    ["2026-12-01T23:59:59.123-05:00", "2026-12-02", "2026-12-02T04:59:59.123Z"],
+  ]) {
+    const report = buildR2UsageReport({
+      window, operationsRows: operations(),
+      storageRows: storage([["bucket-a", datetime, 400, 0, 1, 0]]),
+    });
+    assert.equal(report.status, "NOT_VERIFIED", datetime);
+    assert.equal(report.analytics.storage.daily[0].date, day, datetime);
+    assert.equal(report.analytics.storage.daily[0].firstObservedAt, instant, datetime);
+    assert.equal(report.analytics.storage.daily[0].bytes, 400, datetime);
+  }
+});
+
 test("R2 month-to-date evidence rejects mismatched periods before analytics or network", async () => {
   const faults = [
     null, [], {}, { ...window, month: "2026-11" }, { ...window, month: "not-a-month" },

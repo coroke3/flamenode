@@ -107,6 +107,9 @@ function parseUtcInstant(value) {
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
     return null;
   }
+  // Do not let Date.parse normalize an out-of-range clock to another day.
+  if (Number(value.slice(11, 13)) > 23 || Number(value.slice(14, 16)) > 59 ||
+      Number(value.slice(17, 19)) > 59) return null;
   const datePart = value.slice(0, 10);
   const calendarDate = new Date(datePart + "T00:00:00.000Z");
   if (!Number.isFinite(calendarDate.getTime()) ||
