@@ -418,6 +418,7 @@ function EventFormInstance({
   const dirtyRef = React.useRef(false);
   const editGenerationRef = React.useRef(0);
   const readbackRequiredRef = React.useRef(false);
+  const pendingReadbackDraftRef = React.useRef<EventFormDraftValue | null>(null);
   const [readbackRequired, setReadbackRequired] = React.useState(false);
   const [busy, startTransition] = React.useTransition();
   const [dirty, setDirty] = React.useState(false);
@@ -516,7 +517,7 @@ function EventFormInstance({
       "以前の編集内容は現在のイベント状態と一致しないため自動復元しませんでした。必要なら内容を確認してから手動で反映してください。",
     );
   }, []);
-  const restoreDraft = React.useCallback((draft: EventFormDraftValue) => {
+  const restoreDraft = React.useCallback((draft: EventFormDraftValue, dispatchInput = true) => {
     const form = formRef.current;
     if (!form) return;
     const restored = draftValueToFormData(draft);
@@ -538,7 +539,7 @@ function EventFormInstance({
         element.checked = values.includes("1");
       } else if (values.length > 0) {
         element.value = values.shift() ?? "";
-        if (element.name === "youtube_description_template") {
+        if (dispatchInput && element.name === "youtube_description_template") {
           element.dispatchEvent(new Event("input", { bubbles: true }));
         }
       }
@@ -564,6 +565,20 @@ function EventFormInstance({
     // restored controlled fields commit; only new user edits need a final flush.
     setDirty(true);
   }, []);
+
+  // The save acknowledgement and lock state cause a React commit. Reapply the
+  // captured post-submit DOM snapshot after that commit so script/autofill
+  // changes without React input events are not overwritten by uncontrolled
+  // input reconciliation. Do not dispatch synthetic input events: this is
+  // preservation, not a new edit or a second submission.
+  React.useLayoutEffect(() => {
+    if (!readbackRequired) return;
+    const snapshot = pendingReadbackDraftRef.current;
+    if (!snapshot) return;
+    pendingReadbackDraftRef.current = null;
+    restoreDraft(snapshot, false);
+  }, [readbackRequired, restoreDraft]);
+
   const draftSnapshot = React.useMemo(() => {
     void preview;
     void questions;
@@ -690,7 +705,10 @@ function EventFormInstance({
           setReadbackRequired(true);
           dirtyRef.current = true;
           setDirty(true);
-          if (currentDraft !== null) flushDraft(currentDraft);
+          if (currentDraft !== null) {
+            pendingReadbackDraftRef.current = currentDraft;
+            flushDraft(currentDraft);
+          }
           setSuccess({
             message: mode === "create"
               ? `送信時点の内容でイベント「${result.eventId}」を作成しました。`
