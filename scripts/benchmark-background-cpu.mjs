@@ -2555,6 +2555,20 @@ export function validBackgroundSeedResponse(status, text) {
   } catch { return false; }
 }
 
+// Reject ambiguous transport receipts before reading any diagnostic or
+// measured body. Keep ordinary complete non-200 responses available for
+// existing invalid-sample diagnostics; HTTP 206 is never a complete receipt.
+function completeBackgroundHttpReceipt(response, tag) {
+  try {
+    return response?.redirected === false && response.status !== 206 &&
+      typeof response.headers?.has === "function" &&
+      response.headers.has("content-range") === false &&
+      (tag === undefined || response.headers.get("X-FlameNode-Bench-Build") === tag);
+  } catch {
+    return false;
+  }
+}
+
 // An HTTP 200 on a reused localhost port is not evidence that the spawned
 // Worker is the intended build. Use an invocation-specific opaque tag and a
 // bounded, exact body receipt before connecting to the inspector.
@@ -2571,7 +2585,7 @@ export async function waitForBackgroundBuild({
       const response = await fetchImpl(base + "/__bench/build", {
         signal: AbortSignal.timeout(Math.min(1000, remaining)), redirect: "error",
       });
-      if (response.status === 200 && !response.redirected) {
+      if (response.status === 200 && completeBackgroundHttpReceipt(response)) {
         matched = await readScoreDiagnosticText(response, tag.length) === tag;
       } else {
         try { void response.body?.cancel().catch(() => {}); } catch { /* best effort */ }
@@ -2594,8 +2608,7 @@ export async function readBackgroundBuildResponse({
     method: "POST", body, headers: { "content-type": "application/json" },
     signal: AbortSignal.timeout(120000), redirect: "error",
   });
-  if (!isAlive() || response.redirected ||
-      response.headers.get("X-FlameNode-Bench-Build") !== tag) {
+  if (!isAlive() || !completeBackgroundHttpReceipt(response, tag)) {
     try { void Promise.resolve(response.body?.cancel()).catch(() => {}); } catch { /* best effort */ }
     throw Error("local benchmark response build mismatch or target exited");
   }
@@ -2615,8 +2628,7 @@ export async function readBackgroundDiagnosticResponse({
     method:"POST", body, headers:{"content-type":"application/json"},
     signal:AbortSignal.timeout(30000), redirect:"error",
   });
-  if (!isAlive() || response.redirected ||
-      response.headers.get("X-FlameNode-Bench-Build") !== tag ||
+  if (!isAlive() || !completeBackgroundHttpReceipt(response, tag) ||
       response.status !== 200 || response.ok !== true) {
     try { void Promise.resolve(response.body?.cancel()).catch(() => {}); } catch { /* best effort */ }
     throw Error("local diagnostic response build/status mismatch or target exited");

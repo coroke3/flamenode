@@ -3492,7 +3492,8 @@ test("MIG-0610: ordinary background seed and measured responses require the live
         return {
           status: mode === "exact-error" ? 503 : 200,
           redirected: mode === "redirected",
-          headers: { get(name) { assert.equal(name, "X-FlameNode-Bench-Build"); return value; } },
+          headers: { has(name) { assert.equal(name, "content-range"); return false; },
+            get(name) { assert.equal(name, "X-FlameNode-Bench-Build"); return value; } },
           body: {
             cancel() { cancels++; return new Promise(() => {}); },
             getReader() {
@@ -3524,6 +3525,69 @@ test("MIG-0610: ordinary background seed and measured responses require the live
       assert.equal(cancels, ["missing", "foreign", "old", "combined", "redirected", "exited-headers"].includes(mode) ? 1 : 0);
       assert.equal(readerCancels, mode === "body-error" ? 1 : 0);
       assert.equal(releases, drains);
+    }
+  }
+});
+
+test("MIG-0610: readiness, ordinary and diagnostic receipts reject partial or ambiguous HTTP metadata", async () => {
+  const tag = "invocation-1", base = "http://127.0.0.1:8789";
+  const validHeaders = {has(name) {assert.equal(name,"content-range");return false;},
+    get(name) {assert.equal(name,"X-FlameNode-Bench-Build");return tag;}};
+  for (const mode of ["readiness","ordinary","diagnostic"]) {
+    for (const [patch, valid] of [
+      [{},true],
+      [{status:503,ok:false},mode==="ordinary"],
+      [{status:206},false],
+      [{redirected:true},false],
+      [{redirected:undefined},false],
+      [{headers:undefined},false],
+      [{headers:{...validHeaders,has:undefined}},false],
+      [{headers:{...validHeaders,has:()=>true}},false],
+      [{headers:{...validHeaders,has:()=>null}},false],
+      [{headers:{...validHeaders,has(){throw Error("private header detail");}}},false],
+    ]) {
+      for (const cleanup of ["resolve","reject","throw","pending"]) {
+        let calls=0,drains=0,reads=0,cancels=0,releases=0;
+        const value = mode==="readiness" ? tag : mode==="ordinary" ? "ok" : '{"ok":true}';
+        const fetchImpl=async()=>{
+          calls++;
+          return {status:200,ok:true,redirected:false,headers:validHeaders,
+            body:{
+              cancel(){
+                cancels++;
+                if(cleanup==="throw")throw Error("private cleanup detail");
+                if(cleanup==="reject")return Promise.reject(Error("private cleanup detail"));
+                if(cleanup==="pending")return new Promise(()=>{});
+                return Promise.resolve();
+              },
+              getReader(){
+                drains++;
+                return {async read(){
+                  if(++reads===1)return {done:false,value:Uint8Array.from(value,c=>c.charCodeAt(0))};
+                  return {done:true};
+                },releaseLock(){releases++;}};
+              },
+            },...patch};
+        };
+        if(mode==="readiness"){
+          assert.equal(await waitForBackgroundBuild({base,tag,isAlive:()=>true,attempts:1,fetchImpl}),valid);
+        }else{
+          const read=(mode==="ordinary"?readBackgroundBuildResponse:readBackgroundDiagnosticResponse)({
+            url:base+"/__bench/job",tag,isAlive:()=>true,body:"{}",fetchImpl});
+          if(valid){
+            const result=await read;
+            if(mode==="ordinary"){
+              assert.equal(result.status,patch.status??200);
+              assert.deepEqual([...result.body],[111,107]);
+            }else assert.deepEqual(result,{ok:true});
+          }else await assert.rejects(read,/local (benchmark|diagnostic) response build/);
+        }
+        assert.equal(calls,1);
+        assert.equal(drains,valid?1:0);
+        assert.equal(reads,valid?2:0);
+        assert.equal(releases,valid?1:0);
+        assert.equal(cancels,valid?0:1);
+      }
     }
   }
 });
@@ -3983,7 +4047,8 @@ test("MIG-0610 T00b2: restricted replay diagnostic responses require the live in
         const build=mode==="foreign"?"diagnostic-0":mode==="missing"?null:mode==="combined"?tag+", "+tag:tag;
         const value=mode==="invalid-json"?"{":mode==="invalid-value"?'{"ok":false}':'{"ok":true,"value":17}';
         return {status,ok:status<300&&mode!=="ok-false",redirected:mode==="redirected",
-          headers:{get(name){assert.equal(name,"X-FlameNode-Bench-Build");return build;}},
+          headers:{has(name){assert.equal(name,"content-range");return false;},
+            get(name){assert.equal(name,"X-FlameNode-Bench-Build");return build;}},
           body:{
             cancel(){cancels++;return new Promise(()=>{});},
             getReader(){
