@@ -12,6 +12,7 @@ import {
   isPublicMediaObjectSafe,
   readCachedMediaBytes,
   isCompleteCachedMediaRepresentation,
+  isIdentityMediaContentEncoding,
   isValidMediaEtag,
   normalizePublicMediaContentType,
   PUBLIC_MEDIA_CACHE_CONTROL,
@@ -282,6 +283,13 @@ export async function serveSlotSubmissionIconRow(
   let response: Response;
   try {
     const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
+    // R2 stores HTTP encoding metadata separately from the body. This route
+    // does not decode it or forward that header. Reject before returning any
+    // bytes, validating an ETag, or creating a public cache copy.
+    if (!isIdentityMediaContentEncoding(obj.httpMetadata?.contentEncoding)) {
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return mediaNotFoundResponse();
+    }
     if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
       void cancelR2BodyBestEffort(obj).catch(() => undefined);
       return mediaNotFoundResponse();

@@ -251,9 +251,16 @@ export async function readCachedMediaBytes(body: ReadableStream<Uint8Array>, len
  * dropping either from a partial or coded representation changes its meaning.
  */
 export function isCompleteCachedMediaRepresentation(headers: Headers): boolean {
-  if (headers.has("content-range")) return false;
-  const encoding = headers.get("content-encoding");
-  return encoding === null || encoding.trim().toLowerCase() === "identity";
+  return !headers.has("content-range") && isIdentityMediaContentEncoding(headers.get("content-encoding"));
+}
+
+/** Both the R2 origin and cache rebuild image headers without Content-Encoding.
+ * Only a complete identity-coded representation may use those headers.
+ * R2 omits absent metadata (undefined); Headers.get uses null.
+ */
+export function isIdentityMediaContentEncoding(encoding: unknown): boolean {
+  return encoding == null ||
+    (typeof encoding === "string" && encoding.trim().toLowerCase() === "identity");
 }
 
 // RFC entity-tags contain an opaque quoted string, which may itself contain
@@ -383,6 +390,13 @@ export async function servePublicMedia(
   let response: Response;
   try {
     const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
+    // R2 stores HTTP encoding metadata separately from the body. This route
+    // does not decode it or forward that header. Reject before returning any
+    // bytes, validating an ETag, or creating a public cache copy.
+    if (!isIdentityMediaContentEncoding(obj.httpMetadata?.contentEncoding)) {
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return mediaNotFoundResponse();
+    }
     if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
       void cancelR2BodyBestEffort(obj).catch(() => undefined);
       return mediaNotFoundResponse();

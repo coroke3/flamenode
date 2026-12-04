@@ -1182,3 +1182,88 @@ test("RH-023/RH-025 Hono: unsafe R2 objects and conditional 304 do not wait for 
   assert.equal(slotBody.cancels, 1);
   assert.deepEqual([slot.calls.queries.length, slot.calls.objects.length], [1, 1]);
 });
+
+
+test("RH-023/RH-025 Hono: R2 origin encoding never disappears from a served representation", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let matches = 0;
+  let puts = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return undefined; },
+      async put(_key, response) { puts++; await response.arrayBuffer(); },
+    } },
+  });
+  try {
+    const encodings = [
+      [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+      ["", false], ["gzip", false], ["br", false], ["deflate", false],
+      ["identity, identity", false], ["identity, gzip", false],
+      [0, false], [false, false], [{}, false], [["identity"], false],
+    ];
+    for (const lane of ["public", "slot-public", "slot-private"]) {
+      const isSlot = lane !== "public";
+      const isPrivate = lane === "slot-private";
+      for (const [contentEncoding, valid] of encodings) {
+        for (const condition of isSlot ? [null] : [null, '"test-etag"', "*"]) {
+          for (const denied of [false, true]) {
+            let reads = 0;
+            let cancels = 0;
+            matches = 0;
+            puts = 0;
+            const row = {
+              ...validRow,
+              slot_visibility_mode: isPrivate ? "anonymous" : "public_name",
+              event_visibility_status: denied ? "private" : "public",
+            };
+            const { env, calls } = bindings({
+              allowed: denied ? 0 : 1,
+              row,
+              sessionUser: { id: "u_owner", xId: "x_owner", banned: false },
+            });
+            env.BUCKET.get = async key => {
+              calls.objects.push(key);
+              return {
+                size: bytes.byteLength,
+                httpEtag: '"test-etag"',
+                httpMetadata: { contentType: "image/png", contentEncoding },
+                body: new ReadableStream({
+                  pull(controller) { reads++; controller.enqueue(bytes); controller.close(); },
+                  cancel() { cancels++; return valid ? undefined : new Promise(() => {}); },
+                }, { highWaterMark: 0 }),
+              };
+            };
+            const path = isSlot
+              ? "/api/media/slot-submission-icon/" + SLOT
+              : validRow.creator_icon_url;
+            const headers = {
+              ...(condition ? { "If-None-Match": condition } : {}),
+              ...(isPrivate ? { cookie: "__Secure-authjs.session-token=test-session" } : {}),
+            };
+            const response = await request(path, env, headers);
+            const status = denied || !valid ? 404 : condition ? 304 : 200;
+            assert.equal(response.status, status);
+            assert.equal(response.headers.get("cache-control"), "no-store");
+            assert.equal(response.headers.get("content-encoding"), null);
+            assert.equal(response.headers.get("etag"), status === 404 ? null : '"test-etag"');
+            if (status === 200) {
+              assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+            } else {
+              await response.text();
+            }
+            assert.equal(calls.queries.length, !denied && isPrivate ? 2 : 1);
+            assert.equal(calls.objects.length, denied ? 0 : 1);
+            assert.equal(matches, !denied && !isPrivate ? 1 : 0);
+            assert.equal(puts, !isPrivate && status === 200 ? 1 : 0);
+            assert.equal(reads, status === 200 ? 1 : 0);
+            assert.equal(cancels, !denied && status !== 200 ? 1 : 0);
+          }
+        }
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});

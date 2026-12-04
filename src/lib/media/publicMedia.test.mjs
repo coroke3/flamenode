@@ -93,6 +93,7 @@ async function requestMedia({
   request,
   body = new Uint8Array([1, 2, 3]),
   etag = '"etag"',
+  contentEncoding,
 }) {
   const state = { prepares: 0, gets: 0, bindings: null };
   const env = {
@@ -119,7 +120,7 @@ async function requestMedia({
           size,
           body,
           httpEtag: etag,
-          httpMetadata: { contentType },
+          httpMetadata: { contentType, contentEncoding },
         };
       },
     },
@@ -854,4 +855,62 @@ test("RH-023 CURRENT: unsafe R2 objects and conditional 304 do not wait for pend
   assert.equal(conditional.response.body, null);
   assert.equal(pending304.cancels, 1);
   assert.deepEqual([conditional.state.prepares, conditional.state.gets], [1, 1]);
+});
+
+
+test("RH-023 CURRENT: refuse encoded R2 origins before conditional response or cache put", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let puts = 0;
+  let matches = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return undefined; },
+      async put(_key, response) { puts++; await response.arrayBuffer(); },
+    } },
+  });
+  try {
+    for (const [contentEncoding, valid] of [
+      [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+      ["", false], ["gzip", false], ["br", false], ["deflate", false],
+      ["identity, identity", false], ["identity, gzip", false],
+      [0, false], [false, false], [{}, false], [["identity"], false],
+    ]) {
+      for (const condition of [null, '"etag"', '"other"', "*"]) {
+        let reads = 0;
+        let cancels = 0;
+        puts = 0;
+        matches = 0;
+        const body = new ReadableStream({
+          pull(controller) { reads++; controller.enqueue(Uint8Array.of(1, 2, 3)); controller.close(); },
+          cancel() { cancels++; return valid ? undefined : new Promise(() => {}); },
+        }, { highWaterMark: 0 });
+        const request = new Request("https://example.test/api/media/video-icons/user/icon.webp", {
+          headers: condition === null ? {} : { "If-None-Match": condition },
+        });
+        const { response, state } = await requestMedia({
+          key: "video-icons/user/icon.webp", allowed: true, size: 3, body, request, contentEncoding,
+        });
+        const status = !valid ? 404 : condition === '"etag"' || condition === "*" ? 304 : 200;
+        assert.equal(response.status, status);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(response.headers.get("content-encoding"), null);
+        assert.equal(response.headers.get("etag"), valid ? '"etag"' : null);
+        if (status === 200) {
+          assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(1, 2, 3));
+        } else {
+          await response.text();
+        }
+        assert.equal(state.prepares, 1);
+        assert.equal(state.gets, 1);
+        assert.equal(matches, 1);
+        assert.equal(puts, status === 200 ? 1 : 0);
+        assert.equal(reads, status === 200 ? 1 : 0);
+        assert.equal(cancels, status === 200 ? 0 : 1);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
 });

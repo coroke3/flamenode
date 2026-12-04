@@ -137,7 +137,7 @@ test("slot submission icon lookup SQLはACL条件を満たす行だけ返す前�
   db.close();
 });
 
-async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = 128, contentType = "image/webp" }) {
+async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = 128, contentType = "image/webp", contentEncoding }) {
   const state = { prepares: 0, gets: 0 };
   const env = {
     DB: db ? {
@@ -170,7 +170,7 @@ async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body
               size,
               body,
               httpEtag: etag,
-              httpMetadata: { contentType },
+              httpMetadata: { contentType, contentEncoding },
             };
           },
         }
@@ -604,4 +604,69 @@ test("RH-025 CURRENT: unsafe R2 icon does not wait for pending body cancellation
   assert.equal(result.response.headers.get("x-content-type-options"), "nosniff");
   assert.equal(cancels, 1);
   assert.deepEqual([result.state.prepares, result.state.gets], [1, 1]);
+});
+
+
+test("RH-025 CURRENT: public and owner-only R2 icons refuse nonidentity encoding", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let puts = 0;
+  let matches = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return undefined; },
+      async put(_key, response) { puts++; await response.arrayBuffer(); },
+    } },
+  });
+  try {
+    for (const mode of ["public_name", "anonymous"]) {
+      for (const [contentEncoding, valid] of [
+        [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+        ["", false], ["gzip", false], ["br", false], ["deflate", false],
+        ["identity, identity", false], ["identity, gzip", false],
+        [0, false], [false, false], [{}, false], [["identity"], false],
+      ]) {
+        let reads = 0;
+        let cancels = 0;
+        puts = 0;
+        matches = 0;
+        const body = new ReadableStream({
+          pull(controller) { reads++; controller.enqueue(Uint8Array.of(1, 2, 3)); controller.close(); },
+          cancel() { cancels++; return new Promise(() => {}); },
+        }, { highWaterMark: 0 });
+        const { response, state } = await requestIcon({
+          slotId: VALID_SLOT_ID,
+          body,
+          contentEncoding,
+          row: {
+            slot_status: "submitted",
+            reserved_by_user_id: "user-1",
+            slot_x_user_id: "x",
+            slot_visibility_mode: mode,
+            event_visibility_status: "public",
+            creator_icon_url: "/api/media/video-icons/x/icon.webp",
+          },
+          viewer: mode === "anonymous" ? { id: "user-1", active_x_user_id: "x" } : null,
+        });
+        assert.equal(response.status, valid ? 200 : 404);
+        assert.match(response.headers.get("cache-control"), /no-store/);
+        assert.equal(response.headers.get("content-encoding"), null);
+        assert.equal(response.headers.get("etag"), valid ? '"etag"' : null);
+        if (valid) {
+          assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(1, 2, 3));
+        } else {
+          await response.text();
+        }
+        assert.equal(state.prepares, 1);
+        assert.equal(state.gets, 1);
+        assert.equal(matches, mode === "public_name" ? 1 : 0);
+        assert.equal(puts, mode === "public_name" && valid ? 1 : 0);
+        assert.equal(reads, valid ? 1 : 0);
+        assert.equal(cancels, valid ? 0 : 1);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
 });
