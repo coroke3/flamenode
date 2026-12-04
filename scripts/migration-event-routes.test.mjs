@@ -674,6 +674,49 @@ test("U03af SlotStatusBoard shows exact statuses and supports keyboard slot prev
     const name = [...container.querySelectorAll(".ev-slots-board-slot-details dd")].find(el => el.textContent.includes("別X名"));
     assert.equal(name?.textContent, "別X名");
 
+    // A valid group can arrive in a different snapshot order than the
+    // chronologically sorted grid. Use grid order for group position, without
+    // changing the board's default selection or exposing write controls.
+    const groupDetail = {
+      ...detail,
+      slots: [detail.slots[1], detail.slots[0], ...detail.slots.slice(2)],
+    };
+    const groupLive = parseLiveSlots({ slots: [
+      { id: "s1", status: "reserved" }, { id: "s2", status: "reserved" },
+      { id: "s3", status: "available" }, { id: "s4", status: "available" },
+    ], truncated: false });
+    const groupModel = buildEventSlotsModel(groupDetail, NOW, "ready", groupLive);
+    const groupView = {
+      ...groupModel,
+      statusBoard: {
+        ...groupModel.statusBoard,
+        slots: groupModel.statusBoard.slots.map(slot =>
+          slot.id === "s1" || slot.id === "s2" ? { ...slot, groupKey: "viewer-group-1" } : slot),
+      },
+    };
+    const groupPosition = () => [...container.querySelectorAll(".ev-slots-board-slot-details dt")]
+      .find(el => el.textContent === "連続枠")?.nextElementSibling?.textContent;
+    await act(async () => root.render(h(EventSlotsView, { model: groupView })));
+    assert.equal(groupPosition(), "1 / 2", "first chronological slot, not first snapshot row");
+    await act(async () => {
+      container.querySelector('[data-slot-preview="s2"]').dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    assert.equal(groupPosition(), "2 / 2");
+    const incompleteGroup = {
+      ...groupView,
+      days: groupView.days.map(day => ({
+        ...day, blocks: day.blocks.filter(block => block.kind !== "slot" || block.id !== "s1"),
+      })),
+    };
+    await act(async () => root.render(h(EventSlotsView, { model: incompleteGroup })));
+    assert.equal(groupPosition(), undefined, "incomplete grid cannot certify group position");
+    await act(async () => root.render(h(EventSlotsView, { model: modelWithAccountOther })));
+    await act(async () => {
+      container.querySelector('[data-slot-preview="s1"]').dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+
     // CURRENT retires selection when the row disappears, even if the exact
     // same ID subsequently reappears. No stale selection across event A-B-A.
     const withoutSelected = {

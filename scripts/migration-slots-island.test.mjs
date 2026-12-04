@@ -3785,7 +3785,7 @@ test("MIG-0514: stalled mutation bodies reconcile both reads without acknowledgi
     const presentation = settlementPresentations[index];
     for (const status of [200,401,403,409,503]) {
       for (const late of ["resolve","reject"]) {
-        let release, reject, enter, calls=0, reads=0, paths=0;
+        let release, reject, enter, calls=0, reads=0, paths=0, signal;
         const entered = new Promise(resolve => { enter=resolve; });
         const body = new Promise((resolve, failure) => { release=resolve; reject=failure; });
         const payload = status===200 ? {ok:true,slotId:id==="SA-067"?"neighbor":"s",
@@ -3794,6 +3794,7 @@ test("MIG-0514: stalled mutation bodies reconcile both reads without acknowledgi
             status===503?"cost_guard_blocked":"conflict",message:"guard"};
         const pending = runSlotMutation(presentation, () => mutate(async (_url, init) => {
           calls++;
+          signal=init.signal;
           assert.equal(init.method,"POST");
           return {status,ok:status===200,type:"basic",redirected:false,
             headers:new Headers({"content-type":"application/json"}),
@@ -3807,10 +3808,81 @@ test("MIG-0514: stalled mutation bodies reconcile both reads without acknowledgi
         await Promise.resolve();
         assert.deepEqual(await pending,expected);
         assert.equal(calls,1,"no POST replay");
+        assert.equal(signal.aborted,true,"total request deadline aborts the fetch/body");
         assert.equal(reads,1);
         assert.equal(paths,0,"no navigation on unverified body");
       }
     }
+  }
+});
+
+
+
+test("MIG-0514: stalled mutation headers abort without acknowledging, navigating or replaying", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expected = {kind:"communication-error",
+    message:"通信エラーが発生しました。状態を再取得してもう一度お試しください。",refresh:true};
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const presentation = settlementPresentations[index];
+    let release, enter, calls=0, reads=0, paths=0, signal;
+    const entered = new Promise(resolve => { enter=resolve; });
+    const headers = new Promise(resolve => { release=resolve; });
+    const pending = runSlotMutation(presentation, () => mutate(async (_url, init) => {
+      calls++;
+      signal=init.signal;
+      assert.equal(init.method,"POST");
+      enter();
+      return headers;
+    }), () => { paths++; return settlementPath; });
+    await entered;
+    t.mock.timers.tick(5_000);
+    assert.deepEqual(await pending,expected,id);
+    assert.equal(signal.aborted,true,"header deadline aborts the outstanding POST");
+    release({status:200,ok:true,type:"basic",redirected:false,
+      headers:new Headers({"content-type":"application/json"}),
+      json:()=>{reads++;return Promise.resolve({ok:true,slotId:id==="SA-067"?"neighbor":"s",
+        slotCount:minimumSuccessSize(id),groupSize:minimumSuccessSize(id),pendingPublicReflection:true});}});
+    await Promise.resolve();
+    assert.deepEqual(await pending,expected,"late headers cannot resurrect the outcome");
+    assert.equal(calls,1,"no POST replay");
+    assert.equal(reads,0,"late response body is never consumed");
+    assert.equal(paths,0,"no navigation on an unverified response");
+  }
+});
+
+test("MIG-0514: one deadline covers both mutation headers and body", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expected = {kind:"communication-error",
+    message:"通信エラーが発生しました。状態を再取得してもう一度お試しください。",refresh:true};
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const presentation = settlementPresentations[index];
+    let releaseHeaders, releaseBody, enterHeaders, enterBody, calls=0, reads=0, paths=0, signal;
+    const headersEntered = new Promise(resolve => { enterHeaders=resolve; });
+    const bodyEntered = new Promise(resolve => { enterBody=resolve; });
+    const headers = new Promise(resolve => { releaseHeaders=resolve; });
+    const body = new Promise(resolve => { releaseBody=resolve; });
+    const pending = runSlotMutation(presentation, () => mutate(async (_url, init) => {
+      calls++;
+      signal=init.signal;
+      enterHeaders();
+      return headers;
+    }), () => { paths++; return settlementPath; });
+    await headersEntered;
+    t.mock.timers.tick(3_000);
+    releaseHeaders({status:200,ok:true,type:"basic",redirected:false,
+      headers:new Headers({"content-type":"application/json"}),
+      json:()=>{reads++;enterBody();return body;}});
+    await bodyEntered;
+    t.mock.timers.tick(2_000);
+    assert.deepEqual(await pending,expected,id);
+    assert.equal(signal.aborted,true,"the same five-second deadline spans headers and body");
+    releaseBody({ok:true,slotId:id==="SA-067"?"neighbor":"s",
+      slotCount:minimumSuccessSize(id),groupSize:minimumSuccessSize(id),pendingPublicReflection:true});
+    await Promise.resolve();
+    assert.deepEqual(await pending,expected,"late body cannot resurrect a timed-out mutation");
+    assert.equal(calls,1,"no POST replay");
+    assert.equal(reads,1);
+    assert.equal(paths,0,"no navigation on an unverified outcome");
   }
 });
 
@@ -3819,15 +3891,16 @@ test("MIG-0514: timely mutation receipts preserve canonical success, guards and 
   for (const [index,[id,mutate]] of slotMutationCalls.entries()) {
     const presentation=settlementPresentations[index];
     for (const status of [200,401,403,409,503]) {
-      let release,enter,calls=0,paths=0;
+      let release,enter,calls=0,paths=0,signal;
       const entered=new Promise(resolve=>{enter=resolve;});
       const body=new Promise(resolve=>{release=resolve;});
       const payload=status===200?{ok:true,slotId:id==="SA-067"?"neighbor":"s",
         slotCount:minimumSuccessSize(id),groupSize:minimumSuccessSize(id),pendingPublicReflection:true}
         :{ok:false,reason:status===401?"unauthenticated":status===403?"tos_required":
           status===503?"cost_guard_blocked":"conflict",message:"guard"};
-      const pending=runSlotMutation(presentation,()=>mutate(async()=>{
+      const pending=runSlotMutation(presentation,()=>mutate(async(_url,init)=>{
         calls++;
+        signal=init.signal;
         return {status,ok:status===200,type:"basic",redirected:false,
           headers:new Headers({"content-type":"application/json"}),
           json:()=>{enter();return body;}};
@@ -3841,6 +3914,7 @@ test("MIG-0514: timely mutation receipts preserve canonical success, guards and 
           path:(status===401?"/entry":"/onboarding")+"?next="+encodeURIComponent(settlementPath),refresh:false}
         :{...describeSlotMutationResult(presentation,payload),refresh:status===409};
       assert.deepEqual(result,expected);
+      assert.equal(signal.aborted,false,"timely receipt does not abort");
       assert.equal(paths,status===200?0:1);
       t.mock.timers.tick(1);
       assert.equal(calls,1);

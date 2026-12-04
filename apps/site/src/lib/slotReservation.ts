@@ -99,20 +99,15 @@ type SlotReceiptTarget = {
 // A final status alone is not a typed reservation acknowledgement. Bound
 // receipt decoding after headers; expiry is an unknown mutation outcome,
 // not a rollback, guard redirect or permission to replay the POST.
-const SLOT_MUTATION_RECEIPT_TIMEOUT_MS = 5_000;
-async function readMutationReceipt(response: Response): Promise<unknown> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      Promise.resolve().then(() => response.json()),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new TypeError("Slot reservation receipt timed out")),
-          SLOT_MUTATION_RECEIPT_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
+const SLOT_MUTATION_TIMEOUT_MS = 5_000;
+async function readMutationReceipt(response: Response, deadline: Promise<never>, signal: AbortSignal): Promise<unknown> {
+  return Promise.race([
+    Promise.resolve().then(() => {
+      if (signal.aborted) throw new TypeError("Slot reservation request timed out");
+      return response.json();
+    }),
+    deadline,
+  ]);
 }
 
 async function post(
@@ -121,69 +116,83 @@ async function post(
   fetcher: typeof fetch,
   target: SlotReceiptTarget,
 ): Promise<SlotReservationResponse> {
-  const response = await fetcher(path, {
-    method: "POST",
-    // A mutation endpoint must not redirect/replay its POST to another URL.
-    redirect: "error",
-    credentials: "same-origin",
-    cache: "no-store",
-    headers: {
-      Accept: "application/json",
-      ...(body ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  // A custom fetch adapter can ignore redirect:error. Never treat a
-  // redirected receipt (even a typed denial) as a response from this action.
-  if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
-      response.type === "error" ||
-      (response.status >= 300 && response.status < 400)) {
-    throw new TypeError("Invalid slot reservation response: redirected");
-  }
-  // A non-final 2xx (including Accepted and Partial Content) cannot
-  // certify either a committed mutation or an explicit domain denial.
-  // Retain the existing typed HTTP error/guard path for actual 4xx/5xx.
-  if (!Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
-      (response.status > 200 && response.status < 300) ||
-      response.ok !== (response.status === 200)) {
-    throw new TypeError("Invalid slot reservation response: unconfirmed HTTP status");
-  }
-  // Only a complete JSON HTTP 200 can acknowledge a committed reservation.
-  // Preserve existing typed error/guard handling for actual 4xx/5xx.
-  if (response.status === 200) {
-    const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-    if (mime !== "application/json" || response.headers.get("content-range") !== null) {
-      throw new TypeError("Invalid slot reservation response: incomplete JSON receipt");
+  // One deadline covers response headers and JSON; timeout is an unknown outcome, never a reason to replay.
+  const controller = new AbortController();
+  let rejectDeadline!: (reason: unknown) => void;
+  const deadline = new Promise<never>((_, reject) => { rejectDeadline = reject; });
+  const timer = setTimeout(() => {
+    controller.abort();
+    rejectDeadline(new TypeError("Slot reservation request timed out"));
+  }, SLOT_MUTATION_TIMEOUT_MS);
+  try {
+    const response = await Promise.race([Promise.resolve().then(() => fetcher(path, {
+      method: "POST",
+      // A mutation endpoint must not redirect/replay its POST to another URL.
+      redirect: "error",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: controller.signal,
+    })), deadline]);
+    // A custom fetch adapter can ignore redirect:error. Never treat a
+    // redirected receipt (even a typed denial) as a response from this action.
+    if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
+        response.type === "error" ||
+        (response.status >= 300 && response.status < 400)) {
+      throw new TypeError("Invalid slot reservation response: redirected");
     }
-  }
-  const result = parseResult(await readMutationReceipt(response));
-  // The staged MIG-0657 Hono producer returns 200 only for a successful
-  // mutation; every typed denial uses a non-200 status. A contradictory
-  // envelope in either direction cannot settle the mutation or redirect.
-  // Preserve legitimate 4xx/5xx guard and conflict receipts, including 409.
-  if (response.ok !== result.ok) {
-    throw new TypeError("Invalid slot reservation response: contradictory HTTP result");
-  }
-  // SA-065/066 return the anchor; SA-068 returns the gap; SA-067 returns
-  // the newly added neighbor (not the submitted edge). The port does not
-  // know that neighbor's identity yet, so only exclude the edge itself.
-  // Keep missing optional fields provisional until U04's schema adoption.
-  if (result.ok && result.slotId !== undefined &&
-      (target.operation === "extend" ? result.slotId === target.slotId : result.slotId !== target.slotId)) {
-    throw new TypeError("Invalid slot reservation response: slot identity mismatch");
-  }
-  // Successful extension adds one slot to an existing reservation;
-  // merge combines both nonempty neighbor groups and the gap.
-  // Enforce the lower bound on each present count without requiring
-  // provisional omitted fields before U04 canonical schema adoption.
-  if (result.ok) {
-    const minimum = target.operation === "extend" ? 2 : target.operation === "merge" ? 3 : 1;
-    if ((result.slotCount !== undefined && result.slotCount < minimum) ||
-        (result.groupSize !== undefined && result.groupSize < minimum)) {
-      throw new TypeError("Invalid slot reservation response: impossible operation group size");
+    // A non-final 2xx (including Accepted and Partial Content) cannot
+    // certify either a committed mutation or an explicit domain denial.
+    // Retain the existing typed HTTP error/guard path for actual 4xx/5xx.
+    if (!Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+        (response.status > 200 && response.status < 300) ||
+        response.ok !== (response.status === 200)) {
+      throw new TypeError("Invalid slot reservation response: unconfirmed HTTP status");
     }
+    // Only a complete JSON HTTP 200 can acknowledge a committed reservation.
+    // Preserve existing typed error/guard handling for actual 4xx/5xx.
+    if (response.status === 200) {
+      const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (mime !== "application/json" || response.headers.get("content-range") !== null) {
+        throw new TypeError("Invalid slot reservation response: incomplete JSON receipt");
+      }
+    }
+    const result = parseResult(await readMutationReceipt(response, deadline, controller.signal));
+    // The staged MIG-0657 Hono producer returns 200 only for a successful
+    // mutation; every typed denial uses a non-200 status. A contradictory
+    // envelope in either direction cannot settle the mutation or redirect.
+    // Preserve legitimate 4xx/5xx guard and conflict receipts, including 409.
+    if (response.ok !== result.ok) {
+      throw new TypeError("Invalid slot reservation response: contradictory HTTP result");
+    }
+    // SA-065/066 return the anchor; SA-068 returns the gap; SA-067 returns
+    // the newly added neighbor (not the submitted edge). The port does not
+    // know that neighbor's identity yet, so only exclude the edge itself.
+    // Keep missing optional fields provisional until U04's schema adoption.
+    if (result.ok && result.slotId !== undefined &&
+        (target.operation === "extend" ? result.slotId === target.slotId : result.slotId !== target.slotId)) {
+      throw new TypeError("Invalid slot reservation response: slot identity mismatch");
+    }
+    // Successful extension adds one slot to an existing reservation;
+    // merge combines both nonempty neighbor groups and the gap.
+    // Enforce the lower bound on each present count without requiring
+    // provisional omitted fields before U04 canonical schema adoption.
+    if (result.ok) {
+      const minimum = target.operation === "extend" ? 2 : target.operation === "merge" ? 3 : 1;
+      if ((result.slotCount !== undefined && result.slotCount < minimum) ||
+          (result.groupSize !== undefined && result.groupSize < minimum)) {
+        throw new TypeError("Invalid slot reservation response: impossible operation group size");
+      }
+    }
+    return { status: response.status, result };
+
+  } finally {
+    clearTimeout(timer);
   }
-  return { status: response.status, result };
 }
 
 /** Encode a single exact resource segment; empty and dot segments would

@@ -151,16 +151,28 @@ function SlotStatusBoard({
   stats,
   selected,
   manuallySelected,
+  days,
 }: {
   board: SlotStatusBoardModel;
   stats: EventSlotsViewModel["stats"];
   selected: SlotStatusBoardSlot | null;
   manuallySelected: boolean;
+  days: readonly SlotsDay[];
 }): React.ReactElement {
   const groupSlots = selected?.groupKey
     ? board.slots.filter((slot) => slot.groupKey === selected.groupKey)
     : [];
-  const groupIndex = selected ? groupSlots.findIndex((slot) => slot.id === selected.id) : -1;
+  // CURRENT calculates group position in chronological order. The grid already
+  // uses the shared chronological slot-part sorter, whereas board.slots keeps
+  // the incoming snapshot order for the default preview. Do not reorder that
+  // preview or guess a position for an incomplete/inconsistent group model.
+  const groupIds = new Set(groupSlots.map((slot) => slot.id));
+  const orderedGroupIds = days.flatMap((day) => day.blocks
+    .flatMap((block) => block.kind === "slot" && groupIds.has(block.id) ? [block.id] : []));
+  const groupOrderComplete = groupIds.size === groupSlots.length &&
+    orderedGroupIds.length === groupSlots.length &&
+    new Set(orderedGroupIds).size === groupSlots.length;
+  const groupIndex = selected && groupOrderComplete ? orderedGroupIds.indexOf(selected.id) : -1;
   // Match CURRENT SlotStatusBoard: show identity when a display name is present
   // or the slot is owned by this viewer; an X ID alone does not reveal the row.
   const selectedOwner = selected?.displayName?.trim() || null;
@@ -338,7 +350,7 @@ export function EventSlotsView({ model, className }: EventSlotsViewProps): React
             </div>
           </div>
           {statusBoard && statusBoard.slots.length > 0 ? (
-            <SlotStatusBoard board={statusBoard} stats={stats} selected={selected} manuallySelected={selectedByUser !== null} />
+            <SlotStatusBoard board={statusBoard} stats={stats} selected={selected} manuallySelected={selectedByUser !== null} days={model.days} />
           ) : null}
         </div>
       </main>
