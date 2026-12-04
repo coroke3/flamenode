@@ -66,6 +66,10 @@ async function read<T>(
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "banned" };
     if (response.status !== 200 && response.status !== 404) return UNAVAILABLE;
+    // Complete private edit/options data (or the exact 404 receipt) is
+    // required. A range-marked representation is not authoritative even
+    // if its status is 200/404 and its decoded JSON matches the schema.
+    if (response.headers.get("content-range") !== null) return UNAVAILABLE;
     const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (mime !== "application/json") return UNAVAILABLE;
 
@@ -152,6 +156,35 @@ function validEditQuestionOption(option: EditOption): boolean {
   return true;
 }
 
+// The Hono edit form-options producer uses stageSettingsJsonByEvent and
+// refuses the 101st row per event. Null alone represents no stage rows.
+// Keep the wire check local until the MIG-0716 and MIG-0717 owner lanes
+// reconcile; CURRENT's permissive legacy parser is not a receipt validator.
+function validEditStageSettings(raw: unknown): boolean {
+  if (raw === null) return true;
+  if (typeof raw !== "string") return false;
+  try {
+    const settings: unknown = JSON.parse(raw);
+    if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
+        !("stage_permissions" in settings) || !Array.isArray(settings.stage_permissions) ||
+        settings.stage_permissions.length < 1 || settings.stage_permissions.length > 100) return false;
+    const ids = new Set<string>();
+    for (const row of settings.stage_permissions) {
+      if (!row || typeof row !== "object" || Array.isArray(row) ||
+          typeof row.id !== "string" ||
+          (row.id !== "stage_permission" && !row.id.startsWith("stage_permission_")) ||
+          ids.has(row.id) ||
+          typeof row.enabled !== "boolean" || typeof row.required !== "boolean" ||
+          typeof row.label !== "string" || typeof row.description !== "string" ||
+          typeof row.placeholder !== "string") return false;
+      ids.add(row.id);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // The edit read allows up to 100 stored links plus a missing primary ID;
 // the options producer refuses overflow beyond 100 existing attachments.
 // Missing legacy title rows remain valid linked IDs, not invented options.
@@ -173,7 +206,8 @@ function validAttachmentOptions(
   const seen = new Set<string>();
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i]!;
-    if (!event.id || seen.has(event.id) || !validEditQuestionOption(event)) return false;
+    if (!event.id || seen.has(event.id) || !validEditQuestionOption(event) ||
+        !validEditStageSettings(event.video_form_settings_json)) return false;
     seen.add(event.id);
     // The readScope deliberately excludes mutable event titles. Compare the
     // observed title receipts rather than accepting a mixed edit snapshot.

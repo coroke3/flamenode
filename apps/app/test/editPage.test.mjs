@@ -159,6 +159,43 @@ test("MIG-0717 U01b: returned redirected or unreadable receipts cannot yield edi
   }
 });
 
+test("MIG-0717 U01b: range-marked edit and options receipts fail closed before JSON", async () => {
+  const signal = new AbortController().signal;
+  for (const [method, args, payload] of [
+    ["getPage", ["video-1", "normal", signal], editPage()],
+    ["getFormOptions", ["video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS], options()],
+  ]) {
+    for (const [status, expected] of [[200, "unavailable"], [404, "unavailable"],
+      [206, "unavailable"], [401, "anonymous"], [403, "banned"]]) {
+      for (const range of ["", "bytes 0-20/100", "bytes */100"]) {
+        let bodyReads = 0, calls = 0;
+        const api = createVideoEditApi(async () => {
+          calls++;
+          return { status, redirected: false, type: "basic",
+            headers: new Headers({ "content-type": "application/json", "content-range": range }),
+            json: async () => { bodyReads++; return status === 404 ? { error: "not_found" } : payload; } };
+        });
+        assert.deepEqual(await api[method](...args), { status: expected });
+        assert.equal(calls, 1);
+        assert.equal(bodyReads, 0);
+      }
+    }
+  }
+  const offsets = [];
+  let lateBodyReads = 0;
+  const api = createVideoEditApi(async path => {
+    const offset = offsetOf(path);
+    offsets.push(offset);
+    if (offset === 0) return json(options({ truncated: true, nextOffset: 1 }));
+    return { status: 200, redirected: false, type: "basic",
+      headers: new Headers({ "content-type": "application/json", "content-range": "bytes 0-20/100" }),
+      json: async () => { lateBodyReads++; return options(); } };
+  });
+  assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
+  assert.deepEqual(offsets, [0, 1]);
+  assert.equal(lateBodyReads, 0);
+});
+
 test("canonical edit statuses, MIME and schemas govern both read results", async () => {
   const signal = new AbortController().signal;
   for (const [reply, expected] of [
@@ -1657,6 +1694,53 @@ test("MIG-0717 U01b/U02c: complete stage answer receipts survive traversal and f
     const input = buildEditFormInput({ kind: "editable", page, options: complete }, "https://public.example.invalid");
     assert.equal(input !== null, accepted);
     if (accepted) assert.equal(input.initial.custom_question_answers_json, raw ?? undefined);
+  }
+});
+
+
+test("MIG-0717 U01b/U02c: complete stage question settings on attached, accepting and joined edit options", async () => {
+  const row = { id: "stage_permission", enabled: true, required: true, label: "権利確認", description: "", placeholder: "" };
+  const pack = rows => JSON.stringify({ stage_permissions: rows });
+  const valid = [null, pack([row]), pack([{ ...row, id: "stage_permission_legacy/a", enabled: false, label: "" }]),
+    pack(Array.from({ length: 100 }, (_, i) => ({ ...row, id: "stage_permission_" + i }))),
+    JSON.stringify({ stage_permissions: [row], extra: "future" })];
+  const invalid = ["", "{", "null", "[]", "{}", '{"stage_permission":{"enabled":true}}',
+    pack(null), pack([]), pack([null]), pack([[]]), pack([row, row]),
+    pack([{ ...row, id: "ordinary" }]), pack([{ ...row, enabled: "true" }]),
+    pack([{ ...row, label: null }]),
+    pack(Array.from({ length: 101 }, (_, i) => ({ ...row, id: "stage_permission_" + i }))),
+    ...Object.keys(row).map(key => { const copy = { ...row }; delete copy[key]; return pack([copy]); })];
+  const attached = { eventIds: ["attached"], events: [{ id: "attached", title: "イベント attached" }] };
+  const withSettings = (id, raw) => ({ ...eventOption(id), video_form_settings_json: raw });
+  const page = editPage(attached);
+  for (const [raw, accepted] of [...valid.map(raw => [raw, true]), ...invalid.map(raw => [raw, false])]) {
+    for (const placement of ["attached", "first", "later"]) {
+      const first = options({ eventOptions: [
+        withSettings("attached", placement === "attached" ? raw : pack([row])),
+        withSettings("first", placement === "first" ? raw : pack([row])),
+      ], truncated: true, nextOffset: 1 });
+      const last = options({ eventOptions: [withSettings("last", placement === "later" ? raw : pack([row]))] });
+      const calls = [];
+      const api = createVideoEditApi(async (path, init) => {
+        calls.push(offsetOf(path));
+        assert.equal(init.method, "GET");
+        return json(calls.length === 1 ? first : last);
+      });
+      const result = await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, attached);
+      assert.equal(result.status, accepted ? "ok" : "unavailable");
+      assert.deepEqual(calls, accepted || placement === "later" ? [0, 1] : [0]);
+      const joinedOptions = options({ eventOptions: [...first.eventOptions, ...last.eventOptions] });
+      assert.equal(validJoinedEditOptions(attached, joinedOptions.eventOptions), accepted);
+      assert.equal(buildEditFormInput({ kind: "editable", page, options: joinedOptions },
+        "https://public.example.invalid") !== null, accepted);
+      const joined = await readEditSnapshot({
+        api: { getPage: async () => ({ status: "ok", data: page }),
+          getFormOptions: async () => ({ status: "ok", data: joinedOptions }) },
+        videoId: "video-1", mode: "normal", signal: new AbortController().signal,
+      });
+      assert.equal(joined.status, accepted ? "ok" : "unavailable");
+      if (accepted) assert.deepEqual(result.data.eventOptions, joinedOptions.eventOptions);
+    }
   }
 });
 
