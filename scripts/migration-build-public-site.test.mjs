@@ -385,8 +385,8 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     const report = await buildPublicSite(["--sqlite", "fixture.sqlite"], {
       env: { ...process.env },
       produce: async () => ({
-        snapshots: [],
-        manifest: { schemaVersion: 1, generation: "fixture-generation", allowedKeys: [], blockedKeys: [] },
+        snapshots: [{ key: "snapshot/fixture-one" }, { key: "snapshot/fixture-two" }],
+        manifest: { schemaVersion: 1, generation: "fixture-generation", allowedKeys: ["snapshot/fixture-one", "snapshot/fixture-two"], blockedKeys: [] },
         publicEventIds: ["event-1"],
         rules: null,
         report: {
@@ -439,7 +439,7 @@ test("MIG-0509: contradictory D1 row metrics stop before build or optional publi
   const base={scope:"mirror:videos",statements:1,responseBytes:10,maxResponseBytes:10,rowsRead:7,rowsWritten:0};
   const result=row=>({
     snapshots:[],manifest:{schemaVersion:1,generation:"fixture",allowedKeys:[],blockedKeys:[]},
-    publicEventIds:[],rules:null,report:{generation:"fixture",trending:"produced",d1ReadReceipts:[row]},
+    publicEventIds:[],rules:null,report:{generation:"fixture",keys:0,trending:"produced",d1ReadReceipts:[row]},
   });
   let runs=0,budgets=0,gets=0,puts=0;
   const bucket={async get(){gets++;return null;},async put(){puts++;}};
