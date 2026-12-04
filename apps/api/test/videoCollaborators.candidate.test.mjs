@@ -134,6 +134,57 @@ test("SA-084 rejects mismatching video ID before authorization DB query", async 
   assert.deepEqual(f.stats(), { guarded: 1, wakeCalls: 0, prematureReads: 0 });
 });
 
+test("SA-082/083/084 HTTP video resource identity never changes under legacy input normalization", async () => {
+  const f = fixture();
+  const invalidIds = [" v1", "v1 ", " v1 ", "v1\t", "\u00a0v1", " ", "v".repeat(65)];
+  for (const video_id of invalidIds) {
+    const base = "/" + encodeURIComponent(video_id) + "/collaborators";
+    for (const [method, path, body] of [
+      ["PUT", base + "/alice", { video_id, display_name: "Alice" }],
+      ["DELETE", base + "/alice", { video_id }],
+      ["DELETE", base + "/alice", undefined],
+      ["POST", base + "/batch", { ...canonicalBatch, video_id }],
+    ]) {
+      const res = await f.request(method, path, body);
+      assert.equal(res.status, 400, method + " " + JSON.stringify(video_id));
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal((await res.json()).ok, false);
+    }
+  }
+  assert.deepEqual(f.stats(), { guarded: invalidIds.length * 4, wakeCalls: 0, prematureReads: 0 });
+  // Valid opaque video IDs are not coerced to X handle grammar. A missing
+  // authenticated context is a separate failure after resource admission.
+  const valid = fixture({ guardState: false });
+  for (const video_id of ["v1", "V_1", "日本語-作品", "v".repeat(64), "a b", "a?b#c"]) {
+    const base = "/" + encodeURIComponent(video_id) + "/collaborators";
+    for (const [method, path, body] of [
+      ["PUT", base + "/%40Alice", { video_id, x_user_id: "alice", display_name: "Alice" }],
+      ["DELETE", base + "/%40Alice", { video_id, x_user_id: "@ALICE" }],
+      ["POST", base + "/batch", { ...canonicalBatch, video_id }],
+    ]) {
+      const res = await valid.request(method, path, body);
+      assert.equal(res.status, 503, method + " " + JSON.stringify(video_id));
+      assert.equal((await res.json()).ok, false);
+    }
+  }
+  assert.deepEqual(valid.stats(), { guarded: 18, wakeCalls: 0, prematureReads: 0 });
+});
+
+test("SA-082 URL subject cannot be supplied by user_id when its X handle is empty", async () => {
+  const f = fixture();
+  for (const x of [" ", "@", "@@", " @ "]) {
+    for (const user_id of [undefined, "u_other"]) {
+      const res = await f.request("PUT", route + "/" + encodeURIComponent(x), {
+        video_id: videoId, user_id, display_name: "Alice",
+      });
+      assert.equal(res.status, 400);
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.equal((await res.json()).ok, false);
+    }
+  }
+  assert.deepEqual(f.stats(), { guarded: 8, wakeCalls: 0, prematureReads: 0 });
+});
+
 test("all endpoints limit body bytes even without Content-Length honesty", async () => {
   const f = fixture();
   const huge = JSON.stringify({ video_id: videoId, extra: "x".repeat(66000) });
@@ -456,6 +507,35 @@ test("SA-082/083 actual SQLite grant, revoke, repeat: strict audit + durable que
   } finally {
     s.sqlite.close();
   }
+});
+
+test("SA-083 padded URL cannot revoke a different exact video resource", async () => {
+  const s = integration();
+  try {
+    const exact = "/api/videos/v_pub/collaborators/x_other";
+    const first = await s.send("PUT", exact, {
+      display_name: "Other", edit_privilege_mode: "admin", can_edit: true, notify: false,
+    });
+    assert.equal(first.status, 200, await first.clone().text());
+    const before = s.sqlite.prepare("SELECT * FROM video_members WHERE video_id=? AND x_user_id=?").all("v_pub", "x_other");
+    assert.equal(before.length, 1);
+    const audits = s.count("audit_logs");
+    const batches = s.d1.stats.batches;
+    const queue = s.count("static_rebuild_queue");
+    for (const id of [" v_pub", "v_pub ", " v_pub "]) {
+      const res = await s.send("DELETE", "/api/videos/" + encodeURIComponent(id) +
+        "/collaborators/x_other?edit_privilege_mode=admin");
+      assert.equal(res.status, 400, await res.clone().text());
+      assert.deepEqual(s.sqlite.prepare("SELECT * FROM video_members WHERE video_id=? AND x_user_id=?").all("v_pub", "x_other"), before);
+      assert.equal(s.count("audit_logs"), audits);
+      assert.equal(s.d1.stats.batches, batches);
+      assert.equal(s.count("static_rebuild_queue"), queue);
+    }
+    const revoke = await s.send("DELETE", exact + "?edit_privilege_mode=admin");
+    assert.equal(revoke.status, 200, await revoke.clone().text());
+    assert.equal((await revoke.json()).videoId, "v_pub");
+    assert.equal(s.d1.stats.batches, batches + 1);
+  } finally { s.sqlite.close(); }
 });
 
 test("SA-082/083/084 deny an unauthorized user before mutation/audit/queue", async () => {

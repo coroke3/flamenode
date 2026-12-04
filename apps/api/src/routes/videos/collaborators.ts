@@ -21,6 +21,7 @@ import {
   type CollaboratorPermissionIntent,
 } from "@flamenode/domain/video";
 import { normalizeXId } from "@flamenode/domain/xid";
+import { isValidAdminVideoMemberPathId } from "@flamenode/domain/video/adminMemberHttpInput";
 import { validateNotificationPayload } from "@flamenode/domain/notifications/payload";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { generateId } from "@flamenode/server-core/id";
@@ -329,6 +330,10 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
     const body = await parseBody(c);
     if (!body.ok) return body.response;
     const videoId = c.req.param("videoId");
+    // HTTP resource identity must not change under legacy FormData trimming.
+    if (!isValidAdminVideoMemberPathId(videoId)) {
+      return failure(c, 400, "対象作品が指定されていません。");
+    }
     const pathXUserId = c.req.param("xUserId");
     if (!videoIdMatches(body.value, videoId)) return failure(c, 400, "video_id が一致しません。");
     if (
@@ -344,6 +349,9 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
       x_user_id: pathXUserId,
     });
     if (!parsed.success) return failure(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
+    // Unlike the CURRENT FormData action, PUT has a required X identity
+    // in the URL. Do not let an empty normalized path fall back to user_id.
+    if (!parsed.data.x_user_id) return failure(c, 400, "共同編集者の X ID が必要です。");
 
     const actor = c.get("user");
     const db = c.get("db");
@@ -382,6 +390,10 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
       bodyValue = body.value;
     }
     const videoId = c.req.param("videoId");
+    // HTTP resource identity must not change under legacy FormData trimming.
+    if (!isValidAdminVideoMemberPathId(videoId)) {
+      return failure(c, 400, "対象作品が指定されていません。");
+    }
     const pathXUserId = c.req.param("xUserId");
     if (!videoIdMatches(bodyValue, videoId)) return failure(c, 400, "video_id が一致しません。");
     if (
@@ -424,6 +436,10 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
     const body = await parseBody(c);
     if (!body.ok) return body.response;
     const videoId = c.req.param("videoId");
+    // HTTP resource identity must not change under legacy FormData trimming.
+    if (!isValidAdminVideoMemberPathId(videoId)) {
+      return failure(c, 400, "対象作品が指定されていません。");
+    }
     if (!videoIdMatches(body.value, videoId)) return failure(c, 400, "video_id が一致しません。");
     const parsed = permissionBatchSchema.safeParse({ ...body.value, video_id: videoId });
     if (!parsed.success) return failure(c, 400, parsed.error.issues[0]?.message ?? "入力エラー");
