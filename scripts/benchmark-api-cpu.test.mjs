@@ -17,7 +17,7 @@ import {
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
-  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, requireBenchmarkOkReceipt, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
+  BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, requireBenchmarkOkReceipt, snapshotReplayResult, snapshotReplayScript, summarize, workerSource, wranglerProfilerSource, replayProfilerSource,
 } from "./benchmark-api-cpu.mjs";
 
 const nativeBenchmarkFetch = globalThis.fetch;
@@ -7608,6 +7608,19 @@ test("MIG-0639: declared measurements require actual HTTP status and explicit ex
   delete arithmetic[1].samples[0].unexpected;
   assert.equal(applyBudgetVerdicts(arithmetic, { resolutionMs: 0.1 }).quietBaseline, true);
   assert.equal(arithmetic[1].agg.verdict, "PASS");
+});
+
+test("MIG-0639: replay profiler source transformation fails closed on drift", () => {
+  const source = wranglerProfilerSource(100);
+  const replay = replayProfilerSource(source);
+  assert.match(source, /--d1 sim/);
+  assert.match(replay, /--d1 replay/);
+  assert.doesNotMatch(replay, /--d1 sim/);
+  assert.throws(() => replayProfilerSource("V8 sampling profiler; local D1/R2 simulator CPU included"),
+    /cannot be transformed to replay receipt/);
+  assert.throws(() => replayProfilerSource(source + " local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)"),
+    /cannot be transformed to replay receipt/);
+  assert.throws(() => replayProfilerSource(null), /must be a string/);
 });
 
 test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 receipts", () => {

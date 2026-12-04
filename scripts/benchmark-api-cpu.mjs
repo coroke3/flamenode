@@ -1010,12 +1010,20 @@ function verifyColdCampaignGenerationOrder(exported, coldSamples, plan, samples,
   }
 }
 
-function wranglerProfilerSource(samplingUs) {
+export function wranglerProfilerSource(samplingUs) {
   return `V8 sampling profiler (${samplingUs}us interval, busy CPU from non-idle samples; uncertainty from all sample intervals) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`;
 }
 
-function replayProfilerSource(source) {
-  return source.replace("local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)", "D1/R2 stubbed with normalized results recorded from in-process node:sqlite (--d1 replay); request profiling includes app code, retained native UUID/Date.now calls, input-hook/transcript and replay identity/row/count bookkeeping; Node recording and warm registration excluded; cold JSON parsing/validation runs at module initialization and may precede profiling; local D1/R2 simulator and real D1 round-trip excluded");
+export function replayProfilerSource(source) {
+  if (typeof source !== "string") {
+    throw new TypeError("benchmark profiler source must be a string");
+  }
+  const marker = "local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)";
+  const markerIndex = source.indexOf(marker);
+  if (markerIndex < 0 || markerIndex !== source.lastIndexOf(marker)) {
+    throw new Error("benchmark profiler source cannot be transformed to replay receipt");
+  }
+  return source.replace(marker, "D1/R2 stubbed with normalized results recorded from in-process node:sqlite (--d1 replay); request profiling includes app code, retained native UUID/Date.now calls, input-hook/transcript and replay identity/row/count bookkeeping; Node recording and warm registration excluded; cold JSON parsing/validation runs at module initialization and may precede profiling; local D1/R2 simulator and real D1 round-trip excluded");
 }
 
 /**
