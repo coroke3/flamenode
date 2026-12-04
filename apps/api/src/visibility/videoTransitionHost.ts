@@ -267,7 +267,9 @@ function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
               if (typeof etag !== "string" || etag.trim().length === 0) {
                 throw new Error("public_visibility_manifest_put_failed");
               }
-              return receipt;
+              // Match MIG-0662: return only the captured acknowledgement,
+              // not the provider object, across the async adapter boundary.
+              return { etag };
             },
           },
           manifest,

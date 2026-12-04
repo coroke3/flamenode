@@ -809,3 +809,40 @@ test("MIG-0603 / MIG-0662 U04 CAS stream-capable objects without size cannot byp
     }
   }
 });
+
+test("MIG-0603 / MIG-0662 U04: successful PUT acknowledgement is captured once", async () => {
+  const manifest = { schema_version: 1, revision: 1, generated_at: 1, entities: [] };
+  for (const mode of ["omit", "undefined", "null", "match"]) {
+    const options = mode === "omit" ? undefined : {
+      ifMatchEtag: mode === "match" ? "etag-before" : mode === "null" ? null : undefined,
+    };
+    for (const inherited of [false, true]) {
+      let puts = 0, gets = 0, etagReads = 0, receiptReads = 0;
+      const fields = {
+        get etag() { etagReads++; return "etag-next"; },
+        get then() { receiptReads++; return undefined; },
+      };
+      const receipt = inherited ? Object.create(fields) : fields;
+      const bucket = {
+        async get() { gets++; return null; },
+        async put(key, body, opts) {
+          puts++;
+          assert.equal(this, bucket);
+          assert.equal(key, "visibility/blocked-entities.v1.json");
+          assert.deepEqual(JSON.parse(body), manifest);
+          assert.equal(opts.httpMetadata.cacheControl, "no-store");
+          if (mode === "omit") assert.equal(opts.onlyIf, undefined);
+          else if (mode === "match") assert.deepEqual(opts.onlyIf, { etagMatches: "etag-before" });
+          else assert.equal(opts.onlyIf.get("If-None-Match"), "*");
+          return receipt;
+        },
+      };
+      const host = createVideoVisibilityTransitionHost({
+        env: { BUCKET: bucket, PUBLIC_VISIBILITY_GUARD_MODE: "enforce" },
+      });
+      await host.manifest.write(manifest, options);
+      assert.deepEqual({ puts, gets, etagReads, receiptReads },
+        { puts: 1, gets: 0, etagReads: 1, receiptReads: 1 });
+    }
+  }
+});
