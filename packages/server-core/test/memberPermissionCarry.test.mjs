@@ -115,6 +115,34 @@ test("MIG-0650 U03d-2e: deterministic parity with original priority for every se
   }
 });
 
+test("MIG-0650 U03d-2e: cache raw identity normalization while preserving ordered carry receipts", () => {
+  const ids = new Set(["alice","bob"]);
+  const identities = ["alice","legacy_alias","bob","outside",null,""];
+  for (const count of [0,1,6,60,200]) {
+    const rows = Object.freeze(Array.from({length:count},(_,i) =>
+      Object.freeze(row(["z","a","日","😀","e\u0301","é"][i%6] + "-" + Math.floor(i/6),{
+        x_user_id:identities[i%identities.length], can_edit:i%3?1:0,
+        is_public_member:i%4?0:1, edit_granted_by_auth_user_id:"grant-" + i,
+      }))));
+    for (const order of [rows,Object.freeze([...rows].reverse())]) {
+      const calls = new Map();
+      const canonicalize = raw => {
+        calls.set(raw,(calls.get(raw)??0)+1);
+        return canonicalIdentity(raw);
+      };
+      const expected = currentSelection(order,ids,canonicalIdentity);
+      const actual = selectVideoMemberPermissionCarry(order,ids,canonicalize);
+      assert.deepEqual(actual.hiddenCarryRows.map(x=>x.id),expected.hiddenIds);
+      assert.deepEqual([...actual.permissionCarryByXId].map(([key,x])=>[key,x.id]),expected.preferredIds);
+      assert.ok(actual.hiddenCarryRows.every(x=>order.includes(x)));
+      assert.ok([...actual.permissionCarryByXId.values()].every(x=>order.includes(x)));
+      assert.equal(calls.size,new Set(order.map(x=>x.x_user_id)).size);
+      assert.ok([...calls.values()].every(n=>n===1));
+    }
+  }
+});
+
+
 test("MIG-0650 U03d-2e: shared core is the single source and Next caller controls canonicalization", async () => {
   const source = await readFile(new URL("../src/video/replaceVideoMembers.ts", import.meta.url), "utf8");
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));

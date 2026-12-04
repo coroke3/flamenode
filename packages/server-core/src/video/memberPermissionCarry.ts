@@ -18,11 +18,23 @@ export function selectVideoMemberPermissionCarry(
   hiddenCarryRows: MemberRow[];
   permissionCarryByXId: Map<string, MemberRow>;
 } {
+  // The caller supplies a pure canonical identity resolver over a completed
+  // alias snapshot. Reuse each raw identity's result across hidden cleanup
+  // and sorted carry selection, including the empty result. Do not change
+  // row order, the comparator, or the scope of either output.
+  const canonicalByRaw = new Map<string | null | undefined, string>();
+  const resolve = (raw: string | null | undefined): string => {
+    const previous = canonicalByRaw.get(raw);
+    if (previous !== undefined) return previous;
+    const identity = canonicalIdentity(raw);
+    canonicalByRaw.set(raw, identity);
+    return identity;
+  };
   const hiddenCarryRows = carryRows.filter(
     (row) =>
       row.is_public_member === 0 &&
-      Boolean(canonicalIdentity(row.x_user_id)) &&
-      xIdSet.has(canonicalIdentity(row.x_user_id)),
+      Boolean(resolve(row.x_user_id)) &&
+      xIdSet.has(resolve(row.x_user_id)),
   );
 
   const permissionCarryByXId = new Map<
@@ -35,7 +47,7 @@ export function selectVideoMemberPermissionCarry(
       right.is_public_member - left.is_public_member ||
       compareSqliteBinaryText(left.id, right.id),
   )) {
-    const xId = canonicalIdentity(row.x_user_id);
+    const xId = resolve(row.x_user_id);
     if (xId && !permissionCarryByXId.has(xId)) {
       permissionCarryByXId.set(xId, row);
     }
