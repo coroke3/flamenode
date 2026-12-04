@@ -461,6 +461,78 @@ test("T00 audit POST declared and streamed oversize return before cancellation a
   }
 });
 
+test("T00 audit POST preserves established rejection when reader lock cleanup fails", async () => {
+  const ctx = setup({ useRealSessionMiddleware: true });
+  seedRestorableAnnouncement(ctx.sqlite);
+  const initial = changes(ctx.sqlite);
+  const settings = () => ctx.sqlite.prepare(
+    "SELECT * FROM system_settings ORDER BY id",
+  ).all();
+  const initialSettings = settings();
+  try {
+    for (const [path, payload] of [
+      ["/api/admin/audit/settings", { normal_retention_days: 45 }],
+      ["/api/admin/audit/dry-run", { audit_id: "audit-1", reason: "dry-run" }],
+      ["/api/admin/audit/restore", body()],
+    ]) {
+      for (const mode of ["oversize", "nonbyte", "read-failure", "complete"]) {
+        let cancellations = 0;
+        let releases = 0;
+        const stream = new ReadableStream({
+          start(controller) {
+            if (mode === "read-failure") {
+              controller.error(new Error("private stream read failure"));
+            } else if (mode === "oversize") {
+              controller.enqueue(new Uint8Array(65537));
+            } else if (mode === "nonbyte") {
+              controller.enqueue({ byteLength: 0 });
+            } else {
+              controller.enqueue(new TextEncoder().encode(JSON.stringify(payload)));
+              controller.close();
+            }
+          },
+          cancel() { cancellations++; },
+        });
+        const request = new Request(SITE + path, {
+          method: "POST",
+          headers: {
+            Origin: SITE,
+            Cookie: `__Secure-authjs.session-token=${SQLITE_AUTH_SESSION_TOKEN}`,
+            "content-type": "application/json",
+          },
+          body: stream, duplex: "half",
+        });
+        // Simulate a cleanup adapter reporting failure after the native lock
+        // is released; no global prototype or production behavior is changed.
+        const nativeGetReader = request.body.getReader.bind(request.body);
+        Object.defineProperty(request.body, "getReader", { value: () => {
+          const reader = nativeGetReader();
+          const release = reader.releaseLock.bind(reader);
+          Object.defineProperty(reader, "releaseLock", { value: () => {
+            releases++;
+            release();
+            throw new Error("private cleanup failure");
+          }});
+          return reader;
+        }});
+        const response = await ctx.app.fetch(request, { DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE });
+        const status = mode === "oversize" ? 413 : 400;
+        assert.equal(response.status, status, path + "/" + mode);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        assert.deepEqual(await response.json(), {
+          ok: false, message: status === 413 ? "リクエストが大きすぎます。" : "入力エラー",
+        });
+        assert.equal(releases, 1);
+        assert.equal(request.body.locked, false);
+        assert.equal(cancellations, mode === "oversize" || mode === "nonbyte" ? 1 : 0);
+        assert.equal(ctx.stats.batches, 0);
+        assert.deepEqual(settings(), initialSettings);
+        assert.deepEqual(changes(ctx.sqlite), initial);
+      }
+    }
+  } finally { ctx.sqlite.close(); }
+});
+
 test("T00 audit POST rejects non-byte stream chunks before schema or D1 mutation", async () => {
   const ctx = setup({ useRealSessionMiddleware: true });
   seedRestorableAnnouncement(ctx.sqlite);

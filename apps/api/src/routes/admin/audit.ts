@@ -121,7 +121,11 @@ async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
       if (!complete) {
         try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
       }
-      reader.releaseLock();
+      // Preserve an already determined rejection if cleanup itself fails.
+      // A completed read with failed lock release must still fail closed.
+      try { reader.releaseLock(); } catch (error) {
+        if (complete) throw error;
+      }
     }
     const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
