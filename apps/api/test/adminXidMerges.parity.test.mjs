@@ -82,11 +82,35 @@ if (runUnderRootTsx(import.meta.url)) {
   const AUTH_SECRET = "test-auth-secret-mig-0644";
   const READ_RE = /^\s*(SELECT|WITH|PRAGMA)\b/i;
 
+  // Fixed lexical table hints for synthetic fixture accounting only, not SQL
+  // parsing, data access, or production telemetry. Never emit SQL/binds/rows.
+  const TRACE_TABLES = new Set([
+    "session", "sessions", "user", "users", "system_settings", "terms_versions",
+    "user_tos_consents", "x_users", "x_user_account_links", "x_user_aliases",
+    "x_identity_requests", "videos", "video_members", "video_chapters",
+    "slots", "slot_reservation_groups", "video_moderation_cases",
+    "video_interactions", "events", "event_staff", "audit_logs",
+    "static_rebuild_queue", "notifications",
+  ]);
+  function readTableHints(sqlText) {
+    const hints = new Set();
+    for (const m of sqlText.matchAll(/\b(?:FROM|JOIN)\s+(?:"([a-z_]+)"|([a-z_]+))/gi)) {
+      const name = (m[1] ?? m[2]).toLowerCase();
+      if (TRACE_TABLES.has(name)) hints.add(name);
+    }
+    return hints.size ? [...hints].sort() : ["other"];
+  }
+
   function createAtomicD1(sqlite) {
     const stats = { statements: 0, reads: 0, writes: 0, batches: 0, maxBinds: 0 };
-    function execSync(sqlText, params, inBatch = false) {
+    const readTrace = [];
+    function recordRead(sqlText, method) {
+      stats.reads += 1;
+      readTrace.push({ method, batchOrdinal: stats.batches, tables: readTableHints(sqlText) });
+    }
+    function execSync(sqlText, params, inBatch = false, method = "batch") {
       if (!inBatch) {
-        if (READ_RE.test(sqlText)) stats.reads += 1;
+        if (READ_RE.test(sqlText)) recordRead(sqlText, method);
         else stats.writes += 1;
       }
       stats.statements += 1;
@@ -100,16 +124,16 @@ if (runUnderRootTsx(import.meta.url)) {
           return statement(sqlText, values);
         },
         async all() {
-          return execSync(sqlText, params);
+          return execSync(sqlText, params, false, "all");
         },
         async first() {
-          return execSync(sqlText, params).results[0] ?? null;
+          return execSync(sqlText, params, false, "first").results[0] ?? null;
         },
         async run() {
-          return execSync(sqlText, params);
+          return execSync(sqlText, params, false, "run");
         },
         async raw() {
-          stats.reads += 1;
+          recordRead(sqlText, "raw");
           stats.statements += 1;
           stats.maxBinds = Math.max(stats.maxBinds, params.length);
           const prepared = sqlite.prepare(sqlText);
@@ -127,6 +151,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
     return {
       stats,
+      readTrace,
       prepare: (sqlText) => statement(sqlText, []),
       async batch(statements) {
         stats.batches += 1;
@@ -140,6 +165,23 @@ if (runUnderRootTsx(import.meta.url)) {
           throw error;
         }
       },
+    };
+  }
+
+  function readTraceReceipt(d1, before) {
+    const entries = d1.readTrace.slice(before.reads);
+    assert.equal(entries.length, d1.stats.reads - before.reads,
+      "standalone read trace must reconcile with existing counter");
+    assert.equal(d1.stats.batches - before.batches, 1);
+    const reads = entries.map(({ method, batchOrdinal, tables }) => {
+      assert.ok(batchOrdinal === before.batches || batchOrdinal === before.batches + 1,
+        "read must be before or after the single mutation batch");
+      return { method, phase: batchOrdinal === before.batches ? "before" : "after", tables };
+    });
+    return {
+      before: reads.filter(row => row.phase === "before").length,
+      after: reads.filter(row => row.phase === "after").length,
+      reads,
     };
   }
 
@@ -616,6 +658,7 @@ if (runUnderRootTsx(import.meta.url)) {
     // 3 pre-reads (session+joined writeGuard/CostGuard+1 IN lookup) + 1 loadApprovedActorXPairs in mutateWithAudit when active_x_user_id is set
     assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 4);
     assert.equal(hon.d1.stats.batches - d1BeforeCreate.batches, 1);
+    console.log("[MIG-0644] SA-092 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeCreate)));
 
     // Also verify reject path on a second request (SA-094).
     const curRejCreate = await runCurrentAction(cur, current.createXIdMergeRequest, {
@@ -632,6 +675,7 @@ if (runUnderRootTsx(import.meta.url)) {
     // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
     assert.ok(honRejectPreReads <= 4, "SA-094 shared admission read regression: at most 4; S3 remains open");
     assert.equal(hon.d1.stats.batches - d1BeforeReject.batches, 1);
+    console.log("[MIG-0644] SA-094 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeReject)));
     assert.equal(curRej.ok, true);
     assert.equal(honRej.status, 200);
     assert.equal(honRej.body.message, curRej.message);
@@ -645,6 +689,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honApp.body.message, curApp.message);
     assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 4);
     assert.equal(hon.d1.stats.batches - d1BeforeApp.batches, 1);
+    console.log("[MIG-0644] SA-093 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeApp)));
 
     // 3. SA-096 executeXIdMergeRequest (check R2 fence, D1 tables, audit_logs, static_rebuild_queue, wake=0)
     const curExec = await runCurrentAction(cur, current.executeXIdMergeRequest, {
@@ -658,6 +703,7 @@ if (runUnderRootTsx(import.meta.url)) {
     // it is not an acceptance assertion (the limit remains <=3).
     assert.equal(honExecPreReads, 20, "SA-096 current mounted path read baseline (shared admission)");
     assert.equal(hon.d1.stats.batches - d1BeforeExec.batches, 1);
+    console.log("[MIG-0644] SA-096 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeExec)));
     assert.equal(curExec.ok, true, curExec.message);
     assert.equal(honExec.status, 200, JSON.stringify(honExec.body));
     assert.equal(honExec.body.ok, true);
@@ -731,6 +777,7 @@ if (runUnderRootTsx(import.meta.url)) {
     // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
     assert.ok(honRevertRejectPreReads <= 4, "SA-095 shared admission read regression: at most 4; S3 remains open");
     assert.equal(hon.d1.stats.batches - d1BeforeRevertReject.batches, 1);
+    console.log("[MIG-0644] SA-095 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeRevertReject)));
     assert.equal(curRevRej.ok, true);
     assert.equal(honRevRej.status, 200);
     assert.equal(honRevRej.body.message, curRevRej.message);
@@ -750,6 +797,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honRev.status, 200, JSON.stringify(honRev.body));
     assert.equal(honRev.body.message, curRev.message);
     assert.equal(hon.d1.stats.batches - d1BeforeRev.batches, 1);
+    console.log("[MIG-0644] SA-097 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeRev)));
 
     for (const side of [cur, hon]) {
       assert.equal(side.sqlite.prepare("SELECT approval_status FROM x_users WHERE id = 'src_x'").get().approval_status, "approved");
