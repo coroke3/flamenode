@@ -59,26 +59,23 @@ export function buildVideoUpdatePayload(args: {
     privilegeMode === "normal" && ownerEditableFields
       ? ownerEditableFields.has(key)
       : fallback;
+  // The request-local edit section and field Set are stable within this
+  // projection. Reuse the same display-name decision for both columns.
+  const canEditDisplayName = ownerAllows("display_name", sections.identity);
   const displayNameChanged =
-    ownerAllows("display_name", sections.identity) &&
-    parsed.display_name !== target.creator_display_name;
+    canEditDisplayName && parsed.display_name !== target.creator_display_name;
   return {
     title: ownerAllows("title", sections.basics) ? parsed.title : target.title,
     youtube_video_id:
       allowInitialYoutubeAttach ||
-      ownerAllows("youtube_url", sections.youtube) ||
-      (privilegeMode !== "normal" && sections.youtube)
+      ownerAllows("youtube_url", sections.youtube)
         ? youtubeId
         : target.youtube_video_id,
     creator_x_user_id: allowSubmitterChange ? nextCreatorX || null : target.creator_x_user_id,
-    creator_display_name: ownerAllows("display_name", sections.identity)
+    creator_display_name: canEditDisplayName
       ? parsed.display_name
       : target.creator_display_name,
-    creator_display_name_yomi: ownerAllows("display_name", sections.identity)
-      ? displayNameChanged
-        ? null
-        : target.creator_display_name_yomi
-      : target.creator_display_name_yomi,
+    creator_display_name_yomi: displayNameChanged ? null : target.creator_display_name_yomi,
     creator_icon_url: ownerAllows("icon_url", sections.identity)
       ? parsed.icon_url || null
       : target.creator_icon_url,
