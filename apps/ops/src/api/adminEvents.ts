@@ -59,7 +59,26 @@ export function readAdminEventTemplates(
 // Hono's new-event template list is at most 100 unique stored IDs and
 // empty when its list guard denies access. Each displayed link must
 // address exactly that ID under CURRENT's trimmed query selection.
+// The selected template row is independent of the guarded list (two SQL
+// statements). Only the selected row itself may supply its name/settings.
+// Match the producer's 64 KiB UTF-8 settings column bound, not a limit on
+// the complete streamed list response. Do not trim or parse the raw JSON here.
+const MAX_TEMPLATE_SETTINGS_BYTES = 64 * 1024;
+function validSelectedTemplate(data: AdminEventNewResponse): boolean {
+  const { templateId, templateName, templateSettingsJson } = data;
+  if (!templateId) return templateName === null && templateSettingsJson === null;
+  if (templateSettingsJson === null) return true;
+  if (templateName === null || templateSettingsJson.length > MAX_TEMPLATE_SETTINGS_BYTES) return false;
+  let bytes = 0;
+  for (const character of templateSettingsJson) {
+    const point = character.codePointAt(0)!;
+    bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+    if (bytes > MAX_TEMPLATE_SETTINGS_BYTES) return false;
+  }
+  return true;
+}
 function validNewEventReceipt(data: AdminEventNewResponse): boolean {
+  if (!validSelectedTemplate(data)) return false;
   if (!data.userId || data.userId !== data.userId.trim() ||
       data.templates.length > 100 || (!data.guardOk && data.templates.length > 0)) return false;
   const seen = new Set<string>();

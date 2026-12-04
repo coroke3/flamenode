@@ -640,6 +640,55 @@ test("MIG-0721 U03a: missing, unknown and invalid snapshots retain selection met
   }
 });
 
+test("MIG-0721 U03a: selected template name/settings receipt matches the joined row and UTF-8 byte cap", async () => {
+  const jsonWithBytes = (character, count, padding = "") =>
+    JSON.stringify({ explanation: character.repeat(count) + padding });
+  const prefixBytes = Buffer.byteLength(jsonWithBytes("x", 0));
+  const limit = 64 * 1024;
+  const ascii = jsonWithBytes("a", limit - prefixBytes);
+  const japaneseCount = Math.floor((limit - prefixBytes) / 3);
+  const japanese = jsonWithBytes("あ", japaneseCount, "a".repeat(limit - prefixBytes - 3 * japaneseCount));
+  const emojiCount = Math.floor((limit - prefixBytes) / 4);
+  const emoji = jsonWithBytes("😀", emojiCount, "a".repeat(limit - prefixBytes - 4 * emojiCount));
+  for (const raw of [ascii, japanese, emoji]) assert.equal(Buffer.byteLength(raw), limit);
+  const cases = [
+    ["", null, null, true],
+    ["", "orphan name", null, false],
+    ["", null, "{}", false],
+    ["", "orphan name", "{}", false],
+    ["t1", null, null, true],
+    ["t1", "", null, true],
+    ["t1", "Selected", null, true],
+    ["t1", null, "{}", false],
+    ["t1", "", "{}", true],
+    ["t1", "Selected", "{", true],
+    ...[ascii, japanese, emoji].flatMap(raw => [
+      ["t1", "Selected", raw, true],
+      ["t1", "Selected", raw + " ", false],
+    ]),
+  ];
+  for (const [templateId, templateName, templateSettingsJson, accepted] of cases) {
+    for (const guardOk of [true, false]) {
+      const body = { ...eventNew, templateId, templateName, templateSettingsJson,
+        guardOk, templates: guardOk ? eventNew.templates : [] };
+      let calls = 0;
+      const result = await readAdminEventNew(templateId, async (path, init) => {
+        calls++;
+        assert.equal(path, "/api/admin-read/events/new" + (templateId ? "?template=" + templateId : ""));
+        assert.equal(init.redirect, "error");
+        return json(200, body);
+      });
+      assert.equal(calls, 1);
+      assert.equal(result.status, accepted ? "ok" : "unavailable");
+      if (accepted) {
+        assert.equal(result.data.templateSettingsJson, templateSettingsJson);
+        assert.equal(result.data.templateName, templateName);
+        assert.equal(result.data.formProps.draftAuthUserId, body.userId);
+      } else assert.equal("data" in result, false);
+    }
+  }
+});
+
 test("MIG-0721 U03a: guard-denied template lists keep selected settings and server draft ownership", async () => {
   const body = { ...eventNew, guardOk: false, templates: [], userId: "other-admin" };
   const result = await readAdminEventNew("t1", async () => json(200, body));
@@ -2201,6 +2250,8 @@ test("MIG-0721 U03b: invalid new-event owner or picker never mounts an initial d
   const template=id=>({...templates.templates[0],id});
   for(const patch of [
     {userId:""},{userId:" admin-account "},
+    {templateName:null},
+    {templateSettingsJson: JSON.stringify({explanation:"あ".repeat(22000)})},
     {guardOk:false,templates:[template("t1")]},
     {templates:[template("t1"),template("t1")]},
     {templates:[template("\uD800")]},
@@ -2209,7 +2260,7 @@ test("MIG-0721 U03b: invalid new-event owner or picker never mounts an initial d
     const calls=[],writes=[];
     const fetchFn=async(path,init)=>{
       calls.push({path,init});
-      return json(200,calls.length===1?{...eventNew,...patch,templateName:"INVALID_NEW_EVENT"}:eventNew);
+      return json(200,calls.length===1?{...eventNew,templateName:"INVALID_NEW_EVENT",...patch}:eventNew);
     };
     await withEventNew({...eventNewPorts,fetchFn,
       createEvent:async fd=>{writes.push(fd);return {ok:false}},
