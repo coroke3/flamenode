@@ -7943,6 +7943,16 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
           /benchmark JSON numeric receipt changes during decoding/]),
       ['{"expectedCommit":null,' + approvedJson.slice(1), /separate approved source\/plan JSON/],
       ['{}', /separate approved source\/plan JSON/],
+      ...[
+        { ...approved, expectedCommit: "" },
+        { ...approved, expectedCommit: "A".repeat(40) },
+        { ...approved, expectedCommit: null },
+        { ...approved, expectedScenarioIds: [] },
+        { ...approved, expectedScenarioIds: null },
+        { ...approved, expectedScenarioIds: ["BASELINE", "BASELINE"] },
+        { ...approved, expectedScenarioIds: [""] },
+        { ...approved, expectedScenarioIds: [50] },
+      ].map(plan => [JSON.stringify(plan), /external source\/plan approval required/]),
       ['{', SyntaxError],
       [Buffer.from([0xc3, 0x28]), /benchmark JSON must be valid UTF-8/],
     ];

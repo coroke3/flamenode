@@ -1042,6 +1042,15 @@ export function replayProfilerSource(source) {
   return source.replace(marker, "D1/R2 stubbed with normalized results recorded from in-process node:sqlite (--d1 replay); request profiling includes app code, retained native UUID/Date.now calls, input-hook/transcript and replay identity/row/count bookkeeping; Node recording and warm registration excluded; cold JSON parsing/validation runs at module initialization and may precede profiling; local D1/R2 simulator and real D1 round-trip excluded");
 }
 
+function requireBenchmarkApproval(expectedCommit, expectedScenarioIds) {
+  if (typeof expectedCommit !== "string" || !/^[a-f0-9]{40}$/.test(expectedCommit)
+    || !Array.isArray(expectedScenarioIds) || !expectedScenarioIds.length
+    || Array.from(expectedScenarioIds).some(id => typeof id !== "string" || !id)
+    || new Set(expectedScenarioIds).size !== expectedScenarioIds.length) {
+    throw new Error("benchmark acceptance receipt: external source/plan approval required");
+  }
+}
+
 /**
  * Offline consistency checker for an externally approved full default campaign.
  * It accepts parsed v1 JSON, not live sample objects. This is NOT attestation:
@@ -1066,10 +1075,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     return Object.keys(a).length === keys.length
       && keys.every(key => Object.hasOwn(a, key) && same(a[key], b[key]));
   };
-  if (typeof expectedCommit !== "string" || !/^[a-f0-9]{40}$/.test(expectedCommit)
-    || !Array.isArray(expectedScenarioIds) || !expectedScenarioIds.length
-    || Array.from(expectedScenarioIds).some(id => typeof id !== "string" || !id)
-    || new Set(expectedScenarioIds).size !== expectedScenarioIds.length) fail("external source/plan approval required");
+  requireBenchmarkApproval(expectedCommit, expectedScenarioIds);
   if (!meta || !Array.isArray(exported) || meta.sampleEvidenceVersion !== 1
     || !same(meta.sampleEvidenceFields, ["cpuMs", "status", "unexpected", "bytes", "d1"])
     || meta.commit !== expectedCommit || meta.commitAtStart !== expectedCommit || meta.commitAtEnd !== expectedCommit
@@ -5898,6 +5904,7 @@ export function verifyBenchmarkReportFiles(argv) {
     || !Object.hasOwn(approved, "expectedCommit") || !Object.hasOwn(approved, "expectedScenarioIds")) {
     throw new Error("benchmark verification requires a separate approved source/plan JSON");
   }
+  requireBenchmarkApproval(approved.expectedCommit, approved.expectedScenarioIds);
   const report = readUniqueBenchmarkJsonFile(argv[1],
     "benchmark report JSON contains a duplicate object member");
   return {
