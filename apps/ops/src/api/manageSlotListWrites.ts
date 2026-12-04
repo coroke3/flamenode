@@ -9,9 +9,64 @@ import type { SlotListOperation, SlotListActionResult } from "../routes/manage/S
 
 export type ManageSlotListWriteResult =
   | { status: "ok"; data: { ok: true; message: string; created?: number; pendingPublicReflection?: boolean } }
-  | { status: "invalid" | "busy" | "anonymous" | "forbidden" | "notFound" | "conflict" | "unsupported" | "unverified" };
+  | { status: "conflict"; message?: string }
+  | { status: "invalid" | "busy" | "anonymous" | "forbidden" | "notFound" | "unsupported" | "unverified" };
 
-type RequestPlan = { path: string; method: "POST" | "DELETE" | "PATCH"; body?: string; deletedCount?: number };
+type RequestPlan = { path: string; method: "POST" | "DELETE" | "PATCH"; body?: string; deletedCount?: number;
+  conflicts: readonly string[] };
+
+// Fixed, operation-specific messages from CURRENT slot-admin actions and
+// MIG-0656 #514 b4fa7c48. Unknown text (including provider diagnostics) is
+// never displayed. Recheck the catalog when the canonical contract merges.
+const CONFLICT_MESSAGES = {
+  available: ["対象に空き枠以外または存在しない枠があります。"],
+  release: ["枠が見つかりません。", "予約中の枠だけ解放できます。",
+    "指定した枠の状態が変わりました。再試行してください。",
+    "対象グループ全体が同一利用者の予約中ではありません。",
+    "一度に解放できる枠は 20 件までです。"],
+  batchRelease: ["対象に予約中以外または存在しない枠があります。",
+    "一括解放で reservation_group を含む処理対象は 3 件以内です。大きな連続枠は枠ごとの強制解放を使ってください。",
+    "reservation_group 全体が予約中ではありません。",
+    "reservation_group に複数の利用者が混在しています。",
+    "指定した枠の状態が変わりました。再試行してください。"],
+  label: ["存在しない枠が含まれています。"],
+  force: ["対象の枠が見つかりません。", "提出済みの枠だけ強制解放できます。",
+    "一度に強制解放できる枠は 20 件までです。",
+    "指定した枠の状態が変わりました。再試行してください。",
+    "対象グループに状態・予約者・作品の異なる枠が混在しています。",
+    "提出グループの状態が変わりました。画面を更新して再試行してください。",
+    "提出済み枠に紐づく作品が見つからないため、安全のため解放を中止しました。",
+    "作品に紐づく提出済み枠数が上限を超えているため、安全のため解放を中止しました。"],
+  keep: ["対象の枠が見つかりません。", "提出済みの枠だけを操作できます。",
+    "提出グループの状態が変わりました。画面を更新して再試行してください。",
+    "提出グループの予約情報または作品が一致しないため中止しました。",
+    "提出グループの予約情報が不整合なため中止しました。",
+    "提出済み枠に紐づく作品が見つかりません。",
+    "提出済み枠に紐づく作品が見つからないため中止しました。",
+    "作品を参照する提出済み枠が上限を超えているため中止しました。",
+    "作品の提出枠参照が不整合なため中止しました。"],
+} as const;
+
+// A direct 409 already proves conflict. The optional body can improve the
+// message but must not turn conflict into transport failure or hang readback.
+const CONFLICT_BODY_DEADLINE_MS = 250;
+async function readConflictMessage(response: Response, allowed: readonly string[]): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw: unknown = await Promise.race([
+      Promise.resolve().then(() => response.json()).catch(() => null),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), CONFLICT_BODY_DEADLINE_MS); }),
+    ]);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const receipt = raw as Record<string, unknown>;
+    return receipt.ok === false && typeof receipt.message === "string" && allowed.includes(receipt.message)
+      ? receipt.message : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 const PATH_ID = /^[A-Za-z0-9_-]{1,64}$/;
 // One event's list writes can affect the same reservation group. This local
@@ -34,24 +89,24 @@ function planRequest(eventId: string, operation: SlotListOperation, allowSubmitt
   if ("slotId" in intent && !PATH_ID.test(intent.slotId)) return null;
   switch (intent.action) {
     case "deleteSlot":
-      return { path: root + "/" + intent.slotId, method: "DELETE", deletedCount: 1 };
+      return { path: root + "/" + intent.slotId, method: "DELETE", deletedCount: 1, conflicts: CONFLICT_MESSAGES.available };
     case "releaseSlot":
-      return { path: root + "/" + intent.slotId + "/release", method: "POST" };
+      return { path: root + "/" + intent.slotId + "/release", method: "POST", conflicts: CONFLICT_MESSAGES.release };
     case "forceReleaseSubmittedSlot":
       return allowSubmitted === true
-        ? { path: root + "/" + intent.slotId + "/force-release-submitted", method: "POST" } : null;
+        ? { path: root + "/" + intent.slotId + "/force-release-submitted", method: "POST", conflicts: CONFLICT_MESSAGES.force } : null;
     case "releaseSubmittedVideoKeepReservation":
       return allowSubmitted === true
-        ? { path: root + "/" + intent.slotId + "/release-video-keep-reservation", method: "POST" } : null;
+        ? { path: root + "/" + intent.slotId + "/release-video-keep-reservation", method: "POST", conflicts: CONFLICT_MESSAGES.keep } : null;
     case "batchDeleteAvailableSlots":
       return { path: root + "/batch-delete", method: "POST", body: JSON.stringify(intent.body),
-        deletedCount: intent.body.slot_ids.length };
+        deletedCount: intent.body.slot_ids.length, conflicts: CONFLICT_MESSAGES.available };
     case "batchReleaseReservedSlots":
-      return { path: root + "/batch-release", method: "POST", body: JSON.stringify(intent.body) };
+      return { path: root + "/batch-release", method: "POST", body: JSON.stringify(intent.body), conflicts: CONFLICT_MESSAGES.batchRelease };
     case "batchUpdateSlotLabels":
       return { path: root + "/labels", method: "PATCH", body: JSON.stringify({
         slot_ids: intent.body.slot_ids, label: normalizeSlotFormText(intent.body.label),
-      }) };
+      }), conflicts: CONFLICT_MESSAGES.label };
     default:
       return null;
   }
@@ -88,7 +143,10 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
           case 403: return { status: "forbidden" };
           case 404: return { status: "notFound" };
           case 400: case 413: return { status: "invalid" };
-          case 409: return { status: "conflict" };
+          case 409: {
+            const message = await readConflictMessage(response, plan.conflicts);
+            return { status: "conflict", ...(message === undefined ? {} : { message }) };
+          }
           case 501: return { status: "unsupported" };
         }
         if (status !== 200) return { status: "unverified" };
@@ -135,7 +193,7 @@ function slotListActionResult(result: ManageSlotListWriteResult): SlotListAction
     case "anonymous": return { ok: false, message: "ログインが必要です。" };
     case "forbidden": return { ok: false, message: "枠を管理する権限がありません。" };
     case "notFound": return { ok: false, message: "イベントまたは対象の枠が見つかりません。" };
-    case "conflict": return { ok: false, message: "枠の状態が変わりました。再取得した枠を確認してください。" };
+    case "conflict": return { ok: false, message: result.message ?? "枠の状態が変わりました。再取得した枠を確認してください。" };
     case "unsupported": return { ok: false, message: "この枠操作はまだ利用できません。" };
     case "unverified":
     default: return { ok: false, message: "枠操作の結果を確認できませんでした。再取得した枠の状態を確認してから操作してください。" };

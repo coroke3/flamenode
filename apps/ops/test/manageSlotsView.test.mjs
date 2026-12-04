@@ -1671,7 +1671,9 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
   // Test-only whole-operation sentinels satisfy the existing all-or-nothing
   // view contract. They are never invoked; no generate/clear implementation
   // or protected route is implied by this staged integration test.
-  for(const [writeStatus,readStatus] of [[200,200],[409,200],[503,200],[403,403],[503,503]]){
+  const knownConflict="対象に空き枠以外または存在しない枠があります。";
+  for(const [writeStatus,readStatus,conflictMessage] of [[200,200],[409,200],
+    [409,200,knownConflict],[409,403,knownConflict],[503,200],[403,403],[503,503]]){
     await withSlotDom(async(dom,root)=>{
       const initial=data();
       const canonical={...initial,event:{...initial.event,id:"ev1"},
@@ -1692,7 +1694,7 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
         assert.equal(init.redirect,"error");
         return new Response(JSON.stringify(writeStatus===200?
           {ok:true,message:"CANONICAL_SUCCESS",created:1,pendingPublicReflection:true}:
-          {message:"PRIVATE_PROVIDER"}),{status:writeStatus,headers:{"content-type":"application/json"}});
+          {ok:false,message:conflictMessage??"PRIVATE_PROVIDER"}),{status:writeStatus,headers:{"content-type":"application/json"}});
       };
       const port=createManageSlotListActionPort(fetchFn,"ev1",true);
       const writeActions={...port,onGenerate:async()=>assert.fail("unimplemented generate"),
@@ -1716,6 +1718,7 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
       assert.match(body(),/枠を読み込み中/);
       assert.doesNotMatch(body(),/User <name>|CANONICAL_SUCCESS|PRIVATE_PROVIDER|結果を確認できませんでした/);
       assert.equal(dom.window.document.querySelector("form,table"),null);
+      assert.ok(!body().includes(knownConflict));
       await React.act(async()=>finishRead(readStatus===200?json(fresh):new Response(null,{status:readStatus})));
       await waitFor(()=>!body().includes("枠を読み込み中"));
       assert.doesNotMatch(body(),/User <name>|PRIVATE_PROVIDER/);
@@ -1724,11 +1727,13 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
         if(writeStatus===200)assert.match(body(),/CANONICAL_SUCCESS.*公開画面への反映は処理中/);
         else{
           assert.doesNotMatch(body(),/CANONICAL_SUCCESS|公開画面への反映は処理中/);
-          assert.match(body(),writeStatus===409?/状態が変わりました/:/結果を確認できませんでした/);
+          if(conflictMessage) assert.ok(body().includes(conflictMessage));
+          else assert.match(body(),writeStatus===409?/状態が変わりました/:/結果を確認できませんでした/);
         }
       }else{
         assert.equal(dom.window.document.querySelector("form,table"),null);
         assert.doesNotMatch(body(),/CANONICAL_SUCCESS|Fresh holder|結果を確認できませんでした/);
+        assert.ok(!body().includes(knownConflict));
       }
       assert.equal(requests.length,3,"no implicit write replay or extra GET");
     });

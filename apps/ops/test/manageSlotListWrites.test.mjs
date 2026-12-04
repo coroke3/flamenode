@@ -76,7 +76,7 @@ test("MIG-0722 U03b: final HTTP dispositions and exact deletion counts",async()=
         const expected=direct?({200:"ok",400:"invalid",401:"anonymous",403:"forbidden",404:"notFound",409:"conflict",413:"invalid",501:"unsupported"}[status]??"unverified"):"unverified";
         assert.equal((await api.execute(op)).status,expected);
         assert.equal(calls,1);
-        assert.equal(reads,direct&&status===200?1:0);
+        assert.equal(reads,direct&&(status===200||status===409)?1:0);
       }
     }
     for(const body of [
@@ -178,3 +178,54 @@ test("MIG-0722 U03c: row action port maps real transport outcomes without replay
   assert.deepEqual(await running,success(1));
   assert.equal(writes,before+1);
 });
+
+test("MIG-0722 U03c: only operation-specific CURRENT conflict messages survive direct 409", async () => {
+  const messages=[
+    "対象に空き枠以外または存在しない枠があります。",
+    "予約中の枠だけ解放できます。",
+    "提出済みの枠だけ強制解放できます。",
+    "提出済みの枠だけを操作できます。",
+    "対象に空き枠以外または存在しない枠があります。",
+    "一括解放で reservation_group を含む処理対象は 3 件以内です。大きな連続枠は枠ごとの強制解放を使ってください。",
+    "存在しない枠が含まれています。",
+  ];
+  const fallback="枠の状態が変わりました。再取得した枠を確認してください。";
+  for(let i=0;i<fixtures.length;i++){
+    const [operation]=fixtures[i], known=messages[i];
+    for(const body of [{ok:false,message:known},{ok:true,message:known},{message:known},
+      {ok:false,message:known+"PRIVATE_PROVIDER"},{ok:false,message:"PRIVATE_PROVIDER"},
+      {ok:false,message:"Not Found"},{ok:false,message:messages[(i+1)%messages.length]},
+      null,[],{ok:false,message:123}]){
+      let calls=0;
+      const port=createManageSlotListActionPort(async()=>{calls++;return response(body,409)},"ev1",true);
+      const expected=body?.ok===false&&body.message===known?known:fallback;
+      assert.deepEqual(await port.onAction(operation),{ok:false,message:expected});
+      assert.equal(calls,1);
+    }
+  }
+  for (const fetchFn of [
+    async()=>new Response("{",{status:409}),
+    async()=>({status:409,ok:false,type:"basic",redirected:false,json:async()=>{throw Error("PRIVATE_PROVIDER")}}),
+  ]) {
+    assert.deepEqual(await createManageSlotListActionPort(fetchFn,"ev1",true).onAction(fixtures[0][0]),
+      {ok:false,message:fallback});
+  }
+});
+
+test("MIG-0722 U03c: stalled optional conflict body settles without replay or retaining event lock", {timeout:5000}, async()=>{
+  let calls=0,reads=0,rejectBody;
+  const pending=new Promise((_,reject)=>{rejectBody=reject});
+  const first=createManageSlotListWriteApi(async()=>{calls++;return {
+    status:409,ok:false,type:"basic",redirected:false,json:()=>{reads++;return pending},
+  }},"ev1",true);
+  const other=createManageSlotListWriteApi(async()=>{calls++;return response(success(1))},"ev1",true);
+  const running=first.execute(fixtures[0][0]);
+  assert.deepEqual(await other.execute(fixtures[0][0]),{status:"busy"});
+  assert.deepEqual(await running,{status:"conflict"});
+  assert.equal(reads,1);
+  rejectBody(Error("late PRIVATE_PROVIDER"));
+  assert.equal(calls,1);
+  assert.equal((await other.execute(fixtures[0][0])).status,"ok");
+  assert.equal(calls,2);
+});
+
