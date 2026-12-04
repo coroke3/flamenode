@@ -366,3 +366,71 @@ test("MIG-0656: nullable sort_order stays exact across bounded delete, release a
     }
   }
 });
+
+test("MIG-0656: three-row mixed-storage CAS drift at every position rolls back the complete transaction", () => {
+  for (const kind of ["delete-available", "release-reserved", "update-labels"]) {
+    const status = kind === "release-reserved" ? "reserved" : "available";
+    const rows = ["a", "b", "c"].map(id => makeRow(id, {
+      status, slot_label: "prefix\0original", reserved_by_user_id: "user",
+      x_user_id: "x", reserved_x_id_snapshot: "snap", display_name: "é",
+      reservation_group_id: "group", video_id: "video",
+      start_time: 200, sort_order: null,
+    }));
+    const drifts = [
+      ["id", null], ["event_id", Buffer.from("event_1")],
+      ["status", Buffer.from(status)], ["slot_label", "prefix\0changed"],
+      ["display_name", "e\u0301"], ["reserved_by_user_id", Buffer.from("user")],
+      ["start_time", 200.5], ["sort_order", 0],
+      ["version", Buffer.from("2")], ["reserved_x_id_snapshot", null],
+    ];
+    const schedules = rows.flatMap((row, index) => drifts.map(([column, value]) =>
+      [index, column, column === "id" ? Buffer.from(row.id) : value, 2]));
+    schedules.push([1, "start_time", "200", 3],
+      [1, "slot_label", "prefix\0original", 3], [1, "display_name", "é", 3]);
+    for (const [index, column, value, expected] of schedules) {
+      const db = setup(rows);
+      try {
+        db.exec("CREATE TABLE marker (id TEXT)");
+        db.prepare("UPDATE slots SET " + column + "=? WHERE id=?").run(value, rows[index].id);
+        // Preserve the byte suffix after NUL and every SQLite storage class
+        // independently of the driver's TEXT decoding.
+        const projection = columns.flatMap(key =>
+          ["typeof(" + key + ") AS " + key + "_type",
+           "hex(CAST(" + key + " AS BLOB)) AS " + key + "_hex"]).join(", ");
+        const snapshot = () => db.prepare("SELECT " + projection + " FROM slots ORDER BY hex(id)").all();
+        const before = snapshot();
+        const plan = buildSlotBatchAtomicPlan({
+          kind, eventId: "event_1", rows, updatedAt: 201, label: "new",
+        });
+        const compiled = dialect.sqlToQuery(plan.mutationStatement);
+        assert.equal(plan.expectedMutationChanges, 3);
+        assert.ok(compiled.params.length <= 7);
+        db.exec("BEGIN");
+        // Synthetic marker stands for a preceding transaction member only;
+        // this deliberately isolates DML CAS, not mutateWithAudit or group checks.
+        db.exec("INSERT INTO marker VALUES ('synthetic')");
+        assert.equal(db.prepare(compiled.sql).run(...compiled.params).changes,
+          expected, kind + "/" + index + "/" + column);
+        const check = () => db.prepare(
+          "SELECT CASE WHEN changes() = ? THEN 1 ELSE json_extract('not-valid-json', '$') END"
+        ).get(plan.expectedMutationChanges);
+        if (expected !== 3) {
+          assert.throws(check);
+          db.exec("ROLLBACK");
+          assert.deepEqual(snapshot(), before);
+          assert.equal(db.prepare("SELECT count(*) AS n FROM marker").get().n, 0);
+        } else {
+          check();
+          db.exec("COMMIT");
+          assert.equal(db.prepare("SELECT count(*) AS n FROM marker").get().n, 1);
+          if (kind === "delete-available") {
+            assert.equal(db.prepare("SELECT count(*) AS n FROM slots").get().n, 0);
+          } else {
+            assert.equal(db.prepare("SELECT count(*) AS n FROM slots WHERE version=3 AND updated_at=201").get().n, 3);
+          }
+        }
+        assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      } finally { db.close(); }
+    }
+  }
+});
