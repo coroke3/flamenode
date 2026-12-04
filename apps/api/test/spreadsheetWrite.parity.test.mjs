@@ -3985,6 +3985,87 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 RH-006: cold member DELETE reads the catalog once and rejects incomplete tagged receipts", async () => {
+    const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+    const originalPrepare = honoD1.prepare;
+    const payload = { table: "video_members", primaryKey: { id: "vm-1" } };
+    const state = () => ({
+      rows: honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
+      audits: allAudits(honoSqlite), queue: allQueueRows(honoSqlite),
+    });
+    let combined = 0, getterCalls = 0;
+    const isCombined = sql => sql.startsWith("WITH member_receipt AS (");
+    const faults = [
+      rows => rows.filter(row => row.__mig0638_catalog_count === null),
+      rows => [...rows, rows.find(row => row.__mig0638_catalog_count !== null)],
+      rows => rows.map(row => row.__mig0638_catalog_count === null ? row :
+        { ...row, __mig0638_catalog_count: 65 }),
+      rows => rows.map(row => row.__mig0638_catalog_count === null ? row :
+        Object.defineProperty({ ...row }, "__mig0638_catalog_json", {
+          get() { getterCalls++; return row.__mig0638_catalog_json; },
+        })),
+      rows => rows.map(row => row.__mig0638_catalog_count === null ? row :
+        { ...row, __mig0638_catalog_json: "[" }),
+    ];
+    try {
+      for (const fault of faults) {
+        resetAllCaches();
+        const before = state(), stats = { ...honoD1.stats }, previous = combined;
+        honoD1.prepare = sql => {
+          const stmt = originalPrepare(sql);
+          if (!isCombined(sql)) return stmt;
+          return { ...stmt, bind(...args) {
+            const bound = stmt.bind(...args);
+            return { ...bound, async all() {
+              combined++;
+              const receipt = await bound.all();
+              assert.equal(receipt.results.filter(row => row.__mig0638_catalog_count !== null).length, 1);
+              assert.ok(receipt.results.length >= 2);
+              return { ...receipt, results: fault(receipt.results) };
+            } };
+          } };
+        };
+        const response = await callHono("DELETE", "/data", payload);
+        assert.equal(response.status, 500, response.text);
+        assert.deepEqual(response.body, { error: "internal_error" });
+        assert.equal(combined, previous + 1);
+        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.batches, stats.batches);
+        assert.equal(honoD1.stats.writes, stats.writes);
+        assert.deepEqual(state(), before);
+      }
+      assert.equal(getterCalls, 0);
+      // A rejected receipt cannot warm the catalog. Recover without clearing it.
+      honoD1.prepare = sql => {
+        if (isCombined(sql)) combined++;
+        return originalPrepare(sql);
+      };
+      const stats = { ...honoD1.stats }, previous = combined;
+      const cur = await callCurrent(currentDataRoute, "DELETE", "/data", payload);
+      const hono = await callHono("DELETE", "/data", payload);
+      assert.equal(hono.status, 200, hono.text);
+      assert.equal(hono.status, cur.status);
+      assert.deepEqual(hono.body, cur.body);
+      assert.equal(combined, previous + 1);
+      assert.equal(honoD1.stats.reads - stats.reads, 4);
+      assert.equal(honoD1.stats.batches - stats.batches, 1);
+      assert.equal(honoD1.stats.writes, stats.writes);
+      assert.deepEqual(honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
+        curSqlite.prepare("SELECT * FROM video_members ORDER BY id").all());
+      for (const field of ["table_name", "target_id", "operation", "before_json", "after_json",
+        "changed_keys_json", "inverse_patch_json", "actor_user_id", "retention_class",
+        "context", "payload_size_bytes"]) {
+        assert.equal(latestAudit(honoSqlite)[field], latestAudit(curSqlite)[field], field);
+      }
+      assert.deepEqual(allQueueRows(honoSqlite), allQueueRows(curSqlite));
+    } finally {
+      honoD1.prepare = originalPrepare;
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
@@ -4096,7 +4177,7 @@ if (runUnderRootTsx(import.meta.url)) {
                 assert.equal(body.pendingPublicReflection, true);
                 assert.equal(tableRows("video_members").some(row => row.id === id), method === "POST");
                 assertMemberQueue(beforeActive, video, linked);
-              });
+              }, method === "DELETE" ? 0 : 1);
           }
         }
       }

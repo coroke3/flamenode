@@ -2736,7 +2736,7 @@ export function buildSpreadsheetMemberFkReleaseLookup(
  * snapshot as scalar columns (no JSON.parse/stringify of row data).
  */
 function buildSpreadsheetMemberSnapshotFkReleaseLookup(
-  ctx: SpreadsheetWriteTableContext,
+  ctx: { def: { table: string }; primaryKeys: readonly string[]; columns: readonly { name: string }[] },
   foreignKeys: readonly SpreadsheetForeignKey[],
   prepared: PreparedSpreadsheetCrudMutation,
 ): { statement: string; binds: readonly (string | number | null)[] } | null {
@@ -4801,6 +4801,145 @@ async function resolveColdSlotEventPatchWithCatalog(
   return { ctx, foreignKeys, plan };
 }
 
+// RH-006: combine canonical cold member DELETE catalog with the existing
+// snapshot/FK/release reader. The separate tagged catalog row avoids copying
+// catalog JSON once per release event. No mutation or cache publication here.
+const COLD_MEMBER_DELETE_COLUMNS = [
+  "id", "video_id", "x_user_id", "name", "role", "comment", "order_index",
+  "can_edit", "is_public_member", "edit_granted_by_auth_user_id",
+  "edit_granted_at", "edit_updated_at",
+] as const;
+const COLD_MEMBER_DELETE_FKS: readonly SpreadsheetForeignKey[] = [
+  { column: "video_id", referencedTable: "videos", referencedColumn: "id" },
+  { column: "x_user_id", referencedTable: "x_users", referencedColumn: "id" },
+  { column: "edit_granted_by_auth_user_id", referencedTable: "user", referencedColumn: "id" },
+];
+
+export function buildColdMemberDeleteRead(id: string) {
+  const ctx = {
+    def: { table: "video_members" }, primaryKeys: ["id"],
+    columns: COLD_MEMBER_DELETE_COLUMNS.map(name => ({ name })),
+  };
+  const prepared: PreparedSpreadsheetCrudMutation = { method: "DELETE", pk: { id }, values: null };
+  const member = buildSpreadsheetMemberSnapshotFkReleaseLookup(ctx, COLD_MEMBER_DELETE_FKS, prepared);
+  if (!member) throw new Error("invalid_snapshot");
+  const original = 'SELECT * FROM "video_members"';
+  if (!member.statement.includes(original)) throw new Error("invalid_snapshot");
+  const memberSql = member.statement.replace(original,
+    "SELECT " + COLD_MEMBER_DELETE_COLUMNS.map(quoteIdent).join(", ") + ' FROM "video_members"');
+  const metadata = ["name", "type", "not_null", "pk", "dflt_value", "hidden",
+    "foreign_keys_json", "primary_keys_json"];
+  const jsonColumns = metadata.flatMap(key => ["'" + key + "'", "c." + quoteIdent(key)]).join(", ");
+  const emptyMember = Array.from({
+    length: COLD_MEMBER_DELETE_COLUMNS.length + 2 + COLD_MEMBER_DELETE_FKS.length * 3 + 3,
+  }, () => "NULL").join(", ");
+  const statement = "WITH member_receipt AS (" + memberSql +
+    "), catalog AS MATERIALIZED (" + TABLE_WRITE_COLUMNS_SQL.replace(
+      "SELECT x.name AS name", "SELECT x.cid AS cid, x.name AS name",
+    ) + " LIMIT 65) " +
+    'SELECT m.*, NULL AS "__mig0638_catalog_count", NULL AS "__mig0638_catalog_json" FROM member_receipt m ' +
+    "UNION ALL SELECT " + emptyMember + ", (SELECT COUNT(*) FROM catalog), " +
+    "(SELECT json_group_array(json_object(" + jsonColumns +
+    ")) FROM (SELECT * FROM catalog ORDER BY cid LIMIT 65) c)";
+  return { statement, binds: Object.freeze([...member.binds, "video_members", "video_members",
+    "video_members", "video_members"]) };
+}
+
+async function resolveColdMemberDeleteWithCatalog(
+  db: D1Database,
+  body: ReturnType<typeof parseSpreadsheetCrudBody>,
+  operatorId: string,
+  now = Date.now(),
+): Promise<{
+  ctx: SpreadsheetWriteTableContext;
+  foreignKeys: readonly SpreadsheetForeignKey[];
+  plan: SpreadsheetAuditedSqlPlan;
+  eventIdsByVideo: Map<string, string[]>;
+} | null> {
+  if (body.table !== "video_members" || body.method !== "DELETE" ||
+      Object.keys(body.primaryKey).length !== 1 || !Object.hasOwn(body.primaryKey, "id")) return null;
+  const id = body.primaryKey.id;
+  if (typeof id !== "string" || id.trim() === "" ||
+      id.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS || /[\u0000\uD800-\uDFFF]/u.test(id)) return null;
+  const def = buildSpreadsheetTableDefs(["video_members"], SPREADSHEET_SCHEMA_TABLES)[0];
+  if (!def || def.mode !== "editable") return null;
+  const hit = writeContextCache.get(def.table);
+  if (hit && now - hit.cachedAt < WRITE_CACHE_TTL_MS) return null;
+  const own = (object: object, key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(object, key);
+    if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_snapshot");
+    return field.value;
+  };
+  const receiptFields = [
+    ...COLD_MEMBER_DELETE_COLUMNS, "__mig0638_snapshot_count", "__mig0638_release_count",
+    ...COLD_MEMBER_DELETE_FKS.flatMap((_, i) => ["expected", "count", "found"].map(
+      field => "__mig0638_fk_" + i + "_" + field)),
+    "__mig0638_release_video_id", "__mig0638_release_event_id", "__mig0638_release_primary_event_id",
+  ];
+  let catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog> | undefined;
+  const members: Record<string, unknown>[] = [];
+  try {
+    const query = buildColdMemberDeleteRead(id);
+    const receipt = await db.prepare(query.statement).bind(...query.binds).all<unknown>();
+    if (!receipt || own(receipt, "success") !== true) throw new Error("invalid_snapshot");
+    const rows = own(receipt, "results");
+    if (!Array.isArray(rows)) throw new Error("invalid_snapshot");
+    const length = own(rows, "length");
+    if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+        length < 2 || length > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 2) throw new Error("invalid_snapshot");
+    for (let i = 0; i < length; i++) {
+      const row = own(rows, String(i));
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("invalid_snapshot");
+      const count = own(row, "__mig0638_catalog_count");
+      const json = own(row, "__mig0638_catalog_json");
+      const cells = Object.fromEntries(receiptFields.map(key => [key, own(row, key)]));
+      if (count === null) {
+        if (json !== null) throw new Error("invalid_snapshot");
+        members.push(cells);
+        continue;
+      }
+      if (catalog || typeof count !== "number" || !Number.isSafeInteger(count) ||
+          count < 1 || count > 64 || typeof json !== "string" || json.length > 128 * 1024 ||
+          Object.values(cells).some(value => value !== null)) throw new Error("invalid_snapshot");
+      const parsed: unknown = JSON.parse(json);
+      if (!Array.isArray(parsed) || parsed.length !== count) throw new Error("invalid_snapshot");
+      catalog = snapshotSpreadsheetWriteCatalog(parsed);
+    }
+    if (!catalog || members.length !== length - 1) throw new Error("invalid_snapshot");
+  } catch {
+    throw new Error("spreadsheet_catalog_read_failed");
+  }
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      ctx.columns.length !== COLD_MEMBER_DELETE_COLUMNS.length ||
+      COLD_MEMBER_DELETE_COLUMNS.some(name => !ctx.columnNames.includes(name)) ||
+      foreignKeys.length !== COLD_MEMBER_DELETE_FKS.length ||
+      COLD_MEMBER_DELETE_FKS.some(expected => !foreignKeys.some(fk =>
+        fk.column === expected.column && fk.referencedTable === expected.referencedTable &&
+        fk.referencedColumn === expected.referencedColumn))) return null;
+  const prepared = prepareSpreadsheetGuardedCrudMutation(ctx, body, operatorId);
+  // The fixed SELECT aliases follow the canonical list, whereas errors and
+  // validation follow the actual catalog FK order. Preserve that ordering.
+  const normalized = members.map(row => {
+    const cells = [...ctx.columnNames, "__mig0638_snapshot_count", "__mig0638_release_count",
+      "__mig0638_release_video_id", "__mig0638_release_event_id", "__mig0638_release_primary_event_id"]
+      .map(key => [key, row[key]] as const);
+    for (let i = 0; i < foreignKeys.length; i++) {
+      const index = COLD_MEMBER_DELETE_FKS.findIndex(fk => fk.column === foreignKeys[i]!.column);
+      for (const field of ["expected", "count", "found"]) {
+        cells.push(["__mig0638_fk_" + i + "_" + field, row["__mig0638_fk_" + index + "_" + field]]);
+      }
+    }
+    return Object.fromEntries(cells);
+  });
+  const validated = validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
+    ctx, foreignKeys, prepared, { success: true, results: normalized },
+  );
+  const plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(ctx, prepared, validated.before, operatorId);
+  writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+  return { ctx, foreignKeys, plan, eventIdsByVideo: validated.eventIdsByVideo };
+}
+
 async function handleCrudWrite(
   c: Context<AppEnv>,
   method: SpreadsheetCrudMethod,
@@ -4822,7 +4961,8 @@ async function handleCrudWrite(
     const slotInsert = await resolveSlotInsertWithCatalog(countedDb, crudBody, user.id);
     const slotPatch = await resolveColdSlotEventPatchWithCatalog(countedDb, crudBody, user.id);
     const slotPlan = slotInsert ?? slotPatch;
-    const { ctx, foreignKeys } = slotPlan ?? catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
+    const memberDelete = await resolveColdMemberDeleteWithCatalog(countedDb, crudBody, user.id);
+    const { ctx, foreignKeys } = slotPlan ?? memberDelete ?? catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
       countedDb,
       crudBody.table,
     );
@@ -4834,6 +4974,9 @@ async function handleCrudWrite(
     if (slotPlan) {
       plan = slotPlan.plan;
       eventIdsByVideo = new Map();
+    } else if (memberDelete) {
+      plan = memberDelete.plan;
+      eventIdsByVideo = memberDelete.eventIdsByVideo;
     } else if (catalogSnapshot) {
       plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(
         ctx, catalogSnapshot.prepared, catalogSnapshot.before, user.id,
