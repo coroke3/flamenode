@@ -549,3 +549,39 @@ test("Issue #674: UTF-8 history bound preserves dense and late Unicode at the ex
     }
   }
 });
+
+test("Issue #674: lookup derives both historical and V1 identities from one captured PK", () => {
+  const keys = ["left", "right", "e\u0301", "é", "0", "__proto__", "constructor"];
+  const values = ["a:b", "日本語", "😀", "7", "x", "x:y:z"];
+  for (const first of keys) for (const second of keys.filter(key => key !== first)) {
+    for (const left of values) for (const right of values) {
+      const entries = [[first, left], [second, right]];
+      const plain = Object.freeze(Object.fromEntries(entries));
+      const expected = {
+        table_name: "video_events",
+        v1: buildSpreadsheetAuditIdentityV1(plain),
+        legacy: { context: "admin_spreadsheet", target_id: spreadsheetRecordIdFromPk(plain) },
+      };
+      assert.deepEqual(buildSpreadsheetAuditHistoryLookup("video_events", plain), expected);
+      const reads = [];
+      const observed = Object.create(null);
+      for (const [key, value] of entries) Object.defineProperty(observed, key, {
+        enumerable: true,
+        get() {
+          reads.push(key);
+          return reads.filter(name => name === key).length === 1 ? value : "changed";
+        },
+      });
+      assert.deepEqual(buildSpreadsheetAuditHistoryLookup("video_events", observed), expected);
+      assert.deepEqual(reads, Object.keys(plain));
+      assert.deepEqual(parseSpreadsheetAuditIdentityV1(expected.v1),
+        [...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    }
+  }
+  let reads = 0;
+  const invalid = { get id() { reads++; return ""; } };
+  assert.throws(() => buildSpreadsheetAuditHistoryLookup("video_events", invalid), /missing_primary_key/);
+  assert.equal(reads, 1);
+  assert.throws(() => buildSpreadsheetAuditHistoryLookup("", invalid), /unknown_table/);
+  assert.equal(reads, 1);
+});

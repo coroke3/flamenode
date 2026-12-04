@@ -130,8 +130,12 @@ export function buildSpreadsheetAuditHistoryLookup(
   primaryKey: Record<string, string>,
 ): SpreadsheetAuditHistoryLookup {
   if (!tableName || typeof tableName !== "string") throw new Error("unknown_table");
+  // Capture the same own enumerable fields for both encodings, preserving
+  // CURRENT insertion order for localeCompare ties. A retained input must
+  // not produce two different identities if its properties change on read.
+  const capturedPk = Object.fromEntries(Object.entries(primaryKey));
   // Validate once through V1, including no NUL or missing components.
-  const v1 = buildSpreadsheetAuditIdentityV1(primaryKey);
+  const v1 = buildSpreadsheetAuditIdentityV1(capturedPk);
   return {
     table_name: tableName,
     v1,
@@ -139,7 +143,7 @@ export function buildSpreadsheetAuditHistoryLookup(
     // encoding for historical lookup only. This may collide across tuples.
     legacy: {
       context: "admin_spreadsheet",
-      target_id: Object.entries(primaryKey)
+      target_id: Object.entries(capturedPk)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([, value]) => value)
         .join(":"),
