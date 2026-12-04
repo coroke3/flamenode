@@ -7895,6 +7895,41 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
     assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentReport);
+    // A numerically different raw token must not be rounded into an accepted
+    // sample count or profiler resolution by JSON.parse.
+    for (const [field, ordinary, altered] of [
+      ["samplesPerKind", String(MIN_SAMPLES), "50.000000000000001"],
+      ["samplesPerKind", String(MIN_SAMPLES), "49.999999999999999"],
+      ["resolutionMs", "0.1", "0.100000000000000001"],
+      ["resolutionMs", "0.1", "0.099999999999999999"],
+    ]) {
+      const changed = reportJson.replace('"' + field + '":' + ordinary,
+        '"' + field + '":' + altered);
+      assert.notEqual(changed, reportJson);
+      assert.deepEqual(JSON.parse(changed), report);
+      fs.writeFileSync(reportPath, changed);
+      assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON numeric receipt changes during decoding/);
+      assert.equal(fs.readFileSync(reportPath, "utf8"), changed);
+    }
+    for (const raw of ["1e400", "1e-400", "9007199254740993"]) {
+      const changed = '{"opaqueNumber":' + raw + ',' + reportJson.slice(1);
+      fs.writeFileSync(reportPath, changed);
+      assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON numeric receipt changes during decoding/);
+      assert.equal(fs.readFileSync(reportPath, "utf8"), changed);
+    }
+    const equivalentNumbers = reportJson
+      .replace('"samplesPerKind":' + MIN_SAMPLES, '"samplesPerKind":5e1')
+      .replace('"resolutionMs":0.1', '"resolutionMs":0.1000');
+    assert.notEqual(equivalentNumbers, reportJson);
+    assert.deepEqual(JSON.parse(equivalentNumbers), report);
+    fs.writeFileSync(reportPath, equivalentNumbers);
+    assert.deepEqual(verifyBenchmarkReportFiles(args), {
+      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
+    });
+    assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentNumbers);
+    fs.writeFileSync(reportPath, reportJson);
+
     // Read the original UTF-8 bytes without silently replacing malformed input.
     // A legitimately encoded U+FFFD is data, not a decoding error.
     const unicodeReport = '{"encodingDiagnostic":"日本😀�",' + reportJson.slice(1);

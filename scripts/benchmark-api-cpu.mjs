@@ -5804,9 +5804,26 @@ export function reconcileBenchmarkCampaignSelection(meta, results) {
 // unambiguous evidence receipt. Walk the original valid JSON iteratively;
 // keys in separate objects are independent, including within arrays.
 // Decode escaped property names so "meta" and "m\u0065ta" cannot coexist.
+// Compare decimal spellings without allowing JSON.parse's binary rounding
+// to change the evidence. JSON.stringify's own shortest spelling is the
+// reference; equivalent decimal notation (e.g. 50.0 or 5e1) remains valid.
+function benchmarkJsonDecimalIdentity(token) {
+  const [, sign, whole, fraction = "", exponentText = "0"] =
+    /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  const coefficient = digits.replace(/0+$/, "");
+  const exponent = Number(exponentText);
+  if (!Number.isSafeInteger(exponent)) return null;
+  const power = exponent - fraction.length + digits.length - coefficient.length;
+  if (!Number.isSafeInteger(power)) return null;
+  return sign + coefficient + "e" + power;
+}
+
 function parseUniqueBenchmarkJson(source, duplicateMessage) {
   const value = JSON.parse(source);
   const stack = [];
+  const numberToken = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
     if (ch === "{") {
@@ -5815,6 +5832,18 @@ function parseUniqueBenchmarkJson(source, duplicateMessage) {
       stack.push(null);
     } else if (ch === "}" || ch === "]") {
       stack.pop();
+    } else if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      // Syntax was validated above; consume the entire numeric token,
+      // never digits in a JSON string. Canonical writer output is the fast path.
+      numberToken.lastIndex = i;
+      const token = numberToken.exec(source)[0];
+      const number = Number(token);
+      const shortest = String(number);
+      if (!Number.isFinite(number) || (token !== shortest
+        && benchmarkJsonDecimalIdentity(token) !== benchmarkJsonDecimalIdentity(shortest))) {
+        throw new Error("benchmark JSON numeric receipt changes during decoding");
+      }
+      i = numberToken.lastIndex - 1;
     } else if (ch === '"') {
       const start = i;
       let escaped = false;
