@@ -248,6 +248,12 @@ Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の
 - 実行済み: 実際のソース・恒久テストをモジュール境界のみ除去した隔離V8で、D1 16/16・713 assertions、Queue 28/28・730 assertions、合計44/44・1,443 assertions PASS。ASCII decoder/encoder、synthetic HTTP stream、AbortSignal、hash形式とassert adapterを使用（暗号ハッシュ実測、ネイティブNode/全4レポートsuite、実account/CPU/billingではない）。初回抽出時のshebang構文エラーは書込前に修正。既存R2/KV native reduced 5/5は旧blob限定。
 - 再現: `node --test scripts/report-free-tier-{kv,r2,d1,queue}-usage.test.mjs`（shell glob非対応環境では4パスを列挙）、`node scripts/check-free-tier-budget.mjs`、`npm run check:project-docs`、必須CIは正確な統合HEADに対し一度。承認済みread-only accountで同一完了UTC日のKV/D1/Queueと対応月のR2を照会し、実際のDashboard/usage-billing、account/query/window、inventory/peak/attributionの各証跡を照合するまでNOT_VERIFIED。追加provider照会、CostGuard、operation_mode、resource、production変更なし。
 
+#### Queue 観測時刻の同一性（#973、2026-12-04）
+
+- 既存の累積修正 `d3546be86704fc014863f93fe1ef8baa8f3cccdb` を選択。バックログ・consumer concurrency・optional delayed backlog の同一Queue内のサンプルはUTC秒と有効な小数部で識別する。妥当な日付・時刻を検証し、同一時刻の異なる表記は重複としてNOT_VERIFIEDとする。別Queue、異なるサブミリ秒、妥当な閏日と日境界を維持する。追加照会や利用量判定・CostGuard・operation_modeの変更なし。
+- 既存の [owner-assist 証跡](https://github.com/coroke3/flamenode/pull/973#issuecomment-7404343921) は隔離273 assertionsとnative reduced 68 behavior assertions。今回、実際の日時helperを抽出して独立UTC算術と照合: 2,700妥当スケジュール（5 UTC日、6時刻、10 offset、9小数部）、150不正日付、8,250 assertions PASS。旧helperの妥当入力受入も確認。これは全4レポートsuite、実Cloudflare、billing、CPUの測定ではない。
+- 既存公開HEADの [CI 47283478907](https://github.com/coroke3/flamenode/actions/runs/47283478907) は必須2 job SUCCESS、optional benchmark SKIPPED。新HEADへ継承しない。既存4 reporter suite・予算checker・project-docsと必須CIを新HEADで一度確認し、独立レビューと実account照合までDraft/NOT_VERIFIEDを維持。rollbackはレビュー済みの限定revert。
+
 ### Cloudflare D1 Free Tier 使用量レポート（read-only）
 
 - 実行: `node scripts/report-free-tier-d1-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-d1-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
