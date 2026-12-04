@@ -8164,6 +8164,43 @@ test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late
 });
 
 
+test("MIG-0639: benchmark byte receipts use native view length and preserve exact visible bytes", async () => {
+  for (const mode of ["plain", "buffer", "length", "byteLength", "accessor", "byteAccessor", "subclass"]) {
+    for (const limit of [5, 6, 7]) {
+      let reads = 0, cancels = 0, releases = 0;
+      const response = {status: 200, headers: new Headers(), body: {getReader() { return {
+        async read() {
+          if (reads === 2) { reads++; return {done: true, value: undefined}; }
+          const backing = Uint8Array.from([99, 1 + reads * 3, 2 + reads * 3, 3 + reads * 3, 99]);
+          let value = backing.subarray(1, 4);
+          if (mode === "buffer") value = Buffer.from(value);
+          if (mode === "length" || mode === "byteLength") Object.defineProperty(value, mode, {value: 0});
+          if (mode === "accessor" || mode === "byteAccessor") Object.defineProperty(value,
+            mode === "accessor" ? "length" : "byteLength", {get() {throw Error("adapter metadata");}});
+          if (mode === "subclass") { class Bytes extends Uint8Array {} value = new Bytes(value); }
+          reads++;
+          return {done: false, value};
+        },
+        cancel() {cancels++;},
+        releaseLock() {releases++;},
+      };}}};
+      const pending = fetchWithDeadline("http://127.0.0.1:1/fixture", {}, {
+        maxResponseBytes: limit, fetchImpl: async () => response,
+      });
+      if (limit < 6) {
+        await assert.rejects(pending, error => error.cause?.message === "benchmark response exceeds byte limit");
+        assert.equal(reads, 2);
+        assert.equal(cancels, 1);
+      } else {
+        assert.deepEqual([...new Uint8Array(await (await pending).arrayBuffer())], [1,2,3,4,5,6]);
+        assert.equal(reads, 3);
+        assert.equal(cancels, 0);
+      }
+      assert.equal(releases, 1);
+    }
+  }
+});
+
 test("MIG-0639: inspector discovery admits one bounded local target without redirecting", async () => {
   const { once } = await import("node:events");
   const target = url => [{ webSocketDebuggerUrl: url }];

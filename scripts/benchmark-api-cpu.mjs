@@ -4250,6 +4250,10 @@ const DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS = { encoding: "utf8", timeout: 10_00
 export const MAX_BENCHMARK_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_BENCHMARK_RESPONSE_CHUNKS = 65_536;
 
+const benchmarkTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const benchmarkByteChunkTag = Object.getOwnPropertyDescriptor(benchmarkTypedArrayPrototype, Symbol.toStringTag).get;
+const benchmarkByteChunkLength = Object.getOwnPropertyDescriptor(benchmarkTypedArrayPrototype, "byteLength").get;
+
 function discardBenchmarkBody(response) {
   try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch {}
 }
@@ -4306,12 +4310,19 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
         if (chunks.length === MAX_BENCHMARK_RESPONSE_CHUNKS) {
           throw new Error("benchmark response exceeds chunk limit");
         }
-        if (!(value instanceof Uint8Array)) throw new Error("benchmark response has invalid byte chunk");
-        if (value.byteLength > maxResponseBytes - total) {
+        // Use the native typed-array slots for the byte receipt and copy.
+        // Adapter-supplied properties must not change the measured body.
+        if (benchmarkByteChunkTag.call(value) !== "Uint8Array") {
+          throw new Error("benchmark response has invalid byte chunk");
+        }
+        const length = benchmarkByteChunkLength.call(value);
+        if (length > maxResponseBytes - total) {
           throw new Error("benchmark response exceeds byte limit");
         }
-        total += value.byteLength;
-        chunks.push(Buffer.from(value));
+        const copy = Buffer.allocUnsafe(length);
+        Uint8Array.prototype.set.call(copy, value);
+        total += length;
+        chunks.push(copy);
       }
       return Buffer.concat(chunks, total);
     };
