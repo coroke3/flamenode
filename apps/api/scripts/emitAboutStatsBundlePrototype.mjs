@@ -20,6 +20,38 @@ function isAboutStats(value) {
     );
 }
 
+// Match the build loader's unique-member rule on the bounded local artifact.
+// Keep this CLI dependency-free; use the same iterative scan as
+// apps/site/src/lib/publicDataLoader.ts until a shared build parser is owned.
+function parseUniqueSnapshotJson(text) {
+  const parsed = JSON.parse(text);
+  const stack = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      stack.push(ch === "{" ? new Set() : null);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === '"') {
+      const start = i++;
+      let escaped = false;
+      while (text[i] !== '"') {
+        if (text[i] === "\\") { escaped = true; i++; }
+        i++;
+      }
+      let next = i + 1;
+      while (text[next] === " " || text[next] === "\t" ||
+          text[next] === "\r" || text[next] === "\n") next++;
+      if (text[next] !== ":") continue;
+      const members = stack[stack.length - 1];
+      const key = escaped ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
+      if (!members || members.has(key)) throw new Error("Ambiguous snapshot JSON member");
+      members.add(key);
+    }
+  }
+  return parsed;
+}
+
 export function createAboutStatsBundleDescriptor(snapshotText, activationEpoch) {
   if (typeof snapshotText !== "string" || Buffer.byteLength(snapshotText, "utf8") > ABOUT_STATS_BUNDLE_MAX_BYTES) {
     throw new Error("about-stats bundle: snapshot exceeds 64 KiB");
@@ -29,7 +61,7 @@ export function createAboutStatsBundleDescriptor(snapshotText, activationEpoch) 
   }
   let envelope;
   try {
-    envelope = JSON.parse(snapshotText);
+    envelope = parseUniqueSnapshotJson(snapshotText);
   } catch {
     throw new Error("about-stats bundle: invalid snapshot JSON");
   }

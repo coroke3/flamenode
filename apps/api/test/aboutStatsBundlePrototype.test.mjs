@@ -256,6 +256,40 @@ test("U02b prototype rejects malformed, missing, fractional and negative count p
   }
 });
 
+test("U02b build emitter agrees with site loader on unique JSON members", async t => {
+  const { parseUniqueSnapshotJson } = await import("../../site/src/lib/publicDataLoader.ts");
+  const good = snapshot(statsA);
+  const goodCases = [
+    good, "\n  " + good + " \t",
+    good.replace('"generation":', '"gener\\u0061tion":'),
+    good.slice(0, -1) + ',"fixtureMetadata":[{"note":"a"},{"note":"b"}]}',
+    good.slice(0, -1) + ',"fixtureMetadata":{"note":"a \\"quoted\\" : { [ } ]"}}',
+  ];
+  const expected = createAboutStatsBundleDescriptor(good, 7);
+  for (const raw of goodCases) {
+    assert.doesNotThrow(() => parseUniqueSnapshotJson(raw));
+    assert.deepEqual(createAboutStatsBundleDescriptor(raw, 7), expected);
+  }
+  // Equal duplicate values are still ambiguous producer receipts. Exercise
+  // literal and equivalent escaped keys, at the envelope and nested levels.
+  const duplicateCases = [
+    good.replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1'),
+    good.replace('"generation":"same-code-sha"', '"generation":"same-code-sha","gener\\u0061tion":"same-code-sha"'),
+    good.replace('"publicVideos":120', '"publicVideos":120,"publicVideos":120'),
+    good.replace('"creators":42', '"creators":42,"cre\\u0061tors":42'),
+    good.slice(0, -1) + ',"fixtureMetadata":{"note":1,"n\\u006fte":1}}',
+  ];
+  const f = boundedEmitterFixture(t);
+  for (const raw of duplicateCases) {
+    assert.throws(() => parseUniqueSnapshotJson(raw), /Ambiguous snapshot JSON member/);
+    assert.throws(() => createAboutStatsBundleDescriptor(raw, 7), /invalid snapshot JSON/);
+    fs.writeFileSync(f.input, raw);
+    assert.throws(() => f.call(), /invalid snapshot JSON/);
+    assert.equal(fs.existsSync(f.output), false);
+  }
+});
+
+
 test("U02b prototype enforces the 64 KiB snapshot, payload and descriptor ceilings", () => {
   const tooLarge = { publicVideos: 1, creators: 2, events: "x".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES) };
   const payloadJson = JSON.stringify(tooLarge);
