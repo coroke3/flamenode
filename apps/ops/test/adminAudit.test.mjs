@@ -3491,3 +3491,55 @@ test("MIG-0733 U02: cancelling an unpinned SQL-NULL receipt or a nonfinal payloa
     assert.equal(calls,cancel||status===404?1:2);
   }
 });
+
+test("MIG-0733 U03b: dry-run, restore and settings retire stalled final JSON bodies", async () => {
+  const patch = {
+    normal_retention_days: 30,
+    restorable_retention_days: 90,
+    long_audit_retention_days: 365,
+    max_payload_bytes: 100000,
+    compact_after_days: 30,
+  };
+  const cases = [
+    ["dry-run", api => api.dryRun("aud-1", "operator reason")],
+    ["restore", api => api.restore("aud-1", "operator reason", "RESTORE aud-1", false)],
+    ["settings", api => api.saveSettings(patch)],
+  ];
+  for (const [name, invoke] of cases) {
+    let calls = 0;
+    let bodyReads = 0;
+    let signal;
+    const api = createAdminAuditApi(async (_path, init) => {
+      calls++;
+      assert.equal(init.method, "POST", name);
+      assert.equal(init.redirect, "error", name);
+      signal = init.signal;
+      return {
+        status: 200,
+        ok: true,
+        type: "basic",
+        redirected: false,
+        headers: { get: () => null },
+        json() {
+          bodyReads++;
+          return new Promise(() => {});
+        },
+      };
+    }, 5);
+    const result = await invoke(api);
+    assert.deepEqual(result, {status:"unavailable"}, name);
+    assert.equal(calls, 1, name + " must not replay a write");
+    assert.equal(bodyReads, 1, name + " reads the final body once");
+    assert.ok(signal instanceof AbortSignal, name);
+    assert.equal(signal.aborted, true, name + " aborts the stalled body");
+    if (name === "restore") assert.equal(auditRestoreNeedsReadback(result), true);
+  }
+
+  let fastSignal;
+  const fast = createAdminAuditApi(async (_path, init) => {
+    fastSignal = init.signal;
+    return new Response(JSON.stringify({ok:true}), {status:200,headers:{"content-type":"application/json"}});
+  }, 50);
+  assert.deepEqual(await fast.saveSettings(patch), {status:"ok",data:{ok:true}});
+  assert.equal(fastSignal.aborted, false, "a timely receipt clears the deadline");
+});

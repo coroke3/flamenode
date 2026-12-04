@@ -323,7 +323,41 @@ function validAuditRestoreHistory(data: AdminAuditRestoreResponse): boolean {
   return true;
 }
 
-export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
+const AUDIT_MUTATION_BODY_DEADLINE_MS = 5_000;
+
+/** Bound only final JSON decoding, after response headers and route-specific
+ * receipt checks. An unknown write result must flow into the existing
+ * readback fence; never retry an audit mutation automatically. */
+function withAuditMutationBodyDeadline(fetchFn: OpsFetch, deadlineMs: number): OpsFetch {
+  return async (input, init) => {
+    const controller = new AbortController();
+    const response = await fetchFn(input, { ...init, signal: controller.signal });
+    return new Proxy(response, {
+      get(target, property) {
+        if (property === "json") {
+          return () => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const body = Promise.resolve().then(() => target.json());
+            const deadline = new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                controller.abort();
+                reject(new Error("audit_mutation_body_timeout"));
+              }, deadlineMs);
+            });
+            return Promise.race([body, deadline]).finally(() => {
+              if (timer !== undefined) clearTimeout(timer);
+            });
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+}
+
+export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init, responseBodyDeadlineMs = AUDIT_MUTATION_BODY_DEADLINE_MS): AuditAuditApi {
+  const boundedMutationFetch = withAuditMutationBodyDeadline(fetchFn, responseBodyDeadlineMs);
   // All five admin-read endpoints return complete JSON envelopes, including
   // each application-level payload chunk. HTTP partial responses are not
   // those chunks. A range-marked 404 must not become evidence of SQL NULL.
@@ -375,7 +409,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       // SA-010 reads private current/target snapshots. Do not forward its
       // POST through a redirect or decode a non-direct result as a conflict.
       const directFetch: OpsFetch = async (input, init) => {
-        const response = await fetchFn(input, { ...init, redirect: "error" });
+        const response = await boundedMutationFetch(input, { ...init, redirect: "error" });
         if (response.redirected || response.type === "opaque" ||
             response.type === "opaqueredirect" || response.type === "error" ||
             !Number.isInteger(response.status) ||
@@ -408,7 +442,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       }
       // Do not follow a redirect with this destructive body, including 307/308.
       const directFetch: OpsFetch = async (input, init) => {
-        const response = await fetchFn(input, { ...init, redirect: "error" });
+        const response = await boundedMutationFetch(input, { ...init, redirect: "error" });
         if (response.redirected || response.type === "opaque" ||
             response.type === "opaqueredirect" || response.type === "error" ||
             ![200,400,401,403,409,413].includes(response.status) ||
@@ -441,7 +475,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       // audited settings mutation. Do not follow redirects or retry the POST.
       let status = 0;
       const directFetch: OpsFetch = async (input, init) => {
-        const response = await fetchFn(input, { ...init, redirect: "error" });
+        const response = await boundedMutationFetch(input, { ...init, redirect: "error" });
         if (response.redirected || response.type === "opaque" ||
             response.type === "opaqueredirect" || response.type === "error" ||
             ![200, 400, 401, 413].includes(response.status) ||
