@@ -111,51 +111,61 @@ export async function loadR2PrebuiltHtml(
     return fail("r2_read_failed");
   }
   // The route data says the page is public, so a missing page is a build gap, not a 404.
-  if (!object) return fail("html_missing");
+  if (object === null) return fail("html_missing");
+  let body: ReadableStream | undefined;
   // R2 GET may already have opened a body stream. Never leave it unread when
   // identity/size/MIME validation rejects the object (or a 503 is returned).
-  // A failed cancellation must not turn the stable 503 + rebuild into a throw.
-  const rejectCorruptObject = async (): Promise<R2HtmlResult> => {
+  // Start cancellation immediately, but do not put the response or rebuild
+  // notification behind an arbitrarily slow provider cleanup promise.
+  const cancelUnusedBody = (): void => {
     try {
-      await object.body?.cancel?.();
+      void Promise.resolve(body?.cancel?.()).catch(() => undefined);
     } catch {
-      // Best-effort resource cleanup; corruption remains a retryable build gap.
+      // Synchronous adapter errors and asynchronous rejections are best effort.
     }
+  };
+  const rejectCorruptObject = (): R2HtmlResult => {
+    cancelUnusedBody();
     return fail("corrupt_data");
   };
   // Identity, not generation: the object must be this entity's page at this route key.
-  // Unpublish and slug changes are fenced earlier (KV deny:, consumer delete, another route key),
-  // and the route generation moves with almost every data build, so it is diagnostic only.
-  const meta = object.customMetadata;
-  if (
-    !meta ||
-    meta.kind !== decision.kind ||
-    meta.key !== decision.key ||
-    typeof meta.id !== "string" ||
-    meta.id !== canonicalEntityId(decision.kind, decision.id)
-  ) {
-    return rejectCorruptObject();
-  }
-  const contentType = object.httpMetadata?.contentType ?? "";
-  if (!object.body || !Number.isFinite(object.size) || (object.size ?? 0) <= 0 ||
-      !/^text\/html(?:\s*;|$)/i.test(contentType)) {
-    return rejectCorruptObject();
-  }
-  // An older generation is still this page: serve it and ask for one (deduplicated) rebuild.
-  const rebuild = meta.generation !== decision.generation
-    ? requestRebuild(queue, decision, "stale_generation", now)
-    : undefined;
-  // HEAD sends no body; release the R2 stream instead of leaving it open.
-  if (method === "HEAD") await Promise.resolve(object.body.cancel?.()).catch(() => undefined);
-  return {
-    action: "serve",
-    rebuild,
-    response: new Response(method === "HEAD" ? null : object.body, {
+  // Unpublish and slug changes are fenced earlier; generation remains diagnostic.
+  let response: Response;
+  let stale: boolean;
+  try {
+    body = object?.body;
+    const meta = object?.customMetadata;
+    if (!meta || meta.kind !== decision.kind || meta.key !== decision.key ||
+        typeof meta.id !== "string" || meta.id !== canonicalEntityId(decision.kind, decision.id)) {
+      return rejectCorruptObject();
+    }
+    const contentType = object?.httpMetadata?.contentType;
+    const size = object?.size;
+    // BodyInit also accepts strings, buffers and other coercible values. R2
+    // GET must instead supply an actual unlocked stream, even for HEAD.
+    if (!(body instanceof ReadableStream) || body.locked ||
+        typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 ||
+        typeof contentType !== "string" || !/^text\/html(?:\s*;|$)/i.test(contentType)) {
+      return rejectCorruptObject();
+    }
+    stale = meta.generation !== decision.generation;
+    // Invalid header values or an unusable GET stream can throw. Reject
+    // before admitting a stale marker; never buffer/read the HTML here.
+    response = new Response(method === "HEAD" ? null : body, {
       status: 200,
       headers: {
         "Content-Type": contentType,
         "Cache-Control": "public, max-age=0, must-revalidate",
       },
-    }),
-  };
+    });
+  } catch {
+    return rejectCorruptObject();
+  }
+  // An older generation is still this page: serve it and ask for one (deduplicated) rebuild.
+  const rebuild = stale
+    ? requestRebuild(queue, decision, "stale_generation", now)
+    : undefined;
+  // HEAD sends no body; release the R2 stream instead of leaving it open.
+  if (method === "HEAD") cancelUnusedBody();
+  return { action: "serve", rebuild, response };
 }

@@ -7,10 +7,13 @@ import { existsSync } from "node:fs";
 import { RESERVED_ROOT_SLUGS, buildRouteMap } from "../apps/site/src/lib/routeMap.ts";
 import gateway, { resetGatewayCaches } from "../apps/site/src/gateway/index.ts";
 import { loadR2PrebuiltHtml, resetRebuildMemory } from "../apps/site/src/gateway/r2Html.ts";
+import { evaluateVisibility } from "../apps/site/src/gateway/visibility.ts";
 import {
   FIXED_PUBLIC_PAGES,
   PUBLIC_ASSET_FILES,
   ROUTE_SHARD_COUNT,
+  MAX_ROUTE_SHARD_BYTES,
+  MAX_ROUTE_SHARD_CHUNKS,
   buildRouteShards,
   isValidResolution,
   revocationKey,
@@ -1135,6 +1138,89 @@ test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD 
   assert.equal(headCancels, 1, "HEAD must still release the body stream");
 });
 
+test("MIG-0411: stalled unused R2 body cancellation never blocks response or rebuild", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  const metadata = {
+    kind: decision.kind, id: decision.id, key: decision.key, generation: decision.generation,
+  };
+  for (const [method, corrupt, stale] of [
+    ["GET", true, false], ["HEAD", true, false], ["HEAD", false, true], ["HEAD", false, false],
+  ]) {
+    for (const rejectCleanup of [false, true]) {
+      resetRebuildMemory();
+      let settle;
+      let cancels = 0;
+      const sends = [];
+      const body = new ReadableStream({
+        cancel() {
+          cancels++;
+          return new Promise((resolve, reject) => {
+            settle = () => rejectCleanup ? reject(new Error("late cancel failure")) : resolve();
+          });
+        },
+      });
+      const object = {
+        body, size: 18,
+        httpMetadata: { contentType: corrupt ? "application/json" : "text/html" },
+        customMetadata: { ...metadata, generation: stale ? "previous" : GENERATION },
+      };
+      const pending = loadR2PrebuiltHtml({ get: async () => object }, decision, method,
+        { send: async message => { sends.push(message); } }, 1000);
+      try {
+        // A turn boundary, not a wall-clock performance assertion. Cancellation
+        // remains deliberately pending until after the returned receipt.
+        const result = await Promise.race([
+          pending, new Promise(resolve => setImmediate(() => resolve(null))),
+        ]);
+        assert.ok(result, method + ": must settle while cancellation is pending");
+        assert.equal(cancels, 1);
+        if (corrupt) {
+          assert.equal(result.action, "unavailable");
+          assert.equal(result.reason, "corrupt_data");
+        } else {
+          assert.equal(result.action, "serve");
+          assert.equal(result.response.status, 200);
+          assert.equal(result.response.body, null);
+        }
+        await result.rebuild;
+        assert.deepEqual(sends.map(message => message.reason),
+          corrupt ? ["corrupt_data"] : stale ? ["stale_generation"] : []);
+      } finally {
+        settle?.();
+        // Also drain the predecessor on assertion failure; do not leave a
+        // pending test promise or unhandled rejection.
+        await pending;
+        resetRebuildMemory();
+      }
+    }
+  }
+});
+
+test("MIG-0411: synchronous unused-body cancellation errors preserve GET denial and HEAD", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  for (const [method, corrupt] of [["GET", true], ["HEAD", false]]) {
+    let cancels = 0;
+    const body = new ReadableStream();
+    body.cancel = () => { cancels++; throw new Error("synchronous cleanup failure"); };
+    const result = await loadR2PrebuiltHtml({ get: async () => ({
+      body,
+      size: 18,
+      httpMetadata: { contentType: corrupt ? "application/json" : "text/html" },
+      customMetadata: { kind: decision.kind, id: decision.id, key: decision.key, generation: decision.generation },
+    }) }, decision, method);
+    assert.equal(cancels, 1);
+    assert.equal(result.action, corrupt ? "unavailable" : "serve");
+    if (corrupt) assert.equal(result.reason, "corrupt_data");
+    else assert.equal(result.response.body, null);
+  }
+});
+
 test("MIG-0411 T06: rejected and synchronously throwing sends do not suppress the next request", async () => {
   const decision = {
     action: "serve", kind: "event", id: "spring-fest-2026",
@@ -1179,49 +1265,6 @@ test("MIG-0411 T06: rejected and synchronously throwing sends do not suppress th
   const sameWindow = await loadR2PrebuiltHtml(r2, decision, "GET", queue, 62002);
   assert.equal(sameWindow.rebuild, undefined, "the newer success retains its dedup marker");
   assert.equal(sends, 2);
-});
-
-test("MIG-0411 follow-up: replacing an expired marker preserves an unrelated live marker at capacity", async () => {
-  const decision = (id) => ({
-    action: "serve", kind: "event", id, key: "event/" + id, generation: GENERATION,
-  });
-  const missing = { get: async () => null };
-  const sent = [];
-  const queue = { send: async (message) => { sent.push(message.key); } };
-  let finishDelayed;
-  resetRebuildMemory();
-  try {
-    const expired = decision("expired");
-    const live = decision("live");
-    // The older R2 read finishes later than the newer one. The insertion
-    // order therefore differs from the timestamp order without clock rollback.
-    const delayed = loadR2PrebuiltHtml({
-      get: () => new Promise((resolve) => { finishDelayed = resolve; }),
-    }, expired, "GET", queue, 0);
-    const first = await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000);
-    await first.rebuild;
-    finishDelayed(null);
-    await (await delayed).rebuild;
-    for (let index = 0; index < 254; index++) {
-      await (await loadR2PrebuiltHtml(missing, decision("fill-" + index), "GET", queue, 60000)).rebuild;
-    }
-    assert.equal(sent.length, 256);
-    // The existing expired key may be replaced at the exact interval.
-    const replacement = await loadR2PrebuiltHtml(missing, expired, "GET", queue, 60000);
-    await replacement.rebuild;
-    assert.equal(sent.length, 257);
-    // No new map slot was needed; the unrelated oldest live marker survives.
-    const duplicate = await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000);
-    assert.equal(duplicate.rebuild, undefined);
-    assert.equal(sent.filter((key) => key === live.key).length, 1);
-    // A genuinely new key at capacity still evicts the oldest marker.
-    await (await loadR2PrebuiltHtml(missing, decision("new"), "GET", queue, 60000)).rebuild;
-    await (await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000)).rebuild;
-    assert.equal(sent.filter((key) => key === live.key).length, 2);
-    assert.equal(sent.length, 259);
-  } finally {
-    resetRebuildMemory();
-  }
 });
 
 test("MIG-0411 follow-up: bounded-map eviction and same-time marker reuse preserve the newer retry", async () => {
@@ -1276,3 +1319,804 @@ test("MIG-0411 follow-up: bounded-map eviction and same-time marker reuse preser
   }
 });
 
+
+
+test("MIG-0411: response construction failures use the corrupt HTML rebuild path", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+    canonicalPath: "/event/spring-fest-2026",
+  };
+  for (const generation of [GENERATION, "previous"]) {
+    for (const method of ["GET", "HEAD"]) {
+      for (const contentType of ["text/html; charset=utf-8\r\nX-Invalid: 1", "text/html; x=\u0000", "text/html; \u0100"]) {
+        resetRebuildMemory();
+        let cancels = 0, gets = 0;
+        const sends = [];
+        const result = await loadR2PrebuiltHtml({ get: async () => {
+          gets++;
+          return {
+            body: new ReadableStream({ cancel() { cancels++; } }), size: 18,
+            httpMetadata: { contentType }, customMetadata: { ...EVENT_META, generation },
+          };
+        } }, decision, method, { send: async message => { sends.push(message); } }, 1000);
+        assert.equal(result.action, "unavailable");
+        assert.equal(result.reason, "corrupt_data");
+        await result.rebuild;
+        assert.equal(cancels, 1);
+        assert.equal(gets, 1);
+        assert.deepEqual(sends.map(message => message.reason), ["corrupt_data"]);
+      }
+    }
+    for (const unusable of ["locked", "disturbed"]) {
+      resetRebuildMemory();
+      const body = new Response("<html>r2</html>").body;
+      const reader = body.getReader();
+      if (unusable === "disturbed") {
+        await reader.read();
+        reader.releaseLock();
+      }
+      const sends = [];
+      try {
+        const result = await loadR2PrebuiltHtml({ get: async () => ({
+          body, size: 15, httpMetadata: { contentType: "text/html" },
+          customMetadata: { ...EVENT_META, generation },
+        }) }, decision, "GET", { send: async message => { sends.push(message); } }, 1000);
+        assert.equal(result.action, "unavailable");
+        assert.equal(result.reason, "corrupt_data");
+        await result.rebuild;
+        assert.deepEqual(sends.map(message => message.reason), ["corrupt_data"]);
+      } finally {
+        if (unusable === "locked") reader.releaseLock();
+      }
+    }
+  }
+  for (const method of ["GET", "HEAD"]) {
+    const { env, calls } = createEnv({ queue: true, r2: async () => ({
+      body: new Response("<html>r2</html>").body, size: 15,
+      httpMetadata: { contentType: "text/html; x=\u0000" },
+      customMetadata: { ...EVENT_META, generation: "previous" },
+    }) });
+    const result = await get("/event/spring-fest-2026", env, { method });
+    assert.equal(result.status, 503);
+    assert.equal(result.headers.get("cache-control"), "no-store, private");
+    assert.deepEqual(calls.r2, ["event/spring-fest-2026/index.html"]);
+    assert.deepEqual(calls.rebuild.map(message => message.reason), ["corrupt_data"]);
+    if (method === "HEAD") assert.equal(await result.text(), "");
+  }
+  resetRebuildMemory();
+});
+
+
+test("MIG-0411: R2 HTML requires a real stream and exact metadata types for GET and HEAD", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  const makeObject = generation => ({
+    body: new Response("<html>r2</html>").body, size: 15,
+    httpMetadata: { contentType: "text/html" },
+    customMetadata: { ...EVENT_META, generation },
+  });
+  const cases = [
+    ["undefined receipt", () => undefined], ["false receipt", () => false],
+    ["number receipt", () => 42], ["string receipt", () => "x"], ["array receipt", () => []],
+    ...["text", new Uint8Array([65]), new ArrayBuffer(1), new Blob(["x"]),
+      new URLSearchParams("a=1"), {}, { toString() { return "<html>fake</html>"; } },
+      Object.create(ReadableStream.prototype), null, undefined]
+      .map((value, i) => ["invalid body " + i, o => ({ ...o, body: value })]),
+    ...[0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, "15", undefined, null]
+      .map((size, i) => ["invalid size " + i, o => ({ ...o, size })]),
+    ...[null, undefined, 42, ["text/html"], { toString() { return "text/html"; } },
+      { toString() { throw Error("MIME coercion"); } }]
+      .map((contentType, i) => ["invalid MIME " + i, o => ({ ...o, httpMetadata: { contentType } })]),
+    ["body getter", o => ({ ...o, get body() { throw Error("bad body"); } })],
+    ["metadata getter", o => ({ ...o, get customMetadata() { throw Error("bad metadata"); } })],
+    ["generation getter", o => ({ ...o, customMetadata: { ...o.customMetadata,
+      get generation() { throw Error("bad generation"); } } })],
+    ["size getter", o => ({ ...o, get size() { throw Error("bad size"); } })],
+    ["MIME getter", o => ({ ...o, httpMetadata: { get contentType() { throw Error("bad MIME"); } } })],
+  ];
+  try {
+    for (const generation of [GENERATION, "previous"]) for (const method of ["GET", "HEAD"]) {
+      for (const [label, mutate] of cases) {
+        resetRebuildMemory();
+        const sends = [];
+        let gets = 0;
+        const object = mutate(makeObject(generation));
+        const result = await loadR2PrebuiltHtml({ get: async key => {
+          gets++;
+          assert.equal(key, decision.key + "/index.html");
+          return object;
+        } }, decision, method, { send: async message => sends.push(message) }, 1000);
+        assert.equal(result.action, "unavailable", label);
+        assert.equal(result.reason, "corrupt_data", label);
+        await result.rebuild;
+        assert.equal(gets, 1);
+        assert.deepEqual(sends.map(m => m.reason), ["corrupt_data"]);
+      }
+      resetRebuildMemory();
+      const body = new ReadableStream();
+      const reader = body.getReader();
+      const lockedSends = [];
+      try {
+        const result = await loadR2PrebuiltHtml({ get: async () => ({ ...makeObject(generation), body }) },
+          decision, method, { send: async m => lockedSends.push(m) }, 1000);
+        assert.equal(result.action, "unavailable");
+        assert.equal(result.reason, "corrupt_data");
+        await result.rebuild;
+        assert.deepEqual(lockedSends.map(m => m.reason), ["corrupt_data"]);
+      } finally {
+        reader.releaseLock();
+        await body.cancel();
+      }
+
+      // A valid stream remains streaming; HEAD releases it without waiting.
+      // Read an adapter's body property once, then use the captured value.
+      resetRebuildMemory();
+      const sends = [];
+      let gets = 0, cancels = 0, bodyReads = 0;
+      const stream = new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode("<html>r2</html>")); c.close(); },
+        cancel() { cancels++; },
+      });
+      stream.cancel = () => { cancels++; throw Error("cleanup failure"); };
+      const valid = await loadR2PrebuiltHtml({ get: async () => {
+        gets++;
+        return { ...makeObject(generation), get body() { bodyReads++; return bodyReads === 1 ? stream : "wrong"; } };
+      } }, decision, method, { send: async m => sends.push(m) }, 1000);
+      assert.equal(valid.action, "serve");
+      assert.equal(valid.response.status, 200);
+      assert.equal(gets, 1);
+      assert.equal(bodyReads, 1);
+      assert.equal(await valid.response.text(), method === "HEAD" ? "" : "<html>r2</html>");
+      assert.equal(cancels, method === "HEAD" ? 1 : 0);
+      await valid.rebuild;
+      assert.deepEqual(sends.map(m => m.reason), generation === GENERATION ? [] : ["stale_generation"]);
+    }
+    for (const [get, reason] of [[async () => null, "html_missing"],
+      [async () => { throw Error("get failed"); }, "r2_read_failed"]]) {
+      resetRebuildMemory();
+      assert.equal((await loadR2PrebuiltHtml({ get }, decision, "GET")).reason, reason);
+    }
+    const body = new Response("x").body;
+    const reader = body.getReader();
+    await reader.read();
+    reader.releaseLock();
+    const disturbed = await loadR2PrebuiltHtml({ get: async () => ({ ...makeObject(GENERATION), body }) },
+      decision, "GET");
+    assert.equal(disturbed.reason, "corrupt_data");
+  } finally {
+    resetRebuildMemory();
+  }
+});
+
+test("MIG-0411: malformed R2 receipts become private no-store gateway 503s", async () => {
+  for (const method of ["GET", "HEAD"]) {
+    for (const patch of [{ body: "<html>fake</html>" }, { size: 1.5 },
+      { httpMetadata: { contentType: ["text/html"] } }]) {
+      const { env, calls } = createEnv({ queue: true, r2: async () => ({
+        body: new Response("<html>r2</html>").body, size: 15,
+        httpMetadata: { contentType: "text/html" }, customMetadata: EVENT_META, ...patch,
+      }) });
+      const result = await get("/event/spring-fest-2026", env, { method });
+      assert.equal(result.status, 503);
+      assert.equal(result.headers.get("cache-control"), "no-store, private");
+      assert.deepEqual(calls.r2, ["event/spring-fest-2026/index.html"]);
+      assert.deepEqual(calls.rebuild.map(m => m.reason), ["corrupt_data"]);
+      if (method === "HEAD") assert.equal(await result.text(), "");
+    }
+  }
+  resetRebuildMemory();
+});
+
+test("MIG-0405/MIG-0411: canonical receipts and redirect hops must agree with the lookup key and generation", async () => {
+  const generation = "gen-a";
+  const canonical = (kind, id, canonicalPath) => ({type:"canonical",kind,id,canonicalPath});
+  const redirect = (targetPath) => ({type:"redirect",targetPath,status:308,reason:"alias"});
+  const row = (resolution, gen = generation) => ({resolution,generation:gen});
+  const corrupt = {action:"unavailable",status:503,reason:"manifest_corrupt"};
+  const valid = canonical("video","internal-id","/slug");
+  for (const [path, key, entry] of [
+    ["/slug","slug",canonical("video","internal-id","/other")],
+    ["/slug","slug",canonical("event","internal-id","/slug")],
+    ["/event/slug","event/slug",canonical("user","internal-id","/event/slug")],
+    ["/user/slug","user/slug",canonical("video","internal-id","/user/slug")],
+    ["/slug","slug",canonical("video","internal-id","/slug?tab=works")],
+    ["/slug","slug",canonical("video","internal-id","/slug#part")],
+    ["/slug%3Fhidden","slug?hidden",canonical("video","internal-id","/slug%3Fhidden")],
+    ["/slug%23hidden","slug#hidden",canonical("video","internal-id","/slug%23hidden")],
+    ["/slug%252Fhidden","slug%2Fhidden",canonical("video","internal-id","/slug%252Fhidden")],
+    ["/slug","slug",valid],
+  ]) {
+    let fences=0;
+    const actual=await evaluateVisibility(path,async k=>{
+      assert.equal(k,key);
+      return row(entry,entry===valid?"":generation);
+    },async()=>{fences++;return false;});
+    assert.deepEqual(actual,corrupt);
+    assert.equal(fences,0);
+  }
+  for (const [target, targetGen, intermediate, expected] of [
+    [valid,generation,false,"redirect"],
+    [valid,"gen-b",false,"unavailable"],
+    [null,"gen-b",false,"unavailable"],
+    [null,generation,false,"deny"],
+    [canonical("video","internal-id","/other"),generation,false,"unavailable"],
+    [canonical("user","internal-id","/slug"),generation,false,"unavailable"],
+    [valid,generation,true,"unavailable"],
+  ]) {
+    const calls=[], fences=[];
+    const rows=new Map([
+      ["alias",row(redirect(intermediate?"/middle":"/slug"))],
+      ["middle",row(redirect("/slug"),"gen-b")],
+      ["slug",row(target,targetGen)],
+    ]);
+    const actual=await evaluateVisibility("/alias",async key=>{calls.push(key);return rows.get(key);},
+      async (kind,id)=>{fences.push([kind,id]);return false;});
+    assert.equal(actual.action,expected);
+    if(expected==="unavailable")assert.deepEqual(actual,corrupt);
+    assert.deepEqual(calls,["alias",intermediate?"middle":"slug"]);
+    assert.deepEqual(fences,expected==="redirect"?[["video","internal-id"]]:[]);
+  }
+  for(const [path, entry, key] of [
+    ["/user/@MIXED",canonical("user","Mixed","/user/Mixed"),"user/mixed"],
+    ["/event/Slug",canonical("event","internal-id","/event/Slug"),"event/Slug"],
+    ["/slug",valid,"slug"],
+  ]){
+    const fences=[];
+    const actual=await evaluateVisibility(path,async k=>{assert.equal(k,key);return row(entry);},
+      async (kind,id)=>{fences.push([kind,id]);return false;});
+    assert.equal(actual.action,"serve");
+    assert.equal(actual.key,key);
+    assert.deepEqual(fences,[[entry.kind,entry.id]]);
+  }
+  let reads=0;
+  assert.equal((await evaluateVisibility("/old",async()=>{reads++;return row(redirect("/event#group"));},
+    async()=>{throw new Error("unexpected fence");})).action,"redirect");
+  assert.equal(reads,1);
+});
+
+test("MIG-0405/0512: discarded Assets bodies never delay fallback and forwarded bodies remain readable", { timeout: 5000 }, async () => {
+  const shards = new Map(buildRouteShards(sampleManifest()).map(s=>[s.path,s.body]));
+  const shardPath = shardAssetPath(shardIndexForKey("video-public-1"));
+  for (const cleanup of ["pending","rejected","throwing"]) {
+    for (const [path,failedPath,status,expected,expectedR2,expectedFallback] of [
+      ["/video-public-1","/video-public-1/",404,200,true,null],
+      ["/video-public-1","/video-public-1/",500,503,false,"/503/"],
+      ["/video-public-1",shardPath,500,503,false,"/503/"],
+      ["/event/spring-fest-2026/release","/event/spring-fest-2026/release/",404,404,false,"/404"],
+      ["/event/spring-fest-2026/slots","/event/spring-fest-2026/slots",500,503,false,"/503/"],
+      ["/maintenance","/maintenance/",500,503,false,"/503/"],
+      ["/about","/about/",404,503,false,"/503/"],
+      ["/_astro/main.js","/_astro/main.js",500,503,false,null],
+      ["/absent","/404",200,404,false,null],
+      ["/video-public-1","/503/",200,503,false,null],
+    ]) {
+      const calls=[];
+      const bad = new ReadableStream({cancel(){
+        calls.push("cancel");
+        if(cleanup==="pending")return new Promise(()=>{});
+        if(cleanup==="rejected")return Promise.reject(new Error("late cancel"));
+        throw new Error("cancel throw");
+      }});
+      const env={
+        ASSETS:{async fetch(req){
+          const p=new URL(req.url).pathname;
+          calls.push(p);
+          if(p===failedPath)return new Response(bad,{status,headers:{"Content-Type":"text/plain"}});
+          if(shards.has(p))return new Response(shards.get(p),{status:200});
+          if(p==="/404"||p==="/503/")return new Response("<html>fallback</html>",{
+            status:p==="/404"?404:200,headers:{"Content-Type":"text/html"}});
+          return new Response(null,{status:404});
+        }},
+        VISIBILITY_KV:{async get(){return null;}},
+        R2_STORAGE:{async get(key){
+          calls.push("r2:"+key);
+          return {body:new Response("<html>r2</html>").body,size:15,
+            httpMetadata:{contentType:"text/html"},customMetadata:{
+              kind:"video",id:"video-public-1",key:"video-public-1",generation:GENERATION}};
+        }},
+      };
+      if(failedPath==="/503/")delete env.VISIBILITY_KV;
+      const response=await get(path,env);
+      assert.equal(response.status,expected,path);
+      assert.equal(calls.filter(v=>v==="cancel").length,1,path);
+      assert.equal(calls.filter(v=>v.startsWith("r2:")).length,expectedR2?1:0,path);
+      if(expectedR2) {
+        assert.equal(await response.text(),"<html>r2</html>");
+        assert.ok(calls.indexOf("cancel")<calls.indexOf("r2:video-public-1/index.html"));
+      } else {
+        assert.equal(response.headers.get("cache-control"),"no-store, private");
+        await response.text();
+      }
+      if(expectedFallback)assert.ok(calls.indexOf("cancel")<calls.indexOf(expectedFallback),path);
+    }
+  }
+  for(const [path,assetPath,status,method,expected,body,shouldCancel] of [
+    ["/about","/about/",200,"GET",200,"kept",false],
+    ["/fonts/missing.woff2","/fonts/missing.woff2",404,"GET",404,"kept",false],
+    ["/absent","/404",404,"GET",404,"kept",false],
+    ["/absent","/404",404,"HEAD",404,"",true],
+  ]){
+    let canceled=0;
+    const stream=new ReadableStream({
+      start(c){c.enqueue(new TextEncoder().encode("kept"));},
+      pull(c){c.close();},
+      cancel(){canceled++;},
+    },{highWaterMark:0});
+    const env={ASSETS:{async fetch(req){
+      const p=new URL(req.url).pathname;
+      if(p===assetPath)return new Response(stream,{status,headers:{"Content-Type":"text/html"}});
+      return new Response(shards.get(p)??null,{status:shards.has(p)?200:404});
+    }},VISIBILITY_KV:{async get(){return null;}}};
+    const response=await get(path,env,{method});
+    assert.equal(response.status,expected);
+    assert.equal(await response.text(),body);
+    assert.equal(canceled,shouldCancel?1:0);
+  }
+});
+
+test("MIG-0405/0411: shard admission rejects redirects and partial receipts without caching or reaching public data", async () => {
+  const key="video-public-1";
+  const shardPath=shardAssetPath(shardIndexForKey(key));
+  const files=new Map(buildRouteShards(sampleManifest()).map(s=>[s.path,s.body]));
+  const shard=files.get(shardPath);
+  assert.ok(shard);
+  for(const method of ["GET","HEAD"]) {
+    for(const mode of [301,302,303,307,308,206,"followed","partial","read-failure"]) {
+      resetGatewayCaches();
+      resetRebuildMemory();
+      let shardReads=0,bodyReads=0,cancels=0,kvReads=0,r2Reads=0,sends=0,pageReads=0;
+      const env={
+        ASSETS:{async fetch(req){
+          const p=new URL(req.url).pathname;
+          if(p===shardPath){
+            shardReads++;
+            assert.equal(req.redirect,"manual");
+            if(shardReads===1){
+              return {
+                status:typeof mode==="number"?mode:200,
+                redirected:mode==="followed",
+                headers:new Headers(mode==="partial"?{"Content-Range":"bytes 0-9/100"}:
+                  typeof mode==="number"&&mode!==206?{Location:"/alternate-shard"}:{}),
+                body:{
+                  cancel(){cancels++;return new Promise(()=>{});},
+                  getReader(){
+                    return {
+                      async read(){bodyReads++;throw new Error("shard read failed");},
+                      cancel(){cancels++;return new Promise(()=>{});},
+                      releaseLock(){},
+                    };
+                  },
+                },
+              };
+            }
+            return new Response(shard,{status:200});
+          }
+          if(p==="/503/")return new Response(null,{status:404});
+          if(p==="/"+key+"/"){
+            pageReads++;
+            return new Response(method==="HEAD"?null:"<html>valid</html>",{status:200,headers:{"Content-Type":"text/html"}});
+          }
+          assert.fail("unexpected Assets request "+p);
+        }},
+        VISIBILITY_KV:{async get(){kvReads++;return null;}},
+        R2_STORAGE:{async get(){r2Reads++;return null;}},
+        REBUILD_QUEUE:{async send(){sends++;}},
+      };
+      const request=()=>new Request("https://flamenode.net/"+key,{method});
+      const denied=await gateway.fetch(request(),env);
+      assert.equal(denied.status,503,method+" "+mode);
+      assert.equal(denied.headers.get("cache-control"),"no-store, private");
+      assert.deepEqual([shardReads,bodyReads,cancels,kvReads,r2Reads,sends,pageReads],
+        [1,mode==="read-failure"?1:0,1,0,0,0,0]);
+      if(method==="HEAD")assert.equal(await denied.text(),"");
+      const recovered=await gateway.fetch(request(),env);
+      assert.equal(recovered.status,200);
+      assert.equal(await recovered.text(),method==="HEAD"?"":"<html>valid</html>");
+      const cached=await gateway.fetch(request(),env);
+      assert.equal(cached.status,200);
+      assert.deepEqual([shardReads,bodyReads,cancels,kvReads,r2Reads,sends,pageReads],
+        [2,mode==="read-failure"?1:0,1,2,0,0,2]);
+      await cached.text();
+    }
+  }
+});
+
+
+test("MIG-0512: slot Assets redirects stay within the fenced event and cannot be cached", async () => {
+  const parent = "/event/spring-fest-2026";
+  const slots = parent + "/slots";
+  const query = "?from=calendar";
+  const cases = [
+    [307, parent, parent],
+    [307, parent + "/", parent + "/"],
+    [307, "https://flamenode.net" + parent, parent],
+    [307, parent + query, parent + query],
+    [307, slots + "/", slots + "/"],
+    [308, slots + "/" + query, slots + "/" + query],
+    [301, "slots/", slots + "/"],
+    [302, slots + "/", slots + "/"],
+    [307, slots, slots, slots + "/"],
+    [301, parent, null],
+    [307, "/event/another/slots", null],
+    [307, "/admin", null],
+    [307, "https://outside.example" + parent, null],
+    [307, "//outside.example" + parent, null],
+    [307, "https://user@flamenode.net" + parent, null],
+    [307, "http://flamenode.net" + parent, null],
+    [307, parent + "#hidden", null],
+    [307, parent + "?extra=1", null],
+    [307, slots, null],
+    [307, slots + "/?different=1", null],
+    [307, null, null],
+    [300, slots + "/", null],
+    [303, slots + "/", null],
+    [305, slots + "/", null],
+    [307, parent, null, slots, true],
+    [200, null, null, slots, true],
+  ];
+
+  for(const method of ["GET","HEAD"])for(const [status,location,expected,pathname=slots,followed=false] of cases){
+    const live=createEnv();
+    const original=live.env.ASSETS.fetch;
+    let cancels=0,slotReads=0;
+    live.env.ASSETS.fetch=async req=>{
+      const p=new URL(req.url).pathname;
+      if(p!==slots&&p!==slots+"/")return original(req);
+      slotReads++;
+      live.calls.assets.push(p);
+      assert.equal(req.redirect,"manual");
+      const stream=new ReadableStream({cancel(){cancels++;return new Promise(()=>{});}});
+      const asset=new Response(stream,{status,headers:{...(location?{Location:location}:{}),
+        "Cache-Control":"public, max-age=3600","Set-Cookie":"untrusted=1"}});
+      if(followed)Object.defineProperty(asset,"redirected",{value:true});
+      return asset;
+    };
+    const response=await get(pathname+query,live.env,{method});
+    assert.equal(response.status,expected===null?503:status);
+    assert.equal(response.headers.get("location"),expected);
+    assert.equal(response.headers.get("cache-control"),"no-store, private");
+    assert.equal(response.headers.get("set-cookie"),null);
+    assert.equal(await response.text(),expected===null&&method==="GET"?"Service Unavailable":"");
+    assert.equal(cancels,1);
+    assert.equal(slotReads,1);
+    assert.deepEqual(live.calls.kv,["deny:event:spring-fest-2026"]);
+    assert.equal(live.calls.assets.filter(p=>p.startsWith("/_fn/routes/")).length,1);
+    assert.deepEqual(live.calls.r2,[]);
+    assert.deepEqual(live.calls.rebuild,[]);
+  }
+  for(const status of [200,304]){
+    const live=createEnv();
+    const original=live.env.ASSETS.fetch;
+    const asset=new Response(status===304?null:"valid slots",{status});
+    live.env.ASSETS.fetch=async req=>new URL(req.url).pathname===slots?asset:original(req);
+    const response=await get(slots,live.env);
+    assert.equal(response,asset);
+    assert.equal(await response.text(),status===304?"":"valid slots");
+  }
+});
+
+test("MIG-0405/0512: public HTML requires direct complete Assets receipts", async () => {
+  const shards = new Map(buildRouteShards(sampleManifest()).map(s => [s.path, s.body]));
+  for (const method of ["GET", "HEAD"]) {
+    for (const [path, assetPath, expected, fenced] of [
+      ["/video-public-1", "/video-public-1/", 503, true],
+      ["/event/spring-fest-2026/release", "/event/spring-fest-2026/release/", 503, true],
+      ["/event/spring-fest-2026/slots", "/event/spring-fest-2026/slots", 503, true],
+      ["/user/creator-alpha/portfolio", "/user/creator-alpha/portfolio/", 503, true],
+      ["/maintenance", "/maintenance/", 503, false],
+      ["/about", "/about/", 503, false],
+      ["/absent", "/404", 404, false],
+      ["/video-public-1", "/503/", 503, false],
+    ]) {
+      for (const [status, redirected, partial] of [
+        [200,true,false], [200,false,true], [304,true,false], [304,false,true],
+        [404,true,false], [404,false,true],
+      ]) {
+        const calls = [];
+        let cancellations = 0, kvReads = 0, r2Reads = 0, queueSends = 0;
+        const bad = {
+          status, redirected,
+          headers: new Headers({"Content-Type":"text/html", ...(partial ? {"Content-Range":"bytes 0-3/99"} : {})}),
+          body: {cancel(){cancellations++;calls.push("cancel");return new Promise(()=>{});}},
+        };
+        const env = {
+          ASSETS: {async fetch(req) {
+            const p = new URL(req.url).pathname;
+            calls.push(p);
+            if (p === assetPath) return bad;
+            if (shards.has(p)) return new Response(shards.get(p), {status:200});
+            if (p === "/503/" || p === "/404") return new Response(null, {status:404});
+            assert.fail("unexpected Assets request " + p);
+          }},
+          VISIBILITY_KV: {async get(){kvReads++;return null;}},
+          R2_STORAGE: {async get(){r2Reads++;return null;}},
+          REBUILD_QUEUE: {async send(){queueSends++;}},
+        };
+        if (assetPath === "/503/") delete env.VISIBILITY_KV;
+        const response = await get(path, env, {method});
+        assert.equal(response.status, expected, method + " " + path + " " + status);
+        assert.equal(response.headers.get("cache-control"), "no-store, private");
+        assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+        assert.equal(response.headers.get("retry-after"), expected === 503 ? "30" : null);
+        assert.equal(await response.text(), method === "HEAD" ? "" : expected === 503 ? "Service Unavailable" : "Not Found");
+        assert.equal(cancellations, 1);
+        assert.equal(r2Reads, 0);
+        assert.equal(queueSends, 0);
+        assert.equal(kvReads, fenced ? 1 : 0);
+        assert.equal(calls.filter(p => p === assetPath).length, 1);
+        if (assetPath !== "/503/" && assetPath !== "/404") assert.ok(calls.indexOf("cancel") < calls.indexOf("/503/"));
+      }
+    }
+    for (const [path, assetPath, status, contentRange] of [
+      ["/video-public-1", "/video-public-1/", 200, null],
+      ["/video-public-1", "/video-public-1/", 304, null],
+      ["/event/spring-fest-2026/release", "/event/spring-fest-2026/release/", 304, null],
+      ["/maintenance", "/maintenance/", 200, null],
+      ["/about", "/about/", 304, null],
+      ["/fonts/valid.woff2", "/fonts/valid.woff2", 206, "bytes 0-3/10"],
+    ]) {
+      const upstream = new Response(method === "HEAD" || status === 304 ? null : "kept", {
+        status, headers: contentRange ? {"Content-Range":contentRange} : {"Content-Type":"text/html"},
+      });
+      const env = {ASSETS:{async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === assetPath) return upstream;
+        if (shards.has(p)) return new Response(shards.get(p), {status:200});
+        assert.fail("unexpected Assets request " + p);
+      }},VISIBILITY_KV:{async get(){return null;}}};
+      const response = await get(path, env, {method});
+      assert.equal(response, upstream, path);
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("content-range"), contentRange);
+      assert.equal(await response.text(), method === "HEAD" || status === 304 ? "" : "kept");
+    }
+  }
+});
+
+test("MIG-0405: build shard byte cap is inclusive and counts UTF-8, not UTF-16 units", () => {
+  const manifest = { ...sampleManifest(), generation: "x" };
+  const baseline = buildRouteShards(manifest, 1)[0].body;
+  const pad = MAX_ROUTE_SHARD_BYTES - Buffer.byteLength(baseline);
+  for (const generation of [
+    "x" + "a".repeat(pad),
+    "x" + "\u3042".repeat(Math.floor(pad / 3)) + "a".repeat(pad % 3),
+  ]) {
+    const atLimit = buildRouteShards({ ...manifest, generation }, 1)[0];
+    assert.equal(Buffer.byteLength(atLimit.body), MAX_ROUTE_SHARD_BYTES);
+    assert.throws(() => buildRouteShards({ ...manifest, generation: generation + "a" }, 1),
+      /ROUTE_SHARD_SIZE_LIMIT/);
+  }
+});
+
+test("MIG-0405/0411: bounded shard admission preserves GET/HEAD and Queue fail-closed recovery", async () => {
+  const key = "video-public-1";
+  const path = shardAssetPath(shardIndexForKey(key));
+  const raw = Buffer.from(buildRouteShards(sampleManifest()).find(s => s.path === path).body);
+  const padded = Buffer.concat([raw, Buffer.alloc(MAX_ROUTE_SHARD_BYTES - raw.length, 32)]);
+  const prefix = Buffer.from('{"schemaVersion":1,"generation":"');
+  assert.deepEqual(raw.subarray(0, prefix.length), prefix);
+  const corrupt = Buffer.concat([prefix, Buffer.from([0xff]), raw.subarray(prefix.length)]);
+  const unicode = Buffer.from(raw.toString().replace(GENERATION, GENERATION + "\u3042"));
+  const split = unicode.indexOf(0xe3) + 1;
+  assert.ok(split > 0);
+  const cases = [
+    { parts:[raw], headers:{"content-length":String(MAX_ROUTE_SHARD_BYTES+1)}, reads:0 },
+    { parts:[padded,Buffer.from(" ")], headers:{"content-length":"1"}, reads:2 },
+    { parts:[corrupt], reads:1 },
+    { parts:[...Array.from({length:MAX_ROUTE_SHARD_CHUNKS+1},()=>new Uint8Array()),raw],
+      reads:MAX_ROUTE_SHARD_CHUNKS+1 },
+    // A parseable JSON prefix (including a valid empty shard) is not a
+    // complete route receipt if the transport reports a malformed EOF.
+    ...[null, [], {}, {done:1}, {done:"false"}, {done:true,value:Uint8Array.of(1)}].flatMap(terminal =>
+      [raw, Buffer.from(JSON.stringify({...JSON.parse(raw.toString()), routes:{}}))].map(prefix => ({
+        parts:[prefix], terminal, reads:2,
+      }))),
+  ];
+  for (const method of ["GET","HEAD","QUEUE"]) {
+    for (const entry of cases) {
+      resetGatewayCaches();
+      resetRebuildMemory();
+      let reads=0,cancels=0,shardReads=0,kvReads=0,pageReads=0,r2Reads=0,deletes=0,sends=0,d1Reads=0,d1Writes=0;
+      let version=0,index=0,acks=0,retries=0;
+      let released = 0;
+      const bad = Object.hasOwn(entry, "terminal")
+        ? {status:200,redirected:false,headers:new Headers(),body:{
+          get locked(){return released===0;},
+          getReader(){return {
+            async read(){reads++;return index<entry.parts.length
+              ? {done:false,value:entry.parts[index++]} : entry.terminal;},
+            cancel(){cancels++;return new Promise(()=>{});},
+            releaseLock(){released++;},
+          };},
+        }}
+        : new Response(new ReadableStream({
+          pull(controller) {
+            reads++;
+            if (index<entry.parts.length) controller.enqueue(entry.parts[index++]);
+            else controller.close();
+          },
+          cancel() { cancels++; return new Promise(()=>{}); },
+        },{highWaterMark:0}),{headers:entry.headers});
+      const env={
+        ASSETS:{async fetch(req){
+          const p=new URL(req.url).pathname;
+          if(p===path){
+            shardReads++;
+            assert.equal(req.redirect,"manual");
+            if(shardReads===1)return bad;
+            return new Response(padded);
+          }
+          if(p==="/503/")return new Response(null,{status:404});
+          if(p==="/"+key+"/"){pageReads++;return new Response(method==="HEAD"?null:"valid");}
+          assert.fail("unexpected asset "+p);
+        }},
+        VISIBILITY_KV:{async get(){kvReads++;return null;}},
+        R2_STORAGE:{async get(){r2Reads++;return null;},async delete(){deletes++;}},
+        REBUILD_QUEUE:{async send(){sends++;}},
+        DB:{prepare(sql){return {bind(){return this;},async first(){
+          d1Reads++;
+          return sql.includes("public_page_renders")?{request_version:1,rendered_version:version}:
+            {id:key,visibility_status:"public"};
+        },async run(){d1Writes++;version=1;return {meta:{changes:1}};}};}},
+      };
+      const request=()=>new Request("https://flamenode.net/"+key,{method:method==="QUEUE"?"GET":method});
+      const consume=()=>gateway.queue({messages:[{body:{type:"render-page",kind:"video",id:key},
+        ack(){acks++;},retry(){retries++;}}]},env);
+      if(method==="QUEUE"){
+        assert.deepEqual(await consume(),[{action:"retry",reason:"processing_failed"}]);
+        assert.deepEqual([acks,retries,d1Reads,d1Writes,version],[0,1,1,0,0]);
+      }else{
+        const denied=await gateway.fetch(request(),env);
+        assert.equal(denied.status,503);
+        assert.equal(denied.headers.get("cache-control"),"no-store, private");
+        assert.equal(await denied.text(),method==="HEAD"?"":"Service Unavailable");
+        assert.deepEqual([d1Reads,d1Writes],[0,0]);
+      }
+      assert.deepEqual([shardReads,reads,cancels,kvReads,pageReads,r2Reads,deletes,sends],
+        [1,entry.reads,1,0,0,0,0,0]);
+      assert.equal(bad.body.locked,false);
+      if(Object.hasOwn(entry, "terminal"))assert.equal(released,1);
+      if(method==="QUEUE"){
+        assert.deepEqual(await consume(),[{action:"excluded_kind",kind:"video",id:key}]);
+        assert.deepEqual([acks,retries,d1Reads,d1Writes,version,kvReads],[1,1,3,1,1,1]);
+        assert.deepEqual(await consume(),[{action:"skipped_up_to_date",kind:"video",id:key}]);
+        assert.deepEqual([acks,retries,shardReads,kvReads,d1Reads,d1Writes],[2,1,2,1,4,1]);
+      }else{
+        for(let i=0;i<2;i++){
+          const res=await gateway.fetch(request(),env);
+          assert.equal(res.status,200);
+          assert.equal(await res.text(),method==="HEAD"?"":"valid");
+        }
+        assert.deepEqual([shardReads,kvReads,pageReads,d1Reads,d1Writes],[2,2,2,0,0]);
+      }
+      assert.deepEqual([r2Reads,deletes,sends],[0,0,0]);
+    }
+  }
+  // Split a multibyte generation across chunks; both halves are needed.
+  // Exactly MAX_ROUTE_SHARD_CHUNKS chunks (including empty ones) is valid.
+  resetGatewayCaches();
+  let part=0;
+  const pieces=[...Array.from({length:MAX_ROUTE_SHARD_CHUNKS-2},()=>new Uint8Array()),
+    unicode.subarray(0,split),unicode.subarray(split)];
+  const {env}=createEnv({assets:{async fetch(req){
+    const p=new URL(req.url).pathname;
+    if(p===path)return new Response(new ReadableStream({pull(c){
+      if(part<pieces.length)c.enqueue(pieces[part++]);else c.close();
+    }},{highWaterMark:0}));
+    if(p==="/"+key+"/")return new Response("valid");
+    assert.fail("unexpected asset "+p);
+  }}});
+  const res=await gateway.fetch(new Request("https://flamenode.net/"+key),env);
+  assert.equal(res.status,200);
+  assert.equal(await res.text(),"valid");
+  assert.equal(part,MAX_ROUTE_SHARD_CHUNKS);
+  resetGatewayCaches();
+});
+
+test("MIG-0411 follow-up: replacing an expired marker preserves an unrelated live marker at capacity", async () => {
+  const decision = (id) => ({
+    action: "serve", kind: "event", id, key: "event/" + id, generation: GENERATION,
+  });
+  const missing = { get: async () => null };
+  const sent = [];
+  const queue = { send: async (message) => { sent.push(message.key); } };
+  let finishDelayed;
+  resetRebuildMemory();
+  try {
+    const expired = decision("expired");
+    const live = decision("live");
+    // The older R2 read finishes later than the newer one. The insertion
+    // order therefore differs from the timestamp order without clock rollback.
+    const delayed = loadR2PrebuiltHtml({
+      get: () => new Promise((resolve) => { finishDelayed = resolve; }),
+    }, expired, "GET", queue, 0);
+    const first = await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000);
+    await first.rebuild;
+    finishDelayed(null);
+    await (await delayed).rebuild;
+    for (let index = 0; index < 254; index++) {
+      await (await loadR2PrebuiltHtml(missing, decision("fill-" + index), "GET", queue, 60000)).rebuild;
+    }
+    assert.equal(sent.length, 256);
+    // The existing expired key may be replaced at the exact interval.
+    const replacement = await loadR2PrebuiltHtml(missing, expired, "GET", queue, 60000);
+    await replacement.rebuild;
+    assert.equal(sent.length, 257);
+    // No new map slot was needed; the unrelated oldest live marker survives.
+    const duplicate = await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000);
+    assert.equal(duplicate.rebuild, undefined);
+    assert.equal(sent.filter((key) => key === live.key).length, 1);
+    // A genuinely new key at capacity still evicts the oldest marker.
+    await (await loadR2PrebuiltHtml(missing, decision("new"), "GET", queue, 60000)).rebuild;
+    await (await loadR2PrebuiltHtml(missing, live, "GET", queue, 60000)).rebuild;
+    assert.equal(sent.filter((key) => key === live.key).length, 2);
+    assert.equal(sent.length, 259);
+  } finally {
+    resetRebuildMemory();
+  }
+});
+
+test("MIG-0405: concurrent same-shard completion preserves unrelated warm shards at capacity", async () => {
+  const keys = [];
+  const seen = new Set();
+  for (let i = 0; i < 4096 && keys.length < 65; i++) {
+    const key = "cache-race-" + i;
+    const index = shardIndexForKey(key);
+    if (!seen.has(index)) { seen.add(index); keys.push(key); }
+  }
+  assert.equal(keys.length, 65);
+  const manifest = buildRouteMap(keys.map(id => ({kind: "video", id})), GENERATION);
+  const pages = Object.fromEntries(keys.map(key => ["/" + key + "/", key]));
+  const {env, calls} = createEnv({manifest, pages});
+  const original = env.ASSETS.fetch;
+  const contested = shardAssetPath(shardIndexForKey(keys[1]));
+  let contestedReads = 0;
+  let enterSecond, releaseSecond;
+  const started = new Promise(resolve => { enterSecond = resolve; });
+  const pending = new Promise(resolve => { releaseSecond = resolve; });
+  env.ASSETS.fetch = async req => {
+    if (new URL(req.url).pathname === contested && ++contestedReads === 2) {
+      enterSecond();
+      await pending;
+    }
+    return original(req);
+  };
+  const read = async key => {
+    const response = await gateway.fetch(new Request("https://flamenode.net/" + key), env);
+    assert.equal(response.status, 200, key);
+    assert.equal(await response.text(), key);
+  };
+  const readsFor = key => calls.assets.filter(p => p === shardAssetPath(shardIndexForKey(key))).length;
+  resetGatewayCaches();
+  try {
+    await read(keys[0]);
+    const first = read(keys[1]);
+    const second = read(keys[1]);
+    await started;
+    await first;
+    for (const key of keys.slice(2, 64)) await read(key);
+    releaseSecond();
+    await second;
+    assert.equal(readsFor(keys[1]), 2, "both initial cold misses completed");
+    for (const key of keys.slice(0, 64)) {
+      const before = readsFor(key);
+      await read(key);
+      assert.equal(readsFor(key), before, "no unnecessary shard read: " + key);
+    }
+    // A truly new index still consumes a slot and evicts the oldest.
+    await read(keys[64]);
+    assert.equal(readsFor(keys[64]), 1);
+    const beforeOldest = readsFor(keys[0]);
+    await read(keys[0]);
+    assert.equal(readsFor(keys[0]), beforeOldest + 1);
+    assert.equal(calls.kv.length, 131, "one revocation read per public request");
+    assert.deepEqual(calls.r2, []);
+    assert.deepEqual(calls.rebuild, []);
+  } finally {
+    releaseSecond();
+    resetGatewayCaches();
+  }
+});
