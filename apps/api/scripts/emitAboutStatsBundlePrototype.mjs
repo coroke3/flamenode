@@ -111,27 +111,37 @@ export function selectAboutStatsProducerReceipt(result) {
     || !generation.trim() || generation.length > 128
     || result?.report?.generation !== generation
     || !Array.isArray(manifest.allowedKeys) || !manifest.allowedKeys.includes(ABOUT_STATS_BUNDLE_KEY)
-    || !Array.isArray(manifest.blockedKeys) || manifest.blockedKeys.includes(ABOUT_STATS_BUNDLE_KEY)
-    || !Array.isArray(result.snapshots)) {
+    || !Array.isArray(manifest.blockedKeys) || manifest.blockedKeys.includes(ABOUT_STATS_BUNDLE_KEY)) {
     throw new Error("about-stats bundle: invalid producer manifest receipt");
   }
-  // The producer can emit many snapshots. Keep only the first matching
-  // entry and a count, not a second array of matching artifact references.
+  const snapshots = result.snapshots;
+  if (!Array.isArray(snapshots)) {
+    throw new Error("about-stats bundle: invalid producer manifest receipt");
+  }
+  // Keep the producer inventory order and sparse-array semantics, but stop
+  // immediately at a second match: no later artifact can repair ambiguity.
   let entry;
-  let matchCount = 0;
-  result.snapshots.forEach(snapshot => {
-    if (snapshot?.key === ABOUT_STATS_BUNDLE_KEY) {
-      if (matchCount === 0) entry = snapshot;
-      matchCount++;
-    }
-  });
-  if (matchCount !== 1 || typeof entry.json !== "string"
-    || Buffer.byteLength(entry.json, "utf8") > ABOUT_STATS_BUNDLE_MAX_BYTES
-    || typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256)) {
+  const length = snapshots.length;
+  for (let i = 0; i < length; i++) {
+    if (!(i in snapshots)) continue;
+    const snapshot = snapshots[i];
+    if (snapshot?.key !== ABOUT_STATS_BUNDLE_KEY) continue;
+    if (entry !== undefined) throw new Error("about-stats bundle: invalid producer artifact receipt");
+    entry = snapshot;
+  }
+  if (entry === undefined) throw new Error("about-stats bundle: invalid producer artifact receipt");
+  // Check and hash the same captured JSON and digest; do not re-read the
+  // producer record after validation. The file verification remains unchanged.
+  const json = entry.json;
+  if (typeof json !== "string" || Buffer.byteLength(json, "utf8") > ABOUT_STATS_BUNDLE_MAX_BYTES) {
     throw new Error("about-stats bundle: invalid producer artifact receipt");
   }
-  return Object.freeze({ generation, payloadSha256: entry.sha256,
-    snapshotSha256: createHash("sha256").update(entry.json, "utf8").digest("hex") });
+  const sha256 = entry.sha256;
+  if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
+    throw new Error("about-stats bundle: invalid producer artifact receipt");
+  }
+  return Object.freeze({ generation, payloadSha256: sha256,
+    snapshotSha256: createHash("sha256").update(json, "utf8").digest("hex") });
 }
 
 export function verifyAboutStatsBundleSnapshot({ snapshotPath, activationEpoch, expectedReceipt }) {

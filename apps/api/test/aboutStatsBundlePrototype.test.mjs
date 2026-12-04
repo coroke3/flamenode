@@ -1432,3 +1432,59 @@ test("U02b prototype is packaged with the Hono Worker and switches Cache API fro
     fs.rmSync(isolatedProfile, { recursive: true, force: true });
   }
 });
+
+test("U02b producer receipt captures validated bytes and digest once", () => {
+  for (const generation of ["same-code-sha", "日本語😀", "g".repeat(128)]) {
+    for (const change of ["json", "sha", "both"]) {
+      const result = producerResult(generation);
+      const original = result.snapshots[0];
+      const expected = selectAboutStatsProducerReceipt(result);
+      const reads = { snapshots: 0, json: 0, sha256: 0 };
+      const entry = {
+        key: original.key,
+        get json() {
+          reads.json++;
+          return reads.json === 1 || change === "sha"
+            ? original.json : "x".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES + 1);
+        },
+        get sha256() {
+          reads.sha256++;
+          return reads.sha256 === 1 || change === "json"
+            ? original.sha256 : "f".repeat(64);
+        },
+      };
+      Object.defineProperty(result, "snapshots", {
+        get() { reads.snapshots++; return [entry]; },
+      });
+      const receipt = selectAboutStatsProducerReceipt(result);
+      assert.deepEqual(receipt, expected);
+      assert.deepEqual(reads, { snapshots: 1, json: 1, sha256: 1 });
+      assert.equal(Object.isFrozen(receipt), true);
+    }
+  }
+});
+
+test("U02b duplicate producer artifact refuses without reading bodies or scanning unrelated suffix", () => {
+  for (const size of [3, 17, 1024]) {
+    for (const first of [0, 1]) {
+      for (const second of new Set([first + 1, size - 1])) {
+        const result = producerResult();
+        let keyReads = 0, bodyReads = 0;
+        const entry = {
+          key: ABOUT_STATS_BUNDLE_KEY,
+          get json() { bodyReads++; throw new Error("unexpected body read"); },
+          get sha256() { bodyReads++; throw new Error("unexpected digest read"); },
+        };
+        const inventory = Array.from({ length: size }, (_, i) => ({
+          get key() { keyReads++; return "unrelated-" + i; },
+        }));
+        inventory[first] = entry;
+        inventory[second] = entry;
+        result.snapshots = Object.freeze(inventory);
+        assert.throws(() => selectAboutStatsProducerReceipt(result), /invalid producer artifact receipt/);
+        assert.equal(bodyReads, 0);
+        assert.equal(keyReads, second - 1);
+      }
+    }
+  }
+});
