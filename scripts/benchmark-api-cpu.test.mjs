@@ -19,6 +19,8 @@ import {
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, requireBenchmarkOkReceipt, snapshotReplayResult, snapshotReplayScript, summarize, workerSource,
 } from "./benchmark-api-cpu.mjs";
 
+const nativeBenchmarkFetch = globalThis.fetch;
+
 async function loadReplayWorker(generation, script, body) {
   const source = workerSource(generation, script).replace(/^import .*;$/gm, "");
   const stubs = `const app = { fetch: async (request, env) => {
@@ -207,11 +209,19 @@ test("MIG-0639: worker request tracker requires a fresh anchor and retains it ac
 });
 
 test("MIG-0639: Worker stamps control responses with monotonically increasing provenance", async () => {
-  const worker = await loadReplayWorker("control-provenance", null, 'return new Response("unused");');
-  const first = await worker.fetch(new Request("http://bench.local/__bench/ping"), {}, {});
-  assert.deepEqual(benchmarkControlProvenance(first, "ping"), { workerBuild: "control-provenance", requestOrdinal: 1 });
-  const second = await worker.fetch(new Request("http://bench.local/__bench/noop"), {}, {});
-  assert.deepEqual(benchmarkControlProvenance(second, "noop"), { workerBuild: "control-provenance", requestOrdinal: 2 });
+  const originalFetch = globalThis.fetch;
+  const originalIdentity = globalThis.__flamenodeBenchIdentity;
+  try {
+    const worker = await loadReplayWorker("control-provenance", null, 'return new Response("unused");');
+    const first = await worker.fetch(new Request("http://bench.local/__bench/ping"), {}, {});
+    assert.deepEqual(benchmarkControlProvenance(first, "ping"), { workerBuild: "control-provenance", requestOrdinal: 1 });
+    const second = await worker.fetch(new Request("http://bench.local/__bench/noop"), {}, {});
+    assert.deepEqual(benchmarkControlProvenance(second, "noop"), { workerBuild: "control-provenance", requestOrdinal: 2 });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalIdentity === undefined) delete globalThis.__flamenodeBenchIdentity;
+    else globalThis.__flamenodeBenchIdentity = originalIdentity;
+  }
 });
 test("MIG-0639: generated Worker gaps cannot certify ordinary requests after overlapping or failed controls", async () => {
   const originalFetch = globalThis.fetch;
@@ -4760,6 +4770,7 @@ test("MIG-0804: escaped opt-in Date hooks cannot consume a retired request trace
 
 test("MIG-0804: generated Auth.js diagnostic worker replays Date-dependent SQL binds in warm and first-request paths", async () => {
   const nativeDate=globalThis.Date, nativeNow=nativeDate.now, nativeUUID=crypto.randomUUID;
+  const originalFetch=globalThis.fetch;
   const originalIdentity=globalThis.__flamenodeBenchIdentity;
   const sql="UPDATE session SET expires = ? WHERE sessionToken = ?";
   const at=nativeDate.UTC(2030,0,1);
@@ -4796,6 +4807,7 @@ test("MIG-0804: generated Auth.js diagnostic worker replays Date-dependent SQL b
       assert.equal(crypto.randomUUID,nativeUUID);
     }
   } finally {
+    globalThis.fetch=originalFetch;
     if(originalIdentity===undefined)delete globalThis.__flamenodeBenchIdentity;
     else globalThis.__flamenodeBenchIdentity=originalIdentity;
   }
@@ -7596,6 +7608,7 @@ test("MIG-0639: SA-092..097 X ID merge lifecycle routes have genuine bounded fix
 });
 
 test('MIG-0639: benchmark HTTP requests never follow redirects or admit followed receipts', async () => {
+  assert.equal(globalThis.fetch, nativeBenchmarkFetch, 'generated Worker tests must restore native fetch');
   const requests = [];
   const server = createServer((req, res) => {
     requests.push([req.method, req.url]);
