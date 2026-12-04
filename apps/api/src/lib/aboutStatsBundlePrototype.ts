@@ -162,23 +162,39 @@ export async function resolveAboutStatsBundlePrototype(
   }
 }
 
+// Serialize the verified, canonical response once. Retain its private bytes
+// for a bounded cache comparison rather than teeing/reading our own Response.
+async function prepareAboutStatsBundleResponse(
+  descriptor: unknown,
+  expectedActivationEpoch: unknown,
+  origin: string,
+): Promise<{ response: Response; cacheKey: string | null; bodyBytes: Uint8Array | null }> {
+  const resolved = await resolveAboutStatsBundlePrototype(descriptor, expectedActivationEpoch, origin);
+  if (!resolved) {
+    return {
+      response: Response.json({ stats: null }, { status: 503, headers: UNAVAILABLE_HEADERS }),
+      cacheKey: null,
+      bodyBytes: null,
+    };
+  }
+  const bodyBytes = new TextEncoder().encode(JSON.stringify({ stats: resolved.stats }));
+  return {
+    response: new Response(bodyBytes, {
+      headers: { ...SUCCESS_HEADERS, "Content-Type": "application/json" },
+    }),
+    cacheKey: resolved.cacheKey,
+    bodyBytes,
+  };
+}
+
 /** Response primitive for the unmounted prototype; the caller performs Cache API work only after resolution. */
 export async function createAboutStatsBundlePrototypeResponse(
   descriptor: unknown,
   expectedActivationEpoch: unknown,
   origin: string,
 ): Promise<{ response: Response; cacheKey: string | null }> {
-  const resolved = await resolveAboutStatsBundlePrototype(descriptor, expectedActivationEpoch, origin);
-  if (!resolved) {
-    return {
-      response: Response.json({ stats: null }, { status: 503, headers: UNAVAILABLE_HEADERS }),
-      cacheKey: null,
-    };
-  }
-  return {
-    response: Response.json({ stats: resolved.stats }, { headers: SUCCESS_HEADERS }),
-    cacheKey: resolved.cacheKey,
-  };
+  const { response, cacheKey } = await prepareAboutStatsBundleResponse(descriptor, expectedActivationEpoch, origin);
+  return { response, cacheKey };
 }
 
 export type AboutStatsBundleCache = {
@@ -207,6 +223,7 @@ function cancelUnusedAboutStatsCacheResponse(cached: Response | undefined): void
 async function matchesAboutStatsBundleCache(
   cached: Response,
   expected: Response,
+  bytes: Uint8Array,
   deadline: Promise<typeof CACHE_OPERATION_TIMED_OUT>,
 ): Promise<boolean> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -217,8 +234,7 @@ async function matchesAboutStatsBundleCache(
         cached.headers.get("Cache-Control") !== expected.headers.get("Cache-Control") ||
         cached.headers.get("X-Content-Type-Options") !== expected.headers.get("X-Content-Type-Options") ||
         !cached.body) return false;
-    // expected was generated locally from three validated integer counts.
-    const bytes = new Uint8Array(await expected.clone().arrayBuffer());
+    // bytes were generated locally from three validated integer counts.
     const bodyReader = cached.body.getReader();
     reader = bodyReader;
     const verifyBody = async (): Promise<boolean> => {
@@ -266,8 +282,8 @@ export async function createAboutStatsBundleCachedResponse(
   origin: string,
   cache: AboutStatsBundleCache | null,
 ): Promise<{ response: Response; cacheState: "BYPASS" | "HIT" | "MISS" }> {
-  const result = await createAboutStatsBundlePrototypeResponse(descriptor, expectedActivationEpoch, origin);
-  if (!cache || !result.cacheKey) return { response: result.response, cacheState: "BYPASS" };
+  const result = await prepareAboutStatsBundleResponse(descriptor, expectedActivationEpoch, origin);
+  if (!cache || !result.cacheKey || !result.bodyBytes) return { response: result.response, cacheState: "BYPASS" };
   const key = new Request(result.cacheKey, { method: "GET" });
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<typeof CACHE_OPERATION_TIMED_OUT>(resolve => {
@@ -281,7 +297,7 @@ export async function createAboutStatsBundleCachedResponse(
     const cached = await Promise.race([lookup, deadline]);
     if (cached === CACHE_OPERATION_TIMED_OUT) {
       void lookup.then(cancelUnusedAboutStatsCacheResponse, () => undefined);
-    } else if (cached && await matchesAboutStatsBundleCache(cached, result.response, deadline)) {
+    } else if (cached && await matchesAboutStatsBundleCache(cached, result.response, result.bodyBytes, deadline)) {
       // Return the verified canonical response, not provider-controlled headers.
       return { response: result.response, cacheState: "HIT" };
     }

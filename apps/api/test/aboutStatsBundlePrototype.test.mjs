@@ -1653,3 +1653,50 @@ test("U02b nested unique-member admission preserves the existing generated modul
     }
   }
 });
+
+test("U02b verified cache comparison does not clone the canonical response on a hit", async () => {
+  const originalClone = Response.prototype.clone;
+  let clones = 0;
+  Response.prototype.clone = function () {
+    clones++;
+    return originalClone.call(this);
+  };
+  try {
+    const orders = [
+      ["publicVideos", "creators", "events"], ["publicVideos", "events", "creators"],
+      ["creators", "publicVideos", "events"], ["creators", "events", "publicVideos"],
+      ["events", "publicVideos", "creators"], ["events", "creators", "publicVideos"],
+    ];
+    for (const counts of [statsA, statsB, { publicVideos: 0, creators: 0, events: 0 },
+      { publicVideos: Number.MAX_SAFE_INTEGER, creators: Number.MAX_SAFE_INTEGER, events: Number.MAX_SAFE_INTEGER }]) {
+      for (const keys of orders) {
+        const stats = Object.fromEntries(keys.map(key => [key, counts[key]]));
+        const candidate = descriptor(stats);
+        const headers = { "Cache-Control": "public, max-age=300, stale-while-revalidate=1800",
+          "X-Content-Type-Options": "nosniff" };
+        const expected = Response.json({ stats }, { headers });
+        const text = await expected.text();
+        const canonical = await createAboutStatsBundlePrototypeResponse(candidate, 7, ORIGIN);
+        assert.deepEqual(Object.keys(canonical), ["response", "cacheKey"]);
+        assert.deepEqual([...canonical.response.headers], [...expected.headers]);
+        assert.equal(await canonical.response.text(), text);
+        let matches = 0, puts = 0;
+        const cached = Response.json({ stats }, { headers: { ...headers, "X-Provider-Only": "ignored" } });
+        clones = 0;
+        const hit = await createAboutStatsBundleCachedResponse(candidate, 7, ORIGIN, {
+          async match(key) { matches++; assert.equal(key.url, canonical.cacheKey); return cached; },
+          async put() { puts++; },
+        });
+        assert.equal(hit.cacheState, "HIT");
+        assert.equal(clones, 0);
+        assert.equal(matches, 1);
+        assert.equal(puts, 0);
+        assert.equal(cached.body.locked, false);
+        assert.deepEqual([...hit.response.headers], [...expected.headers]);
+        assert.equal(await hit.response.text(), text);
+      }
+    }
+  } finally {
+    Response.prototype.clone = originalClone;
+  }
+});
