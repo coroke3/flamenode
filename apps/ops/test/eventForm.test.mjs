@@ -60,6 +60,7 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
     .replace("        if (!validEventSaveReceipt(result, mode, submittedId)) {\n          lockUnconfirmedSave();\n          return;\n        }\n", "")
     .replace("      } catch {\n        if (activeOwnerRef.current !== submitOwner) return;", "      } catch (submitError) {\n        if (activeOwnerRef.current !== submitOwner) return;")
     .replace("        if (saveAcknowledged) {\n          // Navigation/refresh can fail after a confirmed write. Do not\n          // convert that into an invitation to repeat the mutation.\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n          setError(\"保存は確認できましたが、画面を更新できませんでした。再送信せず、ページを再読み込みしてください。\");\n        } else {\n          lockUnconfirmedSave();\n        }", "        console.error(\"[EventForm] submit failed\", submitError);\n        setError(\"保存中に予期しないエラーが発生しました。入力内容を保持したまま再試行してください。\");")
+    .replace("          // The create is committed even if the navigation port returns before\n          // the old form unmounts. A blank ID can generate a second event on\n          // replay, so retire this create form before requesting navigation.\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n", "")
     .replace('if (mode === "create") {', 'if (mode === "create" && result.eventId) {'),
     block(current));
   const renderStart = "  const submitLabel =";
@@ -564,6 +565,43 @@ test("MIG-0721 U01/U05: confirmed save with failed navigation cannot be submitte
       assert.equal(view.read(mode==="edit"?draftKey:"fn:draft:editor-1:event-create-new:event-form-v3"),null);
       await view.submit();
       assert.equal(calls,1);
+    });
+  }
+});
+
+test("MIG-0721 U03b: confirmed create retires the old form even when navigation has not committed", async () => {
+  for (const submittedId of ["", "explicit-event"]) {
+    const calls=[], destinations=[];
+    const eventId=submittedId || "ev_generated-1";
+    let attempts=0;
+    await withForm({
+      initial:{...(submittedId?{id:submittedId}:{}),title:"Create"},
+      draftAuthUserId:"receipt-user",
+      createEvent:async data=>{
+        calls.push(data.getAll("id").at(-1));
+        return ++attempts===1 ? {ok:false,message:"入力を確認してください。"} : {ok:true,eventId};
+      },
+      router:{push:href=>destinations.push(href),refresh:()=>assert.fail("create does not refresh")}
+    },async({dom,form,submit})=>{
+      const key=buildFormDraftStorageKey({authUserId:"receipt-user",formId:"event-create-"+(submittedId||"new"),schemaVersion:"event-form-v3"});
+      dom.window.localStorage.setItem(key,"retain on rejection");
+      const button=form.querySelector('button[type="submit"]');
+      await React.act(async()=>submit());
+      assert.equal(button.disabled,false,"a definite rejection permits an explicit retry");
+      assert.match(form.querySelector(".fn-error").textContent,/入力を確認/);
+      assert.equal(dom.window.localStorage.getItem(key),"retain on rejection");
+      await React.act(async()=>submit());
+      assert.deepEqual(calls,[submittedId,submittedId]);
+      assert.deepEqual(destinations,["/manage/events/"+encodeURIComponent(eventId)+"/edit"]);
+      assert.equal(dom.window.localStorage.getItem(key),null);
+      assert.match(form.querySelector(".fn-success").textContent,/保存しました/);
+      assert.equal(form.querySelector(".fn-error"),null);
+      assert.equal(form.isConnected,true,"navigation port did not unmount the form");
+      assert.equal(button.disabled,true,"confirmed creation retires the form");
+      await React.act(async()=>{submit();button.click();submit();});
+      assert.deepEqual(calls,[submittedId,submittedId],"no further create even via a synthetic submit");
+      assert.equal(destinations.length,1);
+      assert.equal(dom.window.localStorage.getItem(key),null);
     });
   }
 });

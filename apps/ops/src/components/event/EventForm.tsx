@@ -750,6 +750,11 @@ function EventFormInstance({
           pendingPublicReflection: result.pendingPublicReflection,
         });
         if (mode === "create") {
+          // The create is committed even if the navigation port returns before
+          // the old form unmounts. A blank ID can generate a second event on
+          // replay, so retire this create form before requesting navigation.
+          readbackRequiredRef.current = true;
+          setReadbackRequired(true);
           router.push(`/manage/events/${encodeURIComponent(result.eventId)}/edit`);
         } else {
           router.refresh();
