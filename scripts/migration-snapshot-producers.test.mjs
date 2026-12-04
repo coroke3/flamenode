@@ -4331,3 +4331,143 @@ test("D1 row-count fields participate in exact snapshot capacity receipt reconci
   }, makeReader(positiveWrite)), /D1 capacity receipts do not reconcile/,
   "a read-only snapshot receipt cannot accept reported writes even if both copies match");
 });
+
+test("MIG-0509: snapshot writer reconciles manifest, envelopes and rules before touching output", () => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-writer-receipts-"));
+  const generation="same-generation",a="snapshot/top/current.json",b="snapshot/video-detail/v1.json";
+  const stale="snapshot/video-detail/stale.json",blocked="snapshot/video-detail/hidden.json";
+  const make=()=>({
+    snapshots:[wrapSnapshot(a,generation,{title:"new"}),wrapSnapshot(b,generation,{title:"video"})],
+    manifest:{schemaVersion:1,generation,allowedKeys:[a,b],blockedKeys:[blocked]},
+    rules:{version:"new"},
+  });
+  const envelope=(r,mutate)=>{const item=r.snapshots[1],parsed=JSON.parse(item.json);
+    mutate(parsed,item);item.json=JSON.stringify(parsed);};
+  const bad=[
+    [r=>r.manifest=null,/invalid manifest receipt/],
+    [r=>r.manifest.schemaVersion=2,/invalid manifest receipt/],
+    [r=>r.manifest.generation="",/invalid manifest receipt/],
+    [r=>r.manifest.generation=null,/invalid manifest receipt/],
+    [r=>r.manifest.allowedKeys=null,/invalid manifest receipt/],
+    [r=>r.manifest.allowedKeys=[a,a],/invalid manifest receipt/],
+    [r=>r.manifest.allowedKeys=[a,stale],/invalid manifest receipt/],
+    [r=>r.manifest.allowedKeys=[a,b,stale],/invalid manifest receipt/],
+    [r=>r.manifest.allowedKeys=[a],/invalid manifest receipt/],
+    [r=>r.manifest.allowedKeys=[a,,],/invalid manifest receipt/],
+    [r=>r.manifest.blockedKeys=null,/invalid manifest receipt/],
+    [r=>r.manifest.blockedKeys=[b],/invalid manifest receipt/],
+    [r=>r.manifest.blockedKeys=[null],/invalid manifest receipt/],
+    [r=>r.manifest.blockedKeys=[,],/invalid manifest receipt/],
+    [r=>r.manifest.generation="different-generation",/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].json=null,/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].json="",/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].json="broken",/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].json="[]",/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].json="null",/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].json=" ".repeat(MAX_SNAPSHOT_BYTES+1),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,e=>e.schemaVersion=2),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,e=>e.generation="old"),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,e=>e.key=stale),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,e=>e.visibility="private"),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,e=>delete e.payload),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,e=>e.payload.title="mutated"),/invalid snapshot envelope receipt/],
+    [r=>envelope(r,(e,s)=>{e.sha256="0".repeat(64);s.sha256=e.sha256;}),/invalid snapshot envelope receipt/],
+    [r=>r.snapshots[1].sha256="different",/invalid snapshot envelope receipt/],
+    [r=>r.rules=undefined,/invalid rules serialization/],
+    [r=>r.rules=1n,/invalid rules serialization/],
+    [r=>r.rules.self=r.rules,/invalid rules serialization/],
+    [r=>r.rules={toJSON(){throw Error("secret");}},/invalid rules serialization/],
+  ];
+  try{
+    const fresh=path.join(root,"fresh"),existing=path.join(root,"existing");
+    const old=wrapSnapshot(stale,generation,{title:"old stale"});
+    const before=[[a,"old top"],[stale,old.json],["manifest.json","old manifest"],
+      ["rules-current.json","old rules"],["sentinel.txt","keep"]];
+    for(const [key,value] of before){
+      fs.mkdirSync(path.dirname(path.join(existing,key)),{recursive:true});
+      fs.writeFileSync(path.join(existing,key),value);
+    }
+    for(const [mutate,error] of bad){
+      for(const out of [fresh,existing]){
+        const r=make();mutate(r);
+        assert.throws(()=>writeSnapshotDir(out,r),error);
+        assert.equal(fs.existsSync(fresh),false);
+        for(const [key,value] of before)assert.equal(fs.readFileSync(path.join(existing,key),"utf8"),value);
+        assert.equal(fs.existsSync(path.join(existing,b)),false);
+      }
+    }
+    // Retain valid producer bytes, even when the deny-list has legacy
+    // duplicate identities. Stale physical files are not newly authorized.
+    for(const rules of [{version:"new"},null]){
+      const valid=make();valid.rules=rules;valid.manifest.allowedKeys.reverse();
+      valid.manifest.blockedKeys.push(blocked);
+      const env=writeSnapshotDir(existing,valid);
+      for(const item of valid.snapshots)assert.equal(fs.readFileSync(path.join(existing,item.key),"utf8"),item.json);
+      assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_SNAPSHOT_MANIFEST_FILE,"utf8")),valid.manifest);
+      assert.equal(env.FLAMENODE_SNAPSHOT_GENERATION,generation);
+      assert.equal(fs.readFileSync(path.join(existing,stale),"utf8"),old.json);
+      assert.equal(fs.existsSync(path.join(existing,"rules-current.json")),rules!==null);
+      if(rules!==null)assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_RULES_SNAPSHOT_FILE,"utf8")),rules);
+      else assert.equal(env.FLAMENODE_RULES_SNAPSHOT_FILE,undefined);
+      assert.equal(fs.readFileSync(path.join(existing,"sentinel.txt"),"utf8"),"keep");
+    }
+    // Serialization is captured before writing: custom toJSON cannot
+    // mutate the already verified file bytes or manifest membership.
+    const captured=make(),expected=captured.snapshots[1].json;
+    captured.rules={toJSON(){
+      captured.manifest.allowedKeys.push(stale);
+      captured.snapshots[1].json="mutated after admission";
+      return {version:"captured"};
+    }};
+    const env=writeSnapshotDir(existing,captured);
+    assert.equal(fs.readFileSync(path.join(existing,b),"utf8"),expected);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_SNAPSHOT_MANIFEST_FILE,"utf8")).allowedKeys,[a,b]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_RULES_SNAPSHOT_FILE,"utf8")),{version:"captured"});
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test("MIG-0509: snapshot writer validates the captured file inventory and rejects nonfinite JSON", () => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"mig0509-captured-receipts-"));
+  const generation="same-generation",a="snapshot/top/current.json",b="snapshot/video-detail/v1.json";
+  const make=()=>({
+    snapshots:[wrapSnapshot(a,generation,{title:"top"}),wrapSnapshot(b,generation,{value:null})],
+    manifest:{schemaVersion:1,generation,allowedKeys:[a,b],blockedKeys:[]},rules:null,
+  });
+  try {
+    const out=path.join(root,"out"),fresh=path.join(root,"fresh");
+    const prior=make();
+    writeSnapshotDir(out,prior);
+    const baseline=prior.snapshots.map(item=>[item.key,item.json]);
+    baseline.push(["manifest.json",fs.readFileSync(path.join(out,"manifest.json"),"utf8")]);
+    const unchanged=()=>{
+      for(const [key,json] of baseline)assert.equal(fs.readFileSync(path.join(out,key),"utf8"),json);
+      assert.equal(fs.existsSync(fresh),false);
+      assert.equal(fs.existsSync(path.join(out,"rules-current.json")),false);
+    };
+    for(const mutation of [
+      r=>{r.snapshots=[r.snapshots[0],,];},
+      r=>{r.snapshots[1]=null;},
+      r=>{r.snapshots[1].json=r.snapshots[1].json.replace('"value":null','"value":1e9999');},
+      r=>{r.snapshots[1].json=r.snapshots[1].json.replace('"value":null','"value":-1e9999');},
+    ]) {
+      for(const dest of [out,fresh]) {
+        const r=make();mutation(r);
+        assert.throws(()=>writeSnapshotDir(dest,r),/invalid snapshot envelope receipt/);
+        unchanged();
+      }
+    }
+    // A getter that would substitute a duplicate or unsafe destination on a
+    // second read cannot escape the exact captured-key checks.
+    for(const substitution of [a,"../outside.json","snapshot/video-detail/stale.json"]) {
+      const r=make(),entry=r.snapshots[1],expected=entry.json;
+      let reads=0;
+      Object.defineProperty(entry,"key",{get(){return ++reads===1?b:substitution;}});
+      const env=writeSnapshotDir(out,r);
+      assert.equal(reads,1);
+      assert.equal(fs.readFileSync(path.join(out,b),"utf8"),expected);
+      assert.deepEqual(JSON.parse(fs.readFileSync(env.FLAMENODE_SNAPSHOT_MANIFEST_FILE,"utf8")),r.manifest);
+      assert.equal(fs.existsSync(path.join(root,"outside.json")),false);
+      assert.equal(fs.existsSync(path.join(out,"snapshot/video-detail/stale.json")),false);
+    }
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});

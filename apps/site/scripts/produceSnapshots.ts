@@ -911,23 +911,85 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
 }
 
 /** Writes `DIR/snapshot/...json`, `DIR/manifest.json` and `DIR/rules-current.json`; returns the env to use. */
+// The writer is also a programmatic boundary. Never authorize a stale file
+// in a reused output directory, or begin writing an inconsistent result.
+function checkedSnapshotWriteReceipt(result: ProduceResult, snapshots: ProducedSnapshot[]) {
+  const invalidManifest = () => new Error("snapshot writer: invalid manifest receipt");
+  const invalidSnapshot = () => new Error("snapshot writer: invalid snapshot envelope receipt");
+  const manifest = result.manifest;
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) ||
+      manifest.schemaVersion !== 1 || typeof manifest.generation !== "string" ||
+      manifest.generation.length === 0 || !Array.isArray(manifest.allowedKeys) ||
+      !Array.isArray(manifest.blockedKeys)) throw invalidManifest();
+  const generation = manifest.generation;
+  const allowedKeys = [...manifest.allowedKeys], blockedKeys = [...manifest.blockedKeys];
+  if (allowedKeys.some(key => typeof key !== "string") ||
+      blockedKeys.some(key => typeof key !== "string")) throw invalidManifest();
+  const allowed = new Set(allowedKeys), blocked = new Set(blockedKeys);
+  if (allowed.size !== allowedKeys.length || allowed.size !== snapshots.length ||
+      snapshots.some(snapshot => !allowed.has(snapshot.key) || blocked.has(snapshot.key))) throw invalidManifest();
+  // Duplicate blocked identities may arise from legacy normalization. They
+  // are not file destinations, so preserve their existing deny semantics.
+  for (const snapshot of snapshots) {
+    if (typeof snapshot.json !== "string" || snapshot.json.length === 0 ||
+        Buffer.byteLength(snapshot.json) > MAX_SNAPSHOT_BYTES) throw invalidSnapshot();
+    let envelope;
+    try {
+      envelope = JSON.parse(snapshot.json, (_key, value) => {
+        if (typeof value === "number" && !Number.isFinite(value)) throw invalidSnapshot();
+        return value;
+      });
+    } catch { throw invalidSnapshot(); }
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope) ||
+        envelope.schemaVersion !== 1 || envelope.generation !== generation ||
+        envelope.key !== snapshot.key || envelope.visibility !== "public" ||
+        !Object.hasOwn(envelope,"payload") || typeof envelope.sha256 !== "string" ||
+        envelope.sha256 !== snapshot.sha256 ||
+        envelope.sha256 !== sha256(JSON.stringify(envelope.payload))) throw invalidSnapshot();
+  }
+  const manifestJson = JSON.stringify({schemaVersion:1,generation,allowedKeys,blockedKeys},null,2);
+  // Serialize before touching output. A circular value, BigInt, or missing
+  // serialization must not leave new payloads paired with an old manifest.
+  let rulesJson: string | null = null;
+  const rules = result.rules;
+  if (rules !== null) {
+    try {
+      const json = JSON.stringify(rules);
+      if (typeof json !== "string") throw new Error("invalid rules");
+      rulesJson = json;
+    } catch { throw new Error("snapshot writer: invalid rules serialization"); }
+  }
+  return {snapshots,generation,manifestJson,rulesJson};
+}
+
 export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<string, string> {
   // Exported callers can supply a ProduceResult without using produceSnapshots.
   // Check the entire key set before touching any output, not during the loop.
-  assertUniqueSnapshotKeys(result.snapshots);
-  assertSnapshotWritePaths(result.snapshots);
+  const supplied = result.snapshots;
+  if (!Array.isArray(supplied)) throw new Error("snapshot writer: invalid snapshot envelope receipt");
+  const snapshots: ProducedSnapshot[] = [];
+  for (let i = 0, length = supplied.length; i < length; i++) {
+    if (!Object.hasOwn(supplied, i)) throw new Error("snapshot writer: invalid snapshot envelope receipt");
+    const item = supplied[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("snapshot writer: invalid snapshot envelope receipt");
+    const { key, json, sha256 } = item;
+    snapshots.push({key,json,sha256});
+  }
+  assertUniqueSnapshotKeys(snapshots);
+  assertSnapshotWritePaths(snapshots);
+  const staged = checkedSnapshotWriteReceipt(result, snapshots);
   // Validate payload, manifest and rules destinations as one set, even
   // when rules are absent: an old writer-owned rules file must be removed.
   // Do not touch any output until every destination has been checked.
-  assertSafeSnapshotWriteTargets(outDir, result.snapshots);
+  assertSafeSnapshotWriteTargets(outDir, staged.snapshots);
   // Win32 already rejects case-fold aliases lexically. Other platforms
   // preserve case-distinct keys only when their actual parent permits them.
   // The probe may create empty parent directories, but cannot write any
   // snapshot payload, manifest or rules before all collisions are checked.
   if (process.platform !== "win32") {
-    assertSnapshotFilesystemCase(outDir, result.snapshots, probeSnapshotDirectoryCase);
+    assertSnapshotFilesystemCase(outDir, staged.snapshots, probeSnapshotDirectoryCase);
   }
-  for (const snapshot of result.snapshots) {
+  for (const snapshot of staged.snapshots) {
     const file = path.join(outDir, snapshot.key);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, snapshot.json);
@@ -936,11 +998,11 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
   const env: Record<string, string> = {
     FLAMENODE_SNAPSHOT_DIR: outDir,
     FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
-    FLAMENODE_SNAPSHOT_GENERATION: result.manifest.generation,
+    FLAMENODE_SNAPSHOT_GENERATION: staged.generation,
   };
   const rulesFile = path.join(outDir, "rules-current.json");
-  if (result.rules !== null) {
-    fs.writeFileSync(rulesFile, JSON.stringify(result.rules));
+  if (staged.rulesJson !== null) {
+    fs.writeFileSync(rulesFile, staged.rulesJson);
     env.FLAMENODE_RULES_SNAPSHOT_FILE = rulesFile;
   } else {
     // A direct --out caller may reuse its directory. Rules are a plain file,
@@ -949,7 +1011,7 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
     fs.rmSync(rulesFile, { force: true });
   }
   // Publish the manifest only after handling the optional rules artifact.
-  fs.writeFileSync(manifestFile, JSON.stringify(result.manifest, null, 2));
+  fs.writeFileSync(manifestFile, staged.manifestJson);
   return env;
 }
 
