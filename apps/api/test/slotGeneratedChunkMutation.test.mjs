@@ -299,6 +299,86 @@ test("SA-058 count collision checks materialize the bounded candidate set once",
   }finally{db.close();}
 });
 
+test("SA-058: CURRENT conditional INSERT and chunk assertion agree on mixed legacy collision receipts",()=>{
+  // Reduced SQLite CURRENT oracle: reproduce the legacy per-row
+  // INSERT ... SELECT ... WHERE NOT EXISTS arms, including its omitted
+  // reserved_x_id_snapshot column and exact changed-row rollback.
+  const currentCols=cols.filter(key=>key!=="reserved_x_id_snapshot");
+  const currentInsert=(db,mode,rows)=>{
+    const key=mode==="time"?"start_time":"sort_order";
+    const arm="SELECT "+currentCols.map(()=>"?").join(",")+
+      " WHERE NOT EXISTS (SELECT 1 FROM slots WHERE event_id = ? AND "+key+" = ?)";
+    const statement="INSERT INTO slots ("+currentCols.join(",")+") "+
+      rows.map(()=>arm).join(" UNION ALL ");
+    const params=rows.flatMap(row=>[...currentCols.map(col=>row[col]),row.event_id,row[key]]);
+    db.exec("BEGIN");
+    try{
+      const changes=db.prepare(statement).run(...params).changes;
+      if(changes!==rows.length)throw Error("exact_changes_mismatch");
+      db.exec("COMMIT");
+      return changes;
+    }catch(error){db.exec("ROLLBACK");throw error;}
+  };
+  const snapshot=db=>db.prepare("SELECT * FROM slots ORDER BY id").all();
+  let schedules=0;
+  for(const mode of ["time","count"])for(const n of [1,2,3]){
+    const key=mode==="time"?"start_time":"sort_order";
+    const other=mode==="time"?"sort_order":"start_time";
+    const rows=materialize(mode,n).map((row,i)=>({
+      ...row,id:"candidate-"+i,
+      start_time:mode==="time"?-300+i*300:null,
+      sort_order:mode==="time"?i:9999+i,
+      slot_label:mode==="time"?null:"No."+(9999+i),
+    }));
+    for(let pos=0;pos<n;pos++)for(const status of ["available","reserved","submitted","legacy"]){
+      for(const scenario of ["same-key","foreign-key","same-pk","foreign-pk",
+        "other-dimension","null-key","numeric-text","fraction","legacy-text","negative-control"]){
+        const occupied={...rows[pos],id:"existing",status,updated_at:200,version:2};
+        switch(scenario){
+          case "foreign-key":occupied.event_id="foreign";break;
+          case "same-pk":case "foreign-pk":
+            occupied.id=rows[pos].id;occupied[key]=987654321;
+            if(scenario==="foreign-pk")occupied.event_id="foreign";
+            break;
+          case "other-dimension":occupied[key]=987654321;occupied[other]=rows[pos][other];break;
+          case "null-key":occupied[key]=null;break;
+          case "numeric-text":occupied[key]="  "+rows[pos][key]+"  ";break;
+          case "fraction":occupied[key]=rows[pos][key]+0.5;break;
+          case "legacy-text":occupied[key]="legacy";break;
+          case "negative-control":occupied[key]=987654321;break;
+        }
+        const blocked=["same-key","same-pk","foreign-pk","numeric-text"].includes(scenario);
+        const reference=setup([occupied]).db;
+        const target=setup([occupied]).db;
+        try{
+          for(const db of [reference,target])db.exec("CREATE INDEX slots_event_idx ON slots(event_id,start_time)");
+          const before=snapshot(reference);
+          assert.deepEqual(snapshot(target),before);
+          const plan=buildGeneratedSlotChunkAtomicPlan({eventId:"ev",mode,rows});
+          const info=JSON.stringify({mode,n,pos,status,scenario});
+          if(blocked){
+            assert.throws(()=>currentInsert(reference,mode,rows),undefined,info);
+            assert.throws(()=>execute(target,plan),undefined,info);
+            assert.deepEqual(snapshot(reference),before,info);
+            assert.deepEqual(snapshot(target),before,info);
+          }else{
+            assert.equal(currentInsert(reference,mode,rows),n,info);
+            assert.equal(execute(target,plan),n,info);
+            for(const row of rows)for(const col of cols){
+              assert.equal(read(reference,row.id)[col],row[col],info);
+              assert.equal(read(target,row.id)[col],row[col],info);
+            }
+          }
+          assert.deepEqual(snapshot(target),snapshot(reference),info);
+          schedules++;
+        }finally{reference.close();target.close();}
+      }
+    }
+  }
+  assert.equal(schedules,480);
+});
+
+
 test("SA-058 D1 SQL remains bounded, prepared and helper is not imported directly in index",async()=>{
   const p=buildGeneratedSlotChunkAtomicPlan({
     eventId:"ev",mode:"count",rows:materialize("count",3),
