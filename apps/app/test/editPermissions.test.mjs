@@ -1861,6 +1861,47 @@ test("MIG-0715 U03b: wrong explicit mode on refresh retires private inventory an
   }
 });
 
+test("MIG-0715 SA-082/084: only complete JSON 4xx receipts establish a definite denial", async () => {
+  for (const call of [
+    fn => upsertVideoCollaborator({videoId:"v",xUserId:"valid",displayName:"A",canEdit:true,notify:false},fn),
+    fn => applyVideoCollaboratorPermissionsBatch({videoId:"v",notify:false,intents:[{x_user_id:"valid",display_name:"A",intent:"off"}]},fn),
+  ]) {
+    for (const status of [400,403,404,409,422,429]) {
+      for (const [mime, range, valid] of [
+        ["application/json",null,true],
+        ["Application/JSON; charset=utf-8",null,true],
+        [null,null,false],
+        ["text/html",null,false],
+        ["text/plain",null,false],
+        ["application/problem+json",null,false],
+        ["application/json","",false],
+        ["application/json","bytes 0-9/10",false],
+        ["application/json","bytes */100",false],
+      ]) {
+        let requests=0,reads=0;
+        const denial={ok:false,message:"explicit denial"};
+        const result=await call(async(_path,init)=>{
+          requests++;
+          assert.equal(init.redirect,"error");
+          const headers=new Headers();
+          if(mime!==null)headers.set("content-type",mime);
+          if(range!==null)headers.set("content-range",range);
+          return {status,ok:false,redirected:false,type:"basic",headers,
+            json:async()=>{reads++;return denial}};
+        });
+        assert.deepEqual(result,valid?{status:"ok",data:denial}:{status:"unavailable"});
+        assert.equal(requests,1);
+        assert.equal(reads,valid?1:0,"invalid denial must not consume a body or allow resubmission");
+      }
+    }
+    let reads=0;
+    assert.deepEqual(await call(async()=>({status:401,ok:false,redirected:false,type:"basic",
+      headers:new Headers({"content-type":"text/html","content-range":"bytes */100"}),
+      json:async()=>{reads++;throw Error("do not read a 401 body")}})),{status:"anonymous"});
+    assert.equal(reads,0);
+  }
+});
+
 test("MIG-0715 SA-082/084: only a direct 401 retires the session without reading its body", async () => {
   for(const call of [
     fn=>upsertVideoCollaborator({videoId:"v",xUserId:"valid",displayName:"A",canEdit:true,notify:false},fn),

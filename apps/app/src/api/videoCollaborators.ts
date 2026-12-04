@@ -238,8 +238,11 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
         response.ok !== (response.status === 200)) {
       throw new Error("unknown collaborator write outcome");
     }
-    if (response.status === 200) {
-      // A partial receipt cannot establish a committed mutation.
+    if (response.status !== 401) {
+      // Both an acknowledgement and a definite application denial must be
+      // complete JSON receipts. A partial or non-JSON 4xx cannot establish
+      // that nothing committed; retain the manager's unknown-outcome fence.
+      // Direct 401 is handled at the headers below, without decoding a body.
       if (response.headers.get("content-range") !== null) {
         throw new Error("untrusted partial collaborator write receipt");
       }
