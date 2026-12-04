@@ -21,7 +21,7 @@ import {
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
   MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, readBackgroundResponseBytes, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild, readBackgroundBuildResponse, readBackgroundDiagnosticResponse,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
-  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost,
+  judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost, readBackgroundWranglerVersion,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
 
@@ -95,6 +95,40 @@ test("dry-run and run are explicitly exclusive, remote is rejected, each kind ha
   assert.equal(empty.status, 1, empty.stderr);
   assert.match(empty.stderr, /--only requires nonempty measured job IDs/);
   assert.equal(empty.stdout, "");
+});
+
+test("MIG-0610: Wrangler version provenance is bounded and requires a successful clean receipt", () => {
+  const bin = "/fixture/wrangler/bin/wrangler.js";
+  let calls = 0;
+  const version = readBackgroundWranglerVersion(bin, (command, args, options) => {
+    calls++;
+    assert.equal(command, process.execPath);
+    assert.deepEqual(args, [bin, "--version"]);
+    assert.equal(options.encoding, "utf8");
+    assert.equal(options.timeout, 10_000);
+    assert.equal(options.maxBuffer, 64 * 1024);
+    assert.equal(options.killSignal, "SIGKILL");
+    assert.deepEqual(options.stdio, ["ignore", "pipe", "pipe"]);
+    assert.equal(options.env.WRANGLER_SEND_METRICS, "false");
+    return {status: 0, signal: null, stdout: "4.118.0\n"};
+  });
+  assert.equal(calls, 1);
+  assert.equal(version, "4.118.0");
+  const ok = stdout => ({status: 0, signal: null, stdout});
+  assert.equal(readBackgroundWranglerVersion(bin, () => ok(" 4.118.0-beta.1+build.2\r\n")), "4.118.0-beta.1+build.2");
+  for (const result of [null, {}, {status: 1, stdout: "4.118.0"},
+    {...ok("4.118.0"), signal: "SIGTERM"}, {...ok("4.118.0"), error: Error("private detail")},
+    {status: null, stdout: "4.118.0"}, ok(null), ok(4), ok({}), ok(undefined)]) {
+    assert.throws(() => readBackgroundWranglerVersion(bin, () => result),
+      {message: "local Wrangler version probe failed"});
+  }
+  assert.throws(() => readBackgroundWranglerVersion(bin, () => {throw Error("private detail");}),
+    {message: "local Wrangler version probe failed"});
+  for (const stdout of ["", " ", "private detail", "4.118", "4.118.0\nunexpected",
+    "4.118.0-beta!", "version: 4.118.0", "4.118.0\u0000"]) {
+    assert.throws(() => readBackgroundWranglerVersion(bin, () => ok(stdout)),
+      {message: "invalid local Wrangler version receipt"});
+  }
 });
 
 test("T05 external fetch trap precedes importing the worker; unknown outbound requests fail-closed", () => {

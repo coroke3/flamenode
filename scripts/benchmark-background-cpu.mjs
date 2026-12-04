@@ -3350,10 +3350,32 @@ export function emitBackgroundMarkdown(report, log = console.log) {
   return 2;
 }
 
+export function readBackgroundWranglerVersion(bin, spawnImpl = spawnSync) {
+  // A version receipt is required before a potentially long ordinary campaign.
+  // Bound the subprocess and never include provider stdout/stderr in errors.
+  let result;
+  try {
+    result = spawnImpl(process.execPath, [bin, "--version"], {
+      encoding: "utf8", timeout: 10_000, maxBuffer: 64 * 1024,
+      killSignal: "SIGKILL", stdio: ["ignore", "pipe", "pipe"],
+      env: {...process.env, WRANGLER_SEND_METRICS: "false"},
+    });
+  } catch {
+    throw Error("local Wrangler version probe failed");
+  }
+  if (!result || result.error != null || result.signal != null || result.status !== 0 ||
+      typeof result.stdout !== "string")
+    throw Error("local Wrangler version probe failed");
+  const version = result.stdout.trim();
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version))
+    throw Error("invalid local Wrangler version receipt");
+  return version;
+}
+
 function wranglerVersion() {
   const require = createRequire(path.join(ROOT, "package.json"));
   const bin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
-  return spawnSync(process.execPath, [bin, "--version"], { encoding: "utf8" }).stdout.trim();
+  return readBackgroundWranglerVersion(bin);
 }
 
 // Retain the diagnostic report even if its execution receipt is not eligible.
@@ -3419,6 +3441,7 @@ export async function main(args) {
     console.log("synthetic-only verdict=" + judgeBackground(sample, 0.2, 0.1).verdict);
     return;
   }
+  const wrangler = opts.probe ? null : wranglerVersion();
   const results = [], jobResults = [];
   let g18 = null;
   const calibration = [], calibrationReceipts = [], baselineReceipts = [];
@@ -3464,7 +3487,7 @@ export async function main(args) {
   if (opts.probe) return;
   const report = { label: "LOCAL ONLY - NOT PRODUCTION", host: {
     node: process.version, os: process.platform, arch: os.arch(), osRelease: os.release(),
-    cpu: os.cpus()[0]?.model ?? "unknown", cpuCount: os.cpus().length, wrangler: wranglerVersion() },
+    cpu: os.cpus()[0]?.model ?? "unknown", cpuCount: os.cpus().length, wrangler },
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
   d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, warmupDiscarded: opts.warmup,
