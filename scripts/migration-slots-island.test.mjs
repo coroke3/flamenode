@@ -3094,7 +3094,8 @@ test("U03ad complete action rows produce exact staged reserve, release, extend a
   assert.deepEqual(gap.merge, { operation: "merge", gapSlotId: "gap",
     defaultName: "Creator", operatorOverrideRequired: true });
   assert.equal(gap.mergeOverflowMessage, null);
-  assert.deepEqual(gap.reserve, { operation: "reserve", slotId: "gap", slotLabel: "#4",
+  assert.equal(gap.reserve, null, "merge owns the gap");
+  assert.deepEqual(run({ slotId: "before" }).reserve, { operation: "reserve", slotId: "before", slotLabel: "#1",
     slots: layout.map(row => ({ ...row, status: live.slots.find(x => x.id === row.id).status,
       label: slotLabels.get(row.id) })),
     eventMaxSlots: 3, effectiveMaxSlots: 20, slotGapSec: 900, operatorOverrideAllowed: true,
@@ -3105,14 +3106,17 @@ test("U03ad complete action rows produce exact staged reserve, release, extend a
   assert.equal(gap.forward, null);
   const regular = { ...overlay, operatorOverrideAllowed: false };
   const overflow = run({ slotId: "gap", overlay: regular });
-  assert.equal(overflow.reserve.effectiveMaxSlots, 3);
+  assert.equal(overflow.reserve, null, "disabled merge must not fall through to reserve");
+  assert.equal(run({ slotId: "before", overlay: regular }).reserve.effectiveMaxSlots, 3);
   assert.equal(overflow.merge, null);
   assert.equal(overflow.mergeOverflowMessage, "結合すると4枠となり、イベント上限3枠を超えます");
   for (const patch of [
     { canTakeSlot: false }, { overlay: { ...overlay, canReserveSlot: false } },
     { canReserve: false, overlay: regular },
-  ]) assert.equal(run({ slotId: "gap", ...patch }).reserve, null);
-  assert.equal(run({ slotId: "gap", canReserve: false }).reserve.operatorOverrideAllowed, true);
+  ]) assert.equal(run({ slotId: "before", ...patch }).reserve, null);
+  assert.equal(run({ slotId: "gap", canReserve: false }).reserve, null);
+  assert.equal(run({ slotId: "gap", canReserve: false }).merge.operatorOverrideRequired, true);
+  assert.equal(run({ slotId: "before", canReserve: false }).reserve.operatorOverrideAllowed, true);
   assert.equal(run({ slotId: "r" }).release.group, undefined);
   for (const patch of [
     { slotId: "absent" }, { publicReadCurrent: false }, { canManageOwnSlots: false },
@@ -3126,6 +3130,64 @@ test("U03ad complete action rows produce exact staged reserve, release, extend a
   assert.equal(slotLabels.get("gap"), "#4");
 });
 
+
+test("MIG-0514: merge and disabled merge take precedence over ordinary reserve", async () => {
+  const { buildSlotDialogCandidates, parseSlotViewerOverlay } =
+    await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  for (const timed of [false, true]) {
+    for (const operator of [false, true]) {
+      for (const accepting of [false, true]) {
+        for (const max of [2, 3, 4, 20]) {
+          for (const neighbor of ["same", "different-actor", "different-snapshot", "other-account", "submitted", "available", "part-boundary"]) {
+            const ids = ["left", "gap", "right", "ordinary"];
+            const layout = ids.map((id, i) => ({
+              id, sort_order: i + 1 + (neighbor === "part-boundary" && i >= 2 ? 1 : 0),
+              start_time: timed ? 1800000000 + i * 60 + (neighbor === "part-boundary" && i >= 2 ? 3600 : 0) : null,
+            }));
+            const live = { truncated: false, slots: ids.map(id => ({
+              id, status: id === "left" ? "reserved" : id === "right" ?
+                neighbor === "submitted" ? "submitted" : neighbor === "available" ? "available" : "reserved" : "available",
+            })) };
+            const owner = id => ({ id, display_name: "Creator", reserved_x_id: "snapshot",
+              group_key: null, x_user_id: "actor", viewer_relation: "active", is_owned_by_viewer: true });
+            const right = owner("right");
+            if (neighbor === "different-actor") right.x_user_id = "different";
+            if (neighbor === "different-snapshot") right.reserved_x_id = "different";
+            if (neighbor === "other-account") {
+              right.x_user_id = null; right.viewer_relation = "account_other"; right.is_owned_by_viewer = false;
+            }
+            const overlay = parseSlotViewerOverlay({
+              loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+              canReserveSlot: true, canPost: true, operatorOverrideAllowed: operator,
+              viewerXId: "actor", viewerXIdNotice: null,
+              slots: neighbor === "available" ? [owner("left")] : [owner("left"), right],
+            });
+            const slotLabels = new Map(ids.map(id => [id, "label-" + id]));
+            const args = { layout: [...layout].reverse(), live, overlay, slotLabels,
+              slotId: "gap", publicReadCurrent: true, canManageOwnSlots: true, visibilityMode: "anonymous",
+              eventMaxSlots: max, slotGapSec: 900, canReserve: accepting,
+              canTakeSlot: accepting || operator, consecutiveGuidance: "同じ部のみ" };
+            const candidate = buildSlotDialogCandidates(args);
+            assert.ok(candidate);
+            const merge = neighbor === "same";
+            const overflow = merge && !operator && max < 3;
+            assert.equal(Boolean(candidate.merge), merge && !overflow);
+            assert.equal(candidate.mergeOverflowMessage !== null, overflow);
+            assert.equal(Boolean(candidate.reserve), !merge && (accepting || operator));
+            if (candidate.merge) assert.equal(candidate.merge.operatorOverrideRequired,
+              operator && (!accepting || max < 3));
+            if (overflow) assert.equal(candidate.mergeOverflowMessage,
+              "結合すると3枠となり、イベント上限2枠を超えます");
+            const ordinary = buildSlotDialogCandidates({ ...args, slotId: "ordinary" });
+            assert.equal(Boolean(ordinary.reserve), accepting || operator);
+            assert.equal(ordinary.merge, null);
+            assert.equal(ordinary.mergeOverflowMessage, null);
+          }
+        }
+      }
+    }
+  }
+});
 
 test("U03af SlotStatusBoard preserves CURRENT account_other identity without granting ownership", async () => {
   const { mergeSlotStatusBoardViewer } = await import("../apps/site/src/lib/slotStatusBoardViewer.ts");

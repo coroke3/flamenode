@@ -770,7 +770,9 @@ export function buildSlotDialogCandidates(args: Parameters<typeof buildSlotActio
     publicReadCurrent: args.publicReadCurrent, eventMaxSlots, effectiveMaxSlots,
     slotGapSec, operatorOverrideAllowed, canReserve,
   });
-  const reserve = target.status === "available" && canTakeSlot &&
+  // CURRENT gives a recognized merge (including a disabled over-limit
+  // merge) precedence over ordinary reservation of the same empty slot.
+  const reserve = group.merge === null && target.status === "available" && canTakeSlot &&
     overlay.canReserveSlot === true && (canReserve || operatorOverrideAllowed) ? {
       operation: "reserve" as const, slotId, slotLabel, slots: labeled,
       eventMaxSlots, effectiveMaxSlots, slotGapSec, operatorOverrideAllowed,
