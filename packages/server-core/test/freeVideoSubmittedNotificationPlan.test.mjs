@@ -311,3 +311,65 @@ test("MIG-0651 notification: exact UTF-8 and content limits capture immutable de
     }
   }
 });
+
+test("MIG-0651 notification: nullable preference and every delivery state preserve commit-time dedupe and rollback", async () => {
+  const sqlite = createSqlite();
+  const active = new Set(["pending", "processing", "sent"]);
+  const key = "video_submitted:v-test";
+  const absent = Symbol("absent");
+  const rows = () => sqlite.prepare("SELECT * FROM notification_outbox ORDER BY id").all();
+  try {
+    insert(sqlite, "user", { id: "other-user", is_notification_enabled: 1 });
+    for (const preference of [absent, null, 0, 1, -1, 2]) {
+      for (const status of [absent, null, "pending", "processing", "sent", "failed", "cancelled", "dead_letter"]) {
+        for (const sameKey of [false, true]) for (const eventId of [null, "event-a"]) {
+          for (const rollback of [false, true]) {
+            sqlite.exec("DELETE FROM notification_outbox; DELETE FROM user WHERE id='user-1'");
+            insert(sqlite, "user", { id: "user-1", is_notification_enabled: 1 });
+            const prepared = await createPlan({ eventId });
+            // Change the authoritative fixture AFTER preparation.
+            if (preference === absent) sqlite.prepare("DELETE FROM user WHERE id=?").run("user-1");
+            else sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id=?").run(preference, "user-1");
+            if (status !== absent) {
+              insert(sqlite, "notification_outbox", {
+                id: "existing", recipient_user_id: "other-user",
+                type: "video_submitted", delivery_route: "dm",
+                payload_json: JSON.stringify(payload()), status,
+                dedupe_key: sameKey ? key : "video_submitted:other", created_at: NOW,
+              });
+            }
+            const before = rows();
+            const expected = Number(preference !== absent && preference !== 0 &&
+              !(sameKey && active.has(status)));
+            const retry = await createPlan({ eventId });
+            sqlite.exec("BEGIN");
+            try {
+              assert.equal(execute(sqlite, prepared), expected);
+              assert.equal(rows().length, before.length + expected);
+              if (expected) {
+                const row = sqlite.prepare("SELECT * FROM notification_outbox WHERE recipient_user_id=?").get("user-1");
+                assert.equal(row.type, "video_submitted");
+                assert.equal(row.delivery_route, "dm");
+                assert.equal(row.status, "pending");
+                assert.equal(row.event_id, eventId);
+                assert.equal(row.dedupe_key, key);
+                assert.equal(row.payload_json, JSON.stringify(payload()));
+              }
+              assert.equal(execute(sqlite, retry), 0);
+              assert.equal(rows().length, before.length + expected);
+            } catch (error) {
+              sqlite.exec("ROLLBACK");
+              throw error;
+            }
+            sqlite.exec(rollback ? "ROLLBACK" : "COMMIT");
+            if (rollback) assert.deepEqual(rows(), before);
+            assert.equal(execute(sqlite, await createPlan({ eventId })), rollback ? expected : 0);
+            const after = rows();
+            assert.equal(after.length, before.length + expected);
+            assert.deepEqual(after.filter(row => row.id === "existing"), before);
+          }
+        }
+      }
+    }
+  } finally { sqlite.close(); }
+});
