@@ -196,7 +196,7 @@ The full offline `verifyBenchmarkAcceptanceReport` check is not measurement atte
 
 ### Execute the offline verifier without rerunning CPU measurement
 
-Keep the Lead-approved exact commit and exact ordered default scenario IDs in a separate local `APPROVED.json` object with only `expectedCommit` (40 lowercase hexadecimal characters) and `expectedScenarioIds` (the complete ordered list). For the current plan this list has 161 descriptors, including BASELINE. Obtain it from the independently approved source inventory before acquisition, **not** from the measured report; a dry-run may assist inventory preparation but is not approval. Preserve the approval record separately.
+Keep the Lead-approved exact commit and exact ordered default scenario IDs in a separate local `APPROVED.json` object with only `expectedCommit` (40 lowercase hexadecimal characters) and `expectedScenarioIds` (the complete ordered list). For the current plan this list has 161 descriptors, including BASELINE. Obtain it from the independently approved source inventory before acquisition, **not** from the measured report; a dry-run may assist inventory preparation but is not approval. Preserve the approval record separately. The approved-plan JSON must contain exactly two raw top-level members as well as the two decoded keys. Duplicate member names, including escape-equivalent spellings or identical repeated values, are rejected before the report is evaluated. Reordering the two distinct members is allowed. This check applies to the approved-plan file; it does not change the report parser or confer measurement attestation.
 
 ```bash
 node scripts/benchmark-api-cpu.mjs --verify-report REPORT.json --approved-plan APPROVED.json
