@@ -846,3 +846,70 @@ test("MIG-0603 / MIG-0662 U04: successful PUT acknowledgement is captured once",
     }
   }
 });
+
+test("MIG-0603 / MIG-0662 U04: lazy request-local manifest binding survives retry and compensation", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [] };
+  const body = JSON.stringify(manifest);
+  for (const first of ["read", "write"]) {
+    let resolutions = 0, gets = 0, puts = 0, foreign = 0;
+    const primary = {
+      async get() {
+        gets++;
+        return { etag: "winner", size: Buffer.byteLength(body), text: async () => body };
+      },
+      async put(_key, _body, options) {
+        puts++;
+        assert.equal(options.httpMetadata.cacheControl, "no-store");
+        assert.equal(options.onlyIf.etagMatches, "winner");
+        return puts === 1 ? null : { etag: "written" };
+      },
+    };
+    const alternate = {
+      async get() { foreign++; throw new Error("synthetic alternate"); },
+      async put() { foreign++; throw new Error("synthetic alternate"); },
+    };
+    const env = { PUBLIC_VISIBILITY_GUARD_MODE: "enforce",
+      get BUCKET() { return resolutions++ === 0 ? primary : alternate; } };
+    const host = createVideoVisibilityTransitionHost({ env });
+    assert.equal(resolutions, 0);
+    if (first === "read") assert.equal((await host.manifest.read()).etag, "winner");
+    await host.manifest.write(manifest, { ifMatchEtag: "winner", mutateOnConflict: latest => latest });
+    const receipt = await host.manifest.read();
+    assert.equal(receipt.etag, "winner");
+    await host.manifest.write(manifest, { ifMatchEtag: receipt.etag });
+    assert.deepEqual([resolutions, gets, puts, foreign], [1, first === "read" ? 3 : 2, 3, 0]);
+    await assert.rejects(createVideoVisibilityTransitionHost({ env }).manifest.read(),
+      { message: "public_visibility_manifest_read_failed" });
+    assert.deepEqual([resolutions, foreign], [2, 1]);
+  }
+
+  for (const outcome of ["missing", "failed", "known"]) {
+    for (const first of ["read", "write"]) {
+      let resolutions = 0, foreign = 0;
+      const env = { PUBLIC_VISIBILITY_GUARD_MODE: "off", get BUCKET() {
+        if (resolutions++ === 0) {
+          if (outcome === "failed") throw new Error("synthetic private receipt");
+          if (outcome === "known") throw new Error("public_visibility_fence_token_mismatch");
+          return undefined;
+        }
+        return { get: async () => { foreign++; return null; },
+          put: async () => { foreign++; return { etag: "unexpected" }; } };
+      } };
+      const host = createVideoVisibilityTransitionHost({ env });
+      assert.equal(resolutions, 0);
+      const read = async () => {
+        if (outcome === "missing") assert.equal((await host.manifest.read()).etag, null);
+        else await assert.rejects(host.manifest.read(), { message: outcome === "known"
+          ? "public_visibility_fence_token_mismatch" : "public_visibility_manifest_read_failed" });
+      };
+      const write = () => assert.rejects(host.manifest.write(manifest, { ifMatchEtag: null }),
+        { message: outcome === "known" ? "public_visibility_fence_token_mismatch"
+          : outcome === "missing" ? "public_visibility_manifest_bucket_missing" : "public_visibility_manifest_put_failed" });
+      if (first === "read") { await read(); await write(); }
+      else { await write(); await read(); }
+      await read();
+      await write();
+      assert.deepEqual([resolutions, foreign], [1, 0]);
+    }
+  }
+});

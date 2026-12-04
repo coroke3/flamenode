@@ -197,20 +197,43 @@ const SAFE_VIDEO_MANIFEST_ERROR_CODES = new Set([
   "public_visibility_fence_token_mismatch",
 ]);
 
-function safeVideoManifestError(error: unknown, fallback: string): Error {
+function knownVideoManifestErrorCode(error: unknown): string | null {
   let message: string | null = null;
   try {
     const raw = error instanceof Error ? error.message : null;
     if (typeof raw === "string") message = raw;
   } catch { /* untrusted provider accessor */ }
-  return new Error(message && SAFE_VIDEO_MANIFEST_ERROR_CODES.has(message) ? message : fallback);
+  return message && SAFE_VIDEO_MANIFEST_ERROR_CODES.has(message) ? message : null;
+}
+
+function safeVideoManifestError(error: unknown, fallback: string): Error {
+  return new Error(knownVideoManifestErrorCode(error) ?? fallback);
 }
 
 function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
+  // Match the audit-restore host lifetime: resolve once, lazily per host.
+  // Preserve the existing video adapter error-code allowlist without keeping
+  // the provider exception or adopting a different bucket during compensation.
+  let state: "unresolved" | "resolved" | "failed" = "unresolved";
+  let binding: AppEnv["Bindings"]["BUCKET"] | undefined;
+  let failureCode: string | null = null;
+  function resolveBucket(fallback: string) {
+    if (state === "unresolved") {
+      state = "failed";
+      try {
+        binding = env.BUCKET;
+        state = "resolved";
+      } catch (error) {
+        failureCode = knownVideoManifestErrorCode(error);
+      }
+    }
+    if (state === "failed") throw new Error(failureCode ?? fallback);
+    return binding;
+  }
   return {
     async read() {
       try {
-        const bucket = env.BUCKET;
+        const bucket = resolveBucket("public_visibility_manifest_read_failed");
         if (!bucket) {
           const mode = resolvePublicVisibilityGuardMode(env.PUBLIC_VISIBILITY_GUARD_MODE);
           if (mode === "enforce") {
@@ -237,7 +260,7 @@ function createManifestHost(env: AppEnv["Bindings"]): VisibilityManifestHost {
     },
     async write(manifest, options) {
       try {
-        const bucket = env.BUCKET;
+        const bucket = resolveBucket("public_visibility_manifest_put_failed");
         if (!bucket) throw new Error("public_visibility_manifest_bucket_missing");
         // Match CURRENT: an explicitly present undefined is create-if-absent,
         // not an unconditional overwrite of another writer's R2 fence.
