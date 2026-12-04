@@ -3907,7 +3907,7 @@ test("MIG-0804: opt-in Auth.js fresh session diagnostic has strict receipts and 
   assert.equal(fresh.setup[0].params[0],fresh.expectAuthJsSession.token);
   assert.equal(missing.setup,undefined);
   assert.notEqual(fresh.expectAuthJsSession.token,missing.expectAuthJsSession.token);
-  const base = { "cache-control": "private, no-cache, no-store" };
+  const base = { "cache-control": "private, no-cache, no-store", "content-type": "application/json" };
   const name = "__Secure-authjs.session-token";
   const claims = { user: { id:"bench-admin", role:"admin", is_banned:0, active_x_user_id:"bench-x" },
     expires:"2031-01-01T00:00:00.000Z" };
@@ -3920,8 +3920,20 @@ test("MIG-0804: opt-in Auth.js fresh session diagnostic has strict receipts and 
     headers.append("set-cookie",cookie);
     assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,1,[row]),false);
     assert.equal(authJsSessionTransportReceiptMismatch(spec,headers),false);
+    for (const mediaType of [null,"","text/plain","text/html","application/jsonp","application/problem+json"]) {
+      const wrong = new Headers(headers);
+      if (mediaType === null) wrong.delete("content-type"); else wrong.set("content-type",mediaType);
+      assert.equal(authJsSessionResponseMismatch(spec,bytes,wrong,1,[row]),true);
+    }
+    const jsonWithCharset = new Headers(headers);
+    jsonWithCharset.set("content-type","Application/JSON; charset=utf-8");
+    assert.equal(authJsSessionResponseMismatch(spec,bytes,jsonWithCharset,1,[row]),false);
     for (const bad of [null,0,2,"1"]) assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,bad,[row]),true);
     for (const bad of [[],[1-row],[String(row)],[row,0]]) assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,1,bad),true);
+    const inheritedRows = Object.setPrototypeOf(Array(1), Object.assign(Object.create(Array.prototype), {0: row}));
+    for (const bad of [Array(1), inheritedRows]) {
+      assert.equal(authJsSessionResponseMismatch(spec,bytes,headers,1,bad),true, "D1 receipt requires an own row count");
+    }
     for (const bad of ["{}", "[]", "false", "{", JSON.stringify(known ? {...claims,user:{...claims.user,id:"other"}} : claims)]) {
       assert.equal(authJsSessionResponseMismatch(spec,Buffer.from(bad),headers,1,[row]),true);
     }
@@ -4007,7 +4019,7 @@ test("MIG-0804: banned and anonymous Auth.js access diagnostic binds claims and 
   const name = "__Secure-authjs.session-token";
   const claims = { user: { id:"bench-authjs-banned", role:"user", is_banned:1, active_x_user_id:null },
     expires:"2031-01-01T00:00:00.000Z" };
-  const privacy = {"cache-control":"private, no-cache, no-store"};
+  const privacy = {"cache-control":"private, no-cache, no-store","content-type":"application/json; charset=utf-8"};
   for (const spec of [normal,limit,anon]) {
     const anonymous = spec === anon;
     const count = anonymous ? 0 : 1, rows = anonymous ? [] : [1];
@@ -4019,6 +4031,14 @@ test("MIG-0804: banned and anonymous Auth.js access diagnostic binds claims and 
     h.append("set-cookie","__Host-authjs.csrf-token=proof; Path=/; HttpOnly; Secure; SameSite=Lax");
     assert.equal(authJsSessionResponseMismatch(spec,body,h,count,rows),false);
     assert.equal(authJsSessionTransportReceiptMismatch(spec,h),false);
+    for (const mediaType of [null,"","text/plain","text/html","application/jsonp","application/problem+json"]) {
+      const wrong = new Headers(h);
+      if (mediaType === null) wrong.delete("content-type"); else wrong.set("content-type",mediaType);
+      assert.equal(authJsSessionResponseMismatch(spec,body,wrong,count,rows),true);
+    }
+    const jsonWithCharset = new Headers(h);
+    jsonWithCharset.set("content-type","Application/JSON; charset=utf-8");
+    assert.equal(authJsSessionResponseMismatch(spec,body,jsonWithCharset,count,rows),false);
     for (const bad of [null,undefined,-1,2,1-count,String(count)]) assert.equal(authJsSessionResponseMismatch(spec,body,h,bad,rows),true);
     for (const bad of [null,undefined,[0],[1,0],anonymous?[1]:[],[String(count)]]) assert.equal(authJsSessionResponseMismatch(spec,body,h,count,bad),true);
     for (const wrong of anonymous ? [claims,{},[],false] : [null,{}, {...claims,user:{...claims.user,is_banned:0}},

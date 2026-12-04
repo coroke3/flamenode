@@ -2324,7 +2324,10 @@ export function authJsSessionResponseMismatch(spec, body, headers, d1, rows) {
     if (anonymous ? expected.token !== null : typeof expected.token !== "string" || !expected.token) return true;
     const expectedRows = anonymous ? [] : [user ? 1 : 0];
     if (d1 !== expectedRows.length || !Array.isArray(rows) ||
-        rows.length !== expectedRows.length || rows.some((value, i) => value !== expectedRows[i])) return true;
+        rows.length !== expectedRows.length || !expectedRows.every((value, i) =>
+          Object.hasOwn(rows, i) && rows[i] === value)) return true;
+    const mediaType = (headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
+    if (mediaType !== "application/json") return true;
     const parsed = JSON.parse(Buffer.from(body).toString("utf8"));
     if (user) {
       if (parsed?.user?.id !== (banned ? "bench-authjs-banned" : "bench-admin") ||
