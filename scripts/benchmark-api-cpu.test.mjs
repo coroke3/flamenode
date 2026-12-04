@@ -7930,6 +7930,36 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentNumbers);
     fs.writeFileSync(reportPath, reportJson);
 
+    // The independent approval must fail before touching the report, even
+    // when the report is absent. Keep the raw approval bytes for diagnosis.
+    const missingReportPath = path.join(dir, "missing-report.json");
+    const missingArgs = ["--verify-report", missingReportPath, "--approved-plan", approvedPath];
+    const approvalNumberMarker = '"expectedScenarioIds":[';
+    assert.ok(approvedJson.includes(approvalNumberMarker));
+    const invalidApprovals = [
+      ...["50.000000000000001", "49.999999999999999", "0.100000000000000001",
+        "0.099999999999999999", "1e400", "1e-400", "9007199254740993", "-1e-400"]
+        .map(raw => [approvedJson.replace(approvalNumberMarker, approvalNumberMarker + raw + ","),
+          /benchmark JSON numeric receipt changes during decoding/]),
+      ['{"expectedCommit":null,' + approvedJson.slice(1), /separate approved source\/plan JSON/],
+      ['{}', /separate approved source\/plan JSON/],
+      ['{', SyntaxError],
+      [Buffer.from([0xc3, 0x28]), /benchmark JSON must be valid UTF-8/],
+    ];
+    for (const [raw, expectedError] of invalidApprovals) {
+      fs.writeFileSync(approvedPath, raw);
+      for (const verifyArgs of [args, missingArgs]) {
+        assert.throws(() => verifyBenchmarkReportFiles(verifyArgs), expectedError);
+        assert.deepEqual(fs.readFileSync(approvedPath), Buffer.from(raw));
+        assert.equal(fs.readFileSync(reportPath, "utf8"), reportJson);
+        assert.equal(fs.existsSync(missingReportPath), false);
+      }
+    }
+    fs.writeFileSync(approvedPath, approvedJson);
+    assert.throws(() => verifyBenchmarkReportFiles(missingArgs), error => error.code === "ENOENT");
+    assert.equal(fs.readFileSync(approvedPath, "utf8"), approvedJson);
+    assert.equal(fs.existsSync(missingReportPath), false);
+
     // Read the original UTF-8 bytes without silently replacing malformed input.
     // A legitimately encoded U+FFFD is data, not a decoding error.
     const unicodeReport = '{"encodingDiagnostic":"日本😀�",' + reportJson.slice(1);
