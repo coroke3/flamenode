@@ -77,13 +77,31 @@ export async function getEditPermissions({
   fetchFn?: FetchLike;
 }): Promise<EditPermissionsReadResult> {
   if (signal?.aborted) return { status: "unavailable" };
+  // Bind the exact ordered query tuple once. The caller may retain and mutate
+  // its array while the request is pending; validation must describe the
+  // same privilege request that was actually dispatched.
+  let requestedPrivilegeModes: string[];
+  try {
+    if (!Array.isArray(privilegeModes)) return { status: "invalid" };
+    const modeCount = privilegeModes.length;
+    if (!Number.isSafeInteger(modeCount) || modeCount < 0) return { status: "invalid" };
+    requestedPrivilegeModes = [];
+    for (let i = 0; i < modeCount; i += 1) {
+      const mode: unknown = privilegeModes[i];
+      if (typeof mode !== "string") return { status: "invalid" };
+      requestedPrivilegeModes.push(mode);
+    }
+    if (privilegeModes.length !== modeCount) return { status: "invalid" };
+  } catch {
+    return { status: "invalid" };
+  }
   // encodeURIComponent preserves dot segments; never let URL normalization
   // send a private read to a different resource.
   const encodedVideoId = encodeCollaboratorVideoId(videoId);
   if (encodedVideoId === null) return { status: "invalid" };
   const params = new URLSearchParams();
   // Preserve repeated/unknown values: only Hono can decide explicit-mode fallback.
-  for (const mode of privilegeModes) params.append("privileged", mode);
+  for (const mode of requestedPrivilegeModes) params.append("privileged", mode);
   const query = params.toString();
   const path = "/api/personal/edit/" + encodedVideoId + "/permissions" + (query ? "?" + query : "");
 
@@ -128,7 +146,7 @@ export async function getEditPermissions({
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = EditPermissionsResponseSchema.safeParse(body);
     if (signal?.aborted) return { status: "unavailable" };
-    if (!parsed.success || !validEditPermissionsReceipt(parsed.data, videoId, privilegeModes)) {
+    if (!parsed.success || !validEditPermissionsReceipt(parsed.data, videoId, requestedPrivilegeModes)) {
       return { status: "invalid" };
     }
     return { status: "ok", data: parsed.data };

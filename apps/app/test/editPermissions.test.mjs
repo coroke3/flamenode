@@ -1798,6 +1798,34 @@ test("MIG-0715 U01: private permission receipts cannot switch an explicit privil
   }
 });
 
+test("MIG-0715 U01: permission response validation uses the exact privilege tuple dispatched before awaiting", async () => {
+  const cases = [
+    { requested: ["admin"], mutated: ["event"], response: "event", expected: "invalid" },
+    { requested: ["event"], mutated: ["admin"], response: "admin", expected: "invalid" },
+    { requested: ["admin", "event"], mutated: ["admin"], response: "event", expected: "ok" },
+    { requested: ["admin", "admin"], mutated: ["event"], response: "event", expected: "ok" },
+  ];
+  for (const scenario of cases) {
+    const modes = [...scenario.requested];
+    const body = { ...permissionReceipt("A", "bound-mode"), privilegeMode: scenario.response };
+    let calls = 0;
+    const result = await getEditPermissions({
+      videoId: "A",
+      privilegeModes: modes,
+      fetchFn: async (path, init) => {
+        calls++;
+        const expectedQuery = scenario.requested.map(mode => "privileged=" + encodeURIComponent(mode)).join("&");
+        assert.equal(path, "/api/personal/edit/A/permissions" + (expectedQuery ? "?" + expectedQuery : ""));
+        assert.equal(init.redirect, "manual");
+        modes.splice(0, modes.length, ...scenario.mutated);
+        return res(200, body);
+      },
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(result, scenario.expected === "ok" ? ok(body) : { status: "invalid" });
+  }
+});
+
 test("MIG-0715 U03b: wrong explicit mode on refresh retires private inventory and write controls", async () => {
   const previousFetch = globalThis.fetch;
   let loads = 0, writes = 0;
