@@ -1323,23 +1323,30 @@ const PLAYLIST_RECEIPT_FIELDS = [
  */
 function decodePlaylistConfigReceipt(raw: unknown): { rows: PlaylistConfigRow[]; hasMore: boolean } | null {
   try {
-    if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_PLAYLIST_SYNC_ROWS + 1) return null;
+    if (!Array.isArray(raw)) return null;
+    const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+    if (!Number.isSafeInteger(length) || length < 1 || length > MAX_PLAYLIST_SYNC_ROWS + 1) return null;
     const own = (record: unknown, key: string) => {
       if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("invalid receipt");
       const property = Object.getOwnPropertyDescriptor(record, key);
       if (!property || !("value" in property)) throw new Error("invalid receipt");
       return property.value;
     };
-    const header = raw[0];
+    const ownRow = (index: number): unknown => {
+      const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!slot || !("value" in slot)) throw new Error("invalid receipt row");
+      return slot.value;
+    };
+    const header = ownRow(0);
     const count = own(header, "__selected_count");
     if (!Number.isSafeInteger(count) || count < 0 || count > MAX_PLAYLIST_SYNC_ROWS + 1 ||
         own(header, "__ordinal") !== 0 || own(header, "__raw_text_overflow") !== 0 ||
         PLAYLIST_RECEIPT_FIELDS.some(key => own(header, key) !== null) ||
-        raw.length !== Math.min(count, MAX_PLAYLIST_SYNC_ROWS) + 1) return null;
+        length !== Math.min(count, MAX_PLAYLIST_SYNC_ROWS) + 1) return null;
     const rows: PlaylistConfigRow[] = [];
     const ids = new Set<string>();
-    for (let i = 1; i < raw.length; i++) {
-      const record = raw[i];
+    for (let i = 1; i < length; i++) {
+      const record = ownRow(i);
       if (own(record, "__ordinal") !== i || own(record, "__selected_count") !== null ||
           own(record, "__raw_text_overflow") !== 0) return null;
       const row = Object.fromEntries(PLAYLIST_RECEIPT_FIELDS.map(key => [key, own(record, key)]));

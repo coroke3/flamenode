@@ -3787,10 +3787,10 @@ if (runUnderRootTsx(import.meta.url)) {
       playlist_item_id: "mig0626-unrelated-video", youtube_video_id: "ytva2", seen_at: T0 });
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM event_youtube_playlist_items WHERE event_id='ev1' AND youtube_video_id='ytva2'").get().n, 65);
 
+    const { firstSearchParamValue } = await import("../../../src/lib/utils/next.ts");
     const refPlaylists = async (sp) => {
-      const first = (v) => (typeof v === "string" ? v.trim() : "");
-      const enabledFilter = first(sp.enabled);
-      const statusFilter = first(sp.status);
+      const enabledFilter = firstSearchParamValue(sp.enabled);
+      const statusFilter = firstSearchParamValue(sp.status);
       const conds = [];
       if (enabledFilter === "1" || enabledFilter === "0") conds.push(eq(S.eventYoutubePlaylistSync.enabled, Number(enabledFilter)));
       if (["disabled", "idle", "scanning", "synced", "deferred", "failed"].includes(statusFilter)) conds.push(eq(S.eventYoutubePlaylistSync.sync_status, statusFilter));
@@ -3831,6 +3831,33 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(r.body, await refPlaylists(sp), JSON.stringify(sp));
       assert.equal(r.stats.statements, 2, "session plus one configured-prefix/count query");
     }
+
+    // CURRENT uses firstSearchParamValue, not the scalar-only policy of
+    // notifications/security. Repeated keys retain their first value.
+    for (const [query, sp] of [
+      ["enabled=1&enabled=0", { enabled: ["1", "0"] }],
+      ["enabled=0&enabled=1", { enabled: ["0", "1"] }],
+      ["enabled=&enabled=1", { enabled: ["", "1"] }],
+      ["enabled=%201%20&%65nabled=0", { enabled: [" 1 ", "0"] }],
+      ["status=failed&status=idle", { status: ["failed", "idle"] }],
+      ["status=idle&status=failed", { status: ["idle", "failed"] }],
+      ["status=&status=synced", { status: ["", "synced"] }],
+      ["status=%20synced%20&%73tatus=failed", { status: [" synced ", "failed"] }],
+      ["enabled=1&enabled=0&status=idle&status=failed",
+        { enabled: ["1", "0"], status: ["idle", "failed"] }],
+      ["enabled=1&enabled=1&status=failed&status=failed",
+        { enabled: ["1", "1"], status: ["failed", "failed"] }],
+      ["enabled=bogus&enabled=1&status=bogus&status=idle",
+        { enabled: ["bogus", "1"], status: ["bogus", "idle"] }],
+    ]) {
+      const response = await call("/api/admin-read/ops/youtube-playlists?" + query, ADMIN);
+      assert.equal(response.status, 200, query);
+      assert.deepEqual(response.body, await refPlaylists(sp), query);
+      assert.equal(response.stats.statements, 2, query);
+      assert.equal(response.stats.writes, 0, query);
+      assert.equal(response.headers.get("cache-control"), "private, no-store", query);
+    }
+
     const base = (await get("/ops/youtube-playlists")).body;
     assert.equal(base.rows[0].health.level, "critical");
     assert.ok(base.rows.some((x) => x.health.reason === "overdue") && base.rows.some((x) => x.health.reason === "unknown_status"));
@@ -4049,6 +4076,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("MIG-0626 playlist receipts reject omitted and contradictory rows before formatting", async () => {
     const endpoint = "/api/admin-read/ops/youtube-playlists";
+    let getterReads = 0;
     const faults = [
       rows => [],
       rows => rows.slice(1),
@@ -4060,6 +4088,28 @@ if (runUnderRootTsx(import.meta.url)) {
       rows => [rows[0], { ...rows[1], linked_count: -1 }, ...rows.slice(2)],
       rows => [rows[0], { ...rows[1], event_id: undefined }, ...rows.slice(2)],
       rows => [rows[0], rows[1], { ...rows[2], event_id: rows[1].event_id }, ...rows.slice(3)],
+      // A D1 result array must contain explicit data slots, not synthesized
+      // inherited rows or accessor values. Do not invoke provider getters.
+      ...[0, 1].flatMap(index => [
+        rows => {
+          const copy = rows.slice();
+          const value = copy[index];
+          delete copy[index];
+          const inherited = Object.create(Array.prototype);
+          Object.defineProperty(inherited, String(index), { value });
+          Object.setPrototypeOf(copy, inherited);
+          return copy;
+        },
+        rows => {
+          const copy = rows.slice();
+          const value = copy[index];
+          Object.defineProperty(copy, String(index), { configurable: true, get() {
+            getterReads++;
+            return value;
+          } });
+          return copy;
+        },
+      ]),
     ];
     const baseline = await call(endpoint, ADMIN);
     assert.equal(baseline.status, 200);
@@ -4093,6 +4143,8 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(response.stats.writes, 0);
       assert.equal(response.stats.batches, 0);
     }
+    assert.equal(getterReads, 0, "receipt validation must not invoke array getters");
+
     sqlite.exec("SAVEPOINT mig0626_playlist_empty_receipt");
     try {
       sqlite.exec("DELETE FROM event_youtube_playlist_sync");
