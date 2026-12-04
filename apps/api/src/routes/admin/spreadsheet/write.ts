@@ -4566,6 +4566,115 @@ export function spreadsheetMemberForeignKeyRowFromAudit(
   return Object.freeze(Object.fromEntries(cells));
 }
 
+// RH-005: only a cold, canonical slots INSERT with one explicit event FK
+// is eligible. Keep all other inputs on the existing general guarded path.
+async function resolveSlotInsertWithCatalog(
+  db: D1Database,
+  body: ReturnType<typeof parseSpreadsheetCrudBody>,
+  operatorId: string,
+  now = Date.now(),
+): Promise<{
+  ctx: SpreadsheetWriteTableContext;
+  foreignKeys: readonly SpreadsheetForeignKey[];
+  plan: SpreadsheetAuditedSqlPlan;
+} | null> {
+  if (body.table !== "slots" || body.method !== "POST") return null;
+  const eventId = body.row.event_id;
+  if (typeof eventId !== "string" || eventId.length === 0 ||
+      eventId.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS ||
+      /[\u0000\uD800-\uDFFF]/u.test(eventId)) return null;
+  const optional = ["reserved_by_user_id", "x_user_id", "video_id"];
+  if (optional.some(column => body.row[column] != null && body.row[column] !== "")) return null;
+  const def = buildSpreadsheetTableDefs(["slots"], SPREADSHEET_SCHEMA_TABLES)[0];
+  if (!def || def.mode !== "editable") return null;
+  const hit = writeContextCache.get(def.table);
+  if (hit && now - hit.cachedAt < WRITE_CACHE_TTL_MS) return null;
+
+  const statement = "WITH catalog AS MATERIALIZED (" + TABLE_WRITE_COLUMNS_SQL.replace(
+    "SELECT x.name AS name", "SELECT x.cid AS cid, x.name AS name",
+  ) + " LIMIT 65), matched AS MATERIALIZED (" +
+    'SELECT "id" AS value FROM "events" WHERE "id" = ? LIMIT 2) ' +
+    'SELECT c.*, (SELECT COUNT(*) FROM catalog) AS catalog_count, ' +
+    '(SELECT COUNT(*) FROM matched) AS event_count, (SELECT MAX(value) FROM matched) AS event_value ' +
+    'FROM catalog c ORDER BY c.cid LIMIT 65';
+  let catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog>;
+  let eventCount: number;
+  let eventValue: string | number | null;
+  try {
+    const receipt = await db.prepare(statement)
+      .bind(def.table, def.table, def.table, def.table, eventId).all<unknown>();
+    const own = (object: object, key: string): unknown => {
+      const field = Object.getOwnPropertyDescriptor(object, key);
+      if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_snapshot");
+      return field.value;
+    };
+    if (!receipt || own(receipt, "success") !== true) throw new Error("invalid_snapshot");
+    const rows = own(receipt, "results");
+    if (!Array.isArray(rows) || rows.length > 64) throw new Error("invalid_snapshot");
+    if (rows.length === 0) throw new SpreadsheetError(SPREADSHEET_ERROR.UNKNOWN_TABLE);
+    const metadata = [];
+    let previousCid = -1;
+    let count: number | null = null;
+    let value: string | number | null = null;
+    for (let i = 0; i < rows.length; i++) {
+      const row = own(rows, String(i));
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("invalid_snapshot");
+      const cid = own(row, "cid");
+      const matchCount = own(row, "event_count");
+      const matchValue = own(row, "event_value");
+      if (!Number.isSafeInteger(cid) || (cid as number) <= previousCid ||
+          own(row, "catalog_count") !== rows.length ||
+          (matchCount !== 0 && matchCount !== 1 && matchCount !== 2) ||
+          (matchValue !== null && typeof matchValue !== "string" && typeof matchValue !== "number") ||
+          (typeof matchValue === "number" && !Number.isFinite(matchValue)) ||
+          (matchCount === 0 ? matchValue !== null : matchValue === null) ||
+          (count !== null && (count !== matchCount || !Object.is(value, matchValue)))) {
+        throw new Error("invalid_snapshot");
+      }
+      previousCid = cid as number;
+      count = matchCount;
+      value = matchValue;
+      metadata.push(Object.fromEntries([
+        "name", "type", "not_null", "pk", "dflt_value", "hidden",
+        "foreign_keys_json", "primary_keys_json",
+      ].map(key => [key, own(row, key)])));
+    }
+    if (count === null) throw new Error("invalid_snapshot");
+    eventCount = count;
+    eventValue = value;
+    catalog = snapshotSpreadsheetWriteCatalog(metadata);
+  } catch (error) {
+    if (error instanceof SpreadsheetError && error.code === SPREADSHEET_ERROR.UNKNOWN_TABLE) throw error;
+    throw new Error("spreadsheet_catalog_read_failed");
+  }
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  const expected = [
+    ["event_id", "events"], ["reserved_by_user_id", "user"],
+    ["x_user_id", "x_users"], ["video_id", "videos"],
+  ];
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      foreignKeys.length !== expected.length ||
+      expected.some(([column, table]) => !foreignKeys.some(fk =>
+        fk.column === column && fk.referencedTable === table && fk.referencedColumn === "id"))) return null;
+
+  // The ordinary POST planner completes defaults, validates input and
+  // constructs the same audit after-image. All actual FK values are then
+  // checked against the live catalog; only the one preloaded lookup can
+  // be consumed here. No writes are performed by this helper.
+  const plan = await planSpreadsheetGuardedCrud(
+    db, ctx, body, [], operatorId, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
+  );
+  const fkRow = spreadsheetMemberForeignKeyRowFromAudit(plan.audit, foreignKeys);
+  const lookups = buildSpreadsheetForeignKeyLookups(foreignKeys, [fkRow]);
+  if (lookups.length !== 1 || fkRow.event_id !== eventId ||
+      optional.some(column => fkRow[column] !== null) ||
+      lookups[0]!.values.length !== 1 || lookups[0]!.values[0] !== eventId) return null;
+  if (eventCount > 1) throw new Error("invalid_snapshot");
+  assertSpreadsheetForeignKeyLookup(lookups[0]!, eventCount === 1 ? [{ value: eventValue }] : []);
+  writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+  return { ctx, foreignKeys, plan };
+}
+
 async function handleCrudWrite(
   c: Context<AppEnv>,
   method: SpreadsheetCrudMethod,
@@ -4584,7 +4693,8 @@ async function handleCrudWrite(
     const readCounter = { reads: 0 };
     const countedDb = countingRawDb(rawDb, readCounter);
     const catalogSnapshot = await resolveSoftwareCatalogWriteContextWithSnapshot(countedDb, crudBody, user.id);
-    const { ctx, foreignKeys } = catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
+    const slotInsert = await resolveSlotInsertWithCatalog(countedDb, crudBody, user.id);
+    const { ctx, foreignKeys } = slotInsert ?? catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
       countedDb,
       crudBody.table,
     );
@@ -4593,7 +4703,10 @@ async function handleCrudWrite(
     let eventIdsByVideo: Map<string, string[]>;
     let videoReads = 0;
 
-    if (catalogSnapshot) {
+    if (slotInsert) {
+      plan = slotInsert.plan;
+      eventIdsByVideo = new Map();
+    } else if (catalogSnapshot) {
       plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(
         ctx, catalogSnapshot.prepared, catalogSnapshot.before, user.id,
       );

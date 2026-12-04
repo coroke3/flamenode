@@ -3862,6 +3862,50 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 RH-005: cold single-event slot INSERT combines catalog and FK lookup", async () => {
+    const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+    try {
+      for (const [cold, suffix, event] of [
+        [true, "cold", "a-open"], [false, "warm", "a-open"], [true, "missing", "absent-event"],
+      ]) {
+        if (cold) resetAllCaches();
+        const id = "slot-catalog-" + suffix;
+        const payload = { table: "slots", row: { id, event_id: event, slot_label: id, status: "available" } };
+        const stats = { ...honoD1.stats };
+        const before = allAudits(honoSqlite).length;
+        const queue = allQueueRows(honoSqlite);
+        const cur = await callCurrent(currentDataRoute, "POST", "/data", payload);
+        const hono = await callHono("POST", "/data", payload);
+        assert.equal(hono.status, suffix === "missing" ? 400 : 200, hono.text);
+        assert.equal(hono.status, cur.status);
+        assert.deepEqual(hono.body, cur.body);
+        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.writes - stats.writes, 0);
+        assert.equal(honoD1.stats.batches - stats.batches, suffix === "missing" ? 0 : 1);
+        if (suffix === "missing") {
+          assert.deepEqual(hono.body, { error: "foreign_key_violation" });
+          assert.equal(allAudits(honoSqlite).length, before);
+          assert.deepEqual(allQueueRows(honoSqlite), queue);
+        } else {
+          const sql = "SELECT * FROM slots WHERE id = ?";
+          assert.deepEqual(honoSqlite.prepare(sql).get(id), curSqlite.prepare(sql).get(id));
+          assert.equal(allAudits(honoSqlite).length, before + 1);
+          for (const field of ["table_name", "target_id", "operation", "before_json", "after_json",
+            "changed_keys_json", "inverse_patch_json", "actor_user_id", "retention_class",
+            "context", "payload_size_bytes"]) {
+            assert.equal(latestAudit(honoSqlite)[field], latestAudit(curSqlite)[field], field);
+          }
+          assert.deepEqual(allQueueRows(honoSqlite), allQueueRows(curSqlite));
+        }
+      }
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
@@ -3942,7 +3986,7 @@ if (runUnderRootTsx(import.meta.url)) {
           table: "slots", row: { id, event_id: "a-open", slot_label: id, status: "available" },
         }, cold, 4, () => {
           assert.equal(tableRows("slots").find(row => row.id === id).event_id, "a-open");
-        });
+        }, 0);
       }
 
       // Both linked and unlinked video rows require the release lookup; the
