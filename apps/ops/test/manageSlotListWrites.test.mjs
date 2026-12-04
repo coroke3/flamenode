@@ -70,7 +70,8 @@ test("MIG-0722 U03b: final HTTP dispositions and exact deletion counts",async()=
         let calls=0,reads=0;
         const api=createManageSlotListWriteApi(async()=>{
           calls++;
-          return {status,ok,type,redirected,json:async()=>{reads++;return success(count)}};
+          return {status,ok,type,redirected,headers:new Headers({"content-type":"application/json"}),
+            json:async()=>{reads++;return success(count)}};
         },"ev1",true);
         const direct=!redirected&&type==="basic"&&(status===200||status>=400&&status<=599)&&ok===(status===200);
         const expected=direct?({200:"ok",400:"invalid",401:"anonymous",403:"forbidden",404:"notFound",409:"conflict",413:"invalid",501:"unsupported"}[status]??"unverified"):"unverified";
@@ -87,6 +88,49 @@ test("MIG-0722 U03b: final HTTP dispositions and exact deletion counts",async()=
     ]){
       const api=createManageSlotListWriteApi(async()=>response(body),"ev1",true);
       assert.deepEqual(await api.execute(op),{status:"unverified"});
+    }
+  }
+});
+
+test("MIG-0722 U03c: only complete JSON can certify seven row writes or refine a conflict", async () => {
+  const messages = [
+    "対象に空き枠以外または存在しない枠があります。",
+    "予約中の枠だけ解放できます。",
+    "提出済みの枠だけ強制解放できます。",
+    "提出済みの枠だけを操作できます。",
+    "対象に空き枠以外または存在しない枠があります。",
+    "対象に予約中以外または存在しない枠があります。",
+    "存在しない枠が含まれています。",
+  ];
+  const metadata = [
+    [{"content-type":"application/json"}, true],
+    [{"content-type":"Application/JSON; charset=UTF-8"}, true],
+    [{}, false],
+    [{"content-type":"text/plain"}, false],
+    [{"content-type":"application/jsonx"}, false],
+    [{"content-type":"application/json","content-range":""}, false],
+    [{"content-type":"application/json","content-range":"bytes 0-30/100"}, false],
+    [{"content-type":"application/json","content-range":"bytes */100"}, false],
+  ];
+  for (const [index, [operation,,,,count]] of fixtures.entries()) {
+    for (const [headers, complete] of metadata) {
+      for (const status of [200,409,401,403,404,501,503,206]) {
+        let calls = 0, reads = 0;
+        const api = createManageSlotListWriteApi(async () => {
+          calls++;
+          return {status, ok:status>=200&&status<300, type:"basic", redirected:false,
+            headers:new Headers(headers), json:async()=>{
+              reads++;
+              return status===409 ? {ok:false,message:messages[index]} : success(count);
+            }};
+        }, "ev1", true);
+        const expected = status===200 ? (complete ? {status:"ok",data:success(count)} : {status:"unverified"})
+          : status===409 ? {status:"conflict",...(complete?{message:messages[index]}:{})}
+          : {status:({401:"anonymous",403:"forbidden",404:"notFound",501:"unsupported"}[status]??"unverified")};
+        assert.deepEqual(await api.execute(operation),expected);
+        assert.equal(calls,1);
+        assert.equal(reads,complete&&(status===200||status===409)?1:0);
+      }
     }
   }
 });
@@ -205,7 +249,7 @@ test("MIG-0722 U03c: only operation-specific CURRENT conflict messages survive d
   }
   for (const fetchFn of [
     async()=>new Response("{",{status:409}),
-    async()=>({status:409,ok:false,type:"basic",redirected:false,json:async()=>{throw Error("PRIVATE_PROVIDER")}}),
+    async()=>({status:409,ok:false,type:"basic",redirected:false,headers:new Headers({"content-type":"application/json"}),json:async()=>{throw Error("PRIVATE_PROVIDER")}}),
   ]) {
     assert.deepEqual(await createManageSlotListActionPort(fetchFn,"ev1",true).onAction(fixtures[0][0]),
       {ok:false,message:fallback});
@@ -216,7 +260,7 @@ test("MIG-0722 U03c: stalled optional conflict body settles without replay or re
   let calls=0,reads=0,rejectBody;
   const pending=new Promise((_,reject)=>{rejectBody=reject});
   const first=createManageSlotListWriteApi(async()=>{calls++;return {
-    status:409,ok:false,type:"basic",redirected:false,json:()=>{reads++;return pending},
+    status:409,ok:false,type:"basic",redirected:false,headers:new Headers({"content-type":"application/json"}),json:()=>{reads++;return pending},
   }},"ev1",true);
   const other=createManageSlotListWriteApi(async()=>{calls++;return response(success(1))},"ev1",true);
   const running=first.execute(fixtures[0][0]);

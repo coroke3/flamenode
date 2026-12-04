@@ -50,6 +50,13 @@ const CONFLICT_MESSAGES = {
 // A direct 409 already proves conflict. The optional body can improve the
 // message but must not turn conflict into transport failure or hang readback.
 const CONFLICT_BODY_DEADLINE_MS = 250;
+// The staged Hono handlers return complete JSON, never range representations.
+// A success-shaped partial or non-JSON body cannot certify a committed write.
+// Direct HTTP denial/conflict status is still authoritative without a body.
+function hasCompleteJsonReceipt(response: Response): boolean {
+  return response.headers.get("content-range") === null &&
+    response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json";
+}
 async function readConflictMessage(response: Response, allowed: readonly string[]): Promise<string | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -144,12 +151,13 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
           case 404: return { status: "notFound" };
           case 400: case 413: return { status: "invalid" };
           case 409: {
-            const message = await readConflictMessage(response, plan.conflicts);
+            const message = hasCompleteJsonReceipt(response)
+              ? await readConflictMessage(response, plan.conflicts) : undefined;
             return { status: "conflict", ...(message === undefined ? {} : { message }) };
           }
           case 501: return { status: "unsupported" };
         }
-        if (status !== 200) return { status: "unverified" };
+        if (status !== 200 || !hasCompleteJsonReceipt(response)) return { status: "unverified" };
         const raw: unknown = await response.json();
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "unverified" };
         const receipt = raw as Record<string, unknown>;

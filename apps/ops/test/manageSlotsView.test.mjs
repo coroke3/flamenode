@@ -1672,8 +1672,12 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
   // view contract. They are never invoked; no generate/clear implementation
   // or protected route is implied by this staged integration test.
   const knownConflict="対象に空き枠以外または存在しない枠があります。";
-  for(const [writeStatus,readStatus,conflictMessage] of [[200,200],[409,200],
-    [409,200,knownConflict],[409,403,knownConflict],[503,200],[403,403],[503,503]]){
+  for(const [writeStatus,readStatus,conflictMessage,invalidHeaders] of [[200,200],[409,200],
+    [409,200,knownConflict],[409,403,knownConflict],[503,200],[403,403],[503,503],
+    [200,200,undefined,{"content-type":"application/json","content-range":"bytes 0-30/100"}],
+    [200,200,undefined,{"content-type":"text/plain"}],
+    [409,200,knownConflict,{"content-type":"application/json","content-range":""}]]){
+
     await withSlotDom(async(dom,root)=>{
       const initial=data();
       const canonical={...initial,event:{...initial.event,id:"ev1"},
@@ -1694,7 +1698,7 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
         assert.equal(init.redirect,"error");
         return new Response(JSON.stringify(writeStatus===200?
           {ok:true,message:"CANONICAL_SUCCESS",created:1,pendingPublicReflection:true}:
-          {ok:false,message:conflictMessage??"PRIVATE_PROVIDER"}),{status:writeStatus,headers:{"content-type":"application/json"}});
+          {ok:false,message:conflictMessage??"PRIVATE_PROVIDER"}),{status:writeStatus,headers:invalidHeaders??{"content-type":"application/json"}});
       };
       const port=createManageSlotListActionPort(fetchFn,"ev1",true);
       const writeActions={...port,onGenerate:async()=>assert.fail("unimplemented generate"),
@@ -1724,10 +1728,10 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
       assert.doesNotMatch(body(),/User <name>|PRIVATE_PROVIDER/);
       if(readStatus===200){
         assert.match(body(),/Fresh holder/);
-        if(writeStatus===200)assert.match(body(),/CANONICAL_SUCCESS.*公開画面への反映は処理中/);
+        if(writeStatus===200&&!invalidHeaders)assert.match(body(),/CANONICAL_SUCCESS.*公開画面への反映は処理中/);
         else{
           assert.doesNotMatch(body(),/CANONICAL_SUCCESS|公開画面への反映は処理中/);
-          if(conflictMessage) assert.ok(body().includes(conflictMessage));
+          if(conflictMessage&&!invalidHeaders) assert.ok(body().includes(conflictMessage));
           else assert.match(body(),writeStatus===409?/状態が変わりました/:/結果を確認できませんでした/);
         }
       }else{
