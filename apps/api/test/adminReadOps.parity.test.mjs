@@ -5427,6 +5427,18 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(calls, 1, label);
       }
     }
+
+    // A plain object is not a successful empty receipt, even when it carries
+    // plausible row data. Fail closed after the one bounded provider read.
+    let nonArrayReads = 0;
+    const malformedDb = {
+      all: async () => {
+        nonArrayReads++;
+        return { results: [sample()] };
+      },
+    };
+    await assert.rejects(() => runBoundedLikeCountDriftCandidate(malformedDb), /diagnostic/);
+    assert.equal(nonArrayReads, 1);
   });
 
   test("MIG-0626 U06: staged health receipts reject duplicate decoded identities", async () => {
@@ -5509,23 +5521,24 @@ if (runUnderRootTsx(import.meta.url)) {
     } = await import("@flamenode/server-core/admin/healthChecks");
     const cases = [
       [runBoundedReservationGroupUserMixCandidate,
-        ["reservation_group_id", "total_count", "sample_ok"], ["g", 1, 1], [null, 0, 1], 1],
+        ["reservation_group_id", "total_count", "sample_ok"], ["g", 1, 1], [null, 0, 1], 1, ["g"], "warn"],
       [runBoundedSlotDuplicateStartTimeCandidate,
-        ["left_id", "right_id", "total_count", "sample_ok"], ["a", "b", 1, 1], [null, null, 0, 1], 1],
+        ["left_id", "right_id", "total_count", "sample_ok"], ["a", "b", 1, 1], [null, null, 0, 1], 1, ["a / b"], "warn"],
       [runBoundedLikeCountDriftCandidate,
         ["invalid_count", "drift_count", "id", "id_bytes", "stored", "actual", "diff",
           "threshold", "ratio_threshold", "ratio_triggered"],
         ["0", "1", "v", 1, "6", "0", "6", "5", "0", 0],
-        ["0", "0", null, null, null, null, null, null, null, null], 1],
+        ["0", "0", null, null, null, null, null, null, null, null], 1,
+        ["video:v stored:6 actual:0 diff:6 threshold:5 [abs(5)]"], "warn"],
       [runBoundedNotificationFailedVolumeCandidate,
         ["notification_id", "notification_type", "total_count", "sample_ok", "seq"],
-        ["n", "video_bulk", 1, 1, 1], [null, null, 0, 1, null], 1],
+        ["n", "video_bulk", 1, 1, 1], [null, null, 0, 1, null], 1, ["n (video_bulk)"], "info"],
       [runBoundedAuditRetentionCandidate,
-        ["id", "table_name", "total_candidates", "sample_ok"], ["a", "seed", 1, 1], [null, null, 0, 1], 2],
+        ["id", "table_name", "total_candidates", "sample_ok"], ["a", "seed", 1, 1], [null, null, 0, 1], 2, ["a seed"], "info"],
     ];
     let getterCalls = 0;
-    for (const [runner, keys, full, empty, expectedReads] of cases) {
-      const execute = async (receipt, accepted, count) => {
+    for (const [runner, keys, full, empty, expectedReads, fullSamples, fullStatus] of cases) {
+      const execute = async (receipt, accepted, count, expectedSamples, expectedStatus) => {
         let reads = 0;
         const db = {
           all: async () => { reads++; return receipt; },
@@ -5534,17 +5547,21 @@ if (runUnderRootTsx(import.meta.url)) {
         if (accepted) {
           const result = await runner(db);
           assert.equal(result.count, count);
-          assert.equal(result.samples.length, count);
+          assert.deepEqual(result.samples, expectedSamples);
+          assert.equal(result.status, expectedStatus);
         } else {
           await assert.rejects(() => runner(db), /diagnostic/);
         }
         assert.equal(reads, expectedReads);
       };
-      for (const [values, count] of [[full, 1], [empty, 0]]) {
+      for (const [values, count, expectedSamples, expectedStatus] of [
+        [full, 1, fullSamples, fullStatus],
+        [empty, 0, [], "ok"],
+      ]) {
         const named = () => Object.fromEntries(keys.map((key, index) => [key, values[index]]));
         for (const row of [Object.freeze([...values]), Object.freeze(named()),
           Object.assign(Object.create(null), named())]) {
-          await execute([row], true, count);
+          await execute([row], true, count, expectedSamples, expectedStatus);
         }
         for (let index = 0; index < keys.length; index++) {
           for (const positional of [false, true]) {
