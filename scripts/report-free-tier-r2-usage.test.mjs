@@ -616,6 +616,50 @@ test("R2 analytics bounds decoded response bytes and fragments before JSON parsi
 });
 
 
+test("bounded analytics reader uses native typed-array byte receipts", async () => {
+  const read = async (chunk) => {
+    let reads = 0;
+    let cancels = 0;
+    let releases = 0;
+    const result = await readBoundedAnalyticsJson({
+      body: {
+        getReader() {
+          return {
+            async read() {
+              reads++;
+              return reads === 1 ? { done: false, value: chunk } : { done: true };
+            },
+            cancel() { cancels++; },
+            releaseLock() { releases++; },
+          };
+        },
+      },
+    });
+    return { result, reads, cancels, releases };
+  };
+
+  // A valid JSON prefix plus trailing whitespace exceeds the byte cap. The
+  // own getter lies about its size; the reader must use the intrinsic slot.
+  const oversized = new Uint8Array(MAX_ANALYTICS_RESPONSE_BYTES + 1).fill(0x20);
+  oversized[0] = 0x7b;
+  oversized[1] = 0x7d;
+  Object.defineProperty(oversized, "byteLength", { get: () => 0 });
+  const rejected = await read(oversized);
+  assert.deepEqual(rejected.result, { error: "analytics_response_too_large" });
+  assert.equal(rejected.reads, 1);
+  assert.equal(rejected.cancels, 1);
+  assert.equal(rejected.releases, 1);
+
+  // A throwing own getter must not invalidate an otherwise genuine byte view.
+  const valid = new TextEncoder().encode('{"ok":true}');
+  Object.defineProperty(valid, "byteLength", { get() { throw new Error("poisoned"); } });
+  const accepted = await read(valid);
+  assert.deepEqual(accepted.result, { payload: { ok: true } });
+  assert.equal(accepted.reads, 2);
+  assert.equal(accepted.cancels, 0);
+  assert.equal(accepted.releases, 1);
+});
+
 test("R2 storage warns from exact byte-days, never from rounded GB-month or operation counts alone", async () => {
   const limit = 300_000_000_000;
   const warning = "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION";

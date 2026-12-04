@@ -20,6 +20,14 @@ export function analyticsRequestScope(query, variables) {
 export const MAX_ANALYTICS_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_ANALYTICS_RESPONSE_CHUNKS = 65_536;
 
+const analyticsTypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const analyticsByteChunkTag = Object.getOwnPropertyDescriptor(
+  analyticsTypedArrayPrototype, Symbol.toStringTag,
+).get;
+const analyticsByteChunkLength = Object.getOwnPropertyDescriptor(
+  analyticsTypedArrayPrototype, "byteLength",
+).get;
+
 // These queried GraphQL scalars are interpreted as nonnegative integral
 // counts by the report builders. JSON.parse rounds number tokens before
 // Number.isSafeInteger sees them (including underflow to zero).
@@ -159,11 +167,23 @@ export async function readBoundedAnalyticsJson(response, signal) {
         if (count === MAX_ANALYTICS_RESPONSE_CHUNKS) {
           return { error: "analytics_response_fragment_limit" };
         }
-        if (!(value instanceof Uint8Array)) return { error: "analytics_response_not_json" };
-        if (value.byteLength > MAX_ANALYTICS_RESPONSE_BYTES - bytes) {
+        // Use native typed-array internal slots: an own byteLength getter can
+        // under-report (or throw) without changing the actual visible bytes.
+        let byteTag;
+        let byteLength;
+        try {
+          byteTag = Reflect.apply(analyticsByteChunkTag, value, []);
+          byteLength = Reflect.apply(analyticsByteChunkLength, value, []);
+        } catch {
+          return { error: "analytics_response_not_json" };
+        }
+        if (byteTag !== "Uint8Array" || !Number.isSafeInteger(byteLength) || byteLength < 0) {
+          return { error: "analytics_response_not_json" };
+        }
+        if (byteLength > MAX_ANALYTICS_RESPONSE_BYTES - bytes) {
           return { error: "analytics_response_too_large" };
         }
-        bytes += value.byteLength;
+        bytes += byteLength;
         parts.push(decoder.decode(value, { stream: true }));
       }
     };
