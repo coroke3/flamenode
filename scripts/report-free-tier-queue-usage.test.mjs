@@ -50,7 +50,7 @@ test("query uses account-wide Queue operations, backlog and concurrency with bou
   assert.match(QUEUE_ANALYTICS_QUERY, /queueBacklogAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueConsumerMetricsAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /datetime_geq: \$startTime, datetime_leq: \$endTime/);
-  assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$start, date_leq: \$end/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$startDate, date_leq: \$endDate/);
   assert.match(QUEUE_ANALYTICS_QUERY, /billableOperations/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueID actionType/);
   assert.match(QUEUE_ANALYTICS_QUERY, new RegExp("limit: " + MAX_QUEUE_ANALYTICS_ROWS));
