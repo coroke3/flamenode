@@ -853,6 +853,61 @@ test("MIG-0731 U02b BAN confirmation is bound to unchanged reason and current us
   assert.doesNotMatch(markup, /role="alertdialog"/);
 });
 
+test("MIG-0731 U02b: an open BAN confirmation stays cancelable and freezes underlying editor controls", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.invalid" });
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "IS_REACT_ACT_ENVIRONMENT"];
+  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  for (const name of names) Object.defineProperty(globalThis, name, {
+    configurable: true,
+    writable: true,
+    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : dom.window[name],
+  });
+  const target = dom.window.document.getElementById("root");
+  const root = createRoot(target);
+  try {
+    await React.act(async () => root.render(adminPageElement(AdminUserEditContent, {
+      data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
+        can_create_events: 0, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false },
+      onSaved() {},
+      onAccessRevoked() {},
+    })));
+    const reason = target.querySelector('input[aria-label="BAN 理由"]');
+    const valueSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
+    await React.act(async () => {
+      valueSetter.call(reason, "policy violation");
+      reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.equal(reason.value, "policy violation");
+    const open = [...target.querySelectorAll("button")].find(button => button.textContent === "BAN");
+    assert.ok(open);
+    assert.equal(open.disabled, false);
+    await React.act(async () => open.click());
+    const dialog = target.querySelector('[role="alertdialog"]');
+    assert.ok(dialog);
+    assert.equal(reason.disabled, true, "the confirmed reason cannot change behind the modal");
+    const role = [...target.querySelectorAll("button")].find(button => button.textContent === "moderator");
+    assert.equal(role.disabled, true, "other privileged mutations stay disabled while confirmation is open");
+    const cancel = [...dialog.querySelectorAll("button")].find(button => button.textContent === "キャンセル");
+    const confirm = [...dialog.querySelectorAll("button")].find(button => button.textContent === "BAN する");
+    assert.ok(cancel);
+    assert.ok(confirm);
+    assert.equal(cancel.disabled, false, "a pending confirmation is not a pending network write");
+    assert.equal(confirm.disabled, false);
+    assert.doesNotMatch(dialog.textContent, /処理中/);
+    await React.act(async () => cancel.click());
+    assert.equal(target.querySelector('[role="alertdialog"]'), null);
+    assert.equal(reason.disabled, false);
+    assert.equal(reason.value, "policy violation");
+  } finally {
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const name of names) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  }
+});
+
 test("MIG-0731 U04: CURRENT edit controls expose selected role and toggle state", () => {
   const roleNames = ["user", "moderator", "admin"];
   for (const role of roleNames) {

@@ -58,6 +58,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
   const locked = !addressable || busy || unverified || refreshFailed;
   const [banReason, setBanReason] = React.useState("");
   const [banConfirmReason, setBanConfirmReason] = React.useState<string | null>(null);
+  const controlsLocked = locked || banConfirmReason !== null;
   React.useEffect(() => { setBanConfirmReason(null); }, [user.id, user.is_banned]);
   const [error, setError] = React.useState("");
   const [success, setSuccess] = React.useState<{ message: string; pendingPublicReflection?: boolean } | null>(null);
@@ -172,7 +173,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
         <h2 style={headingStyle}>ロール</h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {(["user", "moderator", "admin"] as const).map((role) =>
-            <button key={role} type="button" disabled={locked} aria-pressed={user.role === role}
+            <button key={role} type="button" disabled={controlsLocked} aria-pressed={user.role === role}
               className={"fn-btn fn-btn-sm " + (user.role === role ? "fn-btn-primary" : "fn-btn-ghost")}
               onClick={() => { void run(() => writes.setRole(user.id, role), "ロールを " + role + " に変更しました。"); }}>
               {role}
@@ -183,27 +184,27 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
         <h2 style={headingStyle}>BAN 状態</h2>
         <p style={helpStyle}>現在: {user.is_banned === 1 ? "BAN 中" : "通常"}</p>
         {user.is_banned === 1 ?
-          <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={locked}
+          <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={controlsLocked}
             onClick={() => { void run(() => writes.setBanned(user.id, 0), "BAN を解除しました。"); }}>
             BAN を解除
           </button> :
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             <input className="fn-input" type="text" value={banReason} maxLength={500}
-              placeholder="BAN 理由 (必須)" aria-label="BAN 理由" disabled={locked}
+              placeholder="BAN 理由 (必須)" aria-label="BAN 理由" disabled={controlsLocked}
               onChange={(event) => {
                 setBanReason(event.target.value);
                 setBanConfirmReason(null);
               }} />
             <button type="button" className="fn-btn fn-btn-danger fn-btn-sm"
               disabled={locked || !banReason.trim()}
-              onClick={() => { if (!locked && banReason.trim()) setBanConfirmReason(banReason.trim()); }}>BAN</button>
+              onClick={() => { if (!controlsLocked && banReason.trim()) setBanConfirmReason(banReason.trim()); }}>BAN</button>
           </div>}
       </section>
       <section>
         <h2 style={headingStyle}>開催権限</h2>
         <p style={helpStyle}>ON のユーザーは将来のイベント作成権限候補として扱います。開催申請フローは作成しません。</p>
         <button type="button" className={"fn-btn fn-btn-sm " + (user.can_create_events === 1 ? "fn-btn-primary" : "fn-btn-ghost")}
-          disabled={locked} aria-pressed={user.can_create_events === 1}
+          disabled={controlsLocked} aria-pressed={user.can_create_events === 1}
           onClick={() => { void run(
             () => writes.setCanCreateEvents(user.id, inverse(user.can_create_events)),
             "開催権限を更新しました。"); }}>
@@ -213,7 +214,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
       <section>
         <h2 style={headingStyle}>通知</h2>
         <button type="button" className={"fn-btn fn-btn-sm " + (user.is_notification_enabled === 1 ? "fn-btn-primary" : "fn-btn-ghost")}
-          disabled={locked} aria-pressed={user.is_notification_enabled === 1}
+          disabled={controlsLocked} aria-pressed={user.is_notification_enabled === 1}
           onClick={() => { void run(
             () => writes.setNotifications(user.id, inverse(user.is_notification_enabled)),
             "通知設定を更新しました。"); }}>
@@ -230,7 +231,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
               ? <span key={id} className="fn-muted fn-text-sm">
                   @{id}（操作できないID）
                 </span>
-              : <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={locked}
+              : <button key={id} type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={controlsLocked}
                   onClick={() => { void run(() => writes.refreshXIcon(id), "@" + id + " のアイコンを再計算しました。"); }}>
                   @{id}
                 </button>)}
@@ -243,7 +244,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
         confirmLabel="BAN する"
         cancelLabel="キャンセル"
         tone="danger"
-        busy={!canConfirmUserBan(banReason, banConfirmReason, locked, user.is_banned === 1)}
+        busy={busy}
         onConfirm={() => {
           if (!canConfirmUserBan(banReason, banConfirmReason, locked, user.is_banned === 1)) return;
           const reason = banConfirmReason!;
