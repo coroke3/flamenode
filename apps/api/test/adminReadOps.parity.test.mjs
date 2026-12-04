@@ -1775,6 +1775,31 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(await readStagedAuditList(d1,query("limit=1")),{limit:1,receipt:unavailable});
         assert.equal(reads-before,1);
       }
+      // A well-formed receipt from a different query is not evidence of
+      // this request's filtered prefix. The provider is still called once.
+      for (const [input, unrelatedWhere, unrelatedParams] of [
+        ["table=videos", " WHERE table_name = ?", ["events"]],
+        ["operation=update", " WHERE operation = ?", ["DELETE"]],
+        ["actor=actor", " WHERE actor_user_id = ?", ["other"]],
+        ["record=missing", " WHERE target_id = ?", ["target"]],
+        ["restore_status=restored", "", []],
+        ["since=2023-11-16", "", []],
+        ["until=2023-11-13", "", []],
+      ]) {
+        transform=() => db.prepare(buildStagedAuditListComposedSql(unrelatedWhere)).all(...unrelatedParams,50);
+        const before=[prepares,binds,reads];
+        assert.deepEqual(await readStagedAuditList(d1,query(input)), {limit:50,receipt:unavailable},input);
+        assert.deepEqual([prepares,binds,reads],before.map(value=>value+1));
+      }
+      // Preserve timestamp ties but reject a receipt whose row sequence
+      // contradicts the selected newest-first order.
+      transform=rows => rows.map(row => row.kind === 1 && row.seq === 1
+        ? {...row,created_at:T0-1} : row);
+      const beforeOrder=[prepares,binds,reads];
+      assert.deepEqual(await readStagedAuditList(d1,query("table=videos")), {limit:50,receipt:unavailable});
+      assert.deepEqual([prepares,binds,reads],beforeOrder.map(value=>value+1));
+      transform=rows => rows.map(row => row.kind === 1 ? {...row,created_at:T0} : row);
+      assert.notEqual((await readStagedAuditList(d1,query("table=videos"))).receipt.status,"unavailable");
       // A valid row array with a failed or malformed operation envelope
       // must not be accepted, retried, or exposed through the decoder.
       transform = rows => rows;

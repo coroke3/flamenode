@@ -1895,6 +1895,44 @@ export function prepareAuditListFilter(q: (name: string) => string | undefined) 
   return { where, params, limit };
 }
 
+/** Validate the admitted decoded prefix against the same fixed predicates
+ * used to prepare its one read. Never re-read the query accessor or require
+ * an ordering among equal timestamps. These fields remain in the identity
+ * projection even when verbose metadata is masked.
+ */
+function stagedAuditListScopeMatches(
+  rows: readonly Record<string, unknown>[],
+  filter: ReturnType<typeof prepareAuditListFilter>,
+): boolean {
+  const conditions = filter.where ? filter.where.slice(" WHERE ".length).split(" AND ") : [];
+  if (conditions.length !== filter.params.length) return false;
+  let previousCreatedAt = Infinity;
+  for (const row of rows) {
+    const createdAt = row.created_at;
+    if (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) ||
+        createdAt > previousCreatedAt) return false;
+    previousCreatedAt = createdAt;
+    for (let index = 0; index < conditions.length; index++) {
+      const value = filter.params[index];
+      switch (conditions[index]) {
+        case "table_name = ?": if (row.table_name !== value) return false; break;
+        case "operation = ?": if (row.operation !== value) return false; break;
+        case "actor_user_id = ?": if (row.actor_user_id !== value) return false; break;
+        case "target_id = ?": if (row.target_id !== value) return false; break;
+        case "restore_status = ?": if (row.restore_status !== value) return false; break;
+        case "created_at >= ?":
+          if (typeof value !== "number" || createdAt < value) return false;
+          break;
+        case "created_at <= ?":
+          if (typeof value !== "number" || createdAt > value) return false;
+          break;
+        default: return false;
+      }
+    }
+  }
+  return true;
+}
+
 /** Unmounted one-statement audit-list read candidate. Not a public DTO,
  * authorization boundary, or a #954/#955 contract change. Caller supplies
  * current authorization and the same scalar-query accessor as CURRENT.
@@ -1929,7 +1967,7 @@ export async function readStagedAuditList(
     // Do not expose provider headers on rejected receipts.
     if (receipt.status === "unavailable" || !receipt.header ||
         typeof receipt.header.selected_count !== "number" ||
-        receipt.header.selected_count > limit) {
+        receipt.header.selected_count > limit || !stagedAuditListScopeMatches(receipt.rows, filter)) {
       return { limit, receipt: unavailable() };
     }
     return { limit, receipt };
