@@ -362,6 +362,9 @@ Gate のPRをrevert。
 | T77 | gateway Worker-first / static-only SPA fallback を変更 | routing の drift を拒否 |
 | T78 | app template の Worker exposure、migration path、static-only shape を変更 | exact template semantics の drift を拒否 |
 | T82 | static-only SPA template に runtime resource を追加 | inventory の同時編集でも拒否 |
+| T96 | 対応する単行 TOML の文字列・文字列配列に水平タブ・末尾カンマを使用 | 同じ値・inventory を保持し、不正な制御文字・配列構文や drift を拒否 |
+| T97 | 対応する十進整数に明示正符号・符号付きゼロを使用 | 同じ整数値・Queue 制約を保持し、先頭ゼロ・範囲外・固定値の drift を拒否 |
+| T98 | 対応する bare table header の括弧内・dotted key 区切りに水平空白を使用 | 同じ section と inventory に正規化し、不正括弧・空 segment・既存 section 制約違反を拒否 |
 #### Commands
 ```bash
 node --test scripts/check-residual-inventory.test.mjs
@@ -371,7 +374,7 @@ npm run check:project-docs
 #### Ledger updates
 `FILE_MIGRATION_MATRIX.md` に新規 3 file。MIG-0901 の Work Order から §1 を参照。
 #### DONE checklist
-- [ ] U01〜U03 が DONE、既存 `check-residual-inventory.test.mjs` 全 T01〜T95 が PASS（上表は受入条件との対応を示す代表例）
+- [ ] U01〜U03 が DONE、既存 `check-residual-inventory.test.mjs` の全登録ケース（枝番・追加ケースを含む）が PASS（上表は受入条件との対応を示す代表例）
 - [ ] 本番ログ・Cloudflare account を読んでいない
 #### STOP
 - 本番の Worker 一覧や metrics が要ると分かったら止める（MIG-0901 の範囲）。
