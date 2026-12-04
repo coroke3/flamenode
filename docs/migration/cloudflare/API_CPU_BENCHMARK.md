@@ -34,6 +34,8 @@ The historical U01 harness in section 5 used the max over all four input kinds. 
 
 The current CLI records `baselinePreflightResolutionMs` at BASELINE completion and retains the final accumulated `resolutionMs` in the same v1 JSON report. The former determines whether the campaign stopped before routes/cold; the latter determines the reported final quiet-host and route-budget verdicts. If the initial bound is below 4ms but later uncertainty raises the final bound to 4ms or greater, preserve the actual measured observations and report `STOP_BASELINE` (never PASS); do not claim a retroactive early stop. The initial resolution must be finite, nonnegative, and no greater than the final resolution. For offline full native-campaign acceptance, a present initial resolution must also be an exact integer-microsecond acquisition value and no less than the requested sampling interval (`samplingUs / 1000`). Historical v1 reports without the additional field retain the previous final-only consistency check. This is a diagnostic receipt correction, not a CPU measurement or a change to S2/S3/S4 limits.
 
+The bounded HTTP acquisition helper requires an explicit first-response status (integer 200–599), `redirected: false`, and native Headers before draining bytes; it snapshots status, status text and headers before the body reader runs. Missing/coerced metadata or followed redirects cannot be promoted to an observation by constructing a fresh Response. Genuine manual redirects and the existing byte/chunk/deadline rules are retained. No additional request, provider or CPU acceptance is implied.
+
 ## 3. How to run (all local)
 
 ```bash
