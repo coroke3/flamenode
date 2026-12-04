@@ -9,6 +9,7 @@ import {
   normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams, adminUserDetailRouteHref,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
+import { AdminUserTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
 import { AdminUsers, DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
 import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
@@ -1393,6 +1394,39 @@ test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a tru
   assert.deepEqual(await api.getUserDetail("u1"),{status:"unavailable"});
 });
 
+
+test("MIG-0731 U02: unsafe user resource tabs cannot navigate to a different subject", () => {
+  const navFrom = html => html.split('aria-label="ユーザー管理メニュー"')[1].split("</nav>")[0];
+  function assertAuditOnly(html, id) {
+    const nav = navFrom(html);
+    const links = [...nav.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
+    assert.equal(links.length, 1);
+    assert.ok(links[0][1].includes('href="/admin/audit?actor=' + encodeURIComponent(id) + '"'));
+    assert.ok(links[0][2].includes("操作履歴"));
+    assert.doesNotMatch(nav, /href="\/admin\/users\//);
+    assert.doesNotMatch(nav, /ユーザー詳細|設定編集|aria-current="page"/);
+  }
+  for (const id of ["u%2F1", "u%2f1", "%2F", ".", "..", "u\u0000x"]) {
+    assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserTabs, {
+      userId: id, active: "detail",
+    })), id);
+  }
+  for (const id of ["", "\ud800", "\udc00"]) {
+    assert.equal(renderToStaticMarkup(adminPageElement(AdminUserTabs, {
+      userId: id, active: "edit",
+    })), "");
+  }
+  // The detail/edit components must use the guarded tabs, not rebuild paths.
+  const id = "u%2F1";
+  assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
+    data: { ...detailFixture, user: { ...detailFixture.user, id } },
+  })), id);
+  assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
+    data: { user: { id, name: "Tester", role: "user", is_banned: 0,
+      can_create_events: 0, is_notification_enabled: 1 }, xUserIds: [], truncated: false },
+    onSaved() {}, onAccessRevoked() {},
+  })), id);
+});
 
 test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded audit actor", () => {
   const id = "u/a&b?x#%";
