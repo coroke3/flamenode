@@ -539,6 +539,68 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("T03a: 120-unit title and DM preference retain exact CURRENT outbox bytes", async () => {
+    const titles = ["a\"\\".repeat(40), "@日本😀<>".repeat(17) + "X"];
+    for (const title of titles) {
+      assert.equal(title.length, 120);
+      for (const enabled of [0, 1]) {
+        const wCurrent = seedWorld();
+        const wHono = seedWorld();
+        const honoWakes = [];
+        const makeForm = () => {
+          const form = baseForm();
+          form.set("title", title);
+          return form;
+        };
+        try {
+          for (const world of [wCurrent, wHono]) {
+            world.sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id='u_owner'").run(enabled);
+          }
+          const thawA = freezeClockAndUuids();
+          let current;
+          try {
+            current = await runCurrentCreateFreeVideo(wCurrent, "u_owner", makeForm());
+          } finally {
+            thawA();
+          }
+          const thawB = freezeClockAndUuids();
+          let response, actual;
+          try {
+            response = await submitApp(wHono.d1, "u_owner", wHono.bucket, honoWakes)(makeForm());
+            actual = await response.json();
+          } finally {
+            thawB();
+          }
+          assert.equal(current.result.ok, true, JSON.stringify(current.atomicFailure));
+          assert.equal(response.status, 200);
+          assert.deepEqual(actual, current.result);
+          assert.equal(wHono.d1.stats.reads, 3);
+          assert.equal(wHono.d1.stats.batches, 1);
+          assert.equal(honoWakes.length, 0);
+          const before = snapshotDb(wCurrent.sqlite);
+          const after = snapshotDb(wHono.sqlite);
+          assert.equal(after.videos[0].title, title);
+          assert.deepEqual(after.outbox, before.outbox);
+          assert.equal(after.outbox.filter(row => row.delivery_route === "channel").length, 1);
+          const dm = after.outbox.filter(row => row.delivery_route === "dm");
+          assert.equal(dm.length, enabled);
+          if (enabled) {
+            const payload = JSON.parse(dm[0].payload_json);
+            assert.equal(dm[0].event_id, null);
+            assert.equal(payload.video_id, after.videos[0].id);
+            assert.equal(Object.hasOwn(payload, "event_id"), false);
+            assert.ok(payload.content.length <= 2000);
+            assert.ok(Buffer.byteLength(dm[0].payload_json, "utf8") <= 8192);
+            if (title.includes("@")) assert.ok(payload.content.includes("@\u200b"));
+          }
+        } finally {
+          wCurrent.sqlite.close();
+          wHono.sqlite.close();
+        }
+      }
+    }
+  });
+
   test("T03a CURRENT: admitted DM and channel use one atomic outbox INSERT; metadata needs no existing-row read", async () => {
     for (const enabled of [0, 1]) {
       const w = seedWorld();
