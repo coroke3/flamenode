@@ -683,7 +683,9 @@ export async function claimLegacyImportPreview(
     const current = await safeBucket.get(key);
     if (!current) return null;
     const currentRecord = await readStoredPreviewObject(current);
-    if (currentRecord.claimId !== claimId || currentRecord.status !== "claimed") return null;
+    // Bind the lease to its generation as well as its opaque claim ID.
+    if (currentRecord.claimId !== claimId || currentRecord.status !== "claimed" ||
+        currentRecord.attempt !== claimed.attempt) return null;
     const currentNow = claimClock();
     if (currentRecord.expiresAt <= currentNow || (currentRecord.claimExpiresAt ?? 0) <= currentNow) {
       return null;

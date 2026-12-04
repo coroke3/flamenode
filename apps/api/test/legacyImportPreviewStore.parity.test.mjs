@@ -1045,3 +1045,43 @@ test("RH-002 Hono apply pipeline: final committed R2 PUT with lost ACK returns d
     assert.deepEqual(records.get(key), saved);
   }
 });
+
+test("RH-002 CURRENT and shared R2 preview: claim generation remains bound across lease renewal", async () => {
+  const current = await import("../../../src/lib/import/legacy/previewStore.ts");
+  const shared = { createLegacyImportPreview, claimLegacyImportPreview, LegacyImportPreviewError };
+  const now = 1700000000;
+  for (const store of [current, shared]) {
+    for (const mode of ["advance", "complete"]) {
+      const { bucket, records, calls } = bucketFixture();
+      const input = previewInput();
+      const credential = await store.createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+      const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+      const [key, initial] = [...records.entries()][0];
+      if (mode === "complete") {
+        const record = JSON.parse(initial.data);
+        record.progress.stage = "complete";
+        records.set(key, { ...initial, data: JSON.stringify(record) });
+      }
+      const stale = await store.claimLegacyImportPreview(bucket, lookup, { now: now + 1, claimId: CLAIM });
+      // The deterministic fixture repeats the opaque ID; the persisted
+      // attempt still distinguishes two different lease generations.
+      const active = await store.claimLegacyImportPreview(bucket, lookup, { now: now + 61, claimId: CLAIM });
+      assert.equal(active.attempt, stale.attempt + 1);
+      const before = records.get(key);
+      const puts = calls.filter(([method]) => method === "put").length;
+      const advance = claim => claim.advance({ ...claim.progress, stage: "x_users", index: 0 });
+      await assert.rejects(mode === "advance" ? advance(stale) : stale.complete(), error =>
+        error instanceof store.LegacyImportPreviewError && error.code === "claim_conflict");
+      await stale.release();
+      assert.equal(calls.filter(([method]) => method === "put").length, puts);
+      assert.deepEqual(records.get(key), before);
+      await (mode === "advance" ? advance(active) : active.complete());
+      assert.equal(calls.filter(([method]) => method === "put").length, puts + 1);
+      assert.deepEqual(calls.filter(([method]) => method === "put").at(-1), ["put", key, before.etag]);
+      const saved = JSON.parse(records.get(key).data);
+      assert.equal(saved.status, mode === "advance" ? "ready" : "completed");
+      assert.equal(saved.progress.stage, mode === "advance" ? "x_users" : "complete");
+      assert.equal(saved.attempt, active.attempt);
+    }
+  }
+});
