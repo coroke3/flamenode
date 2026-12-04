@@ -174,29 +174,35 @@ function isValidApplyProgress(value: unknown): value is LegacyImportApplyProgres
 }
 
 function softwareCount(plan: CanonicalLegacyPlan): number {
-  const softwareNames = new Set(
-    plan.videoSoftwares
-      .map((row) => row.label.trim().replace(/\s+/g, " ").toLowerCase())
-      .filter(Boolean),
-  );
+  const softwareNames = new Set<string>();
+  plan.videoSoftwares.forEach((row) => {
+    const name = row.label.trim().replace(/\s+/g, " ").toLowerCase();
+    if (name) softwareNames.add(name);
+  });
   return softwareNames.size;
 }
 
-function stageLimits(plan: CanonicalLegacyPlan): Record<LegacyImportApplyStage, number> {
-  const softwares = softwareCount(plan);
-  return {
-    system_user: 1,
-    x_users: Math.max(1, Math.ceil(plan.xUsers.length / X_USER_STEP_SIZE)),
-    softwares: Math.max(1, Math.ceil(softwares / SOFTWARE_STEP_SIZE)),
-    events: Math.max(1, plan.events.length),
-    custom_questions: Math.max(1, Math.ceil(plan.eventCustomQuestions.length / QUESTION_STEP_SIZE)),
-    videos: Math.max(1, plan.videos.length),
-    complete: 1,
-  };
+// Only the software stage needs label normalization. Reuse an already
+// calculated count during validation rather than scan the plan twice.
+function stageLimit(
+  plan: CanonicalLegacyPlan,
+  stage: LegacyImportApplyStage,
+  softwares?: number,
+): number {
+  switch (stage) {
+    case "system_user":
+    case "complete": return 1;
+    case "x_users": return Math.max(1, Math.ceil(plan.xUsers.length / X_USER_STEP_SIZE));
+    case "softwares": return Math.max(1, Math.ceil((softwares ?? softwareCount(plan)) / SOFTWARE_STEP_SIZE));
+    case "events": return Math.max(1, plan.events.length);
+    case "custom_questions": return Math.max(1, Math.ceil(plan.eventCustomQuestions.length / QUESTION_STEP_SIZE));
+    case "videos": return Math.max(1, plan.videos.length);
+  }
 }
 
 function progressWithinPlan(plan: CanonicalLegacyPlan, progress: LegacyImportApplyProgress): boolean {
-  const limits = stageLimits(plan);
+  const softwares = softwareCount(plan);
+  const limit = stageLimit(plan, progress.stage, softwares);
   const eventTotal = progress.counts.createdEvents + progress.counts.replacedEvents + progress.counts.skippedEvents;
   const videoTotal = progress.counts.createdVideos + progress.counts.replacedVideos + progress.counts.skippedVideos;
   const questionTotal = progress.counts.createdCustomQuestions + progress.counts.reusedCustomQuestions;
@@ -205,12 +211,12 @@ function progressWithinPlan(plan: CanonicalLegacyPlan, progress: LegacyImportApp
     videoTotal <= plan.videos.length &&
     progress.counts.createdXUsers <= plan.xUsers.length &&
     progress.counts.createdAuthUsers <= plan.xUsers.length &&
-    progress.counts.createdSoftwares <= softwareCount(plan) &&
+    progress.counts.createdSoftwares <= softwares &&
     questionTotal <= plan.eventCustomQuestions.length;
   const planVideoIds = new Set(plan.videos.map((video) => video.id));
   const planEventIds = new Set(plan.events.map((event) => event.id));
   return countsWithinPlan &&
-    progress.index < limits[progress.stage] &&
+    progress.index < limit &&
     progress.skipExistingEventIds.every((id) => planEventIds.has(id)) &&
     progress.skipExistingVideoIds.every((id) => planVideoIds.has(id));
 }
@@ -223,23 +229,23 @@ function nextPosition(
     case "system_user":
       return { stage: "x_users", index: 0 };
     case "x_users":
-      return progress.index + 1 < stageLimits(plan).x_users
+      return progress.index + 1 < stageLimit(plan, "x_users")
         ? { stage: "x_users", index: progress.index + 1 }
         : { stage: "softwares", index: 0 };
     case "softwares":
-      return progress.index + 1 < stageLimits(plan).softwares
+      return progress.index + 1 < stageLimit(plan, "softwares")
         ? { stage: "softwares", index: progress.index + 1 }
         : { stage: "events", index: 0 };
     case "events":
-      return progress.index + 1 < stageLimits(plan).events
+      return progress.index + 1 < stageLimit(plan, "events")
         ? { stage: "events", index: progress.index + 1 }
         : { stage: "custom_questions", index: 0 };
     case "custom_questions":
-      return progress.index + 1 < stageLimits(plan).custom_questions
+      return progress.index + 1 < stageLimit(plan, "custom_questions")
         ? { stage: "custom_questions", index: progress.index + 1 }
         : { stage: "videos", index: 0 };
     case "videos":
-      return progress.index + 1 < stageLimits(plan).videos
+      return progress.index + 1 < stageLimit(plan, "videos")
         ? { stage: "videos", index: progress.index + 1 }
         : { stage: "complete", index: 0 };
     case "complete":

@@ -626,3 +626,74 @@ test("RH-002 CURRENT and shared R2 preview: reserve lifecycle bytes before any c
     }
   }
 });
+
+test("RH-002 shared R2 preview: all stage boundaries preserve normalized counts and CAS transitions", async () => {
+  for (const [distinct, softwareChunks] of [[0, 1], [1, 1], [39, 1], [40, 1], [41, 2], [79, 2], [80, 2], [81, 3]]) {
+    const { bucket, records, calls } = bucketFixture();
+    const input = previewInput();
+    input.strategy = "skip_existing";
+    // Store-level fixtures exercise progress validation, not normalizer reachability.
+    input.plan.xUsers = Array.from({ length: 41 }, (_, i) => ({ id: "x-" + i }));
+    input.plan.videoSoftwares = [
+      ...Array.from({ length: distinct }, (_, i) => ({ label: " Tool  " + i + " " })),
+      ...Array.from({ length: distinct }, (_, i) => ({ label: "tool\t" + i })),
+      { label: "" }, { label: " \t\n " },
+    ];
+    input.plan.events = [{ id: "e-雪" }, { id: "e-😀" }];
+    input.plan.eventCustomQuestions = Array.from({ length: 7 }, (_, i) => ({ id: "q-" + i }));
+    input.plan.videos = [{ id: "v-1" }, { id: "v-2" }];
+    input.skipExistingEventIds = ["e-😀", "e-雪", "e-😀"];
+    input.skipExistingVideoIds = ["v-2", "v-1"];
+    const now = 1700000000;
+    const credential = await createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+    const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+    const record = () => JSON.parse([...records.values()][0].data);
+    const expected = [
+      ["system_user", 0, {}],
+      ["x_users", 0, {}],
+      ["x_users", 1, { createdXUsers: 40, createdAuthUsers: 40 }],
+      ...Array.from({ length: softwareChunks }, (_, i) => ["softwares", i, {
+        createdXUsers: 41, createdAuthUsers: 41, createdSoftwares: Math.min(40 * i, distinct),
+      }]),
+      ["events", 0, { createdXUsers: 41, createdAuthUsers: 41, createdSoftwares: distinct }],
+      ["events", 1, { skippedEvents: 1 }],
+      ["custom_questions", 0, { skippedEvents: 2 }],
+      ["custom_questions", 1, { reusedCustomQuestions: 6 }],
+      ["videos", 0, { reusedCustomQuestions: 7 }],
+      ["videos", 1, { skippedVideos: 1 }],
+      ["complete", 0, { skippedVideos: 2 }],
+    ];
+    let counts = { ...record().progress.counts };
+    for (let i = 0; i < expected.length - 1; i++) {
+      const [stage, index, changes] = expected[i];
+      counts = { ...counts, ...changes };
+      const claim = await claimLegacyImportPreview(bucket, lookup, { now: now + i + 1, claimId: CLAIM });
+      assert.equal(claim.progress.stage, stage);
+      assert.equal(claim.progress.index, index);
+      assert.deepEqual(claim.progress.counts, counts);
+      assert.deepEqual(claim.progress.skipExistingEventIds, ["e-雪", "e-😀"].sort());
+      assert.deepEqual(claim.progress.skipExistingVideoIds, ["v-1", "v-2"]);
+      const [nextStage, nextIndex, nextChanges] = expected[i + 1];
+      const next = { ...claim.progress, stage: nextStage, index: nextIndex, counts: { ...counts, ...nextChanges } };
+      const before = [...records.values()][0].data;
+      const putCount = calls.filter(([method]) => method === "put").length;
+      const conflict = error => error instanceof LegacyImportPreviewError && error.code === "claim_conflict";
+      await assert.rejects(claim.advance({ ...next, index: nextIndex + 1 }), conflict);
+      await assert.rejects(claim.advance({ ...next, counts: { ...next.counts, createdSoftwares: distinct + 1 } }), conflict);
+      await assert.rejects(claim.advance({ ...next, skipExistingVideoIds: [] }), conflict);
+      assert.equal([...records.values()][0].data, before);
+      assert.equal(calls.filter(([method]) => method === "put").length, putCount);
+      await claim.advance(next);
+      assert.deepEqual(record().progress, next);
+      assert.equal(calls.filter(([method]) => method === "put").length, putCount + 1);
+      assert.equal(calls.filter(([method]) => method === "put").at(-1)[2] !== null, true);
+    }
+    assert.equal(record().status, "completed");
+    assert.equal(record().progress.counts.createdSoftwares, distinct);
+    const puts = calls.filter(([method]) => method === "put").length;
+    const replay = await claimLegacyImportPreview(bucket, lookup, { now: now + expected.length + 1, claimId: CLAIM });
+    assert.equal(replay.completed, true);
+    assert.deepEqual(replay.progress, record().progress);
+    assert.equal(calls.filter(([method]) => method === "put").length, puts);
+  }
+});
