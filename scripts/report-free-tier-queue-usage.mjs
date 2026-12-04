@@ -54,6 +54,8 @@ function finiteNonNegativeMetric(value) {
   if (typeof value !== "number" && typeof value !== "string") return null;
   if (typeof value === "string" && !/^\d+(?:\.\d+)?$/.test(value)) return null;
   const number = Number(value);
+  // A nonzero decimal string must not silently become a zero observation.
+  if (number === 0 && typeof value === "string" && /[1-9]/.test(value)) return null;
   return Number.isFinite(number) && number >= 0 && number <= Number.MAX_SAFE_INTEGER ? number : null;
 }
 

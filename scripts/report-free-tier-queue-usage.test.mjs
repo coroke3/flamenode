@@ -808,3 +808,47 @@ test("Queue CLI rejects ambiguous date selection and invalid clock before networ
   assert.equal(invalid.reason,"invalid_clock");
   assert.equal(calls,0);
 });
+
+
+test("Queue averages reject nonzero values rounded to zero", async () => {
+  const tiny = "0." + "0".repeat(400) + "1";
+  const payload = {data:{viewer:{accounts:[{
+    queueMessageOperationsAdaptiveGroups:rows(),
+    queueBacklogAdaptiveGroups:backlogRows(),
+    queueConsumerMetricsAdaptiveGroups:concurrencyRows(),
+  }]}}};
+  const opts = {accountId:"account-id",apiToken:"private-token",date:DATE,now:NOW};
+  for (const [dataset,field] of [
+    ["queueBacklogAdaptiveGroups","messages"],
+    ["queueBacklogAdaptiveGroups","bytes"],
+    ["queueBacklogAdaptiveGroups","sampleInterval"],
+    ["queueConsumerMetricsAdaptiveGroups","concurrency"],
+    ["queueConsumerMetricsAdaptiveGroups","sampleInterval"],
+  ]) {
+    for (const token of ["1e-9999","-1e-9999",tiny]) {
+      const fixture = structuredClone(payload);
+      fixture.data.viewer.accounts[0][dataset][0].avg[field] = "REPLACE_AVERAGE_TOKEN";
+      const raw = JSON.stringify(fixture).replace('"REPLACE_AVERAGE_TOKEN"',token);
+      const report = await fetchQueueAnalytics({...opts,fetchImpl:async()=>new Response(raw)});
+      assert.equal(report.reason,"analytics_numeric_precision_invalid",dataset+" "+field+" "+token);
+      assert.equal(report.analytics,null);
+      assert.equal(report.status,"NOT_VERIFIED");
+    }
+    const fixture = structuredClone(payload);
+    fixture.data.viewer.accounts[0][dataset][0].avg[field] = tiny;
+    const report = await fetchQueueAnalytics({...opts,fetchImpl:async()=>Response.json(fixture)});
+    const metric = dataset === "queueBacklogAdaptiveGroups"
+      ? report.analytics.backlog : report.analytics.consumerConcurrency;
+    assert.match(metric.reason,/^malformed_/);
+    assert.equal(metric.byQueue,null);
+    assert.equal(report.status,"NOT_VERIFIED");
+  }
+  // Real zero and fractional average values must remain admissible.
+  for (const value of [0,"0.000",0.5,"0.5"]) {
+    const fixture = structuredClone(payload);
+    fixture.data.viewer.accounts[0].queueBacklogAdaptiveGroups[0].avg.bytes = value;
+    const report = await fetchQueueAnalytics({...opts,fetchImpl:async()=>Response.json(fixture)});
+    assert.ok(report.analytics.backlog.byQueue);
+    assert.equal(report.status,"NOT_VERIFIED");
+  }
+});

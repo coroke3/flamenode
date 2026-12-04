@@ -99,6 +99,15 @@ function parseAnalyticsJson(text) {
     // object requests billableOperations alongside bytes.
     const integral = INTEGRAL_ANALYTICS_FIELDS.has(key) ||
       (key === "bytes" && Object.hasOwn(this, "billableOperations"));
+    // Queue averages may legitimately be fractional, but a nonzero token
+    // rounded to zero (including negative underflow) is not a zero sample.
+    const queueAverage = (key === "messages" || key === "bytes" ||
+      key === "concurrency" || key === "sampleInterval") &&
+      Object.hasOwn(this, "sampleInterval");
+    if (queueAverage && typeof value === "number" && value === 0 &&
+        !exactNonNegativeIntegerToken(context?.source, value)) {
+      precisionInvalid = true;
+    }
     if (integral && typeof value === "number" &&
         Number.isSafeInteger(value) && value >= 0 &&
         !exactNonNegativeIntegerToken(context?.source, value)) {
