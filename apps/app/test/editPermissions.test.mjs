@@ -447,6 +447,55 @@ test("MIG-0715 U02 fail-closed invalid X IDs and empty batches never reach HTTP"
   assert.equal(called, 0);
 });
 
+test("MIG-0715 U02: enforce canonical permission write bounds and typed fields before network", async () => {
+  const put={videoId:"v",xUserId:"@Person",displayName:"共同作者",canEdit:true,notify:false};
+  const item={x_user_id:"@Person",display_name:"共同作者",intent:"on"};
+  const post={videoId:"v",notify:false,intents:[item]};
+  let calls=0;
+  const fetchFn=async()=>{calls++;throw Error("invalid input must not dispatch")};
+  for(const patch of [
+    {videoId:" "},{videoId:"a".repeat(65)},{videoId:123},
+    {displayName:" "},{displayName:"あ".repeat(81)},{displayName:"😀".repeat(41)},{displayName:null},
+    {xUserId:123},{canEdit:"false"},{canEdit:undefined},{notify:1},{notify:undefined},
+    {editPrivilegeMode:""},{editPrivilegeMode:"owner"},{editPrivilegeMode:null},
+  ]) assert.equal((await upsertVideoCollaborator({...put,...patch},fetchFn)).status,"invalid");
+  for(const patch of [
+    {videoId:" "},{videoId:"a".repeat(65)},{videoId:123},
+    {notify:undefined},{notify:"true"},{editPrivilegeMode:"owner"},{editPrivilegeMode:null},
+    {intents:null},{intents:{}},{intents:[null]},
+    {intents:[{...item,x_user_id:123}]},{intents:[{...item,display_name:" "}]},
+    {intents:[{...item,display_name:"😀".repeat(41)}]},
+    {intents:[{...item,intent:"maybe"}]},
+    {intents:[item,{...item,x_user_id:"PERSON",intent:"off"}]},
+    {intents:[item,{...item,x_user_id:"https://x.com/person"}]},
+    {intents:Array.from({length:101},(_,i)=>({...item,x_user_id:"u"+i}))},
+  ]) assert.equal((await applyVideoCollaboratorPermissionsBatch({...post,...patch},fetchFn)).status,"invalid");
+  assert.equal(calls,0);
+
+  for(const displayName of [" a ","あ".repeat(80),"😀".repeat(40)]){
+    for(const mode of [undefined,"normal","admin","event"]){
+      const fetchOk=async(path,init)=>{
+        calls++;
+        assert.equal(path,"/api/videos/%20a%20/collaborators/person");
+        const body=JSON.parse(init.body);
+        assert.equal(body.display_name,displayName,"preserve raw display label for server normalization");
+        assert.equal(body.edit_privilege_mode,mode==="normal"?undefined:mode);
+        assert.equal(body.can_edit,true);assert.equal(body.notify,false);
+        return writeResponse(200,{ok:true,videoId:" a ",granted:[],revoked:[],unchanged:1});
+      };
+      assert.equal((await upsertVideoCollaborator({...put,videoId:" a ",displayName,editPrivilegeMode:mode},fetchOk)).status,"ok");
+    }
+  }
+  const intents=Array.from({length:100},(_,i)=>({...item,x_user_id:"u"+i}));
+  const success=await applyVideoCollaboratorPermissionsBatch({...post,intents},async(path,init)=>{
+    calls++; assert.equal(path,"/api/videos/v/collaborators/batch");
+    assert.equal(JSON.parse(init.body).intents.length,100);
+    return writeResponse(200,{ok:true,videoId:"v",granted:[],revoked:[],unchanged:100});
+  });
+  assert.equal(success.status,"ok");
+  assert.equal(calls,13);
+});
+
 test("MIG-0715 U02 preserves explicit 409/403 denial and distinguishes network/auth/invalid JSON", async () => {
   const payload = {
     videoId: "v", xUserId: "valid", displayName: "A",

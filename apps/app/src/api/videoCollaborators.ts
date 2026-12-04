@@ -144,6 +144,7 @@ export async function getEditPermissions({
  * CURRENT: upsertVideoCollaborator / applyVideoCollaboratorPermissionsBatch.
  */
 import { normalizeXId, parseCanonicalXId } from "@flamenode/domain/xid";
+import { MAX_COLLABORATOR_PERMISSION_BATCH } from "@flamenode/domain/video/atomicLimits";
 import { send, type WriteResult } from "./write.js";
 
 export type CollaboratorPrivilegeMode = "normal" | "admin" | "event";
@@ -188,7 +189,11 @@ const INVALID_X_ID_MESSAGE = "X ID は英数字とアンダースコア20文字�
 
 const INVALID_VIDEO_ID_MESSAGE = "作品IDを確認できません。変更を送信していません。";
 
+// CURRENT and the staged MIG-0650 Hono schema validate the trimmed
+// video_id (1..64 UTF-16 code units), but PUT/POST authorize the exact
+// decoded path. Never trim or otherwise change the resource we address.
 function writePath(videoId: string): string | null {
+  if (typeof videoId !== "string" || !videoId.trim() || videoId.trim().length > 64) return null;
   const encoded = encodeCollaboratorVideoId(videoId);
   return encoded === null ? null : `/api/videos/${encoded}/collaborators`;
 }
@@ -226,6 +231,18 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
     return response.status === 401 ? new Response(null, { status: 401 }) : response;
   };
 }
+
+// Match the admitted typed client inputs before making an expensive
+// authenticated request. Alias resolution, authorization and CAS still
+// belong exclusively to the server.
+function validWriteName(name: unknown): boolean {
+  return typeof name === "string" && name.trim().length >= 1 && name.trim().length <= 80;
+}
+function validWritePrivilege(mode: unknown): boolean {
+  return mode === undefined || mode === "normal" || mode === "admin" || mode === "event";
+}
+const INVALID_NAME_MESSAGE = "表示名は1〜80文字で入力してください。";
+const INVALID_PERMISSION_INPUT_MESSAGE = "編集権限の指定を確認してください。変更を送信していません。";
 
 function privilegeFields(mode: CollaboratorPrivilegeMode | undefined): {
   edit_privilege_mode?: "admin" | "event";
@@ -304,8 +321,13 @@ export async function upsertVideoCollaborator(
   input: UpsertVideoCollaboratorInput,
   fetchFn: FetchLike = (url, init) => fetch(url, init),
 ): Promise<VideoCollaboratorWriteResult> {
-  const xId = parseCanonicalXId(input.xUserId);
+  const xId = typeof input.xUserId === "string" ? parseCanonicalXId(input.xUserId) : null;
   if (!xId) return { status: "invalid", message: INVALID_X_ID_MESSAGE };
+  if (!validWriteName(input.displayName)) return { status: "invalid", message: INVALID_NAME_MESSAGE };
+  if (typeof input.canEdit !== "boolean" || typeof input.notify !== "boolean" ||
+      !validWritePrivilege(input.editPrivilegeMode)) {
+    return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
+  }
   const videoId = input.videoId;
   const path = writePath(videoId);
   if (path === null) return { status: "invalid", message: INVALID_VIDEO_ID_MESSAGE };
@@ -330,10 +352,26 @@ export async function applyVideoCollaboratorPermissionsBatch(
   fetchFn: FetchLike = (url, init) => fetch(url, init),
 ): Promise<VideoCollaboratorWriteResult> {
   const intents: CollaboratorPermissionIntent[] = [];
+  if (!Array.isArray(input.intents) || typeof input.notify !== "boolean" ||
+      !validWritePrivilege(input.editPrivilegeMode)) {
+    return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
+  }
   if (!input.intents.length) return { status: "invalid", message: "変更する編集権限がありません。" };
+  if (input.intents.length > MAX_COLLABORATOR_PERMISSION_BATCH) {
+    return { status: "invalid", message: "権限指定が多すぎます。" };
+  }
+  const seen = new Set<string>();
   for (const intent of input.intents) {
-    const xId = parseCanonicalXId(intent.x_user_id);
+    if (!intent || (intent.intent !== "on" && intent.intent !== "off")) {
+      return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
+    }
+    const xId = typeof intent.x_user_id === "string" ? parseCanonicalXId(intent.x_user_id) : null;
     if (!xId) return { status: "invalid", message: INVALID_X_ID_MESSAGE };
+    if (!validWriteName(intent.display_name)) return { status: "invalid", message: INVALID_NAME_MESSAGE };
+    // Only reject an already-identical normalized handle. Distinct handles
+    // that alias to the same persisted subject remain a server-side check.
+    if (seen.has(xId)) return { status: "invalid", message: `同じ X ID の権限指定が重複しています: @${xId}` };
+    seen.add(xId);
     intents.push({
       x_user_id: xId,
       display_name: intent.display_name,
