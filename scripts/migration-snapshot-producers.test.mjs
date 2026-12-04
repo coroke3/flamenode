@@ -4569,3 +4569,90 @@ test("MIG-0509: snapshot writer validates the captured file inventory and reject
     }
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
+
+
+test("SEC-558: failed or missing read receipts cannot become empty snapshot reads", async () => {
+  const sql = "SELECT ? AS id";
+  const localSql = "SELECT id FROM static_artifacts";
+  const faults = [undefined,null,{},[],{results:null},{results:{}},{results:"rows"},
+    {success:false,results:[]},{success:false,results:[{id:1}]},
+    {success:"true",results:[]},{success:null,results:[{id:1}]},{success:0,results:[]}];
+  const error = /snapshot producer: invalid query result receipt/;
+  for(const layer of ["limited","overlay","both"]) {
+    for(const bad of faults) {
+      for(const terminal of layer==="limited"?["all"]:["all","first"]) {
+        let sends=0,localReads=0;
+        const counter={n:0},params=[];
+        const source={prepare(query){assert.equal(query,sql);return {bind(...values){return {
+          async all(){sends++;params.push(values);return bad;},
+        };}};}};
+        const local={prepare(query){assert.equal(query,localSql);return {bind(){return {
+          async all(){localReads++;return {results:[{id:9}]};},
+        };}};}};
+        const limited=layer==="overlay"?source:limitedDb(source,counter,1);
+        const reader=layer==="limited"?limited:overlayDb(limited,local);
+        await assert.rejects(reader.prepare(sql).bind(1)[terminal](),error);
+        assert.deepEqual([sends,counter.n],[1,layer==="overlay"?0:1]);
+        assert.deepEqual(params,[[1]]);
+        if(layer!=="overlay"){
+          assert.throws(()=>reader.prepare(sql),/request budget of 1 statements exceeded/);
+          assert.equal(counter.n,1);
+        }
+        if(layer!=="limited"){
+          assert.deepEqual(await reader.prepare(localSql).bind().all(),{results:[{id:9}]});
+          assert.equal(localReads,1);
+          assert.equal(sends,1);
+        }
+      }
+    }
+    for(const success of [undefined,true]) {
+      const counter={n:0},receipts=[];
+      const source={prepare(){return {bind(...values){return {async all(){
+        const result={success,results:values.length?[{id:values[0]}]:[],meta:{duration:1}};
+        receipts.push(result);return result;
+      }};}};}};
+      const limited=layer==="overlay"?source:limitedDb(source,counter,4);
+      const reader=layer==="limited"?limited:overlayDb(limited,{prepare(){throw Error("unexpected local");}});
+      const base=reader.prepare(sql),bound=base.bind(7);
+      const all=await bound.all();
+      assert.equal(all,receipts[0],"preserve valid receipt identity and metadata");
+      assert.deepEqual(all.results,[{id:7}]);
+      assert.deepEqual((await base.all()).results,[]);
+      if(layer!=="limited"){
+        assert.deepEqual(await bound.first(),{id:7});
+        assert.equal(await base.first(),null);
+      }
+      assert.equal(counter.n,layer==="overlay"?0:layer==="limited"?2:4);
+    }
+  }
+});
+
+test("MIG-0509: failed hidden-inventory receipt aborts capture before manifest publication", async () => {
+  for(const table of ["x_users","events","videos"]) {
+    const sqlite=migrated();
+    try {
+      seed(sqlite);
+      const log=[],base=d1(sqlite,log);
+      const before=sqlite.prepare("SELECT total_changes() AS n").get().n;
+      let injected=0;
+      const remote={prepare(sql){
+        const statement=base.prepare(sql);
+        const hidden=table==="x_users"?/FROM x_users WHERE approval_status IS NULL/.test(sql):
+          sql.includes("FROM "+table+" WHERE visibility_status <> 'public'");
+        if(!hidden)return statement;
+        return {bind(...values){
+          const bound=statement.bind(...values);
+          return {async all(){injected++;return {...await bound.all(),success:false};}};
+        }};
+      }};
+      await assert.rejects(produceSnapshots({
+        db:remote,mode:"batched",generation:"failed-hidden-"+table,nowSec:NOW,trending:TRENDING,
+      }),/snapshot producer: invalid query result receipt/);
+      assert.equal(injected,1);
+      assert.equal(log.filter(sql=>sql===PUBLIC_BUILD_GENERATION_SQL).length,1,
+        "a failed visibility read must stop before the final marker and manifest");
+      assert.ok(log.length<=200);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,before);
+    }finally{sqlite.close();}
+  }
+});

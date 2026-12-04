@@ -388,6 +388,21 @@ function countingDb(db: D1Like, counter: { n: number }): D1Like {
 /** Fixed part of a batched run is about 45 statements; creators add about 3 per `creatorsPerQuery` plus profile chunks. */
 export const DEFAULT_MAX_REMOTE_STATEMENTS = MAX_D1_HTTP_STATEMENTS_OVERRIDE;
 
+// An adapter failure is not an empty read. The REST reader already checks
+// its transport envelope; enforce this at the programmatic D1 boundary too.
+// Keep valid adapter metadata and row values unchanged.
+function requireSnapshotReadReceipt(result: unknown): { results: Record<string, unknown>[] } {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new Error("snapshot producer: invalid query result receipt");
+  }
+  const receipt = result as { results?: unknown; success?: unknown };
+  if ((receipt.success !== undefined && receipt.success !== true) ||
+      !Array.isArray(receipt.results)) {
+    throw new Error("snapshot producer: invalid query result receipt");
+  }
+  return receipt as { results: Record<string, unknown>[] };
+}
+
 /** Counts terminal read attempts, refuses anything that is not a single SELECT/WITH and enforces the cap. */
 export function limitedDb(db: D1Like, counter: { n: number }, max: number, admit?: typeof isFixedSnapshotRead): D1Like {
   const assertBudget = () => {
@@ -413,7 +428,7 @@ export function limitedDb(db: D1Like, counter: { n: number }, max: number, admit
           assertBudget();
           counter.n += 1;
           const bound = db.prepare(sql).bind(...params) as { all(): Promise<{ results?: unknown[] }> };
-          return bound.all();
+          return requireSnapshotReadReceipt(await bound.all());
         },
       });
       return statement();
@@ -487,11 +502,11 @@ export function overlayDb(remote: D1Like, local: D1Like): D1Like {
         },
         async all() {
           const bound = base.bind(...params) as { all(): Promise<{ results?: unknown[] }> };
-          return bound.all();
+          return requireSnapshotReadReceipt(await bound.all());
         },
         async first() {
-          const rows = (await (base.bind(...params) as { all(): Promise<{ results?: unknown[] }> }).all()).results ?? [];
-          return rows[0] ?? null;
+          const receipt = requireSnapshotReadReceipt(await (base.bind(...params) as { all(): Promise<{ results?: unknown[] }> }).all());
+          return receipt.results[0] ?? null;
         },
       });
       return statement() as never;
@@ -579,11 +594,7 @@ async function firstRow(db: D1Like, sql: string, ...values: unknown[]): Promise<
 
 async function allRows(db: D1Like, sql: string, ...values: unknown[]): Promise<Record<string, unknown>[]> {
   const stmt = db.prepare(sql).bind(...values) as { all(): Promise<{ results?: Record<string, unknown>[] }> };
-  const result = await stmt.all();
-  if (!Array.isArray(result?.results)) {
-    throw new Error("snapshot producer: invalid query result receipt");
-  }
-  return result.results;
+  return requireSnapshotReadReceipt(await stmt.all()).results;
 }
 
 /** Parse the single-row MIG-0516 source-generation receipt without lossy Number coercion. */
