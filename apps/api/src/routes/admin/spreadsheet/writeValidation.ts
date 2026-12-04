@@ -1246,13 +1246,15 @@ export function planSpreadsheetImportMutations(
       inserted++;
       continue;
     }
-    const editableColumns = ctx.columns.filter(column =>
+    // Only existence matters here; buildSpreadsheetAuditedUpdate retains
+    // the full schema-ordered column selection for the actual SQL/audit.
+    const hasEditableColumn = ctx.columns.some(column =>
       column.pk === 0 &&
       isSpreadsheetColumnEditable(ctx.def, column.name) &&
       Object.hasOwn(preparedRow.row, column.name) &&
       preparedRow.row[column.name] !== undefined,
     );
-    if (editableColumns.length === 0) {
+    if (!hasEditableColumn) {
       skipped++;
       continue;
     }

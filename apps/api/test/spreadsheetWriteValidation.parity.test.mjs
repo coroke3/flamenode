@@ -648,6 +648,59 @@ test("CURRENT import upsert planner counts INSERT UPDATE and skip without D1 eff
 });
 
 
+test("RH-008: UPSERT existence check preserves ordered mutation and audit projection for all bounded row counts", async () => {
+  const { prepareSpreadsheetImportMutationRows, planSpreadsheetImportMutations } =
+    await import("../src/routes/admin/spreadsheet/writeValidation.ts");
+  const fields = ["notes", "memo", "label", "tag"];
+  const columns = [
+    { name: "video_id", type: "TEXT", notNull: true, pk: 1 },
+    { name: "event_id", type: "TEXT", notNull: true, pk: 2 },
+    ...fields.map(name => ({ name, type: "TEXT", notNull: false, pk: 0 })),
+  ];
+  const ctx = {
+    def: resolveSpreadsheetTableDef("video_events", true),
+    columns, columnNames: columns.map(c => c.name),
+    primaryKeys: ["video_id", "event_id"],
+  };
+  for (let size = 1; size <= 7; size++) for (let mask = 0; mask < 16; mask++) {
+    for (const existingPattern of ["all", "none", "alternating"]) {
+      const rows = Array.from({ length: size }, (_, i) => ({
+        video_id: "v" + i, event_id: "e",
+        ...Object.fromEntries(fields.filter((_, j) => mask & (1 << j))
+          .map((name, j) => [name, [null, "", "日本語", "value"][(i + j) % 4]])),
+      }));
+      const snapshots = rows.map(row => ({
+        video_id: row.video_id, event_id: row.event_id,
+        ...Object.fromEntries(fields.map(name => [name, "old-" + name])),
+      }));
+      const prepared = prepareSpreadsheetImportMutationRows(ctx, rows);
+      assert.deepEqual(prepared.errors, []);
+      const existing = new Map();
+      const expected = [];
+      let inserted = 0, updated = 0, skipped = 0;
+      for (let i = 0; i < size; i++) {
+        const present = existingPattern === "all" || (existingPattern === "alternating" && i % 2 === 0);
+        const row = rows[i];
+        if (present) existing.set(prepared.preparedRows[i].fingerprint, snapshots[i]);
+        if (present && mask === 0) { skipped++; continue; }
+        if (present) updated++; else inserted++;
+        const base = present ? snapshots[i] : { video_id: row.video_id, event_id: row.event_id,
+          ...Object.fromEntries(fields.map(name => [name, null])) };
+        const after = { ...base };
+        for (const name of fields) if (Object.hasOwn(row, name)) after[name] = row[name] === "" ? null : row[name];
+        expected.push({ operation: present ? "UPDATE" : "CREATE", before: present ? snapshots[i] : null, after });
+      }
+      const planned = planSpreadsheetImportMutations(ctx, prepared, "upsert", existing, "actor-1");
+      assert.deepEqual([planned.inserted, planned.updated, planned.skipped], [inserted, updated, skipped]);
+      assert.deepEqual(planned.mutations.map(m => ({
+        operation: m.audit.operation, before: m.audit.before, after: m.audit.after,
+      })), expected);
+      assert.ok(planned.mutations.every(m => m.audit.strict === true && m.audit.actor_user_id === "actor-1"));
+      assert.deepEqual(prepared.preparedRows.map(entry => entry.row), rows);
+    }
+  }
+});
+
 test("U02 preview token binds operator, table, schema and payload and rejects expiry or tampering", async () => {
   const { buildSpreadsheetImportPreviewBinding, issueSpreadsheetImportPreviewToken, verifySpreadsheetImportPreviewToken,
     verifySpreadsheetImportPreviewTokenEnvelope, matchesAuthenticatedSpreadsheetImportPreviewBinding,
