@@ -87,6 +87,47 @@ test("RH-002 shared R2 preview: create v4 and owner-bound claim with CAS, then r
   assert.equal(reclaimed.attempt, 2);
 });
 
+test("RH-002 shared R2 preview: conditional progress PUT conflict preserves the stored cursor", async () => {
+  const { bucket, records, calls } = bucketFixture();
+  const input = previewInput();
+  const now = 1700000000;
+  const credential = await createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+  const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+  const claim = await claimLegacyImportPreview(bucket, lookup, { now: now + 1, claimId: CLAIM });
+  const [key, claimed] = [...records.entries()][0];
+  const next = { ...claim.progress, stage: "x_users", index: 0 };
+  const put = bucket.put.bind(bucket);
+  // Model a concurrent storage revision preserving the claimed record.
+  // The existing fixture's conditional PUT must reject the stale revision.
+  let revised = false;
+  bucket.put = async (putKey, value, options) => {
+    if (!revised) {
+      revised = true;
+      records.set(key, { ...claimed, etag: "concurrent-revision" });
+    }
+    return put(putKey, value, options);
+  };
+  const before = calls.filter(([method]) => method === "put").length;
+  await assert.rejects(
+    claim.advance(next),
+    error => error instanceof LegacyImportPreviewError && error.code === "claim_conflict",
+  );
+  assert.deepEqual(records.get(key), { ...claimed, etag: "concurrent-revision" });
+  assert.equal(calls.filter(([method]) => method === "put").length, before + 1);
+  assert.deepEqual(calls.filter(([method]) => method === "put").at(-1),
+    ["put", key, claimed.etag]);
+
+  // A caller explicitly retrying the same still-valid claim reads the
+  // current revision; the store itself never automatically retries the PUT.
+  await claim.advance(next);
+  assert.equal(calls.filter(([method]) => method === "put").length, before + 2);
+  assert.deepEqual(calls.filter(([method]) => method === "put").at(-1),
+    ["put", key, "concurrent-revision"]);
+  const advanced = JSON.parse(records.get(key).data);
+  assert.equal(advanced.status, "ready");
+  assert.deepEqual(advanced.progress, next);
+});
+
 test("RH-002 shared R2 preview: missing or under-reported object size cannot bypass 512 KiB JSON cap", async () => {
   for (const reportedSize of [undefined, 64]) {
     const { bucket, records, calls } = bucketFixture();
