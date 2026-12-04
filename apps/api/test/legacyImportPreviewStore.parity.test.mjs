@@ -813,3 +813,86 @@ test("RH-002 shared R2 preview: all stage boundaries preserve normalized counts 
     assert.equal(calls.filter(([method]) => method === "put").length, puts);
   }
 });
+
+test("RH-002 shared R2 preview: ambiguous progress PUT within a stage retains exact cursor and counts", async () => {
+  // A nonempty plan exercises continuation indices and nonzero counters.
+  // This is storage-level recovery, not proof of D1 marker replay.
+  const transitions = [
+    ["system_user", 0, {}],
+    ["x_users", 0, {}],
+    ["x_users", 1, { createdXUsers: 40, createdAuthUsers: 40 }],
+    ["softwares", 0, { createdXUsers: 41, createdAuthUsers: 41 }],
+    ["softwares", 1, { createdSoftwares: 40 }],
+    ["events", 0, { createdSoftwares: 41 }],
+    ["events", 1, { createdEvents: 1 }],
+    ["custom_questions", 0, { createdEvents: 2 }],
+    ["custom_questions", 1, { createdCustomQuestions: 6 }],
+    ["videos", 0, { createdCustomQuestions: 7 }],
+    ["videos", 1, { createdVideos: 1 }],
+    ["complete", 0, { createdVideos: 2 }],
+  ];
+  for (const stop of [1, 3, 5, 7, 9]) {
+    for (const committed of [false, true]) {
+      const { bucket, records, calls } = bucketFixture();
+      const input = previewInput();
+      input.plan.xUsers = Array.from({ length: 41 }, (_, i) => ({ id: "x-" + i }));
+      input.plan.videoSoftwares = Array.from({ length: 41 }, (_, i) => ({ label: "Tool " + i }));
+      input.plan.events = [{ id: "e-1" }, { id: "e-2" }];
+      input.plan.eventCustomQuestions = Array.from({ length: 7 }, (_, i) => ({ id: "q-" + i }));
+      input.plan.videos = [{ id: "v-1" }, { id: "v-2" }];
+      const now = 1700000000;
+      const credential = await createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+      const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+      const advance = (progress, step) => {
+        const [stage, index, counts] = transitions[step];
+        return { ...progress, stage, index, counts: { ...progress.counts, ...counts } };
+      };
+      for (let step = 0; step < stop; step++) {
+        const previous = await claimLegacyImportPreview(bucket, lookup, { now: now + step + 1, claimId: CLAIM });
+        assert.equal(previous.progress.stage, transitions[step][0]);
+        assert.equal(previous.progress.index, transitions[step][1]);
+        await previous.advance(advance(previous.progress, step + 1));
+      }
+      const claim = await claimLegacyImportPreview(bucket, lookup, { now: now + stop + 1, claimId: CLAIM });
+      const next = advance(claim.progress, stop + 1);
+      assert.equal(next.stage, claim.progress.stage);
+      assert.equal(next.index, claim.progress.index + 1);
+      assert.notDeepEqual(next.counts, claim.progress.counts);
+      const [key, before] = [...records.entries()][0];
+      const put = bucket.put.bind(bucket);
+      const lost = new Error("fixture lost intra-stage PUT acknowledgement");
+      let attempted = 0;
+      bucket.put = async (putKey, value, options) => {
+        if (++attempted === 1) {
+          assert.equal(putKey, key);
+          assert.equal(options.onlyIf.etagMatches, before.etag);
+          if (committed) assert.ok(await put(putKey, value, options));
+          throw lost;
+        }
+        return put(putKey, value, options);
+      };
+      await assert.rejects(claim.advance(next), error => error === lost);
+      assert.equal(attempted, 1);
+      if (!committed) assert.deepEqual(records.get(key), before);
+      else assert.notEqual(records.get(key).etag, before.etag);
+      const puts = calls.filter(([method]) => method === "put").length;
+      await claim.release();
+      assert.equal(calls.filter(([method]) => method === "put").length, puts + (committed ? 0 : 1));
+      const expected = committed ? next : claim.progress;
+      assert.deepEqual(JSON.parse(records.get(key).data).progress, expected);
+      const resumed = await claimLegacyImportPreview(bucket, lookup, { now: now + stop + 2, claimId: "c".repeat(32) });
+      assert.equal(resumed.completed, false);
+      assert.equal(resumed.attempt, claim.attempt + 1);
+      assert.deepEqual(resumed.progress, expected);
+      const saved = records.get(key);
+      await assert.rejects(claim.advance(next), error =>
+        error instanceof LegacyImportPreviewError && error.code === "claim_conflict");
+      await claim.release();
+      assert.deepEqual(records.get(key), saved);
+      // Resume exactly the next cursor, not the already committed cursor.
+      const resumedNext = committed ? advance(resumed.progress, stop + 2) : next;
+      await resumed.advance(resumedNext);
+      assert.deepEqual(JSON.parse(records.get(key).data).progress, resumedNext);
+    }
+  }
+});
