@@ -284,6 +284,58 @@ describe("readPublicData", () => {
     }
   });
 
+  it("SEC-558: enrichment checks parent membership and partition caps before using results", async () => {
+    const events = [{ id: "ev-a" }, { id: "ev-b" }];
+    const groups = [{ id: "g-a" }, { id: "g-b" }];
+    const staff = (event_id, i = 0) => ({ event_id, display_name: "Name " + i });
+    const junction = (group_id, i = 0) => ({ group_id, id: "event-" + i, start_time: i });
+    function adapter(receipts) {
+      const calls = [];
+      const db = { prepare(sql) {
+        const family = sql.includes("ranked_public_staff") ? "staff"
+          : sql.includes("ranked_group_events") ? "junction"
+          : sql.includes("FROM event_groups") ? "group" : "unexpected";
+        assert.notEqual(family, "unexpected");
+        let params = [];
+        const stmt = { bind(...args) { params = args; return stmt; }, async all() {
+          calls.push({ family, params });
+          const result = receipts[family];
+          return { results: typeof result === "function" ? result(params) : result ?? (family === "group" ? groups : []) };
+        } };
+        return stmt;
+      } };
+      return { db, calls };
+    }
+    for (const id of ["unrequested", " ev-a", "ev-a ", "", null, 1, undefined]) {
+      const { db } = adapter({ staff: [staff(id)] });
+      await assert.rejects(MIGRATED.attachPublicOperatorNames(db, events), /invalid staff parent receipt/);
+    }
+    for (const rows of [
+      Array.from({ length: 21 }, (_, i) => staff("ev-a", i)),
+      Array.from({ length: 21 }, () => staff("ev-a")),
+    ]) {
+      await assert.rejects(MIGRATED.attachPublicOperatorNames(adapter({ staff: rows }).db, events), /invalid staff parent receipt/);
+    }
+    const manyEvents = Array.from({ length: 91 }, (_, i) => ({ id: "ev-" + i }));
+    const wrongChunk = adapter({ staff: [staff("ev-90")] });
+    await assert.rejects(MIGRATED.attachPublicOperatorNames(wrongChunk.db, manyEvents), /invalid staff parent receipt/);
+    assert.equal(wrongChunk.calls.length, 1, "stop before the next chunk");
+    const validStaff = adapter({ staff: events.flatMap(e => Array.from({ length: 20 }, (_, i) => staff(e.id, i))) });
+    assert.deepEqual((await MIGRATED.attachPublicOperatorNames(validStaff.db, events)).map(e => e.public_operator_names.length), [20, 20]);
+    const validChunks = adapter({ staff: params => params.slice(0, -1).map(id => staff(id)) });
+    assert.equal((await MIGRATED.attachPublicOperatorNames(validChunks.db, manyEvents)).length, 91);
+    assert.deepEqual(validChunks.calls.map(c => c.params.length), [91, 2]);
+    for (const [id, count] of [["foreign", 1], [" g-a", 1], ["g-a ", 1], ["", 1], [null, 1], [1, 1], [undefined, 1], ["g-a", 21]]) {
+      const { db, calls } = adapter({ junction: Array.from({ length: count }, (_, i) => junction(id, i)) });
+      await assert.rejects(MIGRATED.readEventGroupSections(db), /invalid junction parent receipt/);
+      assert.deepEqual(calls.map(c => c.family), ["group", "junction"], "no enrichment reads on invalid junction");
+    }
+    const validJunction = adapter({ junction: groups.flatMap((g, n) =>
+      Array.from({ length: 20 }, (_, i) => junction(g.id, n * 20 + i))) });
+    assert.deepEqual((await MIGRATED.readEventGroupSections(validJunction.db)).map(g => g.events.length), [20, 20]);
+    assert.deepEqual(validJunction.calls.map(c => c.family), ["group", "junction", "staff"]);
+  });
+
   it("T03: generic adapter rejects malformed count/list receipts without treating them as empty", async () => {
     function adapter(countReceipt, listReceipt) {
       const calls = [];

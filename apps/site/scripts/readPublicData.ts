@@ -137,6 +137,29 @@ function checkedEnrichmentRows<T>(
   return rows;
 }
 
+// A total row cap cannot establish the SQL partition bound or the
+// identity of the parent whose rows were requested. Validate before enrichment.
+function checkEnrichmentParentLimits(
+  rows: readonly Record<string, unknown>[],
+  requestedIds: readonly string[],
+  field: "event_id" | "group_id",
+  maxPerParent: number,
+  family: "staff" | "junction",
+): void {
+  const counts = new Map(requestedIds.map(id => [id, 0]));
+  for (const row of rows) {
+    const id = row[field];
+    if (!Object.hasOwn(row, field) || typeof id !== "string" || !counts.has(id)) {
+      throw new Error(`Events index invalid ${family} parent receipt`);
+    }
+    const count = counts.get(id)! + 1;
+    if (count > maxPerParent) {
+      throw new Error(`Events index invalid ${family} parent receipt`);
+    }
+    counts.set(id, count);
+  }
+}
+
 export async function attachPublicOperatorNames(
   db: D1Like,
   rows: readonly Record<string, unknown>[],
@@ -182,7 +205,9 @@ export async function attachPublicOperatorNames(
       .bind(...chunk, PUBLIC_STAFF_MAX_PER_EVENT)
       .all<{ event_id: string; display_name: string }>();
 
-    for (const staff of checkedEnrichmentRows(result, chunk.length * PUBLIC_STAFF_MAX_PER_EVENT, "staff")) {
+    const staffRows = checkedEnrichmentRows(result, chunk.length * PUBLIC_STAFF_MAX_PER_EVENT, "staff");
+    checkEnrichmentParentLimits(staffRows, chunk, "event_id", PUBLIC_STAFF_MAX_PER_EVENT, "staff");
+    for (const staff of staffRows) {
       const eventId = String(staff.event_id ?? "").trim();
       const displayName = String(staff.display_name ?? "").trim();
       if (!eventId || !displayName) continue;
@@ -256,6 +281,7 @@ export async function readEventGroupSections(db: D1Like): Promise<PublicEventGro
     Math.min(groupIds.length * EVENT_GROUP_EVENT_MAX_PER_GROUP, EVENT_GROUP_EVENT_MAX_ROWS),
     "junction",
   );
+  checkEnrichmentParentLimits(junction, groupIds, "group_id", EVENT_GROUP_EVENT_MAX_PER_GROUP, "junction");
   const enrichedRows = await attachPublicOperatorNames(db, junction);
 
   for (const row of enrichedRows) {
