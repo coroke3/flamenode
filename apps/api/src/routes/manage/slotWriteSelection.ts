@@ -26,7 +26,8 @@ export type SlotWriteSelectionResult<T extends SlotWriteReadRow> =
 export type SlotWriteBatchKind = "delete-available" | "update-labels" | "release-reserved";
 
 function validRow(row: SlotWriteReadRow, eventId: string): boolean {
-  return typeof row.id === "string" && row.id.length > 0 &&
+  return row !== null && typeof row === "object" && !Array.isArray(row) &&
+    typeof row.id === "string" && row.id.length > 0 &&
     row.event_id === eventId && Number.isSafeInteger(row.version) &&
     row.version >= 0;
 }
@@ -53,7 +54,10 @@ export function selectSlotBatchRows<T extends SlotWriteReadRow>(
   }
   const seen = new Set<string>();
   const requested = new Set(ids);
-  if (rows.some((row) => !validRow(row, canonicalEventId) ||
+  // A complete selection must contain exactly one materialized row per ID.
+  // Array.some skips missing indices, so cardinality is part of the receipt.
+  if (!Array.isArray(rows) || rows.length !== ids.length ||
+      rows.some((row) => !validRow(row, canonicalEventId) ||
       !requested.has(row.id) || seen.has(row.id) || (seen.add(row.id), false)) ||
       seen.size !== ids.length) {
     return { ok: false, message: kind === "update-labels"
@@ -97,6 +101,9 @@ export function planBatchReservedRelease<T extends SlotWriteReadRow>(
   const requestedGroups = new Set(selectedRows
     .map((row) => row.reservation_group_id)
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0));
+  if (!Array.isArray(groupedRows)) {
+    return { ok: false, message: "reservation_group の読み取りが不整合です。" };
+  }
   if (groupedRows.length > MAX_ATOMIC_SLOT_WRITE_ROWS) {
     return { ok: false, message: "一括解放で reservation_group を含む処理対象は 3 件以内です。大きな連続枠は枠ごとの強制解放を使ってください。" };
   }

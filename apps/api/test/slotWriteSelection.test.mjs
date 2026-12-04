@@ -68,3 +68,39 @@ test("MIG-0656 U02b-1: incomplete, stale, foreign, oversized and mixed-user grou
   assert.deepEqual(planBatchReservedRelease("event_1", ["a"], [a], [a, b]),
     { ok: true, rows: [a, b] });
 });
+
+test("MIG-0656 U02b-1: incomplete internal row receipts are rejected without returning partial selections", () => {
+  const selected = Object.freeze(row("a", "g"));
+  for (const [kind, status, message] of [
+    ["update-labels", "submitted", "存在しない枠が含まれています。"],
+    ["release-reserved", "reserved", "対象に予約中以外または存在しない枠があります。"],
+    ["delete-available", "available", "対象に空き枠以外または存在しない枠があります。"],
+  ]) {
+    const r = Object.freeze({ ...selected, status });
+    const good = selectSlotBatchRows("event_1", ["a"], [r], kind);
+    assert.deepEqual(good, { ok: true, rows: [r] });
+    for (const receipt of [
+      [], [r, r], [r, ,], [, r], new Array(1), [null], [undefined],
+      [42], [Object.assign([], r)], null, { 0: r, length: 1 },
+    ]) {
+      assert.deepEqual(selectSlotBatchRows("event_1", ["a"], receipt, kind),
+        { ok: false, message });
+    }
+  }
+  for (const receipt of [
+    null, { 0: selected, length: 1 }, [null], [undefined], [42],
+    [, selected], [selected, ,], [Object.assign([], selected)],
+  ]) {
+    assert.deepEqual(planBatchReservedRelease("event_1", ["a"], [selected], receipt), {
+      ok: false, message: "reservation_group の読み取りが不整合です。",
+    });
+  }
+  const oversized = new Array(4);
+  assert.deepEqual(planBatchReservedRelease("event_1", ["a"], [selected], oversized), {
+    ok: false,
+    message: "一括解放で reservation_group を含む処理対象は 3 件以内です。大きな連続枠は枠ごとの強制解放を使ってください。",
+  });
+  const other = Object.freeze(row("b", "g"));
+  const good = planBatchReservedRelease("event_1", ["a"], [selected], [other, selected]);
+  assert.deepEqual(good, { ok: true, rows: [selected, other] });
+});
