@@ -7599,6 +7599,37 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
     { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+
+  // A matching tuple and aggregate still cannot exceed the live HTTP reader.
+  // Recompute all aggregates before verification, including both named
+  // RH-013 warm modes and the independently recorded cold observations.
+  const cap = 16 * 1024 * 1024;
+  for (const [id, kind] of [["RH-017", "normal"], ["RH-017", "limit"],
+    ["RH-017", "invalid"], ["RH-017", "cold"],
+    ["RH-013", "scheduled-warm"], ["RH-013", "realtime-warm"]]) {
+    const row = results.find(r => r.id === id);
+    const i = row.samples.findIndex(sample => sample.kind === kind);
+    const original = row.samples[i];
+    try {
+      for (const bytes of [cap, cap + 1]) {
+        row.samples[i] = { ...original, bytes };
+        applyBudgetVerdicts(results, opts);
+        const complete = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+        assert.equal(complete.results.find(r => r.id === id).agg.kinds[kind].maxBytes, bytes);
+        if (bytes === cap) {
+          assert.deepEqual(verifyBenchmarkAcceptanceReport(complete, approved),
+            { localBudgetConsistency: true, commit: sha, scenarioCount: plan.length });
+        } else {
+          assert.throws(() => verifyBenchmarkAcceptanceReport(complete, approved),
+            /observation exceeds benchmark response byte limit/);
+        }
+      }
+    } finally {
+      row.samples[i] = original;
+      applyBudgetVerdicts(results, opts);
+    }
+  }
+
   // Missing or malformed acquisition evidence must not be reconstructed
   // into acceptance just because the route observations still agree.
   const calibrationFaults = [

@@ -1103,6 +1103,10 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
         if (!Array.isArray(tuple) || tuple.length !== 5 || !Number.isFinite(tuple[0]) || tuple[0] < 0
           || !Number.isSafeInteger(tuple[1]) || tuple[1] < 100 || tuple[1] > 599 || tuple[2] !== false
           || !count(tuple[3]) || !count(tuple[4]) || !Array.isArray(vector) || vector.length !== tuple[4]) fail("invalid observation receipt");
+        // The full campaign only accepts the bounded Wrangler HTTP reader.
+        // Even a self-consistent report cannot contain an observation that
+        // the acquisition path would have rejected before returning bytes.
+        if (tuple[3] > MAX_BENCHMARK_RESPONSE_BYTES) fail("observation exceeds benchmark response byte limit");
         checkStatus(scenario, kind, i, tuple[1]);
         if (scenario.id === "BASELINE" && (tuple[3] !== 2 || tuple[4] !== 0 || vector.length !== 0)) fail("baseline response receipt differs from source expectation");
         // S4's live checker requires an exact session state body and one
