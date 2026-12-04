@@ -71,28 +71,29 @@ export function collectMemberAggregationAffectedXUserIds(args: {
     const normalized = normalizeXId(id ?? "");
     if (normalized) ids.add(normalized);
   };
-  const previousMembers = new Set(
-    args.previousMemberXUserIds
-      .map((id) => normalizeXId(id))
-      .filter((id): id is string => Boolean(id)),
-  );
-  const nextMembers = new Set(
-    args.nextMembers
-      .map((member) => normalizeXId(member.x_user_id))
-      .filter((id): id is string => Boolean(id)),
-  );
+  // Match map/filter's sparse-array behavior and insertion order while
+  // avoiding intermediate normalized and filtered arrays on each save.
+  const previousMembers = new Set<string>();
+  args.previousMemberXUserIds.forEach((raw) => {
+    const id = normalizeXId(raw);
+    if (id) previousMembers.add(id);
+  });
+  const nextMembers = new Set<string>();
+  args.nextMembers.forEach((member) => {
+    const id = normalizeXId(member.x_user_id);
+    if (id) nextMembers.add(id);
+  });
   for (const id of previousMembers) {
     if (!nextMembers.has(id)) add(id);
   }
   for (const id of nextMembers) {
     if (!previousMembers.has(id)) add(id);
   }
-  if (
-    normalizeXId(args.previousCreatorXUserId ?? "") !==
-    normalizeXId(args.nextCreatorXUserId ?? "")
-  ) {
-    add(args.previousCreatorXUserId);
-    add(args.nextCreatorXUserId);
+  const previousCreator = normalizeXId(args.previousCreatorXUserId ?? "");
+  const nextCreator = normalizeXId(args.nextCreatorXUserId ?? "");
+  if (previousCreator !== nextCreator) {
+    if (previousCreator) ids.add(previousCreator);
+    if (nextCreator) ids.add(nextCreator);
   }
   return ids;
 }

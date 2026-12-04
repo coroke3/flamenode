@@ -65,6 +65,48 @@ test("SA-085: no member/creator change returns no rebuild targets", () => {
   assert.deepEqual([...affected], []);
 });
 
+test("SA-085: normalized fanout retains historical ordered set and multiple-pass behavior", () => {
+  const normalize = value => String(value ?? "").trim().replace(/^@+/, "").toLowerCase();
+  const historical = input => {
+    const result = new Set();
+    const add = raw => { const id = normalize(raw); if (id) result.add(id); };
+    const old = new Set(input.previousMemberXUserIds.map(normalize).filter(Boolean));
+    const next = new Set(input.nextMembers.map(member => normalize(member.x_user_id)).filter(Boolean));
+    for (const id of old) if (!next.has(id)) add(id);
+    for (const id of next) if (!old.has(id)) add(id);
+    if (normalize(input.previousCreatorXUserId) !== normalize(input.nextCreatorXUserId)) {
+      add(input.previousCreatorXUserId); add(input.nextCreatorXUserId);
+    }
+    return [...result];
+  };
+  const labels = ["", " ", "@", " Alice ", "@@ALICE", "@ @ALICE", " @ ", "@ Bob", "Bob", "ＣＡＲＯＬ", "İ", "ß", "  @\u0000X  "];
+  const freeze = input => Object.freeze({
+    ...input,
+    previousMemberXUserIds: Object.freeze(input.previousMemberXUserIds),
+    nextMembers: Object.freeze(input.nextMembers.map(member => Object.freeze(member))),
+  });
+  const check = input => {
+    const frozen = freeze(input);
+    assert.deepEqual([...collectMemberAggregationAffectedXUserIds(frozen)], historical(frozen));
+  };
+  for (const old of labels) for (const next of labels) for (const size of [0, 1, 2, 10, 100]) {
+    check({
+      previousCreatorXUserId: old, nextCreatorXUserId: next,
+      previousMemberXUserIds: Array.from({ length: size }, (_, i) => i % 3 ? old : labels[i % labels.length]),
+      nextMembers: Array.from({ length: size }, (_, i) => ({ x_user_id: i % 4 ? next : labels[(i + 1) % labels.length] })),
+    });
+  }
+  const sparseOld = ["@ALICE", , "Bob"];
+  const sparseNext = [{ x_user_id: "bob" }, , { x_user_id: "Carol" }];
+  check({ previousCreatorXUserId: null, nextCreatorXUserId: undefined, previousMemberXUserIds: sparseOld, nextMembers: sparseNext });
+  // normalizeXId is intentionally not idempotent on noncanonical strings.
+  // Member deltas retain the historical second pass; creators use one pass.
+  assert.deepEqual([...collectMemberAggregationAffectedXUserIds({
+    previousCreatorXUserId: "@ @ALICE", nextCreatorXUserId: null,
+    previousMemberXUserIds: ["@ @ALICE"], nextMembers: [],
+  })], ["alice", " @alice"]);
+});
+
 test("SA-085 U03s: derived metadata/no-op flags match CURRENT for the same member plan", () => {
   const common = {
     previousCollaborationType: "individual",
