@@ -1491,6 +1491,74 @@ test("MIG-0411: R2 HTML requires a real stream and exact metadata types for GET 
   }
 });
 
+test("MIG-0411: GET and HEAD reject unlocked disturbed R2 HTML before stale rebuild admission", async () => {
+  const decision = {
+    action: "serve", kind: "event", id: "spring-fest-2026",
+    key: "event/spring-fest-2026", generation: GENERATION,
+  };
+  async function disturbedBody(state) {
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode("<html>"));
+        c.enqueue(new TextEncoder().encode("</html>"));
+        c.close();
+      },
+    });
+    if (state === "cancelled") {
+      await body.cancel();
+    } else {
+      const reader = body.getReader();
+      try {
+        if (state === "partial") await reader.read();
+        else while (!(await reader.read()).done) {}
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    assert.equal(body.locked, false);
+    return body;
+  }
+  try {
+    for (const generation of [GENERATION, "previous"]) {
+      for (const method of ["GET", "HEAD"]) {
+        for (const state of ["partial", "drained", "cancelled"]) {
+          resetRebuildMemory();
+          const body = await disturbedBody(state);
+          const sends = [];
+          let gets = 0;
+          const result = await loadR2PrebuiltHtml({ get: async key => {
+            gets++;
+            assert.equal(key, decision.key + "/index.html");
+            return {
+              body, size: 13, httpMetadata: { contentType: "text/html" },
+              customMetadata: { ...EVENT_META, generation },
+            };
+          } }, decision, method, { send: async m => sends.push(m) }, 1000);
+          assert.equal(result.action, "unavailable");
+          assert.equal(result.reason, "corrupt_data");
+          await result.rebuild;
+          assert.equal(gets, 1);
+          assert.deepEqual(sends.map(m => m.reason), ["corrupt_data"]);
+          resetRebuildMemory();
+          const { env, calls } = createEnv({ queue: true, r2: async () => ({
+            body: await disturbedBody(state), size: 13,
+            httpMetadata: { contentType: "text/html" },
+            customMetadata: { ...EVENT_META, generation },
+          }) });
+          const response = await get("/event/spring-fest-2026", env, { method });
+          assert.equal(response.status, 503);
+          assert.equal(response.headers.get("cache-control"), "no-store, private");
+          assert.deepEqual(calls.r2, [decision.key + "/index.html"]);
+          assert.deepEqual(calls.rebuild.map(m => m.reason), ["corrupt_data"]);
+          if (method === "HEAD") assert.equal(await response.text(), "");
+        }
+      }
+    }
+  } finally {
+    resetRebuildMemory();
+  }
+});
+
 test("MIG-0411: malformed R2 receipts become private no-store gateway 503s", async () => {
   for (const method of ["GET", "HEAD"]) {
     for (const patch of [{ body: "<html>fake</html>" }, { size: 1.5 },

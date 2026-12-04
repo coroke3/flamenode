@@ -151,12 +151,17 @@ export async function loadR2PrebuiltHtml(
     stale = meta.generation !== decision.generation;
     // Invalid header values or an unusable GET stream can throw. Reject
     // before admitting a stale marker; never buffer/read the HTML here.
-    response = new Response(method === "HEAD" ? null : body, {
+    // Validate the actual BodyInit on both methods. An unlocked stream may
+    // still be disturbed; passing null directly on HEAD skips that check.
+    response = new Response(body, {
       status: 200,
       headers: {
         "Content-Type": contentType,
         "Cache-Control": "public, max-age=0, must-revalidate",
       },
+    });
+    if (method === "HEAD") response = new Response(null, {
+      status: response.status, headers: response.headers,
     });
   } catch {
     return rejectCorruptObject();
