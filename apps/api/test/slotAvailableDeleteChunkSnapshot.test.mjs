@@ -67,7 +67,7 @@ test("SA-059: one bound D1 query scans at most 4 available rows, emits 3 and has
       "read-only snapshot may not delete any slot");
   } finally { db.close(); }
 });
-test("SA-059: 0, 1 and 3 available rows are complete, not a partial success", () => {
+test("SA-059: 0, 1 and 3 available rows have no extra snapshot row", () => {
   for (const n of [0,1,3]) {
     const db = database(Array.from({ length:n },(_,i)=>makeSlot("s"+i)));
     try {
@@ -157,4 +157,57 @@ test("SA-059: selection and atomic CAS share the exact canonical audit row contr
     sort_order: null, start_time: 0, updated_at: -1, version: Number.MAX_SAFE_INTEGER });
   assert.deepEqual(selectAvailableDeleteChunk("ev", { rows_json: JSON.stringify([valid]) }),
     { ok: true, rows: [valid], hasMore: false });
+});
+
+test("SA-059 staged ordered snapshot across successive fixture chunks preserves exact before-images", () => {
+  // This is a snapshot-only characterization, not an all-event deletion
+  // or resume-token contract. CURRENT does not specify a row order.
+  const names = ["A", "a", "ä", "日", "\uE000", "\u{10000}", "😀", "z", "0", "_", "é", "e\u0301"];
+  const binary = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+  for (const indexed of [false, true]) {
+    for (const count of [0, 1, 2, 3, 4, 5, 6, 7, 11, 20, 21, 99, 100]) {
+      const available = Array.from({ length: count }, (_, i) =>
+        makeSlot("s-" + names[i % names.length] + "-" + String(i).padStart(3, "0"), {
+          slot_label: " \u0000日本😀\uFFFD ", sort_order: null, start_time: 0, updated_at: -1,
+        }));
+      const keep = [
+        makeSlot("keep-foreign", { event_id: "other" }),
+        makeSlot("keep-reserved", { status: "reserved" }),
+        makeSlot("keep-submitted", { status: "submitted" }),
+      ];
+      const db = database([...available].reverse().concat(keep));
+      try {
+        if (indexed) db.exec("CREATE INDEX by_event_status_id ON slots(event_id,status,id)");
+        const expected = [...available].sort((a, b) => binary(a.id, b.id));
+        const observed = [];
+        for (let offset = 0; offset <= count; offset += ALL_AVAILABLE_DELETE_MAX_ROWS) {
+          const read = snapshot(db);
+          assert.equal(read.exists_id, "ev");
+          assert.equal(canUpdateEventLabels("user", read.staff_json), true);
+          assert.deepEqual(JSON.parse(read.rows_json), expected.slice(offset, offset + 4));
+          const selection = selectAvailableDeleteChunk("ev", read);
+          assert.deepEqual(selection, {
+            ok: true, rows: expected.slice(offset, offset + 3), hasMore: count - offset > 3,
+          });
+          assert.equal(db.prepare("SELECT COUNT(*) AS n FROM slots").get().n, count - offset + keep.length);
+          if (!selection.rows.length) break;
+          observed.push(...selection.rows);
+          // Advance only this disposable fixture. Production CAS, audit and
+          // Queue behavior belong to the separate mounted parity suite.
+          for (const row of selection.rows) {
+            assert.equal(db.prepare("DELETE FROM slots WHERE id=?").run(row.id).changes, 1);
+          }
+          if (offset + 3 > count) break;
+        }
+        assert.deepEqual(observed, expected);
+        // Even if a previous snapshot had hasMore=false, query again rather
+        // than treating the snapshot sentinel as an operation receipt.
+        assert.deepEqual(selectAvailableDeleteChunk("ev", snapshot(db)), {
+          ok: true, rows: [], hasMore: false,
+        });
+        assert.deepEqual(db.prepare("SELECT id FROM slots ORDER BY id").all().map(row => row.id),
+          keep.map(row => row.id));
+      } finally { db.close(); }
+    }
+  }
 });
