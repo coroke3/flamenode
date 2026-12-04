@@ -14,7 +14,7 @@ import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
   requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery, requireBenchmarkInspectorIdentity,
-  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses, assertNewBenchmarkReportPath, writeBenchmarkReportExclusive,
+  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, verifyBenchmarkReportFiles, benchmarkScenarioHttpStatuses, assertNewBenchmarkReportPath, writeBenchmarkReportExclusive,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, requireBenchmarkOkReceipt, snapshotReplayResult, snapshotReplayScript, summarize, workerSource, wranglerProfilerSource, replayProfilerSource,
@@ -7821,6 +7821,54 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
     { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+
+  // Exercise the actual file-based entry point with the full source-defined
+  // synthetic campaign. A consistency result is explicitly not acceptance.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-verify-report-"));
+  try {
+    const reportPath = path.join(dir, "report.json");
+    const approvedPath = path.join(dir, "approved.json");
+    const reportJson = JSON.stringify(report);
+    const approvedJson = JSON.stringify(approved);
+    fs.writeFileSync(reportPath, reportJson);
+    fs.writeFileSync(approvedPath, approvedJson);
+    const args = ["--verify-report", reportPath, "--approved-plan", approvedPath];
+    assert.deepEqual(verifyBenchmarkReportFiles(args), {
+      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
+    });
+    for (const invalid of [[], args.slice(0, 3), [...args, "--dry-run"],
+      [...args, "--out", "unused.json"], ["--verify-report", "", "--approved-plan", approvedPath],
+      ["--verify-report", reportPath, "--out", approvedPath],
+      ["--verify-report", reportPath, "--approved-plan", "--mode"]]) {
+      assert.throws(() => verifyBenchmarkReportFiles(invalid), /standalone read-only mode/);
+    }
+    assert.throws(() => verifyBenchmarkReportFiles(["--verify-report", reportPath,
+      "--approved-plan", reportPath]), /separate approved source\/plan JSON/);
+    for (const invalid of [null, [], {}, { expectedCommit: sha },
+      { ...approved, extra: true }]) {
+      fs.writeFileSync(approvedPath, JSON.stringify(invalid));
+      assert.throws(() => verifyBenchmarkReportFiles(args), /separate approved source\/plan JSON/);
+    }
+    for (const invalid of [
+      { ...approved, expectedCommit: "b".repeat(40) },
+      { ...approved, expectedScenarioIds: approved.expectedScenarioIds.slice(1) },
+      { ...approved, expectedScenarioIds: [...approved.expectedScenarioIds].reverse() },
+    ]) {
+      fs.writeFileSync(approvedPath, JSON.stringify(invalid));
+      assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark acceptance receipt/);
+    }
+    fs.writeFileSync(approvedPath, approvedJson);
+    assert.equal(fs.readFileSync(reportPath, "utf8"), reportJson);
+    assert.equal(fs.readFileSync(approvedPath, "utf8"), approvedJson);
+    fs.writeFileSync(reportPath, "{");
+    assert.throws(() => verifyBenchmarkReportFiles(args), SyntaxError);
+    fs.unlinkSync(reportPath);
+    assert.throws(() => verifyBenchmarkReportFiles(args), error => error.code === "ENOENT");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
 
   // The new initial native uncertainty must obey the same acquisition
   // grid and lower bound as the final one. An old v1 report without this

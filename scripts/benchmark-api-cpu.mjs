@@ -5799,7 +5799,33 @@ export function reconcileBenchmarkCampaignSelection(meta, results) {
   }
 }
 
+// Read-only verification uses a separately approved source/plan, never the
+// report's own metadata as its acceptance authority. Consistency is not
+// attestation, authorization, or an observation of actual CPU/provider use.
+export function verifyBenchmarkReportFiles(argv) {
+  if (!Array.isArray(argv) || argv.length !== 4 || argv[0] !== "--verify-report"
+    || argv[2] !== "--approved-plan" || [argv[1], argv[3]].some(value =>
+      typeof value !== "string" || !value || value.startsWith("--") || value.includes("\0"))) {
+    throw new Error("usage: --verify-report REPORT.json --approved-plan APPROVED.json (standalone read-only mode)");
+  }
+  const approved = JSON.parse(fs.readFileSync(argv[3], "utf8"));
+  if (!approved || typeof approved !== "object" || Array.isArray(approved)
+    || Object.keys(approved).length !== 2
+    || !Object.hasOwn(approved, "expectedCommit") || !Object.hasOwn(approved, "expectedScenarioIds")) {
+    throw new Error("benchmark verification requires a separate approved source/plan JSON");
+  }
+  const report = JSON.parse(fs.readFileSync(argv[1], "utf8"));
+  return {
+    ...verifyBenchmarkAcceptanceReport(report, approved),
+    measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
+  };
+}
+
 export async function main(argv) {
+  if (argv[0] === "--verify-report") {
+    console.log(JSON.stringify(verifyBenchmarkReportFiles(argv), null, 2));
+    return;
+  }
   const opts = parseArgs(argv);
   if (!opts.dryRun && opts.out !== null) assertNewBenchmarkReportPath(opts.out);
   const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
