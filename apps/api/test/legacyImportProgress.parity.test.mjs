@@ -211,3 +211,65 @@ test("RH-002 receipt fingerprint: preserve legacy UTF-16 stream and input order"
     assert.deepEqual(ids, values);
   }
 });
+
+
+test("RH-002 receipt replay: preserve the historical progress equality across stages and skip snapshots", async () => {
+  const { legacyImportReceiptMatchesProgress: matches } =
+    await import("@flamenode/server-core/legacyImport/progress");
+  const historicalFingerprint = ids => {
+    const text = [...ids].sort().join("\u0000");
+    let hash = 0xcbf29ce484222325n;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= BigInt(text.charCodeAt(i));
+      hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+    }
+    return `${ids.length}:${hash.toString(16).padStart(16, "0")}`;
+  };
+  const stages = ["system_user", "x_users", "softwares", "events", "custom_questions", "videos", "complete"];
+  const vectors = [
+    [], ["a"], ["event-2", "event-1"], ["同名", "é", "e\u0301", "𠮷"],
+    ["dup", "dup", "other"], Array.from({ length: 250 }, (_, i) => "id-" + (250-i)),
+  ];
+  for (let stage = 0; stage < stages.length - 1; stage++) {
+    for (const index of [0, 1, 39, 40, 249]) {
+      for (const eventIds of vectors) {
+        for (const videoIds of vectors) {
+          // Pure equality fixtures, not assertions of upstream stage admission.
+          const identity = Object.freeze({ runDigest: "run", planHash: "plan", stage: stages[stage], index });
+          const counts = Object.freeze({ createdXUsers: index, createdAuthUsers: 0, createdSoftwares: stage });
+          const expected = Object.freeze({
+            stage: stages[stage + 1], index: 0, counts,
+            skipExistingEventIds: Object.freeze([...eventIds]),
+            skipExistingVideoIds: Object.freeze([...videoIds]),
+          });
+          const receipt = Object.freeze({
+            ...identity, nextStage: expected.stage, nextIndex: expected.index,
+            nextCounts: Object.freeze({ ...counts }),
+            skipEventSnapshotFingerprint: historicalFingerprint(eventIds),
+            skipVideoSnapshotFingerprint: historicalFingerprint(videoIds),
+          });
+          const before = JSON.stringify([receipt, identity, expected]);
+          assert.equal(matches(receipt, identity, expected), true);
+          assert.equal(matches(receipt, identity, { ...expected,
+            skipExistingEventIds: [...eventIds].reverse(), skipExistingVideoIds: [...videoIds].reverse(),
+          }), true);
+          const variants = [
+            { runDigest: "other-run" }, { planHash: "other-plan" },
+            { stage: stages[stage + 1] }, { index: index + 1 },
+            { nextStage: stages[stage] }, { nextIndex: 1 },
+            { nextCounts: { ...counts, createdAuthUsers: 1 } },
+            { nextCounts: { createdAuthUsers: 0, createdXUsers: index, createdSoftwares: stage } },
+            { skipEventSnapshotFingerprint: historicalFingerprint([...eventIds, "extra-event"]) },
+            { skipVideoSnapshotFingerprint: historicalFingerprint([...videoIds, "extra-video"]) },
+          ];
+          for (const mutation of variants) {
+            assert.equal(matches(Object.freeze({ ...receipt, ...mutation }), identity, expected), false);
+          }
+          assert.equal(matches(receipt, identity, { ...expected, skipExistingEventIds: [...eventIds, "extra-event"] }), false);
+          assert.equal(matches(receipt, identity, { ...expected, skipExistingVideoIds: [...videoIds, "extra-video"] }), false);
+          assert.equal(JSON.stringify([receipt, identity, expected]), before);
+        }
+      }
+    }
+  }
+});
