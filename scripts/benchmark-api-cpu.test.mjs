@@ -2863,6 +2863,7 @@ test("MIG-0639: BASELINE preflight stops remaining route work only when the host
   const stopped = await runWarmCampaign(target,scenarios,opts,{tagSeq:0});
   assert.deepEqual(stopped.executionOrder,["BASELINE","RH-020"]);
   assert.equal(stopped.baselineGateStopReason,"BASELINE_UPPER_BOUND_NOT_BELOW_4MS");
+  assert.equal(stopped.baselinePreflightResolutionMs,0.1);
   assert.equal(requests.filter(path=>path==="/BASELINE").length,(opts.warmup+opts.samples)*WARM_KINDS.length);
   assert.equal(requests.filter(path=>path==="/RH-020").length,0,"route samples are skipped after a failed baseline");
   assert.deepEqual(stopped.results.map(row=>row.id),["RH-020","BASELINE"],"report keeps inventory order");
@@ -2896,6 +2897,7 @@ test("MIG-0639: BASELINE preflight stops remaining route work only when the host
   };
   const continued = await runWarmCampaign(quietTarget,scenarios,opts,{tagSeq:0});
   assert.equal(continued.baselineGateStopReason,null);
+  assert.equal(continued.baselinePreflightResolutionMs,0.1);
   assert.deepEqual(continued.executionOrder,["BASELINE","RH-020"]);
   assert.equal(passingRequests.length,2*(opts.warmup+opts.samples)*WARM_KINDS.length);
   assert.equal(continued.results.find(row=>row.id==="RH-020").samples.length,MIN_SAMPLES*WARM_KINDS.length);
@@ -2904,6 +2906,22 @@ test("MIG-0639: BASELINE preflight stops remaining route work only when the host
   assert.equal(continuedGate.quietBaseline,true);
   assert.equal(continued.results.find(row=>row.id==="RH-020").agg.verdict,"PASS");
   assert.doesNotMatch(renderMarkdown(continued.results,{digits:2,label:"test"}),/Not measured/);
+
+  // A coarser interval observed after the preflight is not a preflight stop.
+  // The final campaign still fails the quiet-host gate.
+  let resolution = 0.1;
+  const lateTarget = { ...quietTarget, get resolutionMs() { return resolution; },
+    run: async spec => {
+      if (spec.path === "/RH-020") resolution = 3;
+      return {status:200,cpuMs:1,bytes:2,d1:0,d1RowsReturned:0,d1PerQueryRows:[]};
+    } };
+  const late = await runWarmCampaign(lateTarget,scenarios,opts,{tagSeq:0});
+  assert.equal(late.baselinePreflightResolutionMs,0.1);
+  assert.equal(late.baselineGateStopReason,null);
+  assert.equal(lateTarget.resolutionMs,3);
+  const finalGate = applyBudgetVerdicts(late.results,{resolutionMs:3,standardWarmupCount:10,measuredCount:MIN_SAMPLES});
+  assert.equal(finalGate.quietBaseline,false);
+  assert.equal(late.results.find(row=>row.id==="RH-020").agg.verdict,"STOP_BASELINE");
 });
 
 test("Issue #732: cold baseline never masks a warm over-budget failure", () => {
@@ -7079,23 +7097,25 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
   // CLI metadata must agree with a freshly recomputed baseline preflight.
   // Inventory order differs from planned execution order, and a stopped
   // baseline-only campaign has no remaining unmeasured route.
-  const makeCampaign = (cpu, { warmupInvalid = false, baselineOnly = false } = {}) => {
+  const makeCampaign = (cpu, { warmupInvalid = false, baselineOnly = false,
+    preflightResolution = 0.1, finalResolution = preflightResolution } = {}) => {
     const measured = id => ({ id, runtimeClass: "S2",
       samples: WARM_KINDS.flatMap(kind => Array.from({ length: MIN_SAMPLES }, () =>
         ({ kind, cpuMs: cpu, status: 200, unexpected: false, bytes: 0, d1: 0 }))),
       standardWarmupReceipts: [] });
     const baseline = measured("BASELINE");
     if (warmupInvalid) baseline.standardWarmupReceipts.push({ kind: "normal", status: 200, cpuMs: 1, unexpected: false });
-    const opts = { resolutionMs: 0.1, standardWarmupCount: 0, measuredCount: MIN_SAMPLES };
+    const opts = { resolutionMs: preflightResolution, standardWarmupCount: 0, measuredCount: MIN_SAMPLES };
     const preflight = evaluateBaselinePreflight(baseline, opts);
     if (!preflight.stopReason) baseline.samples.push({ kind: "cold", cpuMs: 10, status: 200, bytes: 0, d1: 0 });
     const route = id => preflight.stopReason
       ? createUnmeasuredScenarioResult({ id, runtimeClass: "S2" }, preflight.stopReason)
       : measured(id);
     const results = baselineOnly ? [baseline] : [route("A"), baseline, route("B")];
-    const evidence = applyBudgetVerdicts(results, opts);
+    const evidence = applyBudgetVerdicts(results, { ...opts, resolutionMs: finalResolution });
     const meta = { scenarioExecutionOrder: baselineOnly ? ["BASELINE"] : ["BASELINE", "A", "B"],
-      samplesPerKind: MIN_SAMPLES, warmupDiscarded: 0, resolutionMs: 0.1,
+      samplesPerKind: MIN_SAMPLES, warmupDiscarded: 0, resolutionMs: finalResolution,
+      baselinePreflightResolutionMs: preflightResolution,
       baselineGateStopReason: preflight.stopReason, baselineGateStoppedEarly: preflight.stopReason !== null,
       ...evidence };
     return { meta, results };
@@ -7117,6 +7137,39 @@ test("MIG-0639: raw JSON receipts reject same-size contradictory aggregates", ()
     ]) assert.throws(() => createBenchmarkJsonReport({ ...ok.meta, ...patch }, ok.results),
       /campaign execution order or counts differ/);
   }
+  // A valid initial preflight followed by a coarser warm/cold sample must
+  // export the diagnostic observations instead of falsely rewriting history.
+  for (const finalResolution of [0.2, 2.999, 3, 5]) {
+    const late = makeCampaign(1, { finalResolution });
+    assert.equal(late.meta.baselineGateStoppedEarly, false);
+    assert.equal(late.meta.baselineGateStopReason, null);
+    assert.equal(late.meta.quietBaseline, finalResolution < 3);
+    assert.equal(late.results[0].agg.verdict, finalResolution < 3 ? "PASS" : "STOP_BASELINE");
+    const exported = createBenchmarkJsonReport(late.meta, late.results);
+    assert.equal(exported.meta.baselinePreflightResolutionMs, 0.1);
+    assert.equal(exported.meta.resolutionMs, finalResolution);
+    assert.equal(exported.results[0].agg.verdict, late.results[0].agg.verdict);
+    assert.equal(exported.results[0].samplesByKind.normal.length, MIN_SAMPLES);
+    for (const bad of [null, "0.1", -1, NaN, Infinity, finalResolution + 1]) {
+      assert.throws(() => createBenchmarkJsonReport({ ...late.meta,
+        baselinePreflightResolutionMs: bad }, late.results), /baseline preflight resolution differs/);
+    }
+    if (finalResolution >= 3) {
+      assert.throws(() => createBenchmarkJsonReport({ ...late.meta,
+        baselinePreflightResolutionMs: finalResolution }, late.results), /baseline preflight receipts differ/);
+      assert.throws(() => createBenchmarkJsonReport({ ...late.meta,
+        quietBaseline: true }, late.results), /baseline preflight receipts differ/);
+    }
+  }
+  // Historical v1 receipts without the new field still use the former
+  // final-resolution-only reconciliation; they cannot claim an invented stop.
+  const legacy = makeCampaign(1);
+  delete legacy.meta.baselinePreflightResolutionMs;
+  assert.doesNotThrow(() => createBenchmarkJsonReport(legacy.meta, legacy.results));
+  const legacyLate = makeCampaign(1, { finalResolution: 3 });
+  delete legacyLate.meta.baselinePreflightResolutionMs;
+  assert.throws(() => createBenchmarkJsonReport(legacyLate.meta, legacyLate.results), /baseline preflight receipts differ/);
+
   const stopped = makeCampaign(4);
   stopped.results[0].notMeasuredReason = "wrong-stop-reason";
   assert.throws(() => createBenchmarkJsonReport(stopped.meta, stopped.results), /baseline preflight receipts differ/);

@@ -907,16 +907,31 @@ export function createBenchmarkJsonReport(meta, results) {
       || declaredWarmupCount === null) {
       throw new Error("benchmark JSON campaign execution order or counts differ");
     }
+    // The live profiler's maximum uncertainty can increase after the
+    // initial BASELINE preflight (including during cold measurements).
+    // Preserve the decision actually made then, and separately require the
+    // final, larger uncertainty for the reported quiet-host/budget verdicts.
+    // Older v1 receipts without the additional field retain their old check.
+    const hasPreflightResolution = Object.hasOwn(meta, "baselinePreflightResolutionMs");
+    const preflightResolutionMs = hasPreflightResolution
+      ? meta.baselinePreflightResolutionMs : meta.resolutionMs;
+    if (hasPreflightResolution && (!Number.isFinite(preflightResolutionMs)
+      || preflightResolutionMs < 0 || !Number.isFinite(meta.resolutionMs)
+      || preflightResolutionMs > meta.resolutionMs)) {
+      throw new Error("benchmark JSON baseline preflight resolution differs");
+    }
+    const options = { standardWarmupCount: declaredWarmupCount, measuredCount: meta.samplesPerKind };
     const preflight = evaluateBaselinePreflight({ ...planned[0] }, {
-      resolutionMs: meta.resolutionMs, standardWarmupCount: declaredWarmupCount,
-      measuredCount: meta.samplesPerKind,
+      ...options, resolutionMs: preflightResolutionMs,
     });
+    const finalBaseline = Object.is(preflightResolutionMs, meta.resolutionMs) ? preflight
+      : evaluateBaselinePreflight({ ...planned[0] }, { ...options, resolutionMs: meta.resolutionMs });
     if (meta.baselineGateStopReason !== preflight.stopReason
       || meta.baselineGateStoppedEarly !== (preflight.stopReason !== null)
-      || !Object.is(meta.noiseFloorMs, preflight.noiseFloorMs)
-      || !Object.is(meta.baselineColdMaxMs, preflight.baselineColdMaxMs)
-      || !Object.is(meta.baselineUpperBoundMs, preflight.baselineUpperBoundMs)
-      || meta.quietBaseline !== preflight.quietBaseline
+      || !Object.is(meta.noiseFloorMs, finalBaseline.noiseFloorMs)
+      || !Object.is(meta.baselineColdMaxMs, finalBaseline.baselineColdMaxMs)
+      || !Object.is(meta.baselineUpperBoundMs, finalBaseline.baselineUpperBoundMs)
+      || meta.quietBaseline !== finalBaseline.quietBaseline
       || planned.slice(1).some(row => preflight.stopReason === null
         ? row.notMeasuredReason !== undefined : row.notMeasuredReason !== preflight.stopReason)) {
       throw new Error("benchmark JSON baseline preflight receipts differ");
@@ -5176,8 +5191,9 @@ export async function runWarmCampaign(target, scenarios, opts, state = { tagSeq:
   const executionOrder = baselineFirstExecutionOrder(scenarios);
   const [baselineScenario, ...remainingScenarios] = executionOrder;
   const baselineResult = await measureWarmScenario(target, baselineScenario, opts, state);
+  const baselinePreflightResolutionMs = target.resolutionMs;
   const preflight = evaluateBaselinePreflight(baselineResult, {
-    resolutionMs: target.resolutionMs,
+    resolutionMs: baselinePreflightResolutionMs,
     standardWarmupCount: opts.warmup,
     measuredCount: opts.samples,
   });
@@ -5196,6 +5212,7 @@ export async function runWarmCampaign(target, scenarios, opts, state = { tagSeq:
   return {
     results,
     baselineGateStopReason: preflight.stopReason,
+    baselinePreflightResolutionMs,
     executionOrder: executionOrder.map(scenario => scenario.id),
   };
 }
@@ -5773,6 +5790,7 @@ export async function main(argv) {
   let baselineEvidence = null;
   let environmentEvidence = null;
   let baselineGateStopReason = null;
+  let baselinePreflightResolutionMs = null;
   let scenarioExecutionOrder = [];
   let cleanupFailed = false;
   try {
@@ -5780,6 +5798,7 @@ export async function main(argv) {
     const warmCampaign = await runWarmCampaign(target, scenarios, opts, state);
     results.push(...warmCampaign.results);
     baselineGateStopReason = warmCampaign.baselineGateStopReason;
+    baselinePreflightResolutionMs = warmCampaign.baselinePreflightResolutionMs;
     scenarioExecutionOrder = warmCampaign.executionOrder;
     if (!baselineGateStopReason && target.supportsCold && !opts.skipCold) {
       const cold = await runCold(target, scenarios, opts);
@@ -5818,6 +5837,7 @@ export async function main(argv) {
     quietBaseline: baselineEvidence?.quietBaseline ?? false,
     baselineGateStoppedEarly: baselineGateStopReason !== null,
     baselineGateStopReason,
+    baselinePreflightResolutionMs,
     scenarioExecutionOrder,
     measuredScenarioCount: results.filter(r => !r.notMeasuredReason).length,
     notMeasuredScenarios: results.filter(r => r.notMeasuredReason).map(r => r.id),
