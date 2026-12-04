@@ -383,6 +383,8 @@ test("Queue sample identity is a valid UTC instant, not the timestamp spelling",
     [DATE+"T12:34:56.123456Z",DATE+"T07:34:56.123456000-05:00"],
     [DATE+"T00:00:00.0000001Z",DATE+"T00:00:00.000000100Z"],
     [DATE+"T23:59:59Z","2026-12-04T08:59:59+09:00"],
+    [DATE+"T23:59:59.999Z","2026-12-04T08:59:59.999000+09:00"],
+    [DATE+"T23:59:59.998999999Z",DATE+"T18:59:59.9989999990-05:00"],
   ];
   const badDates = [
     ["2026-03-01","2026-02-29T00:00:00Z"],
@@ -393,6 +395,10 @@ test("Queue sample identity is a valid UTC instant, not the timestamp spelling",
     [DATE,DATE+"T00:00:00+24:00"],
     [DATE,DATE+"T00:00:00+00:60"],
     [DATE,DATE+"T00:00:00+00:01"],
+    [DATE,DATE+"T23:59:59.9991Z"],
+    [DATE,DATE+"T23:59:59.9990000001Z"],
+    [DATE,"2026-12-04T08:59:59.9991+09:00"],
+    [DATE,DATE+"T18:59:59.999999-05:00"],
   ];
   for(const [input,output,malformed,duplicate,make] of datasets){
     const report=(date,items)=>buildQueueUsageReport({date,rows:rows(),[input]:items});
@@ -417,8 +423,10 @@ test("Queue sample identity is a valid UTC instant, not the timestamp spelling",
       make("queue-a",DATE+"T00:00:00.0000001Z"),
       make("queue-a",DATE+"T00:00:00.0000002Z"),
       make("queue-a",DATE+"T00:00:00.0000003Z"),
+      make("queue-a",DATE+"T23:59:59.998999999Z"),
+      make("queue-a",DATE+"T23:59:59.999Z"),
     ]);
-    assert.equal(distinct.analytics[output].byQueue[0].sampleCount,3);
+    assert.equal(distinct.analytics[output].byQueue[0].sampleCount,5);
     assert.equal(distinct.acceptance,"NOT_VERIFIED");
     const leap=report("2024-02-29",[make("queue-a","2024-02-29T00:00:00Z")]);
     assert.equal(leap.analytics[output].byQueue[0].sampleCount,1);

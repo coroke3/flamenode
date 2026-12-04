@@ -93,6 +93,9 @@ function utcTimestampKey(value, date) {
   const fraction = match[5] ?? "";
   let end = fraction.length;
   while (end > 0 && fraction.charCodeAt(end - 1) === 48) end--;
+  // The GraphQL window ends at 23:59:59.999Z, inclusive. Keep exact
+  // sub-millisecond identities elsewhere, but reject samples beyond it.
+  if (second === date + "T23:59:59.000Z" && end > 3 && fraction.startsWith("999")) return null;
   return second + ":" + fraction.slice(0, end);
 }
 
