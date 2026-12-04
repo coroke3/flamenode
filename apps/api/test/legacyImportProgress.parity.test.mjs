@@ -182,3 +182,32 @@ test("RH-002 progress: fixed distinct software chunks across normalization bound
   // CURRENT lowercases but does not normalize Unicode composition.
   fixed([...names, "ÉDITEUR", " éditeur ", "E\u0301DITEUR"], 2);
 });
+
+
+test("RH-002 receipt fingerprint: preserve legacy UTF-16 stream and input order", async () => {
+  const { legacyImportSkipSnapshotFingerprint: fingerprint } = await import(
+    "@flamenode/server-core/legacyImport/progress"
+  );
+  // Independent legacy reference: sorted copy, NUL separators, UTF-16 FNV-1a.
+  const reference = (ids) => {
+    const text = [...ids].sort().join("\u0000");
+    let hash = 0xcbf29ce484222325n;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= BigInt(text.charCodeAt(i));
+      hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+    }
+    return `${ids.length}:${hash.toString(16).padStart(16, "0")}`;
+  };
+  const cases = [
+    [], [""], ["x1"], ["x2", "x1"], ["x1", "x1"],
+    ["日本語", "𠮷", "é", "e\u0301", "😀"],
+    ["", "a", "", "b"], ["\u0000", "a\u0000b"],
+    ["\ud800", "\udfff", "\u3000", "\t"],
+    Array(250).fill("video"), Array.from({ length: 250 }, (_, i) => `video-${250 - i}`),
+  ];
+  for (const values of cases) {
+    const ids = Object.freeze([...values]);
+    assert.equal(fingerprint(ids), reference(ids));
+    assert.deepEqual(ids, values);
+  }
+});

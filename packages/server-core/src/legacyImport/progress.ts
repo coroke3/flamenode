@@ -61,10 +61,16 @@ export function legacyImportApplyProgressSummary(
  */
 export function legacyImportSkipSnapshotFingerprint(ids: readonly string[]): string {
   let hash = 0xcbf29ce484222325n;
-  const canonical = [...ids].sort().join("\u0000");
-  for (let index = 0; index < canonical.length; index += 1) {
-    hash ^= BigInt(canonical.charCodeAt(index));
-    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  const sorted = [...ids].sort();
+  for (let i = 0; i < sorted.length; i += 1) {
+    // Hash the same NUL separator as join(), without allocating a second
+    // string containing every ID. XOR with a zero code unit is a no-op.
+    if (i > 0) hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+    const id = sorted[i] ?? "";
+    for (let index = 0; index < id.length; index += 1) {
+      hash ^= BigInt(id.charCodeAt(index));
+      hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+    }
   }
   return `${ids.length}:${hash.toString(16).padStart(16, "0")}`;
 }
