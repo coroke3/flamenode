@@ -62,7 +62,9 @@ export async function readManagePlaylist(
   // Only the requested private playlist endpoint may supply its receipt.
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (isNonDirectPlaylistReceipt(response) || (response.status === 200 && !isPlaylistJsonReceipt(response))) {
+    if (isNonDirectPlaylistReceipt(response) ||
+        (response.status === 200 && response.headers?.get("content-range") != null) ||
+        (response.status === 200 && !isPlaylistJsonReceipt(response))) {
       throw new Error("playlist_read_receipt_invalid");
     }
     return response;

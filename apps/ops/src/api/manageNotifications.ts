@@ -61,6 +61,10 @@ export async function readManageNotifications(
         response.status === 0 || (response.status >= 300 && response.status < 400)) {
       throw new Error("notification_center_non_direct_receipt");
     }
+    // A partial representation cannot certify the complete private queue.
+    if (response.status === 200 && response.headers?.get("content-range") != null) {
+      throw new Error("notification_center_partial_receipt");
+    }
     return response;
   }, notificationCenterPath(requestedSearch), signal);
   if (result.status !== "ok") return result;

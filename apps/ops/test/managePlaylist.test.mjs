@@ -270,6 +270,22 @@ test("MIG-0725 U01: playlist GET/PUT/POST refuse followed receipts before status
   assert.deepEqual(matches, []);
 });
 
+test("MIG-0725 U01: private playlist GET rejects Content-Range-marked HTTP 200 before parsing", async () => {
+  const signal = new AbortController().signal;
+  let bodyReads = 0;
+  const partial = { status: 200, redirected: false,
+    headers: new Headers({ "content-range": "bytes 0-10/100", "content-type": "application/json" }),
+    json: async () => { bodyReads++; return fixture; } };
+  assert.deepEqual(await readManagePlaylist(async () => partial, "a/b", signal), { status: "unavailable" });
+  assert.equal(bodyReads, 0);
+  const denied = await readManagePlaylist(async () => ({
+    status: 403, redirected: false,
+    headers: new Headers({ "content-range": "bytes 0-10/100" }),
+    json: async () => ({ reason: "manage_access_required" }),
+  }), "a/b", signal);
+  assert.deepEqual(denied, { status: "forbidden" });
+});
+
 test("MIG-0725 U01 T01/T02: CURRENT banner, form disabled for read-only staff, sync gating", () => {
   const edit = render(fixture, "saved=1&queued=1&error=%3Cscript%3Ebad()%3C%2Fscript%3E");
   assert.match(edit, /設定を保存し、同期を予約しました/);

@@ -177,6 +177,22 @@ test("MIG-0725 U02: private notification GET refuses redirects before status or 
   }
 });
 
+test("MIG-0725 U02: private notification GET rejects Content-Range-marked HTTP 200 before parsing", async () => {
+  const search = new URLSearchParams("event=a%2Fb&notif=all&status=");
+  let bodyReads = 0;
+  const partial = { status: 200, redirected: false,
+    headers: new Headers({ "content-range": "bytes 0-10/100" }),
+    json: async () => { bodyReads++; return fixture; } };
+  assert.deepEqual(await readManageNotifications(async () => partial, search), { status: "unavailable" });
+  assert.equal(bodyReads, 0);
+  const denied = await readManageNotifications(async () => ({
+    status: 403, redirected: false,
+    headers: new Headers({ "content-range": "bytes 0-10/100" }),
+    json: async () => ({ reason: "manage_access_required", redirect: "/dashboard" }),
+  }), search);
+  assert.deepEqual(denied, { status: "forbidden", reason: "manage_access_required", redirect: "/dashboard" });
+});
+
 test("MIG-0725 U02 T03: inaccessible event 404 remains 404 and no data leaks", async () => {
   for (const [http, expected] of [
     [401, "anonymous"], [403, "forbidden"], [404, "notFound"],
