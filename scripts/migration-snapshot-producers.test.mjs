@@ -4656,3 +4656,37 @@ test("MIG-0509: failed hidden-inventory receipt aborts capture before manifest p
     }finally{sqlite.close();}
   }
 });
+
+test("SEC-558: concurrent failed result envelopes remain isolated from successful sibling reads", async () => {
+  const sql = "SELECT ? AS id", localSql = "SELECT id FROM static_artifacts";
+  const orders = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+  const failures = [undefined, {success:false,results:[{id:2}]}, {success:true,results:null}];
+  for (const bad of failures) for (const terminal of ["all","first"]) for (const order of orders) {
+    const counter = {n:0}, issued = [], pending = [], localCalls = [];
+    const source = {prepare(query){assert.equal(query,sql);return {bind(...params){return {all(){
+      issued.push(params);
+      return new Promise(resolve => pending.push(resolve));
+    }};}};}};
+    const local = {prepare(query){localCalls.push(query);return {bind(){return {async all(){return {results:[{id:9}]};}};}};}};
+    const routed = overlayDb(limitedDb(source,counter,3),local);
+    const root = routed.prepare(sql), a = root.bind(1), b = a.bind(2), c = root.bind(3);
+    const reads = Promise.allSettled([a.first(), b[terminal](), c.all()]);
+    assert.deepEqual(issued,[[1],[2],[3]]);
+    assert.equal(counter.n,3);
+    const valid = {success:true,results:[{id:3}],meta:{duration:1}};
+    const receipts = [{results:[{id:1}]},bad,valid];
+    for(const index of order) pending[index](receipts[index]);
+    const results = await reads;
+    assert.deepEqual(results[0],{status:"fulfilled",value:{id:1}});
+    assert.equal(results[1].status,"rejected");
+    assert.match(String(results[1].reason),/snapshot producer: invalid query result receipt/);
+    assert.equal(results[2].status,"fulfilled");
+    assert.equal(results[2].value,valid);
+    assert.equal(counter.n,3);
+    await assert.rejects(b.all(),/request budget of 3 statements exceeded/);
+    assert.deepEqual(issued,[[1],[2],[3]]);
+    assert.deepEqual(await routed.prepare(localSql).bind().all(),{results:[{id:9}]});
+    assert.deepEqual(localCalls,[localSql]);
+    assert.equal(counter.n,3);
+  }
+});
