@@ -21,9 +21,13 @@ function extractVideoMemberIdFromChapterId(chapterId: string): string | null {
   if (!id) return null;
   const memberIndex = id.indexOf(":member:");
   const legacyIndex = id.indexOf(":legacy:");
-  const indexes = [memberIndex, legacyIndex].filter(index => index > 0);
-  if (indexes.length === 0) return null;
-  const markerIndex = Math.min(...indexes);
+  // Match CURRENT's first strictly-positive marker of each kind, including
+  // the historical treatment of a marker at index zero. Avoid two temporary
+  // arrays and a spread for every stored chapter.
+  const markerIndex = memberIndex > 0
+    ? (legacyIndex > 0 ? Math.min(memberIndex, legacyIndex) : memberIndex)
+    : legacyIndex;
+  if (markerIndex <= 0) return null;
   const memberId = id.slice(0, markerIndex).trim();
   return memberId || null;
 }

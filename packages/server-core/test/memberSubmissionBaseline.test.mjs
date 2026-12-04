@@ -117,3 +117,45 @@ test("MIG-0651 SA-089: member baseline preserves CURRENT row/chapter order and n
   assert.equal(queries[0].orderBy.length, 2);
   assert.equal(queries[1].orderBy.length, 2);
 });
+
+test("MIG-0651 SA-089: managed chapter marker precedence retains CURRENT attribution and ordering", async () => {
+  // Use the historical CURRENT extraction rule as a local independent oracle.
+  // Mixed marker kinds, repeated markers and a leading marker must not move
+  // stored chapters to a different member after migration.
+  const historicalMemberId = raw => {
+    const id = raw.trim();
+    const indexes = [id.indexOf(":member:"), id.indexOf(":legacy:")].filter(index => index > 0);
+    return indexes.length ? id.slice(0, Math.min(...indexes)).trim() || null : null;
+  };
+  const memberIds = ["a", "b", "a:member:x", "a:legacy:x", ":member:x", ":legacy:x", "日本😀"];
+  const prefixes = ["", ...memberIds, "unknown", " a ", "　日本😀　"];
+  const markers = ["", ":member:", ":legacy:", ":Member:", ":member::legacy:", ":legacy::member:"];
+  const suffixes = ["", "chapter", ":member:tail", ":legacy:tail", "  "];
+  const members = memberIds.map((id, index) => ({
+    id, name: "Member " + index, x_user_id: "user" + index,
+    role: "", comment: "", order_index: index, video_id: "video-1", is_public_member: 1,
+  }));
+  const chapters = [];
+  for (const prefix of prefixes) for (const marker of markers) for (const suffix of suffixes) {
+    const id = prefix + marker + suffix;
+    // The fake port supplies a deterministic projection of historical IDs.
+    // Query shape itself is covered by the existing tests above.
+    const index = chapters.length;
+    chapters.push({ id, video_id: "video-1", chapter_time: index,
+      chapter_label: "label-" + index, note: "note-" + index });
+  }
+  const { db, queries } = fakeDb(members, chapters);
+  const result = await loadMemberSubmissionBaseline(db, "video-1");
+  assert.equal(queries.length, 2);
+  assert.deepEqual(result.members.map(member => member.name), members.map(member => member.name));
+  for (let i = 0; i < members.length; i++) {
+    const expected = chapters.filter(chapter => historicalMemberId(chapter.id) === members[i].id);
+    assert.deepEqual(result.members[i].chapters, expected.map(chapter => ({
+      time: Math.floor(chapter.chapter_time / 60) + ":" + String(chapter.chapter_time % 60).padStart(2, "0"),
+      label: chapter.chapter_label, note: chapter.note,
+    })));
+    assert.deepEqual(result.chaptersByIndex.get(i), expected.map((chapter, order_index) => ({
+      time_seconds: chapter.chapter_time, label: chapter.chapter_label, note: chapter.note, order_index,
+    })));
+  }
+});
