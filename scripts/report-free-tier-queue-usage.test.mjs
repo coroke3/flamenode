@@ -545,3 +545,42 @@ test("Queue analytics timeout is sanitized and remains NOT_VERIFIED", async () =
     clearTimeout(keepAlive);
   }
 });
+
+test("Queue operation dimensions require scalar strings or nullable optional fields", () => {
+  const invalid = [true, false, 0, 42, [], ["worker"], {}, { type: "worker" }];
+  for (const actionType of ["ReadMessage", "DeleteMessage", "WriteMessage"]) {
+    for (const value of invalid) {
+      for (const [consumerType, outcome] of [[value, null], ["worker", value]]) {
+        const report = buildQueueUsageReport({ date: DATE, rows: rows([
+          ["queue-a", actionType, 7, 100, consumerType, outcome],
+        ]) });
+        assert.equal(report.reason, "malformed_queue_dimension");
+        assert.equal(report.analytics, null);
+        assert.equal(report.status, "NOT_VERIFIED");
+      }
+    }
+  }
+  for (const actionType of [["ReadMessage"], ["DeleteMessage"], 0, true, {}, null]) {
+    const report = buildQueueUsageReport({ date: DATE, rows: rows([
+      ["queue-a", actionType, 7, 100, null, null],
+    ]) });
+    assert.equal(report.reason, "malformed_queue_dimension");
+    assert.equal(report.analytics, null);
+  }
+  for (const actionType of ["toString", "constructor", "__proto__", "FutureMessage"]) {
+    const report = buildQueueUsageReport({ date: DATE, rows: rows([
+      ["queue-a", actionType, 7, 100, null, null],
+    ]) });
+    assert.equal(report.reason, "unknown_action_type");
+    assert.equal(report.analytics, null);
+  }
+  const report = buildQueueUsageReport({ date: DATE, rows: rows([
+    ["queue-a", "ReadMessage", 7, 100, "future", null],
+    ["queue-a", "DeleteMessage", 11, 100, null, "future"],
+  ]) });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.operations.total.observedEstimate, 18);
+  assert.equal(report.analytics.operations.consumerAttribution.observedStatus, "NOT_VERIFIED");
+  assert.equal(report.analytics.operations.consumerAttribution.byQueue[0].billableOperationsByConsumerType.read.unattributed, 7);
+  assert.equal(report.analytics.operations.consumerAttribution.byQueue[0].deleteBillableOperationsByOutcome.unattributed, 11);
+});

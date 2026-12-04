@@ -328,13 +328,18 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
   for (const row of rows) {
     const queueID = row?.dimensions?.queueId;
     const actionType = row?.dimensions?.actionType;
-    const action = ACTION_TYPES[actionType];
-    if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
-      return baseReport(date, "malformed_queue_dimension");
-    }
-    if (!action) return baseReport(date, "unknown_action_type", { actionType });
     const rawConsumerType = row?.dimensions?.consumerType ?? null;
     const rawOutcome = row?.dimensions?.outcome ?? null;
+    if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim() ||
+        typeof actionType !== "string" ||
+        (rawConsumerType !== null && typeof rawConsumerType !== "string") ||
+        (rawOutcome !== null && typeof rawOutcome !== "string")) {
+      return baseReport(date, "malformed_queue_dimension");
+    }
+    if (!Object.hasOwn(ACTION_TYPES, actionType)) {
+      return baseReport(date, "unknown_action_type", { actionType });
+    }
+    const action = ACTION_TYPES[actionType];
     const consumerType = rawConsumerType === "worker" || rawConsumerType === "http"
       ? rawConsumerType
       : null;
