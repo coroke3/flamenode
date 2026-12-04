@@ -1178,7 +1178,8 @@ export function prepareSpreadsheetImportMutationRows(
       // malformed row/getter must be reported at its index, not abort all.
       // Subsequent async preview/D1 reads cannot alter validated PK or audit.
       const row = Object.freeze(Object.fromEntries(Object.entries(rows[index]!))) as Record<string, string | null>;
-      for (const key of Object.keys(row)) {
+      const keys = Object.keys(row);
+      for (const key of keys) {
         if (!ctx.columnNames.includes(key)) throw new Error("unknown_column");
         if (!isSpreadsheetColumnEditable(ctx.def, key)) throw new Error("column_not_editable");
       }
@@ -1186,7 +1187,7 @@ export function prepareSpreadsheetImportMutationRows(
       const fingerprint = spreadsheetImportPrimaryKeyFingerprint(pk);
       if (seenPks.has(fingerprint)) throw new Error("duplicate_primary_key");
       seenPks.add(fingerprint);
-      if (Object.keys(row).length === 0) throw new Error("empty_row");
+      if (keys.length === 0) throw new Error("empty_row");
       validateSpreadsheetInputValues(ctx, row);
       preparedRows.push(Object.freeze({ row, pk: Object.freeze(pk), fingerprint }));
     } catch (error) {

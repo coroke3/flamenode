@@ -1693,6 +1693,58 @@ test("MIG-0638 U02: import preflight snapshots mutable inputs before upsert plan
     "a malformed row must preserve per-row error indexing");
 });
 
+test("MIG-0638 U02: captured import keys preserve ordered row errors and duplicate reservation", async () => {
+  const { prepareSpreadsheetImportMutationRows } =
+    await import("../src/routes/admin/spreadsheet/writeValidation.ts");
+  const columns = [
+    { name: "id", type: "TEXT", notNull: true, pk: 1 },
+    { name: "title", type: "TEXT", notNull: false, pk: 0 },
+    { name: "count", type: "INTEGER", notNull: false, pk: 0 },
+    { name: "visibility_status", type: "TEXT", notNull: false, pk: 0 },
+    { name: "2", type: "TEXT", notNull: false, pk: 0 },
+  ];
+  const ctx = { def: resolveSpreadsheetTableDef("events", true), columns,
+    columnNames: columns.map(c => c.name), primaryKeys: ["id"] };
+  for (const [rows, expected] of [
+    [[{ id: "a", count: "invalid" }, { id: "a", count: "1" }, { id: "b", count: "2" }],
+      [{ index: 0, message: "invalid_integer" }, { index: 1, message: "duplicate_primary_key" }]],
+    [[{ id: "a", unknown: "x" }, { id: "a", title: "valid" }],
+      [{ index: 0, message: "unknown_column" }]],
+    [[{ id: "a", visibility_status: "private", unknown: "x" }, { id: "a", title: "valid" }],
+      [{ index: 0, message: "column_not_editable" }]],
+    [[{ id: "a", unknown: "x", visibility_status: "private" }, { id: "a", title: "valid" }],
+      [{ index: 0, message: "unknown_column" }]],
+    [[{}, { id: " " }, { id: null }, { id: "b", title: null }],
+      [{ index: 0, message: "missing_primary_key" }, { index: 1, message: "missing_primary_key" },
+       { index: 2, message: "missing_primary_key" }]],
+    [[{ id: "a", title: "x", "2": "two" }, { id: "b", count: "3" }], []],
+  ]) {
+    const before = structuredClone(rows);
+    const result = prepareSpreadsheetImportMutationRows(ctx, rows);
+    assert.deepEqual(result.errors, expected);
+    assert.equal(result.preparedRows.length, rows.length - expected.length);
+    assert.deepEqual(rows, before);
+    const accepted = rows.filter((_, index) => !expected.some(error => error.index === index));
+    for (const [index, entry] of result.preparedRows.entries()) {
+      const original = accepted[index];
+      assert.deepEqual(Object.keys(entry.row), Object.keys(original));
+      assert.deepEqual(entry.row, original);
+      assert.ok(Object.isFrozen(entry.row));
+      assert.ok(Object.isFrozen(entry.pk));
+      assert.ok(Object.isFrozen(entry));
+    }
+  }
+  let reads = 0;
+  const captured = prepareSpreadsheetImportMutationRows(ctx, [
+    { id: "g", get title() { reads++; return "captured"; } },
+    { id: "bad", get title() { throw new Error("fixture_cell_read_failed"); } },
+    { id: "next", title: "retained" },
+  ]);
+  assert.equal(reads, 1);
+  assert.deepEqual(captured.errors, [{ index: 1, message: "fixture_cell_read_failed" }]);
+  assert.deepEqual(captured.preparedRows.map(entry => entry.row.title), ["captured", "retained"]);
+});
+
 test("MIG-0638 U02: absent prototype-named UPSERT fields are skipped, not inherited", async () => {
   const {
     prepareSpreadsheetImportMutationRows, planSpreadsheetImportMutations,
