@@ -17,7 +17,7 @@ R2とWorkers KVの数値は2026-12-03にCloudflare公式ドキュメントで再
 | Workers Static Assets | 静的アセットリクエストは無料・無制限扱い。`run_worker_first`を全体へ適用せず、公開アセットをWorker invocationなしで配信する。 | `_next/static`などビルド時に固定できるファイルを `.open-next/assets` から配信する。 |
 | D1 | Free は rows read 5,000,000/day、rows written 100,000/day、storage 5GB total。 | フルスキャン禁止、インデックス必須、一覧は事前生成 JSON を優先する。 |
 | Durable Objects | Free でも SQLite backend の Durable Objects を利用できる。Requests 100,000/day、Duration 13,000 GB-s/day、SQLite rows read 5,000,000/day、rows written 100,000/day が目安。 | 閲覧数の短期集約先に使う。ただし1再生ごとに Worker/DO request は消費するため、バースト時はサンプリングまたは停止する。 |
-| R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free（Free枠はStandard storageのみ）。Account bucket allowanceは100,000件、超過分はbucket-month課金。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。月次使用量はread-only GraphQLレポートで観測する。Storage datetimeサンプルは同時刻のbucket値を合算し、UTC日ごとのaccount-wide最大値を採用する。日内でbucket coverageが不一致ならNOT_VERIFIEDでfail closedし、30日basisのlower boundとして扱う。adaptive analytics / storage class / bucket count帰属の限界があるためownerのDashboard/billing照合までNOT_VERIFIED。 |
+| R2 Standard | Free は storage 10GB-month、Class A 1,000,000/month、Class B 10,000,000/month、egress free（Free枠はStandard storageのみ）。Account bucket allowanceは100,000件、超過分はbucket-month課金。 | 動画本体は保存せず YouTube 埋め込み。R2 はアイコン画像、静的JSON、軽量エクスポートに限定する。月次使用量はread-only GraphQLレポートで観測する。Storage datetime groupのbucket別payload/metadata最大値を合算し、UTC日ごとの複合推計最大値を30日basisで集計する。日内でbucket coverageが不一致ならNOT_VERIFIEDでfail closedする。独立最大値の合算は同時刻の実測account peakや下限ではない。`compositeEstimatedGbMonth` と単一報告成分の日次最大値合計を分け、`warningBasis` で超過警告の根拠を示し、`accountPeakStatus` をNOT_VERIFIEDに保つ。adaptive analytics / storage class / bucket count帰属の限界があるためownerのDashboard/billing照合までNOT_VERIFIED。 |
 | Workers KV | Free は reads 100,000/day、writes/deletes/list 1,000/day、same-key writes 1/sec、1,000 operations/Worker invocation、1,000 namespaces/account、storage 1GB/account・1GB/namespace（2026-12-03再確認）。Free/Paid共通のAPI上限: keys/namespace unlimited、key 512B、JSON metadata 1,024B、value 25MiB、`cacheTtl` 30秒以上（最大 `Number.MAX_SAFE_INTEGER` 秒）、`expirationTtl` 60秒以上。 | 高頻度更新には使わず、Worker cursor・機能フラグ・軽量キャッシュに限定する。使用量はread-only analytics reportとDashboard/billing照合で確認する。 |
 | Queues | Free は 10,000 operations/day、メッセージ保持24時間。通常1メッセージの配送に write/read/delete の3操作がかかる。 | YouTube 同期や通知のキューに使う場合は1日約3,000件程度を安全圏にし、重い一括投入は避ける。 |
 
@@ -127,6 +127,8 @@ Durable Object が危険水位に入った場合は即停止ではなく、閲�
 ### 6-2. 使用量確認（D1スナップショットなし）
 
 Cloudflare 使用量の正本は Cloudflare Dashboard / billing とする。アプリ内collector、自動しきい値判定、DB/KVへの使用量履歴保存は引き続き行わず、`cost_usage_snapshots` テーブルも作らない。運用者は `node scripts/report-free-tier-r2-usage.mjs` と `node scripts/report-free-tier-kv-usage.mjs` でread-only GraphQL analyticsを取得できるが、どちらもadaptive estimateでbilling-authoritativeではない。レポートは常に `NOT_VERIFIED` とし、ownerが同じbilling period / UTC日をDashboard / billingと照合して記録するまで受入PASSにしない。R2のstorage-class帰属・空bucket・samplingとKVの空namespace・same-key write rate・invocation単位の上限は別途未検証として残す。`operation_mode` は変更しない。
+
+KV storage のnamespace別日次最大値の合算は同時刻のaccount peakではない。単一namespace推定値の超過と合算のみの超過を別の `warningBasis` で記録し、`accountPeakStatus: NOT_VERIFIED` を保持する。合算値は報告されたnamespaceの診断用であり、欠損・samplingを含む全accountの上限や請求実績ではない。
 
 ### D1 使用量レポート（read-only）
 

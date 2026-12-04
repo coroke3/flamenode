@@ -1,5 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { analyticsRequestScope, fetchAnalyticsJson } from "./free-tier-analytics-response.mjs";
 
 export const R2_FREE_TIER_LIMITS = Object.freeze({
   standardStorageGbMonth: 10,
@@ -101,38 +102,6 @@ export function getCurrentUtcMonthWindow(now = new Date()) {
   };
 }
 
-function isValidMonthWindow(window) {
-  if (!window || typeof window !== "object" ||
-      typeof window.month !== "string" ||
-      !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(window.month) ||
-      typeof window.start !== "string" ||
-      typeof window.end !== "string" ||
-      typeof window.startDate !== "string" ||
-      typeof window.endDate !== "string" ||
-      !Number.isInteger(window.daysInMonth)) {
-    return false;
-  }
-
-  const monthStartMs = Date.parse(`${window.month}-01T00:00:00.000Z`);
-  if (!Number.isFinite(monthStartMs)) return false;
-  const monthStart = new Date(monthStartMs);
-  if (monthStart.toISOString().slice(0, 7) !== window.month) return false;
-
-  const nextMonthStart = new Date(monthStartMs);
-  nextMonthStart.setUTCMonth(nextMonthStart.getUTCMonth() + 1);
-  const nextMonthStartMs = nextMonthStart.getTime();
-  const daysInMonth = Math.round((nextMonthStartMs - monthStartMs) / DAY_MS);
-  const end = new Date(window.end);
-  if (!Number.isFinite(end.getTime()) || end.toISOString() !== window.end) return false;
-
-  return window.start === monthStart.toISOString() &&
-    window.startDate === `${window.month}-01` &&
-    window.daysInMonth === daysInMonth &&
-    end.getTime() >= monthStartMs &&
-    end.getTime() < nextMonthStartMs &&
-    window.endDate === end.toISOString().slice(0, 10);
-}
-
 function parseUtcInstant(value) {
   if (typeof value !== "string" ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
@@ -142,11 +111,26 @@ function parseUtcInstant(value) {
   const calendarDate = new Date(datePart + "T00:00:00.000Z");
   if (!Number.isFinite(calendarDate.getTime()) ||
       calendarDate.toISOString().slice(0, 10) !== datePart) return null;
+  // Date.parse truncates sub-millisecond precision. Never merge distinct
+  // provider samples into one account total, or admit a sample beyond the
+  // query boundary by rounding it down. Exact trailing zeros are harmless.
+  const fraction = /\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1];
+  if (fraction && /[1-9]/.test(fraction.slice(3))) return null;
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) return null;
   const parsed = new Date(timestamp);
   if (!Number.isFinite(parsed.getTime())) return null;
   return { timestamp, day: parsed.toISOString().slice(0, 10) };
+}
+
+// Reconstruct the exact CLI UTC month-to-date window rather than retaining
+// mutable caller metadata or accepting a mismatched month and query period.
+function validatedMonthWindow(window) {
+  if (!window || typeof window !== "object" || Array.isArray(window)) return null;
+  const end = parseUtcInstant(window.end);
+  if (!end) return null;
+  const expected = getCurrentUtcMonthWindow(new Date(end.timestamp));
+  return Object.keys(expected).every(key => window[key] === expected[key]) ? expected : null;
 }
 
 function summarizeOperations(rows) {
@@ -155,6 +139,7 @@ function summarizeOperations(rows) {
 
   const totals = { classA: 0, classB: 0, free: 0, authFailuresNotBillable: 0, forbiddenStatusConservativelyCounted: 0 };
   const byAction = {};
+  const byActionStatus = [];
   const seenGroups = new Set();
   for (const row of rows) {
     const action = row?.dimensions?.actionType;
@@ -179,6 +164,13 @@ function summarizeOperations(rows) {
       return { error: "duplicate_operation_group", details: { actionType: action, responseStatusCode: status } };
     }
     seenGroups.add(groupKey);
+    // Preserve each validated GraphQL group for billing reconciliation.
+    // The aggregate alone cannot identify which action supplied a 401.
+    byActionStatus.push({
+      actionType: action, responseStatusCode: status, observedEstimate: requests,
+      operationClass: category,
+      countedAs: status === 401 ? "authFailuresNotBillable" : category,
+    });
     byAction[action] = (byAction[action] ?? 0) + requests;
     if (!Number.isSafeInteger(byAction[action])) return { error: "operation_count_overflow" };
     if (status === 401) {
@@ -193,20 +185,26 @@ function summarizeOperations(rows) {
       return { error: "operation_count_overflow" };
     }
   }
-  return { totals, byAction };
+  // Stable ordering for saved reports even when GraphQL row order changes.
+  byActionStatus.sort((a, b) => a.actionType < b.actionType ? -1
+    : a.actionType > b.actionType ? 1 : a.responseStatusCode - b.responseStatusCode);
+  return { totals, byAction, byActionStatus };
 }
 
 function summarizeStorage(rows, window) {
   if (!Array.isArray(rows) || rows.length === 0) return { error: "missing_storage_dataset" };
   if (rows.length >= MAX_R2_ANALYTICS_ROWS) return { error: "analytics_row_limit_reached", details: { dataset: "storage", rowLimit: MAX_R2_ANALYTICS_ROWS } };
 
-  if (!isValidMonthWindow(window)) return { error: "invalid_month_window" };
   const startMs = Date.parse(window.start);
   const endMs = Date.parse(window.end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+    return { error: "invalid_month_window" };
+  }
 
-  // R2 billing uses the account's daily peak. Sum buckets only at the same
-  // observed datetime, then take the maximum account total for that UTC day.
-  // Different bucket sample coverage is incomplete evidence, never zero.
+  // The queried fields are separate maxima per bucket/datetime group.
+  // Their sum is a screening estimate, not a measured simultaneous peak
+  // or a mathematical lower bound on actual storage. Preserve same-group
+  // aggregation and reject inconsistent bucket coverage as before.
   const byDayAndTimestamp = new Map();
   const seenSamples = new Set();
   const buckets = new Set();
@@ -237,9 +235,10 @@ function summarizeStorage(rows, window) {
 
     const sample = byDayAndTimestamp.get(timestampKey) ?? {
       day: instant.day, timestamp: instant.timestamp, buckets: new Set(),
-      bytes: 0, objects: 0, uploads: 0, sampleCount: 0,
+      bytes: 0, largestComponentBytes: 0, objects: 0, uploads: 0, sampleCount: 0,
     };
     sample.bytes += bytes;
+    sample.largestComponentBytes = Math.max(sample.largestComponentBytes, payload, metadata);
     sample.objects += objects;
     sample.uploads += uploads;
     sample.sampleCount += 1;
@@ -271,16 +270,77 @@ function summarizeStorage(rows, window) {
     dailyRows.push({
       date,
       bytes: samples.reduce((max, sample) => Math.max(max, sample.bytes), 0),
+      largestReportedComponentBytes: samples.reduce((max, sample) => Math.max(max, sample.largestComponentBytes), 0),
       objects: samples.reduce((max, sample) => Math.max(max, sample.objects), 0),
       uploads: samples.reduce((max, sample) => Math.max(max, sample.uploads), 0),
       bucketCount: expectedBuckets.size,
+      // The set is already consistent within this day. Preserve identities
+      // and observation bounds for reconciliation, not inferred coverage.
+      observedBucketNames: [...expectedBuckets].sort(),
+      observedTimestampGroups: samples.length,
+      firstObservedAt: new Date(samples.reduce((min, sample) => Math.min(min, sample.timestamp), Infinity)).toISOString(),
+      lastObservedAt: new Date(samples.reduce((max, sample) => Math.max(max, sample.timestamp), -Infinity)).toISOString(),
       sampleCount: samples.reduce((sum, sample) => sum + sample.sampleCount, 0),
     });
   }
 
+  // The end date is the current, potentially partial UTC date, not a
+  // completed day. Report absent days without zero-filling them. A changed
+  // observed bucket set across days may be real lifecycle activity or
+  // missing data; neither can be inferred from this dataset alone.
+  const observedDates = new Set(dailyRows.map(row => row.date));
+  const expectedCompletedUtcDates = [];
+  const endDateStart = Date.parse(window.endDate + "T00:00:00.000Z");
+  for (let dayStart = startMs; dayStart < endDateStart; dayStart += DAY_MS) {
+    expectedCompletedUtcDates.push(new Date(dayStart).toISOString().slice(0, 10));
+  }
+  const missingCompletedUtcDates = expectedCompletedUtcDates.filter(date => !observedDates.has(date));
+  const bucketSetChanges = [];
+  for (let index = 1; index < dailyRows.length; index += 1) {
+    const previous = dailyRows[index - 1];
+    const current = dailyRows[index];
+    const before = new Set(previous.observedBucketNames);
+    const after = new Set(current.observedBucketNames);
+    const newlyObserved = current.observedBucketNames.filter(name => !before.has(name));
+    const noLongerObserved = previous.observedBucketNames.filter(name => !after.has(name));
+    if (newlyObserved.length || noLongerObserved.length) {
+      bucketSetChanges.push({
+        previousObservedDate: previous.date,
+        observedDate: current.date,
+        newlyObserved,
+        noLongerObserved,
+      });
+    }
+  }
+  const coverage = {
+    status: "NOT_VERIFIED",
+    expectedCompletedUtcDates,
+    missingCompletedUtcDates,
+    endDate: window.endDate,
+    endDateObserved: observedDates.has(window.endDate),
+    bucketSetChanges,
+    reason: "A reported date or bucket is not proof of complete observations. The end date is potentially partial. Bucket set changes between observed dates do not establish creation, deletion or missing data; reconcile against the same account and period.",
+  };
+
   const byteDays = dailyRows.reduce((sum, row) => sum + row.bytes, 0);
   if (!Number.isSafeInteger(byteDays)) return { error: "storage_count_overflow" };
-  const lowerBoundGbMonth = Number((byteDays / R2_FREE_TIER_LIMITS.storageBillingPeriodDays / 1_000_000_000).toFixed(6));
+  // Compare exact observed byte-days, not a rounded display value. The
+  // dataset mixes storage classes, so even an excess is only a warning.
+  const bytesPerGbMonth = R2_FREE_TIER_LIMITS.storageBillingPeriodDays * 1_000_000_000;
+  const limitByteDays = R2_FREE_TIER_LIMITS.standardStorageGbMonth * bytesPerGbMonth;
+  // Keep the exact composite arithmetic and compare before display rounding.
+  // Neither the composite nor an individual adaptive component is billing proof.
+  const largestComponentByteDays = dailyRows.reduce((sum, row) => sum + row.largestReportedComponentBytes, 0);
+  if (!Number.isSafeInteger(largestComponentByteDays)) return { error: "storage_count_overflow" };
+  const compositeEstimatedGbMonth = Number(BigInt(byteDays) * 1_000_000n / BigInt(bytesPerGbMonth)) / 1_000_000;
+  const warningBasis = largestComponentByteDays > limitByteDays
+    ? "LARGEST_REPORTED_COMPONENT_DAILY_ESTIMATES_EXCEED_LIMIT"
+    : byteDays > limitByteDays
+      ? "COMPOSITE_DAILY_ESTIMATES_ONLY_EXCEED_LIMIT"
+      : "COMPOSITE_DAILY_ESTIMATES_AT_OR_BELOW_LIMIT";
+  const observedStatus = byteDays > limitByteDays
+    ? "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION"
+    : "NOT_VERIFIED_STORAGE_CLASS_ATTRIBUTION";
   return {
     observedBuckets: buckets.size,
     bucketAllowance: {
@@ -290,28 +350,63 @@ function summarizeStorage(rows, window) {
       reason: "The 10,000-row analytics cap is below the 100,000 included-bucket allowance, and empty buckets may be omitted.",
     },
     observedDays: dailyRows.length,
+    coverage,
     maxObservedDailyBytes: dailyRows.reduce((max, row) => Math.max(max, row.bytes), 0),
-    lowerBoundGbMonth,
+    // Retain the exact pre-existing count field for reconciliation, but do
+    // not label the sum of independent maxima as a lower bound.
+    compositeEstimatedGbMonth,
+    observedByteDays: byteDays,
+    largestReportedComponentByteDays: largestComponentByteDays,
+    comparisonBasis: "COMPOSITE_OF_REPORTED_GROUP_MAXIMA_NOT_SIMULTANEOUS_PEAK",
+    warningBasis,
+    accountPeakStatus: "NOT_VERIFIED",
+    documentedStandardStorageLimitByteDays: limitByteDays,
+    observedStatus,
     documentedStandardStorageLimitGbMonth: R2_FREE_TIER_LIMITS.standardStorageGbMonth,
     billingPeriodDays: R2_FREE_TIER_LIMITS.storageBillingPeriodDays,
     comparisonStatus: "NOT_VERIFIED",
     daily: dailyRows,
-    reason: "For each UTC day, the report sums bucket values only when they share the same datetime, then takes the maximum observed account-wide total. It fails closed when bucket coverage differs between timestamps. Missing buckets/days are not zero-filled; analytics sampling may omit the true daily peak, so the GB-month estimate is a lower bound, not a billing measurement. Storage-class attribution is not verified by the documented dataset, and incomplete multipart upload bytes are not exposed.",
+    reason: "For each UTC day, the report sums reported payload and metadata maxima for buckets sharing the same datetime group, then takes the largest composite. Separate field maxima and bucket maxima need not be simultaneous. The composite is a screening estimate, not a lower bound, observed simultaneous account peak or billing measurement. The largest individual reported component is retained separately for warning interpretation; it is still an adaptive estimate. Different bucket coverage fails closed, and missing buckets/days are not zero-filled. Storage-class attribution is not verified by the documented dataset, and incomplete multipart upload bytes are not exposed.",
   };
 }
 
 export function buildR2UsageReport({ window, operationsRows, storageRows }) {
-  if (!isValidMonthWindow(window)) {
-    return baseReport(window?.month ?? null, "invalid_month_window");
-  }
+  window = validatedMonthWindow(window);
+  if (!window) return baseReport(null, "invalid_month_window");
   const operations = summarizeOperations(operationsRows);
-  if (operations.error) return baseReport(window.month, operations.error, operations.details ?? {});
   const storage = summarizeStorage(storageRows, window);
-  if (storage.error) return baseReport(window.month, storage.error, storage.details ?? {});
+  const potentialWarning = "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION";
+  const operationsOverLimit = !operations.error &&
+    (operations.totals.classA > R2_FREE_TIER_LIMITS.classAOperationsPerMonth ||
+     operations.totals.classB > R2_FREE_TIER_LIMITS.classBOperationsPerMonth);
+  const storageOverLimit = !storage.error && storage.observedStatus === potentialWarning;
+  if (operations.error || storage.error) {
+    // Preserve the existing fail-closed error precedence and analytics:null.
+    // A failed dataset must not hide a positive warning from the other,
+    // independently validated dataset. Do not report partial below-limit
+    // observations as reassuring evidence or salvage any invalid dataset.
+    const failed = operations.error ? operations : storage;
+    const report = baseReport(window.month, failed.error, failed.details ?? {});
+    if (operationsOverLimit) {
+      report.partialWarning = {
+        dataset: "operations", status: "NOT_VERIFIED", observedStatus: potentialWarning,
+        classA: { observedEstimate: operations.totals.classA, monthlyLimit: R2_FREE_TIER_LIMITS.classAOperationsPerMonth },
+        classB: { observedEstimate: operations.totals.classB, monthlyLimit: R2_FREE_TIER_LIMITS.classBOperationsPerMonth },
+      };
+    } else if (storageOverLimit) {
+      report.partialWarning = {
+        dataset: "storage", status: "NOT_VERIFIED", observedStatus: potentialWarning,
+        observedByteDays: storage.observedByteDays,
+        largestReportedComponentByteDays: storage.largestReportedComponentByteDays,
+        documentedStandardStorageLimitByteDays: storage.documentedStandardStorageLimitByteDays,
+        warningBasis: storage.warningBasis,
+      };
+    }
+    return report;
+  }
 
-  const observedStatus = operations.totals.classA > R2_FREE_TIER_LIMITS.classAOperationsPerMonth ||
-    operations.totals.classB > R2_FREE_TIER_LIMITS.classBOperationsPerMonth
-    ? "POTENTIAL_OVER_LIMIT_REQUIRES_STORAGE_CLASS_RECONCILIATION"
+  const observedStatus = operationsOverLimit || storageOverLimit
+    ? potentialWarning
     : "NOT_VERIFIED_STORAGE_CLASS_ATTRIBUTION";
   return {
     service: "report-free-tier-r2-usage",
@@ -324,6 +419,7 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
       source: "Cloudflare GraphQL Analytics API",
       datasets: ["r2OperationsAdaptiveGroups", "r2StorageAdaptiveGroups"],
       interpretation: "ACCOUNT_WIDE_MONTH_TO_DATE_OBSERVATIONS_NOT_BILLING_AUTHORITATIVE",
+      window,
       operations: {
         classA: { observedEstimate: operations.totals.classA,monthlyLimit: R2_FREE_TIER_LIMITS.classAOperationsPerMonth },
         classB: { observedEstimate: operations.totals.classB,monthlyLimit: R2_FREE_TIER_LIMITS.classBOperationsPerMonth },
@@ -331,6 +427,7 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
         authFailuresNotBillable: operations.totals.authFailuresNotBillable,
         forbiddenStatusConservativelyCounted: operations.totals.forbiddenStatusConservativelyCounted,
         byAction: operations.byAction,
+        byActionStatus: operations.byActionStatus,
       },
       storage,
       unverified: {
@@ -345,9 +442,8 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
 }
 
 export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl = globalThis.fetch, timeoutMs = R2_ANALYTICS_TIMEOUT_MS }) {
-  if (!isValidMonthWindow(window)) {
-    return baseReport(window?.month ?? null, "invalid_month_window");
-  }
+  window = validatedMonthWindow(window);
+  if (!window) return baseReport(null, "invalid_month_window");
   if (typeof accountId !== "string" || accountId.trim() === "" ||
       typeof apiToken !== "string" || apiToken.trim() === "") {
     return baseReport(window?.month ?? null, "missing_account_id_or_api_token");
@@ -357,52 +453,39 @@ export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl 
     return baseReport(window?.month ?? null, "invalid_timeout");
   }
 
-  let response;
-  try {
-    response = await fetchImpl(GRAPHQL_ENDPOINT, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        Authorization: "Bearer " + apiToken.trim(),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        query: R2_ANALYTICS_QUERY,
-        variables: { accountTag: accountId.trim(), start: window.start, end: window.end },
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch {
-    return baseReport(window?.month ?? null, "analytics_request_failed");
-  }
-  if (!response || response.ok !== true) {
-    return baseReport(window?.month ?? null, "analytics_http_error", {
-      httpStatus: Number.isInteger(response?.status) ? response.status : null,
-    });
-  }
-
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    return baseReport(window?.month ?? null, "analytics_response_not_json");
-  }
+  const variables = { accountTag: accountId.trim(), start: window.start, end: window.end };
+  const requestScope = analyticsRequestScope(R2_ANALYTICS_QUERY, variables);
+  const withScope = report => ({ ...report, requestScope });
+  const decoded = await fetchAnalyticsJson(GRAPHQL_ENDPOINT, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      Authorization: "Bearer " + apiToken.trim(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query: R2_ANALYTICS_QUERY,
+      variables,
+    }),
+  }, fetchImpl, timeoutMs);
+  if (decoded.error) return withScope(baseReport(window?.month ?? null, decoded.error, decoded.details));
+  const { payload } = decoded;
   if (!payload || typeof payload !== "object" ||
       (payload.errors !== undefined && payload.errors !== null && !Array.isArray(payload.errors))) {
-    return baseReport(window?.month ?? null, "malformed_analytics_response");
+    return withScope(baseReport(window?.month ?? null, "malformed_analytics_response"));
   }
   if (Array.isArray(payload.errors) && payload.errors.length > 0) {
-    return baseReport(window?.month ?? null, "analytics_graphql_error", { errorCount: payload.errors.length });
+    return withScope(baseReport(window?.month ?? null, "analytics_graphql_error", { errorCount: payload.errors.length }));
   }
   const accounts = payload.data?.viewer?.accounts;
   if (!Array.isArray(accounts) || accounts.length !== 1) {
-    return baseReport(window?.month ?? null, "account_analytics_data_missing_or_ambiguous");
+    return withScope(baseReport(window?.month ?? null, "account_analytics_data_missing_or_ambiguous"));
   }
-  return buildR2UsageReport({
+  return withScope(buildR2UsageReport({
     window,
     operationsRows: accounts[0]?.r2OperationsAdaptiveGroups,
     storageRows: accounts[0]?.r2StorageAdaptiveGroups,
-  });
+  }));
 }
 
 export async function runCli({ env = process.env, argv = process.argv.slice(2), now = new Date(), fetchImpl = globalThis.fetch } = {}) {
