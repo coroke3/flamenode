@@ -90,7 +90,7 @@ if (runUnderRootTsx(import.meta.url)) {
     "x_identity_requests", "videos", "video_events", "video_members", "video_chapters",
     "slots", "slot_reservation_groups", "video_moderation_cases",
     "video_interactions", "events", "event_staff", "audit_logs",
-    "static_rebuild_queue", "notifications",
+    "static_rebuild_queue", "notifications", "public_visibility_fences",
   ]);
   function readTableHints(sqlText) {
     const hints = new Set();
@@ -223,7 +223,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("MIG-0644: standalone read hints retain the video-event resource classification", () => {
+  test("MIG-0644: standalone read hints retain video-event and visibility-fence resource classification", () => {
     assert.deepEqual(readTableHints("SELECT video_id FROM video_events"), ["video_events"]);
     assert.deepEqual(readTableHints('SELECT "video_id" FROM "video_events"'), ["video_events"]);
     assert.deepEqual(readTableHints("SELECT COUNT(*) FROM VIDEO_EVENTS"), ["video_events"]);
@@ -231,6 +231,12 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.deepEqual(readTableHints('SELECT 1 FROM "video_events" JOIN "events" ON 1 = 1 JOIN video_events AS v ON 1 = 1'), ["events", "video_events"]);
     assert.deepEqual(readTableHints("SELECT 1 FROM other_table"), ["other"]);
     assert.deepEqual(readTableHints("SELECT 1 FROM x_identity_requests"), ["x_identity_requests"]);
+    // The execute/revert visibility-transition planner reads its existing
+    // fence independently of the snapshot and audit-preparation reads.
+    assert.deepEqual(readTableHints('SELECT 1 FROM "public_visibility_fences"'), ["public_visibility_fences"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM PUBLIC_VISIBILITY_FENCES"), ["public_visibility_fences"]);
+    assert.deepEqual(readTableHints('SELECT 1 FROM "public_visibility_fences" JOIN "x_users" ON 1 = 1'), ["public_visibility_fences", "x_users"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM public_visibility_fences_archive"), ["other"]);
   });
 
   function createMemoryBucket() {
