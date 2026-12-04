@@ -6504,6 +6504,56 @@ test("MIG-0639: JSON receipt capacity rejects oversized campaigns before acquiri
   assert.throws(() => createBenchmarkJsonReport({}, [{ id: "A", agg: { kinds: {} }, samples: new Array(100_001) }]), /capacity exceeded/);
 });
 
+test("MIG-0639: capacity multipliers agree with executed warm and cold campaign loops", async () => {
+  const make = () => ({ method: "GET", path: "/fixture", expect: [200] });
+  const scenario = {
+    id: "COUNT-FIXTURE",
+    kinds: Object.fromEntries(WARM_KINDS.map(kind => [kind, make])),
+    warmModes: { "scheduled-warm": { path: "/fixture-named", expectCache: "HIT" } },
+  };
+  for (const [mode, skipCold] of [["wrangler", false], ["wrangler", true], ["inproc", false]]) {
+    const opts = { mode, skipCold, samples: 2, warmup: 1, coldSamples: 1 };
+    const calls = { warm: 0, cold: 0 };
+    const receipt = spec => ({
+      status: 200, cpuMs: 1, bytes: 1, d1: 0, d1RowsReturned: 0, d1PerQueryRows: [],
+      cacheState: spec.expectCache ?? null, replayStatusMismatch: false, replayRowsMismatch: false,
+    });
+    const target = {
+      supportsCacheApi: mode === "wrangler",
+      async exec() {}, async clearCache() {}, async record() { return {}; },
+      async run(spec) { calls.warm++; return receipt(spec); },
+      async runFirstRequest(spec) {
+        calls.cold++;
+        return { ...receipt(spec), isFirstIsolateRequest: true, requestOrdinal: 1 };
+      },
+    };
+    const samples = [], warmups = [];
+    await runScenario(target, scenario, opts, { tagSeq: 0 }, samples, warmups);
+    const cold = mode === "wrangler" && !skipCold
+      ? (await runCold(target, [scenario], opts)).get(scenario.id) : [];
+    const warmMultiplier = calls.warm / (opts.samples + opts.warmup);
+    const reportMultiplier = samples.length / opts.samples;
+    assert.equal(warmMultiplier, mode === "wrangler" ? 5 : 3);
+    assert.equal(reportMultiplier, mode === "wrangler" ? 4 : 3);
+    assert.equal(warmups.length, reportMultiplier * opts.warmup);
+    assert.equal(calls.cold, mode === "wrangler" && !skipCold ? 1 : 0);
+    assert.equal(cold.length, calls.cold);
+    assert.ok([...samples, ...warmups, ...cold].every(row => row.unexpected === false));
+    // Derive the large-count boundary from actual executed loop counts,
+    // without executing a large campaign or creating a Worker.
+    const reportLimit = Math.floor(100_000 / reportMultiplier);
+    const reportBoundary = { ...opts, samples: reportLimit, coldSamples: 0 };
+    assert.doesNotThrow(() => assertBenchmarkReportCapacity([scenario], reportBoundary));
+    assert.throws(() => assertBenchmarkReportCapacity([scenario],
+      { ...reportBoundary, samples: reportLimit + 1 }), /capacity exceeded/);
+    const campaignLimit = Math.floor(100_000 / warmMultiplier) - opts.warmup;
+    const campaignBoundary = { ...opts, samples: campaignLimit, coldSamples: 0 };
+    assert.doesNotThrow(() => assertBenchmarkCampaignCapacity([scenario], campaignBoundary));
+    assert.throws(() => assertBenchmarkCampaignCapacity([scenario],
+      { ...campaignBoundary, samples: campaignLimit + 1 }), /capacity exceeded/);
+  }
+});
+
 test("MIG-0639 / MIG-0626 U06: zero-match controls retain explicit bounded D1 receipts", () => {
   const headers = new Headers({ "content-type": "application/json", "cache-control": "private, no-store" });
   const like = buildAdminLikeCountDriftScenario();
