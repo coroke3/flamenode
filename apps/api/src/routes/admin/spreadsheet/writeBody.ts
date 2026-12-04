@@ -51,6 +51,7 @@ export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
   let byteLength = 0;
   let text = "";
   let reachedEof = false;
+  let bodyRejected = false;
 
   try {
     while (true) {
@@ -69,6 +70,7 @@ export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
     if (!text.trim()) throw invalidJson();
     return JSON.parse(text) as T;
   } catch (error) {
+    bodyRejected = true;
     // An incomplete body must be disposed of, but a stalled cancellation
     // must not delay the original rejection or reader lock release.
     // Completed bodies (including malformed JSON) need no cancellation.
@@ -80,6 +82,8 @@ export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
     }
     throw invalidJson();
   } finally {
-    reader.releaseLock();
+    // Cleanup must not replace an established body rejection. A completed
+    // successful read whose cleanup fails is still rejected as invalid JSON.
+    try { reader.releaseLock(); } catch { if (!bodyRejected) throw invalidJson(); }
   }
 }

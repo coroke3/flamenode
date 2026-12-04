@@ -4238,6 +4238,79 @@ test("U02 delimited parser preserves CURRENT CR/LF/CRLF logical records and quot
   }
 });
 
+test("U02 CSV/TSV serialization retains CURRENT bytes and bounded logical-record round trips", async () => {
+  const target = await import("../src/routes/admin/spreadsheet/delimited.ts");
+  const current = await import("../../../src/lib/utils/delimited.ts");
+  // Avoid a leading BOM and single empty record in the independent round-trip
+  // oracle: CURRENT intentionally strips a leading BOM and omits empty rows.
+  const atoms = ["", " ", "NULL", "a", ",", "\t", '"', "\r", "\n", "\r\n",
+    "日本語", "😀", "é", "e\u0301", "\uFEFF", "\u2028", "\u2029",
+    "\uD800", "\uDC00", 'x"y', "a,b\tc", "a".repeat(17)];
+  let seed = 0x1badb002;
+  const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+  for (const delimiter of [",", "\t"]) {
+    for (let n = 0; n < 256; n++) {
+      const grid = Array.from({ length: 1 + ((next() >>> 16) % 7) }, (_, row) =>
+        Array.from({ length: 2 + ((next() >>> 16) % 5) }, (_, col) =>
+          (row === 0 && col === 0 ? "first-" : "") +
+          atoms[(next() >>> 16) % atoms.length] + atoms[(next() >>> 16) % atoms.length]));
+      const expected = grid.map(row => row.map(value =>
+        [...value].some(ch => ch === delimiter || ch === '"' || ch === "\r" || ch === "\n")
+          ? '"' + value.split('"').join('""') + '"' : value).join(delimiter)).join("\n");
+      const serialized = target.serializeDelimited(grid, delimiter);
+      assert.equal(serialized, expected);
+      assert.equal(serialized, current.serializeDelimited(grid, delimiter));
+      for (const maxRows of [undefined, 0, 1, 2, grid.length - 1, grid.length, grid.length + 1]) {
+        const wanted = maxRows === undefined ? grid : grid.slice(0, maxRows);
+        assert.deepEqual(target.parseDelimited(serialized, delimiter, { maxRows }), wanted);
+        assert.deepEqual(current.parseDelimited(serialized, delimiter, { maxRows }), wanted);
+      }
+    }
+    const grid = Array.from({length: 502}, (_, i) =>
+      ["r" + i, "日本語\r\n" + delimiter + '"😀"', ""]);
+    const serialized = target.serializeDelimited(grid, delimiter);
+    assert.equal(serialized, current.serializeDelimited(grid, delimiter));
+    for (const maxRows of [499, 500, 501, 502, 503]) {
+      assert.deepEqual(target.parseDelimited(serialized, delimiter, {maxRows}), grid.slice(0, maxRows));
+      assert.deepEqual(current.parseDelimited(serialized, delimiter, {maxRows}), grid.slice(0, maxRows));
+    }
+    // The following lossy historical cases are characterized, not redefined.
+    for (const grid of [[[""]], [["\uFEFF"]], [[], [""]], [["\uFEFFx", "y"]]]) {
+      const encoded = target.serializeDelimited(grid, delimiter);
+      assert.equal(encoded, current.serializeDelimited(grid, delimiter));
+      assert.deepEqual(target.parseDelimited(encoded, delimiter), current.parseDelimited(encoded, delimiter));
+    }
+  }
+});
+
+test("U02 logical row cap preserves CURRENT numeric normalization across quoted and blank records", async () => {
+  const target = await import("../src/routes/admin/spreadsheet/delimited.ts");
+  const current = await import("../../../src/lib/utils/delimited.ts");
+  const grid = Array.from({ length: 504 }, (_, i) => [
+    "r" + i, i % 2 ? "日😀\r\n\"quoted\"" : " x\n\ty, ", "",
+  ]);
+  // Explicit expected counts, independent of the parser's truncation logic.
+  const caps = [
+    [undefined, 504], [0, 0], [-0, 0], [-1, 0], [-0.5, 0],
+    [0.9, 0], [1.9, 1], [499.9, 499], [500.9, 500],
+    [501.1, 501], [503.9, 503], [504, 504], [505, 504],
+    [NaN, 504], [Infinity, 504], [-Infinity, 504],
+  ];
+  for (const delimiter of [",", "\t"]) {
+    const records = grid.map(row => current.serializeDelimited([row], delimiter));
+    for (const separator of ["\r", "\n", "\r\n"]) {
+      // Empty records do not consume the logical row limit. Quoted CR/LF
+      // remain field data and must not count as independent records.
+      const text = "\uFEFF" + separator + records.join(separator + separator) + separator;
+      for (const [maxRows, count] of caps) {
+        const expected = grid.slice(0, count);
+        assert.deepEqual(target.parseDelimited(text, delimiter, { maxRows }), expected);
+        assert.deepEqual(current.parseDelimited(text, delimiter, { maxRows }), expected);
+      }
+    }
+  }
+});
+
 test("U02 RH-008 import preserves CR-delimited rows and enforces the logical 500-row limit", async () => {
   const { prepareSpreadsheetImportRows } = await import("../src/routes/admin/spreadsheet/importPrepCore.ts");
   const { parseSpreadsheetPaste } = await import("../src/routes/admin/spreadsheet/paste.ts");

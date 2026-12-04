@@ -43,6 +43,10 @@ test("U01b body reader matches CURRENT outside the explicit cleanup and decimal-
       "  } catch (error) {\n    if (error instanceof Error",
       "  } catch (error) {\n    // An incomplete body must be disposed of, but a stalled cancellation\n    // must not delay the original rejection or reader lock release.\n    // Completed bodies (including malformed JSON) need no cancellation.\n    if (!reachedEof) {\n      try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }\n    }\n    if (error instanceof Error"
     ]
+,
+    ["  let reachedEof = false;", "  let reachedEof = false;\n  let bodyRejected = false;"],
+    ["  } catch (error) {\n    // An incomplete body", "  } catch (error) {\n    bodyRejected = true;\n    // An incomplete body"],
+    ["    reader.releaseLock();", "    // Cleanup must not replace an established body rejection. A completed\n    // successful read whose cleanup fails is still rejected as invalid JSON.\n    try { reader.releaseLock(); } catch { if (!bodyRejected) throw invalidJson(); }"]
   ];
   for (const [before, after] of edits) {
     assert.equal(expected.split(before).length, 2, "unique CURRENT source anchor");
@@ -267,6 +271,54 @@ test("U01b: streamed UTF-8 cap is inclusive even across a split code point", asy
         assert.equal(cancels, 1);
       }
       assert.equal(reads, chunks.length);
+      assert.equal(stream.locked, false);
+    }
+  }
+});
+
+test("U01b: reader release failure cannot replace an established body rejection", async () => {
+  const cap = SPREADSHEET_JSON_BODY_MAX_BYTES;
+  const tooLarge = new Uint8Array(cap + 1);
+  for (const [value, expected, incomplete] of [
+    [tooLarge, "payload_too_large", true],
+    [new Uint8Array([0xff]), "invalid_json", true],
+    [new TextEncoder().encode("{broken"), "invalid_json", false],
+    [new TextEncoder().encode(" {} "), "invalid_json", false],
+  ]) {
+    for (const cancelMode of ["throw","reject","resolve"]) {
+      let releases = 0, cancels = 0;
+      const stream = new ReadableStream({
+        start(controller) { controller.enqueue(value); if (!incomplete) controller.close(); },
+        cancel() { cancels++; },
+      }, { highWaterMark: 0 });
+      const getReader = stream.getReader.bind(stream);
+      const fake = {
+        headers: new Headers({ "content-type": "application/json" }),
+        body: { getReader() {
+          const reader = getReader();
+          return {
+            read: () => reader.read(),
+            cancel() {
+              if (cancelMode === "throw") {
+                // Release the underlying stream before the synthetic adapter exception.
+                void reader.cancel().catch(() => undefined);
+                throw new Error("synthetic cancel failure");
+              }
+              const result = reader.cancel();
+              if (cancelMode === "reject") return result.then(() => { throw new Error("synthetic cancel rejection"); });
+              return result;
+            },
+            releaseLock() {
+              releases++;
+              reader.releaseLock();
+              throw new Error("synthetic release failure");
+            },
+          };
+        } },
+      };
+      await assert.rejects(readSpreadsheetJsonBody(fake), { message: expected });
+      assert.equal(releases, 1);
+      assert.equal(cancels, incomplete ? 1 : 0);
       assert.equal(stream.locked, false);
     }
   }
