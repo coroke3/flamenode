@@ -209,6 +209,7 @@ export function EventSlotsView({ eventId, status, data, writeActions, rowWriteAc
 
 type ReadContext = {
   eventId: string; status: string; fetchFn?: OpsFetch; refresh: number;
+  rowWriteAuthority?: SlotRowWriteAuthority; canonicalRowPort?: SlotRowWriteActions;
 };
 type TaggedResult = { context: ReadContext; result: OpsResult<ManageSlotsList> };
 type MutationReceipt = { kind: "success" | "failure"; message: string; pendingPublicReflection?: boolean };
@@ -245,10 +246,19 @@ export function EventSlots({ eventId, fetchFn, writeActions, rowWriteAuthority }
   // Tag every read with its exact UI generation. A refetch of the same
   // event/filter must not briefly reveal a previously authorized snapshot.
   // Object identity also prevents A -> B -> A from reviving cached rows.
-  const contextRef = React.useRef<ReadContext>({ eventId, status, fetchFn, refresh });
+  // The explicit row authority is part of the READ scope, not just the
+  // mutation callback scope. A stable fetch function can outlive a grant.
+  // Retire old private rows and confirmations before any new grant can use
+  // them, including removal, ambiguity with the full bundle, and A-B-A.
+  // A stable host must retain its authority object until its scope changes.
+  const contextRef = React.useRef<ReadContext>({
+    eventId, status, fetchFn, refresh, rowWriteAuthority, canonicalRowPort,
+  });
   if (contextRef.current.eventId !== eventId || contextRef.current.status !== status ||
-      contextRef.current.fetchFn !== fetchFn || contextRef.current.refresh !== refresh) {
-    contextRef.current = { eventId, status, fetchFn, refresh };
+      contextRef.current.fetchFn !== fetchFn || contextRef.current.refresh !== refresh ||
+      contextRef.current.rowWriteAuthority !== rowWriteAuthority ||
+      contextRef.current.canonicalRowPort !== canonicalRowPort) {
+    contextRef.current = { eventId, status, fetchFn, refresh, rowWriteAuthority, canonicalRowPort };
   }
   React.useEffect(() => {
     const controller = new AbortController();
@@ -260,7 +270,7 @@ export function EventSlots({ eventId, fetchFn, writeActions, rowWriteAuthority }
       }
     });
     return () => controller.abort();
-  }, [eventId, status, fetchFn, refresh]);
+  }, [eventId, status, fetchFn, refresh, rowWriteAuthority, canonicalRowPort]);
 
   const readContext = contextRef.current;
   const validRequest = request?.context === readContext ? request.result : null;

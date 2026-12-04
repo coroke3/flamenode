@@ -1775,7 +1775,101 @@ test("MIG-0722 U03c candidate authority rotation retires confirmations and rejec
     assert.equal(button("作品のみ解放"),undefined);
     assert.equal(button("実行する"),undefined);
     assert.doesNotMatch(dom.window.document.body.textContent,/一括生成|空き枠を全削除/);
-    assert.deepEqual(calls.map(x=>x.slice(0,2)),[["A","GET"],["B","GET"]]);
+    assert.deepEqual(calls.map(x=>x.slice(0,2)),[["A","GET"],["B","GET"],["B","GET"]]);
+  });
+});
+
+test("MIG-0722 U03c same-transport authority rotation requires fresh private rows before any operation", async () => {
+  await withSlotDom(async (dom, root) => {
+    const initial = data();
+    const receipt = name => ({ ...initial, event: { ...initial.event, id: "ev1" },
+      slots: initial.slots.map(row => ({ ...row, event_id: "ev1",
+        ...(row.id === "s2" ? { display_name: name } : {}) })) });
+    const json = name => Response.json(receipt(name));
+    const reads = [];
+    const fetchFn = (path, init) => {
+      assert.equal(init.method, "GET", "retired confirmation must not dispatch a write");
+      assert.equal(path, "/api/manage/events/ev1/slots?status=all&offset=0");
+      return new Promise(resolve => reads.push({ resolve, signal: init.signal }));
+    };
+    const a = { eventId: "ev1", fetchFn, canManageSubmittedSlots: true };
+    const b = { eventId: "ev1", fetchFn, canManageSubmittedSlots: false };
+    const full = {
+      onAction: async () => assert.fail("ambiguous authority must not write"),
+      onGenerate: async () => assert.fail("ambiguous authority must not generate"),
+      onClearAvailable: async () => assert.fail("ambiguous authority must not clear"),
+    };
+    const body = () => dom.window.document.body.textContent;
+    const button = label => [...dom.window.document.querySelectorAll("button")]
+      .find(el => el.textContent.trim() === label);
+    const draw = (rowWriteAuthority, writeActions) => React.act(async () =>
+      root.render(React.createElement(MemoryRouter, null,
+        React.createElement(EventSlots, { eventId: "ev1", fetchFn, rowWriteAuthority, writeActions }))));
+    const wait = async predicate => {
+      for (let i = 0; i < 10 && !predicate(); i++) {
+        await React.act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+      }
+      assert.ok(predicate(), body());
+    };
+    const pending = async count => {
+      await wait(() => reads.length === count);
+      assert.match(body(), /枠を読み込み中/);
+      assert.doesNotMatch(body(), /PRIVATE-A|STALE-B|FRESH-A|READONLY|RESTORED/);
+      assert.equal(dom.window.document.querySelector("table,form"), null);
+      assert.equal(button("削除"), undefined);
+      assert.equal(button("実行する"), undefined);
+    };
+
+    await draw(a);
+    await pending(1);
+    await React.act(async () => reads[0].resolve(json("PRIVATE-A")));
+    await wait(() => body().includes("PRIVATE-A"));
+    assert.ok(button("作品のみ解放"));
+    await draw(a);
+    assert.equal(reads.length, 1, "same grant and transport do not add a read");
+    await React.act(async () => button("削除").click());
+    assert.ok(button("実行する"));
+
+    await draw(b);
+    await pending(2);
+    assert.equal(reads[0].signal.aborted, true);
+    // Return to the very same original grant before B's GET settles.
+    await draw(a);
+    await pending(3);
+    assert.equal(reads[1].signal.aborted, true);
+    await React.act(async () => reads[1].resolve(json("STALE-B")));
+    await pending(3);
+    await React.act(async () => reads[2].resolve(json("FRESH-A")));
+    await wait(() => body().includes("FRESH-A"));
+    assert.ok(button("削除"));
+    assert.ok(button("作品のみ解放"));
+    assert.equal(button("実行する"), undefined);
+
+    // Supplying both providers is ambiguous even when the grant and fetch
+    // identities stay the same. Retire the read and show a fresh read-only view.
+    await draw(a, full);
+    await pending(4);
+    await React.act(async () => reads[3].resolve(json("READONLY")));
+    await wait(() => body().includes("READONLY"));
+    assert.equal(button("削除"), undefined);
+    assert.doesNotMatch(body(), /一括生成|空き枠を全削除/);
+
+    await draw(a);
+    await pending(5);
+    await React.act(async () => reads[4].resolve(json("RESTORED")));
+    await wait(() => body().includes("RESTORED"));
+    assert.ok(button("削除"));
+
+    // Removal is also a new read scope. A denied response must not leave
+    // any of the old private table or confirmation accessible.
+    await draw(undefined);
+    await pending(6);
+    await React.act(async () => reads[5].resolve(new Response(null, { status: 404 })));
+    await wait(() => body().includes("権限がありません"));
+    assert.doesNotMatch(body(), /PRIVATE-A|FRESH-A|RESTORED|READONLY|STALE-B/);
+    assert.equal(dom.window.document.querySelector("table,form"), null);
+    assert.equal(button("削除"), undefined);
+    assert.equal(reads.length, 6);
   });
 });
 
