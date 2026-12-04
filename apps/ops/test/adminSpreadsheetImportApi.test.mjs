@@ -159,7 +159,8 @@ test("MIG-0737 RH-008 distinguish feature-disabled 404 from unknown-table, auth,
     [401, { error: "unauthorized" }, "anonymous"],
     [403, { error: "admin_required" }, "forbidden"],
     [501, { error: "unsupported" }, "unsupported"],
-    [409, { error: "preview_required" }, "unavailable"],
+    [409, { error: "preview_required" }, "previewRequired"],
+    [409, { error: "other_conflict" }, "unavailable"],
     [423, { error: "cost_guard" }, "unavailable"],
     [500, { error: "internal_error" }, "unavailable"],
   ];
@@ -380,5 +381,66 @@ test("MIG-0737 RH-008 only complete JSON 200 receipts grant or settle preview", 
         assert.equal(reads, admitted ? 1 : 0);
       }
     }
+  }
+});
+
+test("MIG-0737 RH-008 conflict receipt is exact, bounded and never authorizes an apply", async () => {
+  for (const invoke of [
+    (fn, signal) => previewSpreadsheetImport(fn, draft, signal),
+    (fn, signal) => applySpreadsheetImport(fn, draft, preview, spreadsheetImportFingerprint(draft), signal),
+  ]) {
+    for (const [metadata, expected] of [
+      [{}, "previewRequired"],
+      [{ redirected: true }, "unavailable"],
+      [{ type: "opaque" }, "unavailable"],
+      [{ ok: true }, "unavailable"],
+      [{ mime: "text/plain" }, "unavailable"],
+      [{ mime: null }, "unavailable"],
+      [{ range: "" }, "unavailable"],
+      [{ range: "bytes 0-1/2" }, "unavailable"],
+      [{ body: { error: "preview_required", ok: true } }, "unavailable"],
+      [{ body: { error: "other_conflict" } }, "unavailable"],
+      [{ body: ["preview_required"] }, "unavailable"],
+      [{ body: null }, "unavailable"],
+      [{ broken: true }, "unavailable"],
+    ]) {
+      let calls = 0, reads = 0;
+      const got = await invoke(async () => {
+        calls++;
+        return {
+          status: 409, ok: false, ...metadata,
+          headers: { get: name => name === "content-type"
+            ? ("mime" in metadata ? metadata.mime : "application/json; charset=utf-8")
+            : name === "content-range" ? metadata.range ?? null : null },
+          json: async () => {
+            reads++;
+            if (metadata.broken) throw Error("private");
+            return "body" in metadata ? metadata.body : { error: "preview_required" };
+          },
+        };
+      });
+      assert.deepEqual(got, { status: expected });
+      assert.equal(calls, 1);
+      if (metadata.redirected || metadata.type || metadata.ok || "mime" in metadata || "range" in metadata) {
+        assert.equal(reads, 0);
+      }
+    }
+    const controller = new AbortController();
+    let started;
+    const began = new Promise(resolve => { started = resolve; });
+    const pending = invoke(async () => ({
+      status: 409, ok: false,
+      headers: { get: name => name === "content-type" ? "application/json" : null },
+      json: () => { started(); return new Promise(() => {}); },
+    }), controller.signal);
+    await began;
+    controller.abort();
+    assert.deepEqual(await pending, { status: "unavailable" });
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    assert.deepEqual(await invoke(async () => ({
+      status: 409, ok: false,
+      headers: { get: name => name === "content-type" ? "application/json" : null },
+      json: () => new Promise(() => {}),
+    })), { status: "unavailable" });
   }
 });

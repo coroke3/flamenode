@@ -41,7 +41,7 @@ const applySchema = z.object({
 
 export type SpreadsheetImportPreview = z.infer<typeof previewSchema>;
 export type SpreadsheetImportApplyResult = z.infer<typeof applySchema>;
-export type SpreadsheetImportResponse<T> = OpsResult<T> | { status: "disabled" };
+export type SpreadsheetImportResponse<T> = OpsResult<T> | { status: "disabled" | "previewRequired" };
 
 function validDraft(draft: SpreadsheetImportDraft): boolean {
   // Both CURRENT and staged Hono trim table names before resolution.
@@ -58,6 +58,44 @@ function validDraft(draft: SpreadsheetImportDraft): boolean {
 /** Stable snapshot for preview invalidation. Token remains outside this string. */
 export function spreadsheetImportFingerprint(draft: SpreadsheetImportDraft): string {
   return JSON.stringify([draft.table, draft.text, draft.hasHeader, draft.delimiter, draft.mode]);
+}
+
+// CURRENT and Hono return this exact error envelope on preview-token rejection.
+// Other conflicts are still ambiguous; never turn them into permission to retry.
+// The optional diagnostic must not indefinitely hold the form busy.
+async function classifyImportConflict(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<SpreadsheetImportResponse<never>> {
+  if (signal?.aborted || response.ok !== false ||
+      response.headers?.get("content-range") != null ||
+      response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    return { status: "unavailable" };
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const stopped = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), 250);
+    if (signal) {
+      onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) resolve(null);
+    }
+  });
+  try {
+    const body: unknown = await Promise.race([
+      Promise.resolve().then(() => response.json()).catch(() => null),
+      stopped,
+    ]);
+    if (signal?.aborted) return { status: "unavailable" };
+    return body && typeof body === "object" && !Array.isArray(body) &&
+      Object.keys(body).length === 1 && Object.hasOwn(body, "error") &&
+      "error" in body && body.error === "preview_required"
+      ? { status: "previewRequired" } : { status: "unavailable" };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 async function submitImport<T>(
@@ -82,6 +120,7 @@ async function submitImport<T>(
     if (res.status === 403) return { status: "forbidden" };
     if (res.status === 404) return classifySpreadsheet404(res, signal);
     if (res.status === 501) return { status: "unsupported" };
+    if (res.status === 409) return await classifyImportConflict(res, signal);
     // RH-008 issues complete JSON receipts. A partial or unrelated media
     // type must not grant a preview credential or settle an atomic write.
     if (res.status !== 200 || res.ok !== true ||

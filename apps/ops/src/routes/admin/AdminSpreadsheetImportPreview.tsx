@@ -8,6 +8,7 @@ import {
   spreadsheetImportFingerprint,
   type SpreadsheetImportDraft,
   type SpreadsheetImportPreview,
+  type SpreadsheetImportResponse,
 } from "../../api/adminSpreadsheetImport.js";
 
 type PreviewSnapshot = {
@@ -16,6 +17,23 @@ type PreviewSnapshot = {
   fetchFn: OpsFetch;
   data: SpreadsheetImportPreview;
 };
+
+// Translate only fixed adapter statuses. Never render arbitrary provider messages.
+// Even a rejected preview credential can have been consumed by an earlier write.
+function importFailureMessage(status: Exclude<SpreadsheetImportResponse<unknown>["status"], "ok">, applying: boolean): string {
+  const recovery = applying ? " 現在のデータを確認してから再操作してください。" : "";
+  switch (status) {
+    case "anonymous": return "ログインが必要です。再ログインしてください。" + recovery;
+    case "forbidden": return "管理者権限が必要です。権限を確認してください。" + recovery;
+    case "disabled": return "スプレッドシート機能が無効です（ADMIN_SPREADSHEET_ENABLED）。" + recovery;
+    case "notFound": return "インポート先またはAPIが見つかりません。テーブルや機能設定を確認してください。" + recovery;
+    case "unsupported": return "このインポート操作はまだ利用できません。" + recovery;
+    case "previewRequired": return "反映前にサーバー確認が必要です。内容や設定を確認して、再度サーバーで確認してください。" + recovery;
+    default: return applying
+      ? "反映結果を確認できませんでした。現在のデータを確認してから再操作してください。"
+      : "サーバー確認に失敗しました。権限、機能設定、入力内容を確認してください。";
+  }
+}
 
 /** Not routed until MIG-0638 RH-008 and admin shell gates pass. */
 export function AdminSpreadsheetImportPreview({
@@ -139,7 +157,7 @@ export function AdminSpreadsheetImportPreview({
       const result = await previewSpreadsheetImport(fetchFn, draft, controller.signal);
       if (id !== requestId.current) return;
       if (result.status !== "ok") {
-        setError("サーバー確認に失敗しました。権限、機能設定、入力内容を確認してください。");
+        setError(importFailureMessage(result.status, false));
       } else {
         setPreview({ generation: id, draftFingerprint: fingerprint, fetchFn, data: result.data });
         const limit = Math.min(result.data.applyMaxRows, MAX_IMPORT_APPLY_ROWS);
@@ -191,7 +209,7 @@ export function AdminSpreadsheetImportPreview({
       const result = await applySpreadsheetImport(fetchFn, draft, issued.data, issued.draftFingerprint, controller.signal);
       if (id !== requestId.current) return;
       if (result.status !== "ok") {
-        setError("反映結果を確認できませんでした。現在のデータを確認してから再操作してください。");
+        setError(importFailureMessage(result.status, true));
         return;
       }
       const { inserted, updated, skipped, errors, pendingPublicReflection } = result.data;

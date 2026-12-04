@@ -539,3 +539,59 @@ test("MIG-0737 RH-008 mapped column order is visible, missing cells cannot unloc
     assert.doesNotMatch(ui.host.textContent, /反映完了|SECRET_PREVIEW_TOKEN/);
   } finally { await ui.cleanup(); }
 });
+
+test("MIG-0737 RH-008 known denial and expired preview are actionable without exposing provider data or replay", async () => {
+  for (const [status, body, message] of [
+    [401, { error: "PRIVATE_LOGIN_DETAIL" }, /ログインが必要/],
+    [403, { error: "PRIVATE_PERMISSION_DETAIL" }, /管理者権限が必要/],
+    [404, { error: "spreadsheet_disabled" }, /スプレッドシート機能が無効/],
+    [404, { error: "PRIVATE_TABLE_DETAIL" }, /インポート先またはAPIが見つかりません/],
+    [501, { error: "PRIVATE_UNSUPPORTED_DETAIL" }, /まだ利用できません/],
+    [409, { error: "preview_required" }, /再度サーバーで確認/],
+    [409, { error: "PRIVATE_CONFLICT_DETAIL" }, /反映結果を確認できませんでした/],
+  ]) {
+    const requests = [];
+    let imported = 0;
+    const text = "id,title\n1,alpha";
+    const ui = await mount({ table: "videos", tableLabel: "動画", confirmApply: () => true,
+      onImported: () => { imported++; }, fetchFn: async (_, init) => {
+        const request = JSON.parse(init.body); requests.push(request);
+        return request.dryRun ? json(200, preview) : json(status, body);
+      } });
+    try {
+      await typeText(ui, text);
+      await click(ui, "サーバーで確認");
+      await click(ui, "確認後に反映");
+      const alert = ui.host.querySelector('[role="alert"]');
+      assert.match(alert.textContent, message);
+      assert.match(alert.textContent, /現在のデータを確認してから再操作/);
+      assert.equal(requests.length, 2);
+      assert.equal(imported, 0);
+      assert.equal(ui.host.querySelector("textarea").value, text);
+      assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+      assert.doesNotMatch(ui.host.textContent, /PRIVATE_.*DETAIL|反映完了/);
+      assert.doesNotMatch(ui.host.innerHTML, /SECRET_PREVIEW_TOKEN/);
+      await React.act(async () => ui.host.querySelectorAll("button")[1].click());
+      assert.equal(requests.length, 2);
+      await click(ui, "サーバーで確認");
+      assert.equal(requests.length, 3);
+      assert.equal(requests[2].dryRun, true);
+    } finally { await ui.cleanup(); }
+  }
+  for (const [status, body, message] of [
+    [401, {}, /ログインが必要/], [403, {}, /管理者権限が必要/],
+    [404, { error: "spreadsheet_disabled" }, /機能が無効/],
+    [501, {}, /まだ利用できません/], [409, { error: "preview_required" }, /再度サーバーで確認/],
+  ]) {
+    let calls = 0;
+    const ui = await mount({ table: "videos", tableLabel: "動画",
+      fetchFn: async () => { calls++; return json(status, body); } });
+    try {
+      await typeText(ui, "id,title\n1,alpha");
+      await click(ui, "サーバーで確認");
+      assert.match(ui.host.querySelector('[role="alert"]').textContent, message);
+      assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+      assert.equal(calls, 1);
+    } finally { await ui.cleanup(); }
+  }
+});
