@@ -312,3 +312,73 @@ test("MIG-0737 RH-008: feature-disabled 404 body read settles on abort for previ
     await Promise.resolve();
   }
 });
+
+test("MIG-0737 RH-008 exact mapped sample keys and ordered apply mapping", async () => {
+  const fingerprint = spreadsheetImportFingerprint(draft);
+  const receipts = [
+    { ...preview, rowCount: 2, preview: [{ id: "1", title: "a" }, { id: "2" }] },
+    { ...preview, preview: [{ id: "1", title: "a", hidden: "not mapped" }] },
+    { ...preview, mappedColumns: ["id"], preview: [{ id: "1", title: "a" }] },
+    { ...preview, mappedColumns: ["id", "title", "description"] },
+    { ...preview, mappedColumns: ["id", ""], preview: [{ id: "1", "": "a" }] },
+  ];
+  let calls = 0;
+  for (const invalid of receipts) {
+    assert.equal((await previewSpreadsheetImport(async () => json(200, invalid), draft)).status, "unavailable");
+    assert.equal((await applySpreadsheetImport(async () => {
+      calls++; return json(200, applied);
+    }, draft, invalid, fingerprint)).status, "unavailable");
+  }
+  assert.equal(calls, 0);
+  // The parser preserves duplicates/order and null cells. Do not reject a
+  // legitimate all-blank mapping receipt; row validation remains server-owned.
+  for (const [mappedColumns, row] of [
+    [["title", "id"], { id: "1", title: null }],
+    [["id", "title", "ID".toLowerCase()], { id: "1", title: "a" }],
+    [[], {}],
+  ]) {
+    const receipt = { ...preview, mappedColumns, preview: [row] };
+    assert.deepEqual(await previewSpreadsheetImport(async () => json(200, receipt), draft), { status: "ok", data: receipt });
+    for (const outcome of [
+      { ...applied, mappedColumns },
+      { ...applied, updated: 0, errors: [{ index: 0, message: "invalid_row" }], pendingPublicReflection: false, mappedColumns },
+    ]) {
+      assert.deepEqual(await applySpreadsheetImport(async () => json(200, outcome), draft, receipt, fingerprint),
+        { status: "ok", data: outcome });
+      assert.equal((await applySpreadsheetImport(async () => json(200, {
+        ...outcome, mappedColumns: [...mappedColumns, "other"],
+      }), draft, receipt, fingerprint)).status, "unavailable");
+    }
+  }
+  for (const mappedColumns of [["title", "id"], ["id"], ["id", "title", "title"], ["id", "other"], []]) {
+    assert.equal((await applySpreadsheetImport(async () => json(200, { ...applied, mappedColumns }), draft, preview, fingerprint)).status, "unavailable");
+  }
+});
+
+test("MIG-0737 RH-008 only complete JSON 200 receipts grant or settle preview", async () => {
+  const fingerprint = spreadsheetImportFingerprint(draft);
+  for (const [invoke, body] of [
+    [fn => previewSpreadsheetImport(fn, draft), preview],
+    [fn => applySpreadsheetImport(fn, draft, preview, fingerprint), applied],
+  ]) {
+    for (const ok of [true, false]) for (const range of [null, "", "bytes 0-9/100"]) {
+      for (const mime of [null, "", "text/plain", "application/jsonp", "application/json", "Application/JSON; charset=UTF-8"]) {
+        let calls = 0, reads = 0;
+        const headers = new Headers();
+        if (range !== null) headers.set("Content-Range", range);
+        if (mime !== null) headers.set("Content-Type", mime);
+        const admitted = ok && range === null && mime !== null &&
+          mime.split(";")[0].trim().toLowerCase() === "application/json";
+        const got = await invoke(async (_, init) => {
+          calls++;
+          assert.equal(init.redirect, "error");
+          return { status: 200, ok, type: "basic", headers,
+            json: async () => { reads++; return body; } };
+        });
+        assert.deepEqual(got, admitted ? { status: "ok", data: body } : { status: "unavailable" });
+        assert.equal(calls, 1);
+        assert.equal(reads, admitted ? 1 : 0);
+      }
+    }
+  }
+});

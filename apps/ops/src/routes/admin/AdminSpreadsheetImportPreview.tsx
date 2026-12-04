@@ -219,7 +219,9 @@ export function AdminSpreadsheetImportPreview({
   }
 
   const previewRows = currentPreview?.preview ?? [];
-  const headers = Object.keys(previewRows[0] ?? {});
+  // The producer's mapping is the reviewed column order, not object-key
+  // enumeration order. Duplicate headers still represent one final cell.
+  const headers = [...new Set(currentPreview?.mappedColumns ?? [])];
 
   return (
     <section aria-label="CSV / TSV インポート">

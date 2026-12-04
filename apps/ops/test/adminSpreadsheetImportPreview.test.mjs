@@ -455,3 +455,33 @@ test("MIG-0737 RH-008: validated apply exposes CURRENT public-reflection delay; 
   }
 });
 
+
+test("MIG-0737 RH-008 mapped column order is visible, missing cells cannot unlock apply, mismatched settlement retains input", async () => {
+  const text = "title,id,title\nfirst,1,last";
+  const good = { ...preview, mappedColumns: ["title", "id", "title"], preview: [{ id: "1", title: "last" }] };
+  const requests = [];
+  let imported = 0;
+  let receipt = { ...good, preview: [{ id: "1" }] };
+  const ui = await mount({ table: "videos", tableLabel: "動画", confirmApply: () => true,
+    onImported: () => { imported++; }, fetchFn: async (_, init) => {
+      const body = JSON.parse(init.body); requests.push(body);
+      return json(200, body.dryRun ? receipt : { ...result, mappedColumns: ["id", "title"] });
+    } });
+  try {
+    await typeText(ui, text);
+    await click(ui, "サーバーで確認");
+    assert.equal(ui.host.querySelector('[aria-label="サーバープレビュー"]'), null);
+    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    receipt = good;
+    await click(ui, "サーバーで確認");
+    assert.deepEqual([...ui.host.querySelectorAll("th")].map(th => th.textContent), ["title", "id"]);
+    assert.deepEqual([...ui.host.querySelectorAll("td")].map(td => td.textContent), ["last", "1"]);
+    await click(ui, "確認後に反映");
+    assert.equal(imported, 0);
+    assert.equal(requests.length, 3);
+    assert.equal(ui.host.querySelector("textarea").value, text);
+    assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    assert.match(ui.host.textContent, /反映結果を確認できませんでした/);
+    assert.doesNotMatch(ui.host.textContent, /反映完了|SECRET_PREVIEW_TOKEN/);
+  } finally { await ui.cleanup(); }
+});

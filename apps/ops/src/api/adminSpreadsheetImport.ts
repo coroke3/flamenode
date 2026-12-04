@@ -82,7 +82,13 @@ async function submitImport<T>(
     if (res.status === 403) return { status: "forbidden" };
     if (res.status === 404) return classifySpreadsheet404(res, signal);
     if (res.status === 501) return { status: "unsupported" };
-    if (res.status !== 200) return { status: "unavailable" };
+    // RH-008 issues complete JSON receipts. A partial or unrelated media
+    // type must not grant a preview credential or settle an atomic write.
+    if (res.status !== 200 || res.ok !== true ||
+        res.headers?.get("content-range") != null ||
+        res.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+      return { status: "unavailable" };
+    }
     const payload: unknown = await res.json();
     if (signal?.aborted) return { status: "unavailable" };
     // The canonical preview carries dryRun:true; an apply never carries
@@ -101,9 +107,23 @@ async function submitImport<T>(
 // Both CURRENT and the staged RH-008 producer return rows.slice(0, 20).
 // A partial/missing sample is not confirmation of the proposed mutation.
 export function validSpreadsheetImportPreview(preview: SpreadsheetImportPreview): boolean {
-  return Number.isSafeInteger(preview.rowCount) && preview.rowCount >= 1 && preview.rowCount <= 500 &&
-    Array.isArray(preview.preview) && preview.preview.length === Math.min(preview.rowCount, 20) &&
-    Number.isSafeInteger(preview.applyMaxRows) && preview.applyMaxRows >= 1;
+  if (!Number.isSafeInteger(preview.rowCount) || preview.rowCount < 1 || preview.rowCount > 500 ||
+      !Array.isArray(preview.preview) || preview.preview.length !== Math.min(preview.rowCount, 20) ||
+      !Number.isSafeInteger(preview.applyMaxRows) || preview.applyMaxRows < 1 ||
+      typeof preview.previewToken !== "string" || !preview.previewToken ||
+      !Array.isArray(preview.mappedColumns) ||
+      !preview.mappedColumns.every(column => typeof column === "string" && column.length > 0)) return false;
+  // CURRENT and Hono text imports assign every mapped column on every
+  // sample row, including null for absent cells. Repeated header mappings
+  // are legitimate (last assignment wins); an all-blank header can have
+  // zero mapped columns. Preserve both cases without inventing values.
+  const columns = new Set(preview.mappedColumns);
+  return preview.preview.every(row => {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return false;
+    const keys = Object.keys(row);
+    return keys.length === columns.size && keys.every(key =>
+      columns.has(key) && (row[key] === null || typeof row[key] === "string"));
+  });
 }
 
 export function previewSpreadsheetImport(
@@ -163,8 +183,14 @@ export function applySpreadsheetImport(
   }
   const rowCount = preview.rowCount;
   const mode = draft.mode;
+  // Both producer stages parse the identical text/schema binding and echo
+  // its ordered mapping, including repeated headers. A receipt with another
+  // mapping cannot prove that the reviewed import settled (even on denial).
+  const columns = [...preview.mappedColumns];
   return submitImport(fetchFn, { ...draft, previewToken: preview.previewToken }, applySchema, signal).then(result =>
-    result.status !== "ok" || validSpreadsheetImportSettlement(result.data, rowCount, mode)
+    result.status !== "ok" || (validSpreadsheetImportSettlement(result.data, rowCount, mode) &&
+      result.data.mappedColumns.length === columns.length &&
+      columns.every((column, index) => result.data.mappedColumns[index] === column))
       ? result : { status: "unavailable" });
 
 }
