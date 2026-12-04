@@ -3453,6 +3453,47 @@ test("MIG-0610: local page-render recovery executes version-pending SELECT and e
   } finally {sqlite.close();}
 });
 
+test("MIG-0610: persisted optional D1 minima and sample flags cannot contradict measured receipts", () => {
+  const kinds = ["normal", "limit", "invalid", "cold"];
+  const check = (report, expected) => {
+    const persisted = JSON.parse(JSON.stringify(report));
+    assert.equal(backgroundCampaignReceipt(persisted), expected);
+    assert.equal(emitBackgroundReport(persisted, { only: persisted.campaign.only }, () => {}, () => {}),
+      expected === "PARTIAL" ? 0 : 2);
+    const md = renderMarkdown(persisted);
+    assert.ok(md.includes("**" + (expected === "PARTIAL" ? "PASS" : "INVALID") + "**"));
+    if (expected === "INVALID") assert.ok(!md.includes("**PASS**"));
+  };
+  for (const id of ["score-recalc", "page-render-recovery"]) {
+    for (const kind of kinds) {
+      const make = fields => {
+        const report = campaignFixture([id]);
+        Object.assign(report.jobs[0].summary.kinds[kind], fields);
+        return report;
+      };
+      // A legacy omitted flag remains compatible; an explicit flag must be
+      // the boolean true because this receipt already claims enough samples.
+      for (const meetsMinSamples of [null, 0, 1, "true", "false", [], {}, false]) {
+        check(make({ meetsMinSamples }), "INVALID");
+      }
+      check(make({ meetsMinSamples: true }), "PARTIAL");
+      check(make({ meetsMinSamples: undefined }), "PARTIAL");
+      // Non-exact jobs may omit the minimum, but if they supply it the
+      // count must be a nonnegative integer no larger than the maximum.
+      for (const minD1Statements of [null, -1, 0.5, "1", 2, Number.MAX_SAFE_INTEGER + 1]) {
+        check(make({ minD1Statements }), "INVALID");
+      }
+      check(make({ minD1Statements: 1 }), "PARTIAL");
+      if (id === "score-recalc") {
+        check(make({ minD1Statements: 0 }), "PARTIAL");
+        check(make({ minD1Statements: undefined }), "PARTIAL");
+      } else {
+        check(make({ minD1Statements: 0 }), "INVALID");
+      }
+    }
+  }
+});
+
 test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima in every kind", async () => {
   const id = "page-render-recovery", only = [id];
   const kinds = ["normal", "limit", "invalid", "cold"];
