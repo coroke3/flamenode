@@ -146,6 +146,49 @@ test("MIG-0737 U02: network loss after apply never auto-retries", async () => {
   } finally { await ui.cleanup(); }
 });
 
+test("MIG-0737 U02: untrusted preview or apply receipt cannot unlock continuation or claim saved progress", async () => {
+  for (const stage of ["preview", "apply-success", "apply-recovery"]) {
+    for (const [mime, range] of [["text/html", null], ["application/json", "bytes 0-9/10"]]) {
+      const calls = [];
+      let firstPreview = true;
+      const ui = await mount({ allowApply: true, confirmApply: () => true,
+        fetchFn: async (_url, init) => {
+          const mode = init.body.get("mode");
+          calls.push(mode);
+          const invalidPreview = stage === "preview" && mode === "preview" && firstPreview;
+          if (mode === "preview") firstPreview = false;
+          if (mode === "preview" && !invalidPreview) return reply(200, preview());
+          const payload = mode === "preview" ? preview() : stage === "apply-recovery" ? committedPending : step;
+          return new Response(JSON.stringify(payload), {
+            status: mode === "apply" && stage === "apply-recovery" ? 503 : 200,
+            headers: { "content-type": mime, ...(range === null ? {} : { "content-range": range }) },
+          });
+        } });
+      try {
+        await chooseFiles(ui, [file]);
+        await click(ui, "サーバーでプレビュー");
+        if (stage === "preview") {
+          assert.match(ui.host.textContent, /プレビューに失敗しました/);
+          assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
+          assert.deepEqual(calls, ["preview"]);
+          await click(ui, "サーバーでプレビュー");
+          assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, false);
+          assert.deepEqual(calls, ["preview", "preview"]);
+        } else {
+          await click(ui, "確認して1ステップ反映");
+          assert.match(ui.host.textContent, /反映結果を確認できません.*自動再送は行いません/);
+          assert.doesNotMatch(ui.host.textContent, /ステップ保存済み|反映進捗:|続きの1ステップを承認して実行/);
+          assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled, true);
+          await React.act(async () => ui.host.querySelector("[data-legacy-apply]").click());
+          await flush();
+          assert.deepEqual(calls, ["preview", "apply"]);
+        }
+        assert.doesNotMatch(ui.host.innerHTML, /private-token|private-hash|private-provider-canary/);
+      } finally { await ui.cleanup(); }
+    }
+  }
+});
+
 test("MIG-0737 U02: file change invalidates preview and disables apply", async () => {
   const fn = async () => reply(200, preview());
   const ui = await mount({ fetchFn: fn, allowApply: true });

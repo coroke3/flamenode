@@ -231,6 +231,19 @@ function discardResponseBody(response: Response): void {
   catch { /* A cleanup failure cannot change the request result. */ }
 }
 
+// Both CURRENT and Hono emit whole JSON for credential, validation and
+// committed-progress receipts. Incomplete representations cannot attest
+// an import outcome, even if their body happens to satisfy the DTO schema.
+function completeLegacyImportReceipt(response: Response, status: number): boolean {
+  try {
+    return response.ok === (status === 200) &&
+      response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json" &&
+      response.headers.get("content-range") === null;
+  } catch {
+    return false;
+  }
+}
+
 async function submit(
   fetchFn: OpsFetch,
   form: FormData,
@@ -259,7 +272,7 @@ async function submit(
     // Injected ports may ignore redirect:error. Inspect status only once
     // and do not consume a followed, opaque, network-error or returned redirect.
     if (signal?.aborted || response.redirected || response.type === "opaqueredirect" ||
-        response.type === "opaque" || status === 0 ||
+        response.type === "opaque" || response.type === "error" || status === 0 ||
         (status >= 300 && status < 400) || signal?.aborted) {
       discardResponseBody(response);
       return { status: "unavailable" };
@@ -275,6 +288,10 @@ async function submit(
         case 501: return { status: "unsupported" };
         default: return { status: "unavailable" };
       }
+    }
+    if (!completeLegacyImportReceipt(response, status) || signal?.aborted) {
+      discardResponseBody(response);
+      return { status: "unavailable" };
     }
     const parsed = await readImportJson(response, signal,
       status === 200 ? undefined : MAX_ERROR_RESPONSE_BYTES);

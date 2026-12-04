@@ -296,7 +296,7 @@ test("MIG-0737 U02: recovery body is byte-bounded before parsing, including chun
   const encoder = new TextEncoder();
   const prefix = JSON.stringify(committedPending);
   const atLimit = prefix + " ".repeat(64 * 1024 - encoder.encode(prefix).byteLength);
-  assert.deepEqual(await applyLegacyImportStep(async () => new Response(atLimit, { status: 409 }),
+  assert.deepEqual(await applyLegacyImportStep(async () => new Response(atLimit, { status: 409, headers: { "content-type": "application/json" } }),
     credential, now), { status: "committedProgressPending", progress: committedPending.progress });
 
   for (const [code, padding, headers] of [[409, " ".repeat(64 * 1024), {}],
@@ -309,7 +309,7 @@ test("MIG-0737 U02: recovery body is byte-bounded before parsing, including chun
       },
       cancel() { cancelled = true; },
     });
-    const out = await applyLegacyImportStep(async () => new Response(stream, { status: code, headers }),
+    const out = await applyLegacyImportStep(async () => new Response(stream, { status: code, headers: { ...headers, "content-type": "application/json" } }),
       credential, now);
     assert.deepEqual(out, { status: "unavailable" });
     assert.equal(cancelled, true, "oversized body is cancelled without draining the response");
@@ -318,13 +318,13 @@ test("MIG-0737 U02: recovery body is byte-bounded before parsing, including chun
 
 test("MIG-0737 U02: malformed or cancelled recovery body cannot assert a commit", async () => {
   for (const body of ["{bad json", new Uint8Array([0xff]), null]) {
-    assert.deepEqual(await applyLegacyImportStep(async () => new Response(body, { status: 503 }),
+    assert.deepEqual(await applyLegacyImportStep(async () => new Response(body, { status: 503, headers: { "content-type": "application/json" } }),
       credential, now), { status: "unavailable" });
   }
   const controller = new AbortController();
   let cancelled = false;
   const stream = new ReadableStream({ cancel() { cancelled = true; } });
-  const pending = applyLegacyImportStep(async () => new Response(stream, { status: 409 }),
+  const pending = applyLegacyImportStep(async () => new Response(stream, { status: 409, headers: { "content-type": "application/json" } }),
     credential, now, controller.signal);
   await new Promise(resolve => setImmediate(resolve));
   controller.abort();
@@ -392,7 +392,7 @@ test("MIG-0737 U02: validation error bodies retain the 64 KiB stream bound and a
   const encoder = new TextEncoder();
   const prefix = JSON.stringify(base);
   const atLimit = prefix + " ".repeat(64 * 1024 - encoder.encode(prefix).byteLength);
-  assert.deepEqual(await previewLegacyImport(async () => new Response(atLimit, { status: 422 }),
+  assert.deepEqual(await previewLegacyImport(async () => new Response(atLimit, { status: 422, headers: { "content-type": "application/json" } }),
     new FormData(), [file], [], undefined, now),
     { status: "previewValidationFailed", httpStatus: 422, candidates });
   for (const code of [413, 422]) {
@@ -403,18 +403,18 @@ test("MIG-0737 U02: validation error bodies retain the 64 KiB stream bound and a
       cancel() { cancelled = true; },
     });
     assert.deepEqual(await previewLegacyImport(async () => new Response(stream, {
-      status: code, headers: { "content-length": "1" },
+      status: code, headers: { "content-length": "1", "content-type": "application/json" },
     }), new FormData(), [file], [], undefined, now), { status: "unavailable" });
     assert.equal(cancelled, true);
   }
   for (const body of ["{bad json", new Uint8Array([0xff])]) {
-    assert.deepEqual(await previewLegacyImport(async () => new Response(body, { status: 422 }),
+    assert.deepEqual(await previewLegacyImport(async () => new Response(body, { status: 422, headers: { "content-type": "application/json" } }),
       new FormData(), [file], [], undefined, now), { status: "unavailable" });
   }
   const controller = new AbortController();
   let cancelled = false;
   const stream = new ReadableStream({ cancel() { cancelled = true; } });
-  const pending = previewLegacyImport(async () => new Response(stream, { status: 422 }),
+  const pending = previewLegacyImport(async () => new Response(stream, { status: 422, headers: { "content-type": "application/json" } }),
     new FormData(), [file], [], controller.signal, now);
   await new Promise(resolve => setImmediate(resolve));
   controller.abort();
@@ -600,7 +600,7 @@ test("MIG-0737 U02: error receipt UTF-8 splits and byte-limit cleanup remain fai
             if (split === 3) return new Promise(() => {});
           },
         }, { highWaterMark: 0 });
-        const response = new Response(stream, { status: code, headers: { "content-length": "1" } });
+        const response = new Response(stream, { status: code, headers: { "content-length": "1", "content-type": "application/json" } });
         assert.deepEqual(await invoke(response), delta <= 0 ? expected : { status: "unavailable" });
         assert.equal(cancelled, delta > 0 ? 1 : 0);
       }
@@ -614,7 +614,7 @@ test("MIG-0737 U02: error receipt UTF-8 splits and byte-limit cleanup remain fai
           controller.close();
         },
       });
-      assert.deepEqual(await invoke(new Response(stream, { status: code })), { status: "unavailable" });
+      assert.deepEqual(await invoke(new Response(stream, { status: code, headers: { "content-type": "application/json" } })), { status: "unavailable" });
     }
   }
 });
@@ -712,6 +712,58 @@ test("MIG-0737 U02: redirected import receipts never disclose credentials or cla
   }
 });
 
+test("MIG-0737 U02: only complete direct JSON may attest preview, validation or committed progress", async () => {
+  const validation = { ok: false, mode: "preview", video_custom_field_candidates: [{ source_key: "field", non_empty_rows: 1 }] };
+  for (const [mode, status, dto, expected] of [
+    ["preview", 200, preview, { status: "ok", data: preview }],
+    ["preview", 413, validation, { status: "previewValidationFailed", httpStatus: 413, candidates: validation.video_custom_field_candidates }],
+    ["preview", 422, validation, { status: "previewValidationFailed", httpStatus: 422, candidates: validation.video_custom_field_candidates }],
+    ["apply", 200, result, { status: "ok", data: result }],
+    ["apply", 409, committedPending, { status: "committedProgressPending", progress: committedPending.progress }],
+    ["apply", 503, committedPending, { status: "committedProgressPending", progress: committedPending.progress }],
+  ]) {
+    const invoke = fetchFn => mode === "preview"
+      ? previewLegacyImport(fetchFn, new FormData(), [file], [], undefined, now)
+      : applyLegacyImportStep(fetchFn, credential, now);
+    for (const mime of ["application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
+      assert.deepEqual(await invoke(async () => new Response(JSON.stringify(dto), { status, headers: { "content-type": mime } })), expected);
+    }
+    for (const metadata of [
+      { headers: new Headers() },
+      ...["text/plain", "text/html", "application/problem+json", "application/jsonp"].map(mime =>
+        ({ headers: new Headers({ "content-type": mime }) })),
+      ...["", "bytes 0-9/100", "bytes 0-9/10", "invalid"].map(range =>
+        ({ headers: new Headers({ "content-type": "application/json", "content-range": range }) })),
+      { ok: status !== 200 }, { type: "error" },
+      { headers: { get() { throw Error("PRIVATE_HEADER"); } } },
+    ]) {
+      let calls = 0, reads = 0, cancels = 0;
+      assert.deepEqual(await invoke(async (_url, init) => {
+        calls++;
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "error");
+        assert.equal(init.body.get("mode"), mode);
+        return { status, ok: status === 200, type: "basic", redirected: false,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: { getReader() { reads++; throw Error("body must not be read"); },
+            cancel() { cancels++; return Promise.resolve(); } }, ...metadata };
+      }), { status: "unavailable" });
+      assert.equal(calls, 1);
+      assert.equal(reads, 0);
+      assert.equal(cancels, 1);
+    }
+  }
+  // Direct auth denial still controls the result without a JSON body.
+  for (const mode of ["preview", "apply"]) {
+    const invoke = fetchFn => mode === "preview"
+      ? previewLegacyImport(fetchFn, new FormData(), [file], [], undefined, now)
+      : applyLegacyImportStep(fetchFn, credential, now);
+    for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"], [501, "unsupported"]]) {
+      assert.deepEqual(await invoke(async () => new Response("not JSON", { status })), { status: expected });
+    }
+  }
+});
+
 test("MIG-0737 U02: response classification is fixed to submitted mode and first HTTP status", async () => {
   let reads = 0;
   const correct = await applyLegacyImportStep(async (_, init) => {
@@ -781,7 +833,7 @@ test("MIG-0737 U02: abort during HTTP 200 receipt body releases the stream witho
             if (cleanup === "pending") return new Promise(() => {});
           },
         }, { highWaterMark: 0 });
-        const response = new Response(stream, { status: 200 });
+        const response = new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
         const fetchFn = async (_, init) => {
           calls++;
           assert.equal(init.signal, controller.signal);
@@ -808,7 +860,7 @@ test("MIG-0737 U02: abort during HTTP 200 receipt body releases the stream witho
         c.close();
       },
     });
-    const response = new Response(stream, { status: 200 });
+    const response = new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
     const signal = new AbortController().signal;
     const fetchFn = async () => response;
     const out = mode === "preview"
@@ -829,7 +881,7 @@ test("MIG-0737 U02: every success receipt uses strict UTF-8 without imposing the
       for (let i = 0; i < bytes.length; i += chunkSize) controller.enqueue(bytes.slice(i, i + chunkSize));
       controller.close();
     },
-  }), { status: 200 });
+  }), { status: 200, headers: { "content-type": "application/json" } });
   for (const mode of ["preview", "apply"]) {
     for (const withSignal of [false, true]) {
       const signal = withSignal ? new AbortController().signal : undefined;
