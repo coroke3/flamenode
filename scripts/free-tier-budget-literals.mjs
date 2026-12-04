@@ -17,6 +17,7 @@ export const OFFICIAL_D1_FREE_LIMITS = Object.freeze({
   rowsReadPerDay: 5_000_000,
   rowsWrittenPerDay: 100_000,
   storageBytesPerAccount: 5_000_000_000,
+  maxDatabaseSizeBytes: 500_000_000,
   databasesPerAccount: 10,
 });
 
@@ -36,6 +37,7 @@ export const OFFICIAL_KV_FREE_LIMITS = Object.freeze({
   valueSizeBytes: 25 * 1024 * 1024,
   minCacheTtlSeconds: 30,
   maxCacheTtlSeconds: Number.MAX_SAFE_INTEGER,
+  minExpirationTtlSeconds: 60,
 });
 
 export const OFFICIAL_R2_FREE_LIMITS = Object.freeze({
