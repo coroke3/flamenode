@@ -119,3 +119,68 @@ test("MIG-0650 SA-085: managed CAS bind overflow releases payloads and preserves
       { message: "video_chapter_json_chunk_limit_invalid" });
   }
 });
+
+test("MIG-0650 SA-085: exact UTF-8 tuple and bind boundaries preserve payload order and late size-error precedence", () => {
+  const bytes = value => Buffer.byteLength(JSON.stringify(value), "utf8");
+  const sized = (seed, target) => {
+    const extra = target - bytes([seed]);
+    assert.ok(extra >= 0);
+    const row = Object.freeze([seed + "x".repeat(extra)]);
+    assert.equal(bytes(row), target);
+    return row;
+  };
+  // Deliberately use complete array serialization and Buffer's UTF-8 sizing,
+  // not the production running byte counter or TextEncoder.
+  const oracle = (rows, limit, binds) => {
+    if (rows.some(row => bytes([row]) > limit)) throw Error("video_chapter_json_row_too_large");
+    const chunks = [];
+    let chunk = [];
+    for (const row of rows) {
+      if (chunk.length && bytes([...chunk, row]) > limit) {
+        chunks.push(JSON.stringify(chunk));
+        chunk = [];
+      }
+      chunk.push(row);
+    }
+    if (chunk.length || !chunks.length) chunks.push(JSON.stringify(chunk));
+    if (chunks.length > binds) throw Error("video_chapter_json_bind_limit_exceeded");
+    return chunks;
+  };
+  const check = (rows, limit, binds) => {
+    Object.freeze(rows);
+    let expected;
+    try { expected = oracle(rows, limit, binds); }
+    catch (error) {
+      assert.throws(() => serializeManagedChapterSnapshotRows(rows, limit, binds), { message: error.message });
+      return;
+    }
+    const actual = serializeManagedChapterSnapshotRows(rows, limit, binds);
+    assert.deepEqual(actual, expected);
+    assert.ok(actual.length <= binds);
+    assert.ok(actual.every(payload => Buffer.byteLength(payload, "utf8") <= limit));
+    assert.deepEqual(actual.flatMap(payload => JSON.parse(payload)), rows);
+  };
+  for (const seed of ["ascii", "\u65e5\u672c", "\u{1f600}", "\"\\\r\n\u0000", "\ud800"]) {
+    for (const limit of [256, 257, 511, 1024]) {
+      const exact = sized(seed, limit - 2);
+      const short = sized(seed, limit - 3);
+      const oversized = sized(seed, limit - 1);
+      const first = sized(seed, Math.floor((limit - 3) / 2));
+      const second = sized(seed, limit - 3 - bytes(first));
+      for (const binds of [1, 2, 3, 89, 90]) {
+        const full = Array.from({ length: binds }, () => exact);
+        check([], limit, binds);
+        check(full, limit, binds);
+        check([...full, short], limit, binds);
+        check([...full, short, oversized], limit, binds);
+        check([first, second], limit, binds);
+        check([first, second, short], limit, binds);
+        check([oversized, ...full], limit, binds);
+      }
+    }
+    for (const delta of [-1, 0, 1]) {
+      const limit = VIDEO_CHAPTER_JSON_MAX_BYTES;
+      check([sized(seed, limit - 2 + delta)], limit, 90);
+    }
+  }
+});
