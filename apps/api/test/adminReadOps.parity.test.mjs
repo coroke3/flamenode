@@ -3757,6 +3757,78 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.doesNotMatch(failed.text, /secret-internal/);
   });
 
+
+  test("MIG-0626 youtube quota observes Pacific midnight and DST without mixing daily rows", async () => {
+    // Explicit UTC instants, not the host machine's timezone or current date.
+    const cases = [
+      ["2024-02-29T07:59:59Z", "2024-02-28"],
+      ["2024-02-29T08:00:00Z", "2024-02-29"],
+      ["2024-03-10T07:59:59Z", "2024-03-09"],
+      ["2024-03-10T08:00:00Z", "2024-03-10"],
+      ["2024-03-10T09:59:59Z", "2024-03-10"],
+      ["2024-03-10T10:00:00Z", "2024-03-10"],
+      ["2024-03-11T06:59:59Z", "2024-03-10"],
+      ["2024-03-11T07:00:00Z", "2024-03-11"],
+      ["2024-11-03T06:59:59Z", "2024-11-02"],
+      ["2024-11-03T07:00:00Z", "2024-11-03"],
+      ["2024-11-03T08:59:59Z", "2024-11-03"],
+      ["2024-11-03T09:00:00Z", "2024-11-03"],
+      ["2024-11-04T07:59:59Z", "2024-11-03"],
+      ["2024-11-04T08:00:00Z", "2024-11-04"],
+      ["2025-01-01T07:59:59Z", "2024-12-31"],
+      ["2025-01-01T08:00:00Z", "2025-01-01"],
+    ];
+    const days = [...new Set(cases.map(([, day]) => day))];
+    const rows = days.map((quota_day, index) => ({
+      provider: "youtube", quota_day, used_units: 123 + index * 101,
+      limit_units: 8000 + index * 3, updated_at: T0 + index,
+    }));
+    const inserted = [];
+    const realNow = Date.now;
+    try {
+      for (const row of rows) {
+        ins("external_api_quota_usage", row);
+        inserted.push(row.quota_day);
+      }
+      for (const [instant, day] of cases) {
+        Date.now = () => Date.parse(instant);
+        const row = rows.find(r => r.quota_day === day);
+        const response = await get("/ops/youtube-quota", {
+          env: { YOUTUBE_DAILY_QUOTA_LIMIT: "20000" },
+        });
+        assert.equal(response.stats.statements, 2, instant);
+        assert.deepEqual(response.body, {
+          quotaDay: day, configuredUnits: Math.ceil(row.limit_units * 100 / 80),
+          budgetUnits: row.limit_units, usedUnits: row.used_units,
+          remainingUnits: row.limit_units - row.used_units,
+          usagePercent: Math.round(row.used_units / row.limit_units * 1000) / 10,
+          updatedAt: row.updated_at, error: null,
+        }, instant);
+      }
+      // Fixed day with no stored usage: numeric settings stay on the
+      // CURRENT 100..10,000,000 range and floor the 80% budget.
+      Date.now = () => Date.parse("2024-06-01T12:00:00Z");
+      for (const [raw, configuredUnits, budgetUnits] of [
+        ["99", 10000, 8000], ["100", 100, 80], ["101", 101, 80],
+        ["102", 102, 81], ["10000000", 10000000, 8000000],
+        ["10000001", 10000, 8000], ["0".repeat(29) + "101", 101, 80],
+        ["0".repeat(30) + "101", 10000, 8000],
+      ]) {
+        const response = await get("/ops/youtube-quota", { env: { YOUTUBE_DAILY_QUOTA_LIMIT: raw } });
+        assert.equal(response.stats.statements, 2, raw);
+        assert.deepEqual(response.body, {
+          quotaDay: "2024-06-01", configuredUnits, budgetUnits, usedUnits: 0,
+          remainingUnits: budgetUnits, usagePercent: 0, updatedAt: null, error: null,
+        }, raw);
+      }
+    } finally {
+      Date.now = realNow;
+      for (const day of inserted) sqlite.prepare(
+        "DELETE FROM external_api_quota_usage WHERE provider = ? AND quota_day = ?",
+      ).run("youtube", day);
+    }
+  });
+
   test("T02 youtube playlists equals CURRENT page (filters, order, per-event counts, derived health sort)", async () => {
     const { derivePlaylistSyncHealth } = await import("../../../src/lib/youtube/playlistSyncHealth.ts");
     const sync = (event, o) =>
