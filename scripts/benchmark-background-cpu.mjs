@@ -2591,16 +2591,16 @@ export async function readBackgroundBuildResponse({
   });
   if (!isAlive() || response.redirected ||
       response.headers.get("X-FlameNode-Bench-Build") !== tag) {
-    try { void response.body?.cancel().catch(() => {}); } catch { /* best effort */ }
+    try { void Promise.resolve(response.body?.cancel()).catch(() => {}); } catch { /* best effort */ }
     throw Error("local benchmark response build mismatch or target exited");
   }
-  const bytes = await response.arrayBuffer();
+  const bytes = await readBackgroundResponseBytes(response);
   if (!isAlive()) throw Error("local benchmark target exited");
   return { status: response.status, body: bytes };
 }
 
-// Restricted D1 replay diagnostics have a bounded JSON wire contract,
-// unlike the ordinary profiler responses. Check identity before draining
+// Restricted D1 replay diagnostics also have a bounded JSON wire contract.
+// Check identity before draining
 // the body and liveness again after the complete read.
 export async function readBackgroundDiagnosticResponse({
   url, tag, isAlive, body, fetchImpl = fetch,
@@ -2824,6 +2824,48 @@ const d1Of = text => {
     return validBackgroundD1Count(body) ? body.d1 : null;
   } catch { return null; }
 };
+
+// Bound ordinary local HTTP payloads before decoding; keep the geometric
+// buffer and strict completion rules used by diagnostic reads.
+export async function readBackgroundResponseBytes(message, maxBytes = D1_TRACE_PART_BUDGET) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > D1_TRACE_PART_BUDGET) {
+    throw Error("invalid background response budget");
+  }
+  if (message.body === null) return new Uint8Array(0);
+  if (!message.body || typeof message.body.getReader !== "function") throw Error("invalid background response body");
+  const reader = message.body.getReader();
+  let buffer = new Uint8Array(0), used = 0, chunks = 0, complete = false;
+  try {
+    while (true) {
+      const receipt = await reader.read();
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
+          typeof receipt.done !== "boolean" || (receipt.done && receipt.value !== undefined)) {
+        throw Error("invalid background response stream receipt");
+      }
+      const { done, value } = receipt;
+      if (done) break;
+      if (++chunks > 65_536) throw Error("background response chunk limit exceeded");
+      if (!(value instanceof Uint8Array) || value.byteLength > maxBytes - used) {
+        throw Error("background response budget exceeded or non-byte chunk");
+      }
+      const next = used + value.byteLength;
+      if (next > buffer.byteLength) {
+        const grown = new Uint8Array(Math.min(maxBytes, Math.max(8192, next, buffer.byteLength * 2)));
+        grown.set(buffer.subarray(0, used));
+        buffer = grown;
+      }
+      buffer.set(value, used);
+      used = next;
+    }
+    complete = true;
+    return buffer.subarray(0, used);
+  } finally {
+    if (!complete) {
+      try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* best effort */ }
+    }
+    try { reader.releaseLock(); } catch (error) { if (complete) throw error; }
+  }
+}
 
 // Decode the actual complete HTTP payload without replacing invalid UTF-8 or
 // stripping a BOM. The profiler has already stopped after the body was drained.

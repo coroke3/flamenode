@@ -19,7 +19,7 @@ import {
   scoreDiagnosticExpectedState, runScoreDiagnosticPair, readScoreDiagnosticText,
   terminateScoreDiagnosticGroup, runScoreDiagnosticMigration,
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
-  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild, readBackgroundBuildResponse, readBackgroundDiagnosticResponse,
+  MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, readBackgroundResponseBytes, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild, readBackgroundBuildResponse, readBackgroundDiagnosticResponse,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost,
 } from "./benchmark-background-cpu.mjs";
@@ -3317,12 +3317,102 @@ test("MIG-0610: startup and cold reload require the exact live invocation build"
 });
 
 
+test("MIG-0610: ordinary HTTP receipt collection bounds actual bytes before allocation", async () => {
+  const encode = value => new TextEncoder().encode(value);
+  for (const value of ["", "ok", "\ufeffok", "\u901a\u77e5\u{1f600}", "e\u0301", "x".repeat(8193)]) {
+    const raw = encode(value);
+    for (const width of [1, 3, 8192]) {
+      let offset = 0;
+      const body = new ReadableStream({pull(controller) {
+        if (offset === raw.length) { controller.close(); return; }
+        const chunk = raw.subarray(offset, offset + width);
+        offset += chunk.length;
+        controller.enqueue(chunk);
+        controller.enqueue(new Uint8Array(0));
+      }});
+      const bytes = await readBackgroundResponseBytes({body}, raw.length);
+      assert.deepEqual(bytes, raw);
+      assert.deepEqual(decodeBackgroundResponseBody(bytes), {bytes:raw.length,responseText:value});
+      assert.equal(body.locked,false);
+    }
+  }
+  const cap = 2 * 1024 * 1024;
+  const exact = new Uint8Array(cap).fill(97);
+  assert.deepEqual(await readBackgroundResponseBytes(new Response(exact)),exact);
+  await assert.rejects(readBackgroundResponseBytes(new Response(new Uint8Array(cap+1))), /background response budget exceeded/);
+  for (const cleanup of ["reject","stall"]) {
+    for (const invalid of [new Uint8Array(5), "nonbyte"]) {
+      let cancelled = 0, timer;
+      const body = new ReadableStream({
+        start(controller) { controller.enqueue(invalid); },
+        cancel() {
+          cancelled++;
+          if (cleanup === "reject") return Promise.reject(Error("cleanup failed"));
+          return new Promise(()=>{});
+        },
+      });
+      try {
+        await assert.rejects(Promise.race([
+          readBackgroundResponseBytes({body},4),
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("cleanup stalled")),1000);}),
+        ]), /background response budget exceeded or non-byte chunk/);
+      } finally { clearTimeout(timer); }
+      assert.equal(cancelled,1);
+      assert.equal(body.locked,false);
+    }
+  }
+  const invalidUtf8 = new Response(Uint8Array.of(0xf0,0x9f,0x98));
+  const bytes = await readBackgroundResponseBytes(invalidUtf8,3);
+  assert.throws(()=>decodeBackgroundResponseBody(bytes),TypeError);
+  assert.equal(invalidUtf8.body.locked,false);
+  for (const bad of [-1,Infinity,1.5,cap+1,"1"])
+    await assert.rejects(readBackgroundResponseBytes(new Response(""),bad), /invalid background response budget/);
+  assert.deepEqual(await readBackgroundResponseBytes(new Response(null),0),new Uint8Array(0));
+});
+
+test("MIG-0610: ordinary byte stream requires explicit EOF and bounded fragment count", async () => {
+  const exercise = (next, cleanup = {}) => {
+    const stats = { reads: 0, cancels: 0, releases: 0 };
+    const body = { getReader() { return {
+      async read() { stats.reads++; return next(stats.reads); },
+      cancel() { stats.cancels++; if (cleanup.cancel) throw Error("cancel failure"); return new Promise(() => {}); },
+      releaseLock() { stats.releases++; if (cleanup.release) throw Error("release failure"); },
+    }; } };
+    return { body, stats };
+  };
+  for (const count of [65_536, 65_537]) {
+    const { body, stats } = exercise(n => n <= count
+      ? { done: false, value: new Uint8Array(0) } : { done: true });
+    if (count === 65_536) assert.deepEqual(await readBackgroundResponseBytes({ body }, 0), new Uint8Array(0));
+    else await assert.rejects(readBackgroundResponseBytes({ body }, 0), /chunk limit exceeded/);
+    assert.equal(stats.reads, 65_537);
+    assert.equal(stats.cancels, count === 65_536 ? 0 : 1);
+    assert.equal(stats.releases, 1);
+  }
+  for (const invalid of [null, [], {}, { done: 1 }, { done: "true" }, { done: true, value: new Uint8Array(0) }, { done: false }]) {
+    for (const cleanup of [{}, { cancel: true, release: true }]) {
+      const { body, stats } = exercise(() => invalid, cleanup);
+      await assert.rejects(readBackgroundResponseBytes({ body }), /invalid background response stream receipt|non-byte chunk/);
+      assert.deepEqual(stats, { reads: 1, cancels: 1, releases: 1 });
+    }
+  }
+  for (const body of [undefined, {}, false]) {
+    await assert.rejects(readBackgroundResponseBytes({ body }), /invalid background response body/);
+  }
+  const failed = exercise(() => { throw Error("original transport failure"); }, { cancel: true, release: true });
+  await assert.rejects(readBackgroundResponseBytes({ body: failed.body }), /original transport failure/);
+  assert.deepEqual(failed.stats, { reads: 1, cancels: 1, releases: 1 });
+  const completed = exercise(() => ({ done: true }), { release: true });
+  await assert.rejects(readBackgroundResponseBytes({ body: completed.body }), /release failure/);
+  assert.deepEqual(completed.stats, { reads: 1, cancels: 0, releases: 1 });
+});
+
 test("MIG-0610: ordinary background seed and measured responses require the live build tag", async () => {
   const tag = "invocation-1", base = "http://127.0.0.1:8789";
   for (const route of ["/__bench/noop", "/__bench/seed", "/__bench/scheduled?cron=15%20*%20*%20*%20*", "/__bench/job?job=score-recalc"]) {
     for (const mode of ["exact", "exact-error", "missing", "foreign", "old", "combined",
       "redirected", "redirect-error", "exited-before", "exited-headers", "exited-body", "body-error"]) {
-      let calls = 0, drains = 0, cancels = 0, live = mode !== "exited-before";
+      let calls = 0, drains = 0, cancels = 0, readerCancels = 0, releases = 0, live = mode !== "exited-before";
       const fetchImpl = async (url, options) => {
         calls++;
         assert.equal(url, base + route);
@@ -3338,12 +3428,23 @@ test("MIG-0610: ordinary background seed and measured responses require the live
           status: mode === "exact-error" ? 503 : 200,
           redirected: mode === "redirected",
           headers: { get(name) { assert.equal(name, "X-FlameNode-Bench-Build"); return value; } },
-          body: { cancel() { cancels++; return new Promise(() => {}); } },
-          async arrayBuffer() {
-            drains++;
-            if (mode === "body-error") throw new Error("body failure");
-            if (mode === "exited-body") live = false;
-            return new Uint8Array([111, 107]).buffer;
+          body: {
+            cancel() { cancels++; return new Promise(() => {}); },
+            getReader() {
+              drains++;
+              let first = true;
+              return {
+                async read() {
+                  if (mode === "body-error") throw new Error("body failure");
+                  if (!first) return { done: true };
+                  first = false;
+                  if (mode === "exited-body") live = false;
+                  return { done: false, value: new Uint8Array([111, 107]) };
+                },
+                cancel() { readerCancels++; return new Promise(() => {}); },
+                releaseLock() { releases++; },
+              };
+            },
           },
         };
       };
@@ -3356,6 +3457,8 @@ test("MIG-0610: ordinary background seed and measured responses require the live
       assert.equal(calls, mode === "exited-before" ? 0 : 1);
       assert.equal(drains, ["exact", "exact-error", "exited-body", "body-error"].includes(mode) ? 1 : 0);
       assert.equal(cancels, ["missing", "foreign", "old", "combined", "redirected", "exited-headers"].includes(mode) ? 1 : 0);
+      assert.equal(readerCancels, mode === "body-error" ? 1 : 0);
+      assert.equal(releases, drains);
     }
   }
 });
