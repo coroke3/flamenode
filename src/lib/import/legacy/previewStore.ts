@@ -340,6 +340,61 @@ function serializedBytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
 
+// Reserve changing scalar metadata only: neither the plan nor the immutable
+// skip snapshots need a second serialization. The projection has required
+// fields in both states, so its JSON member-length delta is additive.
+// A 32-digit string placeholder exceeds the JSON width of any JS number.
+// Include both claim and completion metadata, although normal states do not
+// contain both simultaneously.
+function lifecycleHeadroom(record: StoredPreview): number {
+  const { status, attempt, expiresAt, claimId, claimExpiresAt, completedAt } = record;
+  const { stage, index, counts } = record.progress;
+  const current = {
+    status, attempt, expiresAt, claimId, claimExpiresAt, completedAt,
+    progress: { stage, index, counts },
+  };
+  const maxNumber = "0".repeat(32);
+  const normalClaimId = "0".repeat(32);
+  const largest = {
+    status: "completed",
+    attempt: maxNumber,
+    expiresAt: maxNumber,
+    claimId: typeof claimId === "string" &&
+      serializedBytes(JSON.stringify(claimId)) > serializedBytes(JSON.stringify(normalClaimId))
+      ? claimId : normalClaimId,
+    claimExpiresAt: maxNumber,
+    completedAt: maxNumber,
+    progress: {
+      stage: "custom_questions",
+      index: Number.MAX_SAFE_INTEGER,
+      counts: Object.fromEntries(Object.entries(counts).map(([key, value]) => [
+        key, Number.isSafeInteger(value) && value >= 0 ? Number.MAX_SAFE_INTEGER : value,
+      ])),
+    },
+  };
+  return Math.max(0, serializedBytes(JSON.stringify(largest)) - serializedBytes(JSON.stringify(current)));
+}
+
+// Reserve future progress/claim growth before admitting a preview or D1 step.
+// Check every PUT against the unchanged bounded-reader cap. A legacy record
+// without sufficient headroom stays intact; never imply prior D1 rollback.
+function serializePreviewForPut(
+  record: StoredPreview,
+  phase: "create" | "claim" | "write",
+): string {
+  const raw = JSON.stringify(record);
+  const headroom = phase === "write" ? 0 : lifecycleHeadroom(record);
+  if (serializedBytes(raw) + headroom > MAX_STORED_PLAN_BYTES) {
+    throw new LegacyImportPreviewError(
+      phase === "create"
+        ? "正規化後のplanが大きすぎます。ファイルを分割してください。"
+        : "保存済みpreview planの進捗を安全に保存する容量が不足しています。既存の進捗を保持したまま管理者に確認してください。",
+      "plan_too_large",
+    );
+  }
+  return raw;
+}
+
 async function readStoredPreviewObject(object: R2ObjectBody): Promise<StoredPreview> {
   if (
     typeof object.size === "number" &&
@@ -347,57 +402,79 @@ async function readStoredPreviewObject(object: R2ObjectBody): Promise<StoredPrev
       object.size < 0 ||
       object.size > MAX_STORED_PLAN_BYTES)
   ) {
-    await cancelR2BodyBestEffort(object);
+    void cancelR2BodyBestEffort(object).catch(() => undefined);
     throw new LegacyImportPreviewError(
       "保存済みpreview planが大きすぎます。再度プレビューしてください。",
       "plan_too_large",
     );
   }
-  return parseStoredPreview(await object.text());
+  // Bound the actual streamed body before allocating or parsing the full JSON.
+  // R2 size metadata can be absent or wrong; never trust it as the sole limit.
+  const stream = object.body;
+  if (stream) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    // Transport fragmentation must not grow the decoded array independently
+    // of its byte budget. At most 65 strings with a reusable 8 KiB block.
+    const block = new Uint8Array(8 * 1024);
+    let used = 0;
+    let bytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!(value instanceof Uint8Array)) throw new TypeError("invalid R2 stream chunk");
+        bytes += value.byteLength;
+        if (bytes > MAX_STORED_PLAN_BYTES) {
+          throw new LegacyImportPreviewError(
+            "保存済みpreview planが大きすぎます。再度プレビューしてください。",
+            "plan_too_large",
+          );
+        }
+        for (let offset = 0; offset < value.byteLength;) {
+          const take = Math.min(block.length - used, value.byteLength - offset);
+          block.set(value.subarray(offset, offset + take), used);
+          used += take;
+          offset += take;
+          if (used === block.length) {
+            chunks.push(decoder.decode(block, { stream: true }));
+            used = 0;
+          }
+        }
+      }
+      chunks.push(decoder.decode(block.subarray(0, used)));
+    } catch (cause) {
+      // Initiate cleanup once, but never let a stalled or failed cancellation
+      // hide the original read/size error or delay releasing the reader lock.
+      try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+      throw cause;
+    } finally {
+      reader.releaseLock();
+    }
+    return parseStoredPreview(chunks.join(""));
+  }
+  // Fallback for non-stream test adapters. Still check bytes before JSON parse.
+  const raw = await object.text();
+  if (serializedBytes(raw) > MAX_STORED_PLAN_BYTES) {
+    throw new LegacyImportPreviewError(
+      "保存済みpreview planが大きすぎます。再度プレビューしてください。",
+      "plan_too_large",
+    );
+  }
+  return parseStoredPreview(raw);
 }
 
-export function estimateLegacyImportStoredPlanBytes(input: {
-  authUserId: string;
-  strategy: LegacyImportStrategy;
-  plan: CanonicalLegacyPlan;
-}): number {
-  const record: StoredPreview = {
-    version: PREVIEW_VERSION,
-    previewToken: "0".repeat(32),
-    authUserId: input.authUserId,
-    strategy: input.strategy,
-    planHash: "0".repeat(64),
-    plan: input.plan,
-    createdAt: 0,
-    expiresAt: 0,
-    status: "ready",
-    attempt: 0,
-    progress: {
-      stage: "system_user",
-      index: 0,
-      counts: {
-        createdEvents: 0,
-        replacedEvents: 0,
-        skippedEvents: 0,
-        createdVideos: 0,
-        replacedVideos: 0,
-        skippedVideos: 0,
-        createdXUsers: 0,
-        createdAuthUsers: 0,
-        createdSoftwares: 0,
-        createdCustomQuestions: 0,
-        reusedCustomQuestions: 0,
-      },
-      skipExistingEventIds: [],
-      skipExistingVideoIds: [],
-    },
-  };
-  return serializedBytes(JSON.stringify(record));
-}
-
-function putOptions(record: StoredPreview, etagMatches?: string): R2PutOptions {
+/** MIG-0645: exact CURRENT R2 stored-preview size estimator now shared with Hono. */
+export { estimateLegacyImportStoredPlanBytes } from "@flamenode/server-core/legacyImport/previewEstimate";
+function putOptions(record: StoredPreview, ...expected: [] | [etagMatches: string]): R2PutOptions {
+  // Only initial creation may omit the condition. A malformed GET receipt
+  // must not turn a claim/progress/completion/release CAS into a blind PUT.
+  if (expected.length === 1 && (typeof expected[0] !== "string" || expected[0].trim() === "")) {
+    throw new LegacyImportPreviewError("preview planの更新条件を確認できません。再度お試しください。", "claim_conflict");
+  }
   return {
-    ...(etagMatches ? { onlyIf: { etagMatches } } : {}),
+    ...(expected.length === 1 ? { onlyIf: { etagMatches: expected[0] } } : {}),
     httpMetadata: { contentType: "application/json; charset=utf-8" },
     customMetadata: {
       preview_version: String(PREVIEW_VERSION),
@@ -474,13 +551,7 @@ export async function createLegacyImportPreview(
       skipExistingVideoIds,
     },
   };
-  const serialized = JSON.stringify(record);
-  if (serializedBytes(serialized) > MAX_STORED_PLAN_BYTES) {
-    throw new LegacyImportPreviewError(
-      "正規化後のplanが大きすぎます。ファイルを分割してください。",
-      "plan_too_large",
-    );
-  }
+  const serialized = serializePreviewForPut(record, "create");
   const key = await previewKey(input.authUserId, previewToken);
   const stored = await safeBucket.put(key, serialized, putOptions(record));
   if (!stored) {
@@ -562,7 +633,7 @@ export async function claimLegacyImportPreview(
   };
   const claimedObject = await safeBucket.put(
     key,
-    JSON.stringify(claimed),
+    serializePreviewForPut(claimed, "claim"),
     putOptions(claimed, object.etag),
   );
   if (!claimedObject) {
@@ -605,7 +676,9 @@ export async function claimLegacyImportPreview(
     const current = await safeBucket.get(key);
     if (!current) return null;
     const currentRecord = await readStoredPreviewObject(current);
-    if (currentRecord.claimId !== claimId || currentRecord.status !== "claimed") return null;
+    // Bind the lease to its generation as well as its opaque claim ID.
+    if (currentRecord.claimId !== claimId || currentRecord.status !== "claimed" ||
+        currentRecord.attempt !== claimed.attempt) return null;
     const currentNow = claimClock();
     if (currentRecord.expiresAt <= currentNow || (currentRecord.claimExpiresAt ?? 0) <= currentNow) {
       return null;
@@ -648,7 +721,7 @@ export async function claimLegacyImportPreview(
             claimExpiresAt: undefined,
             expiresAt: previewExpiresAt(current.record.createdAt, now),
           };
-      const advanced = await safeBucket.put(key, JSON.stringify(next), putOptions(next, current.object.etag));
+      const advanced = await safeBucket.put(key, serializePreviewForPut(next, "write"), putOptions(next, current.object.etag));
       if (!advanced) {
         throw new LegacyImportPreviewError("preview progress update conflicted", "claim_conflict");
       }
@@ -679,7 +752,7 @@ export async function claimLegacyImportPreview(
       };
       const stored = await safeBucket.put(
         key,
-        JSON.stringify(completed),
+        serializePreviewForPut(completed, "write"),
         putOptions(completed, current.object.etag),
       );
       if (!stored) {
@@ -701,7 +774,7 @@ export async function claimLegacyImportPreview(
       };
       const released = await safeBucket.put(
         key,
-        JSON.stringify(ready),
+        serializePreviewForPut(ready, "write"),
         putOptions(ready, current.object.etag),
       );
       if (!released) {
