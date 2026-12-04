@@ -124,7 +124,7 @@ test("MIG-0715 U03 rejected permissions show Hono message and never report a ref
   const priorFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({
     ok: false, message: "権限がありません。",
-  }), { status: 403 });
+  }), { status: 403, headers: { "content-type": "application/json" } });
   try {
     const m = await mount();
     await press(button(m.container, "変更"));
@@ -508,7 +508,7 @@ test("MIG-0715 U03: direct write 401 retires standalone manager even if host is 
 test("MIG-0715 U03: non-401 JSON cannot forge session loss and a retired 401 cannot affect new authority",async()=>{
   const prior=globalThis.fetch;
   let lost=0,writes=0,resolveOld;
-  globalThis.fetch=async()=>{writes++;return new Response(JSON.stringify({ok:false,message:"known denial",sessionLost:true}),{status:403})};
+  globalThis.fetch=async()=>{writes++;return new Response(JSON.stringify({ok:false,message:"known denial",sessionLost:true}),{status:403,headers:{"content-type":"application/json"}})};
   const m=await mount({onSessionLost:()=>{lost++}});
   try{
     await press(button(m.container,"変更"));await press(button(m.container,"解除する"));

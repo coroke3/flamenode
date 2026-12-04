@@ -534,7 +534,7 @@ test("MIG-0715 U02/U04: typed permission preflight and complete write acknowledg
       { granted: [], revoked: ["共同作者"], unchanged: 0 }],
   ]) {
     for (const range of [null, "", "bytes 0-9/100"]) {
-      for (const [status, expected] of [[200, range === null ? "ok" : "unavailable"], [401, "anonymous"], [409, "ok"], [503, "unavailable"]]) {
+      for (const [status, expected] of [[200, range === null ? "ok" : "unavailable"], [401, "anonymous"], [409, range === null ? "ok" : "unavailable"], [503, "unavailable"]]) {
         let calls = 0, reads = 0;
         const fetchFn = async (path, init) => {
           calls++;
@@ -552,7 +552,7 @@ test("MIG-0715 U02/U04: typed permission preflight and complete write acknowledg
         assert.equal(calls, 0);
         assert.equal((await dispatch(input, fetchFn)).status, expected);
         assert.equal(calls, 1);
-        assert.equal(reads, status === 409 || (status === 200 && range === null) ? 1 : 0);
+        assert.equal(reads, (status === 409 || status === 200) && range === null ? 1 : 0);
       }
     }
   }
