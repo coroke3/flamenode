@@ -565,9 +565,17 @@ export function extractConfigRows(source,config) {
 export function readInventoryRows(markdown) {
   // Read only the first inventory table. Later subsection tables are
   // explanatory decision proposals, not Wrangler declaration records.
-  const body=markdown.replace(/\r\n/g,"\n")
-    .split("## 1. Tracked code-side inventory")[1]
-    ?.split(/\n#{2,6}\s/)[0];
+  const normalized=markdown.replace(/\r\n/g,"\n");
+  const sectionOne=[...normalized.matchAll(/^ {0,3}## 1\. Tracked code-side inventory[ \t]*$/gm)];
+  const sectionTwo=[...normalized.matchAll(/^ {0,3}## 2\. Production traffic and usage observation — MIG-0901 only[ \t]*$/gm)];
+  // Only one ordered pair of canonical headings can delimit the ledger.
+  // An inline mention, duplicate section or missing production section
+  // must not silently narrow the set of audited rows.
+  if(sectionOne.length!==1 || sectionTwo.length!==1 ||
+      sectionOne[0].index>=sectionTwo[0].index)
+    throw Error("inventory sections 1 and 2 required exactly once in order");
+  const body=normalized.slice(sectionOne[0].index+sectionOne[0][0].length,sectionTwo[0].index)
+    .split(/\n {0,3}#{2,6}\s/)[0];
   if(!body) throw Error("inventory sections 1 and 2 required");
   // All nonblank lines between the table header and the audited count marker
   // belong to the table. Filtering only pipe-prefixed lines silently discards

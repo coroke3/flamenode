@@ -703,6 +703,25 @@ test("T69: inventory table count marker is required to delimit audited rows",()=
   assert.throws(()=>readInventoryRows(docs.replace(
     "**Counts (tracked source only):**","**Unverified counts:**")),
     /inventory table boundaries missing/);
+  const first="## 1. Tracked code-side inventory";
+  const second="## 2. Production traffic and usage observation — MIG-0901 only";
+  for(const [name,changed] of [
+    ["missing first",docs.replace(first,"## 1. Other section")],
+    ["inline first",docs.replace(first,"See "+first)],
+    ["suffixed first",docs.replace(first,first+" (draft)")],
+    ["duplicate first",docs+"\n"+first+"\n"],
+    ["indented duplicate first",docs+"\n  "+first+"\n"],
+    ["missing second",docs.replace(second,"## Production observations")],
+    ["duplicate second",docs+"\n"+second+"\n"],
+    ["out of order",second+"\n"+docs.replace(second,"## Production observations")],
+  ]) {
+    assert.throws(()=>readInventoryRows(changed),
+      /inventory sections 1 and 2 required exactly once in order/,name);
+  }
+  // CRLF and normal Markdown heading whitespace do not change the records.
+  const padded=docs.replace(first,"  "+first+"  ").replace(second,second+"  ");
+  assert.deepEqual(readInventoryRows(padded),readInventoryRows(docs));
+  assert.deepEqual(readInventoryRows(padded.replaceAll("\n","\r\n")),readInventoryRows(docs));
 });
 
 test("T70: duplicate or early count markers cannot hide a damaged row",()=>{
