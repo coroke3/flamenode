@@ -1618,3 +1618,38 @@ test("U02b duplicate producer artifact refuses without reading bodies or scannin
     }
   }
 });
+
+test("U02b nested unique-member admission preserves the existing generated module on rejection", async t => {
+  const { parseUniqueSnapshotJson } = await import("../../site/src/lib/publicDataLoader.ts");
+  const f = boundedEmitterFixture(t);
+  const good = snapshot(statsA);
+  const expected = createAboutStatsBundleDescriptor(good, 7);
+  const leaf = '{"leaf":1,"sibling":{"leaf":1},"note":"\\\" : { [ ] }"}';
+  for (const depth of [0, 1, 16, 256, 4096, 8192]) {
+    const opens = [], closes = [];
+    for (let i = 0; i < depth; i++) {
+      opens.push(i % 2 ? '{"layer":' : '[');
+      closes.push(i % 2 ? '}' : ']');
+    }
+    const wrap = body => good.slice(0, -1) + ',"fixtureMetadata":' +
+      opens.join("") + body + closes.slice().reverse().join("") + '}';
+    for (const atLimit of [false, true]) {
+      const pad = raw => atLimit ? raw + " ".repeat(ABOUT_STATS_BUNDLE_MAX_BYTES - Buffer.byteLength(raw)) : raw;
+      const valid = pad(wrap(leaf));
+      assert.doesNotThrow(() => parseUniqueSnapshotJson(valid));
+      fs.writeFileSync(f.input, valid);
+      assert.deepEqual(f.call().descriptor, expected);
+      const previous = fs.readFileSync(f.output);
+      const inventory = fs.readdirSync(path.dirname(f.output)).sort();
+      for (const duplicate of ['"leaf":1,"leaf":1,', '"leaf":1,"l\\u0065af":1,']) {
+        const invalid = pad(wrap(leaf.replace('"leaf":1,', duplicate)));
+        assert.throws(() => parseUniqueSnapshotJson(invalid), /Ambiguous snapshot JSON member/);
+        assert.throws(() => createAboutStatsBundleDescriptor(invalid, 7), /invalid snapshot JSON/);
+        fs.writeFileSync(f.input, invalid);
+        assert.throws(f.call, /invalid snapshot JSON/);
+        assert.deepEqual(fs.readFileSync(f.output), previous);
+        assert.deepEqual(fs.readdirSync(path.dirname(f.output)).sort(), inventory);
+      }
+    }
+  }
+});
