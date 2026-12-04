@@ -7850,6 +7850,25 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       fs.writeFileSync(approvedPath, JSON.stringify(invalid));
       assert.throws(() => verifyBenchmarkReportFiles(args), /separate approved source\/plan JSON/);
     }
+    // JSON.parse accepts duplicate members, including escaped spellings
+    // and identical values. The separately approved source/plan must be unambiguous.
+    for (const ambiguous of [
+      '{"expectedCommit":' + JSON.stringify("b".repeat(40)) + ',' + approvedJson.slice(1),
+      '{"expectedCommit":' + JSON.stringify(sha) + ',' + approvedJson.slice(1),
+      '{"expected\\u0053cenarioIds":[],' + approvedJson.slice(1),
+      '{"expectedScenarioIds":' + JSON.stringify([{ nested: '}:["\\' }]) + ',' + approvedJson.slice(1),
+    ]) {
+      fs.writeFileSync(approvedPath, ambiguous);
+      assert.throws(() => verifyBenchmarkReportFiles(args), /separate approved source\/plan JSON/);
+    }
+    const equivalentPlan = JSON.stringify({
+      expectedScenarioIds: approved.expectedScenarioIds, expectedCommit: sha,
+    }, null, 2).replace('"expectedCommit"', '"expected\\u0043ommit"');
+    fs.writeFileSync(approvedPath, equivalentPlan);
+    assert.deepEqual(verifyBenchmarkReportFiles(args), {
+      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
+    });
     for (const invalid of [
       { ...approved, expectedCommit: "b".repeat(40) },
       { ...approved, expectedScenarioIds: approved.expectedScenarioIds.slice(1) },

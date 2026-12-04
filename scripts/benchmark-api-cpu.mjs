@@ -5808,9 +5808,19 @@ export function verifyBenchmarkReportFiles(argv) {
       typeof value !== "string" || !value || value.startsWith("--") || value.includes("\0"))) {
     throw new Error("usage: --verify-report REPORT.json --approved-plan APPROVED.json (standalone read-only mode)");
   }
-  const approved = JSON.parse(fs.readFileSync(argv[3], "utf8"));
+  const approvedSource = fs.readFileSync(argv[3], "utf8");
+  const approved = JSON.parse(approvedSource);
+  // JSON.parse validates syntax but silently collapses duplicate member
+  // names. Require exactly two raw top-level members as well as two
+  // parsed keys. Ignore colons and brackets within complete string tokens.
+  let depth = 0, memberCount = 0;
+  for (const [token] of approvedSource.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:]/g)) {
+    if (token === "{" || token === "[") depth++;
+    else if (token === "}" || token === "]") depth--;
+    else if (token === ":" && depth === 1) memberCount++;
+  }
   if (!approved || typeof approved !== "object" || Array.isArray(approved)
-    || Object.keys(approved).length !== 2
+    || memberCount !== 2 || Object.keys(approved).length !== 2
     || !Object.hasOwn(approved, "expectedCommit") || !Object.hasOwn(approved, "expectedScenarioIds")) {
     throw new Error("benchmark verification requires a separate approved source/plan JSON");
   }
