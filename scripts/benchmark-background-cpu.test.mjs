@@ -1533,6 +1533,144 @@ test("MIG-0610 T00: reject non-enumerable trace fields that structuredClone woul
   }
 });
 
+test("MIG-0610 T00: reject binary result metadata that native structuredClone would discard", async () => {
+  class CustomBytes extends Uint8Array {}
+  class CustomBuffer extends ArrayBuffer {}
+  let getterCalls = 0;
+  const decorated = (value, target = value) => {
+    Object.defineProperty(target, "extra", { value: "not-in-clone", enumerable: true });
+    return value;
+  };
+  const accessor = new Uint8Array([1, 2, 3]);
+  Object.defineProperty(accessor, "hidden", { get() { getterCalls++; return 1; } });
+  const symbol = new ArrayBuffer(2);
+  Object.defineProperty(symbol, Symbol("metadata"), { value: 7 });
+  const backing = new Uint8Array(new ArrayBuffer(5), 1, 3);
+  const bad = [
+    decorated(new ArrayBuffer(1)), decorated(new Uint8Array([1])),
+    decorated(backing, backing.buffer), accessor, symbol, new CustomBytes(2),
+    new CustomBuffer(2), new Uint8Array(new CustomBuffer(3)), Buffer.alloc(2),
+  ];
+  if (Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable")) {
+    const growable = new ArrayBuffer(2, { maxByteLength: 4 });
+    bad.push(growable, new Uint8Array(growable));
+  }
+  const provider = value => ({
+    prepare() { return { async first() { return value; } }; },
+    async batch() { throw Error("unexpected batch"); },
+    async exec() { throw Error("unexpected exec"); },
+  });
+  const sql = "SELECT value";
+  for (const settlementMode of ["serial-v1", "causal-v2"]) {
+    const entry = (result, args) => ({
+      settlement: settlementMode, request: { op: "first", sql, binds: [], args }, result,
+      ...(settlementMode === "causal-v2" ? { dispatchOrder: 0, settlementOrder: 1 } : {}),
+    });
+    for (const value of bad) for (const args of [[], ["value"]]) {
+      const result = args.length ? value : { value };
+      const recorder = createStrictD1TraceRecorder(provider(result), { settlementMode });
+      await assert.rejects(() => recorder.db.prepare(sql).first(...args), /unsupported binary metadata/);
+      assert.throws(() => recorder.snapshot(), /incomplete or failed/);
+      await assert.rejects(async () => recorder.db.prepare(sql).first(...args), /already invalid/);
+      assert.throws(() => createStrictD1TraceReplay([entry(result, args)], { settlementMode }), /invalid D1 replay trace/);
+    }
+    for (const value of [
+      new ArrayBuffer(0), new ArrayBuffer(8), new Uint8Array(0),
+      new Uint8Array([1, 2, 3, 4]).subarray(1, 3),
+      new Uint8Array(new ArrayBuffer(256 * 1024), 3, 1),
+    ]) {
+      for (const args of [[], ["value"]]) {
+        const result = args.length ? value : { value };
+        const recorder = createStrictD1TraceRecorder(provider(result), { settlementMode });
+        assert.deepEqual(await recorder.db.prepare(sql).first(...args), result);
+        const trace = recorder.seal();
+        const replay = createStrictD1TraceReplay(trace, { settlementMode });
+        const copied = await replay.db.prepare(sql).first(...args);
+        assert.deepEqual(copied, result);
+        const binary = args.length ? copied : copied.value;
+        assert.equal(Object.getPrototypeOf(binary), Object.getPrototypeOf(value));
+        if (value instanceof Uint8Array) {
+          assert.equal(binary.byteOffset, value.byteOffset);
+          assert.equal(binary.buffer.byteLength, value.buffer.byteLength);
+        }
+        replay.seal();
+        recorder.assertSealed();
+        replay.assertSealed();
+      }
+    }
+  }
+  assert.equal(getterCalls, 0);
+});
+
+
+test("MIG-0610 T00: refuse result prototypes and descriptor state lost by structuredClone", async () => {
+  class CustomArray extends Array {}
+  const field = (value, writable, configurable) => Object.defineProperty({}, "value", {
+    value, enumerable: true, writable, configurable,
+  });
+  const lengthLocked = () => Object.defineProperty([1], "length", { writable: false });
+  const cases = [
+    ["first", () => Object.assign(Object.create(null), { value: 1 })],
+    ["first", () => ({ value: new CustomArray(1, 2) })],
+    ["first", () => ({ value: Object.setPrototypeOf([1], null) })],
+    ["first", () => field(1, false, true)],
+    ["first", () => field(1, true, false)],
+    ["all", () => ({ success: true, results: [Object.seal({ value: 1 })] })],
+    ["all", () => ({ success: true, results: new CustomArray({ value: 1 }) })],
+    ["run", () => ({ success: true, meta: Object.freeze({ changes: 1 }) })],
+    ["raw", () => [lengthLocked()]],
+    ["raw", () => [Object.defineProperty([1], "0", { writable: false })]],
+    ["batch", () => Object.preventExtensions([{ success: true, results: [] }])],
+    ["exec", () => Object.preventExtensions({ count: 1, duration: 0 })],
+    ["first", () => ({ value: Object.preventExtensions(new ArrayBuffer(2)) })],
+    ["first", () => ({ value: Object.preventExtensions(new Uint8Array(2)) })],
+    ["first", () => ({ value: new Uint8Array(Object.preventExtensions(new ArrayBuffer(4))) })],
+  ];
+  const sql = "SELECT value";
+  const request = op => op === "batch" ? { op, statements: [{ sql, binds: [] }] }
+    : op === "exec" ? { op, sql } : { op, sql, binds: [], args: [] };
+  const call = (db, op) => op === "batch" ? db.batch([db.prepare(sql)])
+    : op === "exec" ? db.exec(sql) : db.prepare(sql)[op]();
+  for (const settlementMode of ["serial-v1", "causal-v2"]) {
+    const mode = { settlementMode };
+    const entry = (op, result) => ({
+      settlement: settlementMode, request: request(op), result,
+      ...(settlementMode === "causal-v2" ? { dispatchOrder: 0, settlementOrder: 1 } : {}),
+    });
+    const provider = result => {
+      const terminal = async () => result;
+      return { prepare: () => ({ first: terminal, all: terminal, run: terminal, raw: terminal }),
+        batch: terminal, exec: terminal };
+    };
+    for (const [op, build] of cases) {
+      const result = build();
+      const recorder = createStrictD1TraceRecorder(provider(result), mode);
+      await assert.rejects(async () => call(recorder.db, op), /invalid D1 trace data: unsupported result/);
+      assert.throws(() => recorder.snapshot(), /incomplete or failed/);
+      await assert.rejects(async () => call(recorder.db, op), /already invalid/);
+      assert.throws(() => createStrictD1TraceReplay([entry(op, result)], mode), /invalid D1 replay trace/);
+    }
+    const shared = { label: "雪😀" };
+    const good = { nested: [shared, shared, undefined, -0], sparse: Array(2),
+      bytes: new Uint8Array(new ArrayBuffer(6), 1, 3) };
+    const recorder = createStrictD1TraceRecorder(provider(good), mode);
+    assert.equal(await recorder.db.prepare(sql).first(), good);
+    const replay = createStrictD1TraceReplay(recorder.seal(), mode);
+    const result = await replay.db.prepare(sql).first();
+    assert.deepEqual(result, good);
+    assert.notEqual(result, good);
+    assert.equal(result.nested[0], result.nested[1], "alias identity within the same receipt survives clone");
+    assert.equal(Object.is(result.nested[3], -0), true);
+    assert.equal(Object.hasOwn(result.sparse, "0"), false);
+    assert.equal(Object.isExtensible(result), true);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(result, "nested"),
+      { value: result.nested, enumerable: true, writable: true, configurable: true });
+    replay.seal();
+    recorder.assertSealed();
+    replay.assertSealed();
+  }
+});
+
 test("MIG-0610 T00: invocation input tape preserves exact logical time, UUID and random order", async () => {
   const ids = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
   const times = [1760000000000, 1760000001001];

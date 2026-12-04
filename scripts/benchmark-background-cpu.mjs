@@ -404,13 +404,15 @@ function d1TraceTextBytes(value) {
   }
   return n;
 }
-function d1TraceOwnValue(obj, key, requireEnumerable = false) {
+function d1TraceOwnValue(obj, key, requireEnumerable = false, requireOrdinaryDescriptor = false) {
   const d = Object.getOwnPropertyDescriptor(obj, key);
   // structuredClone does not preserve non-enumerable record properties or
   // array elements. A consumer could observe them during capture but not replay.
   // Array length is structural metadata, not a cloned enumerable field.
   if (!d || !Object.hasOwn(d, "value") || (requireEnumerable && !d.enumerable))
     throw Error("invalid D1 trace data");
+  if (requireOrdinaryDescriptor && (!d.writable || !d.configurable))
+    throw Error("invalid D1 trace data: unsupported result descriptor");
   return d.value;
 }
 function d1TraceBufferBytes(buffer) {
@@ -418,7 +420,7 @@ function d1TraceBufferBytes(buffer) {
   new Uint8Array(buffer, 0, 0); // reject detached storage without copying it
   return n;
 }
-function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
+function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET, requireResultCloneParity = false) {
   let bytes = 0;
   const active = new Set();
   const charge = n => {
@@ -432,28 +434,54 @@ function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
     if (typeof v === "number" && Number.isFinite(v)) return;
     if (typeof v === "string") { charge(d1TraceTextBytes(v)); return; }
     if (typeof v !== "object") throw Error("invalid D1 trace data");
+    // Capture exposes the original provider result, replay exposes its
+    // clone. Reject observable prototype/descriptor/extensibility changes
+    // in RESULT graphs before copying; generic request/evidence sizing is
+    // unchanged. This is a conservative diagnostic admission contract.
+    if (requireResultCloneParity && !Object.isExtensible(v))
+      throw Error("invalid D1 trace data: unsupported result extensibility");
     if (v instanceof Uint8Array || v instanceof ArrayBuffer) {
-      const buffer = v instanceof ArrayBuffer ? v : Object.getOwnPropertyDescriptor(
-        Object.getPrototypeOf(Uint8Array.prototype), "buffer").get.call(v);
+      const isBuffer = v instanceof ArrayBuffer;
+      const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+      const buffer = isBuffer ? v : Object.getOwnPropertyDescriptor(typedArray, "buffer").get.call(v);
       // structuredClone copies a typed view's entire backing buffer.
       const n = d1TraceBufferBytes(buffer);
       if (n > D1_TRACE_TEXT_LIMIT) throw Error("D1 trace byte budget exceeded");
       charge(n);
+      if (requireResultCloneParity && !Object.isExtensible(buffer))
+        throw Error("invalid D1 trace data: unsupported result extensibility");
+      // The cloned binary value must retain its observable storage kind and
+      // metadata. Native clone drops added properties and custom prototypes.
+      // D1 trace evidence supports fixed-length, undecorated intrinsic buffers
+      // and Uint8Array views only; ordinary binary bind snapshotting is separate.
+      if (Object.getPrototypeOf(buffer) !== ArrayBuffer.prototype ||
+          Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable")?.get.call(buffer) === true ||
+          Reflect.ownKeys(buffer).length !== 0 ||
+          (!isBuffer && (Object.getPrototypeOf(v) !== Uint8Array.prototype ||
+            Reflect.ownKeys(v).length !== Object.getOwnPropertyDescriptor(typedArray, "length").get.call(v)))) {
+        throw Error("invalid D1 trace data: unsupported binary metadata");
+      }
       return;
     }
     if (active.has(v)) throw Error("invalid D1 trace data: cycle");
-    if (!Array.isArray(v) && ![Object.prototype, null].includes(Object.getPrototypeOf(v)))
+    const array = Array.isArray(v);
+    const prototype = Object.getPrototypeOf(v);
+    if (requireResultCloneParity && prototype !== (array ? Array.prototype : Object.prototype))
+      throw Error("invalid D1 trace data: unsupported result prototype");
+    if (!array && ![Object.prototype, null].includes(prototype))
       throw Error("invalid D1 trace data");
     active.add(v);
-    if (Array.isArray(v)) {
+    if (array) {
       const length = d1TraceOwnValue(v, "length");
+      if (requireResultCloneParity && !Object.getOwnPropertyDescriptor(v, "length").writable)
+        throw Error("invalid D1 trace data: unsupported result descriptor");
       if (length > D1_TRACE_MAX_ITEMS) throw Error("D1 trace byte budget exceeded");
       charge(length * 8);
       for (const key of Reflect.ownKeys(v)) {
         if (key === "length") continue;
         if (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/.test(key) ||
             Number(key) >= length) throw Error("invalid D1 trace array property");
-        visit(d1TraceOwnValue(v, key, true), depth + 1);
+        visit(d1TraceOwnValue(v, key, true, requireResultCloneParity), depth + 1);
       }
     } else {
       const keys = Reflect.ownKeys(v);
@@ -461,7 +489,7 @@ function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
       for (const key of keys) {
         if (typeof key !== "string") throw Error("invalid D1 trace data");
         charge(16 + d1TraceTextBytes(key));
-        visit(d1TraceOwnValue(v, key, true), depth + 1);
+        visit(d1TraceOwnValue(v, key, true, requireResultCloneParity), depth + 1);
       }
     }
     active.delete(v);
@@ -527,7 +555,7 @@ function validateD1TraceInput(trace, settlementMode) {
       lastDispatch = dispatch;
     }
     total += D1_TRACE_ENTRY_OVERHEAD + measureD1TracePart(d1TraceOwnValue(entry, "request", true));
-    if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result", true));
+    if (Object.hasOwn(entry, "result")) total += measureD1TracePart(d1TraceOwnValue(entry, "result", true), D1_TRACE_PART_BUDGET, true);
     if (total > D1_TRACE_TOTAL_BUDGET) throw Error("D1 trace byte budget exceeded");
   }
   // Two unique, in-range events per entry imply a complete event permutation.
@@ -912,9 +940,9 @@ export function createStrictD1TraceRecorder(realDb, { settlementMode = D1_TRACE_
         // cancelled or rolled back by this adapter; never admit its receipt.
         if (closed) return invalidate("D1 trace recording aborted before settlement");
         validateD1TraceResult(entry.request, result);
-        const bytes = measureD1TracePart(result, Math.min(D1_TRACE_PART_BUDGET, D1_TRACE_TOTAL_BUDGET - traceBytes));
+        const bytes = measureD1TracePart(result, Math.min(D1_TRACE_PART_BUDGET, D1_TRACE_TOTAL_BUDGET - traceBytes), true);
         const savedResult = structuredClone(result);
-        reserve(Math.max(bytes, measureD1TracePart(savedResult)));
+        reserve(Math.max(bytes, measureD1TracePart(savedResult, D1_TRACE_PART_BUDGET, true)));
         validateD1TraceResult(entry.request, savedResult);
         entry.result = savedResult;
         if (causal) entry.settlementOrder = eventOrder++;
