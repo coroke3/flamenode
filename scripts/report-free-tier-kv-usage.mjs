@@ -90,6 +90,12 @@ export function validateCompletedUtcDate(date, now = new Date()) {
   return { valid: true };
 }
 
+function isCanonicalUtcDate(value) {
+  if (typeof value !== "string" || !/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) return false;
+  const parsed = new Date(value + "T00:00:00.000Z");
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
 function baseReport(date, reason, details = {}) {
   return {
     service: "report-free-tier-kv-usage",
@@ -113,6 +119,7 @@ function comparison(estimate, limit, basis = "adaptive_estimate") {
 }
 
 export function buildKvUsageReport({ date, operationsRows, storageRows }) {
+  if (!isCanonicalUtcDate(date)) return baseReport(date, "invalid_utc_date");
   if (!Array.isArray(operationsRows) || operationsRows.length === 0) {
     return baseReport(date, "missing_operations_dataset");
   }
@@ -267,7 +274,16 @@ export function buildKvUsageReport({ date, operationsRows, storageRows }) {
   };
 }
 
-export async function fetchKvAnalytics({ accountId, apiToken, date, fetchImpl = globalThis.fetch, timeoutMs = KV_ANALYTICS_TIMEOUT_MS }) {
+export async function fetchKvAnalytics({
+  accountId,
+  apiToken,
+  date,
+  now = new Date(),
+  fetchImpl = globalThis.fetch,
+  timeoutMs = KV_ANALYTICS_TIMEOUT_MS,
+}) {
+  const validation = validateCompletedUtcDate(date, now);
+  if (!validation.valid) return baseReport(date, validation.reason);
   if (typeof accountId !== "string" || accountId.trim() === "" ||
       typeof apiToken !== "string" || apiToken.trim() === "") {
     return baseReport(date, "missing_account_id_or_api_token");

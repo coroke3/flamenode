@@ -220,6 +220,38 @@ test("completed-day selection uses UTC and rejects the current UTC day", () => {
   });
 });
 
+test("direct KV analytics fetch and report builder reject invalid or incomplete UTC dates", async () => {
+  const invalidBuild = buildKvUsageReport({
+    date: "2026-02-30",
+    operationsRows: operations(),
+    storageRows: storage(),
+  });
+  assert.equal(invalidBuild.status, "NOT_VERIFIED");
+  assert.equal(invalidBuild.reason, "invalid_utc_date");
+  assert.equal(invalidBuild.analytics, null);
+
+  let networkCalls = 0;
+  for (const [date, expectedReason] of [
+    ["2026-02-30", "invalid_utc_date"],
+    ["2026-12-03", "utc_day_not_completed"],
+  ]) {
+    const report = await fetchKvAnalytics({
+      accountId: "account-id",
+      apiToken: "token",
+      date,
+      now: new Date("2026-12-03T00:10:00.000Z"),
+      fetchImpl: async () => {
+        networkCalls += 1;
+        throw new Error("invalid or incomplete dates must not reach Cloudflare");
+      },
+    });
+    assert.equal(report.status, "NOT_VERIFIED");
+    assert.equal(report.reason, expectedReason);
+    assert.equal(report.analytics, null);
+  }
+  assert.equal(networkCalls, 0);
+});
+
 test("GraphQL success with errors:null is read-only and never echoes the API token", async () => {
   let request;
   const report = await fetchKvAnalytics({
