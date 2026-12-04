@@ -941,7 +941,7 @@ test("MIG-0666 build wiring: publish opt-in requires explicit bucket; default bu
   });
   assert.equal(ordinary.apiArtifactPublish, undefined);
   assert.equal(b.writes.length, 0);
-  assert.equal(builds.length, 2, "default build runs Astro and site budget verification");
+  assert.equal(builds.length, 1, "only Astro is a child command; the site budget preflight runs in-process");
   const published = await buildPublicSite([...args, "--publish-api-artifacts"], {
     apiArtifactBucket: b, produce: fakeProduce, run,
   });
@@ -974,7 +974,7 @@ test("MIG-0666 build wiring: failed local site verification must never PUT an AP
       apiArtifactBucket: b,
       produce: async () => ({
         ...fixture([]),
-        report: { trending: "produced", generation: "test-generation-1", elapsedMs: 0 },
+        report: { keys: 1, trending: "produced", generation: "test-generation-1", elapsedMs: 0 },
       }),
       run: async () => { throw new Error("local-build-failed"); },
     }), /local-build-failed/,
