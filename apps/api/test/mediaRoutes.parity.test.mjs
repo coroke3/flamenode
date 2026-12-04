@@ -1244,7 +1244,10 @@ test("RH-023/RH-025 Hono: R2 origin encoding never disappears from a served repr
             const response = await request(path, env, headers);
             const status = denied || !valid ? 404 : condition ? 304 : 200;
             assert.equal(response.status, status);
-            assert.equal(response.headers.get("cache-control"), "no-store");
+            const expectedCacheControl = status === 200 && isPrivate
+              ? "private, no-store, no-cache, must-revalidate"
+              : "no-store";
+            assert.equal(response.headers.get("cache-control"), expectedCacheControl);
             assert.equal(response.headers.get("content-encoding"), null);
             assert.equal(response.headers.get("etag"), status === 404 ? null : '"test-etag"');
             if (status === 200) {
