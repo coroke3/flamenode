@@ -413,6 +413,16 @@ test("T43: alternate root Wrangler JSON/JSONC configs cannot shadow the audited 
     const sources={"wrangler.toml":web,[fastPath]:fast,[contentPath]:content,[syncPath]:sync};
     assert.throws(()=>checkResidualInventory({root:temp,markdown:docs,sources}),
       /unreviewed Worker Wrangler configs: wrangler.json, wrangler.jsonc/);
+    // Alternate config names must be flagged even as directories; a
+    // non-file tracked root TOML must be rejected before any content read.
+    for(const name of ["wrangler.json","wrangler.jsonc"]) {
+      rmSync(resolve(temp,name),{force:true});
+      mkdirSync(resolve(temp,name));
+    }
+    mkdirSync(resolve(temp,"wrangler.toml"));
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),["wrangler.json","wrangler.jsonc","wrangler.toml"]);
+    assert.throws(()=>checkResidualInventory({root:temp,markdown:docs,sources}),
+      /unreviewed Worker Wrangler configs: wrangler.json, wrangler.jsonc, wrangler.toml/);
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });
 
@@ -864,6 +874,19 @@ test("T75: apps configs are scanned, U07 probe is allowlisted, and dependency tr
     mkdirSync(extra,{recursive:true});
     writeFileSync(resolve(extra,"wrangler.toml"),'name = "experimental"\nmain = "index.ts"\n');
     assert.deepEqual(findUntrackedWorkerConfigs(temp),["apps/experimental/wrangler.toml"]);
+    // A directory at any config-shaped path is invalid even if its path
+    // is tracked or allowlisted. Do not recurse into that directory.
+    const paths=["apps/experimental/wrangler.toml","apps/site/wrangler.toml",
+      "apps/site/scripts/queue-cpu-probe/wrangler.jsonc","workers/extra/wrangler.json"];
+    for(const name of paths) {
+      rmSync(resolve(temp,name),{recursive:true,force:true});
+      mkdirSync(resolve(temp,name),{recursive:true});
+      writeFileSync(resolve(temp,name,"wrangler.toml"),'name = "nested"\n');
+    }
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),[...paths].sort());
+    rmSync(resolve(temp,"workers"),{recursive:true,force:true});
+    writeFileSync(resolve(temp,"workers"),"not a config namespace");
+    assert.deepEqual(findUntrackedWorkerConfigs(temp),[...paths.slice(0,3),"workers"].sort());
   } finally {
     rmSync(temp,{recursive:true,force:true});
   }

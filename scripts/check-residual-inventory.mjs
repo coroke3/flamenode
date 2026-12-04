@@ -206,31 +206,32 @@ export function findUntrackedWorkerConfigs(root) {
   // Root JSON/JSONC can shadow the legacy TOML. Both apps/ and workers/ are
   // deployment-config namespaces, so neither root may be a symlink.
   for(const item of rootEntries) {
-    if(scanRoots.includes(item.name)&&item.isSymbolicLink()) files.push(item.name);
-    if(item.name==="wrangler.toml"&&item.isSymbolicLink()) files.push(item.name);
-    if((item.name==="wrangler.json"||item.name==="wrangler.jsonc")&&
-       (item.isFile()||item.isSymbolicLink())) files.push(item.name);
+    if(scanRoots.includes(item.name)&&!item.isDirectory()) files.push(item.name);
+    // A tracked config must be a regular file. Reject special files (e.g.
+    // FIFOs) before readFileSync can block, and flag any alternate root
+    // config entry even when it is not a file.
+    if(item.name==="wrangler.toml"&&!item.isFile()) files.push(item.name);
+    if(item.name==="wrangler.json"||item.name==="wrangler.jsonc") files.push(item.name);
   }
   function visit(dir,relative) {
     for(const item of readdirSync(dir,{withFileTypes:true})) {
       const local=relative+"/"+item.name;
       if(IGNORED_SCAN_DIRS.has(item.name)) continue;
+      // Check configuration-shaped entries before recursing or following
+      // any metadata: tracked and allowlisted paths must be regular files.
+      if(/^wrangler\.(?:toml|json|jsonc)$/.test(item.name)) {
+        if(!item.isFile()||(!CONFIGS.includes(local)&&!LOCAL_PROBE_CONFIGS.has(local)))
+          files.push(local);
+        continue;
+      }
       if(item.isDirectory()) visit(resolve(dir,item.name),local);
       else if(item.isSymbolicLink()) {
-        // Never follow links: they can hide external configs or create cycles.
-        // Even the explicitly allowlisted U07 probe is not allowed as a link.
-        if(/^wrangler\.(?:toml|json|jsonc)$/.test(item.name)) files.push(local);
-        else {
-          try {
-            if(statSync(resolve(dir,item.name)).isDirectory()) files.push(local);
-          } catch {
-            files.push(local);
-          }
+        // Never traverse links: they can hide external configs or create cycles.
+        try {
+          if(statSync(resolve(dir,item.name)).isDirectory()) files.push(local);
+        } catch {
+          files.push(local);
         }
-      }
-      else if(item.isFile()&&/^wrangler\.(?:toml|json|jsonc)$/.test(item.name)&&
-              !CONFIGS.includes(local)&&!LOCAL_PROBE_CONFIGS.has(local)) {
-        files.push(local);
       }
     }
   }
