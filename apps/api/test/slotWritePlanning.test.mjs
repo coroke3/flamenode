@@ -211,3 +211,73 @@ test("SA-058 generated rows preserve CURRENT calendar boundaries and the full 10
     }
   }
 });
+
+
+test("SA-058 whole-plan partition retains global order; independent time plans are not continuation receipts", () => {
+  const now = 1796353200;
+  const formatJst = epoch => new Date((epoch + 9 * 3600) * 1000).toISOString().slice(0, 19);
+  const materialize = (candidates, first = 0) => {
+    let next = first;
+    return materializeGeneratedSlotRows("ev", candidates, now, () => "slot_" + next++);
+  };
+  const verifyPartition = (plan, count) => {
+    assert.equal(plan.ok, true);
+    assert.equal(plan.candidates.length, count);
+    const candidates = Object.freeze(plan.candidates.map(Object.freeze));
+    const chunks = [];
+    for (let offset = 0; offset < count; offset += 3) {
+      const rows = materialize(Object.freeze(candidates.slice(offset, offset + 3)), offset);
+      assert.equal(rows.length, Math.min(3, count - offset));
+      chunks.push(rows);
+    }
+    const combined = chunks.flat();
+    assert.deepEqual(combined, materialize(candidates));
+    assert.equal(new Set(combined.map(row => row.id)).size, count);
+    assert.equal(new Set(combined.map(row => row.sort_order)).size, count);
+    return combined;
+  };
+  for (const origin of ["1969-12-31T23:59:59Z", "2024-02-28T14:59:59Z", "2026-12-31T14:59:30Z"]) {
+    const epoch = Date.parse(origin) / 1000;
+    for (const minutes of [1, 5, 1440]) {
+      const step = minutes * 60;
+      for (let count = 1; count <= 100; count++) {
+        const data = Object.freeze({ mode: "time", start_at: formatJst(epoch),
+          end_at: formatJst(epoch + count * step + step - 1), interval_minutes: minutes });
+        const rows = verifyPartition(planValidatedGeneratedSlots(data), count);
+        assert.deepEqual(rows.map(row => row.start_time), Array.from({ length: count }, (_, i) => epoch + i * step));
+        assert.deepEqual(rows.map(row => row.sort_order), Array.from({ length: count }, (_, i) => i));
+        // A new time-mode request has a local order origin. It is NOT the
+        // suffix of a previous request, even when its timestamps line up.
+        // Keep this distinction until a whole-operation protocol is approved.
+        for (let offset = 3; offset < count; offset += 3) {
+          const length = Math.min(3, count - offset);
+          const independent = planValidatedGeneratedSlots(Object.freeze({
+            mode: "time", start_at: formatJst(epoch + offset * step),
+            end_at: formatJst(epoch + (offset + length) * step), interval_minutes: minutes,
+          }));
+          assert.equal(independent.ok, true);
+          assert.deepEqual(independent.candidates.map(row => row.start_time),
+            rows.slice(offset, offset + length).map(row => row.start_time));
+          assert.deepEqual(independent.candidates.map(row => row.sort_order),
+            Array.from({ length }, (_, i) => i));
+          assert.equal(rows[offset].sort_order, offset);
+          assert.notEqual(independent.candidates[0].sort_order, rows[offset].sort_order);
+        }
+      }
+    }
+  }
+  for (const start_index of [0, 1, 9900, 9998, 9999]) {
+    for (const label_prefix of [null, "第😀"]) {
+      for (let count = 1; count <= 100; count++) {
+        const rows = verifyPartition(planValidatedGeneratedSlots(Object.freeze({
+          mode: "count", count, start_index, label_prefix,
+        })), count);
+        const start = Math.max(1, start_index);
+        assert.deepEqual(rows.map(row => row.sort_order), Array.from({ length: count }, (_, i) => start + i));
+        assert.deepEqual(rows.map(row => row.slot_label), Array.from({ length: count }, (_, i) => (label_prefix ?? "No.") + (start + i)));
+        // Internal full-plan order can exceed the public start_index limit.
+        assert.equal(rows[count - 1].sort_order, start + count - 1);
+      }
+    }
+  }
+});
