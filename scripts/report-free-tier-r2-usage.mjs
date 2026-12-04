@@ -104,7 +104,7 @@ export function getCurrentUtcMonthWindow(now = new Date()) {
 function isValidMonthWindow(window) {
   if (!window || typeof window !== "object" ||
       typeof window.month !== "string" ||
-      !/^\\d{4}-(?:0[1-9]|1[0-2])$/.test(window.month) ||
+      !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(window.month) ||
       typeof window.start !== "string" ||
       typeof window.end !== "string" ||
       typeof window.startDate !== "string" ||
