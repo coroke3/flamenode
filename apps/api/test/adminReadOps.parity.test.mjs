@@ -3654,9 +3654,9 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
-  test("MIG-0626 U06 staged API endpoint lists bound both selected projections before transfer", async () => {
+  test("MIG-0626 U06 staged API endpoint lists use lossless bounded BLOB receipts", async () => {
     const { DatabaseSync } = await import("node:sqlite");
-    const { STAGED_API_ENDPOINTS_BOUNDED_SQL } = await import("../src/routes/adminRead/settings.ts");
+    const { STAGED_API_ENDPOINTS_BOUNDED_SQL, decodeApiEndpointsReceipt } = await import("../src/routes/adminRead/settings.ts");
     const fixture = new DatabaseSync(":memory:");
     try {
       fixture.exec("CREATE TABLE events(id TEXT PRIMARY KEY, title TEXT, public_api_enabled INTEGER, updated_at INTEGER, created_at INTEGER, visibility_status TEXT)");
@@ -3689,6 +3689,10 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
           id: row.id, title: row.title, enabled: row.public_api_enabled,
         })),
       });
+      const rawBytes = rows => rows.reduce((total, row) => total +
+        ["id", "title", "visibility_status"].reduce((sum, key) =>
+          sum + (row[key] === null ? 0 : Buffer.byteLength(row[key], "utf8")), 0), 0);
+      const blobBytes = value => value === null ? 0 : value.byteLength;
       for (const [count, glyph, repeat, fits] of [
         [0,"",0,true], [2,"日",5,true], [240,"日",5,true],
         [240,"日",100,false], [240,"😀",100,false], [240,"\u0001",100,false],
@@ -3699,16 +3703,21 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
           glyph.repeat(repeat), i % 4 ? 1 : 0, 1700000000 + count - i,
           1700000000 + i, i % 3 ? "public" : "private");
         const expected = before.all(100,100);
-        const actual = query.all(100,100);
+        const raw = query.all(100,100);
+        const decoded = decodeApiEndpointsReceipt(raw);
         if (fits) {
-          assert.deepEqual(actual, expected);
-          assert.ok(bytes(actual) <= 48 * 1024);
-          assert.ok(bytes(dto(actual)) <= 64 * 1024);
+          assert.ok(decoded);
+          assert.deepEqual(decoded, dto(expected));
+          assert.equal(raw[0].total_raw_bytes, rawBytes(expected));
+          assert.ok(bytes(expected) <= 48 * 1024);
+          assert.ok(bytes(dto(expected)) <= 64 * 1024);
         } else {
           assert.ok(bytes(expected) > 48 * 1024 || bytes(dto(expected)) > 64 * 1024);
-          assert.equal(actual.length, 1);
-          assert.equal(actual[0].enabled_count, -1);
-          assert.equal(actual[0].title, null);
+          assert.equal(raw.length, 1);
+          assert.equal(raw[0].enabled_count, -1);
+          assert.equal(raw[0].title, null);
+          assert.equal(raw[0].total_raw_bytes, null);
+          assert.equal(decoded, null);
         }
       }
       // Exercise the exact SQL reservations independently: one private enabled
@@ -3724,17 +3733,21 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       const d1Base = selectedEstimate(base);
       const dtoBase = dtoEstimate(base);
       const assertBoundary = (expected, fits) => {
-        const actual = query.all(100, 100);
+        const raw = query.all(100, 100);
+        const decoded = decodeApiEndpointsReceipt(raw);
         if (fits) {
-          assert.deepEqual(actual, expected);
-          assert.ok(bytes(actual) <= 48 * 1024);
-          assert.ok(bytes(dto(actual)) <= 64 * 1024);
+          assert.ok(decoded);
+          assert.deepEqual(decoded, dto(expected));
+          assert.equal(raw[0].total_raw_bytes, rawBytes(expected));
+          assert.ok(bytes(expected) <= 48 * 1024);
+          assert.ok(bytes(dto(expected)) <= 64 * 1024);
         } else {
-          assert.equal(actual.length, 1);
-          assert.equal(actual[0].kind, -1);
-          assert.equal(actual[0].enabled_count, -1);
-          assert.equal(actual[0].id, null);
-          assert.equal(actual[0].title, null);
+          assert.equal(raw.length, 1);
+          assert.equal(raw[0].kind, -1);
+          assert.equal(raw[0].enabled_count, -1);
+          assert.equal(raw[0].id, null);
+          assert.equal(raw[0].total_raw_bytes, null);
+          assert.equal(decoded, null);
         }
       };
       for (const delta of [-2, -1, 0, 1, 2]) {
@@ -3756,10 +3769,59 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         fixture.exec("DELETE FROM events");
         insert.run("id","title",1,1700000000,1700000001,"public");
         fixture.exec("UPDATE events SET " + mutate);
-        const actual = query.all(100,100);
-        assert.equal(actual.length, 1);
-        assert.equal(actual[0].enabled_count, -1);
+        const raw = query.all(100,100);
+        assert.equal(raw.length, 1);
+        assert.equal(raw[0].enabled_count, -1);
+        assert.equal(raw[0].total_raw_bytes, null);
+        assert.equal(decodeApiEndpointsReceipt(raw), null);
       }
+      // The BLOB projection preserves malformed SQLite TEXT exactly; strict
+      // UTF-8 decoding refuses it instead of accepting a provider replacement.
+      for (const [column, hex] of [
+        ["id", "80"], ["title", "C328"], ["visibility_status", "F09F"],
+        ["id", "C0AF"], ["title", "EDA080"], ["visibility_status", "F4908080"],
+      ]) {
+        fixture.exec("DELETE FROM events");
+        insert.run("api-utf8", "title", 1, 1700000000, 1700000001, "public");
+        fixture.exec(`UPDATE events SET ${column}=CAST(X'${hex}' AS TEXT)`);
+        const raw = query.all(100,100);
+        const selected = raw.find(row => row.kind === 0);
+        assert.ok(selected);
+        assert.ok(selected[column] instanceof Uint8Array);
+        assert.equal(Buffer.from(selected[column]).toString("hex").toUpperCase(), hex);
+        const observedRawBytes = raw.filter(row => row.kind !== -1).reduce((sum, row) =>
+          sum + blobBytes(row.id) + blobBytes(row.title) + blobBytes(row.visibility_status), 0);
+        assert.equal(raw[0].total_raw_bytes, observedRawBytes);
+        assert.equal(decodeApiEndpointsReceipt(raw), null);
+        const withoutRawHeader = raw.map(({ total_raw_bytes: _raw, ...row }) => row);
+        assert.equal(decodeApiEndpointsReceipt(withoutRawHeader), null);
+        const replacementDecoded = raw.map(row => ({
+          ...row,
+          id: row.id === null ? null : new TextDecoder("utf-8").decode(row.id),
+          title: row.title === null ? null : new TextDecoder("utf-8").decode(row.title),
+          visibility_status: row.visibility_status === null ? null : new TextDecoder("utf-8").decode(row.visibility_status),
+        }));
+        assert.equal(decodeApiEndpointsReceipt(replacementDecoded), null);
+      }
+      // A genuine BOM, U+FFFD and astral character remain valid and lossless.
+      fixture.exec("DELETE FROM events");
+      insert.run("\uFEFFapi-😀", "\uFFFD title", 1, 1700000000, 1700000001, "public");
+      const expectedUnicode = before.all(100,100);
+      const rawUnicode = query.all(100,100);
+      const decodedUnicode = decodeApiEndpointsReceipt(rawUnicode);
+      assert.ok(decodedUnicode);
+      assert.deepEqual(decodedUnicode, dto(expectedUnicode));
+      assert.equal(decodedUnicode.rows[0].id, "\uFEFFapi-😀");
+      assert.equal(decodedUnicode.rows[0].event_title, "\uFFFD title");
+      const toArrayBuffer = value => value === null ? null :
+        value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+      const arrayBufferReceipt = rawUnicode.map(row => ({
+        ...row,
+        id: toArrayBuffer(row.id),
+        title: toArrayBuffer(row.title),
+        visibility_status: toArrayBuffer(row.visibility_status),
+      }));
+      assert.deepEqual(decodeApiEndpointsReceipt(arrayBufferReceipt), decodedUnicode);
     } finally { fixture.close(); }
   });
 

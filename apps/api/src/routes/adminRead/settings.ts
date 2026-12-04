@@ -254,7 +254,29 @@ const MAX_API_ENDPOINT_ROWS = 100;
 // A count header distinguishes a truly empty result from a missing or
 // truncated provider receipt. Counts cover the independently capped lists,
 // not the uncapped tables. Every row is copied from own data fields.
-function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse | null {
+function decodeApiEndpointTextReceipt(
+  value: unknown,
+  requireBlob: boolean,
+): { value: string | null; byteLength: number } | null {
+  if (value === null) return { value: null, byteLength: 0 };
+  if (!requireBlob) {
+    return typeof value === "string" ? { value, byteLength: 0 } : null;
+  }
+  let bytes: Uint8Array;
+  if (value instanceof ArrayBuffer) bytes = new Uint8Array(value);
+  else if (value instanceof Uint8Array) bytes = value;
+  else return null;
+  try {
+    return {
+      value: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+      byteLength: bytes.byteLength,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse | null {
   try {
     if (!Array.isArray(results)) return null;
     // A provider receipt must be a dense array of own data slots. Never
@@ -281,23 +303,40 @@ function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse 
     if (own(header, "kind") !== -1) return null;
     const enabledCount = own(header, "enabled_count");
     const optionCount = own(header, "option_count");
+    const rawBytesField = Object.getOwnPropertyDescriptor(header as object, "total_raw_bytes");
+    const requireBlob = rawBytesField !== undefined;
+    let expectedRawBytes: number | undefined;
+    if (rawBytesField) {
+      if (!Object.hasOwn(rawBytesField, "value") ||
+          typeof rawBytesField.value !== "number" || !Number.isSafeInteger(rawBytesField.value) ||
+          rawBytesField.value < 0 || rawBytesField.value > 48 * 1024) return null;
+      expectedRawBytes = rawBytesField.value;
+    }
     if (!count(enabledCount) || !count(optionCount) ||
         length !== 1 + enabledCount + optionCount) return null;
     const body: AdminApiEndpointsResponse = { rows: [], eventOptions: [] };
     const seenEnabled = new Set<string>();
     const seenOptions = new Set<string>();
+    let observedRawBytes = 0;
     for (let index = 1; index < length; index++) {
       const row = rowAt(index);
       const kind = own(row, "kind");
-      const id = own(row, "id");
-      const title = own(row, "title");
+      const idReceipt = decodeApiEndpointTextReceipt(own(row, "id"), requireBlob);
+      const titleReceipt = decodeApiEndpointTextReceipt(own(row, "title"), requireBlob);
+      const visibilityReceipt = decodeApiEndpointTextReceipt(own(row, "visibility_status"), requireBlob);
+      if (!idReceipt || !titleReceipt || !visibilityReceipt) return null;
+      const id = idReceipt.value;
+      const title = titleReceipt.value;
+      const visibility = visibilityReceipt.value;
       const enabled = own(row, "public_api_enabled");
       const updatedAt = own(row, "updated_at");
       const createdAt = own(row, "created_at");
-      const visibility = own(row, "visibility_status");
       if (typeof id !== "string" || typeof title !== "string" ||
           (enabled !== null && (typeof enabled !== "number" || !Number.isFinite(enabled))) ||
           typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
+      if (requireBlob) {
+        observedRawBytes += idReceipt.byteLength + titleReceipt.byteLength + visibilityReceipt.byteLength;
+      }
       if (index <= enabledCount) {
         if (kind !== 0 || enabled !== 1 || seenEnabled.has(id) ||
             typeof updatedAt !== "number" || !Number.isFinite(updatedAt) ||
@@ -314,6 +353,7 @@ function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse 
         body.eventOptions.push({ id, title, enabled });
       }
     }
+    if (requireBlob && observedRawBytes !== expectedRawBytes) return null;
     return body;
   } catch {
     return null;
@@ -321,12 +361,11 @@ function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsResponse 
 }
 
 // Staged, not routed: retain both independent CURRENT LIMITs and order.
-// The aggregate first checks raw bytes and scalar storage before estimating
-// the selected JSON projections. Oversized/unsupported receipts carry only
-// an invalid-count header, never a silently shortened list. One extra comma
-// per list is a conservative reservation. Valid UTF-8/safe integer SQLite
-// fixtures only: native D1 decoding, wire overhead, SQL CPU and the legacy
-// oversized-result disposition require Lead acceptance before adoption.
+// The bounded SQL emits the three TEXT fields as BLOBs so provider decoding
+// cannot silently replace malformed bytes. The receipt decoder uses fatal
+// UTF-8 (preserving BOM/U+FFFD) and checks the exact raw-byte header. The
+// selected/DTO formulas remain staged bounds; hosted D1 envelope, Workerd S2
+// CPU and CURRENT oversized-result disposition still require Lead acceptance.
 export const STAGED_API_ENDPOINTS_BOUNDED_SQL = `WITH enabled AS MATERIALIZED (
   SELECT id, public_api_enabled, updated_at, created_at, title, visibility_status
   FROM events WHERE public_api_enabled = 1
@@ -368,10 +407,12 @@ SELECT 1 AS kind, id, title, public_api_enabled, NULL, created_at, NULL, NULL, N
         'event_visibility_status', visibility_status) AS BLOB)) WHEN 1 THEN 1 + length(CAST(json_object(
         'id', id, 'title', title, 'enabled', public_api_enabled) AS BLOB)) ELSE 0 END) <= 65536
       THEN 1 ELSE 0 END FROM selected
-  ) END AS ok FROM raw_budget
+  ) END AS ok, raw_bytes FROM raw_budget
 )
-SELECT kind, id, title, public_api_enabled, updated_at, created_at, visibility_status,
-  CASE WHEN kind = -1 AND ok = 0 THEN -1 ELSE enabled_count END AS enabled_count, option_count
+SELECT kind, CAST(id AS BLOB) AS id, CAST(title AS BLOB) AS title,
+  public_api_enabled, updated_at, created_at, CAST(visibility_status AS BLOB) AS visibility_status,
+  CASE WHEN kind = -1 AND ok = 0 THEN -1 ELSE enabled_count END AS enabled_count, option_count,
+  CASE WHEN kind = -1 AND ok = 1 THEN raw_bytes ELSE NULL END AS total_raw_bytes
 FROM selected CROSS JOIN admitted WHERE kind = -1 OR ok = 1
 ORDER BY kind, updated_at DESC, created_at DESC`;
 
