@@ -6298,7 +6298,7 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
   const pendingBody = fetchWithDeadline("https://bench.invalid/body", {}, {
     timeoutMs: 10, label: "test body",
     fetchImpl: async (_url, init) => ({
-      status: 200, statusText: "OK", headers: new Headers(),
+      status: 200, statusText: "OK", redirected: false, headers: new Headers(),
       body: { getReader: () => ({
         read: () => new Promise((_resolve, reject) => {
           bodySignal = init.signal;
@@ -6341,7 +6341,7 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
   const uncooperativeBody = fetchWithDeadline("https://bench.invalid/uncooperative-body", {}, {
     timeoutMs: 10, label: "test uncooperative body",
     fetchImpl: async (_url, init) => ({
-      status: 200, statusText: "OK", headers: new Headers(),
+      status: 200, statusText: "OK", redirected: false, headers: new Headers(),
       body: { getReader: () => ({
         read: () => {
           uncooperativeBodySignal = init.signal;
@@ -6369,7 +6369,7 @@ test("MIG-0639: inspector open, fetch/body and child-exit waits have finite dead
   });
   earlyClock.runAll();
   releaseFetch({
-    status: 200, statusText: "OK", headers: new Headers(),
+    status: 200, statusText: "OK", redirected: false, headers: new Headers(),
     body: {
       getReader() { earlyBodyCalls++; throw new Error("late body must not be read"); },
       cancel: async () => {},
@@ -8199,7 +8199,7 @@ test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late
     let expire,enter,resolveLate,rejectLatePromise,cancels=0,reads=0,releases=0,clears=0;
     const entered=new Promise(r=>{enter=r;});
     const late=new Promise((r,j)=>{resolveLate=r;rejectLatePromise=j;});
-    const response={status:200,headers:new Headers(),body:{
+    const response={status:200,redirected:false,headers:new Headers(),body:{
       cancel(){cancels++;return new Promise(()=>{});},
       getReader(){return {read(){reads++;enter();return late;},
         cancel(){cancels++;return new Promise(()=>{});},releaseLock(){releases++;}};},
@@ -8218,11 +8218,42 @@ test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late
     assert.equal(cancels,phase==="body"||!rejectLate?1:0);
     assert.equal(clears,1);
   }
+  // Do not let Response's WebIDL coercion supply an unobserved 200 or
+  // erase missing redirect/headers evidence. Reject before reading bytes.
+  for (const patch of [
+    {status:undefined}, {status:"200"}, {status:200.9}, {status:65736},
+    {status:null}, {status:NaN}, {status:Infinity}, {status:199}, {status:600},
+    {redirected:undefined}, {redirected:null}, {redirected:0}, {redirected:"false"},
+    {headers:undefined}, {headers:null}, {headers:{}},
+  ]) {
+    let reads=0,cancels=0;
+    const response={status:200,redirected:false,headers:new Headers(),...patch,body:{
+      getReader(){reads++;throw Error("invalid receipt must not read body");},
+      cancel(){cancels++;return new Promise(()=>{});},
+    }};
+    await assert.rejects(fetchWithDeadline("http://127.0.0.1:1/fixture",{}, {fetchImpl:async()=>response}),
+      error=>error.cause?.message==="benchmark response has incomplete HTTP receipt");
+    assert.equal(reads,0);assert.equal(cancels,1);
+  }
+  // Snapshot the admitted HTTP metadata before the reader can mutate it.
+  for (const status of [200,302,503]) {
+    let reads=0,releases=0,cancels=0;
+    const response={status,statusText:"original",redirected:false,headers:new Headers({"x-bench":"original"}),body:{getReader(){return {
+      async read(){
+        if(reads++===0){response.status=201;response.statusText="changed";response.redirected=true;response.headers.set("x-bench","changed");return {done:false,value:new Uint8Array([65])};}
+        return {done:true,value:undefined};
+      },cancel(){cancels++;},releaseLock(){releases++;},
+    };}}};
+    const result=await fetchWithDeadline("http://127.0.0.1:1/fixture",{}, {fetchImpl:async()=>response});
+    assert.equal(result.status,status);assert.equal(result.statusText,"original");
+    assert.equal(result.headers.get("x-bench"),"original");assert.equal(await result.text(),"A");
+    assert.equal(reads,2);assert.equal(releases,1);assert.equal(cancels,0);
+  }
   // Default readers must report an explicit boolean done and no value at EOF.
   // A prefix matching the expected response is not a complete byte receipt.
   for(const receipt of [null, [], {}, {done:1}, {done:"false"}, {done:true,value:new Uint8Array([3])}]) {
     let reads=0,cancels=0,releases=0;
-    const response={status:200,headers:new Headers(),body:{getReader(){return {
+    const response={status:200,redirected:false,headers:new Headers(),body:{getReader(){return {
       read:async()=>reads++===0?{done:false,value:new Uint8Array([1,2])}:receipt,
       cancel(){cancels++;return new Promise(()=>{});},releaseLock(){releases++;}
     };}}};
@@ -8235,7 +8266,7 @@ test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late
   for (const limit of [5,6,7]) {
     const backing = new Uint8Array(8);
     let reads = 0, cancels = 0, releases = 0;
-    const response = {status:200,headers:new Headers(),body:{getReader(){return {
+    const response = {status:200,redirected:false,headers:new Headers(),body:{getReader(){return {
       async read(){
         if (reads === 2) { backing.fill(255); reads++; return {done:true,value:undefined}; }
         backing.fill(99);
@@ -8272,7 +8303,7 @@ test("MIG-0639: benchmark byte receipts use native view length and preserve exac
   for (const mode of ["plain", "buffer", "length", "byteLength", "accessor", "byteAccessor", "subclass"]) {
     for (const limit of [5, 6, 7]) {
       let reads = 0, cancels = 0, releases = 0;
-      const response = {status: 200, headers: new Headers(), body: {getReader() { return {
+      const response = {status: 200, redirected: false, headers: new Headers(), body: {getReader() { return {
         async read() {
           if (reads === 2) { reads++; return {done: true, value: undefined}; }
           const backing = Uint8Array.from([99, 1 + reads * 3, 2 + reads * 3, 3 + reads * 3, 99]);

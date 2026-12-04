@@ -4336,9 +4336,18 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
     request = Promise.resolve(fetchImpl(url, { ...init, redirect: "manual", signal: controller.signal }));
     response = await Promise.race([request, deadline]);
     if (timedOut) throw new Error(label + " timed out");
-    if (response.redirected === true) {
+    const { status, statusText, redirected, headers: sourceHeaders } = response;
+    if (redirected === true) {
       throw new Error("benchmark transport followed a redirect");
     }
+    // Response construction coerces status (including defaulting undefined
+    // to 200). Require the original direct HTTP receipt and snapshot its
+    // metadata before draining a body supplied by a mutable adapter.
+    if (redirected !== false || !Number.isInteger(status) || status < 200 || status > 599
+      || !(sourceHeaders instanceof Headers)) {
+      throw new Error("benchmark response has incomplete HTTP receipt");
+    }
+    const headers = new Headers(sourceHeaders);
     const drain = async () => {
       if (response.body === null) { complete = true; return Buffer.alloc(0); }
       reader = response.body.getReader();
@@ -4374,12 +4383,11 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
     };
     const bytes = await Promise.race([drain(), deadline]);
     if (timedOut) throw new Error(label + " timed out");
-    const headers = new Headers(response.headers);
     headers.delete("content-length");
     headers.delete("content-encoding");
     headers.delete("transfer-encoding");
     return new Response(bytes.byteLength ? bytes : null, {
-      status: response.status, statusText: response.statusText, headers,
+      status, statusText, headers,
     });
   } catch (error) {
     throw new Error(label + (timedOut ? " timed out" : " failed"), { cause: error });
