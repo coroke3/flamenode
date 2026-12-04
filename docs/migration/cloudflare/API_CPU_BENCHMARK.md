@@ -194,6 +194,16 @@ None of these is attributed to a code defect yet. Do not rewrite endpoints from 
 
 The full offline `verifyBenchmarkAcceptanceReport` check is not measurement attestation. For the approved source inventory, it checks the generation of each cold first-request receipt against the actual runner's round-major traversal. Each named warm reload increments the build once; scheduled-warm only clears Cache API, while realtime-warm reloads. The default 161-descriptor plan with `--warmup 10 --samples 50 --cold-samples 50` therefore starts cold at `b61` and proceeds in inventory order for each round. Reject a uniform generation offset or reordered sequence even if the report aggregates agree. Keep the existing calibration and first-isolate provenance checks. Do not repair evidence by renumbering a persisted report; reacquire on an eligible quiet Linux host if the original acquisition cannot satisfy the contract.
 
+### Execute the offline verifier without rerunning CPU measurement
+
+Keep the Lead-approved exact commit and exact ordered default scenario IDs in a separate local `APPROVED.json` object with only `expectedCommit` (40 lowercase hexadecimal characters) and `expectedScenarioIds` (the complete ordered list). For the current plan this list has 161 descriptors, including BASELINE. Obtain it from the independently approved source inventory before acquisition, **not** from the measured report; a dry-run may assist inventory preparation but is not approval. Preserve the approval record separately.
+
+```bash
+node scripts/benchmark-api-cpu.mjs --verify-report REPORT.json --approved-plan APPROVED.json
+```
+
+The command reads these two operator-provided local JSON files, runs the existing full offline consistency verifier, does not start a Worker or modify the files, and exits nonzero on rejection (including missing or malformed JSON, mismatching source, order, counts, or receipts). It cannot combine with acquisition/dry-run/output flags. Success prints `localBudgetConsistency: true`, the checked commit and scenario count, and explicit `measurementAttested: false`, `migrationAcceptance: false`, `productionAcceptance: false`. Record the command result with the original raw report, approved source/plan and independent acquisition evidence. Do not treat a synthetically consistent receipt or exit code zero as proof of actual CPU/Cloudflare use or gate approval.
+
 Run the existing unit suite (`node --test scripts/benchmark-api-cpu.test.mjs`), dry-run and required project/workspace checks on the exact candidate. Actual Workerd replay and CPU acceptance require the separately specified full eligible campaign, exact source and raw measurement evidence; synthetic report verification or green hosted CI alone is NOT_VERIFIED for CPU/provider acceptance. Preserve all existing D-12/T17 and production gates.
 
 
