@@ -469,6 +469,31 @@ function measureD1TracePart(value, limit = D1_TRACE_PART_BUDGET) {
   visit(value, 0);
   return bytes;
 }
+// Both inputs have already passed bounded trace-data admission. The expected
+// request is built by the adapter from canonical SQL/method/bind descriptors.
+// JSON.stringify is not injective: it omits undefined record members and
+// converts signed zero. Compare the actual own structure without coercion.
+// Retain the existing record-key order and byte-array signature contract.
+function sameD1TraceRequest(actual, expected) {
+  if (Object.is(actual, expected)) return true;
+  if (actual === null || expected === null || typeof actual !== "object" ||
+      typeof expected !== "object") return false;
+  const array = Array.isArray(expected);
+  if (Array.isArray(actual) !== array ||
+      (!array && ![Object.prototype, null].includes(Object.getPrototypeOf(actual))))
+    return false;
+  const actualKeys = Reflect.ownKeys(actual), expectedKeys = Reflect.ownKeys(expected);
+  if (actualKeys.length !== expectedKeys.length) return false;
+  for (let i = 0; i < expectedKeys.length; i++) {
+    const key = expectedKeys[i];
+    if (actualKeys[i] !== key) return false;
+    const enumerable = !(array && key === "length");
+    if (!sameD1TraceRequest(d1TraceOwnValue(actual, key, enumerable),
+        d1TraceOwnValue(expected, key, enumerable))) return false;
+  }
+  return true;
+}
+
 function validateD1TraceInput(trace, settlementMode) {
   requireD1SettlementMode(settlementMode);
   const causal = settlementMode === D1_TRACE_CAUSAL_MODE;
@@ -710,13 +735,12 @@ export function createStrictD1TraceReplay(trace, { settlementMode = D1_TRACE_SET
   };
   const descriptors = new WeakMap();
   const binds = values => guard(() => canonicalD1TraceBinds(values).map(value => value.signature));
-  const encoded = value => JSON.stringify(value);
   const step = signature => guard(() => {
     if (invalid) return reject("D1 replay previously invalidated");
     measureD1TracePart(signature);
     const item = trace[cursor];
     if (!item || !Object.hasOwn(item, "result") ||
-        encoded(item.request) !== encoded(signature)) {
+        !sameD1TraceRequest(item.request, signature)) {
       return reject("D1 replay trace mismatch at step " + cursor);
     }
     validateD1TraceResult(signature, item.result);
@@ -1154,7 +1178,7 @@ function assertScoreCapture(capture, kind, nowMs, expectedSql) {
   const entry = trace[0];
   const request = { op: "run", sql: expectedSql,
     binds: [["num", Math.floor(nowMs / 1000)], ["num", 259200], ["num", 150]], args: [] };
-  if (JSON.stringify(entry.request) !== JSON.stringify(request))
+  if (!sameD1TraceRequest(entry.request, request))
     throw Error("score diagnostic D1 request mismatch");
   validateD1TraceResult(request, entry.result);
   const meta = d1TraceOwnValue(entry.result, "meta");
@@ -1216,6 +1240,200 @@ export async function replayStrictScoreDiagnostic({ capture, kind, nowMs, expect
     d1.abort(); inputs.abort();
     throw error;
   }
+}
+
+// Third restricted T00b2 diagnostic: the actual page-render recovery stage
+// has one bounded SELECT and a local doorbell transcript. No provisioned
+// Queue, clock input, or provider access during replay; never a CPU verdict.
+const PAGE_RENDER_DIAGNOSTIC_SQL = "SELECT entity, entity_id FROM public_page_renders WHERE request_version > rendered_version ORDER BY requested_at ASC LIMIT ?";
+function pageRenderDiagnosticExpected(kind) {
+  if (!["normal", "limit", "invalid"].includes(kind)) throw Error("unsupported page render diagnostic kind");
+  const n = kind === "normal" ? 1 : kind === "limit" ? 5 : 0;
+  const rows = Array.from({length:n}, (_,i) => ({
+    entity:["video","user","event"][i%3], entity_id:"pr-bench-"+(i+1),
+  }));
+  return {
+    request:{op:"all",sql:PAGE_RENDER_DIAGNOSTIC_SQL,binds:[["num",5]],args:[]},
+    rows, result:{processed:n,skipped:n===0?1:0},
+    doorbells:rows.map(row=>({type:"render-page",kind:row.entity,id:row.entity_id})),
+  };
+}
+function assertPageRenderDiagnosticRecord(value, expected, label) {
+  measureD1TracePart(value);
+  if (!value || ![Object.prototype,null].includes(Object.getPrototypeOf(value)) ||
+      Reflect.ownKeys(value).length!==Object.keys(expected).length ||
+      Object.keys(expected).some(k=>!Object.is(d1TraceOwnValue(value,k,true),expected[k])))
+    throw Error("page render diagnostic "+label+" mismatch");
+}
+function assertPageRenderDiagnosticRows(value, expected) {
+  validateD1TraceResult(expected.request,value);
+  const rows=d1TraceOwnValue(value,"results",true);
+  if(rows.length!==expected.rows.length)throw Error("page render diagnostic row count mismatch");
+  for(let i=0;i<rows.length;i++)assertPageRenderDiagnosticRecord(rows[i],expected.rows[i],"row");
+}
+function assertPageRenderDiagnosticCapture(capture,kind) {
+  const expected=pageRenderDiagnosticExpected(kind);
+  measureD1TracePart(capture,D1_TRACE_TOTAL_BUDGET);
+  if(!capture||![Object.prototype,null].includes(Object.getPrototypeOf(capture))||
+      Reflect.ownKeys(capture).length!==5||
+      d1TraceOwnValue(capture,"kind",true)!==kind||
+      d1TraceOwnValue(capture,"verdict",true)!=="NOT_MEASURED")
+    throw Error("page render diagnostic capture identity mismatch");
+  assertPageRenderDiagnosticRecord(d1TraceOwnValue(capture,"result",true),expected.result,"result");
+  const trace=d1TraceOwnValue(capture,"trace",true),doorbells=d1TraceOwnValue(capture,"doorbells",true);
+  validateD1TraceInput(trace,D1_TRACE_SETTLEMENT_MODE);
+  if(trace.length!==1||!sameD1TraceRequest(trace[0].request,expected.request))
+    throw Error("page render diagnostic D1 request mismatch");
+  assertPageRenderDiagnosticRows(trace[0].result,expected);
+  if(!Array.isArray(doorbells)||doorbells.length!==expected.doorbells.length||
+      Reflect.ownKeys(doorbells).length!==doorbells.length+1)
+    throw Error("page render diagnostic doorbell count mismatch");
+  for(let i=0;i<doorbells.length;i++)assertPageRenderDiagnosticRecord(
+    d1TraceOwnValue(doorbells,String(i),true),expected.doorbells[i],"doorbell");
+}
+function pageRenderDiagnosticScope(d1,kind) {
+  const expected=pageRenderDiagnosticExpected(kind),doorbells=[];
+  let prepared=false,bound=false,started=false,settled=false,closed=false,invalid=false;
+  const fail=message=>{invalid=true;throw Error("page render diagnostic "+message);};
+  const open=()=>{if(invalid||closed)fail("scope invalidated");};
+  const guard=target=>new Proxy(Object.freeze(target),{
+    get(target,key){open();if(!Object.hasOwn(target,key))fail("unsupported effect");return target[key];},
+    set(){return fail("unsupported effect");},defineProperty(){return fail("unsupported effect");},
+    deleteProperty(){return fail("unsupported effect");},setPrototypeOf(){return fail("unsupported effect");},
+  });
+  const db=guard({prepare(...args){
+    open();
+    if(prepared||args.length!==1||args[0]!==expected.request.sql)fail("D1 request mismatch");
+    prepared=true;
+    const statement=d1.db.prepare(args[0]);
+    return guard({bind(...values){
+      open();
+      if(bound||values.length!==1||values[0]!==5)fail("D1 binds mismatch");
+      bound=true;
+      const query=statement.bind(...values);
+      return guard({async all(...methodArgs){
+        open();
+        if(started||methodArgs.length!==0)fail("D1 method mismatch");
+        started=true;
+        try{
+          const receipt=await query.all();
+          open();assertPageRenderDiagnosticRows(receipt,expected);settled=true;return receipt;
+        }catch(error){invalid=true;throw error;}
+      }});
+    }});
+  }});
+  const queue=guard({async send(...args){
+    open();
+    if(!settled||args.length!==1||doorbells.length>=expected.doorbells.length)fail("doorbell order/count mismatch");
+    try{assertPageRenderDiagnosticRecord(args[0],expected.doorbells[doorbells.length],"doorbell");}
+    catch(error){invalid=true;throw error;}
+    // Queue delivery is deliberately not attempted; retain the exact local
+    // transcript independent of later mutation of the supplied message.
+    doorbells.push(structuredClone(args[0]));
+  }});
+  return {
+    env:guard({DB:db,PAGE_RENDER_QUEUE:queue}),
+    finish(result){
+      open();closed=true;
+      if(!settled||doorbells.length!==expected.doorbells.length)fail("incomplete invocation");
+      assertPageRenderDiagnosticRecord(result,expected.result,"result");
+      return {result:structuredClone(result),doorbells:structuredClone(doorbells)};
+    },
+    assertClean(){if(invalid)throw Error("page render diagnostic scope invalidated");},
+    abort(){closed=true;invalid=true;},
+  };
+}
+export async function captureStrictPageRenderRecoveryDiagnostic({db,kind,invoke}) {
+  pageRenderDiagnosticExpected(kind);
+  if(typeof invoke!=="function")throw Error("missing page render diagnostic invocation");
+  const d1=createStrictD1TraceRecorder(db),scope=pageRenderDiagnosticScope(d1,kind);
+  try{
+    const output=scope.finish(await invoke(scope.env));
+    const capture={kind,verdict:"NOT_MEASURED",...output,trace:d1.seal()};
+    assertPageRenderDiagnosticCapture(capture,kind);
+    d1.assertSealed();scope.assertClean();return capture;
+  }catch(error){scope.abort();d1.abort();throw error;}
+}
+export async function replayStrictPageRenderRecoveryDiagnostic({capture,kind,invoke}) {
+  if(typeof invoke!=="function")throw Error("missing page render diagnostic invocation");
+  assertPageRenderDiagnosticCapture(capture,kind);
+  const saved=structuredClone(capture);
+  assertPageRenderDiagnosticCapture(saved,kind);
+  const d1=createStrictD1TraceReplay(saved.trace),scope=pageRenderDiagnosticScope(d1,kind);
+  try{
+    const output=scope.finish(await invoke(scope.env));
+    d1.seal();d1.assertSealed();scope.assertClean();
+    return {verdict:"NOT_MEASURED",...output};
+  }catch(error){scope.abort();d1.abort();throw error;}
+}
+
+// Fresh migrated local targets for both phases. LIMIT 8 detects surplus
+// rows beyond the complete seven-row maximum fixture.
+const PAGE_RENDER_STATE_SQL = "SELECT entity, entity_id, requested_at, rendered_at, request_version, rendered_version FROM public_page_renders ORDER BY requested_at ASC, entity COLLATE BINARY, entity_id COLLATE BINARY LIMIT 8";
+function pageRenderDiagnosticState(kind) {
+  pageRenderDiagnosticExpected(kind);
+  const n=kind==="limit"?6:kind==="normal"?1:0;
+  return [{entity:"video",entity_id:"pr-complete",requested_at:0,rendered_at:-1,request_version:2,rendered_version:2},
+    ...Array.from({length:n},(_,j)=>{const i=j+1;return {
+      entity:["video","user","event"][j%3],entity_id:"pr-bench-"+i,requested_at:i,
+      rendered_at:i+100,request_version:2,rendered_version:1,
+    };})];
+}
+function assertPageRenderDiagnosticState(rows,kind) {
+  const expected=pageRenderDiagnosticState(kind);
+  measureD1TracePart(rows);
+  if(!Array.isArray(rows)||rows.length!==expected.length||
+      Reflect.ownKeys(rows).length!==rows.length+1)throw Error("page render diagnostic state row count mismatch");
+  for(let i=0;i<rows.length;i++)assertPageRenderDiagnosticRecord(
+    d1TraceOwnValue(rows,String(i),true),expected[i],"state row");
+}
+function assertPageRenderDiagnosticReplayOutput(output,kind) {
+  const expected=pageRenderDiagnosticExpected(kind);
+  measureD1TracePart(output);
+  if(!output||![Object.prototype,null].includes(Object.getPrototypeOf(output))||
+      Reflect.ownKeys(output).length!==3||d1TraceOwnValue(output,"verdict",true)!=="NOT_MEASURED")
+    throw Error("page render diagnostic replay output mismatch");
+  assertPageRenderDiagnosticRecord(d1TraceOwnValue(output,"result",true),expected.result,"result");
+  const messages=d1TraceOwnValue(output,"doorbells",true);
+  if(!Array.isArray(messages)||messages.length!==expected.doorbells.length||
+      Reflect.ownKeys(messages).length!==messages.length+1)throw Error("page render diagnostic doorbell count mismatch");
+  for(let i=0;i<messages.length;i++)assertPageRenderDiagnosticRecord(
+    d1TraceOwnValue(messages,String(i),true),expected.doorbells[i],"doorbell");
+}
+export async function runPageRenderRecoveryDiagnosticPair({kind,createTarget,profileReplay=false}) {
+  pageRenderDiagnosticExpected(kind);
+  if(typeof createTarget!=="function")throw Error("missing local page render target");
+  let capture,replay,measurement;
+  for(const mode of ["capture","replay"]){
+    const target=await createTarget(mode);
+    try{
+      await target.pageRenderSeed(kind);
+      assertPageRenderDiagnosticState(await target.pageRenderState(kind),kind);
+      const input={mode,kind,...(mode==="replay"?{capture:structuredClone(capture)}:{})};
+      let reply;
+      if(profileReplay&&mode==="replay"){
+        const receipt=await target.pageRenderProfile(input);
+        // Recompute from the raw CDP profile instead of trusting reported ms.
+        const profile=structuredClone(receipt.profile);
+        measurement={scope:"LOCAL_CDP_COLD_REPLAY_HTTP",samples:1,baseline:"NOT_MEASURED",
+          inspectorAssociation:"NOT_VERIFIED",...cpuFromProfile(profile),profile};
+        reply=receipt.reply;
+      }else reply=await target.pageRenderRequest(input);
+      if(!reply||reply.ok!==true||reply.verdict!=="NOT_MEASURED"||reply.mode!==mode)
+        throw Error("page render diagnostic response mismatch");
+      if(mode==="capture"){
+        assertPageRenderDiagnosticCapture(reply.value,kind);
+        capture=structuredClone(reply.value);
+      }else{
+        assertPageRenderDiagnosticReplayOutput(reply.value,kind);
+        replay=structuredClone(reply.value);
+      }
+      assertPageRenderDiagnosticState(await target.pageRenderState(kind),kind);
+    }finally{await target.cleanup();}
+  }
+  return {job:"page-render-recovery",kind,verdict:"NOT_MEASURED",stateVerified:true,
+    captureStateUnchanged:true,replayStateUnchanged:true,capture,replay,
+    ...(profileReplay?{measurement}:{} )};
 }
 
 // Restricted second T00b2 candidate: pinned cleanup source, nine serial D1
@@ -1286,7 +1504,7 @@ function assertAuditCleanupDiagnosticCapture(capture, kind, nowMs, sql) {
   if (trace.length !== contract.requests.length) throw Error("audit cleanup diagnostic D1 count mismatch");
   for (let i=0;i<trace.length;i++) {
     const entry=trace[i], request=d1TraceOwnValue(entry,"request"), result=d1TraceOwnValue(entry,"result");
-    if (JSON.stringify(request) !== JSON.stringify(contract.requests[i]))
+    if (!sameD1TraceRequest(request, contract.requests[i]))
       throw Error("audit cleanup diagnostic D1 request mismatch");
     validateD1TraceResult(request,result);
     if (i===0) {
@@ -1548,6 +1766,8 @@ export function parseArgs(args) {
     else if (arg === "--run") opts.run = true;
     else if (arg === "--score-diagnostic") opts.scoreDiagnostic = true;
     else if (arg === "--audit-cleanup-diagnostic") opts.auditCleanupDiagnostic = true;
+    else if (arg === "--page-render-diagnostic") opts.pageRenderDiagnostic = true;
+    else if (arg === "--profile-replay") opts.profileReplay = true;
     else if (arg === "--samples") opts.samples = Number(value());
     else if (arg === "--cold-samples") opts.coldSamples = Number(value());
     else if (arg === "--warmup") opts.warmup = Number(value());
@@ -1559,18 +1779,28 @@ export function parseArgs(args) {
     else if (arg === "--only") opts.only = value().split(",");
     else throw Error("Unsupported argument (remote options prohibited): " + arg);
   }
-  if (opts.scoreDiagnostic || opts.auditCleanupDiagnostic) {
-    if (opts.scoreDiagnostic && opts.auditCleanupDiagnostic) throw Error("choose exactly one restricted diagnostic");
-    const flag = opts.scoreDiagnostic ? "--score-diagnostic" : "--audit-cleanup-diagnostic";
+  if (opts.profileReplay && !opts.pageRenderDiagnostic) throw Error("--profile-replay requires --page-render-diagnostic");
+  if (opts.scoreDiagnostic || opts.auditCleanupDiagnostic || opts.pageRenderDiagnostic) {
+    if ([opts.scoreDiagnostic,opts.auditCleanupDiagnostic,opts.pageRenderDiagnostic].filter(Boolean).length!==1) throw Error("choose exactly one restricted diagnostic");
+    const flag = opts.scoreDiagnostic ? "--score-diagnostic" : opts.auditCleanupDiagnostic ? "--audit-cleanup-diagnostic" : "--page-render-diagnostic";
     for (let i=0; i<args.length; i++) {
-      if (args[i] === "--port" || args[i] === "--out") { i++; continue; }
-      if (args[i] !== flag) throw Error((opts.scoreDiagnostic ? "score diagnostic" : "audit cleanup diagnostic") + " accepts only --port and --out");
+      if (args[i] === "--port" || args[i] === "--out" ||
+          (opts.profileReplay&&args[i]==="--inspector-port")) { i++; continue; }
+      if (opts.profileReplay&&args[i]==="--profile-replay") continue;
+      if (args[i] !== flag) throw Error((opts.scoreDiagnostic ? "score diagnostic" : opts.auditCleanupDiagnostic ? "audit cleanup diagnostic" : "page render diagnostic") + " accepts only --port and --out");
     }
-    if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535 || opts.port === opts.inspectorPort)
+    if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535 || opts.port === opts.inspectorPort ||
+        !Number.isInteger(opts.inspectorPort) || opts.inspectorPort < 1024 || opts.inspectorPort > 65535)
       throw Error("invalid local port");
     return opts;
   }
-  if (opts.render) return opts;
+  if (opts.render) {
+    // Rendering persisted evidence is offline and never performs a campaign.
+    // Reject mixed modes and ignored campaign options before reading a file.
+    if (args.length !== 2 || args[0] !== "--render")
+      throw Error("--render accepts only a report filename; measurement options are not allowed");
+    return opts;
+  }
   if (opts.dryRun === opts.run) throw Error("choose exactly one of --dry-run and --run");
   for (const k of ["samples", "coldSamples", "warmup", "port", "inspectorPort"])
     if (!Number.isSafeInteger(opts[k]) || opts[k] < 0) throw Error(k + " must be a non-negative integer within the safe range");
@@ -1608,7 +1838,7 @@ export function backgroundVerdict(maxMs, noiseMs = 0, resolutionMs = 0) {
 export function judgeBackground(values, noiseMs = 0, resolutionMs = 0) {
   const stats = summarize(values);
   return { ...stats, noiseMs, resolutionMs,
-    verdict: judge(stats.max, BUDGET_MS, { kind: "lt", noiseMs, resolutionMs }) };
+    verdict: backgroundVerdict(stats.max, noiseMs, resolutionMs) };
 }
 
 // Fixed synthetic bodies for allow-listed hosts. Active only while a named job runs; every
@@ -1688,7 +1918,7 @@ function scoreDiagnosticPrelude(jobSource, rootDir) {
     D1_TRACE_SETTLEMENT_MODE, D1_TRACE_CAUSAL_MODE, JOB_INPUT_TAPE_LIMIT, JOB_INPUT_KINDS };
   const functions = [
     requireD1SettlementMode, d1TraceTextBytes, d1TraceOwnValue, d1TraceBufferBytes,
-    measureD1TracePart, validateD1TraceInput, canonicalD1TraceBind, canonicalD1TraceBinds,
+    measureD1TracePart, sameD1TraceRequest, validateD1TraceInput, canonicalD1TraceBind, canonicalD1TraceBinds,
     canonicalD1TraceMethodArgs, strictD1BatchStatements, validateD1TraceResult,
     createStrictD1TraceReplay, createStrictD1TraceRecorder, validateJobInput, jobInputPorts,
     createStrictJobInputRecorder, createStrictJobInputReplay, expectedScoreResult,
@@ -1833,6 +2063,18 @@ export async function runScoreDiagnosticPair({kind,expectedSql,createTarget}) {
   return {job:"score-recalc",kind,verdict:"NOT_MEASURED",stateVerified:true,
     captureChanges:capture.result.d1_changes,replayStateUnchanged:true,result:capture.result};
 }
+// Bind every restricted capture/replay/seed/state response (including
+// explicit errors) to the same local invocation that passed startup.
+function diagnosticBuildExport(buildTag) {
+  return [
+    "export default { async fetch(req, env, ctx) {",
+    "  const response = await diagnosticHandler.fetch(req, env, ctx);",
+    "  response.headers.set('X-FlameNode-Bench-Build', " + JSON.stringify(buildTag) + ");",
+    "  return response;",
+    "} };",
+  ];
+}
+
 function scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag) {
   const specs=Object.fromEntries(["normal","limit","invalid"].map(kind=>
     [kind,jobById("score-recalc").seed(kind,Math.floor(FIXED_TIME/1000))]));
@@ -1843,7 +2085,7 @@ function scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag) {
     "globalThis.fetch=async()=>{outbound++;throw Error('external HTTP forbidden');};",
     "const scoreSeeds="+JSON.stringify(specs)+";",
     "const scoreStateSql="+JSON.stringify(SCORE_STATE_SQL)+";",
-    "export default { async fetch(req, env) {",
+    "const diagnosticHandler = { async fetch(req, env) {",
     "  const url=new URL(req.url);",
     "  if(url.pathname==='/__bench/build') return new Response("+JSON.stringify(buildTag)+");",
     "  if(url.pathname==='/__bench/score-seed' && req.method==='POST') {",
@@ -1867,6 +2109,7 @@ function scoreDiagnosticWrapperSource(scoreSource,rootDir,buildTag) {
     ...SCORE_DIAGNOSTIC_ROUTE,
     "  return new Response('Not found',{status:404});",
     "} };",
+    ...diagnosticBuildExport(buildTag),
   ].join("\n");
 }
 
@@ -1932,7 +2175,7 @@ export function auditCleanupDiagnosticWrapperSource(source,rootDir=ROOT,buildTag
     D1_TRACE_BINARY_BIND_LIMIT,D1_TRACE_MAX_ITEMS,D1_TRACE_ENTRY_OVERHEAD,D1_TRACE_SETTLEMENT_MODE,D1_TRACE_CAUSAL_MODE,JOB_INPUT_TAPE_LIMIT,JOB_INPUT_KINDS,
     AUDIT_CLEANUP_STATE_COLUMNS,AUDIT_CLEANUP_STATE_CAPS};
   const functions=[requireD1SettlementMode,d1TraceTextBytes,d1TraceOwnValue,d1TraceBufferBytes,measureD1TracePart,
-    validateD1TraceInput,canonicalD1TraceBind,canonicalD1TraceBinds,canonicalD1TraceMethodArgs,strictD1BatchStatements,
+    sameD1TraceRequest,validateD1TraceInput,canonicalD1TraceBind,canonicalD1TraceBinds,canonicalD1TraceMethodArgs,strictD1BatchStatements,
     validateD1TraceResult,createStrictD1TraceReplay,createStrictD1TraceRecorder,validateJobInput,jobInputPorts,
     createStrictJobInputRecorder,createStrictJobInputReplay,strictScoreScope,auditCleanupDiagnosticContract,
     assertAuditCleanupDiagnosticResult,assertAuditCleanupDiagnosticCapture,captureStrictAuditCleanupDiagnostic,
@@ -1945,7 +2188,7 @@ export function auditCleanupDiagnosticWrapperSource(source,rootDir=ROOT,buildTag
     "const expectedSql="+JSON.stringify(job.sql)+";",
     "let busy=false,outbound=0;",
     "globalThis.fetch=async()=>{outbound++;throw Error('external HTTP forbidden');};",
-    "export default {async fetch(req,env){",
+    "const diagnosticHandler = {async fetch(req,env){",
     " const url=new URL(req.url);if(url.pathname==='/__bench/build')return new Response("+JSON.stringify(buildTag)+");",
     " if(req.method!=='POST'||!['/__bench/audit-seed','/__bench/audit-state','/__bench/audit-diagnostic'].includes(url.pathname))return new Response('Not found',{status:404});",
     " if(busy)return Response.json({ok:false},{status:409});busy=true;const before=outbound;",
@@ -1968,6 +2211,61 @@ export function auditCleanupDiagnosticWrapperSource(source,rootDir=ROOT,buildTag
     "  return new Response(scoreDiagnosticWireJson({ok:true,verdict:'NOT_MEASURED',mode,value}),{headers:{'content-type':'application/json'}});",
     " }catch{return Response.json({ok:false,verdict:'NOT_MEASURED',reason:'audit_cleanup_diagnostic_failed'},{status:422});}finally{busy=false;}",
     "}};",
+    ...diagnosticBuildExport(buildTag),
+  ].join("\n");
+}
+
+// Dedicated local-only recovery diagnostic: load the actual stage only
+// after the outbound HTTP block and request admission.
+export function pageRenderDiagnosticWrapperSource(rootDir=ROOT,buildTag="b0"){
+  const constants={PAGE_RENDER_DIAGNOSTIC_SQL,PAGE_RENDER_STATE_SQL,D1_TRACE_TOTAL_BUDGET,D1_TRACE_PART_BUDGET,
+    D1_TRACE_TEXT_LIMIT,D1_TRACE_BINARY_BIND_LIMIT,D1_TRACE_MAX_ITEMS,D1_TRACE_ENTRY_OVERHEAD,
+    D1_TRACE_SETTLEMENT_MODE,D1_TRACE_CAUSAL_MODE};
+  const functions=[requireD1SettlementMode,d1TraceTextBytes,d1TraceOwnValue,d1TraceBufferBytes,measureD1TracePart,
+    sameD1TraceRequest,validateD1TraceInput,canonicalD1TraceBind,canonicalD1TraceBinds,canonicalD1TraceMethodArgs,
+    strictD1BatchStatements,validateD1TraceResult,createStrictD1TraceReplay,createStrictD1TraceRecorder,
+    pageRenderDiagnosticExpected,assertPageRenderDiagnosticRecord,assertPageRenderDiagnosticRows,
+    assertPageRenderDiagnosticCapture,pageRenderDiagnosticScope,captureStrictPageRenderRecoveryDiagnostic,
+    replayStrictPageRenderRecoveryDiagnostic,pageRenderDiagnosticState,assertPageRenderDiagnosticState,
+    scoreDiagnosticWireJson,readScoreDiagnosticText];
+  const entry=path.join(rootDir,"workers/fast-jobs/index.ts").replaceAll("\\","/");
+  return [
+    "// LOCAL PAGE RENDER RECOVERY DIAGNOSTIC ONLY",
+    ...Object.entries(constants).map(([k,v])=>"const "+k+"="+JSON.stringify(v)+";"),
+    ...functions.map(fn=>fn.toString()),
+    "let busy=false,outbound=0,seededKind=null,invoked=false;",
+    "globalThis.fetch=async()=>{outbound++;throw Error('external HTTP forbidden');};",
+    "const diagnosticHandler={async fetch(req,env){",
+    " const route=new URL(req.url).pathname;",
+    " if(route==='/__bench/build')return new Response("+JSON.stringify(buildTag)+");",
+    " if(req.method!=='POST'||!['/__bench/page-render-seed','/__bench/page-render-state','/__bench/page-render-diagnostic'].includes(route))return new Response('Not found',{status:404});",
+    " if(busy)return Response.json({ok:false},{status:409});busy=true;const before=outbound;",
+    " try{",
+    "  if(route!=='/__bench/page-render-diagnostic'){",
+    "   const kind=await readScoreDiagnosticText(req,7);const rows=pageRenderDiagnosticState(kind);",
+    "   if(route==='/__bench/page-render-state'){if(seededKind!==kind)throw Error('fixture not seeded');",
+    "    const r=await env.DB.prepare(PAGE_RENDER_STATE_SQL).all();if(r.success!==true)throw Error('state read failed');",
+    "    assertPageRenderDiagnosticState(r.results,kind);",
+    "    return new Response(scoreDiagnosticWireJson({ok:true,rows:r.results}),{headers:{'content-type':'application/json'}});}",
+    "   if(seededKind!==null)throw Error('fixture already seeded');",
+    "   const initial=await env.DB.prepare(PAGE_RENDER_STATE_SQL).all();if(initial.success!==true||!Array.isArray(initial.results)||initial.results.length!==0)throw Error('fixture target must be empty');",
+    "   const insert='INSERT INTO public_page_renders (entity,entity_id,requested_at,rendered_at,request_version,rendered_version) VALUES (?,?,?,?,?,?)';",
+    "   const r=await env.DB.batch(rows.map(row=>env.DB.prepare(insert).bind(...Object.values(row))));",
+    "   if(!Array.isArray(r)||r.length!==rows.length||r.some(x=>x.success!==true))throw Error('seed batch failed');",
+    "   seededKind=kind;return Response.json({ok:true});",
+    "  }",
+    "  const input=JSON.parse(await readScoreDiagnosticText(req));const {mode,kind,capture}=input;",
+    "  const keys=mode==='capture'?['mode','kind']:mode==='replay'?['mode','kind','capture']:[];",
+    "  if(!keys.length||!input||Object.keys(input).length!==keys.length||keys.some(k=>!Object.hasOwn(input,k))||seededKind!==kind||invoked)throw Error('diagnostic request shape or fixture identity');",
+    "  if(mode==='replay')assertPageRenderDiagnosticCapture(capture,kind);",
+    "  invoked=true;",
+    "  const {runPageRenderRecoveryStage:invoke}=await import("+JSON.stringify(entry)+");",
+    "  const value=mode==='capture'?await captureStrictPageRenderRecoveryDiagnostic({db:env.DB,kind,invoke}):await replayStrictPageRenderRecoveryDiagnostic({capture,kind,invoke});",
+    "  if(outbound!==before)throw Error('diagnostic external effect');",
+    "  return new Response(scoreDiagnosticWireJson({ok:true,verdict:'NOT_MEASURED',mode,value}),{headers:{'content-type':'application/json'}});",
+    " }catch{return Response.json({ok:false,verdict:'NOT_MEASURED',reason:'page_render_diagnostic_failed'},{status:422});}finally{busy=false;}",
+    "}};",
+    ...diagnosticBuildExport(buildTag),
   ].join("\n");
 }
 
@@ -2032,7 +2330,7 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "  const stmts = spec.sql ?? [];",
     "  for (let i = 0; i < stmts.length; i += 40) { try { const chunk = stmts.slice(i, i + 40); const r = await env.DB.batch(chunk.map(([q, ...b]) => env.DB.prepare(q).bind(...b))); if (!Array.isArray(r) || r.length !== chunk.length || Array.from(r).some(x => x?.success !== true)) throw Error('D1 seed batch unsuccessful'); } catch (e) { throw Error('seed chunk ' + i + ' (' + stmts.slice(i, i + 40).map(x => x[0].slice(0, 60)).join(' | ').slice(0, 300) + '): ' + (e?.message ?? e)); } }",
     "};",
-    "export default { async fetch(req, env, ctx) {",
+    "const handler = { async fetch(req, env, ctx) {",
     "  const url = new URL(req.url);",
     "  if (url.pathname === '/__bench/ping') return new Response('ready');",
     "  if (url.pathname === '/__bench/build') return new Response(" + JSON.stringify(buildTag) + ");",
@@ -2081,6 +2379,11 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
     "    if (outbound > before) return Response.json({ok:false, reason:'external_blocked', outbound:outbound-before}, {status:502});",
     "    return Response.json({ok:true, outbound:0, acked:counts.acked, retried:counts.retried, d1:measured.receipt(),d1CountSemantics});",
     "  } catch { return Response.json({ok:false, reason:'job_failed', outbound:outbound-before}, {status:500}); }",
+    "} };",
+    "export default { async fetch(req, env, ctx) {",
+    "  const response = await handler.fetch(req, env, ctx);",
+    "  response.headers.set('X-FlameNode-Bench-Build', " + JSON.stringify(buildTag) + ");",
+    "  return response;",
     "} };",
   ].join("\n");
 }
@@ -2262,13 +2565,85 @@ export async function waitForBackgroundBuild({
   return false;
 }
 
+// Startup attests only the listener at that instant. Bind every ordinary
+// measured/seed response to the expected invocation, including after reload.
+export async function readBackgroundBuildResponse({
+  url, tag, isAlive, body, fetchImpl = fetch,
+}) {
+  if (!isAlive()) throw Error("local benchmark target exited");
+  const response = await fetchImpl(url, {
+    method: "POST", body, headers: { "content-type": "application/json" },
+    signal: AbortSignal.timeout(120000), redirect: "error",
+  });
+  if (!isAlive() || response.redirected ||
+      response.headers.get("X-FlameNode-Bench-Build") !== tag) {
+    try { void response.body?.cancel().catch(() => {}); } catch { /* best effort */ }
+    throw Error("local benchmark response build mismatch or target exited");
+  }
+  const bytes = await response.arrayBuffer();
+  if (!isAlive()) throw Error("local benchmark target exited");
+  return { status: response.status, body: bytes };
+}
+
+// Restricted D1 replay diagnostics have a bounded JSON wire contract,
+// unlike the ordinary profiler responses. Check identity before draining
+// the body and liveness again after the complete read.
+export async function readBackgroundDiagnosticResponse({
+  url, tag, isAlive, body, fetchImpl = fetch,
+}) {
+  if (!isAlive()) throw Error("local diagnostic target exited");
+  const response = await fetchImpl(url, {
+    method:"POST", body, headers:{"content-type":"application/json"},
+    signal:AbortSignal.timeout(30000), redirect:"error",
+  });
+  if (!isAlive() || response.redirected ||
+      response.headers.get("X-FlameNode-Bench-Build") !== tag ||
+      response.status !== 200 || response.ok !== true) {
+    try { void Promise.resolve(response.body?.cancel()).catch(() => {}); } catch { /* best effort */ }
+    throw Error("local diagnostic response build/status mismatch or target exited");
+  }
+  const text = await readScoreDiagnosticText(response);
+  if (!isAlive()) throw Error("local diagnostic target exited");
+  const value = JSON.parse(text);
+  if (!value || typeof value !== "object" || Array.isArray(value) || value.ok !== true)
+    throw Error("local diagnostic response failed");
+  return value;
+}
+
+// Opt-in, single cold HTTP replay diagnostic. The profiler surrounds only
+// the replay request, including its wire admission, lazy module import and
+// strict tape verification. Seed, capture and state checks are outside this
+// interval. HTTP build identity is checked by request(); the existing
+// local CDP connection is not an independent attestation of isolate identity.
+// These raw observations are never eligible for the background CPU gate.
+export async function profilePageRenderReplay({input,call,request,isAlive}) {
+  if(input?.mode!=="replay")throw Error("page render profile requires replay");
+  if(!isAlive())throw Error("local page render profile target exited");
+  requireBackgroundInspectorResult(await call("Profiler.start"),"Profiler.start");
+  let reply,stop;
+  try{
+    if(!isAlive())throw Error("local page render profile target exited");
+    reply=await request(input);
+  }finally{
+    // Do not leave a profiler running if transport/admission fails.
+    stop=requireBackgroundInspectorResult(await call("Profiler.stop"),"Profiler.stop");
+  }
+  if(!isAlive())throw Error("local page render profile target exited");
+  if(!reply||reply.ok!==true||reply.mode!=="replay"||reply.verdict!=="NOT_MEASURED")
+    throw Error("page render profile response mismatch");
+  cpuFromProfile(stop.profile);
+  return {reply,profile:stop.profile};
+}
+
 async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
   const WebSocket = createRequire(require.resolve("wrangler/package.json"))("ws");
   const scoreSource=opts.scoreDiagnostic?fs.readFileSync(path.join(ROOT,"workers/score-recalc/index.ts"),"utf8"):null;
   const auditSource=opts.auditCleanupDiagnostic?readAuditCleanupDiagnosticSource():null;
-  const diagnostic=Boolean(opts.scoreDiagnostic||opts.auditCleanupDiagnostic);
+  const diagnostic=Boolean(opts.scoreDiagnostic||opts.auditCleanupDiagnostic||opts.pageRenderDiagnostic);
+  const profileReplay=Boolean(opts.pageRenderDiagnostic&&opts.profileReplay);
+  let pageRenderPorts;
   const buildTag=randomUUID();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-background-bench-"));
   const state = path.join(workDir, "state");
@@ -2285,7 +2660,7 @@ async function localTarget(worker, opts) {
   };
   try {
     if (!mig) mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
-    fs.writeFileSync(workerPath, auditSource!==null?auditCleanupDiagnosticWrapperSource(auditSource,ROOT,buildTag):wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
+    fs.writeFileSync(workerPath, opts.pageRenderDiagnostic?pageRenderDiagnosticWrapperSource(ROOT,buildTag):auditSource!==null?auditCleanupDiagnosticWrapperSource(auditSource,ROOT,buildTag):wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
     fs.writeFileSync(toml, [
       'name = "flamenode-background-bench-local"',
       "main = "+JSON.stringify(path.basename(workerPath)),
@@ -2325,23 +2700,22 @@ async function localTarget(worker, opts) {
     const ready = await waitForBackgroundBuild({ base, tag: buildTag, isAlive });
     if (!ready) throw Error(diagnostic ? "score diagnostic target startup failed" : "localhost Wrangler startup failed: "+log.slice(-500));
     if(diagnostic){
-      const request=async(route,body)=>{
-        if(spawnFailed||child.exitCode!==null||child.signalCode!==null)throw Error("score diagnostic target exited");
-        const r=await fetch(base+route,{method:"POST",body,headers:{"content-type":"application/json"},
-          signal:AbortSignal.timeout(30000),redirect:"error"});
-        if(!r.ok){void r.body?.cancel().catch(() => {});throw Error("score diagnostic request failed: "+r.status);}
-        const text=await readScoreDiagnosticText(r);
-        const value=JSON.parse(text);
-        if(value?.ok!==true)throw Error("score diagnostic response failed");
-        return value;
-      };
+      const request=(route,body)=>readBackgroundDiagnosticResponse({
+        url:base+route,tag:buildTag,isAlive,body,
+      });
       // If removal fails, the outer catch must still terminate the live target.
       fs.rmSync(mig.workspace,{recursive:true,force:true});
       mig = null;
-      if(auditSource!==null)return {auditSeed:async kind=>{await request("/__bench/audit-seed",kind);},
+      if(opts.pageRenderDiagnostic){
+        pageRenderPorts={
+          pageRenderSeed:async kind=>{await request("/__bench/page-render-seed",kind);},
+          pageRenderState:async kind=>(await request("/__bench/page-render-state",kind)).rows,
+          pageRenderRequest:input=>request("/__bench/page-render-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
+        if(!profileReplay)return pageRenderPorts;
+      }else if(auditSource!==null)return {auditSeed:async kind=>{await request("/__bench/audit-seed",kind);},
         auditState:async kind=>request("/__bench/audit-state",kind),
         auditRequest:input=>request("/__bench/audit-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
-      return {scoreSeed:async kind=>{await request("/__bench/score-seed",kind);},
+      else return {scoreSeed:async kind=>{await request("/__bench/score-seed",kind);},
         scoreState:async()=> (await request("/__bench/score-state","{}")).rows,
         scoreRequest:input=>request("/__bench/score-diagnostic",scoreDiagnosticWireJson(input)),cleanup};
     }
@@ -2375,13 +2749,18 @@ async function localTarget(worker, opts) {
     progress("worker ready; connecting inspector");
     await connect();
     progress("inspector connected");
+    if(profileReplay)return {...pageRenderPorts,pageRenderProfile:input=>profilePageRenderReplay({
+      input,call,request:pageRenderPorts.pageRenderRequest,isAlive})};
+    let expectedTag = buildTag;
     const run=async(spec)=>{
+      if (!isAlive()) throw Error("local benchmark target exited");
       requireBackgroundInspectorResult(await call("Profiler.start"), "Profiler.start");
-      const r=await fetch(base+spec.path,{method:"POST",body:spec.body,
-        headers:{"content-type":"application/json"},signal:AbortSignal.timeout(120000)});
-      const body=await r.arrayBuffer();
+      const response = await readBackgroundBuildResponse({
+        url: base + spec.path, tag: expectedTag, isAlive, body: spec.body,
+      });
       const result=requireBackgroundInspectorResult(await call("Profiler.stop"), "Profiler.stop");
-      return {status:r.status, ...decodeBackgroundResponseBody(body),
+      if (!isAlive()) throw Error("local benchmark target exited");
+      return {status:response.status, ...decodeBackgroundResponseBody(response.body),
         ...cpuFromProfile(result.profile)};
     };
     const reload=async()=>{
@@ -2392,11 +2771,14 @@ async function localTarget(worker, opts) {
       if (!await waitForBackgroundBuild({ base, tag, isAlive, intervalMs: 100 }))
         throw Error("local Worker reload did not complete");
       await connect();
+      expectedTag = tag;
     };
     const seed=async(spec)=>{
-      const r=await fetch(base+"/__bench/seed",{method:"POST",body:JSON.stringify(spec),headers:{"content-type":"application/json"},signal:AbortSignal.timeout(120000)});
-      const text=await r.text();
-      if(!validBackgroundSeedResponse(r.status,text)) throw Error("seed failed: "+text.slice(0,400));
+      const response = await readBackgroundBuildResponse({
+        url: base + "/__bench/seed", tag: expectedTag, isAlive, body: JSON.stringify(spec),
+      });
+      const { responseText: text } = decodeBackgroundResponseBody(response.body);
+      if(!validBackgroundSeedResponse(response.status,text)) throw Error("seed failed: "+text.slice(0,400));
     };
     return {run,reload,seed,cleanup,wrangler:spawnSync(process.execPath,[wranglerBin,"--version"],
       {encoding:"utf8"}).stdout.trim()};
@@ -2491,15 +2873,30 @@ export async function measureOkSamples(target, spec, warmup, samples, label) {
   return rows;
 }
 
+// A standard campaign discards at least ten validated warmups per warm kind.
+const BACKGROUND_WARM_KINDS = ["normal", "limit", "invalid"];
+const MIN_BACKGROUND_WARMUP = 10;
+const emptyWarmupCounts = () => Object.fromEntries(BACKGROUND_WARM_KINDS.map(kind => [kind, 0]));
+function validBackgroundWarmupCount(n) {
+  return Number.isSafeInteger(n) && n >= MIN_BACKGROUND_WARMUP && n <= MAX_BACKGROUND_PHASE_SAMPLES;
+}
+function validBackgroundWarmupCounts(counts, requested) {
+  return counts !== null && typeof counts === "object" && !Array.isArray(counts)
+    && Object.keys(counts).length === BACKGROUND_WARM_KINDS.length
+    && BACKGROUND_WARM_KINDS.every(kind => Object.hasOwn(counts, kind) && counts[kind] === requested);
+}
+
 export async function measureScheduledTriggers(target, w, scenarios, opts, noiseMs, baselineResolutionMs, results) {
   const scenariosForWorker = scenarios.filter(s => s.worker === w.id && s.kind === "scheduled");
   progress("generic trigger probes (" + w.id + ")");
   const rows = new Map(scenariosForWorker.map(s => [s.id, []]));
   const invalid = new Map();
+  const warmupCounts = new Map(scenariosForWorker.map(s => [s.id, emptyWarmupCounts()]));
   const accept = (s, spec, r, kind, stage) => {
     const unexpected = !validBackgroundReceipt(r) || !validateSample(spec, r.status, r.responseText);
     if (unexpected && !invalid.has(s.id)) invalid.set(s.id, { kind, stage, status: r?.status ?? null,
       body: typeof r?.responseText === "string" ? r.responseText.slice(0, 500) : "" });
+    if (stage === "warmup" && !unexpected) warmupCounts.get(s.id)[kind]++;
     if (stage !== "warmup") rows.get(s.id).push({ kind, cpuMs: r?.cpuMs, resolutionMs: r?.resolutionMs,
       status: r?.status, bytes: r?.bytes, d1: d1Of(r?.responseText), unexpected });
   };
@@ -2521,7 +2918,8 @@ export async function measureScheduledTriggers(target, w, scenarios, opts, noise
     const summary = aggregateBackgroundSamples(samples, noiseMs, baselineResolutionMs);
     const firstInvalidSample = invalid.get(id) ?? null;
     if (firstInvalidSample) summary.verdict = "INVALID";
-    results.push({ id, worker: w.id, noiseMs, summary, validMeasure: !firstInvalidSample, firstInvalidSample });
+    results.push({ id, worker: w.id, noiseMs, summary, warmupCounts: warmupCounts.get(id),
+      validMeasure: !firstInvalidSample, firstInvalidSample });
   }
 }
 
@@ -2529,6 +2927,7 @@ export async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs
   for (const job of JOBS.filter(j => !j.golden && j.worker === w.id && (!opts.only || opts.only.includes(j.id)))) {
     progress("job " + job.id + " (" + w.id + ")");
     const rows = [];
+    const warmupCounts = emptyWarmupCounts();
     let firstBad = null;
     const sample = async (kind, kindLabel = kind, reload = false) => {
       const spec = { path: "/__bench/job?job=" + job.id + "&kind=" + kind, body: "{}" };
@@ -2541,6 +2940,7 @@ export async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs
     const accept = (row, stage) => {
       if (row.unexpected && !firstBad) firstBad = { kind: row.kind, stage, status: row.status,
         body: typeof row.text === "string" ? row.text.slice(0, 500) : "" };
+      if (stage === "warmup" && !row.unexpected) warmupCounts[row.kind]++;
       if (stage !== "warmup") rows.push(row);
     };
     for (const kind of ["normal", "limit", "invalid"]) {
@@ -2565,7 +2965,7 @@ export async function measureJobs(target, w, opts, noiseMs, baselineResolutionMs
     }
     if (firstBad) summary.verdict = "INVALID";
     results.push({ id: job.id, worker: w.id, label: job.label, limitItems: job.limit, noiseMs,
-      summary, validMeasure: !firstBad, firstInvalidSample: firstBad });
+      summary, warmupCounts, validMeasure: !firstBad, firstInvalidSample: firstBad });
   }
 }
 
@@ -2574,15 +2974,38 @@ const fmt = v => (v == null ? "-" : Number(v).toFixed(2));
  * Local D1 simulator cost, from the calibration routes: per trivial read = (p50(17) - p50(1)) / 16 and the
  * fixed per-request overhead of the bench route = p50(1) - per read. Mean of the workers' calibrations.
  */
-export function d1SimulatorCost(calibration = []) {
-  const per = [];
-  for (const w of new Set(calibration.map(c => c.worker))) {
-    const one = calibration.find(c => c.worker === w && c.n === 1), many = calibration.find(c => c.worker === w && c.n === 17);
-    if (one?.p50 != null && many?.p50 != null) per.push({ read: (many.p50 - one.p50) / 16, overhead: one.p50 - (many.p50 - one.p50) / 16 });
+export function d1SimulatorCost(calibration = [], expectedWorkers) {
+  if (!Array.isArray(calibration) || calibration.length === 0) return null;
+  const workerIds = new Set(WORKERS.map(w => w.id));
+  const pairs = new Map();
+  for (const row of calibration) {
+    if (!row || !workerIds.has(row.worker) || row.route !== "d1-trivial-reads" ||
+        (row.n !== 1 && row.n !== 17) ||
+        !Number.isFinite(row.p50) || row.p50 < 0 ||
+        !Number.isFinite(row.max) || row.max < row.p50) return null;
+    const pair = pairs.get(row.worker) ?? new Map();
+    if (pair.has(row.n)) return null;
+    pair.set(row.n, row.p50);
+    pairs.set(row.worker, pair);
   }
-  if (per.length === 0) return null;
-  const mean = key => per.reduce((sum, x) => sum + x[key], 0) / per.length;
-  return { perStatementMs: mean("read"), requestOverheadMs: mean("overhead") };
+  if (expectedWorkers !== undefined &&
+      (pairs.size !== expectedWorkers.size ||
+       [...expectedWorkers].some(worker => !pairs.has(worker)))) return null;
+  const per = [];
+  for (const pair of pairs.values()) {
+    if (!pair.has(1) || !pair.has(17)) return null;
+    const one = pair.get(1), many = pair.get(17);
+    const read = (many - one) / 16, overhead = one - read;
+    // A negative fitted slope/intercept is a noisy or incoherent estimate,
+    // not a physical cost. Do not silently average it with other workers.
+    if (!Number.isFinite(read) || read < 0 ||
+        !Number.isFinite(overhead) || overhead < 0) return null;
+    per.push({ read, overhead });
+  }
+  const mean = key => per.reduce((sum, x) => sum + x[key] / per.length, 0);
+  const perStatementMs = mean("read"), requestOverheadMs = mean("overhead");
+  return Number.isFinite(perStatementMs) && Number.isFinite(requestOverheadMs)
+    ? { perStatementMs, requestOverheadMs } : null;
 }
 // A persisted report is diagnostic data, not an independently trusted CPU receipt.
 function backgroundReportRowVerdict(row, report) {
@@ -2591,10 +3014,23 @@ function backgroundReportRowVerdict(row, report) {
   if (!summary || !Number.isFinite(row.noiseMs) || row.noiseMs < 0 ||
       (summary.noiseMs !== undefined && summary.noiseMs !== row.noiseMs)) return "INVALID";
   if (summary.verdict === "INVALID") return "INVALID";
+  if (report.warmupDiscarded !== undefined) {
+    if (!validBackgroundWarmupCount(report.warmupDiscarded)) return "INVALID";
+    if (row.warmupCounts === undefined) return "NOT_MEASURED";
+    if (!validBackgroundWarmupCounts(row.warmupCounts, report.warmupDiscarded)) return "INVALID";
+  }
   if (summary.resolutionMs === undefined || summary.resolutionMs === null) return "NOT_MEASURED";
   if (!Number.isFinite(summary.resolutionMs) || summary.resolutionMs < 0.1) return "INVALID";
   const maxima = [];
-  const expectedD1 = jobById(row.id)?.expectedD1;
+  const job = jobById(row.id);
+  // Bind a persisted named-job receipt to the current fixture's input cap.
+  // An absent cap is missing evidence, not the current cap by inference.
+  if (job && !job.golden) {
+    if (row.limitItems === undefined) return "NOT_MEASURED";
+    if (row.limitItems !== job.limit) return "INVALID";
+  } else if (plan().some(scenario => scenario.kind === "scheduled" && scenario.id === row.id)
+      && row.limitItems !== undefined) return "INVALID";
+  const expectedD1 = job?.expectedD1;
   for (const kind of ["normal", "limit", "invalid", "cold"]) {
     const receipt = summary.kinds?.[kind];
     const requested = (kind === "cold" ? report.coldSamples : report.samples) ?? MIN_SAMPLES;
@@ -2607,7 +3043,13 @@ function backgroundReportRowVerdict(row, report) {
     if (![receipt.p50, receipt.p95, receipt.max].every(v => Number.isFinite(v) && v >= 0) ||
         receipt.p50 > receipt.p95 || receipt.p95 > receipt.max ||
         !Number.isSafeInteger(receipt.maxD1Statements) || receipt.maxD1Statements < 0 ||
-        receipt.meetsMinSamples === false) return "INVALID";
+        (receipt.minD1Statements !== undefined && (!Number.isSafeInteger(receipt.minD1Statements) ||
+          receipt.minD1Statements < 0 || receipt.minD1Statements > receipt.maxD1Statements)) ||
+        (receipt.meetsMinSamples !== undefined && receipt.meetsMinSamples !== true) ||
+        (receipt.p99 !== undefined && (!Number.isFinite(receipt.p99) ||
+          receipt.p99 < receipt.p95 || receipt.p99 > receipt.max)) ||
+        (receipt.maxBytes !== undefined && (!Number.isSafeInteger(receipt.maxBytes) ||
+          receipt.maxBytes < 0))) return "INVALID";
     if (expectedD1 !== undefined) {
       if (receipt.maxD1Statements !== expectedD1) return "INVALID";
       // A historical max-only receipt cannot establish exact per-sample
@@ -2645,7 +3087,8 @@ function backgroundBaselineByWorker(report, expectedWorkers) {
   const byWorker = new Map();
   for (const entry of entries) {
     if (!entry || !expectedWorkers.has(entry.worker) || byWorker.has(entry.worker) ||
-        !Array.isArray(entry.samples) || entry.samples.length !== report.samples) return null;
+        !Array.isArray(entry.samples) || entry.samples.length !== report.samples ||
+        (report.warmupDiscarded !== undefined && entry.warmupDiscarded !== report.warmupDiscarded)) return null;
     let noiseMs = 0, resolutionMs = 0.1;
     for (const sample of entry.samples) {
       if (!validBackgroundReceipt(sample) || sample.status !== 200 ||
@@ -2658,8 +3101,62 @@ function backgroundBaselineByWorker(report, expectedWorkers) {
   return byWorker;
 }
 
+function backgroundRowMatchesBaseline(row, baseline) {
+  const reference = baseline?.get(row.worker);
+  return reference !== undefined && row.noiseMs === reference.noiseMs &&
+    row.summary.resolutionMs >= reference.resolutionMs;
+}
+
+const BACKGROUND_CALIBRATION_COUNTS = [1, 17];
+const BACKGROUND_CALIBRATION_SAMPLES = 30;
+
+// Capture the validated literal-ok observations before the next target await.
+// These are local simulator diagnostics, not real D1 billing or CPU receipts.
+export function captureBackgroundCalibration(worker, n, runs, warmupDiscarded) {
+  const samples = runs.map(r => ({status:r.status, responseText:r.responseText,
+    bytes:r.bytes, cpuMs:r.cpuMs, resolutionMs:r.resolutionMs}));
+  const st = summarize(samples.map(r => r.cpuMs));
+  const identity = {worker, route:"d1-trivial-reads", n};
+  return { summary:{...identity, p50:st.p50, max:st.max},
+    receipt:{...identity, warmupDiscarded, samples} };
+}
+
+function validBackgroundCalibrationReceipts(report, workers) {
+  const entries = report.calibrationReceipts, summaries = report.calibration;
+  const count = workers.size * BACKGROUND_CALIBRATION_COUNTS.length;
+  if (!Array.isArray(entries) || entries.length !== count ||
+      !Array.isArray(summaries) || summaries.length !== count) return false;
+  const key = r => {
+    if (!r || !workers.has(r.worker) || r.route !== "d1-trivial-reads" ||
+        !BACKGROUND_CALIBRATION_COUNTS.includes(r.n)) return null;
+    return r.worker + ":" + r.n;
+  };
+  const byKey = new Map();
+  for (const row of summaries) {
+    const id = key(row);
+    if (id === null || byKey.has(id)) return false;
+    byKey.set(id,row);
+  }
+  for (const row of entries) {
+    const id = key(row), summary = byKey.get(id);
+    if (!summary || !Array.isArray(row.samples) ||
+        row.samples.length !== BACKGROUND_CALIBRATION_SAMPLES ||
+        (report.warmupDiscarded !== undefined && row.warmupDiscarded !== report.warmupDiscarded)) return false;
+    for (const sample of row.samples) {
+      if (!validBackgroundReceipt(sample) || sample.status !== 200 ||
+          sample.responseText !== "ok" || sample.bytes !== 2) return false;
+    }
+    const computed = summarize(row.samples.map(sample => sample.cpuMs));
+    if (computed.n !== BACKGROUND_CALIBRATION_SAMPLES ||
+        summary.p50 !== computed.p50 || summary.max !== computed.max) return false;
+    byKey.delete(id);
+  }
+  return byKey.size === 0;
+}
+
 export function backgroundCampaignReceipt(report) {
-  if (report?.campaign === undefined) return "LEGACY";
+  if (!report || typeof report !== "object" || Array.isArray(report)) return "INVALID";
+  if (report.campaign === undefined) return "LEGACY";
   const only = report.campaign?.only;
   const semantics = report.d1CountSemantics;
   if (semantics !== undefined && semantics !== BACKGROUND_D1_COUNT_SEMANTICS) return "INVALID";
@@ -2691,25 +3188,52 @@ export function backgroundCampaignReceipt(report) {
   const baseline = backgroundBaselineByWorker(report, expectedWorkers);
   if (!baseline) return "INVALID";
   for (const row of [...report.jobs, ...report.triggers]) {
-    const reference = baseline.get(row.worker);
-    if (row.noiseMs !== reference.noiseMs ||
-        row.summary.resolutionMs < reference.resolutionMs) return "INVALID";
+    if (!backgroundRowMatchesBaseline(row, baseline)) return "INVALID";
   }
-  if (semantics === undefined) return "LEGACY";
+  if (report.calibrationReceipts !== undefined &&
+      !validBackgroundCalibrationReceipts(report, expectedWorkers)) return "INVALID";
+  if (semantics === undefined || report.warmupDiscarded === undefined ||
+      report.calibrationReceipts === undefined) return "LEGACY";
   return only === null ? "FULL" : "PARTIAL";
 }
 
 /** Markdown for BACKGROUND_CPU.md (U03) from a report produced by --run --out. */
 export function renderMarkdown(report) {
   const kinds = ["normal", "limit", "invalid", "cold"];
+  const receipt = backgroundCampaignReceipt(report);
+  const heading = "Campaign receipt: " + receipt +
+    " (scope/receipt completeness only; row CPU verdicts are diagnostic, not acceptance).";
+  if (!report || typeof report !== "object" || Array.isArray(report) ||
+      (report.jobs != null && !Array.isArray(report.jobs)) ||
+      (report.triggers != null && !Array.isArray(report.triggers)))
+    return heading + "\n\nInvalid report structure; no row evidence rendered.";
   const rows = [...(report.jobs ?? []), ...(report.triggers ?? [])];
-  const sim = d1SimulatorCost(report.calibration);
+  if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row)))
+    return heading + "\n\nInvalid report row; no row evidence rendered.";
+  const scoped = report.campaign !== undefined;
+  const eligible = receipt === "FULL" || receipt === "PARTIAL";
+  const calibrationVerified = scoped && eligible &&
+    validBackgroundCalibrationReceipts(report, new Set(rows.map(r => r.worker)));
+  // Old/unscoped reports may retain aggregate diagnostics, but a scoped
+  // campaign must reconcile raw calibration before displaying its cost.
+  const sim = (calibrationVerified || !scoped) && Array.isArray(report.calibration)
+    && report.calibration.every(row => row && typeof row === "object")
+    ? d1SimulatorCost(report.calibration, rows.length ? new Set(rows.map(r => r.worker)) : undefined) : null;
+  const baseline = report.baselineReceipts === undefined ? undefined :
+    backgroundBaselineByWorker(report, new Set(rows.map(row => row.worker)));
   const lines = [];
-  lines.push("Campaign receipt: " + backgroundCampaignReceipt(report) +
-    " (scope/receipt completeness only; row CPU verdicts are diagnostic, not acceptance).", "");
+  lines.push(heading, "");
+  if (scoped && !eligible) lines.push(
+    "Campaign evidence is incomplete or invalid: passing row verdicts and cap recommendations are withheld.", "");
   lines.push(report.baselineReceipts === undefined
     ? "Baseline: historical report without persisted same-run samples; diagnostic only."
     : "Baseline: persisted same-run samples; campaign gate checks scope, noise and resolution.", "");
+  lines.push(report.warmupDiscarded === undefined
+    ? "Warmup: historical report without verified discarded counts; diagnostic only."
+    : "Warmup: " + String(report.warmupDiscarded) + " declared per warm kind; campaign gate requires matching validated counts and at least ten.", "");
+  if (scoped) lines.push(calibrationVerified
+    ? "D1 calibration: persisted local observations reconcile with the per-worker summaries."
+    : "D1 calibration: NOT_MEASURED for campaign eligibility (missing or inconsistent receipts).", "");
   const d1Label = report.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS
     ? "max D1 execution requests" : "max D1 legacy/unknown counter";
   lines.push("D1 counter: " + (report.d1CountSemantics === BACKGROUND_D1_COUNT_SEMANTICS
@@ -2726,15 +3250,43 @@ export function renderMarkdown(report) {
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |");
   for (const r of rows) {
     const one = r.summary?.kinds?.normal?.max, overall = r.summary?.overallMax;
-    const verdict = backgroundReportRowVerdict(r, report);
-    const cap = !["INVALID", "NOT_MEASURED"].includes(verdict) && overall >= BUDGET_MS ? limitRecommendation(one) : null;
+    const localVerdict = backgroundReportRowVerdict(r, report);
+    const rowVerdict = baseline !== undefined &&
+      !["INVALID", "NOT_MEASURED"].includes(localVerdict) &&
+      !backgroundRowMatchesBaseline(r, baseline) ? "INVALID" : localVerdict;
+    // Even a locally consistent row cannot claim PASS when the scoped
+    // campaign's baseline, inventory, golden result or other evidence is
+    // incomplete. Preserve adverse diagnostics but withhold recommendations.
+    const verdict = scoped && !eligible && rowVerdict === "PASS" ? "NOT_MEASURED" : rowVerdict;
+    // An inconclusive CPU observation or idle Cron trigger cannot justify a job cap.
+    const cap = (report.jobs ?? []).includes(r) && Number.isSafeInteger(r.limitItems) &&
+      r.limitItems > 0 && (!scoped || eligible) && verdict === "FAIL" &&
+      overall >= BUDGET_MS ? limitRecommendation(one) : null;
     lines.push("| `" + r.id + "` | " + r.worker + " | " + (r.limitItems ?? "-") + " | " + fmt(r.noiseMs) + " | " + fmt(one) + " | " + fmt(overall) + " | **" + verdict + "** | " + (cap == null ? "-" : cap) + " |");
   }
   if (sim) {
     lines.push("");
     lines.push("Local D1 simulator calibration: " + fmt(sim.perStatementMs) + " ms CPU per trivial `SELECT 1`, " + fmt(sim.requestOverheadMs) + " ms fixed bench-request overhead (p50 of n=1 and n=17 reads, mean of " + new Set(report.calibration.map(c => c.worker)).size + " workers).");
+    lines.push("Calibration is a local diagnostic fit only, not a CPU acceptance result or a value to subtract from measured CPU.");
+  } else {
+    lines.push("", "Local D1 simulator fit: NOT_VERIFIED (missing, incomplete, invalid or nonphysical paired estimates; no cost inferred).");
   }
   return lines.join("\n");
+}
+
+// Rendering old unscoped reports remains a read-only diagnostic operation.
+// A scoped report that cannot establish its campaign receipt must not exit
+// successfully when a caller uses --render in an evidence-checking script.
+export function emitBackgroundMarkdown(report, log = console.log) {
+  log(renderMarkdown(report));
+  const receipt = backgroundCampaignReceipt(report);
+  if (receipt === "FULL" || receipt === "PARTIAL") return 0;
+  if (receipt === "LEGACY" && report?.campaign === undefined &&
+      (report.jobs == null || Array.isArray(report.jobs)) &&
+      (report.triggers == null || Array.isArray(report.triggers)) &&
+      [...(report.jobs ?? []), ...(report.triggers ?? [])].every(row =>
+        row && typeof row === "object" && !Array.isArray(row))) return 0;
+  return 2;
 }
 
 function wranglerVersion() {
@@ -2760,6 +3312,17 @@ export function emitBackgroundReport(report, opts, writeFile = fs.writeFileSync,
 
 export async function main(args) {
   const opts = parseArgs(args), scenarios = plan();
+  if(opts.pageRenderDiagnostic){
+    if(process.platform!=="linux")throw Error("page render diagnostic requires Linux process-group isolation");
+    const worker=WORKERS.find(w=>w.id==="fast"),cases=[];
+    for(const kind of ["normal","limit","invalid"])
+      cases.push(await runPageRenderRecoveryDiagnosticPair({kind,profileReplay:opts.profileReplay===true,
+        createTarget:mode=>localTarget(worker,{...opts,profileReplay:opts.profileReplay===true&&mode==="replay"})}));
+    const report={label:"LOCAL ONLY - PAGE RENDER RECOVERY DIAGNOSTIC",verdict:"NOT_MEASURED",
+      ...(opts.profileReplay?{profileNote:"Single cold replay HTTP observation per kind; no matched baseline, isolate attestation, or CPU acceptance."}:{}),cases};
+    if(opts.out)fs.writeFileSync(opts.out,JSON.stringify(report,null,2));
+    console.log(JSON.stringify(report,null,2));return;
+  }
   if(opts.auditCleanupDiagnostic){
     if(process.platform!=="linux")throw Error("audit cleanup diagnostic requires Linux process-group isolation");
     const worker=WORKERS.find(w=>w.id==="content");
@@ -2782,7 +3345,11 @@ export async function main(args) {
     if(opts.out)fs.writeFileSync(opts.out,JSON.stringify(report,null,2));
     console.log(JSON.stringify(report,null,2));return;
   }
-  if (opts.render) { console.log(renderMarkdown(JSON.parse(fs.readFileSync(opts.render, "utf8")))); return; }
+  if (opts.render) {
+    const code = emitBackgroundMarkdown(JSON.parse(fs.readFileSync(opts.render, "utf8")));
+    if (code !== 0) process.exitCode = code;
+    return;
+  }
   if (opts.dryRun) {
     const sample = Array.from({ length: MIN_SAMPLES }, (_, i) => i / 10);
     console.log("MIG-0609 local-only dry-run: no Worker/D1/R2/inspector/network started");
@@ -2793,7 +3360,7 @@ export async function main(args) {
   }
   const results = [], jobResults = [];
   let g18 = null;
-  const calibration = [], baselineReceipts = [];
+  const calibration = [], calibrationReceipts = [], baselineReceipts = [];
   for (const w of WORKERS) {
     if (opts.only && !JOBS.some(j => j.worker === w.id && opts.only.includes(j.id))) continue;
     progress("worker " + w.id);
@@ -2804,15 +3371,16 @@ export async function main(args) {
       const noiseMs = summarize(baseline.map(r => r.cpuMs)).max ?? 0;
       const baselineResolutionMs = baseline.reduce((max, r) => Math.max(max, r.resolutionMs), 0.1);
       if (!opts.probe) {
-        baselineReceipts.push({ worker: w.id, samples: baseline.map(r => ({
+        baselineReceipts.push({ worker: w.id, warmupDiscarded: opts.warmup, samples: baseline.map(r => ({
           status: r.status, responseText: r.responseText, bytes: r.bytes,
           cpuMs: r.cpuMs, resolutionMs: r.resolutionMs,
         })) });
-        for (const n of [1, 17]) {
+        for (const n of BACKGROUND_CALIBRATION_COUNTS) {
           const runs = await measureOkSamples(target, { path: "/__bench/d1?n=" + n, body: "{}" },
-            opts.warmup, 30, "D1 calibration");
-          const st = summarize(runs.map(r => r.cpuMs));
-          calibration.push({ worker: w.id, route: "d1-trivial-reads", n, p50: st.p50, max: st.max });
+            opts.warmup, BACKGROUND_CALIBRATION_SAMPLES, "D1 calibration");
+          const captured = captureBackgroundCalibration(w.id, n, runs, opts.warmup);
+          calibration.push(captured.summary);
+          calibrationReceipts.push(captured.receipt);
         }
       }
       if (opts.probe) {
@@ -2838,8 +3406,8 @@ export async function main(args) {
     cpu: os.cpus()[0]?.model ?? "unknown", cpuCount: os.cpus().length, wrangler: wranglerVersion() },
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
-  d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
-  campaign: { only: opts.only }, triggers: results, jobs: jobResults, g18, calibration, baselineReceipts };
+  d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, warmupDiscarded: opts.warmup,
+  campaign: { only: opts.only }, triggers: results, jobs: jobResults, g18, calibration, calibrationReceipts, baselineReceipts };
   const reportExitCode = emitBackgroundReport(report, opts);
   if (reportExitCode !== 0) process.exitCode = reportExitCode;
 }
