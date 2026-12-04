@@ -283,7 +283,7 @@ test("MIG-0725 U01: private playlist GET rejects Content-Range-marked HTTP 200 b
     headers: new Headers({ "content-range": "bytes 0-10/100" }),
     json: async () => ({ reason: "manage_access_required" }),
   }), "a/b", signal);
-  assert.deepEqual(denied, { status: "forbidden" });
+  assert.deepEqual(denied, { status: "forbidden", reason: "manage_access_required" });
 });
 
 test("MIG-0725 U01 T01/T02: CURRENT banner, form disabled for read-only staff, sync gating", () => {
