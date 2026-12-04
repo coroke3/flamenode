@@ -26,11 +26,12 @@ export function legacyImportApplyProgressSummary(
   plan: LegacyImportProgressPlan,
   progress: LegacyImportProgress,
 ): LegacyImportProgressSummary {
-  const softwareCount = new Set(
-    plan.videoSoftwares
-      .map((row) => row.label.trim().replace(/\s+/g, " ").toLowerCase())
-      .filter(Boolean),
-  ).size;
+  const softwareNames = new Set<string>();
+  plan.videoSoftwares.forEach((row) => {
+    const name = row.label.trim().replace(/\s+/g, " ").toLowerCase();
+    if (name) softwareNames.add(name);
+  });
+  const softwareCount = softwareNames.size;
   const sizes = {
     system_user: 1,
     x_users: Math.max(1, Math.ceil(plan.xUsers.length / LEGACY_IMPORT_X_USER_STEP_SIZE)),

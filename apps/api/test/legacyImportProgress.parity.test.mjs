@@ -146,3 +146,39 @@ test("MIG-0645 U02s: CURRENT persisted replay equality contract rejects every mi
   assert.match(source, /legacyImportReceiptMatchesProgress\(recovered, identity, expectedProgress\)/,
     "CURRENT must also use the shared audit replay equality predicate");
 });
+
+test("RH-002 progress: fixed distinct software chunks across normalization boundaries", () => {
+  const fixed = (labels, chunks) => {
+    const plan = {
+      ...empty(),
+      xUsers: Array(41).fill({}),
+      videoSoftwares: labels.map((label) => ({ label })),
+      events: [{}, {}],
+      eventCustomQuestions: Array(7).fill({}),
+      videos: [{}, {}, {}],
+    };
+    const cases = [
+      ["system_user", 0, 0],
+      ["x_users", 1, 2],
+      ["softwares", chunks - 1, 3 + chunks - 1],
+      ["events", 1, 4 + chunks],
+      ["custom_questions", 1, 6 + chunks],
+      ["videos", 2, 9 + chunks],
+      ["complete", 0, 10 + chunks],
+    ];
+    for (const [stage, index, completed] of cases) {
+      assert.deepEqual(legacyImportApplyProgressSummary(plan, { stage, index }),
+        { stage, index, completed, total: 10 + chunks });
+    }
+  };
+  for (const [distinct, chunks] of [[0, 1], [39, 1], [40, 1], [41, 2], [79, 2], [80, 2], [81, 3]]) {
+    const labels = Array.from({ length: distinct }, (_, i) => `Software ${i}`);
+    labels.push("", " \t\n", "\u3000", "\u00a0");
+    if (distinct) labels.push("  SOFTWARE 0 ", "\tsoftware   0\n");
+    fixed(labels, chunks);
+  }
+  const names = Array.from({ length: 39 }, (_, i) => `Software ${i}`);
+  fixed([...names, "ÉDITEUR", " éditeur "], 1);
+  // CURRENT lowercases but does not normalize Unicode composition.
+  fixed([...names, "ÉDITEUR", " éditeur ", "E\u0301DITEUR"], 2);
+});
