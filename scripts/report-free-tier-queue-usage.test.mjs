@@ -21,10 +21,15 @@ const rows = (items = [
   ["queue-b", "WriteMessage", 2, 128_000],
   ["queue-b", "ReadMessage", 2, 128_000],
   ["queue-b", "DeleteMessage", 2, 128_000],
-]) => items.map(([queueID, actionType, billableOperations, bytes]) => ({
-  dimensions: { queueId: queueID, actionType },
-  sum: { billableOperations, bytes },
-}));
+]) => items.map((item) => {
+  const [queueID, actionType, billableOperations, bytes] = item;
+  const consumerType = item.length >= 5 ? item[4] : actionType === "WriteMessage" ? null : "worker";
+  const outcome = item.length >= 6 ? item[5] : actionType === "DeleteMessage" ? "success" : null;
+  return {
+    dimensions: { queueId: queueID, actionType, consumerType, outcome },
+    sum: { billableOperations, bytes },
+  };
+});
 
 const backlogRows = (items = [
   ["queue-a", DATE + "T00:00:00.000Z", 4.5, 640_000],
@@ -62,7 +67,7 @@ test("query uses account-wide Queue operations, backlog and concurrency with bou
   assert.match(QUEUE_ANALYTICS_QUERY, /datetime_geq: \$startTime, datetime_leq: \$endTime/);
   assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$startDate, date_leq: \$endDate/);
   assert.match(QUEUE_ANALYTICS_QUERY, /billableOperations/);
-  assert.match(QUEUE_ANALYTICS_QUERY, /queueId actionType/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queueId actionType consumerType outcome/);
   assert.match(QUEUE_ANALYTICS_QUERY, /dimensions \{ queueId datetime \}/);
   assert.match(QUEUE_ANALYTICS_QUERY, /sampleInterval/);
   assert.match(QUEUE_ANALYTICS_QUERY, new RegExp("limit: " + MAX_QUEUE_ANALYTICS_ROWS));
@@ -103,6 +108,68 @@ test("aggregates write/read/delete billable operations and queue lower bounds wi
   assert.equal(report.analytics.delayedBacklog.maxObservedSampleAverageMessages, 3);
   assert.equal(report.analytics.delayedBacklog.byteLimitAssessment, "NOT_AVAILABLE_DATASET_EXPOSES_MESSAGES_ONLY");
   assert.equal(report.observedStatus, "NOT_VERIFIED");
+});
+
+test("operation analytics retain consumer-type and delete-outcome attribution without promoting acceptance", () => {
+  const report = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([
+      ["queue-a", "WriteMessage", 1, 64_000],
+      ["queue-a", "ReadMessage", 2, 128_000, "worker", null],
+      ["queue-a", "ReadMessage", 3, 192_000, "http", null],
+      ["queue-a", "DeleteMessage", 4, 256_000, "worker", "success"],
+      ["queue-a", "DeleteMessage", 5, 320_000, "http", "dlq"],
+      ["queue-a", "DeleteMessage", 6, 384_000, "worker", "fail"],
+    ]),
+  });
+  const attribution = report.analytics.operations.consumerAttribution;
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(attribution.status, "NOT_VERIFIED");
+  assert.equal(attribution.observedStatus, "DIMENSIONS_PRESENT");
+  assert.equal(attribution.observedGroups, 5);
+  assert.deepEqual(attribution.byQueue, [{
+    queueID: "queue-a",
+    billableOperationsByConsumerType: {
+      read: { worker: 2, http: 3, unattributed: 0 },
+      delete: { worker: 10, http: 5, unattributed: 0 },
+    },
+    deleteBillableOperationsByOutcome: { success: 4, dlq: 5, fail: 6, unattributed: 0 },
+  }]);
+  assert.equal(report.analytics.operations.total.observedEstimate, 21);
+});
+
+test("missing or unknown Queue consumer dimensions remain unattributed and NOT_VERIFIED", () => {
+  const report = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([
+      ["queue-a", "ReadMessage", 2, 128_000, null, null],
+      ["queue-a", "DeleteMessage", 3, 192_000, "worker", null],
+      ["queue-b", "ReadMessage", 4, 256_000, "push", null],
+    ]),
+  });
+  const attribution = report.analytics.operations.consumerAttribution;
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(attribution.observedStatus, "NOT_VERIFIED");
+  assert.equal(attribution.observedGroups, 3);
+  assert.deepEqual(attribution.byQueue, [
+    {
+      queueID: "queue-a",
+      billableOperationsByConsumerType: {
+        read: { worker: 0, http: 0, unattributed: 2 },
+        delete: { worker: 3, http: 0, unattributed: 0 },
+      },
+      deleteBillableOperationsByOutcome: { success: 0, dlq: 0, fail: 0, unattributed: 3 },
+    },
+    {
+      queueID: "queue-b",
+      billableOperationsByConsumerType: {
+        read: { worker: 0, http: 0, unattributed: 4 },
+        delete: { worker: 0, http: 0, unattributed: 0 },
+      },
+      deleteBillableOperationsByOutcome: { success: 0, dlq: 0, fail: 0, unattributed: 0 },
+    },
+  ]);
+  assert.equal(report.analytics.operations.total.observedEstimate, 9);
 });
 
 test("operation observations above the Free daily allowance are warnings, never PASS", () => {
