@@ -185,6 +185,44 @@ if (runUnderRootTsx(import.meta.url)) {
     };
   }
 
+  test("MIG-0644: read-phase receipts reconcile across consecutive native SQLite batches", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec("CREATE TABLE videos (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO videos VALUES (1, 'initial')");
+      const d1 = createAtomicD1(sqlite);
+      const select = () => d1.prepare("SELECT value FROM videos WHERE id = ?").bind(1);
+      const update = value => d1.prepare("UPDATE videos SET value = ? WHERE id = ?").bind(value, 1);
+      const before = { ...d1.stats };
+      assert.deepEqual(await select().first(), { value: "initial" });
+      assert.deepEqual(await select().raw(), [["initial"]]);
+      await d1.batch([update("committed"), select()]);
+      assert.deepEqual((await select().all()).results, [{ value: "committed" }]);
+      assert.deepEqual(readTraceReceipt(d1, before), { before: 2, after: 1, reads: [
+        { method: "first", phase: "before", tables: ["videos"] },
+        { method: "raw", phase: "before", tables: ["videos"] },
+        { method: "all", phase: "after", tables: ["videos"] },
+      ] });
+      assert.deepEqual(d1.stats, { statements: 5, reads: 3, writes: 0, batches: 1, maxBinds: 2 });
+
+      const next = { ...d1.stats };
+      assert.deepEqual((await select().run()).results, [{ value: "committed" }]);
+      await assert.rejects(d1.prepare("SELECT value FROM missing_table").first(), /no such table/);
+      await assert.rejects(d1.batch([update("rolled back"),
+        d1.prepare("INSERT INTO videos VALUES (?, ?)").bind(1, "duplicate")]), /UNIQUE constraint failed/);
+      assert.deepEqual(await select().first(), { value: "committed" });
+      assert.deepEqual(readTraceReceipt(d1, next), { before: 2, after: 1, reads: [
+        { method: "run", phase: "before", tables: ["videos"] },
+        { method: "first", phase: "before", tables: ["other"] },
+        { method: "first", phase: "after", tables: ["videos"] },
+      ] });
+      assert.deepEqual(d1.stats, { statements: 10, reads: 6, writes: 0, batches: 2, maxBinds: 2 });
+      assert.equal(d1.readTrace.length, d1.stats.reads);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   test("MIG-0644: standalone read hints retain the video-event resource classification", () => {
     assert.deepEqual(readTableHints("SELECT video_id FROM video_events"), ["video_events"]);
     assert.deepEqual(readTableHints('SELECT "video_id" FROM "video_events"'), ["video_events"]);
