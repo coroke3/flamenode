@@ -213,6 +213,9 @@ test("MIG-0651 SA-089: stable per-field projection preserves CURRENT nullish and
       highlights: undefined, production_story: undefined, closing_comment: undefined,
       is_collab: false, part: undefined}), social: null, youtube: null, channel: null, x: "" },
   ];
+  // Also exercise truly absent properties, not only explicit undefined.
+  fixtures.push({...fixtures[2], p: Object.fromEntries(
+    Object.entries(fixtures[2].p).filter(([, value]) => value !== undefined))});
   const modes = ["normal", "admin", "event"];
   const sets = [undefined, new Set(), new Set(keys),
     ...keys.map(key => new Set([key])),
@@ -276,6 +279,22 @@ test("MIG-0651 SA-089: stable per-field projection preserves CURRENT nullish and
     for (const allowed of [false, true]) {
       const sections = Object.freeze(Object.fromEntries(Object.keys(allSections).map(key => [key, allowed])));
       for (const fixture of fixtures) verify("normal", sections, grants, fixture, false, false, false);
+    }
+  }
+  // The caller-derived initial attachment and creator-change decisions are
+  // independent of the section flags and of each other.
+  for (const mode of modes) {
+    for (const allowed of [false, true]) {
+      const sections = Object.freeze(Object.fromEntries(Object.keys(allSections).map(key => [key, allowed])));
+      for (const grants of sets.slice(0, 3)) {
+        for (const slotted of [false, true]) {
+          for (const attach of [false, true]) {
+            for (const transfer of [false, true]) {
+              for (const fixture of fixtures) verify(mode, sections, grants, fixture, slotted, attach, transfer);
+            }
+          }
+        }
+      }
     }
   }
 });
