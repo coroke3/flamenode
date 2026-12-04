@@ -748,6 +748,48 @@ test("MIG-0722 U02b-8: permission-loss refetch hides previous private slots and 
   });
 });
 
+test("MIG-0722 U01: incomplete post-write readback hides private rows and controls until explicit fresh GET", async () => {
+  await withSlotDom(async (dom, root) => {
+    let reads = 0, writes = 0;
+    const fetchFn = async () => {
+      reads++;
+      const headers = reads === 2
+        ? { "content-type": "application/json", "content-range": "bytes 0-9/100" }
+        : { "content-type": "application/json" };
+      return new Response(JSON.stringify(data()), { status: 200, headers });
+    };
+    const writeActions = {
+      onGenerate: async () => ({ ok: true }),
+      onClearAvailable: async () => ({ ok: true }),
+      onAction: async () => { writes++; return { ok: true, message: "PRIVATE_WRITE_RECEIPT" }; },
+    };
+    await React.act(async () => root.render(React.createElement(MemoryRouter, null,
+      React.createElement(EventSlots, { eventId: "ev id", fetchFn, writeActions }))));
+    const body = () => dom.window.document.body.textContent;
+    const button = label => [...dom.window.document.querySelectorAll("button")]
+      .find(b => b.textContent.trim() === label);
+    const waitFor = async predicate => {
+      for (let i = 0; i < 10 && !predicate(); i++) {
+        await React.act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+      }
+      assert.ok(predicate());
+    };
+    await waitFor(() => body().includes("User <name>"));
+    await React.act(async () => button("削除").click());
+    await React.act(async () => button("実行する").click());
+    await waitFor(() => body().includes("枠一覧を取得できませんでした"));
+    assert.equal(writes, 1);
+    assert.equal(reads, 2);
+    assert.doesNotMatch(body(), /User <name>|PRIVATE_WRITE_RECEIPT|一括生成/);
+    assert.equal(dom.window.document.querySelector(".manage-event-page-shell"), null);
+    await React.act(async () => button("再読み込み").click());
+    await waitFor(() => body().includes("User <name>"));
+    assert.equal(reads, 3);
+    assert.equal(writes, 1);
+    assert.doesNotMatch(body(), /PRIVATE_WRITE_RECEIPT/);
+  });
+});
+
 test("MIG-0722 U02b-9: submitted-slot capability revocation invalidates pending and in-flight results", async () => {
   await withSlotDom(async (dom, root) => {
     const slots = [slot("submitted", { status: "submitted", event_id: "ev id" })];

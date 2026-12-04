@@ -205,6 +205,60 @@ test("MIG-0722 U01: every bounded slot page rejects redirects before reading a b
   assert.ok(requests.every(({ init }) => init.redirect === "manual"));
 });
 
+test("MIG-0722 U01: every bounded slot page requires a complete coherent JSON response", async () => {
+  const metadata = [
+    { ok: false }, { ok: undefined }, { type: "error" }, { type: "opaque" },
+    { headers: new Headers() }, { headers: undefined },
+    ...["text/html", "text/plain", "application/jsonp", "application/problem+json"].map(mime =>
+      ({ headers: new Headers({ "content-type": mime }) })),
+    ...["", "bytes 0-9/100", "bytes 0-9/10", "invalid"].map(range =>
+      ({ headers: new Headers({ "content-type": "application/json", "content-range": range }) })),
+    { headers: { get() { throw Error("PRIVATE_HEADER"); } } },
+  ];
+  for (const badPage of [1, 2, 3, 4, 5]) {
+    for (const override of metadata) {
+      let calls = 0, decoded = 0;
+      const result = await listSlots("ev1", "all", async (path, init) => {
+        const offset = calls++ * 100;
+        assert.equal(path, "/api/manage/events/ev1/slots?status=all&offset=" + offset);
+        assert.equal(init.redirect, "manual");
+        assert.equal(init.cache, "no-store");
+        const body = page(offset, Array.from({ length: 100 }, (_, i) => slot(offset + i)),
+          { total: 500, counts: { available: 500 } });
+        if (calls !== badPage) return json(200, body);
+        return { status: 200, ok: true, type: "basic", redirected: false,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => { decoded++; return body; }, ...override };
+      });
+      assert.deepEqual(result, { status: "unavailable" });
+      assert.equal(decoded, 0);
+      assert.equal(calls, badPage, "stop before any additional page request");
+    }
+  }
+  for (const mime of ["application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
+    const calls = [];
+    const result = await listSlots("ev1", "all", async path => {
+      const offset = calls.length * 100;
+      calls.push(path);
+      const body = page(offset, Array.from({ length: Math.min(100, 101 - offset) }, (_, i) => slot(offset + i)),
+        { total: 101, counts: { available: 101 } });
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": mime } });
+    });
+    assert.equal(result.status, "ok");
+    assert.equal(result.data.slots.length, 101);
+    assert.equal(calls.length, 2);
+  }
+  for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
+    let calls = 0;
+    const result = await listSlots("ev1", "all", async () => {
+      calls++;
+      return new Response("not JSON", { status, headers: { "content-type": "text/plain", "content-range": "invalid" } });
+    });
+    assert.deepEqual(result, { status: expected });
+    assert.equal(calls, 1);
+  }
+});
+
 test("MIG-0722 U01: cross-event, changed snapshot, invalid offset and duplicate IDs cannot be mixed", async () => {
   const normal = offset => Array.from({ length: 100 }, (_, i) => slot(offset + i));
   const badSecondPages = [

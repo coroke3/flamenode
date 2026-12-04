@@ -123,9 +123,18 @@ export async function listSlots(
   const readFetch: OpsFetch = async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "manual" });
     if (response.redirected || response.type === "opaqueredirect" ||
-        response.type === "opaque" || response.status === 0 ||
+        response.type === "opaque" || response.type === "error" || response.status === 0 ||
         (response.status >= 300 && response.status < 400)) {
       throw new Error("Unexpected manage slots redirect or opaque receipt");
+    }
+    // Hono returns a complete JSON page, not a ranged representation.
+    // Leave direct denial/error statuses to getJson (especially 403).
+    if (response.status === 200) {
+      const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (response.ok !== true || mime !== "application/json" ||
+          response.headers.get("content-range") !== null) {
+        throw new Error("Incomplete manage slots JSON receipt");
+      }
     }
     return response;
   };
