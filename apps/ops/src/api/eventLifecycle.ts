@@ -89,7 +89,10 @@ export async function readManageEventEdit(
   const noRedirectFetch: OpsFetch = async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
     if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
-        response.type === "error" || response.status === 0 || (response.status >= 300 && response.status < 400)) {
+        response.type === "error" || !Number.isInteger(response.status) ||
+        response.status < 200 || response.status > 599 ||
+        response.ok !== (response.status >= 200 && response.status < 300) ||
+        (response.status >= 300 && response.status < 400)) {
       throw new Error("unexpected Manage EventEdit redirect or opaque receipt");
     }
     // The producer emits a complete JSON representation. A 200 from a

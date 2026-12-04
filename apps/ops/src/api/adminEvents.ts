@@ -114,7 +114,9 @@ export async function readAdminEventNew(
     const response = await fetchFn(path, { ...init, redirect: "error" });
     if (response.redirected || response.type === "opaque" ||
         response.type === "opaqueredirect" || response.type === "error" ||
-        response.status === 0 || (response.status >= 300 && response.status < 400)) {
+        !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+        response.ok !== (response.status >= 200 && response.status < 300) ||
+        (response.status >= 300 && response.status < 400)) {
       throw new Error("Unexpected new-event read receipt");
     }
     // The producer emits a complete JSON representation. A 200 from a

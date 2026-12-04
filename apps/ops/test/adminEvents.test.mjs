@@ -2532,3 +2532,59 @@ test("MIG-0721: cancellation after shared GET decoding still retires both event 
     }
   }
 });
+
+
+test("MIG-0721 U02/U03: edit and creation GETs require coherent HTTP status/ok metadata before status mapping", async () => {
+  const invalid = [
+    { status: 200, ok: false },
+    { status: 401, ok: true },
+    { status: 403, ok: true },
+    { status: 404, ok: true },
+    { status: 501, ok: true },
+    { status: 503, ok: true },
+    { status: 0, ok: false },
+    { status: 600, ok: false },
+    { status: 200.5, ok: false },
+    { status: 206, ok: false },
+  ];
+  for (const [read, body] of [
+    [(fetch, signal) => readManageEventEdit("event-1", fetch, signal), editFixture()],
+    [(fetch, signal) => readAdminEventNew("t1", fetch, signal), eventNew],
+  ]) {
+    for (const scenario of invalid) {
+      let calls = 0, bodyReads = 0;
+      const result = await read(async (_path, init) => {
+        calls++;
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        return {
+          ...scenario, redirected: false, type: "basic",
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => { bodyReads++; return body; },
+        };
+      });
+      assert.deepEqual(result, { status: "unavailable" }, JSON.stringify(scenario));
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0, "incoherent status metadata must be rejected before JSON parsing");
+    }
+    for (const [status, ok, expected] of [
+      [200, true, "ok"], [401, false, "anonymous"], [403, false, "forbidden"],
+      [404, false, "notFound"], [501, false, "unsupported"], [503, false, "unavailable"],
+    ]) {
+      let calls = 0, bodyReads = 0;
+      const result = await read(async (_path, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        return {
+          status, ok, redirected: false, type: "basic",
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => { bodyReads++; return status === 200 ? body : {}; },
+        };
+      });
+      assert.equal(result.status, expected, "coherent direct status " + status);
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, status === 200 || status === 403 ? 1 : 0);
+    }
+  }
+});
+
