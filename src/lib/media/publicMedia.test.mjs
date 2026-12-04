@@ -822,3 +822,36 @@ test("RH-023 CURRENT: malformed conditional lists never produce cached or origin
     else delete globalThis.caches;
   }
 });
+
+test("RH-023 CURRENT: unsafe R2 objects and conditional 304 do not wait for pending body cancellation", { timeout: 10000 }, async () => {
+  const pendingBody = () => {
+    let cancels = 0;
+    const body = new ReadableStream({
+      cancel() { cancels++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    return { body, get cancels() { return cancels; } };
+  };
+  const key = "event-icons/pending-cancel/icon.png";
+  for (const unsafe of [
+    { contentType: "image/svg+xml", size: 128 },
+    { contentType: "image/png", size: MAX_PUBLIC_MEDIA_BYTES + 1 },
+  ]) {
+    const pending = pendingBody();
+    const result = await requestMedia({ key, allowed: true, body: pending.body, ...unsafe });
+    assert.equal(result.response.status, 404);
+    assert.equal(result.response.headers.get("cache-control"), "no-store");
+    assert.equal(pending.cancels, 1);
+    assert.deepEqual([result.state.prepares, result.state.gets], [1, 1]);
+  }
+  const pending304 = pendingBody();
+  const conditional = await requestMedia({
+    key, allowed: true, body: pending304.body, etag: '"pending-etag"',
+    request: new Request("https://example.test/api/media/" + key, {
+      headers: { "If-None-Match": '"pending-etag"' },
+    }),
+  });
+  assert.equal(conditional.response.status, 304);
+  assert.equal(conditional.response.body, null);
+  assert.equal(pending304.cancels, 1);
+  assert.deepEqual([conditional.state.prepares, conditional.state.gets], [1, 1]);
+});

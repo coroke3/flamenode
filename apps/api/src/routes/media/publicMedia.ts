@@ -384,7 +384,7 @@ export async function servePublicMedia(
   try {
     const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
     if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
-      await cancelR2BodyBestEffort(obj);
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
       return mediaNotFoundResponse();
     }
 
@@ -396,7 +396,7 @@ export async function servePublicMedia(
     if (matchesMediaIfNoneMatch(ifNoneMatch, obj.httpEtag)) {
       // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
       // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
-      await cancelR2BodyBestEffort(obj);
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
       return new Response(null, { status: 304, headers });
     }
 

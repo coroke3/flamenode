@@ -137,7 +137,7 @@ test("slot submission icon lookup SQLはACL条件を満たす行だけ返す前�
   db.close();
 });
 
-async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"' }) {
+async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = 128, contentType = "image/webp" }) {
   const state = { prepares: 0, gets: 0 };
   const env = {
     DB: db ? {
@@ -167,10 +167,10 @@ async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body
           async get() {
             state.gets += 1;
             return {
-              size: 128,
+              size,
               body,
               httpEtag: etag,
-              httpMetadata: { contentType: "image/webp" },
+              httpMetadata: { contentType },
             };
           },
         }
@@ -585,4 +585,23 @@ test("RH-025 CURRENT: failed response construction releases the unused R2 body",
     if (previous) Object.defineProperty(globalThis, "caches", previous);
     else delete globalThis.caches;
   }
+});
+
+test("RH-025 CURRENT: unsafe R2 icon does not wait for pending body cancellation", { timeout: 10000 }, async () => {
+  let cancels = 0;
+  const body = new ReadableStream({
+    cancel() { cancels++; return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
+  const result = await requestIcon({
+    slotId: VALID_SLOT_ID,
+    row: { slot_status: "submitted", reserved_by_user_id: "user-1", slot_x_user_id: "x",
+      slot_visibility_mode: "public_name", event_visibility_status: "public",
+      creator_icon_url: "/api/media/video-icons/x/icon.webp" },
+    viewer: null, body, contentType: "image/svg+xml",
+  });
+  assert.equal(result.response.status, 404);
+  assert.equal(result.response.headers.get("cache-control"), "no-store");
+  assert.equal(result.response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(cancels, 1);
+  assert.deepEqual([result.state.prepares, result.state.gets], [1, 1]);
 });

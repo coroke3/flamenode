@@ -1133,3 +1133,52 @@ test("RH-023/RH-025 Hono: strict cache entity-tags and complete conditional list
     else delete globalThis.caches;
   }
 });
+
+test("RH-023/RH-025 Hono: unsafe R2 objects and conditional 304 do not wait for pending body cancellation", { timeout: 10000 }, async () => {
+  const pendingBody = () => {
+    let cancels = 0;
+    const body = new ReadableStream({
+      cancel() { cancels++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    return { body, get cancels() { return cancels; } };
+  };
+  const publicPath = "/api/media/video-icons/owner/icon.png";
+  const unsafe = bindings();
+  const unsafeBody = pendingBody();
+  unsafe.env.BUCKET.get = async key => {
+    unsafe.calls.objects.push(key);
+    return { size: bytes.byteLength, body: unsafeBody.body, httpEtag: '"pending-etag"',
+      httpMetadata: { contentType: "image/svg+xml" } };
+  };
+  const unsafeResponse = await request(publicPath, unsafe.env);
+  assert.equal(unsafeResponse.status, 404);
+  assert.equal(unsafeResponse.headers.get("cache-control"), "no-store");
+  assert.equal(unsafeBody.cancels, 1);
+  assert.deepEqual([unsafe.calls.queries.length, unsafe.calls.objects.length], [1, 1]);
+
+  const conditional = bindings();
+  const conditionalBody = pendingBody();
+  conditional.env.BUCKET.get = async key => {
+    conditional.calls.objects.push(key);
+    return { size: bytes.byteLength, body: conditionalBody.body, httpEtag: '"pending-etag"',
+      httpMetadata: { contentType: "image/png" } };
+  };
+  const notModified = await request(publicPath, conditional.env, { "If-None-Match": '"pending-etag"' });
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.body, null);
+  assert.equal(conditionalBody.cancels, 1);
+  assert.deepEqual([conditional.calls.queries.length, conditional.calls.objects.length], [1, 1]);
+
+  const slot = bindings();
+  const slotBody = pendingBody();
+  slot.env.BUCKET.get = async key => {
+    slot.calls.objects.push(key);
+    return { size: bytes.byteLength, body: slotBody.body, httpEtag: '"pending-etag"',
+      httpMetadata: { contentType: "image/svg+xml" } };
+  };
+  const slotResponse = await request("/api/media/slot-submission-icon/" + SLOT, slot.env);
+  assert.equal(slotResponse.status, 404);
+  assert.equal(slotResponse.headers.get("cache-control"), "no-store");
+  assert.equal(slotBody.cancels, 1);
+  assert.deepEqual([slot.calls.queries.length, slot.calls.objects.length], [1, 1]);
+});

@@ -283,7 +283,7 @@ export async function serveSlotSubmissionIconRow(
   try {
     const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
     if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
-      await cancelR2BodyBestEffort(obj);
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
       return mediaNotFoundResponse();
     }
 
