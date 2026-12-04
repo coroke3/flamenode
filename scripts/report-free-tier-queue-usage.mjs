@@ -306,7 +306,7 @@ function summarizeDelayedBacklogDataset(rows, date) {
   };
 }
 
-export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogRows, consumerConcurrencyRows }) {
+export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogRows, delayedBacklogQueried = true, consumerConcurrencyRows }) {
   if (!isCanonicalUtcDate(date)) return baseReport(date, "invalid_utc_date");
   if (!Array.isArray(rows) || rows.length === 0) return baseReport(date, "missing_operations_dataset");
   if (rows.length >= MAX_QUEUE_ANALYTICS_ROWS) {
@@ -408,7 +408,10 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
   }
 
   const backlog = summarizeBacklogDataset(backlogRows, date);
-  const delayedBacklog = summarizeDelayedBacklogDataset(delayedBacklogRows, date);
+  // Deliberately omitted optional data is not a missing provider receipt.
+  const delayedBacklog = delayedBacklogQueried
+    ? summarizeDelayedBacklogDataset(delayedBacklogRows, date)
+    : { ...unavailableMetricDataset("queueDelayedBacklogAdaptiveGroups", "not_queried"), queryStatus: "NOT_QUERIED" };
   const consumerConcurrency = summarizeConsumerConcurrencyDataset(consumerConcurrencyRows, date);
   const observedQueueIds = new Set(byQueue.keys());
   for (const item of backlog.byQueue ?? []) observedQueueIds.add(item.queueID);
@@ -530,8 +533,26 @@ export async function fetchQueueAnalytics({
       }),
       signal: controller.signal,
     });
-    if (!response?.ok) {
-      return baseReport(date, "analytics_http_error", { httpStatus: response?.status ?? null });
+    // A partial/followed HTTP receipt cannot establish complete daily usage.
+    const discardResponse = () => {
+      try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); }
+      catch { /* best effort */ }
+    };
+    if (response?.ok !== true || response.status !== 200) {
+      discardResponse();
+      return baseReport(date, "analytics_http_error", {
+        httpStatus: Number.isInteger(response?.status) ? response.status : null,
+      });
+    }
+    let complete = false;
+    try {
+      complete = response.redirected === false &&
+        typeof response.headers?.has === "function" &&
+        response.headers.has("content-range") === false;
+    } catch { /* malformed adapter receipt */ }
+    if (!complete) {
+      discardResponse();
+      return baseReport(date, "analytics_incomplete_http_receipt");
     }
     const payload = await response.json();
     if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
@@ -546,6 +567,7 @@ export async function fetchQueueAnalytics({
       date,
       rows: account?.queueMessageOperationsAdaptiveGroups,
       backlogRows: account?.queueBacklogAdaptiveGroups,
+      delayedBacklogQueried: false,
       consumerConcurrencyRows: account?.queueConsumerMetricsAdaptiveGroups,
     });
   } catch {

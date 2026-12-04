@@ -236,6 +236,7 @@ Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の
 - Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、message retention 24時間。1 operationは64KBごとのwrite/read/delete単位で、batch sizeにかかわらずmessage単位。retryのread、DLQへのwriteも含む。128KB超のmessageは送受信・削除の各段階で複数operationになり得る。共通platform limitはper-queue backlog 25GB、push-based consumer concurrency 250。
 - Analyticsはadaptive estimateであり請求正本ではない。欠損dataset / inactive queue、未知action、malformed row、GraphQL/API error、いずれかの10,000行上限到達は `NOT_VERIFIED` にする。backlog / delayed backlog / concurrencyは平均値であり、リアルタイム値・ピーク値の証明には使わない。10,000 operations、per-queue backlog 25GB、push consumer concurrency 250を超える観測平均はpotential warningにするが、consumer concurrency datasetにはconsumer type dimensionがないため250超はpush-only limitに対する未帰属警告である。下回ってもPASSにしない。
 - Queue ID数は操作・backlog・consumer metricsで観測できたQueueの下限。inactive / 未使用Queueはdatasetに出ない可能性がある。delayed backlog Beta datasetはこのコアreportでは未照会（`NOT_QUERIED`）であり、メッセージ残数や25GB limitの証明に含めない。backlog / concurrencyはadaptive averageであり、ピーク値・現在値・空Queueの証明ではない。リアルタイムbacklogはQueue REST `/metrics` が別途提供するが、このreportは呼び出さない。ownerが同じUTC日をDashboard / usage billing viewと照合して記録するまで受入判定は `NOT_VERIFIED`。CostGuard / `operation_mode` は自動変更しない。
+- Queue Analytics は直接の HTTP 200、Content-Range なしの応答だけを採用する。部分・リダイレクト済み・不正な受信証跡は NOT_VERIFIED / analytics:null。未照会の遅延バックログは queryStatus:NOT_QUERIED / reason:not_queried として区別し、Queue ID の下限にも含めない。
 
 
 ### Cloudflare D1 Free Tier 使用量レポート（read-only）

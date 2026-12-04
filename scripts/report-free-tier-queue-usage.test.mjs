@@ -270,6 +270,25 @@ test("missing or inactive backlog and concurrency datasets remain NOT_VERIFIED, 
   assert.equal(report.analytics.delayedBacklog.reason, "missing_dataset");
 });
 
+test("deliberately unqueried delayed backlog is distinct from a missing queried dataset", () => {
+  const core = { date: DATE, rows: rows(), backlogRows: backlogRows(), consumerConcurrencyRows: concurrencyRows() };
+  const optional = delayedBacklogRows([["optional-queue", DATE + "T00:00:00.000Z", 3]]);
+  const report = buildQueueUsageReport({ ...core, delayedBacklogRows: optional, delayedBacklogQueried: false });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.acceptance, "NOT_VERIFIED");
+  assert.equal(report.analytics.delayedBacklog.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.delayedBacklog.queryStatus, "NOT_QUERIED");
+  assert.equal(report.analytics.delayedBacklog.reason, "not_queried");
+  assert.equal(report.analytics.delayedBacklog.byQueue, null);
+  assert.equal(report.analytics.delayedBacklog.observedLowerBound, null);
+  const coreOnly = buildQueueUsageReport(core);
+  assert.equal(report.analytics.queues.observedLowerBound, coreOnly.analytics.queues.observedLowerBound);
+  const queried = buildQueueUsageReport({ ...core, delayedBacklogRows: optional });
+  assert.equal(queried.analytics.delayedBacklog.reason, "adaptive_average_is_not_realtime_or_peak_evidence");
+  assert.equal(queried.analytics.delayedBacklog.byQueue[0].queueID, "optional-queue");
+  assert.equal(queried.analytics.queues.observedLowerBound, coreOnly.analytics.queues.observedLowerBound + 1);
+});
+
 test("null, boolean and object metric values fail closed instead of coercing to zero or one", () => {
   for (const value of [null, true, false, {}, ""]) {
     const operationCount = buildQueueUsageReport({
@@ -444,7 +463,7 @@ test("GraphQL request is read-only, redirect-safe and does not leak the token", 
     fetchImpl: async (url, init) => {
       request = { url, init };
       return {
-        ok: true,
+        ok: true, status: 200, redirected: false, headers: {has: () => false},
         async json() {
           return { data: { viewer: { accounts: [{
             queueMessageOperationsAdaptiveGroups: rows(),
@@ -469,19 +488,78 @@ test("GraphQL request is read-only, redirect-safe and does not leak the token", 
   });
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.reason, "dashboard_billing_reconciliation_required");
+  assert.equal(report.analytics.delayedBacklog.queryStatus, "NOT_QUERIED");
+  assert.equal(report.analytics.delayedBacklog.reason, "not_queried");
+  assert.equal(report.analytics.delayedBacklog.observedLowerBound, null);
   assert.doesNotMatch(JSON.stringify(report), /secret-token/);
+});
+
+test("Queue HTTP analytics requires direct complete 200 and never consumes partial receipts", async () => {
+  const payload = {data:{viewer:{accounts:[{
+    queueMessageOperationsAdaptiveGroups: rows(),
+    queueBacklogAdaptiveGroups: backlogRows(),
+    queueConsumerMetricsAdaptiveGroups: concurrencyRows(),
+    queueDelayedBacklogAdaptiveGroups: delayedBacklogRows([["unqueried-queue", DATE+"T00:00:00.000Z", 9]]),
+  }]}},errors:null};
+  for(const [patch, reason] of [
+    ...[201,202,203,206,226].map(status=>[{status},"analytics_http_error"]),
+    [{redirected:true},"analytics_incomplete_http_receipt"],
+    [{redirected:undefined},"analytics_incomplete_http_receipt"],
+    [{headers:undefined},"analytics_incomplete_http_receipt"],
+    [{headers:{has:()=>true}},"analytics_incomplete_http_receipt"],
+    [{headers:{has:()=>null}},"analytics_incomplete_http_receipt"],
+    [{headers:{has(){throw Error("private header detail");}}},"analytics_incomplete_http_receipt"],
+  ]){
+    for(const cleanup of ["resolve","reject","throw","pending"]){
+      let reads=0,cancels=0,requests=0;
+      const report=await fetchQueueAnalytics({accountId:"account-id",apiToken:"secret-token",date:DATE,now:NOW,
+        fetchImpl:async()=>{
+          requests++;
+          return {ok:true,status:200,redirected:false,headers:{has:()=>false},
+            body:{cancel(){
+              cancels++;
+              if(cleanup==="throw")throw Error("private cleanup detail");
+              if(cleanup==="reject")return Promise.reject(Error("private cleanup detail"));
+              if(cleanup==="pending")return new Promise(()=>{});
+              return Promise.resolve();
+            }},
+            async json(){reads++;return payload;},...patch};
+        }});
+      assert.equal(report.status,"NOT_VERIFIED");
+      assert.equal(report.reason,reason);
+      assert.equal(report.analytics,null);
+      assert.equal(reads,0);
+      assert.equal(cancels,1);
+      assert.equal(requests,1);
+      assert.doesNotMatch(JSON.stringify(report),/secret-token|private cleanup detail|private header detail/);
+    }
+  }
+  let reads=0,cancels=0,requests=0;
+  const report=await fetchQueueAnalytics({accountId:"account-id",apiToken:"secret-token",date:DATE,now:NOW,
+    fetchImpl:async()=>{
+      requests++;
+      return {ok:true,status:200,redirected:false,headers:{has(name){assert.equal(name,"content-range");return false;}},
+        body:{cancel(){cancels++;}},async json(){reads++;return payload;}};
+    }});
+  assert.equal(report.status,"NOT_VERIFIED");
+  assert.equal(report.analytics.delayedBacklog.queryStatus,"NOT_QUERIED");
+  assert.equal(report.analytics.queues.observedLowerBound,2);
+  assert.equal(report.analytics.operations.total.observedEstimate,32);
+  assert.equal(reads,1);
+  assert.equal(cancels,0);
+  assert.equal(requests,1);
 });
 
 test("GraphQL errors, missing datasets and HTTP failures remain NOT_VERIFIED", async () => {
   const graphqlError = await fetchQueueAnalytics({
     accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
-    fetchImpl: async () => ({ ok: true, async json() { return { errors: [{ message: "denied" }] }; } }),
+    fetchImpl: async () => ({ ok: true, status: 200, redirected: false, headers: {has: () => false}, async json() { return { errors: [{ message: "denied" }] }; } }),
   });
   assert.equal(graphqlError.reason, "analytics_graphql_error");
 
   const missing = await fetchQueueAnalytics({
     accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
-    fetchImpl: async () => ({ ok: true, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
+    fetchImpl: async () => ({ ok: true, status: 200, redirected: false, headers: {has: () => false}, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
   });
   assert.equal(missing.reason, "missing_operations_dataset");
 
