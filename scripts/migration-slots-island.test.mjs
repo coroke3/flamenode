@@ -3313,7 +3313,7 @@ test("U03aj viewer-only retry recovers even when entry is closed, without replay
   }
 });
 
-test("MIG-0514 U03ao: explicit owned RH-014 profile and actor IDs must originate from the same slot", async () => {
+test("MIG-0514 U03ao: explicit owned RH-014 profile and actor IDs must match the slot and relation", async () => {
   const { parseSlotViewerOverlay, mergeViewerSlotOverlay } =
     await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
   const flags = {
@@ -3327,8 +3327,8 @@ test("MIG-0514 U03ao: explicit owned RH-014 profile and actor IDs must originate
   const base = [{ id: "s", display_name: "public", reserved_x_id: "public-x", profile_x_user_id: "public-profile" },
     { id: "valid" }];
   const omitted = Symbol("omitted");
-  const actors = [null, "", "x", "X", "x/legacy", "  ", ".", "\uD800", 123, false, omitted];
-  const profiles = [null, "", "x", "X", "x/legacy", "  ", ".", "\uD800", "foreign", 123, false, omitted];
+  const actors = [null, "", "x", "X", "x/legacy", "  ", "@", "@@", " @ ", "@  ", "@X", ".", "\uD800", 123, false, undefined, omitted];
+  const profiles = [null, "", "x", "X", "x/legacy", "  ", "@", "@@", " @ ", "@  ", "@X", ".", "\uD800", "foreign", 123, false, undefined, omitted];
   for (const relation of ["active", "unassigned"]) {
     for (const actor of actors) {
       for (const profile of profiles) {
@@ -3337,8 +3337,15 @@ test("MIG-0514 U03ao: explicit owned RH-014 profile and actor IDs must originate
           group_key: "viewer-group-1", submitted_icon_url: null };
         if (actor !== omitted) row.x_user_id = actor;
         if (profile !== omitted) row.profile_x_user_id = profile;
-        const valid = actor === omitted || profile === omitted ||
+        // Use the CURRENT normalization rule, not the write-handle grammar.
+        // Blank and @-only legacy actor values remain unassigned, while
+        // legacy noncanonical nonempty IDs remain possible active actors.
+        const actorMatches = actor === omitted ||
+          ((actor === null || typeof actor === "string") &&
+            Boolean(String(actor ?? "").trim().replace(/^@+/, "").toLowerCase()) === (relation === "active"));
+        const profileMatches = actor === omitted || profile === omitted ||
           ((actor === null || typeof actor === "string") && profile === (actor || null));
+        const valid = actorMatches && profileMatches;
         const result = parseSlotViewerOverlay({ ...flags, slots: [row, sibling] });
         assert.ok(result);
         assert.deepEqual(result.slots.map(s => s.id), valid ? ["s", "valid"] : ["valid"]);

@@ -80,6 +80,15 @@ function parseSlot(value: unknown): SlotViewerOverlaySlot | null {
   const relationAllowsOwnership =
     relation === "active" || relation === "unassigned";
   if (row.is_owned_by_viewer !== relationAllowsOwnership) return null;
+  // CURRENT resolveSlotViewerRelation classifies the stored X ID after
+  // normalizeXId. An explicit actor ID must agree with the owned relation;
+  // legacy blank/@-only IDs still represent an unassigned reservation.
+  // Older receipts without an actor field retain their read-only fallback.
+  if (relationAllowsOwnership && Object.hasOwn(row, "x_user_id")) {
+    const actor = row.x_user_id;
+    if (actor !== null && typeof actor !== "string") return null;
+    if ((normalizeXId(actor) !== "") !== (relation === "active")) return null;
+  }
   // CURRENT and Hono project the owned slot's profile_x_user_id and
   // x_user_id from the very same raw slot.x_user_id. Empty legacy X
   // strings produce a null profile. The reservation-time snapshot
