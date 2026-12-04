@@ -262,3 +262,53 @@ test("RH-002 budget: error ceiling keeps the first 100 CURRENT messages, not an 
   assert.equal(expected.length, 104);
   assert.deepEqual(sharedCpuBudgetErrors(plan), expected.slice(0, 100));
 });
+
+test("RH-002 budget: stop processing envelopes as soon as the ordered 100-message prefix is full", () => {
+  const staffError = id => `イベント ${id} の運営メンバーは1回の取込で最大64件です。`;
+  const eventBytes = id => `イベント ${id} の1ステップデータが128KBを超えています。内容または対象範囲を分割してください。`;
+  const videoBytes = id => `作品 ${id} の1ステップデータが128KBを超えています。メンバー・チャプター等を整理してください。`;
+  const large = "日".repeat(44000);
+  function fixture(staffErrors) {
+    const plan = emptyPlan();
+    const expected = [];
+    for (let i = 0; i < staffErrors; i++) {
+      const id = "e" + i;
+      plan.events.push({ id });
+      plan.eventStaff.push(...Array.from({ length: 65 }, (_, j) => ({ event_id: id, id: j })));
+      expected.push(staffError(id));
+    }
+    return { plan, expected };
+  }
+  for (const scenario of ["staff", "event-bytes", "video-count", "video-bytes", "under-cap"]) {
+    const { plan, expected } = fixture(scenario === "staff" ? 100 : scenario === "video-count" ? 98 : scenario === "under-cap" ? 97 : 99);
+    let measured = 0;
+    const tracked = id => ({ id, title: large, toJSON() { measured++; return { id, title: large }; } });
+    if (scenario === "event-bytes") {
+      plan.events.push(tracked("boundary-event"));
+      expected.push(eventBytes("boundary-event"));
+    }
+    if (scenario === "video-count") {
+      // The second count error reaches 100 before measuring the video envelope.
+      plan.videos.push(tracked("boundary-video"));
+      for (const [field, limit, label] of [
+        ["videoEvents", 16, "所属イベント"], ["videoMembers", 64, "参加メンバー"],
+      ]) {
+        plan[field] = Array.from({ length: limit + 1 }, (_, i) => ({ id: i, video_id: "boundary-video" }));
+        expected.push(`作品 boundary-video の${label}は1回の取込で最大${limit}件です。`);
+      }
+    }
+    if (scenario === "video-bytes" || scenario === "under-cap") {
+      plan.videos.push(tracked("boundary-video"));
+      expected.push(videoBytes("boundary-video"));
+    }
+    // toJSON is a test-only serialization witness, not part of canonical plan data.
+    plan.videos.push(tracked("tail-a"), tracked("tail-b"));
+    if (scenario === "under-cap") expected.push(videoBytes("tail-a"), videoBytes("tail-b"));
+    const result = sharedCpuBudgetErrors(plan);
+    assert.deepEqual(result, expected, scenario);
+    assert.equal(result.length, 100, scenario);
+    assert.equal(measured, scenario === "under-cap" ? 3
+      : scenario === "event-bytes" || scenario === "video-bytes" ? 1 : 0,
+      scenario + ": never serialize beyond the reported prefix");
+  }
+});
