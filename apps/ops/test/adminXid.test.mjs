@@ -591,6 +591,75 @@ test("MIG-0732 U01: pending queue retires denial or blocks stale decisions until
   }
 });
 
+test("MIG-0732 U01: queue receipt rotation retires reject drafts and late decisions without replay", async()=>{
+  const dom=new JSDOM("<!doctype html><div id='root'></div>",{url:"https://flamenode.test/admin/x-link-requests"});
+  const keys=["window","document","navigator","HTMLElement","Node","IS_REACT_ACT_ENVIRONMENT","ResizeObserver"];
+  const previous=Object.fromEntries(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  class ResizeObserver { observe(){} unobserve(){} disconnect(){} }
+  let root;
+  try{
+    for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,
+      value:k==="ResizeObserver"?ResizeObserver:k==="IS_REACT_ACT_ENVIRONMENT"?true:k==="window"?dom.window:dom.window[k]});
+    const target=document.getElementById("root");root=createRoot(target);
+    const first=[{...pending,discord_name:"FIRST_APPLICANT"}];
+    const second=[{...pending,discord_name:"SECOND_APPLICANT"}];
+    const button=label=>[...target.querySelectorAll("button")].find(b=>b.textContent===label);
+    for(const rotation of ["rows","api","capability","aba"]){
+      const calls=[];let changed=0;
+      const api=createXidLinkRequestsApi(async(path,init)=>{calls.push([path,init]);return json(400,{ok:false});},true);
+      const secondApi=createXidLinkRequestsApi(async(path,init)=>{calls.push([path,init]);return json(400,{ok:false});},true);
+      const render=(rows=first,client=api,allowMutations=true)=>React.act(async()=>root.render(React.createElement(XLinkRequestTable,
+        {key:"draft-"+rotation,rows,api:client,allowMutations,onChanged:()=>{changed++;}})));
+      await render();
+      await React.act(async()=>button("却下").click());
+      assert.ok(target.querySelector("textarea"));
+      if(rotation==="rows"||rotation==="aba")await render(second);
+      if(rotation==="api")await render(first,secondApi);
+      if(rotation==="capability")await render(first,api,false);
+      assert.equal(target.querySelector("textarea"),null);
+      assert.equal(button("理由を添えて却下"),undefined);
+      if(rotation==="aba"||rotation==="capability")await render();
+      assert.equal(target.querySelector("textarea"),null);
+      assert.equal(calls.length,0);
+      await React.act(async()=>button("却下").click());
+      assert.equal(target.querySelector("textarea").value,"");
+      await React.act(async()=>button("理由を添えて却下").click());
+      assert.equal(calls.length,1);assert.equal(changed,0);
+      assert.deepEqual(JSON.parse(calls[0][1].body),{reason:""});
+    }
+    for(const [status,payload,locked] of [
+      [200,{ok:true,message:"OLD_DECISION"},true],
+      [400,{ok:false,message:"OLD_DECISION"},false],
+      [403,{ok:false,message:"OLD_DECISION"},true],
+      [404,{ok:false,message:"OLD_DECISION"},true],
+      [409,{ok:false,message:"OLD_DECISION"},true],
+      [503,{ok:false,message:"OLD_DECISION"},true],
+    ])for(const rotation of ["rows","aba"]){
+      let settle,changed=0,calls=0;
+      const api=createXidLinkRequestsApi(async()=>{calls++;return new Promise(resolve=>{settle=resolve;});},true);
+      const render=rows=>React.act(async()=>root.render(React.createElement(XLinkRequestTable,
+        {key:"late-"+status+rotation,rows,api,allowMutations:true,onChanged:()=>{changed++;}})));
+      await render(first);
+      await React.act(async()=>button("却下").click());
+      await React.act(async()=>button("理由を添えて却下").click());
+      assert.equal(calls,1);
+      await render(second);
+      assert.equal(target.querySelector("textarea"),null);
+      if(rotation==="aba")await render(first);
+      await React.act(async()=>settle(json(status,payload)));
+      assert.match(target.textContent,rotation==="aba"?/FIRST_APPLICANT/:/SECOND_APPLICANT/);
+      assert.doesNotMatch(target.textContent,/OLD_DECISION|権限を確認できません/);
+      assert.equal(changed,0);
+      assert.equal(button("承認").disabled,locked);
+      assert.equal(button("却下").disabled,locked);
+      assert.equal(calls,1);
+    }
+  }finally{
+    if(root)await React.act(async()=>root.unmount());dom.window.close();
+    for(const k of keys){if(previous[k])Object.defineProperty(globalThis,k,previous[k]);else delete globalThis[k];}
+  }
+});
+
 test("MIG-0732 U01: each link queue and audit summary preserve the producer order", async () => {
   const rejected={id:"rejected-1",requested_x_id:null,requested_by_auth_user_id:"auth-1",request_type:"alias",requested_at:0};
   const audit={id:"audit-1",table_name:"x_users",operation:"UPDATE",target_id:null,created_at:0,changedKeys:[]};

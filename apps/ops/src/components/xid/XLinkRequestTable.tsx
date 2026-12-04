@@ -67,12 +67,15 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
   const [needsReadback, setNeedsReadback] = React.useState(false);
   const [accessLost, setAccessLost] = React.useState(false);
   const readbackRequired = React.useRef(false);
-  const lifetimeRef = React.useRef<object | null>(null);
-  React.useLayoutEffect(() => {
-    const lifetime = {};
-    lifetimeRef.current = lifetime;
-    return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
-  }, [api, allowMutations]);
+  // The rows array is the immutable authorized queue receipt. A new
+  // receipt, adapter or capability retires the previous review lifetime.
+  type ReviewLifetime = { rows: AdminXLinkRequestRow[]; api: XidLinkRequestsApi; allowMutations: boolean };
+  const lifetimeRef = React.useRef<ReviewLifetime | null>(null);
+  function currentLifetime(): ReviewLifetime | null {
+    const lifetime = lifetimeRef.current;
+    return lifetime && lifetime.rows === rows && lifetime.api === api &&
+      lifetime.allowMutations === allowMutations ? lifetime : null;
+  }
   function requireReadback() {
     readbackRequired.current = true;
     setNeedsReadback(true);
@@ -83,14 +86,41 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
       !completedIds.current.has(row.id);
   }
   const [message, setMessage] = React.useState<string | null>(null);
-  const [rejectingId, setRejectingId] = React.useState<string | null>(null);
-  const [rejectReason, setRejectReason] = React.useState("");
+  const [draft, setDraft] = React.useState<{ scope: ReviewLifetime; id: string; reason: string } | null>(null);
+  // Hide a previous draft in the first render of a new receipt, before
+  // layout cleanup. Clear it on commit so A -> B -> A cannot revive it.
+  const activeDraft = draft && draft.scope.rows === rows && draft.scope.api === api &&
+    draft.scope.allowMutations === allowMutations ? draft : null;
+  const rejectingId = activeDraft?.id ?? null;
+  const rejectReason = activeDraft?.reason ?? "";
+  React.useLayoutEffect(() => {
+    const lifetime = { rows, api, allowMutations };
+    lifetimeRef.current = lifetime;
+    setDraft(null);
+    return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
+  }, [rows, api, allowMutations]);
+  React.useLayoutEffect(() => {
+    setMessage(null);
+  }, [api, allowMutations]);
+
+  function toggleReject(row: AdminXLinkRequestRow) {
+    const lifetime = currentLifetime();
+    if (!lifetime || !allowMutations || inFlight.current || readbackRequired.current || !actionable(row)) return;
+    setDraft(previous => previous?.scope === lifetime && previous.id === row.id
+      ? null : { scope: lifetime, id: row.id, reason: "" });
+  }
+  function changeRejectReason(row: AdminXLinkRequestRow, reason: string) {
+    const lifetime = currentLifetime();
+    if (!lifetime || !allowMutations || inFlight.current || readbackRequired.current || !actionable(row)) return;
+    setDraft(previous => previous?.scope === lifetime && previous.id === row.id
+      ? { ...previous, reason } : previous);
+  }
 
   async function run(operation: "approve" | "reject", id: string): Promise<void> {
-    const lifetime = lifetimeRef.current;
+    const lifetime = currentLifetime();
     if (!lifetime || !allowMutations || inFlight.current || readbackRequired.current ||
         !rows.some(row => row.id === id && actionable(row)) ||
-        (operation === "reject" && rejectingId !== id)) return;
+        (operation === "reject" && (activeDraft?.scope !== lifetime || rejectingId !== id))) return;
     inFlight.current = true;
     setBusy(true);
     setMessage(null);
@@ -111,8 +141,7 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
         // the broader admin-read authority was revoked. Do not redirect
         // it to an arbitrary destination from the response.
         setAccessLost(true);
-        setRejectingId(null);
-        setRejectReason("");
+        setDraft(null);
         if (result.status === "anonymous") window.location.assign("/entry");
         return;
       }
@@ -121,15 +150,13 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
           ? result.message : result.status === "stale"
             ? "申請の最新状態を確認してください。" : "申請の処理結果を確認できません。");
         if (result.status === "stale") {
-          setRejectingId(null);
-          setRejectReason("");
+          setDraft(null);
         }
         return;
       }
       setMessage(result.data.message ?? (result.data.ok ? "処理しました。" : "処理に失敗しました。"));
       if (result.data.ok) {
-        setRejectingId(null);
-        setRejectReason("");
+        setDraft(null);
         onChanged();
       }
     } catch {
@@ -185,22 +212,17 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
             <button type="button" className="fn-btn fn-btn-primary fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
               onClick={() => { void run("approve", row.id); }}>承認</button>
             <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
-              onClick={() => {
-                if (inFlight.current || readbackRequired.current || !actionable(row)) return;
-                setRejectingId(x => x === row.id ? null : row.id); setRejectReason("");
-              }}>却下</button>
+              onClick={() => toggleReject(row)}>却下</button>
           </div>
           {rejectingId === row.id ? <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6, maxWidth: 280 }}>
             <textarea className="fn-input" placeholder="却下理由 (任意・履歴に残る)" rows={2}
               maxLength={500} value={rejectReason} disabled={busy || needsReadback || !actionable(row)}
-              onChange={e => {
-                if (!inFlight.current && !readbackRequired.current && actionable(row)) setRejectReason(e.target.value);
-              }} />
+              onChange={e => changeRejectReason(row, e.target.value)} />
             <div style={{ display: "flex", gap: 6 }}>
               <button type="button" className="fn-btn fn-btn-danger fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
                 onClick={() => { void run("reject", row.id); }}>理由を添えて却下</button>
               <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={busy || needsReadback || !actionable(row)}
-                onClick={() => { setRejectingId(null); setRejectReason(""); }}>キャンセル</button>
+                onClick={() => { setDraft(null); }}>キャンセル</button>
             </div>
           </div> : null}
           </> : <span className="fn-muted fn-text-sm">申請処理は移行準備中です。閲覧のみ可能です。</span>}
