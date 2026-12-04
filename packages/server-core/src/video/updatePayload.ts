@@ -68,7 +68,8 @@ export function buildVideoUpdatePayload(args: {
     title: ownerAllows("title", sections.basics) ? parsed.title : target.title,
     youtube_video_id:
       allowInitialYoutubeAttach ||
-      ownerAllows("youtube_url", sections.youtube)
+      ownerAllows("youtube_url", sections.youtube) ||
+      (privilegeMode !== "normal" && sections.youtube)
         ? youtubeId
         : target.youtube_video_id,
     creator_x_user_id: allowSubmitterChange ? nextCreatorX || null : target.creator_x_user_id,
