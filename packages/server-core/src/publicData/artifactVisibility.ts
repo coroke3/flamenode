@@ -1,5 +1,6 @@
 import type { StaticRebuildTargetType } from "../staticRebuild/types.ts";
 import { PUBLIC_LISTABLE_X_APPROVAL_STATUSES } from "./publicXUser.ts";
+import { normalizeStaticEventPlaylist } from "./eventPlaylistCore.ts";
 import type {
   PublicVisibilityBlockedEntitiesManifest,
 } from "../visibility/manifestCore.ts";
@@ -40,6 +41,23 @@ export function buildPublicArtifactVisibilityContext(
   };
 }
 
+// Fence writers preserve exact stored IDs (with case folding for X users).
+// Retain the existing trimmed-row lookup, but never discard an exact match
+// for a legacy stored ID before consulting the manifest. Do not normalize
+// manifest entries: distinct stored IDs may differ only in whitespace.
+function isBlockedArtifactIdentity(
+  rawId: unknown,
+  blockedIds: ReadonlySet<string> | undefined,
+  foldCase = false,
+): boolean {
+  if (!blockedIds || typeof rawId !== "string" || rawId === "") return false;
+  const exact = foldCase ? rawId.toLowerCase() : rawId;
+  if (blockedIds.has(exact)) return true;
+  const trimmed = rawId.trim();
+  return trimmed !== rawId && trimmed !== "" &&
+    blockedIds.has(foldCase ? trimmed.toLowerCase() : trimmed);
+}
+
 function asRecord(value: unknown): PayloadRecord | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as PayloadRecord)
@@ -59,8 +77,7 @@ function isPublicVideoRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = typeof row.id === "string" ? row.id.trim() : "";
-  if (id && context?.blockedVideoIds.has(id)) return false;
+  if (isBlockedArtifactIdentity(row.id, context?.blockedVideoIds)) return false;
   if (
     row.visibility_status != null &&
     row.visibility_status !== "public"
@@ -77,8 +94,7 @@ function isPublicEventRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = typeof row.id === "string" ? row.id.trim() : "";
-  if (id && context?.blockedEventIds.has(id)) return false;
+  if (isBlockedArtifactIdentity(row.id, context?.blockedEventIds)) return false;
   return row.visibility_status == null || row.visibility_status === "public";
 }
 
@@ -88,8 +104,7 @@ function isPublicEventGroupRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = typeof row.id === "string" ? row.id.trim() : "";
-  if (id && context?.blockedEventGroupIds.has(id)) return false;
+  if (isBlockedArtifactIdentity(row.id, context?.blockedEventGroupIds)) return false;
   return row.visibility_status == null || row.visibility_status === "public";
 }
 
@@ -99,8 +114,19 @@ function isPublicUserRow(
 ): boolean {
   const row = asRecord(value);
   if (!row) return false;
-  const id = String(row.x_id ?? row.id ?? "").trim().toLowerCase();
-  if (id && context?.blockedUserIds.has(id)) return false;
+  const rawId = row.x_id ?? row.id ?? "";
+  // In enforce mode, a present non-TEXT identity is not evidence that the
+  // row is unrelated to a blocked X user. Preserve the old coercion only
+  // when no visibility context is supplied (off/observe compatibility).
+  // Exact empty string is the legacy no-X-identity marker; non-empty
+  // whitespace is malformed and must fail closed in enforce mode.
+  if (context && (typeof rawId !== "string" || (rawId !== "" && !rawId.trim()))) return false;
+  if (typeof rawId === "string") {
+    if (isBlockedArtifactIdentity(rawId, context?.blockedUserIds, true)) return false;
+  } else if (!context) {
+    // Preserve the historical off/observe coercion for malformed legacy rows.
+    String(rawId);
+  }
   if (
     row.approval_status != null &&
     (typeof row.approval_status !== "string" ||
@@ -131,9 +157,15 @@ function isPublicXReferenceRow(
 ): boolean {
   const row = asRecord(value);
   if (!row || !context) return true;
-  const raw = row.x_user_id ?? row.x_id;
-  if (typeof raw !== "string" || !raw.trim()) return true;
-  return !context.blockedUserIds.has(raw.trim().toLowerCase());
+  // Both fields are X identities; an empty/malformed preferred field
+  // must not mask a blocked value in the other field. Missing/empty identities
+  // remain compatible with legacy internal-only member/staff rows.
+  for (const raw of [row.x_user_id, row.x_id]) {
+    if (raw == null || raw === "") continue;
+    if (typeof raw !== "string") return false;
+    if (!raw.trim() || isBlockedArtifactIdentity(raw, context.blockedUserIds, true)) return false;
+  }
+  return true;
 }
 
 function filterRows(
@@ -263,6 +295,23 @@ export function filterPublicArtifactPayload<T>(
         isPublicXReferenceRow(row, context),
       );
       return next as T;
+    }
+    case "event_slots": {
+      // event_slots usually serves events/<id>/slots.json (slots array),
+      // but the viewer reuses this target type for playlist.v1.json.
+      // Only the playlist has items containing video DTOs. An older,
+      // complete playlist must not re-expose a separately fenced video.
+      if (!Array.isArray(root.items)) return payload;
+      // Validate the original projection before removing rows. Filtering must
+      // not conceal an oversized list, malformed row or duplicate video ID.
+      // Keep the raw rows below: normalization drops optional visibility flags.
+      if (!normalizeStaticEventPlaylist(root)) return null;
+      // Off/observe intentionally supply no enforcement context; preserve their historical no-op behavior.
+      if (!context) return payload;
+      if (isBlockedArtifactIdentity(root.event_id, context.blockedEventIds)) return null;
+      return withFilteredRows(root, ["items"], (row) =>
+        isPublicVideoRow(row, context),
+      ) as T;
     }
     case "event_release": {
       const event = root.event;
