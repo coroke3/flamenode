@@ -12,6 +12,8 @@ import {
   clearPublicMediaAccessCacheForTest,
   servePublicMedia,
   getMediaByteCacheKey,
+  readCachedMediaBytes,
+  MAX_CACHED_MEDIA_CHUNKS,
 } from "./publicMedia.ts";
 
 beforeEach(() => clearPublicMediaAccessCacheForTest());
@@ -587,6 +589,12 @@ test("RH-023 CURRENT: rejected Cache API bodies are cancelled without delaying R
   try {
     const invalid = [
       { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-range": "bytes 0-2/6" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-range": "" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "gzip" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "br" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "identity, gzip" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "" } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "bogus" } },
@@ -635,5 +643,91 @@ test("RH-023 CURRENT: failed response construction releases the unused R2 body",
     });
     await assert.rejects(requestMedia({ key: "video-icons/user/icon.webp", allowed: true, body, etag: '"bad\netag"' }), TypeError);
     assert.equal(cancels, 1, cancellation);
+  }
+});
+
+test("RH-023 CURRENT: bounded byte reader preserves fragmented receipts and unlocks on refusal", async () => {
+  const input = Uint8Array.from({ length: 16385 }, (_, i) => (i * 37 + 11) & 255);
+  let offset = 0, blank = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (offset === input.length) { controller.close(); return; }
+      if (!blank) { blank = true; controller.enqueue(new Uint8Array(0)); return; }
+      blank = false;
+      controller.enqueue(input.subarray(offset, ++offset));
+    },
+  }, { highWaterMark: 0 });
+  assert.deepEqual(await readCachedMediaBytes(body), input);
+  assert.equal(body.locked, false);
+  for (const chunk of [new Uint8Array(MAX_PUBLIC_MEDIA_BYTES + 1), "not bytes"]) {
+    let cancels = 0;
+    const bad = new ReadableStream({
+      pull(controller) { controller.enqueue(chunk); },
+      cancel() { cancels++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    assert.equal(await readCachedMediaBytes(bad), null);
+    assert.equal(cancels, 1);
+    assert.equal(bad.locked, false);
+  }
+});
+
+
+test("RH-023/RH-025: cached byte reader rejects inconsistent declared lengths", async () => {
+  const input = new Uint8Array([1, 2, 3, 4]);
+  for (const [length, accepted] of [[null, true], ["4", true], ["04", true],
+    ["1", false], ["3", false], ["5", false], ["0", false], ["-1", false],
+    ["4.0", false], ["4, 4", false], ["bogus", false], ["", false],
+    [String(MAX_PUBLIC_MEDIA_BYTES + 1), false]]) {
+    const body = new Response(input).body;
+    assert.deepEqual(await readCachedMediaBytes(body, length), accepted ? input : null, String(length));
+    assert.equal(body.locked, false);
+  }
+  let cancels = 0;
+  const overflow = new ReadableStream({
+    pull(controller) { controller.enqueue(input); },
+    cancel() { cancels++; return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
+  assert.equal(await readCachedMediaBytes(overflow, "3"), null);
+  assert.equal(cancels, 1);
+  assert.equal(overflow.locked, false);
+});
+
+
+test("RH-023/RH-025: cache reader rejects fragment amplification before reusing bytes or ETag", async () => {
+  const input = Uint8Array.of(1, 2, 3, 4);
+  const empty = new Uint8Array(0);
+  for (const length of [null, "4"]) {
+    for (const count of [1, MAX_CACHED_MEDIA_CHUNKS - 1, MAX_CACHED_MEDIA_CHUNKS, MAX_CACHED_MEDIA_CHUNKS + 1, MAX_CACHED_MEDIA_CHUNKS + 2]) {
+      for (const emptyFirst of [false, true]) {
+        let reads = 0, cancels = 0, releases = 0;
+        const body = {getReader() {return {
+          async read() {
+            if (++reads > count) return {done:true};
+            return {done:false,value:reads === (emptyFirst ? count : 1) ? input : empty};
+          },
+          cancel() {cancels++;return new Promise(() => {});},
+          releaseLock() {releases++;},
+        };}};
+        const result = await readCachedMediaBytes(body, length);
+        const accepted = count <= MAX_CACHED_MEDIA_CHUNKS;
+        assert.deepEqual(result, accepted ? input : null);
+        assert.equal(reads, accepted ? count + 1 : MAX_CACHED_MEDIA_CHUNKS + 1);
+        assert.equal(cancels, accepted ? 0 : 1);
+        assert.equal(releases, 1);
+      }
+    }
+  }
+  for (const mode of ["resolve", "reject", "throw", "pending"]) {
+    let reads=0,cancels=0,releases=0;
+    const body = {getReader(){return {
+      async read(){reads++;return {done:false,value:empty};},
+      cancel(){cancels++;if(mode==="throw")throw Error("cancel");
+        if(mode==="reject")return Promise.reject(Error("cancel"));
+        if(mode==="pending")return new Promise(()=>{});
+        return Promise.resolve();},
+      releaseLock(){releases++;},
+    };}};
+    assert.equal(await readCachedMediaBytes(body), null);
+    assert.deepEqual([reads,cancels,releases],[MAX_CACHED_MEDIA_CHUNKS+1,1,1]);
   }
 });

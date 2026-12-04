@@ -10,7 +10,8 @@ import {
   getMediaByteCacheKey,
   discardUnusedCacheResponseBody,
   isPublicMediaObjectSafe,
-  MAX_PUBLIC_MEDIA_BYTES,
+  readCachedMediaBytes,
+  isCompleteCachedMediaRepresentation,
   normalizePublicMediaContentType,
   PUBLIC_MEDIA_CACHE_CONTROL,
 } from "./publicMedia.ts";
@@ -236,37 +237,14 @@ export async function serveSlotSubmissionIconRow(
     let hit: Response | null | undefined;
     try {
       hit = await cache.match(cacheKey);
-      if (hit?.status === 200 && hit.body) {
+      if (hit?.status === 200 && hit.body && isCompleteCachedMediaRepresentation(hit.headers)) {
         // Cache API metadata is untrusted. Rebuild only the public image headers,
         // and enforce the same streamed byte ceiling as the origin media route.
         const contentType = normalizePublicMediaContentType(hit.headers.get("content-type"));
         const etag = hit.headers.get("etag");
         if (contentType && etag) {
-          const reader = hit.body.getReader();
-          const chunks: Uint8Array[] = [];
-          let totalBytes = 0;
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              totalBytes += value.byteLength;
-              if (totalBytes > MAX_PUBLIC_MEDIA_BYTES) {
-                try { void reader.cancel().catch(() => undefined); } catch {}
-                break;
-              }
-              if (value.byteLength > 0) chunks.push(value);
-            }
-          } catch {
-            totalBytes = MAX_PUBLIC_MEDIA_BYTES + 1;
-            try { void reader.cancel().catch(() => undefined); } catch {}
-          }
-          if (totalBytes > 0 && totalBytes <= MAX_PUBLIC_MEDIA_BYTES) {
-            const bytes = new Uint8Array(totalBytes);
-            let offset = 0;
-            for (const chunk of chunks) {
-              bytes.set(chunk, offset);
-              offset += chunk.byteLength;
-            }
+          const bytes = await readCachedMediaBytes(hit.body, hit.headers.get("content-length"));
+          if (bytes) {
             return new Response(bytes, {
               status: 200,
               headers: {

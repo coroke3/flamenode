@@ -749,6 +749,58 @@ test("RH-025 Hono: rejected Cache API bodies are cancelled without delaying R2 f
 });
 
 
+test("RH-023/RH-025 Hono: fragmented Cache API receipts keep ACL and byte cap with released locks", { timeout: 10000 }, async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached, matches = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { matches++; return cached; },
+      async put(_key, response) { await response.arrayBuffer(); },
+    } },
+  });
+  const image = Uint8Array.from({ length: 16385 }, (_, i) => (i * 37 + 11) & 255);
+  try {
+    for (const path of ["/api/media/video-icons/owner/icon.png", `/api/media/slot-submission-icon/${SLOT}`]) {
+      for (const mode of ["fragmented", "fragment-limit", "overflow", "invalid", "read-error"]) {
+        let offset = 0, blank = false, cancels = 0, fragments = 0;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (mode === "overflow") { controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1)); return; }
+            if (mode === "invalid") { controller.enqueue("not bytes"); return; }
+            if (mode === "read-error") { controller.error(new Error("synthetic read failure")); return; }
+            if (mode === "fragment-limit") {
+              // Valid image bytes, but one more non-EOF fragment than the cache work bound.
+              if (fragments === 65_537) { controller.close(); return; }
+              controller.enqueue(fragments++ === 0 ? image : new Uint8Array(0));
+              return;
+            }
+            if (offset === image.length) { controller.close(); return; }
+            if (!blank) { blank = true; controller.enqueue(new Uint8Array(0)); return; }
+            blank = false;
+            controller.enqueue(image.subarray(offset, ++offset));
+          },
+          cancel() { cancels++; return new Promise(() => {}); },
+        }, { highWaterMark: 0 });
+        cached = new Response(stream, { headers: { "content-type": "image/png", etag: '"cached"' } });
+        matches = 0;
+        const { env, calls } = bindings();
+        const response = await request(path, env);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), mode === "fragmented" ? image : bytes);
+        assert.deepEqual([calls.queries.length, calls.objects.length, matches], [1, mode === "fragmented" ? 0 : 1, 1]);
+        assert.equal(cached.body.locked, false);
+        assert.equal(cancels, mode === "overflow" || mode === "invalid" || mode === "fragment-limit" ? 1 : 0);
+        if (mode === "fragment-limit") assert.equal(fragments, 65_537);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
 test("RH-025 Hono provider exceptions keep fixed outage log and response receipts", async (t) => {
   const payloads = [
     new Error("fixture-secret-sql SELECT private_column", { cause: new Error("fixture-secret-cause") }),
@@ -918,6 +970,107 @@ test("RH-023/RH-025 Hono: failed response construction releases the unused R2 bo
     }
   } finally {
     if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+
+test("RH-023/RH-025 Hono: contradictory cache length never serves bytes or a cached 304", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: { default: {
+      async match() { return cached; },
+      async put(_key, response) { await response.arrayBuffer(); },
+    } },
+  });
+  const payload = new Uint8Array([9, 8, 7, 6]);
+  try {
+    for (const path of ["/api/media/video-icons/owner/icon.png", `/api/media/slot-submission-icon/${SLOT}`]) {
+      const publicMedia = path.startsWith("/api/media/video-icons/");
+      for (const [length, accepted] of [[null, true], ["4", true], ["3", false],
+        ["5", false], ["0", false], ["bogus", false], ["5242881", false]]) {
+        for (const conditional of publicMedia ? [false, true] : [false]) {
+          const headers = { "content-type": "image/png", etag: '"cached-length"' };
+          if (length !== null) headers["content-length"] = length;
+          cached = new Response(payload, { headers });
+          const { env, calls } = bindings();
+          const response = await request(path, env, conditional ? { "If-None-Match": '"cached-length"' } : {});
+          assert.equal(response.status, accepted && conditional ? 304 : 200);
+          assert.equal(response.headers.get("cache-control"), "no-store");
+          assert.equal(response.headers.get("etag"), accepted ? '"cached-length"' : '"test-etag"');
+          assert.deepEqual(new Uint8Array(await response.arrayBuffer()),
+            accepted && conditional ? new Uint8Array() : accepted ? payload : bytes);
+          assert.equal(calls.queries.length, 1);
+          assert.equal(calls.objects.length, accepted ? 0 : 1);
+          assert.equal(cached.body.locked, false);
+        }
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+
+test("RH-023/RH-025 Hono: reject partial or encoded cached representations before reading bytes", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached, matches=0;
+  Object.defineProperty(globalThis, "caches", {configurable:true,value:{default:{
+    async match(){matches++;return cached;},
+    async put(_key,response){await response.arrayBuffer();},
+  }}});
+  const payload=Uint8Array.of(9,8,7,6);
+  const cases=[
+    [{},true],
+    [{"content-encoding":"identity"},true],
+    [{"content-encoding":" IDENTITY "},true],
+    [{"content-encoding":""},false],
+    [{"content-encoding":"gzip"},false],
+    [{"content-encoding":"br"},false],
+    [{"content-encoding":"identity, gzip"},false],
+    [{"content-encoding":"identity, identity"},false],
+    [{"content-range":"bytes 0-3/8"},false],
+    [{"content-range":"bytes 0-3/4"},false],
+    [{"content-range":""},false],
+    [{"content-range":"bytes 0-3/8","content-encoding":"identity"},false],
+  ];
+  try {
+    for (const path of ["/api/media/video-icons/owner/icon.png", "/api/media/slot-submission-icon/"+SLOT]) {
+      const publicMedia=path.startsWith("/api/media/video-icons/");
+      for(const [metadata,accepted] of cases){
+        for(const conditional of publicMedia?[null,'"cached-representation"','*']:[null]){
+          for(const revoked of [false,true]){
+            let reads=0,cancels=0;matches=0;
+            cached=new Response(new ReadableStream({
+              pull(controller){reads++;controller.enqueue(payload);controller.close();},
+              cancel(){cancels++;return new Promise(()=>{});},
+            },{highWaterMark:0}),{headers:{"content-type":"image/png",etag:'"cached-representation"',"content-length":"4",...metadata}});
+            const {env,calls}=bindings(revoked?(publicMedia?{allowed:0}:{row:{...validRow,event_visibility_status:"private"}}):{});
+            const response=await request(path,env,conditional?{"If-None-Match":conditional}:{});
+            const cached304=!revoked&&accepted&&conditional!==null;
+            const origin304=!revoked&&!accepted&&conditional==="*";
+            assert.equal(response.status,revoked?404:cached304||origin304?304:200);
+            assert.equal(response.headers.get("cache-control"),"no-store");
+            assert.equal(response.headers.get("etag"),revoked?null:accepted?'"cached-representation"':'"test-etag"');
+            const actual= new Uint8Array(await response.arrayBuffer());
+            if(!revoked)assert.deepEqual(actual,cached304||origin304?new Uint8Array():accepted?payload:bytes);
+            assert.equal(calls.queries.length,1);
+            assert.equal(calls.objects.length,!revoked&&!accepted?1:0);
+            assert.equal(matches,revoked?0:1);
+            assert.equal(reads,!revoked&&accepted?1:0);
+            assert.equal(cancels,!revoked&&!accepted?1:0);
+            assert.equal(cached.body.locked,false);
+            assert.equal(response.headers.get("content-range"),null);
+            assert.equal(response.headers.get("content-encoding"),null);
+          }
+        }
+      }
+    }
+  }finally{
+    if(previous)Object.defineProperty(globalThis,"caches",previous);
     else delete globalThis.caches;
   }
 });

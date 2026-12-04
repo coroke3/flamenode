@@ -467,6 +467,12 @@ test("RH-025 CURRENT: rejected Cache API bodies are cancelled without delaying R
   try {
     const invalid = [
       { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-range": "bytes 0-2/6" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-range": "" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "gzip" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "br" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "identity, gzip" } },
+      { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "" } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
     ];

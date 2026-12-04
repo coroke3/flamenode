@@ -13,6 +13,8 @@ function safePublicErrorSummary(error: unknown): string {
 }
 
 export const MAX_PUBLIC_MEDIA_BYTES = 5 * 1024 * 1024;
+// Local cache-read work bound, not a measured Workers CPU limit.
+export const MAX_CACHED_MEDIA_CHUNKS = 65_536;
 /**
  * URL may stop being public when its owner/event/video is unpublished.
  * Browsers and shared CDNs must revalidate at the origin on every request.
@@ -197,6 +199,63 @@ export function discardUnusedCacheResponseBody(response: Response | null | undef
   }
 }
 
+/** Read an untrusted Cache API body with bounded retained byte storage.
+ * A cap on bytes alone does not bound the number of transport chunks.
+ * Copy each admitted chunk immediately, and never wait for cancellation.
+ * Authorization, metadata and response policy remain with the caller.
+ */
+export async function readCachedMediaBytes(body: ReadableStream<Uint8Array>, lengthHeader: string | null = null) {
+  // A missing Content-Length is allowed, but a present one must describe
+  // exactly the cached representation. Never reuse truncated bytes or its ETag.
+  let limit = MAX_PUBLIC_MEDIA_BYTES;
+  if (lengthHeader !== null) {
+    if (!/^[0-9]+$/.test(lengthHeader)) return null;
+    limit = Number(lengthHeader);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PUBLIC_MEDIA_BYTES) return null;
+  }
+  const reader = body.getReader();
+  let buffer = new Uint8Array(0);
+  let totalBytes = 0;
+  let chunks = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      // Count empty chunks too. Exact-cap bodies still require an EOF receipt.
+      if (++chunks > MAX_CACHED_MEDIA_CHUNKS) throw new Error("cache body exceeds chunk budget");
+      if (!(value instanceof Uint8Array)) throw new TypeError("invalid cache body chunk");
+      const nextBytes = totalBytes + value.byteLength;
+      if (nextBytes > limit) throw new Error("cache body exceeds admitted length");
+      if (value.byteLength === 0) continue;
+      if (nextBytes > buffer.length) {
+        const grown = new Uint8Array(Math.min(limit,
+          Math.max(4096, buffer.length * 2, nextBytes)));
+        grown.set(buffer.subarray(0, totalBytes));
+        buffer = grown;
+      }
+      buffer.set(value, totalBytes);
+      totalBytes = nextBytes;
+    }
+    if (lengthHeader !== null && totalBytes !== limit) return null;
+    return totalBytes > 0 ? buffer.subarray(0, totalBytes) : null;
+  } catch {
+    try { void reader.cancel().catch(() => undefined); } catch {}
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Cache bytes must describe a complete identity-coded representation.
+ * We rebuild headers rather than forwarding Content-Range/Content-Encoding;
+ * dropping either from a partial or coded representation changes its meaning.
+ */
+export function isCompleteCachedMediaRepresentation(headers: Headers): boolean {
+  if (headers.has("content-range")) return false;
+  const encoding = headers.get("content-encoding");
+  return encoding === null || encoding.trim().toLowerCase() === "identity";
+}
+
 async function getCachedPublicMediaResponse(
   request: Request,
   rawKey: string,
@@ -209,47 +268,17 @@ async function getCachedPublicMediaResponse(
   let cached: Response | null | undefined;
   try {
     cached = await cache.match(cacheKey);
-    if (!cached || cached.status !== 200) return null;
+    if (!cached || cached.status !== 200 || !isCompleteCachedMediaRepresentation(cached.headers)) return null;
     // Edge Cache API entries are byte hints, not trusted response metadata.
     // Old/poisoned entries must not forward redirects, cookies, or other
     // headers that were never produced by the current public media contract.
     const contentType = normalizePublicMediaContentType(cached.headers.get("content-type"));
     const cachedEtag = cached.headers.get("etag");
     if (!contentType || !cachedEtag) return null;
-    const lengthHeader = cached.headers.get("content-length");
-    if (lengthHeader !== null) {
-      if (!/^[0-9]+$/.test(lengthHeader)) return null;
-      const size = Number(lengthHeader);
-      if (!Number.isSafeInteger(size) || size < 1 || size > MAX_PUBLIC_MEDIA_BYTES) return null;
-    }
-    // Content-Length is optional and untrusted (legacy Cache API entries may omit it
-    // or under-report). Enforce the actual streamed byte count before serving or 304.
+    // Validate the actual bytes and any declared length before serving or 304.
     if (!cached.body) return null;
-    const reader = cached.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        totalBytes += value.byteLength;
-        if (totalBytes > MAX_PUBLIC_MEDIA_BYTES) {
-          try { void reader.cancel().catch(() => undefined); } catch {}
-          return null;
-        }
-        if (value.byteLength > 0) chunks.push(value);
-      }
-    } catch {
-      try { void reader.cancel().catch(() => undefined); } catch {}
-      return null;
-    }
-    if (totalBytes < 1) return null;
-    const cachedBytes = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      cachedBytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+    const cachedBytes = await readCachedMediaBytes(cached.body, cached.headers.get("content-length"));
+    if (!cachedBytes) return null;
     const safeHeaders = new Headers({
       "content-type": contentType,
       "etag": cachedEtag,
