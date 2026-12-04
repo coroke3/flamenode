@@ -1902,6 +1902,49 @@ test("MIG-0715 SA-082/084: only complete JSON 4xx receipts establish a definite 
   }
 });
 
+test("MIG-0715 SA-082/084: final JSON body timeout is unknown and settled bodies clear the timer", async () => {
+  for (const call of [
+    (fn, ms) => upsertVideoCollaborator({videoId:"v",xUserId:"valid",displayName:"A",canEdit:true,notify:false},fn,ms),
+    (fn, ms) => applyVideoCollaboratorPermissionsBatch({videoId:"v",notify:false,intents:[{x_user_id:"valid",display_name:"A",intent:"off"}]},fn,ms),
+  ]) {
+    for (const status of [200,403,409]) {
+      let requests=0,reads=0,signal;
+      const result=await call(async(_path,init)=>{
+        requests++;signal=init.signal;
+        return {status,ok:status===200,redirected:false,type:"basic",
+          headers:new Headers({"content-type":"application/json"}),
+          json:()=>{reads++;return new Promise(()=>{});}};
+      },5);
+      assert.deepEqual(result,{status:"unavailable"});
+      assert.equal(requests,1,"a stalled write is not replayed");
+      assert.equal(reads,1);
+      assert.ok(signal instanceof AbortSignal);
+      assert.equal(signal.aborted,true);
+    }
+    const settledSignals=[];
+    for (const [status,body,expected] of [
+      [200,{ok:true,videoId:"v"},{status:"ok",data:{ok:true,videoId:"v"}}],
+      [409,{ok:false,message:"denied"},{status:"ok",data:{ok:false,message:"denied"}}],
+      [200,undefined,{status:"unavailable"}],
+      [401,undefined,{status:"anonymous"}],
+    ]) {
+      let requests=0,reads=0;
+      const result=await call(async(_path,init)=>{
+        requests++;settledSignals.push(init.signal);
+        return {status,ok:status===200,redirected:false,type:"basic",
+          headers:new Headers({"content-type":"application/json"}),
+          json:async()=>{reads++;if(body===undefined)throw Error("bad JSON");return body;}};
+      },50);
+      assert.deepEqual(result,expected);
+      assert.equal(requests,1);
+      assert.equal(reads,status===401?0:1);
+      assert.equal(settledSignals.at(-1).aborted,false);
+    }
+    await new Promise(resolve=>setTimeout(resolve,60));
+    for (const signal of settledSignals) assert.equal(signal.aborted,false,"settled or header-only response must not abort later");
+  }
+});
+
 test("MIG-0715 SA-082/084: only a direct 401 retires the session without reading its body", async () => {
   for(const call of [
     fn=>upsertVideoCollaborator({videoId:"v",xUserId:"valid",displayName:"A",canEdit:true,notify:false},fn),

@@ -221,9 +221,10 @@ function writePath(videoId: string): string | null {
 /** A redirected response does not establish whether this exact write committed.
  * Keep the shared send() error mapping and never auto-retry an uncertain write.
  */
-function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
+function exactCollaboratorWriteFetch(fetchFn: FetchLike, deadlineMs: number): FetchLike {
   return async (url, init) => {
-    const response = await fetchFn(url, { ...init, redirect: "error" });
+    const controller = new AbortController();
+    const response = await fetchFn(url, { ...init, redirect: "error", signal: controller.signal });
     if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
         response.type === "error" || (response.status >= 300 && response.status < 400)) {
       throw new Error("untrusted collaborator write redirect");
@@ -255,8 +256,41 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
     // sender otherwise awaits JSON first; a stalled/forged denial body must
     // not retain the private editor. Supply a local empty 401 to that sender
     // without reading the provider body or making another request.
-    return response.status === 401 ? new Response(null, { status: 401 }) : response;
+    if (response.status === 401) return new Response(null, { status: 401 });
+    return boundCollaboratorReceiptBody(response, controller, deadlineMs);
   };
+}
+
+const COLLABORATOR_BODY_DEADLINE_MS = 5_000;
+
+/** A stalled final JSON body is not evidence of success or denial.
+ * Abort only the request/body after the existing header admission, and let
+ * shared send map the unknown result into the manager's no-resend fence.
+ * Clear the timer on success and rejection; never replay the mutation. */
+function boundCollaboratorReceiptBody(
+  response: Response, controller: AbortController, deadlineMs: number,
+): Response {
+  return new Proxy(response, {
+    get(target, property) {
+      if (property === "json") {
+        return () => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const body = Promise.resolve().then(() => target.json());
+          const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              reject(new Error("collaborator_receipt_body_timeout"));
+            }, deadlineMs);
+          });
+          return Promise.race([body, deadline]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 // Match the admitted typed client inputs before making an expensive
@@ -327,6 +361,7 @@ async function sendCollaboratorWrite(
   body: object,
   videoId: string,
   budget: PermissionWriteBudget,
+  deadlineMs: number,
 ): Promise<VideoCollaboratorWriteResult> {
   let httpStatus: number | undefined;
   const result = await send<VideoCollaboratorResult>(
@@ -334,7 +369,7 @@ async function sendCollaboratorWrite(
       const response = await fetchFn(url, init);
       httpStatus = response.status;
       return response;
-    }),
+    }, deadlineMs),
     method, path, body,
   );
   if (httpStatus === 200 && result.status === "ok" && !result.data.ok) {
@@ -347,6 +382,7 @@ async function sendCollaboratorWrite(
 export async function upsertVideoCollaborator(
   input: UpsertVideoCollaboratorInput,
   fetchFn: FetchLike = (url, init) => fetch(url, init),
+  responseBodyDeadlineMs = COLLABORATOR_BODY_DEADLINE_MS,
 ): Promise<VideoCollaboratorWriteResult> {
   const xId = typeof input.xUserId === "string" ? parseCanonicalXId(input.xUserId) : null;
   if (!xId) return { status: "invalid", message: INVALID_X_ID_MESSAGE };
@@ -370,6 +406,7 @@ export async function upsertVideoCollaborator(
     },
     videoId,
     { grants: input.canEdit ? 1 : 0, revokes: input.canEdit ? 0 : 1 },
+    responseBodyDeadlineMs,
   );
 }
 
@@ -377,6 +414,7 @@ export async function upsertVideoCollaborator(
 export async function applyVideoCollaboratorPermissionsBatch(
   input: ApplyVideoCollaboratorBatchInput,
   fetchFn: FetchLike = (url, init) => fetch(url, init),
+  responseBodyDeadlineMs = COLLABORATOR_BODY_DEADLINE_MS,
 ): Promise<VideoCollaboratorWriteResult> {
   const intents: CollaboratorPermissionIntent[] = [];
   if (!Array.isArray(input.intents) || typeof input.notify !== "boolean" ||
@@ -421,5 +459,6 @@ export async function applyVideoCollaboratorPermissionsBatch(
     },
     videoId,
     { grants, revokes: intents.length - grants },
+    responseBodyDeadlineMs,
   );
 }
