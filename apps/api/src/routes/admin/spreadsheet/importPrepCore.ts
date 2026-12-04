@@ -42,7 +42,8 @@ export function buildSpreadsheetImportLocalPreview(opts: {
   delimiter: SpreadsheetDelimiterMode;
 }): SpreadsheetImportLocalPreview | null {
   const text = opts.text;
-  if (!text.trim()) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
 
   const preIssue = getImportTextSizeIssue(text);
   if (preIssue === "payload_too_large") {
@@ -55,8 +56,9 @@ export function buildSpreadsheetImportLocalPreview(opts: {
     };
   }
 
+  // Reuse the already-trimmed input; the size check above uses raw text.
   const parsed = parseSpreadsheetImportText({
-    text,
+    text: trimmed,
     columnNames: opts.columnNames,
     hasHeader: opts.hasHeader,
     delimiter: opts.delimiter,
@@ -195,9 +197,10 @@ export function prepareSpreadsheetImportRows(opts: {
     }
   }
 
-  if (text.trim() !== "") {
+  const trimmed = text.trim();
+  if (trimmed !== "") {
     const parsed = parseSpreadsheetImportText({
-      text,
+      text: trimmed,
       columnNames: opts.columnNames,
       hasHeader: opts.hasHeader,
       delimiter: opts.delimiter,

@@ -4316,3 +4316,37 @@ test("MIG-0638 U02: preview issuer validates signed claim shape and returns a de
   }
   assert.equal(signs, 2);
 });
+
+test("RH-008 import trim reuse preserves original-size and supplied-row precedence", async () => {
+  const { prepareSpreadsheetImportRows: prepare, buildSpreadsheetImportLocalPreview: preview } =
+    await import("../src/routes/admin/spreadsheet/importPrepCore.ts");
+  const row = { id: "x", notes: "a\nb" };
+  const supplied = [{ id: "other", notes: null }];
+  const tooMany = Array.from({ length: 501 }, () => ({ id: "overflow" }));
+  for (const delimiter of ["csv", "tsv", "auto"]) {
+    const sep = delimiter === "tsv" ? "\t" : ",";
+    const opts = { columnNames: ["id", "notes"], hasHeader: true, delimiter };
+    const csv = ["id" + sep + "notes", "x" + sep + '" a\nb "'].join("\r\n");
+    for (const padding of ["", " \r\n", "\u00a0\uFEFF\u3000", "\t\u2028"]) {
+      const text = padding + csv + padding;
+      const expected = { rows: [row], warnings: [], mappedColumns: ["id", "notes"], invalidColumns: [] };
+      assert.deepEqual(prepare({ ...opts, text, rows: supplied }), expected);
+      assert.deepEqual(preview({ ...opts, text }), { rowCount: 1, mappedColumns: ["id", "notes"],
+        warnings: [], preview: [row], invalidColumns: [] });
+      assert.throws(() => prepare({ ...opts, text, rows: [] }), /no_rows/);
+      assert.throws(() => prepare({ ...opts, text, rows: tooMany }), /too_many_rows/);
+    }
+    const atLimit = " ".repeat(2_000_000 - csv.length) + csv;
+    const overLimit = " " + atLimit;
+    assert.deepEqual(prepare({ ...opts, text: atLimit }).rows, [row]);
+    assert.deepEqual(preview({ ...opts, text: atLimit }).preview, [row]);
+    assert.throws(() => prepare({ ...opts, text: overLimit, rows: tooMany }), /payload_too_large/);
+    const oversized = preview({ ...opts, text: overLimit });
+    assert.equal(oversized.rowCount, 0);
+    assert.deepEqual(oversized.preview, []);
+    assert.equal(oversized.warnings.length, 1);
+    assert.deepEqual(prepare({ ...opts, text: "\u00a0\t", rows: supplied }).rows, supplied);
+    assert.equal(preview({ ...opts, text: " ".repeat(2_000_001) }), null);
+    assert.throws(() => prepare({ ...opts, text: " ".repeat(2_000_001) }), /payload_too_large/);
+  }
+});
