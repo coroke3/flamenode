@@ -112,6 +112,49 @@ test("U02 409 race loser and 403 guard denial preserve error payload for CURRENT
   });
 });
 
+test("U03 SA-065/067/068 typed mutation inputs enforce canonical bounds before POST", async () => {
+  const srv=server(200,{ok:true});
+  const reserve={display_name:"名義",consecutive_count:1};
+  const merge={gap_slot_id:"gap",display_name:"名義"};
+  for(const display_name of [""," ","あ".repeat(81),"😀".repeat(41),null,123,undefined]){
+    await assert.rejects(reserveSlot("e","s",{...reserve,display_name},srv.fetcher),TypeError);
+    await assert.rejects(mergeSlotGroup("e",{...merge,display_name},srv.fetcher),TypeError);
+  }
+  for(const consecutive_count of [0,-1,21,1.5,NaN,Infinity,"1",true,null,undefined]){
+    await assert.rejects(reserveSlot("e","s",{...reserve,consecutive_count},srv.fetcher),TypeError);
+  }
+  for(const operator_override of ["true","1","false",1,0,null,{}]){
+    await assert.rejects(reserveSlot("e","s",{...reserve,operator_override},srv.fetcher),TypeError);
+    await assert.rejects(extendSlot("e","s",{direction:"forward",operator_override},srv.fetcher),TypeError);
+    await assert.rejects(mergeSlotGroup("e",{...merge,operator_override},srv.fetcher),TypeError);
+  }
+  for(const direction of ["","sideways","Forward",null,1,undefined]){
+    await assert.rejects(extendSlot("e","s",{direction},srv.fetcher),TypeError);
+  }
+  assert.equal(srv.calls.length,0,"invalid typed inputs must never dispatch");
+  for(const display_name of [" A ","あ".repeat(80),"😀".repeat(40)]){
+    for(const consecutive_count of [1,20]){
+      for(const operator_override of [undefined,false,true]){
+        const flags=operator_override===undefined?{}:{operator_override};
+        const body={display_name,consecutive_count,...flags};
+        await reserveSlot("e","s",body,srv.fetcher);
+        assertPost(srv.calls.at(-1),"/api/events/e/slots/s/reserve",body);
+        const merged={gap_slot_id:"gap",display_name,...flags};
+        await mergeSlotGroup("e",merged,srv.fetcher);
+        assertPost(srv.calls.at(-1),"/api/events/e/slot-groups/merge",merged);
+      }
+    }
+  }
+  for(const direction of ["forward","backward"]){
+    for(const operator_override of [undefined,false,true]){
+      const body={direction,...(operator_override===undefined?{}:{operator_override})};
+      await extendSlot("e","s",body,srv.fetcher);
+      assertPost(srv.calls.at(-1),"/api/events/e/slots/s/extend",body);
+    }
+  }
+  assert.equal(srv.calls.length,42);
+});
+
 test("U02 malformed JSON, missing boolean ok and inconsistent HTTP status fail closed", async () => {
   const input = { display_name: "a", consecutive_count: 1 };
   for (const invalid of [null, [], {}, { ok: "true" }, { ok: 1 }]) {
