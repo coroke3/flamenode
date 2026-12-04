@@ -978,7 +978,10 @@ test("MIG-0722 T04: resolved batch failure re-reads once and shows its message o
   }
 });
 
-test("MIG-0722 T04: transport rejection is distinct from a resolved domain failure", async () => {
+test("MIG-0722 T04: rejected or malformed receipt requires authorized readback before another write", async () => {
+  for (const receipt of ["throw", null, {ok:"true"}, {ok:true,created:-1},
+    {ok:true,pendingPublicReflection:"yes"}, {ok:false,created:1},
+    {ok:false,pendingPublicReflection:true}]) {
   await withSlotDom(async (dom, root) => {
     let reads = 0;
     let writes = 0;
@@ -991,7 +994,11 @@ test("MIG-0722 T04: transport rejection is distinct from a resolved domain failu
     const writeActions = {
       onGenerate: async () => ({ ok: true }),
       onClearAvailable: async () => ({ ok: true }),
-      onAction: async () => { writes++; throw new Error("transport rejected"); },
+      onAction: async () => {
+        writes++;
+        if (receipt === "throw") throw new Error("transport rejected");
+        return receipt;
+      },
     };
     await React.act(async () => root.render(React.createElement(MemoryRouter, null,
       React.createElement(EventSlots, { eventId: "ev id", fetchFn, writeActions }))));
@@ -1003,10 +1010,16 @@ test("MIG-0722 T04: transport rejection is distinct from a resolved domain failu
     await React.act(async () => button("削除").click());
     await React.act(async () => button("実行する").click());
     assert.equal(writes, 1);
-    assert.equal(reads, 1, "CURRENT catch does not trigger router.refresh");
-    assert.match(dom.window.document.body.textContent, /枠操作中に通信エラー/);
+    for (let i = 0; i < 10 && !button("削除"); i++) {
+      await React.act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+    }
+    assert.equal(reads, 2, "unknown result retires the snapshot, unlike CURRENT catch");
+    assert.match(dom.window.document.body.textContent, /結果を確認できないため、再取得した枠の状態を確認/);
+    assert.doesNotMatch(dom.window.document.body.textContent, /枠を更新しました。/);
     assert.equal(button("削除").disabled, false);
+    assert.equal(writes, 1, "never replay the unknown operation");
   });
+  }
 });
 
 
@@ -1324,14 +1337,16 @@ test("MIG-0722 U02b-12: shared snapshot dispatch gate serializes list and batch 
         });
         assert.deepEqual(calls, [first], "hanging first write fences all competing controls");
 
-        const message = "FIRST-" + first + "-" + outcome;
+        const message = outcome === "rejection"
+          ? "枠操作中に通信エラーが発生しました。結果を確認できないため、再取得した枠の状態を確認してください。"
+          : "FIRST-" + first + "-" + outcome;
         if (outcome === "rejection") {
           await React.act(async () => reject(new Error("transport")));
         } else {
           await React.act(async () => settle({ ok: outcome === "success", message,
             pendingPublicReflection: outcome === "success" }));
         }
-        const shouldRefresh = outcome === "success" || (first === "list" && outcome === "failure");
+        const shouldRefresh = outcome !== "failure" || first === "list";
         if (shouldRefresh) {
           assert.equal(reads, 2);
           assert.match(body(), /枠を読み込み中/);
@@ -1344,8 +1359,8 @@ test("MIG-0722 U02b-12: shared snapshot dispatch gate serializes list and batch 
           assert.equal(receipts[0].textContent.trim(), message +
             (outcome === "success" ? " 公開画面への反映は処理中です。" : ""));
         } else {
-          assert.equal(reads, 1, "rejection and batch domain failure retain CURRENT no-refresh behavior");
-          assert.match(body(), outcome === "rejection" ? /枠操作中に通信エラー/ : /FIRST-batch-failure/);
+          assert.equal(reads, 1, "definite batch domain failure retains CURRENT no-refresh behavior");
+          assert.match(body(), /FIRST-batch-failure/);
         }
         assert.equal(button("削除").disabled, false);
         assert.equal(button("空き枠を全削除").disabled, false);
@@ -1944,6 +1959,49 @@ test("MIG-0722 U03c: real row transport settles through the authorized readback 
         assert.ok(!body().includes(knownConflict));
       }
       assert.equal(requests.length,3,"no implicit write replay or extra GET");
+    });
+  }
+});
+
+test("MIG-0722 U03c: unknown old same-event outcome invalidates successor rows but not its receipt", async () => {
+  for (const sameEvent of [true,false]) for (const oldReject of [true,false]) {
+    await withSlotDom(async (dom,root)=>{
+      const reads=[],writes=[];
+      const fetchFn=async path=>{
+        const eventId=decodeURIComponent(path.split("/")[4]);
+        reads.push(eventId);
+        const fixture=data();
+        return new Response(JSON.stringify({...fixture,event:{...fixture.event,id:eventId},
+          slots:fixture.slots.map(row=>({...row,event_id:eventId}))}),
+          {status:200,headers:{"content-type":"application/json"}});
+      };
+      const port=()=>new Promise((resolve,reject)=>writes.push({resolve,reject}));
+      const old={onGenerate:port,onClearAvailable:port,onAction:port};
+      const newer={...old,onAction:async()=>({ok:true,message:"CURRENT-RECEIPT"})};
+      const view=(eventId,writeActions)=>React.createElement(MemoryRouter,null,
+        React.createElement(EventSlots,{eventId,fetchFn,writeActions}));
+      const body=()=>dom.window.document.body.textContent;
+      const button=label=>[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+      const wait=async predicate=>{
+        for(let i=0;i<10&&!predicate();i++)await React.act(async()=>{await new Promise(r=>setImmediate(r))});
+        assert.ok(predicate(),body());
+      };
+      await React.act(async()=>root.render(view("ev id",old)));
+      await wait(()=>button("削除"));
+      await React.act(async()=>button("削除").click());
+      await React.act(async()=>button("実行する").click());
+      assert.equal(writes.length,1);
+      await React.act(async()=>root.render(view(sameEvent?"ev id":"other",newer)));
+      await wait(()=>button("削除")&&!button("削除").disabled);
+      const before=reads.length;
+      await React.act(async()=>{
+        if(oldReject)writes[0].reject(Error("PRIVATE-OLD-ERROR"));
+        else writes[0].resolve({ok:"true",message:"PRIVATE-OLD-ERROR"});
+      });
+      await wait(()=>button("削除")&&!button("削除").disabled);
+      assert.equal(reads.length,before+(sameEvent?1:0));
+      assert.doesNotMatch(body(),/PRIVATE-OLD-ERROR|枠操作中に通信エラー|枠を更新しました。/);
+      assert.equal(writes.length,1);
     });
   }
 });

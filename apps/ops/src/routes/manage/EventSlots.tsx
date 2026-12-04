@@ -207,6 +207,21 @@ export function EventSlotsView({ eventId, status, data, writeActions, rowWriteAc
   </ManageEventPageShell>;
 }
 
+// A provisional injected write port can return a malformed acknowledgement.
+// Never turn a truthy flag, an impossible count or an ambiguous partial
+// failure into a completed operation. Canonical whole-operation ports
+// still need their own terminal/continuation and idempotency contract.
+function validTrackedSlotReceipt(result: unknown): result is SlotMutationResult {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const r = result as Partial<SlotMutationResult>;
+  return typeof r.ok === "boolean" &&
+    (r.message === undefined || typeof r.message === "string") &&
+    (r.created === undefined || (typeof r.created === "number" &&
+      Number.isSafeInteger(r.created) && r.created >= 0)) &&
+    (r.pendingPublicReflection === undefined || typeof r.pendingPublicReflection === "boolean") &&
+    (r.ok || ((r.created === undefined || r.created === 0) && r.pendingPublicReflection !== true));
+}
+
 type ReadContext = {
   eventId: string; status: string; fetchFn?: OpsFetch; refresh: number;
   rowWriteAuthority?: SlotRowWriteAuthority; canonicalRowPort?: SlotRowWriteActions;
@@ -338,6 +353,7 @@ export function EventSlots({ eventId, fetchFn, writeActions, rowWriteAuthority }
       setReload(previous => previous.receipt === null ? previous : { ...previous, receipt: null });
       try {
         const result = await action();
+        if (!validTrackedSlotReceipt(result)) throw new Error("Unverified slot mutation receipt");
         const refreshNeeded = result.ok || refreshOnFailure;
         const current = committedWriteView.current;
         if (current === writeView) {
@@ -354,8 +370,19 @@ export function EventSlots({ eventId, fetchFn, writeActions, rowWriteAuthority }
         }
         return result;
       } catch (error) {
-        if (committedWriteView.current === writeView) {
-          writeView.receipt = { kind: "failure", message: "枠操作中に通信エラーが発生しました。" };
+        // Unlike a definite domain refusal, a rejected promise or invalid
+        // acknowledgement may follow a committed write. Retire the current
+        // rows and re-authorize once before another explicit operation.
+        const current = committedWriteView.current;
+        if (current === writeView) {
+          writeView.refreshNeeded = true;
+          writeView.receipt = { kind: "failure",
+            message: "枠操作中に通信エラーが発生しました。結果を確認できないため、再取得した枠の状態を確認してください。" };
+        } else if (current?.eventId === writeView.eventId) {
+          // An obsolete failure is not a message for the successor, but
+          // the same event may have changed. Do not interrupt its own write.
+          current.refreshNeeded = true;
+          flush(current);
         }
         throw error;
       } finally {
