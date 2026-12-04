@@ -1010,6 +1010,14 @@ function verifyColdCampaignGenerationOrder(exported, coldSamples, plan, samples,
   }
 }
 
+function wranglerProfilerSource(samplingUs) {
+  return `V8 sampling profiler (${samplingUs}us interval, busy CPU from non-idle samples; uncertainty from all sample intervals) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`;
+}
+
+function replayProfilerSource(source) {
+  return source.replace("local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)", "D1/R2 stubbed with normalized results recorded from in-process node:sqlite (--d1 replay); request profiling includes app code, retained native UUID/Date.now calls, input-hook/transcript and replay identity/row/count bookkeeping; Node recording and warm registration excluded; cold JSON parsing/validation runs at module initialization and may precede profiling; local D1/R2 simulator and real D1 round-trip excluded");
+}
+
 /**
  * Offline consistency checker for an externally approved full default campaign.
  * It accepts parsed v1 JSON, not live sample objects. This is NOT attestation:
@@ -1056,6 +1064,11 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     || !count(meta.coldSamples) || meta.coldSamples < MIN_SAMPLES
     || !Number.isFinite(meta.resolutionMs) || meta.resolutionMs < meta.samplingUs / 1000) {
     fail("missing or ineligible full-campaign metadata");
+  }
+  // The acquisition label is an internal consistency receipt, not attestation.
+  // Derive it from the same formatter used by the local replay target.
+  if (meta.cpuSource !== replayProfilerSource(wranglerProfilerSource(meta.samplingUs))) {
+    fail("acquisition method receipt differs");
   }
   // Full Wrangler reports originate from integer-microsecond CDP receipts.
   // Keep the generic/proxy judge unchanged; reject impossible acquisition values only here.
@@ -4988,7 +5001,7 @@ async function createWranglerTarget(plan, opts) {
     supportsCacheApi: true,
     get resolutionMs() { return quantumMs; },
     digits: 2,
-    cpuSource: `V8 sampling profiler (${SAMPLING_US}us interval, busy CPU from non-idle samples; uncertainty from all sample intervals) attached to wrangler dev --local (workerd) via inspector; local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim); local, not production`,
+    cpuSource: wranglerProfilerSource(SAMPLING_US),
     supportsCold: true,
     diagnosticToolVersionReceipt: () => spawnSync(process.execPath, [wranglerBin, "--version"], DIAGNOSTIC_PROVENANCE_COMMAND_OPTIONS),
     ...(opts.operationModeKv === true ? {
@@ -5232,7 +5245,7 @@ export function createReplayTarget(inproc, wr) {
     // quantum can grow from 0.1ms to several ms while requests run; keep the
     // *live* workerd resolution so warm BASELINE and budget checks fail closed.
     get resolutionMs() { return wr.resolutionMs; },
-    cpuSource: wr.cpuSource.replace("local D1/R2 SIMULATOR CPU INCLUDED (--d1 sim)", "D1/R2 stubbed with normalized results recorded from in-process node:sqlite (--d1 replay); request profiling includes app code, retained native UUID/Date.now calls, input-hook/transcript and replay identity/row/count bookkeeping; Node recording and warm registration excluded; cold JSON parsing/validation runs at module initialization and may precede profiling; local D1/R2 simulator and real D1 round-trip excluded"),
+    cpuSource: replayProfilerSource(wr.cpuSource),
     exec: inproc.exec,
     setR2: inproc.setR2,
     record: (spec) => inproc.recordForReplay(spec),

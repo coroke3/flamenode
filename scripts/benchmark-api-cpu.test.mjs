@@ -7659,6 +7659,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     { route: "d1-trivial-reads", n: 17, profilerBusyMsMin: 0.02, profilerBusyMsMax: 0.5 },
   ];
   const meta = { ...evidence, ...provenance, clockCalibration, label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",
+    cpuSource: "V8 sampling profiler (100us interval, busy CPU from non-idle samples; uncertainty from all sample intervals) attached to wrangler dev --local (workerd) via inspector; D1/R2 stubbed with normalized results recorded from in-process node:sqlite (--d1 replay); request profiling includes app code, retained native UUID/Date.now calls, input-hook/transcript and replay identity/row/count bookkeeping; Node recording and warm registration excluded; cold JSON parsing/validation runs at module initialization and may precede profiling; local D1/R2 simulator and real D1 round-trip excluded; local, not production",
     scenarioExecutionOrder: baselineFirstExecutionOrder(plan).map(s => s.id),
     samplesPerKind: MIN_SAMPLES, warmupDiscarded: 10, resolutionMs: 0.1, baselineGateStopReason: null,
     baselineGateStoppedEarly: false, mode: "wrangler (--d1 replay)", node: "v22.23.5", platform: "linux/x64",
@@ -7670,6 +7671,24 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
     { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+
+  // The actual acquisition-method description must agree with the replay
+  // campaign. A self-consistent diagnostic receipt alone is not attestation.
+  for (const cpuSource of [
+    undefined, null, "", false, 100, {},
+    "performance.now() WALL-TIME PROXY",
+    meta.cpuSource.replace("--d1 replay", "--d1 sim"),
+    meta.cpuSource.replace("100us", "200us"),
+    meta.cpuSource + " (altered)",
+  ]) {
+    assert.throws(() => verifyBenchmarkAcceptanceReport({
+      ...report, meta: { ...report.meta, cpuSource },
+    }, approved), /acquisition method receipt differs/);
+  }
+  const withoutSource = { ...report, meta: { ...report.meta } };
+  delete withoutSource.meta.cpuSource;
+  assert.throws(() => verifyBenchmarkAcceptanceReport(withoutSource, approved),
+    /acquisition method receipt differs/);
 
   // A matching tuple and aggregate still cannot exceed the live HTTP reader.
   // Recompute all aggregates before verification, including both named
