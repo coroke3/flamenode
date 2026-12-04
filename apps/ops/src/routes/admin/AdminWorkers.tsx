@@ -125,6 +125,43 @@ const MONITOR_QUEUE_WAKE_KINDS = new Set([
   "notification_available", "static_rebuild_available", "youtube_sync_pending", "youtube_playlist_sync",
 ]);
 
+/** The pinned CURRENT and Hono producer derive these four rows from the
+ * same snapshot's counters. A coherent aggregate level alone cannot prove
+ * that a failed or stalled pipeline was classified correctly. */
+function hasConsistentPipelineMetrics(snapshot: Snapshot): boolean {
+  const { notifications, staticRebuilds, youtube, scores, pipelines } = snapshot;
+  const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
+  const queues = [notifications, staticRebuilds];
+  if (!queues.every(q => [q.pending, q.processing, q.failed, q.stuck, q.deadLetter].every(isCount)) ||
+      ![youtube.eligible, youtube.pending, youtube.stale, youtube.failed,
+        scores.eligible, scores.stale].every(isCount)) return false;
+  const drain = (backlog: number, batch: number, cadence: number) => Math.ceil(backlog / batch) * cadence;
+  const level = (backlog: number, minutes: number, warn: number, critical: number, failures = false) =>
+    failures || minutes > critical ? "critical" : backlog > 0 && minutes > warn ? "warn" : "ok";
+  const n = drain(notifications.pending, 6, 1);
+  const s = drain(staticRebuilds.pending, 1, 1);
+  const y = drain(youtube.stale, 50, 60);
+  const c = drain(scores.stale, 150, 60);
+  const failed = (q: QueueSnapshot) => q.failed > 0 || q.stuck > 0 || q.deadLetter > 0;
+  const expected = {
+    notifications: { backlog: notifications.pending, capacityPerDay: 8000, estimatedDrainMinutes: n,
+      level: level(notifications.pending, n, 30, 120, failed(notifications)) },
+    static: { backlog: staticRebuilds.pending, capacityPerDay: 1500, estimatedDrainMinutes: s,
+      level: level(staticRebuilds.pending, s, 360, 1440, failed(staticRebuilds)) },
+    youtube: { backlog: youtube.stale, capacityPerDay: 2400, estimatedDrainMinutes: y,
+      level: youtube.failed >= Math.max(10, Math.ceil(youtube.eligible * 0.1)) ? "critical"
+        : youtube.failed > 0 || youtube.pending > 0 || y > 720 ? "warn" : "ok" },
+    scores: { backlog: scores.stale, capacityPerDay: 3600, estimatedDrainMinutes: c,
+      level: level(scores.stale, c, 360, 1440) },
+  };
+  return pipelines.every(pipeline => {
+    const row = expected[pipeline.id];
+    return row !== undefined && isCount(row.estimatedDrainMinutes) &&
+      pipeline.backlog === row.backlog && pipeline.capacityPerDay === row.capacityPerDay &&
+      pipeline.estimatedDrainMinutes === row.estimatedDrainMinutes && pipeline.level === row.level;
+  });
+}
+
 function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   const { jobs, pipelines, artifacts } = snapshot;
   if (artifacts.length > MONITOR_ARTIFACT_TYPES.size) return false;
@@ -150,7 +187,8 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   }
   // The producers never emit running/unknown pipeline states. A running Cron
   // job is normal, while an unknown Cron job contributes to the warning state.
-  if (pipelines.some(({ level }) => level !== "ok" && level !== "warn" && level !== "critical")) {
+  if (!hasConsistentPipelineMetrics(snapshot) ||
+      pipelines.some(({ level }) => level !== "ok" && level !== "warn" && level !== "critical")) {
     return false;
   }
   const critical = jobs.some(job => job.level === "critical") ||

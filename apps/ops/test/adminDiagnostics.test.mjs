@@ -696,9 +696,36 @@ test("U02a workers rejects partial/error-leaking snapshots and keeps 401/403/404
 });
 
 
+// Rebuild synthetic counters using the pinned producer's pipeline calculation.
+// This keeps UI-only fixture variations independent of invalid receipt cases.
+function withWorkerPipelines(snapshot) {
+  const { notifications: n, staticRebuilds: s, youtube: y, scores: c } = snapshot;
+  const estimate = (count, batch, cadence) => count <= 0 ? 0 : Math.ceil(count / batch) * cadence;
+  const status = (count, minutes, warn, critical, failures = 0) =>
+    failures > 0 || minutes > critical ? "critical" : count > 0 && minutes > warn ? "warn" : "ok";
+  const metrics = {
+    notifications: [n.pending, 8000, estimate(n.pending, 6, 1), status(n.pending, estimate(n.pending, 6, 1), 30, 120, n.failed+n.stuck+n.deadLetter)],
+    static: [s.pending, 1500, estimate(s.pending, 1, 1), status(s.pending, estimate(s.pending, 1, 1), 360, 1440, s.failed+s.stuck+s.deadLetter)],
+    youtube: [y.stale, 2400, estimate(y.stale, 50, 60), y.failed >= Math.max(10, Math.ceil(y.eligible*0.1)) ? "critical"
+      : y.failed > 0 || y.pending > 0 || estimate(y.stale, 50, 60) > 720 ? "warn" : "ok"],
+    scores: [c.stale, 3600, estimate(c.stale, 150, 60), status(c.stale, estimate(c.stale, 150, 60), 360, 1440)],
+  };
+  const pipelines = snapshot.pipelines.map(p => {
+    const [backlog, capacityPerDay, estimatedDrainMinutes, level] = metrics[p.id];
+    return { ...p, backlog, capacityPerDay, estimatedDrainMinutes, level };
+  });
+  const levels = [...snapshot.jobs, ...pipelines].map(row => row.level);
+  const overallLevel = levels.includes("critical") ? "critical" :
+    levels.includes("warn") || levels.includes("unknown") ? "warn" : "ok";
+  const overallMessage = overallLevel === "critical" ? "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。" :
+    overallLevel === "warn" ? "即時停止ではありませんが、遅延または未確認の項目があります。" :
+    "内部記録上、バックグラウンド処理は想定範囲内です。";
+  return { ...snapshot, pipelines, overallLevel, overallMessage };
+}
+
 function workerMonitoringFixture() {
   const emptyQueue = { pending: 1, processing: 0, failed: 2, deadLetter: 3, stuck: 0, oldestPendingAt: 1_700_000_000 };
-  return {
+  return withWorkerPipelines({
     generatedAt: 1_700_000_000,
     operationMode: "normal", overallLevel: "critical", overallMessage: "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。",
     jobs: [
@@ -731,7 +758,7 @@ function workerMonitoringFixture() {
       static_rebuild_available: null, youtube_sync_pending: null,
       youtube_playlist_sync: { at: 1_700_000_001, reason: "playlist_wake_failed" },
     },
-  };
+  });
 }
 
 test("U02b Worker dashboard shows CURRENT cron, queue, pipelines, artifacts and wake failure details", () => {
@@ -796,19 +823,19 @@ test("U02b Worker dashboard shows CURRENT cron, queue, pipelines, artifacts and 
 test("MIG-0736 Worker queue, pipeline and total counts preserve CURRENT numeric formatting", async () => {
   const baseline = workerMonitoringFixture();
   const formatCases = [
-    [-1, "0"], [-0.1, "0"], [-1000000, "0"], [0, "0"], [0.5, "0.5"],
+    [0, "0"],
     [999, "999"], [1000, "1.0k"], [1500, "1.5k"], [9999, "10.0k"],
     [10000, "10k"], [999999, "999k"], [1000000, "1.0M"],
     [1500000, "1.5M"], [10000000, "10M"], [15000000, "15M"],
   ];
   function snapshotWithCount(value) {
-    return {
+    return withWorkerPipelines({
       ...baseline,
-      notifications: { ...baseline.notifications, pending: value, failed: value, deadLetter: 0, stuck: value },
-      staticRebuilds: { ...baseline.staticRebuilds, failed: 0, deadLetter: 0 },
-      youtube: { ...baseline.youtube, failed: 0, pending: value },
-      pipelines: baseline.pipelines.map(pipeline => ({ ...pipeline, backlog: value, capacityPerDay: value })),
-    };
+      notifications: { ...baseline.notifications, pending: value, processing: value, failed: value, deadLetter: 0, stuck: value },
+      staticRebuilds: { ...baseline.staticRebuilds, pending: value, failed: 0, deadLetter: 0 },
+      youtube: { ...baseline.youtube, eligible: value, stale: value, failed: 0, pending: value },
+      scores: { ...baseline.scores, eligible: value, stale: value },
+    });
   }
   function assertRenderedCounts(data, expected) {
     const html = render(h(AdminWorkersView, { data, onRefresh: () => {} }), "/admin/workers");
@@ -818,10 +845,9 @@ test("MIG-0736 Worker queue, pipeline and total counts preserve CURRENT numeric 
     const queueRows = tables[1].querySelectorAll("tbody tr");
     for (const index of [1, 3, 5]) assert.equal(queueRows[0].children[index].textContent, expected);
     assert.equal(queueRows[2].children[1].textContent, expected);
-    for (const row of tables[2].querySelectorAll("tbody tr")) {
-      assert.equal(row.children[2].textContent, expected);
-      assert.equal(row.children[3].textContent, expected);
-    }
+    const pipelineRows = [...tables[2].querySelectorAll("tbody tr")];
+    for (const row of pipelineRows) assert.equal(row.children[2].textContent, expected);
+    assert.deepEqual(pipelineRows.map(row => row.children[3].textContent), ["2.4k", "8.0k", "1.5k", "3.6k"]);
     const totalLabel = [...dom.querySelectorAll("div")].find(node => node.textContent === "失敗データ");
     assert.equal(totalLabel?.nextElementSibling?.textContent, expected);
   }
@@ -831,30 +857,25 @@ test("MIG-0736 Worker queue, pipeline and total counts preserve CURRENT numeric 
     assert.equal(data.status, "ok");
     assertRenderedCounts(data, expected);
   }
-  // JSON cannot carry these numeric values, so exercise the view directly.
-  // A total of individually finite values can also overflow during addition.
-  for (const value of [NaN, Infinity, -Infinity]) {
-    assertRenderedCounts({ status: "ok", data: { snapshot: snapshotWithCount(value), error: null } }, "0");
+  // Invalid SQL count receipts cannot be displayed as a reassuring zero.
+  // Nonfinite values are direct-presenter tests, since JSON cannot carry them.
+  for (const value of [-1, -0.1, 0.5, NaN, Infinity, -Infinity, Number.MAX_VALUE]) {
+    const snapshot = { ...baseline, notifications: { ...baseline.notifications, pending: value } };
+    const html = render(h(AdminWorkersView, { data: { status: "ok", data: { snapshot, error: null } },
+      onRefresh: () => {} }), "/admin/workers");
+    assert.match(html, /監視情報の取得に失敗しました/);
+    assert.doesNotMatch(html, /Cron実行状態|処理能力と滞留/);
   }
-  const overflow = snapshotWithCount(0);
-  overflow.notifications.failed = Number.MAX_VALUE;
-  overflow.staticRebuilds.failed = Number.MAX_VALUE;
-  const data = await getAdminWorkers(async () => response(200, { snapshot: overflow, error: null }));
-  assert.equal(data.status, "ok");
-  const html = render(h(AdminWorkersView, { data, onRefresh: () => {} }), "/admin/workers");
-  const dom = new JSDOM(html).window.document;
-  const totalLabel = [...dom.querySelectorAll("div")].find(node => node.textContent === "失敗データ");
-  assert.equal(totalLabel?.nextElementSibling?.textContent, "0");
-  assert.doesNotMatch(html, /InfinityM|NaNM/);
 });
 
 test("MIG-0736 Worker monitoring requires complete identities and a consistent aggregate level", async () => {
   const baseline = workerMonitoringFixture();
-  const clean = {
-    ...baseline, overallLevel: "ok", overallMessage: "内部記録上、バックグラウンド処理は想定範囲内です。",
+  const clean = withWorkerPipelines({
+    ...baseline,
     jobs: baseline.jobs.map(job => ({ ...job, level: "ok", lastErrorCode: null })),
-    pipelines: baseline.pipelines.map(pipeline => ({ ...pipeline, level: "ok" })),
-  };
+    notifications: { ...baseline.notifications, pending: 0, failed: 0, deadLetter: 0, stuck: 0 },
+    youtube: { ...baseline.youtube, pending: 0, failed: 0, stale: 0 },
+  });
   const show = async snapshot => {
     const data = await getAdminWorkers(async () => response(200, { snapshot, error: null }));
     return render(h(AdminWorkersView, { data, onRefresh: () => {} }), "/admin/workers");
@@ -913,8 +934,8 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     { ...clean, jobs: changeJob(0, { level: "running" }) },
     { ...clean, jobs: changeJob(0, { level: "unknown" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
     { ...clean, jobs: changeJob(0, { level: "warn" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
-    { ...clean, pipelines: changePipeline(0, { level: "warn" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
-    { ...clean, jobs: changeJob(0, { level: "critical" }), pipelines: changePipeline(0, { level: "warn" }), overallLevel: "critical", overallMessage: "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。" },
+    withWorkerPipelines({ ...clean, youtube: { ...clean.youtube, pending: 1 } }),
+    withWorkerPipelines({ ...clean, jobs: changeJob(0, { level: "critical" }), youtube: { ...clean.youtube, pending: 1 } }),
     baseline,
   ]) {
     const html = await show(snapshot);
@@ -3543,6 +3564,43 @@ test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body a
           assert.equal(bodyReads,direct&&(status===200||status===403)?1:0);
           assert.equal(headerReads,direct&&status===200?1:0);
         }
+      }
+    }
+  }
+});
+
+test("MIG-0736 U02b worker pipeline classification agrees with producer counters and capacity", async () => {
+  const baseline = workerMonitoringFixture();
+  const show = async snapshot => {
+    const data = await getAdminWorkers(async () => response(200, { snapshot, error: null }));
+    return render(h(AdminWorkersView, { data, onRefresh: () => {} }), "/admin/workers");
+  };
+  // Include both exact warning/critical thresholds and their next batch.
+  const cases = [
+    ...[0,180,181,720,721].map(pending => ({ notifications: { ...baseline.notifications, pending, failed: 0, deadLetter: 0, stuck: 0 } })),
+    ...[0,360,361,1440,1441].map(pending => ({ staticRebuilds: { ...baseline.staticRebuilds, pending, failed: 0, deadLetter: 0, stuck: 0 } })),
+    ...[0,600,601,1200].map(stale => ({ youtube: { ...baseline.youtube, stale, pending: 0, failed: 0 } })),
+    ...[0,9,10,19,20].map(failed => ({ youtube: { ...baseline.youtube, eligible: 200, failed, pending: 0 } })),
+    ...[0,900,901,3600,3601].map(stale => ({ scores: { ...baseline.scores, eligible: 4000, stale } })),
+  ];
+  for (const patch of cases) {
+    const snapshot = withWorkerPipelines({ ...baseline, ...patch });
+    assert.match(await show(snapshot), /処理能力と滞留/);
+    for (const [i,pipeline] of snapshot.pipelines.entries()) {
+      const opposite = pipeline.level === "ok" ? "critical" : "ok";
+      for (const mutation of [{ backlog: pipeline.backlog + 1 },
+        { capacityPerDay: pipeline.capacityPerDay + 1 },
+        { estimatedDrainMinutes: pipeline.estimatedDrainMinutes + 1 }, { level: opposite }]) {
+        const corrupt = { ...snapshot, pipelines: snapshot.pipelines.map((p,j) => i===j ? {...p,...mutation} : p) };
+        // Keep aggregate fields coherent with the corrupted levels. It must
+        // still fail because the individual row contradicts the counters.
+        const levels = [...corrupt.jobs,...corrupt.pipelines].map(row=>row.level);
+        corrupt.overallLevel = levels.includes("critical") ? "critical" : levels.includes("warn")||levels.includes("unknown") ? "warn" : "ok";
+        corrupt.overallMessage = corrupt.overallLevel==="critical" ? "停止・失敗・処理能力超過の可能性があります。該当項目を確認してください。" :
+          corrupt.overallLevel==="warn" ? "即時停止ではありませんが、遅延または未確認の項目があります。" : "内部記録上、バックグラウンド処理は想定範囲内です。";
+        const html = await show(corrupt);
+        assert.match(html, /監視情報の取得に失敗しました/);
+        assert.doesNotMatch(html, /処理能力と滞留|Cron実行状態/);
       }
     }
   }
