@@ -148,7 +148,8 @@ if (runTestWithTsx(import.meta.url)) {
     return new SQLiteSyncDialect().sqlToQuery(statement.getSQL());
   }
 
-  test("100人×管理チャプター30件でも大payloadを1 compound JSON1 statementへ畳む", async () => {
+  test("100人×管理チャプター30件でも大payloadを1 compound JSON1 statementへ畳む", async (t) => {
+    t.mock.method(Date, "now", () => 1800000000000);
     const sqlite = createDatabase();
     const calls = [];
     const db = makeDb(sqlite, calls);
@@ -171,12 +172,29 @@ if (runTestWithTsx(import.meta.url)) {
       ]),
     );
 
-    const plan = await buildReplaceVideoMembersPlan(db, {
+    const args = {
       videoId: "video-1",
       members,
       chaptersByIndex,
       actorUserId: "operator-1",
+    };
+    const beforePlanning = sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const plan = await buildReplaceVideoMembersPlan(db, args);
+    const fusedCalls = [];
+    const fused = await buildReplaceVideoMembersPlan(makeDb(sqlite, fusedCalls), {
+      ...args, fusePublicChapterRead: true,
     });
+    // Reuse the maximum-size existing fixture; compare both complete
+    // plans before executing any of the fixture chapter mutations.
+    assert.deepEqual(fused.audits, plan.audits);
+    assert.deepEqual(fused.expectedChanges, plan.expectedChanges);
+    assert.deepEqual(fused.statements.map(queryOf), plan.statements.map(queryOf));
+    assert.equal(fusedCalls.length, calls.length - 1);
+    const fusedRead = fusedCalls.filter(call => /WITH public_members AS MATERIALIZED/i.test(call.query));
+    assert.equal(fusedRead.length, 1);
+    assert.equal(fusedRead[0].params.length, 4);
+    assert.ok(fusedCalls.every(call => /^\s*select\b/i.test(call.query) && call.params.length <= 100));
+    assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, beforePlanning);
     const baseline = await loadMemberSubmissionBaseline(db, "video-1");
     assert.equal(baseline.members.length, 100);
     assert.equal(
