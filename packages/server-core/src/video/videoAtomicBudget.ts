@@ -34,18 +34,20 @@ export function inspectVideoAtomicWritePlanBudget(
   // slots. The atomic executor emits one changes() assertion per numeric slot:
   // undefined, NaN, fractional, negative or unsafe counts are not valid D1
   // mutation row-count expectations. Reject them before approving the budget.
+  let mutationAssertionCount = 0;
   for (let index = 0; index < plan.expectedChanges.length; index += 1) {
     const expected = plan.expectedChanges[index];
     if (expected !== null && (!Number.isSafeInteger(expected) || expected < 0)) {
       throw new RangeError("video_atomic_invalid_expected_changes");
     }
+    if (expected !== null) mutationAssertionCount += 1;
   }
   const actorXValidationQueryCount = plan.audits.some(
     audit => Boolean(audit.actor_x_user_id?.trim()),
   ) ? 1 : 0;
   return planD1AuditMutationBudget({
     mutationStatementCount: plan.statements.length,
-    mutationAssertionCount: plan.expectedChanges.filter(expected => expected !== null).length,
+    mutationAssertionCount,
     auditEntryCount: plan.audits.length,
     distinctActorCount: new Set(plan.audits.map(audit => audit.actor_user_id)).size,
     actorXValidationQueryCount,

@@ -121,3 +121,38 @@ test("MIG-0650 U03ac refuses invalid or sparse expected-changes values before bu
   assert.equal(valid.mutationStatementCount, 3);
   assert.equal(valid.mutationAssertionCount, 2);
 });
+
+test("MIG-0650 U03w: exact invocation budget across audit chunks and changes() assertion boundaries", () => {
+  // One audit chunk carries at most four entries (21 binds each); each
+  // chunk emits its INSERT and assertion. Derive 49/50/51 independently.
+  for (const callerQueryCount of [0, 3, 18]) {
+    for (const auditEntryCount of [0, 1, 4, 5, 8, 9]) {
+      for (const distinctActorCount of [1, 2]) {
+        for (const actorX of [false, true]) {
+          const audits = Array.from({ length: auditEntryCount }, (_, i) => ({
+            actor_user_id: "actor-" + (i % distinctActorCount),
+            actor_x_user_id: actorX && i === auditEntryCount - 1 ? " linked " : null,
+          }));
+          const preparation = auditEntryCount === 0 ? 0 :
+            1 + Math.min(distinctActorCount, auditEntryCount) + Number(actorX);
+          const auditQueries = 2 * Math.ceil(auditEntryCount / 4);
+          for (const total of [49, 50, 51]) {
+            const available = total - callerQueryCount - preparation - auditQueries;
+            const assertions = Math.floor(available / 2);
+            const statements = available - assertions;
+            const expectedChanges = Object.freeze(Array.from({ length: statements }, (_, i) =>
+              i < assertions ? (i % 2 === 0 ? 0 : 1) : null));
+            const p = plan(Object.freeze(Array.from({ length: statements }, () => Object.freeze({}))),
+              expectedChanges, Object.freeze(audits));
+            const budget = inspectVideoAtomicWritePlanBudget(p, { callerQueryCount });
+            assert.equal(budget.mutationAssertionCount, assertions);
+            assert.equal(budget.batchQueryCount, available + auditQueries);
+            assert.equal(budget.preparationQueryCount, preparation);
+            assert.equal(budget.totalQueryCount, total);
+            assert.equal(budget.withinLimit, total <= 50);
+          }
+        }
+      }
+    }
+  }
+});
