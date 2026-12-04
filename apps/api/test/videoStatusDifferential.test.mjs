@@ -84,6 +84,108 @@ if (runUnderRootTsx(import.meta.url)) {
     `);
   }
 
+  test("MIG-0603 review queue: fixed cursor order, scoped next links, and one-read contract", async () => {
+    const { attachApproveAndNextHref } = await import("@flamenode/server-core/video/reviewQueueOrder");
+    const sqlite = createSqlite();
+    seed(sqlite);
+    const scopeId = "evt space/日本";
+    const otherId = "evt-other";
+    const fixtureRows = [
+      ["z", 1001, "pending", scopeId],
+      ["k", 1000, "pending", otherId],
+      ["j", 1000, "public", scopeId],
+      ["i", 1000, "pending", scopeId],
+      ["h", 1000, "private", scopeId],
+      ["g", 999, "pending", otherId],
+      ["f", 999, "pending", scopeId],
+      ["e", 998, "voided", scopeId],
+    ];
+    try {
+      for (const id of [scopeId, otherId]) {
+        sqlite.prepare("INSERT INTO events (id,title,visibility_status,created_at,updated_at) VALUES (?,?,'public',1,1)").run(id, id);
+      }
+      for (const [id, created, status, eventId] of fixtureRows) {
+        sqlite.prepare(`INSERT INTO videos (
+          id,primary_event_id,creator_x_user_id,submitted_by_user_id,
+          creator_display_name,title,visibility_status,created_at,updated_at
+        ) VALUES (?,?,'x_creator','u-recipient','Creator',?,?,?,?)`).run(id, eventId, id, status, created, created);
+        sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES (?,?)").run(id, eventId);
+      }
+      const d1 = createVideoStatusD1(sqlite);
+      const db = drizzle(d1, { schema });
+      const cursor = { id: "m", created_at: 1000 };
+      const encoded = encodeURIComponent(scopeId);
+      for (const [scope, current, expected] of [
+        [{}, cursor, "/admin/videos/k"],
+        [{ adminEventFilter: scopeId }, cursor, "/admin/videos/i?event=" + encoded],
+        [{ eventId: scopeId }, cursor, "/manage/events/" + encoded + "/videos/i"],
+        [{ eventId: scopeId, adminEventFilter: otherId }, cursor, "/manage/events/" + encoded + "/videos/i"],
+        [{}, { id: "i", created_at: 1000 }, "/admin/videos/g"],
+        [{ eventId: scopeId }, { id: "i", created_at: 1000 }, "/manage/events/" + encoded + "/videos/f"],
+        [{}, { id: "f", created_at: 999 }, "/admin/videos?status=review"],
+        [{ adminEventFilter: scopeId }, { id: "f", created_at: 999 }, "/admin/videos?status=review&event=" + encoded],
+        [{ eventId: scopeId }, { id: "f", created_at: 999 }, "/manage/events/" + encoded + "/videos?status=review"],
+        [{ adminEventFilter: "missing" }, cursor, "/admin/videos?status=review&event=missing"],
+      ]) {
+        const result = Object.freeze({ ok: true, message: "same status" });
+        const before = d1.stats.statements;
+        assert.deepEqual(await attachApproveAndNextHref(db, result, {
+          ...scope, current, andNext: true, status: "public",
+        }), { ...result, nextHref: expected });
+        assert.equal(d1.stats.statements - before, 1);
+        assert.equal("nextHref" in result, false);
+      }
+      for (const [result, andNext, status] of [
+        [{ ok: false }, true, "public"],
+        [{ ok: true }, false, "public"],
+        [{ ok: true }, true, "private"],
+        [{ ok: true }, true, "pending"],
+        [{ ok: true }, true, "voided"],
+      ]) {
+        const before = d1.stats.statements;
+        assert.strictEqual(await attachApproveAndNextHref(db, result, {
+          andNext, status, current: cursor, eventId: scopeId,
+        }), result);
+        assert.equal(d1.stats.statements - before, 0);
+      }
+
+      // The related-event membership table, not primary_event_id, defines
+      // the scoped queue. Exercise a legitimate secondary membership and
+      // a synthetic stale primary-only membership independently.
+      sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES (?,?)").run("k", scopeId);
+      sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES (?,?)").run("f", otherId);
+      sqlite.prepare("DELETE FROM video_events WHERE video_id=? AND event_id=?").run("i", scopeId);
+      const snapshot = () => [
+        sqlite.prepare("SELECT id,primary_event_id,visibility_status,created_at,updated_at FROM videos ORDER BY id").all(),
+        sqlite.prepare("SELECT video_id,event_id FROM video_events ORDER BY video_id,event_id").all(),
+      ];
+      const saved = snapshot();
+      const otherEncoded = encodeURIComponent(otherId);
+      for (const [scope, current, expected] of [
+        [{ adminEventFilter: scopeId }, cursor, "/admin/videos/k?event=" + encoded],
+        [{ eventId: scopeId }, cursor, "/manage/events/" + encoded + "/videos/k"],
+        [{ eventId: scopeId }, { id: "k", created_at: 1000 }, "/manage/events/" + encoded + "/videos/f"],
+        [{ adminEventFilter: scopeId }, { id: "k", created_at: 1000 }, "/admin/videos/f?event=" + encoded],
+        [{ eventId: otherId }, { id: "g", created_at: 999 }, "/manage/events/" + otherEncoded + "/videos/f"],
+        [{}, { id: "k", created_at: 1000 }, "/admin/videos/i"],
+        [{ eventId: scopeId, adminEventFilter: otherId }, cursor, "/manage/events/" + encoded + "/videos/k"],
+        [{ adminEventFilter: otherId }, { id: "f", created_at: 999 }, "/admin/videos?status=review&event=" + otherEncoded],
+      ]) {
+        const result = Object.freeze({ ok: true, nextHref: "/old" });
+        const input = Object.freeze({ ...scope, current: Object.freeze({ ...current }), andNext: true, status: "public" });
+        const before = d1.stats.statements;
+        assert.deepEqual(await attachApproveAndNextHref(db, result, input), { ...result, nextHref: expected });
+        assert.equal(d1.stats.statements - before, 1);
+        assert.equal(result.nextHref, "/old");
+        assert.deepEqual(snapshot(), saved);
+      }
+      assert.equal(d1.stats.batches, 0, "queue navigation never submits a mutation batch");
+      assert.equal(d1.stats.writes, 0, "queue navigation is read-only");
+    } finally {
+      sqlite.close();
+    }
+  });
+
   // Execute the planned D1 writes against the migrated SQLite schema.
   // This tests persistence, not the full audit/R2 action adapter.
   function applyMutationPlan(sqlite, plan) {
