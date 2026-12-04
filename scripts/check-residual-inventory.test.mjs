@@ -1041,6 +1041,37 @@ test("T77b: invalid comment code units and malformed UTF-8 cannot pass the sourc
       assert.deepEqual(result.stale,[]);
       assert.equal(result.declaredCount,51);
     }
+    // The Markdown owner/retirement cells carry unresolved disposition
+    // markers; permissive UTF-8 decoding can lose one without row drift.
+    const inventoryFile="docs/migration/RESIDUAL_INVENTORY.md";
+    const inventoryTarget=resolve(temp,inventoryFile);
+    mkdirSync(dirname(inventoryTarget),{recursive:true});
+    const marker="future owner 未定";
+    const markerIndex=docs.indexOf(marker);
+    assert.ok(markerIndex>=0);
+    assert.equal(docs.lastIndexOf(marker),markerIndex);
+    const byteOffset=Buffer.byteLength(docs.slice(0,markerIndex)+"future owner ");
+    const original=Buffer.from(docs);
+    assert.equal(original.subarray(byteOffset,byteOffset+6).toString("utf8"),"未定");
+    for(const offset of [1,4]) {
+      const damaged=Buffer.from(original);
+      damaged[byteOffset+offset]=0xff;
+      writeFileSync(inventoryTarget,damaged);
+      assert.throws(()=>checkResidualInventory({root:temp,sources:allSources}),
+        error=>error.message===inventoryFile+": invalid Markdown UTF-8 (value redacted)");
+    }
+    // A literal, valid U+FFFD and supplementary Unicode are not malformed
+    // UTF-8. Preserve the unresolved marker and allow valid document bytes.
+    for(const valid of [docs,docs.replace(marker,"future owner 日本語😀\ufffd 未定")]) {
+      writeFileSync(inventoryTarget,valid);
+      const result=checkResidualInventory({root:temp,sources:allSources});
+      assert.equal(result.declaredCount,51);
+      assert.equal(result.documentedCount,51);
+      assert.equal(result.unknown.length,31);
+      assert.deepEqual(result.missing,[]);
+      assert.deepEqual(result.stale,[]);
+      assert.equal(hasBlockingInventoryDrift(result),false);
+    }
   } finally {rmSync(temp,{recursive:true,force:true});}
 });
 

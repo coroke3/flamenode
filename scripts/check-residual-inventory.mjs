@@ -675,20 +675,22 @@ export function readInventoryRows(markdown) {
     throw Error("inventory row after count marker");
   return rows;
 }
-function readConfigSource(base,file) {
+function readStrictUtf8Source(base,file,kind) {
   const bytes=readFileSync(resolve(base,file));
   // Buffer's utf8 decoding silently replaces malformed bytes. In a
   // comment or an inert var this could leave every inventory row intact.
   // Preserve BOM handling for the existing TOML grammar checks.
   try {return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
-  catch {throw Error(file+": invalid TOML UTF-8 (value redacted)");}
+  catch {throw Error(file+": invalid "+kind+" UTF-8 (value redacted)");}
 }
 export function checkResidualInventory({root,markdown,sources}={}) {
   const base=resolve(root??dirname(dirname(fileURLToPath(import.meta.url))));
   const untracked=findUntrackedWorkerConfigs(base);
   if(untracked.length) throw Error("unreviewed Worker Wrangler configs: "+untracked.join(", "));
-  const docs=readInventoryRows(markdown??readFileSync(resolve(base,"docs/migration/RESIDUAL_INVENTORY.md"),"utf8"));
-  const code=CONFIGS.flatMap(file=>extractConfigRows(sources?.[file]??readConfigSource(base,file),file));
+  // Lossy decoding can erase an unresolved disposition marker without
+  // changing any declaration signature. Validate the ledger bytes too.
+  const docs=readInventoryRows(markdown??readStrictUtf8Source(base,"docs/migration/RESIDUAL_INVENTORY.md","Markdown"));
+  const code=CONFIGS.flatMap(file=>extractConfigRows(sources?.[file]??readStrictUtf8Source(base,file,"TOML"),file));
   // MIG-0908 / PHASE_8_9_SPEC: enforce the project's Free Tier
   // design ceiling even when a changed inventory matches the source.
   // Count expressions, not firings or distinct expression strings:
