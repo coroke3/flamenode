@@ -1792,7 +1792,7 @@ test("U03k host serializes mutations and reconciles only a committed current vie
     assert.deepEqual(navigations, ["/onboarding?next=%2Fevent%2Fe%2Fslots"]);
     assert.equal(publicReads, 2, "a current guard redirects without mutation refresh");
 
-    publicReadResult = false;
+    publicReadResult = true;
     let conflictResult;
     await React.act(async () => {
       conflictResult = await runMutation(presentation, async () => {
@@ -1806,7 +1806,7 @@ test("U03k host serializes mutations and reconciles only a committed current vie
     assert.equal(outcomes.length, 2);
     assert.equal(outcomes[1].kind, "failure");
     assert.equal(publicReads, 3, "typed 409 performs one RH-020 read");
-    assert.equal(requests.length, 6, "typed 409 is followed by one RH-014 read even when RH-020 fails");
+    assert.equal(requests.length, 6, "typed 409 is followed by one RH-014 read");
     assert.equal(mutationCalls, 5, "no mutation path retries its POST");
     await settleOverlay(5, "x3");
 
@@ -3673,4 +3673,106 @@ test("MIG-0514 U03ap: RH-014 raw inventory bounds and final-response receipts fa
   const unavailable={...unavailableSlotViewerOverlay(),loggedIn:true,needsTermsAcceptance:true};
   assert.deepEqual(await fetchSlotViewerOverlay("e",undefined,async()=>Response.json(unavailable)),
     parseSlotViewerOverlay(unavailable),"preserve producer's known-viewer unavailable shape");
+});
+
+test("MIG-0514 U03k failed public readback blocks new writes until explicit recovery of both reads", async () => {
+  const React = (await import("react")).default;
+  const { JSDOM } = await import("jsdom");
+  const { EventSlotsViewerIsland } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  const { ACTIVE_X_CHANGED_EVENT } = await import("../src/lib/client/activeXSwitchEvents.ts");
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.net/event/e/slots" });
+  const domKeys = ["window", "document", "navigator", "HTMLElement", "Node"];
+  const prior = new Map(domKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of domKeys) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: dom.window[key] });
+  const { createRoot } = await import("react-dom/client");
+  const oldFetch = globalThis.fetch, oldAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const requests = [], publicReads = [];
+  let mutationCalls = 0, snapshot;
+  globalThis.fetch = async (url, init) => new Promise(resolve => requests.push({ url, init, resolve }));
+  const refreshPublic = () => new Promise((resolve,reject) => publicReads.push({ resolve,reject }));
+  const root = createRoot(dom.window.document.getElementById("root"));
+  const baseSlots = [{ id: "s" }];
+  const presentation = { operation: "reserve", requestedCount: 1, canPost: true };
+  const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+  const retry = () => [...dom.window.document.querySelectorAll("button")].find(b => b.textContent === "枠の状態を再取得");
+  const overlay = id => ({ loggedIn: true, authUnavailable: false, isBanned: false, needsTermsAcceptance: false,
+    canReserveSlot: true, canPost: true, operatorOverrideAllowed: false, viewerXId: id, viewerXIdNotice: null,
+    slots: [{ id: "s", viewer_relation: "active", is_owned_by_viewer: true, x_user_id: id }] });
+  const settleViewer = async id => React.act(async () => {
+    requests.at(-1).resolve(Response.json(overlay(id))); await tick();
+  });
+  const mutate = async () => { mutationCalls++; return { status: 409, result: { ok: false, message: "conflict" } }; };
+  const block = async kind => {
+    let result;
+    await React.act(async () => { result = await snapshot.runMutation(presentation, mutate); });
+    assert.equal(result.kind, kind);
+  };
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(EventSlotsViewerIsland, { eventId: "e", baseSlots, accepting: true,
+        eventStatus: "open", refreshPublic }, viewer => { snapshot = viewer; return React.createElement("span", null, viewer.loading ? "pending" : "ready"); }));
+      await tick();
+    });
+    await settleViewer("a");
+    let first;
+    await React.act(async () => { first = snapshot.runMutation(presentation, mutate); await tick(); });
+    assert.equal(mutationCalls, 1);
+    assert.equal(publicReads.length, 1);
+    await React.act(async () => { publicReads[0].resolve(false); await first; await tick(); });
+    assert.equal(requests.length, 2);
+    assert.ok(retry());
+    assert.equal(retry().disabled, true);
+    await settleViewer("a");
+    assert.equal(retry().disabled, false);
+    await block("busy");
+    assert.equal(mutationCalls, 1);
+    assert.equal(publicReads.length, 1, "failed receipt does not loop or start reads on another mutation");
+    // Repeated clicks while the same explicit recovery is outstanding coalesce.
+    await React.act(async () => { retry().click(); retry().click(); await tick(); });
+    assert.equal(publicReads.length, 2);
+    await block("busy");
+    await React.act(async () => { publicReads[1].reject(Error("offline")); await tick(); });
+    assert.equal(requests.length, 3);
+    await settleViewer("a");
+    assert.ok(retry());
+    await block("busy");
+    // A stale successful recovery cannot clear debt for a new Active X.
+    await React.act(async () => { retry().click(); await tick(); });
+    assert.equal(publicReads.length, 3);
+    await React.act(async () => { dom.window.dispatchEvent(new dom.window.Event(ACTIVE_X_CHANGED_EVENT)); await tick(); });
+    assert.equal(requests.length, 4);
+    await settleViewer("b");
+    await React.act(async () => { publicReads[2].resolve(true); await tick(); });
+    assert.equal(publicReads.length, 4, "successor owns deferred public reconciliation");
+    await block("busy");
+    await React.act(async () => { publicReads[3].resolve(false); await tick(); });
+    assert.equal(requests.length, 5);
+    await settleViewer("b");
+    assert.ok(retry());
+    await block("busy");
+    assert.equal(publicReads.length, 4, "no automatic failure loop");
+    await React.act(async () => { retry().click(); await tick(); });
+    assert.equal(publicReads.length, 5);
+    await React.act(async () => { publicReads[4].resolve(true); await tick(); });
+    assert.equal(requests.length, 6);
+    await block("stale");
+    await settleViewer("b");
+    assert.equal(retry(), undefined);
+    let next;
+    await React.act(async () => {
+      next = await snapshot.runMutation(presentation, async () => { mutationCalls++; return { status: 400, result: { ok: false, message: "invalid" } }; });
+    });
+    assert.equal(next.kind, "settled");
+    assert.equal(mutationCalls, 2, "only a new deliberate operation after both reads");
+    assert.equal(publicReads.length, 5);
+    assert.equal(requests.length, 6);
+  } finally {
+    await React.act(async () => root.unmount());
+    globalThis.fetch = oldFetch; globalThis.IS_REACT_ACT_ENVIRONMENT = oldAct;
+    for (const [key, descriptor] of prior) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+    dom.window.close();
+  }
 });

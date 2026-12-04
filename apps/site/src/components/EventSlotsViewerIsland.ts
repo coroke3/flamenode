@@ -1255,6 +1255,14 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
   const inFlight = React.useRef(false);
   const staleReconcilePending = React.useRef(false);
   const reconcileInFlight = React.useRef(false);
+  // A private refresh alone cannot settle an ambiguous public slot mutation.
+  // Keep a separate debt after a failed RH-020 read; do not auto-poll it.
+  const publicReadbackRequiredRef = React.useRef(false);
+  const [publicReadbackRequired, setPublicReadbackRequired] = React.useState(false);
+  const recordPublicReadback = React.useCallback((succeeded: boolean) => {
+    publicReadbackRequiredRef.current = !succeeded;
+    setPublicReadbackRequired(!succeeded);
+  }, []);
   const hostMounted = React.useRef(false);
   const [reconcileNonce, scheduleReconcile] = React.useReducer((n: number) => n + 1, 0);
   React.useLayoutEffect(() => {
@@ -1285,22 +1293,32 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
     if (!receipt) return;
     staleReconcilePending.current = false;
     reconcileInFlight.current = true;
+    let publicSucceeded = false;
     try {
-      await current.refreshPublic();
+      publicSucceeded = await current.refreshPublic() === true;
     } catch {
       // A failed public read still requires a fresh private read below.
     } finally {
       reconcileInFlight.current = false;
     }
     if (!hostMounted.current) return;
-    if (receipt()) current.refreshViewer();
-    else {
+    if (receipt()) {
+      current.refreshViewer();
+      recordPublicReadback(publicSucceeded);
+    } else {
       // The successor may have committed while this read was pending and
       // the effect may already have observed pending=false. Wake it again.
       staleReconcilePending.current = true;
       scheduleReconcile();
     }
-  }, []);
+  }, [recordPublicReadback]);
+  const retryPublicReadback = React.useCallback(() => {
+    if (!hostMounted.current || !publicReadbackRequiredRef.current ||
+        inFlight.current || reconcileInFlight.current ||
+        !currentHostRef.current.capture()) return;
+    staleReconcilePending.current = true;
+    void reconcileCurrent();
+  }, [reconcileCurrent]);
   React.useEffect(() => {
     if (staleReconcilePending.current) void reconcileCurrent();
   }, [state.captureMutationReceipt, state.loading, reconcileNonce, reconcileCurrent]);
@@ -1318,6 +1336,9 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
       void reconcileCurrent();
       return { kind: "busy" };
     }
+    // Only the explicit read-only recovery can clear a failed RH-020 debt.
+    // A new RH-014 receipt (or an attempted mutation) is not that recovery.
+    if (publicReadbackRequiredRef.current) return { kind: "busy" };
     inFlight.current = true;
     try {
       const outcome = await runSlotMutation(presentation, mutate, () => currentPath);
@@ -1340,15 +1361,17 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
         // read-only reconciliation or permit a new POST on the old snapshot.
         // Do not return from finally: preserve the callback's original error.
         if (outcome.refresh && hostMounted.current) {
+          let publicSucceeded = false;
           if (receipt()) {
             try {
-              await refreshPublicRead();
+              publicSucceeded = await refreshPublicRead() === true;
             } catch {
               // The private RH-014 read below still runs after an RH-020 failure.
             }
           }
           if (receipt()) {
             state.refresh();
+            recordPublicReadback(publicSucceeded);
           } else if (hostMounted.current) {
             staleReconcilePending.current = true;
             await reconcileCurrent();
@@ -1359,7 +1382,7 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
     } finally {
       inFlight.current = false;
     }
-  }, [state.captureMutationReceipt, state.refresh, currentPath, refreshPublicRead, navigate, reconcileCurrent]);
+  }, [state.captureMutationReceipt, state.refresh, currentPath, refreshPublicRead, navigate, reconcileCurrent, recordPublicReadback]);
   const link = (path: string, label: string) =>
     React.createElement("a", { href: `${path}?next=${encodeURIComponent(currentPath)}` }, label);
   const noticeState = slotViewerNoticeState(state, accepting);
@@ -1391,6 +1414,12 @@ export function EventSlotsViewerIsland<T extends ViewerSlotBase>({
       : null,
     noticeState.identityNotice
       ? React.createElement("p", { role: "status", className: "notice" }, noticeState.identityNotice)
+      : null,
+    publicReadbackRequired
+      ? React.createElement("div", { className: "notice" },
+          React.createElement("p", { role: "status" }, "枠の状態を確認できませんでした。再操作せず、公開枠と予約情報を再取得してください。"),
+          React.createElement("button", { type: "button", className: "fn-btn fn-btn-ghost",
+            disabled: state.loading || !state.canManageOwnSlots, onClick: retryPublicReadback }, "枠の状態を再取得"))
       : null,
     children({ ...state, runMutation }),
   );
