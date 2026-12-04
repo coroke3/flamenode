@@ -287,11 +287,22 @@ function validAuditRestoreHistory(data: AdminAuditRestoreResponse): boolean {
 }
 
 export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init)): AuditAuditApi {
-  // Audit reads must never accept a followed redirect as a schema-shaped payload.
-  // Keep this local to the audit API; shared getJson semantics for other Ops routes remain unchanged.
+  // All five admin-read endpoints return complete JSON envelopes, including
+  // each application-level payload chunk. HTTP partial responses are not
+  // those chunks. A range-marked 404 must not become evidence of SQL NULL.
+  // Keep this local to audit; direct 401/403 still retire access through getJson.
   const readFetch: OpsFetch = async (input, init) => {
+    if (init?.signal?.aborted) throw new Error("audit read aborted");
     const response = await fetchFn(input, { ...init, redirect: "error" });
-    if (response.redirected) throw new Error("unexpected audit API redirect");
+    if (response.redirected || response.type === "opaque" ||
+        response.type === "opaqueredirect" || response.type === "error" ||
+        !Number.isInteger(response.status) ||
+        (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
+        response.ok !== (response.status === 200) ||
+        ((response.status === 200 || response.status === 404) &&
+          response.headers?.get("content-range") != null)) {
+      throw new Error("unexpected audit API receipt");
+    }
     return response;
   };
   return {

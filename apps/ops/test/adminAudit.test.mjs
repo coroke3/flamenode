@@ -352,6 +352,79 @@ test("MIG-0733 U04: redirected first-page 404 is not SQL NULL; direct responses 
   assert.deepEqual(direct200, {status:"ok",data:"{}"});
 });
 
+test("MIG-0733 U04: five audit reads require a direct coherent complete HTTP receipt", async () => {
+  const invoke = [
+    api => api.list(parseAuditListQuery("")),
+    api => api.detail("aud-1"),
+    api => api.runs(),
+    api => api.settings(),
+    api => api.payload("aud-1", "before"),
+  ];
+  for (const read of invoke) {
+    for (const meta of [
+      {status:200,ok:true,type:"opaque"}, {status:404,ok:false,type:"opaqueredirect"},
+      {status:401,ok:false,type:"error"}, {status:200,ok:false}, {status:404,ok:true},
+      {status:401,ok:true}, {status:403,ok:true}, {status:206,ok:true},
+      {status:302,ok:false}, {status:0,ok:false}, {status:401.5,ok:false},
+      {status:600,ok:false}, {status:200,ok:true,range:""},
+      {status:200,ok:true,range:"bytes 0-12/100"},
+      {status:404,ok:false,range:"bytes */100"},
+    ]) {
+      let calls=0,reads=0;
+      const api=createAdminAuditApi(async (_path,init)=>{
+        calls++;assert.equal(init.method,"GET");assert.equal(init.redirect,"error");
+        return {type:"basic",redirected:false,...meta,headers:{get:()=>meta.range??null},
+          json:async()=>{reads++;return sample}};
+      });
+      assert.deepEqual(await read(api),{status:"unavailable"});
+      assert.equal(calls,1);assert.equal(reads,0);
+    }
+    for(const status of [401,403,404,501]){
+      let reads=0;
+      const api=createAdminAuditApi(async()=>({
+        status,ok:false,type:"basic",redirected:false,headers:{get:()=>null},
+        json:async()=>{reads++;return {redirect:"/entry"}}
+      }));
+      const result=await read(api);
+      // A genuine first-page payload 404 is the documented null sentinel.
+      if(status===404 && read===invoke[4])assert.deepEqual(result,{status:"ok",data:null});
+      else assert.equal(result.status,({401:"anonymous",403:"forbidden",404:"notFound",501:"unsupported"})[status]);
+      assert.equal(reads,status===403?1:0);
+    }
+  }
+  for(const status of [401,403]){
+    const result=await createAdminAuditApi(async()=>({
+      status,ok:false,type:"basic",redirected:false,headers:{get:()=>"bytes */100"},json:async()=>({})
+    })).payload("aud-1","before");
+    assert.equal(result.status,status===401?"anonymous":"forbidden");
+  }
+  const abort=new AbortController();abort.abort();
+  const api=createAdminAuditApi(async()=>assert.fail("pre-aborted read must not fetch"));
+  for(const result of await Promise.all([
+    api.list(parseAuditListQuery(""),abort.signal),api.detail("aud-1",abort.signal),
+    api.runs(abort.signal),api.settings(abort.signal),api.payload("aud-1","before",abort.signal)
+  ]))assert.deepEqual(result,{status:"unavailable"});
+});
+
+test("MIG-0733 U04: an invalid second HTTP chunk retires the entire payload", async () => {
+  for(const [status,range] of [[200,""],[200,"bytes 0-10/100"],[404,"bytes */100"],[206,null]]){
+    const offsets=[];let reads=0;
+    const api=createAdminAuditApi(async path=>{
+      const offset=Number(new URL(path,"https://test.invalid").searchParams.get("offset"));
+      offsets.push(offset);
+      if(offset===0)return new Response(JSON.stringify({
+        field:"before",offset:0,total:12001,chunk:"a".repeat(12000),nextOffset:12000
+      }),{status:200});
+      return {status,ok:status===200||status===206,type:"basic",redirected:false,
+        headers:{get:()=>range},json:async()=>{reads++;return {
+          field:"before",offset:12000,total:12001,chunk:"b",nextOffset:null
+        }}};
+    });
+    assert.deepEqual(await api.payload("aud-1","before",undefined,12001),{status:"unavailable"});
+    assert.deepEqual(offsets,[0,12000]);assert.equal(reads,0);
+  }
+});
+
 test("MIG-0733 T03: 30,000 char payload is reconstructed using exactly three bounded GETs", async () => {
   const full="あ".repeat(30000);const urls=[];
   const api=createAdminAuditApi(async(url,init)=>{
