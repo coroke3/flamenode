@@ -3,6 +3,7 @@ import type { OpsFetch } from "../../api/read.js";
 import {
   applyLegacyImportStep,
   previewLegacyImport,
+  legacyImportFileEnvelopeError,
   serializeLegacyFieldDecisions,
   type LegacyFieldDecision,
   type LegacyPreviewCredential,
@@ -71,16 +72,6 @@ function validRange({ start, end }: FileRange): boolean {
 
 // RH-002 CURRENT file envelope and chunk options; provisional until MIG-0645.
 const CHUNK_SIZES = [50, 100, 150, 250];
-function canEstimateFiles(files: ReadonlyArray<Pick<File, "size">>): boolean {
-  if (files.length > 20) return false;
-  let total = 0;
-  for (const file of files) {
-    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 2 * 1024 * 1024) return false;
-    total += file.size;
-    if (total > 4 * 1024 * 1024) return false;
-  }
-  return true;
-}
 
 function estimateJsonSourceRows(text: string): number {
   const parsed: unknown = JSON.parse(text);
@@ -357,12 +348,13 @@ export function AdminLegacyImportPreviewView({
     currentApplyStatus.data.continuation_required;
   const validCredential = trusted && credential &&
     credential.expiresAt > Math.floor(Date.now() / 1000);
+  const fileEnvelopeError = legacyImportFileEnvelopeError(files);
   const invalidRange = ranges.some(range => !validRange(range));
   const decisions = [...reconcileFieldDrafts(fieldCandidates, fieldDrafts).values()];
   const invalidMapping = serializeLegacyFieldDecisions(decisions) === null;
   const renderedGeneration = generation.current;
   const liveForm = () => renderedGeneration === generation.current && activeFetch.current === fetchFn;
-  const canApply = Boolean(!invalidRange && !invalidMapping && allowApply && validCredential && !busy && !recoveryPending && files.length > 0 &&
+  const canApply = Boolean(fileEnvelopeError === null && !invalidRange && !invalidMapping && allowApply && validCredential && !busy && !recoveryPending && files.length > 0 &&
     !currentPreview?.requires_field_mapping);
 
   function reset(): void {
@@ -427,7 +419,7 @@ export function AdminLegacyImportPreviewView({
     setRanges(next.ranges);
     const epoch = ++estimateEpoch.current;
     const live = () => epoch === estimateEpoch.current && activeFetch.current === fetchFn;
-    const admitted = canEstimateFiles(selected);
+    const admitted = legacyImportFileEnvelopeError(selected) === null;
     setEstimatedRows(selected.map(() => admitted ? undefined : null));
     if (!admitted) return;
     // Retiring a selection cannot cancel File.text(), but must stop later reads/parse.
@@ -525,7 +517,7 @@ export function AdminLegacyImportPreviewView({
   }
 
   async function runPreview(): Promise<void> {
-    if (active.current || files.length === 0 || !trusted || recoveryPending || invalidRange ||
+    if (active.current || fileEnvelopeError !== null || !trusted || recoveryPending || invalidRange ||
         invalidMapping || !liveForm()) return;
     active.current = true;
     const id = ++generation.current;
@@ -754,6 +746,7 @@ export function AdminLegacyImportPreviewView({
         </li>
         );
       })}</ul> : null}
+      {trusted && files.length > 0 && fileEnvelopeError !== null ? <p role="alert">{fileEnvelopeError}</p> : null}
       {invalidRange ? <p role="alert">範囲は1以上の整数で、終了位置は開始位置以上にしてください。空欄は先頭または末尾を意味します。</p> : null}
       {trusted && mappingOverflow ? <p role="status">追加列が50件を超えています。マッピングする場合は範囲を狭めて再プレビューしてください。</p> : null}
       {trusted && fieldCandidates.length > 0 ? (
@@ -786,7 +779,7 @@ export function AdminLegacyImportPreviewView({
           {invalidMapping ? <p role="alert">質問文Qを1〜120文字で入力し、重複や指定数・容量の上限を確認してください。</p> : null}
         </section>
       ) : null}
-      <button type="button" data-legacy-preview disabled={busy || !trusted || recoveryPending || invalidRange || invalidMapping || files.length === 0}
+      <button type="button" data-legacy-preview disabled={busy || !trusted || recoveryPending || invalidRange || invalidMapping || fileEnvelopeError !== null}
         onClick={() => void runPreview()}>サーバーでプレビュー</button>
       {currentPreview ? (
         <section aria-label="旧形式プレビュー結果">

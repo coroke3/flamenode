@@ -538,6 +538,47 @@ test("MIG-0737 U02: retiring file selection stops stale row estimates and later 
 });
 
 
+test("MIG-0737 U02: oversized multipart selection blocks preview until files are removed", async () => {
+  const MiB=1024*1024;
+  const files=[
+    new File([new Uint8Array(2*MiB)],"first.csv"),
+    new File([new Uint8Array(2*MiB)],"second.csv"),
+    new File(["x"],"third.csv"),
+  ];
+  const over=new File([new Uint8Array(2*MiB+1)],"oversized.csv");
+  let reads=0,calls=0;
+  for(const item of [...files,over])Object.defineProperty(item,"text",{value:async()=>{reads++;return "id\n1"}});
+  const ui=await mount({allowApply:true,fetchFn:async(path,init)=>{
+    calls++;assert.equal(path,"/api/admin/import/legacy");
+    assert.equal(init.body.get("mode"),"preview");
+    assert.deepEqual(init.body.getAll("files").map(f=>f.name),["first.csv","second.csv"]);
+    return reply(200,preview());
+  }});
+  const blocked=async(message)=>{
+    assert.match(ui.host.querySelector('[role="alert"]').textContent,message);
+    assert.equal(ui.host.querySelector("[data-legacy-preview]").disabled,true);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+    await React.act(async()=>ui.host.querySelector("[data-legacy-preview]").click());
+    assert.equal(calls,0);
+  };
+  try{
+    await chooseFiles(ui,[over]);await blocked(/1ファイル2MB/);
+    await chooseFiles(ui,Array.from({length:21},(_,i)=>new File(["x"],i+".csv")));
+    await blocked(/最大20件/);
+    await chooseFiles(ui,files);await blocked(/合計は4MB/);
+    assert.equal(reads,0);
+    await removeFile(ui,2);
+    assert.equal(reads,2);
+    assert.equal(ui.host.querySelector('[role="alert"]'),null);
+    assert.equal(ui.host.querySelector("[data-legacy-preview]").disabled,false);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+    await click(ui,"サーバーでプレビュー");
+    assert.equal(calls,1);
+    assert.match(ui.host.textContent,/プレビュー済み/);
+    assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+  }finally{await ui.cleanup()}
+});
+
 test("MIG-0737 U02: confirmed complete chunk skips only recorded ranges, never sends next request", async () => {
   const large = new File(["id,title\n" + Array.from({ length: 501 }, (_, i) => i + ",row").join("\n")], "chunks.csv");
   const requests = [];

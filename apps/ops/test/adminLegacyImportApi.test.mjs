@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  previewLegacyImport, applyLegacyImportStep, serializeLegacyFieldDecisions,
+  previewLegacyImport, applyLegacyImportStep, serializeLegacyFieldDecisions, legacyImportFileEnvelopeError,
 } from "../.test-dist/apps/ops/src/api/adminLegacyImport.js";
 
 const now = 1_800_000_000;
@@ -92,6 +92,44 @@ test("MIG-0737 U02: no preview request on empty files/unsafe mapping question", 
     [{ source_key: "legacy", action: "custom_question", question_label: "X".repeat(121) }],
     undefined, now), { status: "unavailable" });
   assert.equal(calls, 0);
+});
+
+test("MIG-0737 U02: validate full multipart file envelope before constructing or dispatching preview", async () => {
+  const MiB = 1024 * 1024;
+  const exact = new File([new Uint8Array(2 * MiB)], "exact.csv");
+  const second = new File([new Uint8Array(2 * MiB)], "second.csv");
+  const excess = new File([new Uint8Array(2 * MiB + 1)], "excess.csv");
+  const one = new File(["x"], "one.csv");
+  const small = Array.from({length:20}, (_,i)=>new File(["id\n1"], "small"+i+".csv"));
+  const fields = new FormData();
+  fields.set("range_start_0","1"); fields.set("range_end_0","1");
+  for (const [selected, message] of [
+    [[], /ファイルを選択/],
+    [[...small,one], /最大20件/],
+    [[excess], /1ファイル2MB/],
+    [[exact,second,one], /合計は4MB/],
+    [[{name:"fake",size:NaN}], /ファイル情報/],
+    [[{name:"fake",size:-1}], /ファイル情報/],
+    [[{name:"fake",size:0.5}], /ファイル情報/],
+  ]) {
+    assert.match(legacyImportFileEnvelopeError(selected),message);
+    let calls=0;
+    assert.deepEqual(await previewLegacyImport(async()=>{calls++;throw Error("oversized upload");},
+      fields,selected,[],undefined,now),{status:"unavailable"});
+    assert.equal(calls,0);
+  }
+  for(const selected of [[exact],[exact,second],small]){
+    assert.equal(legacyImportFileEnvelopeError(selected),null);
+    let calls=0;
+    const out=await previewLegacyImport(async(path,init)=>{
+      calls++;assert.equal(path,"/api/admin/import/legacy");assert.equal(init.method,"POST");
+      assert.deepEqual(init.body.getAll("files").map(f=>[f.name,f.size]),selected.map(f=>[f.name,f.size]));
+      assert.equal(init.body.get("range_end_0"),"1");
+      const {file_ranges,...withoutRanges}=preview;
+      return json(200,withoutRanges);
+    },fields,selected,[],undefined,now);
+    assert.equal(out.status,"ok");assert.equal(calls,1);
+  }
 });
 
 test("MIG-0737 U02: expired, missing and invalid credential cannot submit apply", async () => {

@@ -323,6 +323,28 @@ export function serializeLegacyFieldDecisions(decisions: ReadonlyArray<LegacyFie
   return new TextEncoder().encode(json).byteLength <= 16 * 1024 ? json : null;
 }
 
+// CURRENT RH-002 and staged MIG-0645 bound the original uploaded bytes,
+// not the selected row range. A range cannot make an oversized file safe.
+// This is local request admission only; file parsing and authorization
+// remain server-owned. Reject the envelope without reading any file.
+export function legacyImportFileEnvelopeError(files: ReadonlyArray<Pick<File, "name" | "size">>): string | null {
+  if (!Array.isArray(files) || files.length === 0) return "JSON・CSV・TSVファイルを選択してください。";
+  if (files.length > 20) return "ファイル数は最大20件です。";
+  let totalBytes = 0;
+  for (const file of files) {
+    if (!file || typeof file.name !== "string" || !file.name ||
+        !Number.isSafeInteger(file.size) || file.size < 0) {
+      return "ファイル情報を確認できません。ファイルを選択し直してください。";
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      return `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。`;
+    }
+    totalBytes += file.size;
+    if (totalBytes > 4 * 1024 * 1024) return "ファイル合計は4MBまでです。複数回に分けてください。";
+  }
+  return null;
+}
+
 export async function previewLegacyImport(
   fetchFn: OpsFetch,
   fields: FormData,
@@ -331,7 +353,7 @@ export async function previewLegacyImport(
   signal?: AbortSignal,
   nowSeconds: number = Math.floor(Date.now() / 1000),
 ): Promise<LegacyImportPreviewResponse> {
-  if (files.length < 1 || files.some(f => !f.name || f.size < 0)) return { status: "unavailable" };
+  if (signal?.aborted || legacyImportFileEnvelopeError(files) !== null) return { status: "unavailable" };
   const serializedDecisions = serializeLegacyFieldDecisions(decisions);
   if (serializedDecisions === null) return { status: "unavailable" };
   const form = new FormData();
