@@ -462,16 +462,11 @@ test("GraphQL request is read-only, redirect-safe and does not leak the token", 
     now: NOW,
     fetchImpl: async (url, init) => {
       request = { url, init };
-      return {
-        ok: true, status: 200, redirected: false, headers: {has: () => false},
-        async json() {
-          return { data: { viewer: { accounts: [{
+      return Response.json({ data: { viewer: { accounts: [{
             queueMessageOperationsAdaptiveGroups: rows(),
             queueBacklogAdaptiveGroups: backlogRows(),
             queueConsumerMetricsAdaptiveGroups: concurrencyRows(),
-          }] } }, errors: null };
-        },
-      };
+          }] } }, errors: null });
     },
   });
   assert.equal(request.url, "https://api.cloudflare.com/client/v4/graphql");
@@ -539,7 +534,7 @@ test("Queue HTTP analytics requires direct complete 200 and never consumes parti
     fetchImpl:async()=>{
       requests++;
       return {ok:true,status:200,redirected:false,headers:{has(name){assert.equal(name,"content-range");return false;}},
-        body:{cancel(){cancels++;}},async json(){reads++;return payload;}};
+        body:{getReader(){reads++;return Response.json(payload).body.getReader();},cancel(){cancels++;}}};
     }});
   assert.equal(report.status,"NOT_VERIFIED");
   assert.equal(report.analytics.delayedBacklog.queryStatus,"NOT_QUERIED");
@@ -553,13 +548,13 @@ test("Queue HTTP analytics requires direct complete 200 and never consumes parti
 test("GraphQL errors, missing datasets and HTTP failures remain NOT_VERIFIED", async () => {
   const graphqlError = await fetchQueueAnalytics({
     accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
-    fetchImpl: async () => ({ ok: true, status: 200, redirected: false, headers: {has: () => false}, async json() { return { errors: [{ message: "denied" }] }; } }),
+    fetchImpl: async () => Response.json({ errors: [{ message: "denied" }] }),
   });
   assert.equal(graphqlError.reason, "analytics_graphql_error");
 
   const missing = await fetchQueueAnalytics({
     accountId: "account-id", apiToken: "token", date: DATE, now: NOW,
-    fetchImpl: async () => ({ ok: true, status: 200, redirected: false, headers: {has: () => false}, async json() { return { data: { viewer: { accounts: [{}] } } }; } }),
+    fetchImpl: async () => Response.json({ data: { viewer: { accounts: [{}] } } }),
   });
   assert.equal(missing.reason, "missing_operations_dataset");
 
@@ -661,4 +656,96 @@ test("Queue operation dimensions require scalar strings or nullable optional fie
   assert.equal(report.analytics.operations.consumerAttribution.observedStatus, "NOT_VERIFIED");
   assert.equal(report.analytics.operations.consumerAttribution.byQueue[0].billableOperationsByConsumerType.read.unattributed, 7);
   assert.equal(report.analytics.operations.consumerAttribution.byQueue[0].deleteBillableOperationsByOutcome.unattributed, 11);
+});
+
+test("Queue shared transport rejects rounded integral observations and malformed JSON before aggregation", async () => {
+  const payload={data:{viewer:{accounts:[{queueMessageOperationsAdaptiveGroups:rows(),queueBacklogAdaptiveGroups:backlogRows(),queueConsumerMetricsAdaptiveGroups:concurrencyRows()}]}}};
+  const raw=JSON.stringify(payload);
+  const opts={accountId:" fixture-account ",apiToken:"private-token",date:DATE,now:NOW};
+  const fetchRaw=body=>fetchQueueAnalytics({...opts,fetchImpl:async()=>new Response(body)});
+  for(const field of ["billableOperations","bytes"]){
+    for(const token of ["1.00000000000000001","1e-9999","-1e-9999","9007199254740991.1"]){
+      const replaced=raw.replace(new RegExp('"'+field+'":\\d+'),'"'+field+'":'+token);
+      assert.ok(replaced!==raw);
+      const report=await fetchRaw(replaced);
+      assert.equal(report.reason,"analytics_numeric_precision_invalid");
+      assert.equal(report.analytics,null);
+      assert.equal(report.status,"NOT_VERIFIED");
+    }
+  }
+  for(const body of [
+    raw.replace('"data":','"data":null,"data":'),
+    raw.replace('"data":','"d\\u0061ta":null,"data":'),
+  ]){
+    const report=await fetchRaw(body);
+    assert.equal(report.reason,"analytics_duplicate_json_member");
+    assert.equal(report.analytics,null);
+  }
+  const good=await fetchRaw(raw);
+  assert.equal(good.reason,"dashboard_billing_reconciliation_required");
+  assert.equal(good.status,"NOT_VERIFIED");
+  assert.ok(good.analytics);
+  assert.equal(good.requestScope.basis,"LOCAL_GRAPHQL_REQUEST_NOT_PROVIDER_ATTESTATION");
+  assert.equal(good.requestScope.start,DATE);
+  assert.equal(good.requestScope.end,DATE);
+  assert.match(good.requestScope.querySha256,/^[0-9a-f]{64}$/);
+  assert.match(good.requestScope.accountTagSha256,/^[0-9a-f]{64}$/);
+  assert.doesNotMatch(JSON.stringify(good.requestScope),/fixture-account|private-token/);
+  assert.equal(good.requestScope.startTime,DATE+"T00:00:00.000Z");
+  assert.equal(good.requestScope.endTime,DATE+"T23:59:59.999Z");
+  const fractional=JSON.parse(raw);
+  fractional.data.viewer.accounts[0].queueBacklogAdaptiveGroups[0].avg.bytes=0.5;
+  const avg=await fetchRaw(JSON.stringify(fractional));
+  assert.equal(avg.reason,"dashboard_billing_reconciliation_required");
+  assert.ok(avg.analytics);
+  const malformedErrors=await fetchRaw(JSON.stringify({...payload,errors:{message:"invalid"}}));
+  assert.equal(malformedErrors.reason,"malformed_analytics_response");
+  assert.equal(malformedErrors.analytics,null);
+});
+test("Queue shared transport bounds noncooperative request and body and refuses malformed EOF", async () => {
+  const opts={accountId:"account-id",apiToken:"private-token",date:DATE,now:NOW,timeoutMs:10};
+  let requests=0,lateCancel=0,resolveLate;
+  const late=await fetchQueueAnalytics({...opts,fetchImpl:()=>{requests++;return new Promise(resolve=>{resolveLate=resolve;});}});
+  assert.equal(late.reason,"analytics_request_failed");
+  assert.equal(late.analytics,null);
+  assert.equal(requests,1);
+  resolveLate({body:{cancel(){lateCancel++;}}});
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(lateCancel,1);
+  for (const mode of ["pending","malformed","oversized","fragments"]) {
+    let reads=0,cancels=0,releases=0;
+    const result=await fetchQueueAnalytics({...opts,timeoutMs:mode==="fragments"?15000:1000,fetchImpl:async()=>{
+      requests++;
+      return {ok:true,status:200,redirected:false,headers:{has:()=>false},body:{getReader(){return {
+        read(){reads++;
+          if(mode==="pending")return new Promise(()=>{});
+          if(mode==="malformed")return Promise.resolve(reads===1?{done:false,value:new TextEncoder().encode("{}")}:{done:"true"});
+          if(mode==="oversized")return Promise.resolve({done:false,value:new Uint8Array(16*1024*1024+1)});
+          return Promise.resolve({done:false,value:new Uint8Array(0)});
+        },
+        cancel(){cancels++;return new Promise(()=>{});},
+        releaseLock(){releases++;},
+      };}}};
+    }});
+    assert.equal(result.reason,({pending:"analytics_response_timeout",malformed:"analytics_response_not_json",oversized:"analytics_response_too_large",fragments:"analytics_response_fragment_limit"})[mode]);
+    assert.equal(result.analytics,null);
+    assert.equal(result.status,"NOT_VERIFIED");
+    assert.equal(cancels,1);
+    assert.equal(releases,1);
+    assert.doesNotMatch(JSON.stringify(result),/private-token/);
+  }
+  assert.equal(requests,5);
+});
+test("Queue CLI rejects ambiguous date selection and invalid clock before network", async () => {
+  let calls=0;
+  const opts={env:{CLOUDFLARE_ACCOUNT_ID:"account-id",CLOUDFLARE_API_TOKEN:"private-token"},now:NOW,fetchImpl:async()=>{calls++;throw Error("unexpected");}};
+  for (const argv of [["--date",DATE,"--date",DATE]]) {
+    const report=await runCli({...opts,argv});
+    assert.equal(report.reason,"duplicate_date_argument");
+    assert.equal(report.status,"NOT_VERIFIED");
+    assert.equal(report.requestScope,undefined);
+  }
+  const invalid=await runCli({...opts,now:new Date(NaN),argv:[]});
+  assert.equal(invalid.reason,"invalid_clock");
+  assert.equal(calls,0);
 });

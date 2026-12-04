@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { getPreviousUtcDate, validateCompletedUtcDate } from "./report-free-tier-kv-usage.mjs";
+import { analyticsRequestScope, fetchAnalyticsJson } from "./free-tier-analytics-response.mjs";
 
 export const QUEUE_FREE_TIER_LIMITS = Object.freeze({
   operationsPerDay: 10_000,
@@ -510,71 +511,50 @@ export async function fetchQueueAnalytics({
   }
   if (typeof fetchImpl !== "function") return baseReport(date, "fetch_unavailable");
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetchImpl(GRAPHQL_ENDPOINT, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        Authorization: "Bearer " + trimmedToken,
-        Accept: "application/json",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        query: QUEUE_ANALYTICS_QUERY,
-        variables: {
-          accountTag: trimmedAccountId,
-          startDate: date,
-          endDate: date,
-          startTime: date + "T00:00:00.000Z",
-          endTime: date + "T23:59:59.999Z",
-        },
-      }),
-      signal: controller.signal,
-    });
-    // A partial/followed HTTP receipt cannot establish complete daily usage.
-    const discardResponse = () => {
-      try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); }
-      catch { /* best effort */ }
-    };
-    if (response?.ok !== true || response.status !== 200) {
-      discardResponse();
-      return baseReport(date, "analytics_http_error", {
-        httpStatus: Number.isInteger(response?.status) ? response.status : null,
-      });
-    }
-    let complete = false;
-    try {
-      complete = response.redirected === false &&
-        typeof response.headers?.has === "function" &&
-        response.headers.has("content-range") === false;
-    } catch { /* malformed adapter receipt */ }
-    if (!complete) {
-      discardResponse();
-      return baseReport(date, "analytics_incomplete_http_receipt");
-    }
-    const payload = await response.json();
-    if (Array.isArray(payload?.errors) && payload.errors.length > 0) {
-      return baseReport(date, "analytics_graphql_error");
-    }
-    const accounts = payload?.data?.viewer?.accounts;
-    if (!Array.isArray(accounts) || accounts.length !== 1) {
-      return baseReport(date, "ambiguous_or_missing_account");
-    }
-    const account = accounts[0];
-    return buildQueueUsageReport({
-      date,
-      rows: account?.queueMessageOperationsAdaptiveGroups,
-      backlogRows: account?.queueBacklogAdaptiveGroups,
-      delayedBacklogQueried: false,
-      consumerConcurrencyRows: account?.queueConsumerMetricsAdaptiveGroups,
-    });
-  } catch {
-    return baseReport(date, "analytics_request_failed");
-  } finally {
-    clearTimeout(timeout);
+  const variables = {
+    accountTag: trimmedAccountId,
+    startDate: date,
+    endDate: date,
+    startTime: date + "T00:00:00.000Z",
+    endTime: date + "T23:59:59.999Z",
+  };
+  const requestScope = analyticsRequestScope(QUEUE_ANALYTICS_QUERY, variables);
+  const withScope = report => ({ ...report, requestScope });
+  const decoded = await fetchAnalyticsJson(GRAPHQL_ENDPOINT, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      Authorization: "Bearer " + trimmedToken,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ query: QUEUE_ANALYTICS_QUERY, variables }),
+  }, fetchImpl, timeoutMs);
+  if (decoded.error) {
+    const reason = ["analytics_redirected_response", "analytics_partial_response"].includes(decoded.error)
+      ? "analytics_incomplete_http_receipt" : decoded.error;
+    return withScope(baseReport(date, reason, decoded.details));
   }
+  const { payload } = decoded;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+      (payload.errors !== undefined && payload.errors !== null && !Array.isArray(payload.errors))) {
+    return withScope(baseReport(date, "malformed_analytics_response"));
+  }
+  if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+    return withScope(baseReport(date, "analytics_graphql_error"));
+  }
+  const accounts = payload.data?.viewer?.accounts;
+  if (!Array.isArray(accounts) || accounts.length !== 1) {
+    return withScope(baseReport(date, "ambiguous_or_missing_account"));
+  }
+  const account = accounts[0];
+  return withScope(buildQueueUsageReport({
+    date,
+    rows: account?.queueMessageOperationsAdaptiveGroups,
+    backlogRows: account?.queueBacklogAdaptiveGroups,
+    delayedBacklogQueried: false,
+    consumerConcurrencyRows: account?.queueConsumerMetricsAdaptiveGroups,
+  }));
 }
 
 export async function runCli({
@@ -583,9 +563,14 @@ export async function runCli({
   now = new Date(),
   fetchImpl = globalThis.fetch,
 } = {}) {
-  let date = getPreviousUtcDate(now);
+  let date;
+  try { date = getPreviousUtcDate(now); }
+  catch { return baseReport(null, "invalid_clock"); }
+  let seenDate = false;
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--date") {
+      if (seenDate) return baseReport(date, "duplicate_date_argument");
+      seenDate = true;
       date = argv[index + 1] ?? "";
       index += 1;
     } else {

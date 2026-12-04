@@ -2,6 +2,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPreviousUtcDate, validateCompletedUtcDate } from "./report-free-tier-kv-usage.mjs";
+import { analyticsRequestScope, fetchAnalyticsJson } from "./free-tier-analytics-response.mjs";
 
 export const D1_FREE_TIER_LIMITS = Object.freeze({
   rowsReadPerDay: 5_000_000,
@@ -300,82 +301,59 @@ export async function fetchD1Analytics({
     return baseReport(date, "invalid_timeout");
   }
 
-  let response;
-  try {
-    response = await fetchImpl(GRAPHQL_ENDPOINT, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        Authorization: "Bearer " + apiToken.trim(),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        query: D1_ANALYTICS_QUERY,
-        variables: { accountTag: accountId.trim(), start: date, end: date },
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch {
-    return baseReport(date, "analytics_request_failed");
+  const variables = { accountTag: accountId.trim(), start: date, end: date };
+  const requestScope = analyticsRequestScope(D1_ANALYTICS_QUERY, variables);
+  const withScope = report => ({ ...report, requestScope });
+  const decoded = await fetchAnalyticsJson(GRAPHQL_ENDPOINT, {
+    method: "POST",
+    redirect: "error",
+    headers: {
+      Authorization: "Bearer " + apiToken.trim(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ query: D1_ANALYTICS_QUERY, variables }),
+  }, fetchImpl, timeoutMs);
+  if (decoded.error) {
+    // Preserve the existing D1 reason for redirected or partial HTTP receipts.
+    const reason = ["analytics_redirected_response", "analytics_partial_response"].includes(decoded.error)
+      ? "analytics_incomplete_http_receipt" : decoded.error;
+    return withScope(baseReport(date, reason, decoded.details));
   }
-  // Never interpret an HTTP partial/redirected receipt as a complete daily
-  // observation. Drop unused bodies without waiting for provider cleanup.
-  const discardResponse = () => {
-    try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); }
-    catch { /* best effort */ }
-  };
-  if (!response || response.ok !== true || response.status !== 200) {
-    discardResponse();
-    return baseReport(date, "analytics_http_error", {
-      httpStatus: Number.isInteger(response?.status) ? response.status : null,
-    });
-  }
-  let complete = false;
-  try {
-    complete = response.redirected === false &&
-      typeof response.headers?.has === "function" &&
-      response.headers.has("content-range") === false;
-  } catch { /* malformed adapter receipt */ }
-  if (!complete) {
-    discardResponse();
-    return baseReport(date, "analytics_incomplete_http_receipt");
-  }
-
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    return baseReport(date, "analytics_response_not_json");
-  }
+  const { payload } = decoded;
   if (!payload || typeof payload !== "object" ||
       (payload.errors !== undefined && payload.errors !== null && !Array.isArray(payload.errors))) {
-    return baseReport(date, "malformed_analytics_response");
+    return withScope(baseReport(date, "malformed_analytics_response"));
   }
   if (Array.isArray(payload.errors) && payload.errors.length > 0) {
-    return baseReport(date, "analytics_graphql_error", { errorCount: payload.errors.length });
+    return withScope(baseReport(date, "analytics_graphql_error", { errorCount: payload.errors.length }));
   }
   const accounts = payload.data?.viewer?.accounts;
   if (!Array.isArray(accounts) || accounts.length !== 1) {
-    return baseReport(date, "account_analytics_data_missing_or_ambiguous");
+    return withScope(baseReport(date, "account_analytics_data_missing_or_ambiguous"));
   }
-  return buildD1UsageReport({
+  return withScope(buildD1UsageReport({
     date,
     analyticsRows: accounts[0]?.d1AnalyticsAdaptiveGroups,
     storageRows: accounts[0]?.d1StorageAdaptiveGroups,
-  });
+  }));
 }
 
 function parseDateArgument(argv, now) {
   let date = getPreviousUtcDate(now);
+  let seenDate = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--date") {
+      if (seenDate) return { date, error: "duplicate_date_argument" };
+      seenDate = true;
       if (typeof argv[index + 1] !== "string" || argv[index + 1].startsWith("--")) {
         return { date, error: "missing_date_argument" };
       }
       date = argv[index + 1];
       index += 1;
     } else if (typeof argument === "string" && argument.startsWith("--date=")) {
+      if (seenDate) return { date, error: "duplicate_date_argument" };
+      seenDate = true;
       date = argument.slice("--date=".length);
     } else {
       return { date, error: "unsupported_argument" };

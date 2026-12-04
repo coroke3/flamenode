@@ -8,23 +8,25 @@ export function analyticsRequestScope(query, variables) {
     basis: "LOCAL_GRAPHQL_REQUEST_NOT_PROVIDER_ATTESTATION",
     accountTagSha256: sha256(variables.accountTag),
     querySha256: sha256(query),
-    start: variables.start,
-    end: variables.end,
+    start: variables.start ?? variables.startDate,
+    end: variables.end ?? variables.endDate,
+    ...(variables.startTime !== undefined ? { startTime: variables.startTime, endTime: variables.endTime } : {}),
   });
 }
 
 // Local diagnostic resource bounds, NOT Cloudflare billing or API quotas.
-// The two analytics datasets each request at most 10,000 rows. Count
+// The analytics datasets each request at most 10,000 rows. Count
 // decoded response bytes before JSON parsing, independently of Content-Length.
 export const MAX_ANALYTICS_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const MAX_ANALYTICS_RESPONSE_CHUNKS = 65_536;
 
 // These queried GraphQL scalars are interpreted as nonnegative integral
-// counts by the two report builders. JSON.parse rounds number tokens before
+// counts by the report builders. JSON.parse rounds number tokens before
 // Number.isSafeInteger sees them (including underflow to zero).
 const INTEGRAL_ANALYTICS_FIELDS = new Set([
   "requests", "responseStatusCode", "payloadSize", "metadataSize",
   "objectCount", "uploadCount", "byteCount", "keyCount",
+  "rowsRead", "rowsWritten", "databaseSizeBytes", "billableOperations",
 ]);
 
 // Node 22 exposes the exact primitive token in the JSON reviver context.
@@ -90,10 +92,14 @@ function hasDuplicateAnalyticsMembers(text) {
 
 function parseAnalyticsJson(text) {
   let precisionInvalid = false;
-  const payload = JSON.parse(text, (key, value, context) => {
+  const payload = JSON.parse(text, function (key, value, context) {
     // Leave ordinary malformed/unsafe counts to the existing dataset
     // validators. Reject the narrower case that would otherwise pass them.
-    if (INTEGRAL_ANALYTICS_FIELDS.has(key) && typeof value === "number" &&
+    // Queue operation sum.bytes is integral; avg.bytes is not. The sum
+    // object requests billableOperations alongside bytes.
+    const integral = INTEGRAL_ANALYTICS_FIELDS.has(key) ||
+      (key === "bytes" && Object.hasOwn(this, "billableOperations"));
+    if (integral && typeof value === "number" &&
         Number.isSafeInteger(value) && value >= 0 &&
         !exactNonNegativeIntegerToken(context?.source, value)) {
       precisionInvalid = true;
