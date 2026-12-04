@@ -3711,6 +3711,47 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
           assert.equal(actual[0].title, null);
         }
       }
+      // Exercise the exact SQL reservations independently: one private enabled
+      // event avoids the second list; the enabled DTO duplicates the ID.
+      const selectedEstimate = selected => bytes(selected) + 1;
+      const dtoEstimate = selected => bytes(dto(selected)) + 1;
+      const single = (id, title) => {
+        fixture.exec("DELETE FROM events");
+        insert.run(id, title, 1, 1700000000, 1700000001, "private");
+        return before.all(100, 100);
+      };
+      const base = single("i", "");
+      const d1Base = selectedEstimate(base);
+      const dtoBase = dtoEstimate(base);
+      const assertBoundary = (expected, fits) => {
+        const actual = query.all(100, 100);
+        if (fits) {
+          assert.deepEqual(actual, expected);
+          assert.ok(bytes(actual) <= 48 * 1024);
+          assert.ok(bytes(dto(actual)) <= 64 * 1024);
+        } else {
+          assert.equal(actual.length, 1);
+          assert.equal(actual[0].kind, -1);
+          assert.equal(actual[0].enabled_count, -1);
+          assert.equal(actual[0].id, null);
+          assert.equal(actual[0].title, null);
+        }
+      };
+      for (const delta of [-2, -1, 0, 1, 2]) {
+        const target = 48 * 1024 + delta;
+        const expected = single("i", "x".repeat(target - d1Base));
+        assert.equal(selectedEstimate(expected), target);
+        assert.ok(dtoEstimate(expected) < 64 * 1024);
+        assertBoundary(expected, delta <= 0);
+      }
+      for (const delta of [-2, -1, 0, 1, 2]) {
+        const target = 64 * 1024 + delta;
+        const remaining = target - dtoBase;
+        const expected = single("i" + "x".repeat(Math.floor(remaining / 2)), "x".repeat(remaining % 2));
+        assert.equal(dtoEstimate(expected), target);
+        assert.ok(selectedEstimate(expected) < 48 * 1024);
+        assertBoundary(expected, delta <= 0);
+      }
       for (const mutate of ["title = CAST(x'610062' AS TEXT)", "title = x'FF'", "created_at = 'bad'"]) {
         fixture.exec("DELETE FROM events");
         insert.run("id","title",1,1700000000,1700000001,"public");
