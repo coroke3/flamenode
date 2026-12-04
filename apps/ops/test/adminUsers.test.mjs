@@ -878,7 +878,7 @@ test("MIG-0731 U02b BAN confirmation is bound to unchanged reason and current us
 
 test("MIG-0731 U02b: an open BAN confirmation stays cancelable and freezes underlying editor controls", async () => {
   const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.invalid" });
-  const names = ["window", "document", "navigator", "HTMLElement", "Node", "IS_REACT_ACT_ENVIRONMENT"];
+  const names = ["window", "document", "navigator", "HTMLElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT"];
   const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   for (const name of names) Object.defineProperty(globalThis, name, {
     configurable: true,
@@ -899,6 +899,9 @@ test("MIG-0731 U02b: an open BAN confirmation stays cancelable and freezes under
     await React.act(async () => {
       valueSetter.call(reason, "policy violation");
       reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      // React DOM is imported before this test installs JSDOM globals, so
+      // dispatch both native text-edit events for the fallback change plugin.
+      reason.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     });
     assert.equal(reason.value, "policy violation");
     const open = [...target.querySelectorAll("button")].find(button => button.textContent === "BAN");
