@@ -169,6 +169,44 @@ test("SA-058 previous successful chunks are separately committed, no all-100 cla
   }finally{db.close();}
 });
 
+test("SA-058 primary-key collision rolls back the whole later chunk without undoing prior commits",()=>{
+  // The domain collision guard is event-scoped, but slots.id is global.
+  // An INSERT failure must leave the previous chunk and unrelated row intact.
+  for(const mode of ["count","time"]){
+    for(const width of [1,2,3]){
+      for(let collisionIndex=0;collisionIndex<width;collisionIndex++){
+        for(const status of ["available","reserved","submitted"]){
+          const {db,add}=setup();
+          try{
+            const first=materialize(mode,3);
+            assert.equal(execute(db,buildGeneratedSlotChunkAtomicPlan({
+              eventId:"ev",mode,rows:first,
+            })),3);
+            const rows=materialize(mode,width,3);
+            add({...rows[collisionIndex],event_id:"foreign",status});
+            const snapshot=()=>db.prepare("SELECT * FROM slots ORDER BY id").all()
+              .map(row=>({...row}));
+            const before=snapshot();
+            assert.throws(()=>execute(db,buildGeneratedSlotChunkAtomicPlan({
+              eventId:"ev",mode,rows,
+            })),/UNIQUE constraint failed: slots.id/i);
+            assert.deepEqual(snapshot(),before);
+            // A corrected, distinct chunk can still commit. This fixture
+            // does not establish a durable whole-operation retry protocol.
+            const corrected=rows.map((row,i)=>({...row,id:"corrected-"+i}));
+            assert.equal(execute(db,buildGeneratedSlotChunkAtomicPlan({
+              eventId:"ev",mode,rows:corrected,
+            })),width);
+            const expected=[...before,...corrected].sort((a,b)=>
+              a.id<b.id?-1:a.id>b.id?1:0);
+            assert.deepEqual(snapshot(),expected);
+          }finally{db.close();}
+        }
+      }
+    }
+  }
+});
+
 test("SA-058 invalid modes, row defaults, duplicates and >3 reject before SQL",()=>{
   const good=materialize("count",2),one=good[0];
   const invalid=[
