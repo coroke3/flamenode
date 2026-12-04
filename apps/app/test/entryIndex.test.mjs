@@ -1198,6 +1198,42 @@ test("MIG-0716 U01b: only direct complete final HTTP receipts can decide Entry f
   }
 });
 
+test("MIG-0716 U01b: invalid HTTP status/ok pairs cannot establish Entry auth or form receipts", async () => {
+  const cases = [
+    { status: 200, ok: false },
+    { status: 401, ok: true },
+    { status: 403, ok: true },
+    { status: 404, ok: true },
+    { status: 503, ok: true },
+    { status: 0, ok: false },
+    { status: 600, ok: false },
+    { status: 200.5, ok: false },
+    { status: 200 },
+  ];
+  for (const [method, query] of [
+    ["getSlottedEntry", "slot_1"],
+    ["getUnslottedEntry", "合成 %_"],
+  ]) {
+    for (const scenario of cases) {
+      let calls = 0, bodyReads = 0;
+      const result = await createPersonalApi(async (_target, init) => {
+        calls++;
+        assert.equal(init.redirect, "error");
+        return {
+          ...scenario,
+          redirected: false,
+          type: "basic",
+          headers: { get: name => name === "content-type" ? "application/json" : null },
+          json: async () => { bodyReads++; return { error: "not_found" }; },
+        };
+      })[method](query);
+      assert.deepEqual(result, { status: "unavailable" }, JSON.stringify(scenario));
+      assert.equal(calls, 1);
+      assert.equal(bodyReads, 0, "incoherent HTTP metadata must be rejected before body parsing");
+    }
+  }
+});
+
 test("MIG-0716 U01b: banned or noncanonical session flags cannot supply an Entry form", async () => {
   for (const [method, fixture, query, slotted] of [
     ["getSlottedEntry",slottedRead,"slot_1",true],
