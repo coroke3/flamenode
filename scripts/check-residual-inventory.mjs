@@ -275,7 +275,8 @@ function basicString(value) {
   let out="";
   for(let i=0;i<raw.length;i++) {
     const ch=raw[i];
-    if(ch==='"' || /[\u0000-\u001f\u007f]/.test(ch))
+    // TOML 1.0 permits a literal horizontal tab in a single-line string.
+    if(ch==='"' || /[\u0000-\u0008\u000a-\u001f\u007f]/.test(ch))
       throw Error("invalid TOML quoted string");
     if(ch!=="\\") {out+=ch;continue;}
     const esc=raw[++i];
@@ -299,7 +300,7 @@ function scalar(value) {
   if(value.startsWith('"') && value.endsWith('"')) return basicString(value);
   if(value.startsWith("'") && value.endsWith("'")) {
     const inner=value.slice(1,-1);
-    if(/['\u0000-\u001f\u007f]/.test(inner)) throw Error("invalid TOML literal string");
+    if(/['\u0000-\u0008\u000a-\u001f\u007f]/.test(inner)) throw Error("invalid TOML literal string");
     return inner;
   }
   // TOML decimal integers cannot have leading zeros (01 / -01).
@@ -320,9 +321,27 @@ function decode(value) {
   if(!value.endsWith("]")) throw Error("unsupported multiline TOML array");
   const inner=value.slice(1,-1).trim();
   if(!inner) return [];
-  const tokens=inner.match(/"(?:[^"\\]|\\.)*"|'[^']*'/g)||[];
-  if(tokens.join(",").replace(/\s/g,"")!==inner.replace(/\s/g,"")) throw Error("unsupported TOML array");
-  return tokens.map(scalar);
+  // Only single-line arrays of strings are supported. Walk delimiters
+  // explicitly instead of comparing whitespace-stripped token strings.
+  // TOML allows one trailing comma after the final element, not holes.
+  const token=/"(?:[^"\\]|\\.)*"|'[^']*'/y;
+  const values=[];
+  let offset=0;
+  const skipSpace=()=>{
+    while(inner[offset]===" "||inner[offset]==="\t") offset++;
+  };
+  while(offset<inner.length) {
+    token.lastIndex=offset;
+    const match=token.exec(inner);
+    if(!match) throw Error("unsupported TOML array");
+    values.push(scalar(match[0]));
+    offset=token.lastIndex;
+    skipSpace();
+    if(offset===inner.length) return values;
+    if(inner[offset++]!==",") throw Error("unsupported TOML array");
+    skipSpace();
+  }
+  return values;
 }
 function required(fields,key,where) {
   if(typeof fields[key]!=="string" || !fields[key]) throw Error(where+": missing "+key);

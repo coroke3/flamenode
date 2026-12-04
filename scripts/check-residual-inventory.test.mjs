@@ -1944,3 +1944,77 @@ test("T95: existing doorbell concurrency and batch timeout require an operationa
   assert.equal(r.declaredCount,51);
   assert.equal(r.unknown.length,31);
 });
+
+test("T96: supported single-line TOML strings and arrays admit tabs and trailing commas without hiding drift",()=>{
+  const allSources={"wrangler.toml":web,[sitePath]:site,[apiPath]:api,[appPath]:app,[opsPath]:ops,
+    [fastPath]:fast,[contentPath]:content,[syncPath]:sync};
+  const secret="never-print-array-fixture";
+  const withVar=(source,value)=>{
+    const assignment="INVENTORY_TEST_VALUE = "+value+"\n";
+    return source.includes("\n[vars]\n")
+      ? source.replace("\n[vars]\n","\n[vars]\n"+assignment)
+      : source+"\n[vars]\n"+assignment;
+  };
+  for(const [path,source] of Object.entries(allSources)) {
+    const baseline=extractConfigRows(source,path);
+    const baselineReport=checkResidualInventory({sources:allSources});
+    for(const value of [
+      '"left\tright"', "'left\tright'", '"left\\tright"',
+      '["left\tright",\t\'right\tleft\', ]', '["comma, inside",]',
+      '["# inside", "space inside",\t]', '[]', '["", \'\',]',
+      '["backslash\\\\", "escaped \\" quote",]'
+    ]) {
+      const changed=withVar(source,value);
+      assert.notEqual(changed,source,path);
+      assert.deepEqual(extractConfigRows(changed,path),baseline,path);
+      assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:changed}}),
+        baselineReport,path);
+    }
+    const flags=/^compatibility_flags = \[([^\r\n]*)\]$/m;
+    assert.ok(flags.test(source),path);
+    const trailing=source.replace(flags,"compatibility_flags = [$1,\t]");
+    assert.notEqual(trailing,source,path);
+    assert.deepEqual(extractConfigRows(trailing,path),baseline,path);
+    assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:trailing}}),baselineReport);
+    if(/^crons = \[/m.test(source)) {
+      const cron=source.replace(/^crons = \[([^\r\n]*)\]$/m,"crons = [$1, ]");
+      assert.notEqual(cron,source);
+      assert.deepEqual(extractConfigRows(cron,path),baseline,path);
+      assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:cron}}),baselineReport);
+    }
+    for(const value of [
+      '[,"'+secret+'"]','["'+secret+'",,]','["'+secret+'" "other"]',
+      '["'+secret+'",0]','["'+secret+'",false]','[,]',
+      '["'+secret+'",] extra','["'+secret+'", "bad\\x09",]',
+      '["'+secret+'", "unclosed]', '[["'+secret+'"]]'
+    ]) {
+      assert.throws(()=>extractConfigRows(withVar(source,value),path),
+        error=>!error.message.includes(secret),path);
+    }
+    for(const cp of [...Array.from({length:9},(_,i)=>i),
+      ...Array.from({length:22},(_,i)=>i+10),127]) {
+      // CR/LF are line syntax, not permitted literal single-line content.
+      for(const quote of ['"',"'"]) {
+        const value=quote+secret+String.fromCharCode(cp)+"x"+quote;
+        assert.throws(()=>extractConfigRows(withVar(source,value),path),
+          error=>!error.message.includes(secret),path+" control "+cp);
+      }
+    }
+    // Allow the tab as string content, not as a change to a pinned flag.
+    if(source.includes('QUEUE_DISPATCH_ENABLED = "0"')) {
+      for(const value of ['"0\t"',"'0\t'"]) {
+        const changed=source.replace('QUEUE_DISPATCH_ENABLED = "0"',
+          "QUEUE_DISPATCH_ENABLED = "+value);
+        assert.throws(()=>extractConfigRows(changed,path),
+          /unexpected Queue rollout flag QUEUE_DISPATCH_ENABLED/);
+      }
+    }
+  }
+  const r=checkResidualInventory({sources:allSources});
+  assert.equal(r.declaredCount,51);
+  assert.equal(r.documentedCount,51);
+  assert.equal(r.unknown.length,31);
+  assert.equal(r.legacyServiceDependencies.length,1);
+  assert.equal(r.legacyQueueDependencies.length,4);
+  assert.equal(hasBlockingInventoryDrift(r),false);
+});
