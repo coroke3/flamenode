@@ -5234,7 +5234,8 @@ export function operationModeKvBaseline(samples, expected, resolutionMs) {
         || r.d1 !== 0 || (r.d1RowsReturned !== null && r.d1RowsReturned !== 0)
         || !Array.isArray(r.d1PerQueryRows) || r.d1PerQueryRows.length !== 0).length };
   }
-  const valid = Object.values(kinds).every(r => r.count === expected && r.n === expected && r.unexpected === 0);
+  const valid = samples.length === expected * 3
+    && Object.values(kinds).every(r => r.count === expected && r.n === expected && r.unexpected === 0);
   const max = valid && expected > 0 ? Math.max(...Object.values(kinds).map(r => r.max)) : null;
   const upper = max !== null && Number.isFinite(resolutionMs) && resolutionMs >= 0 ? max + resolutionMs : null;
   return { kinds, max, upper, quiet: upper !== null && upper < QUIET_BASELINE_MAX_MS };
@@ -5256,6 +5257,8 @@ export function summarizeOperationModeKvDiagnostic(collected, pre, post, opts, r
   let verdict = collected.stopReason;
   if (!verdict && (!pre?.quiet || !post?.quiet)) verdict = "STOP_BASELINE";
   if (!verdict && platform !== "linux") verdict = "STOP_PLATFORM";
+  // Every observed row must belong to the declared diagnostic phases.
+  if (!verdict && Object.values(kinds).reduce((n, row) => n + row.count, 0) !== collected.samples.length) verdict = "STOP_SAMPLES";
   if (!verdict && (opts.samples < MIN_SAMPLES || opts.warmup < 10 || !warm.every(k => k.count === opts.samples && k.n === opts.samples && k.unexpected === 0))) verdict = "STOP_SAMPLES";
   if (!verdict && (opts.skipCold || opts.coldSamples < MIN_SAMPLES || kinds.cold.count !== opts.coldSamples || kinds.cold.n !== opts.coldSamples || kinds.cold.verifiedStarts !== opts.coldSamples || kinds.cold.unexpected !== 0)) verdict = "STOP_COLD";
   // Warmup count is an input, not evidence that the discarded requests ran.

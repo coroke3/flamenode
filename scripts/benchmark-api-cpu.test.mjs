@@ -1126,6 +1126,12 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(quiet.quiet, true);
   assert.equal(operationModeKvBaseline(base, 50, 3).quiet, false);
   assert.equal(operationModeKvBaseline(base.slice(1), 50, .1).quiet, false);
+  for (const extra of [{ ...base[0], kind: "unclassified" }, { ...base[0], kind: undefined }]) {
+    assert.equal(operationModeKvBaseline([...base, extra], 50, .1).quiet, false);
+  }
+  const sparseBaseline = base.slice();
+  sparseBaseline.length++;
+  assert.equal(operationModeKvBaseline(sparseBaseline, 50, .1).quiet, false);
   const samples = Array.from({ length: 200 }, (_, i) => ({ kind: ["miss","hit","expiry","cold"][i % 4],
     cpuMs: 2, bytes: 31, kvGets: i % 4 === 1 ? 0 : 1, unexpected: false, isFirstIsolateRequest: i % 4 === 3 }));
   const warmupReceipts = Array.from({ length: 30 }, (_, i) => ({
@@ -1151,6 +1157,12 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(result(collected, quiet, quiet, { ...opts, skipCold: true }).verdict, "STOP_COLD");
   assert.equal(result({ ...collected, samples: samples.slice(0, -1) }).verdict, "STOP_COLD");
   assert.equal(result({ ...collected, samples: samples.slice(1) }).verdict, "STOP_SAMPLES");
+  for (const extra of [{ ...samples[0], kind: "unclassified" }, { ...samples[0], kind: undefined }]) {
+    assert.equal(result({ ...collected, samples: [...samples, extra] }).verdict, "STOP_SAMPLES");
+  }
+  const sparseSamples = samples.slice();
+  sparseSamples.length++;
+  assert.equal(result({ ...collected, samples: sparseSamples }).verdict, "STOP_SAMPLES");
   assert.equal(result(collected, quiet, quiet, opts, .1, "win32").verdict, "STOP_PLATFORM");
   const changedWarmup = patch => warmupReceipts.map((row, i) => i === 0 ? { ...row, ...patch } : row);
   for (const receipts of [
