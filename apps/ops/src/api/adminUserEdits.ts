@@ -17,6 +17,9 @@ export type UserEditResult = AdminGuardedWriteResult<AdminOpsResult> |
  * must invalidate the mounted admin view even when its body says {ok:false}
  * or is not JSON. Other 4xx application errors retain their message.
  */
+// Bound receipt decoding, not the server mutation or time to final headers.
+// Expiry is unverified: preserve the existing reload/readback fence, never replay.
+const ADMIN_WRITE_RECEIPT_DEADLINE_MS = 5_000;
 export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   fetchFn: OpsFetch,
   method: "POST" | "PUT",
@@ -27,7 +30,12 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   let forbidden = false;
   let unverified = false;
   let responseStatus: number | null = null;
-  const result = await send<T>(async (url, init) => {
+  let receiptTimer: ReturnType<typeof setTimeout> | undefined;
+  let expireReceipt: (() => void) | undefined;
+  const deadline = new Promise<OpsWriteResult<T>>(resolve => {
+    expireReceipt = () => resolve({ status: "unavailable" });
+  });
+  const result = await Promise.race([send<T>(async (url, init) => {
     // These privileged requests must not follow 307/308 and replay a write
     // body at another destination. A followed denial/success is not proof
     // of this operation's result; never decode its body or retry the write.
@@ -62,8 +70,14 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
       unverified = true;
       throw new Error("incomplete_admin_write_receipt");
     }
+    // send() maps authoritative 401 without decoding. For all admitted JSON
+    // responses, stop waiting if their body never settles. Keep the original
+    // transport intact; the already-dispatched write may have committed.
+    if (status !== 401) receiptTimer = setTimeout(() => expireReceipt?.(), ADMIN_WRITE_RECEIPT_DEADLINE_MS);
     return response;
-  }, method, path, body);
+  }, method, path, body), deadline]).finally(() => {
+    if (receiptTimer !== undefined) clearTimeout(receiptTimer);
+  });
   if (forbidden) return { status: "forbidden" };
   if (unverified || result.status === "unavailable" ||
       (result.status === "ok" && responseStatus === 200 && !result.data.ok)) {

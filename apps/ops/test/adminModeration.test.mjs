@@ -964,3 +964,28 @@ test("MIG-0731 U03: staged moderation never accepts a non-JSON write receipt", a
     }
   }
 });
+
+test("MIG-0731 U03: stalled final SA-044 JSON receipt is unverified without replay",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  for(const status of [200,400,404,409,413])for(const late of ["resolve","reject"]){
+    let enter,release,fail,calls=0,reads=0;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const body=new Promise((resolve,reject)=>{release=resolve;fail=reject;});
+    const api=createAdminModerationApi(async(path,init)=>{
+      calls++;
+      assert.equal(path,"/api/admin/moderation/cases/case%2F1/status");
+      assert.equal(init.method,"POST");
+      return {status,ok:status===200,type:"basic",redirected:false,
+        headers:new Headers({"content-type":"application/json"}),json:()=>{reads++;enter();return body;}};
+    });
+    const pending=api.resolveCase("case/1",{status:"resolved",video_status:"",private_note:"note"});
+    await entered;
+    t.mock.timers.tick(5_000);
+    assert.deepEqual(await pending,{status:"unverified"});
+    if(late==="resolve")release({ok:status===200,message:"late"});
+    else fail(new Error("late PRIVATE_PROVIDER"));
+    await Promise.resolve();
+    assert.deepEqual(await pending,{status:"unverified"});
+    assert.equal(calls,1);assert.equal(reads,1);
+  }
+});

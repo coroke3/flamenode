@@ -2727,3 +2727,67 @@ test("MIG-0731: complete JSON media type is required before privileged read or w
     }
   }
 });
+
+test("MIG-0731 U02/U04: a stalled final JSON receipt is unverified across user and policy operations, never replayed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const policyPayload = permissionsPayload(new Set(["title"]), new Set(["chapters"]));
+  const actions = [
+    ["role", f => createAdminUserEditMutations(f).setRole("u1", "moderator"), "POST"],
+    ["ban", f => createAdminUserEditMutations(f).setBanned("u1", 1, "reason"), "POST"],
+    ["notification", f => createAdminUserEditMutations(f).setNotifications("u1", 0), "POST"],
+    ["event", f => createAdminUserEditMutations(f).setCanCreateEvents("u1", 1), "POST"],
+    ["icon", f => createAdminUserEditMutations(f).refreshXIcon("abc"), "POST"],
+    ["policy", f => createEditableFieldsMutations(f).save(policyPayload), "PUT"],
+  ];
+  for (const [name, invoke, method] of actions) for (const status of [200,400,404,409,413])
+    for (const late of ["resolve","reject"]) {
+      let enter, release, fail, calls=0, reads=0;
+      const entered = new Promise(resolve => { enter=resolve; });
+      const body = new Promise((resolve,reject) => { release=resolve; fail=reject; });
+      const pending=invoke(async(_path,init)=>{
+        calls++;
+        assert.equal(init.method,method);
+        assert.equal(init.redirect,"error");
+        return {status,ok:status===200,type:"basic",redirected:false,
+          headers:new Headers({"content-type":"application/json"}),json:()=>{reads++;enter();return body;}};
+      });
+      await entered;
+      t.mock.timers.tick(5_000);
+      assert.deepEqual(await pending,{status:"unverified"},name+" "+status+" "+late);
+      if(late==="resolve")release(status===200?{ok:true,message:"saved",settings:{
+        default_editable_fields:"title",upcoming_editable_fields:"chapters"}}:{ok:false,message:"rejected"});
+      else fail(new Error("late PRIVATE_PROVIDER"));
+      await Promise.resolve();
+      assert.deepEqual(await pending,{status:"unverified"});
+      assert.equal(calls,1);
+      assert.equal(reads,1);
+    }
+});
+
+test("MIG-0731 U02/U04: timely final receipt retains success, CAS conflict and authoritative denial", async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  for(const status of [200,400,404,409,413,401,403,503]){
+    let release,enter,calls=0,reads=0;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const body=new Promise(resolve=>{release=resolve;});
+    const pending=createAdminUserEditMutations(async()=>{
+      calls++;
+      return {status,ok:status===200,type:"basic",redirected:false,headers:new Headers({"content-type":"application/json"}),
+        json:()=>{reads++;enter();return body;}};
+    }).setRole("u1","moderator");
+    if([401,403,503].includes(status)){
+      assert.equal((await pending).status,status===401?"anonymous":status===403?"forbidden":"unverified");
+      assert.equal(reads,0);
+    }else{
+      await entered;
+      t.mock.timers.tick(4_999);
+      release(status===200?{ok:true}:{ok:false,message:"rejected"});
+      const expected=status===409?{status:"conflict",message:"rejected"}:
+        {status:"ok",data:status===200?{ok:true}:{ok:false,message:"rejected"}};
+      assert.deepEqual(await pending,expected);
+      t.mock.timers.tick(1);
+      assert.equal(reads,1);
+    }
+    assert.equal(calls,1);
+  }
+});
