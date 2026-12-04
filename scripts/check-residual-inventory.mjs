@@ -593,10 +593,10 @@ export function readInventoryRows(markdown) {
   // the first of several would let an early or duplicated marker hide a
   // pipe-less damaged row between it and the real terminator (fail-open).
   const countIndexes=sourceLines.flatMap((line,index)=>
-    index>headerIndex && line.trim().startsWith("**Counts (tracked source only):**")?[index]:[]);
+    line.trim().startsWith("**Counts (tracked source only):**")?[index]:[]);
   if(countIndexes.length>1) throw Error("inventory table count marker must be unique");
   const countIndex=countIndexes.length?countIndexes[0]:-1;
-  if(headerIndex<0 || countIndex<0) throw Error("inventory table boundaries missing");
+  if(headerIndex<0 || countIndex<=headerIndex) throw Error("inventory table boundaries missing");
   const tableLines=sourceLines.slice(headerIndex,countIndex).filter(line=>line.trim());
   for(const [index,line] of tableLines.entries()) {
     const cellLine=line.trim();
@@ -612,7 +612,7 @@ export function readInventoryRows(markdown) {
     throw Error("inventory table header mismatch");
   if(!/^\|(?:\s*:?-{3,}:?\s*\|){6}\s*$/.test(lines[1]??"")) throw Error("bad table separator");
   const seen=new Set();
-  return lines.slice(2).map((line,i)=>{
+  const rows=lines.slice(2).map((line,i)=>{
     const cols=line.split("|").slice(1,-1).map(clean);
     if(cols.length!==6||cols.some(v=>!v)) throw Error("invalid inventory row "+(i+1));
     if(!CONFIGS.includes(cols[0])) throw Error("untracked inventory config: "+cols[0]);
@@ -622,6 +622,11 @@ export function readInventoryRows(markdown) {
     seen.add(key);
     return r;
   });
+  // Keep the duplicate-row diagnostic above, but never accept a moved
+  // declaration as a table row after the count marker has ended the table.
+  if(sourceLines.slice(countIndex+1).some(line=>line.trim().startsWith("|")))
+    throw Error("inventory row after count marker");
+  return rows;
 }
 export function checkResidualInventory({root,markdown,sources}={}) {
   const base=resolve(root??dirname(dirname(fileURLToPath(import.meta.url))));

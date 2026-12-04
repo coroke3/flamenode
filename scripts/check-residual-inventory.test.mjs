@@ -737,6 +737,21 @@ test("T70: duplicate or early count markers cannot hide a damaged row",()=>{
   // broken row between an early marker and the real marker
   assert.throws(()=>readInventoryRows(docs.replace(row,row+"\n"+marker+" early\n"+broken)),
     /count marker must be unique/);
+  const header=docs.split("\n").find(line=>line.startsWith("| Config | Kind |"));
+  const countLine=docs.split("\n").find(line=>line.startsWith(marker));
+  assert.ok(header&&countLine);
+  // A marker before the header is not a second valid boundary.
+  assert.throws(()=>readInventoryRows(docs.replace(header,marker+" early\n"+header)),
+    /count marker must be unique/);
+  assert.throws(()=>readInventoryRows(docs.replace(countLine,"").replace(header,countLine+"\n"+header)),
+    /inventory table boundaries missing/);
+  // Moving a genuine row out of the table must not be accepted merely
+  // because the source/ledger signatures still match.
+  for(const tail of [row,row+" trailing non-table text"]) {
+    const moved=docs.replace(row+"\n","").replace(countLine,countLine+"\n"+tail);
+    assert.notEqual(moved,docs);
+    assert.throws(()=>readInventoryRows(moved),/inventory row after count marker/);
+  }
 });
 
 
