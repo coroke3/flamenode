@@ -959,6 +959,36 @@ function verifyBenchmarkCalibrationReceipt(rows) {
   try { validateCpuProfilerCalibration(rows); } catch { invalid(); }
 }
 
+// Share the actual named-warm reload decision with the offline verifier.
+function namedWarmReloadsWorker(kind) {
+  return kind !== "scheduled-warm";
+}
+
+// Full replay acquisition starts at b0. Each named warm reload and each
+// cold request increments the measured Worker generation once. The cold
+// loop is round-major in source inventory order. This is consistency,
+// not proof that a Worker or profiler actually ran.
+function verifyColdCampaignGenerationOrder(exported, coldSamples, plan, samples, warmup) {
+  const reloadModes = plan.reduce((total, scenario) =>
+    total + Object.keys(scenario.warmModes ?? {}).filter(namedWarmReloadsWorker).length, 0);
+  let previous = reloadModes * (samples + warmup);
+  if (!Number.isSafeInteger(previous) || previous < 0) {
+    throw new Error("benchmark acceptance receipt: cold generation origin differs from acquisition");
+  }
+  for (let round = 0; round < coldSamples; round++) {
+    for (const row of exported) {
+      const generation = row.agg.kinds.cold.coldStarts[round]?.generation;
+      const current = typeof generation === "string" && /^b[1-9]\d*$/.test(generation)
+        ? Number(generation.slice(1)) : NaN;
+      if (!Number.isSafeInteger(current) || current <= 0 ||
+        generation !== "b" + current || current !== previous + 1) {
+        throw new Error("benchmark acceptance receipt: cold generation order differs from acquisition");
+      }
+      previous = current;
+    }
+  }
+}
+
 /**
  * Offline consistency checker for an externally approved full default campaign.
  * It accepts parsed v1 JSON, not live sample objects. This is NOT attestation:
@@ -1104,6 +1134,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
   if (!host.eligible || reconstructed.some(row => row.agg.verdict !== (row.id === "BASELINE" ? "NOISE_FLOOR" : "PASS"))) {
     fail("recomputed campaign fails acceptance");
   }
+  verifyColdCampaignGenerationOrder(exported, meta.coldSamples, plan, meta.samplesPerKind, meta.warmupDiscarded);
   // Re-run the writer's metadata and receipt consistency checks on the
   // reconstructed observations, then compare all published aggregate fields
   // against the recomputed JSON form (including distributions and row counts).
@@ -4981,8 +5012,8 @@ export async function runScenario(target, sc, opts, state, samples = [], warmups
           const seed = rh013Seed();
           if (seed.length) await target.exec(seed);
         }
-        if (kind === "scheduled-warm") await target.clearCache();
-        else await target.reload(); // realtime micro-cache is isolate-local
+        if (namedWarmReloadsWorker(kind)) await target.reload(); // realtime micro-cache is isolate-local
+        else await target.clearCache();
         // Capture replay scripts before priming so the measured request follows immediately.
         const primeRecord = await target.record(spec);
         const measuredRecord = await target.record(spec);

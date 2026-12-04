@@ -7455,8 +7455,11 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   const plan = buildBenchmarkCampaignScenarios({ adminToken: "offline-fixture" });
   const sha = "a".repeat(40);
   const approved = { expectedCommit: sha, expectedScenarioIds: plan.map(s => s.id) };
-  let sequence = 0;
-  const results = plan.map(s => {
+  // Exactly one named warm mode reloads; the scheduled Cache API mode does not.
+  assert.deepEqual(plan.flatMap(s => Object.keys(s.warmModes ?? {})),
+    ["scheduled-warm", "realtime-warm"]);
+  const firstColdGeneration = 1 + 10 + MIN_SAMPLES;
+  const results = plan.map((s, scenarioIndex) => {
     const named = Object.keys(s.warmModes ?? {});
     const receipt = (kind, i = 0) => {
       const state = kind === "invalid" ? "none" : "user";
@@ -7470,7 +7473,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       standardWarmupReceipts: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: 10 }, (_, i) => receipt(kind, i))),
       samples: [...WARM_KINDS, ...named].flatMap(kind => Array.from({ length: MIN_SAMPLES }, (_, i) => receipt(kind, i)))
         .concat(Array.from({ length: MIN_SAMPLES }, (_, round) => {
-          const i = ++sequence;
+          const i = firstColdGeneration + round * plan.length + scenarioIndex;
           return { ...receipt("cold", round), coldGeneration: "b" + i, coldProcessId: 10, requestOrdinal: 1,
             isFirstIsolateRequest: true, coldRecorder: { threadId: i, requestOrdinal: 1 } };
         })) };
@@ -7590,6 +7593,31 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     assert.throws(() => verifyBenchmarkAcceptanceReport({ ...report, meta: { ...report.meta, ...patch } }, approved),
       /benchmark acceptance receipt/);
   }
+  // Even a wholly self-consistent sequence of distinct generations must
+  // match the actual acquisition origin and round-major traversal.
+  const coldRows = results.flatMap(row => row.samples.filter(s => s.kind === "cold"));
+  const originals = coldRows.map(s => s.coldGeneration);
+  const generationFaults = [
+    ...[-60, -1, 1, 156, 100000].map(offset => originals.map(id => "b" + (Number(id.slice(1)) + offset))),
+    originals.map((id, index) => index === 0 ? originals[MIN_SAMPLES]
+      : index === MIN_SAMPLES ? originals[0] : id),
+    originals.map((id, index) => "b" + (firstColdGeneration + index)),
+  ];
+  for (const generations of generationFaults) {
+    try {
+      coldRows.forEach((sample, i) => { sample.coldGeneration = generations[i]; });
+      applyBudgetVerdicts(results, opts);
+      const inconsistent = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+      assert.throws(() => verifyBenchmarkAcceptanceReport(inconsistent, approved),
+        /cold generation order differs from acquisition/);
+    } finally {
+      coldRows.forEach((sample, i) => { sample.coldGeneration = originals[i]; });
+      applyBudgetVerdicts(results, opts);
+    }
+  }
+  assert.deepEqual(verifyBenchmarkAcceptanceReport(
+    JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results))), approved),
+    { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
   const route = report.results[0];
   const changed = patch => ({ ...report, results: [{ ...route, ...patch }, ...report.results.slice(1)] });
   assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ id: "invented" }), approved), /inventory or verdict differs/);
