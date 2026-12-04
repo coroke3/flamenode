@@ -375,7 +375,11 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
             response.type === "opaqueredirect" || response.type === "error" ||
             !Number.isInteger(response.status) ||
             (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
-            response.ok !== (response.status === 200)) {
+            response.ok !== (response.status === 200) ||
+            // The producer returns a complete diff or domain error, never a
+            // partial HTTP representation. A range-marked denial is not a
+            // verified domain result either; direct 401 needs no body.
+            (response.status !== 401 && response.headers?.get("content-range") != null)) {
           throw new Error("unexpected audit dry-run receipt");
         }
         return response;
@@ -403,7 +407,10 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
         if (response.redirected || response.type === "opaque" ||
             response.type === "opaqueredirect" || response.type === "error" ||
             ![200,400,401,403,409,413].includes(response.status) ||
-            response.ok !== (response.status === 200)) {
+            response.ok !== (response.status === 200) ||
+            // A partial acknowledgement cannot prove success or rollback.
+            // Preserve the existing unavailable -> readback fence.
+            (response.status !== 401 && response.headers?.get("content-range") != null)) {
           throw new Error("unexpected audit restore receipt");
         }
         return response;

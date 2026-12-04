@@ -3342,3 +3342,60 @@ test("MIG-0733 U03: SA-009 direct final receipt must prove success or preflight 
     }
   }
 });
+
+test("MIG-0733 U02/U03: range-marked audit POSTs cannot certify preview, restore or settings results", async () => {
+  const diff = { current: { title: "current" }, target: { title: "old" }, conflicts: ["title"] };
+  const unknown = { ok: false, message: "復元状態を確定できませんでした。監査ログを再取得してください。", restore_run_id: "run-unknown" };
+  const operations = [
+    { path: "dry-run", invoke: api => api.dryRun("aud-1", "reason"), success: { ok: true, diff },
+      admitted: [200,400,403,409,413,500,503] },
+    { path: "restore", invoke: api => api.restore("aud-1", "reason", "RESTORE aud-1", false),
+      success: { ok: true, restore_run_id: "run-1", diff }, admitted: [200,400,403,409,413] },
+    { path: "settings", invoke: api => api.saveSettings(settingsFixture),
+      success: { ok: true }, admitted: [200,400,413] },
+  ];
+  for (const operation of operations) {
+    for (const status of [200,400,401,403,409,413,500,503]) {
+      for (const range of [null, "", "bytes 0-9/100", "bytes */100"]) {
+        for (const domainOk of [true, false]) {
+          const body = domainOk ? operation.success : { ok: false, message: "rejected" };
+          let calls = 0, reads = 0;
+          const api = createAdminAuditApi(async (path, init) => {
+            calls++;
+            assert.equal(path, "/api/admin/audit/" + operation.path);
+            assert.equal(init.method, "POST");
+            assert.equal(init.redirect, "error");
+            assert.equal(init.cache, "no-store");
+            assert.equal(init.credentials, "same-origin");
+            const headers = new Headers({ "content-type": "application/json" });
+            if (range !== null) headers.set("content-range", range);
+            return { status, ok: status === 200, redirected: false, type: "basic", headers,
+              json: async () => { reads++; return body; } };
+          });
+          const inspect = range === null && operation.admitted.includes(status);
+          const accepted = inspect && (operation.path === "settings" ? domainOk === (status === 200) :
+            !domainOk || status === 200);
+          const expected = status === 401 ? { status: "anonymous" } :
+            accepted ? { status: "ok", data: body } : { status: "unavailable" };
+          const actual = await operation.invoke(api);
+          assert.deepEqual(actual, expected);
+          assert.equal(calls, 1);
+          assert.equal(reads, inspect ? 1 : 0);
+          if (operation.path === "restore") {
+            assert.equal(auditRestoreNeedsReadback(actual),
+              actual.status === "unavailable" || actual.status === "ok" && domainOk);
+          }
+        }
+      }
+    }
+  }
+  for (const range of [null, ""]) {
+    const actual = await createAdminAuditApi(async () => ({
+      status: 200, ok: true, type: "basic",
+      headers: new Headers(range === null ? {} : { "Content-Range": range }),
+      json: async () => unknown,
+    })).restore("aud-1", "reason", "RESTORE aud-1", false);
+    assert.deepEqual(actual, range === null ? { status: "ok", data: unknown } : { status: "unavailable" });
+    assert.equal(auditRestoreNeedsReadback(actual), true);
+  }
+});
