@@ -2653,6 +2653,9 @@ test("MIG-0610: persisted optional aggregate fields cannot contradict measured e
     ["maxBytes", "2"], ["maxBytes", Number.MAX_SAFE_INTEGER + 1],
     ["meetsMinSamples", false], ["meetsMinSamples", null],
     ["meetsMinSamples", "true"], ["meetsMinSamples", 1],
+    ["minD1Statements", null], ["minD1Statements", -1], ["minD1Statements", 0.5],
+    ["minD1Statements", "1"], ["minD1Statements", 2],
+    ["minD1Statements", Number.MAX_SAFE_INTEGER + 1],
   ];
   for (const [only, id] of [
     [["cache-cleanup"], "cache-cleanup"], [["page-render-recovery"], "page-render-recovery"],
@@ -2675,8 +2678,12 @@ test("MIG-0610: persisted optional aggregate fields cannot contradict measured e
     for (const kind of ["normal", "limit", "invalid", "cold"]) {
       for (const p99 of [0.9, 0.95, 1]) {
         const report = campaignFixture(only);
-        Object.assign(find(report).summary.kinds[kind], { p99, maxBytes: 2, meetsMinSamples: true });
+        Object.assign(find(report).summary.kinds[kind], { p99, maxBytes: 2, meetsMinSamples: true, minD1Statements: 1 });
         check(report, valid, "PASS");
+        if (id !== "page-render-recovery") {
+          find(report).summary.kinds[kind].minD1Statements = 0;
+          check(report, valid, "PASS");
+        }
       }
       for (const [field, value] of cases) {
         const report = campaignFixture(only);

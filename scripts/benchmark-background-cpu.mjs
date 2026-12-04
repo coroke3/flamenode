@@ -3043,6 +3043,8 @@ function backgroundReportRowVerdict(row, report) {
     if (![receipt.p50, receipt.p95, receipt.max].every(v => Number.isFinite(v) && v >= 0) ||
         receipt.p50 > receipt.p95 || receipt.p95 > receipt.max ||
         !Number.isSafeInteger(receipt.maxD1Statements) || receipt.maxD1Statements < 0 ||
+        (receipt.minD1Statements !== undefined && (!Number.isSafeInteger(receipt.minD1Statements) ||
+          receipt.minD1Statements < 0 || receipt.minD1Statements > receipt.maxD1Statements)) ||
         (receipt.meetsMinSamples !== undefined && receipt.meetsMinSamples !== true) ||
         (receipt.p99 !== undefined && (!Number.isFinite(receipt.p99) ||
           receipt.p99 < receipt.p95 || receipt.p99 > receipt.max)) ||
