@@ -388,3 +388,67 @@ test("MIG-0722 U03c: the same five-second deadline spans headers and success bod
     assert.equal(calls,1,"no POST replay");
   }
 });
+
+
+test("MIG-0722 U03c: direct 409 before the total deadline remains conflict when optional guidance stalls", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const messages = [
+    "対象に空き枠以外または存在しない枠があります。",
+    "予約中の枠だけ解放できます。",
+    "提出済みの枠だけ強制解放できます。",
+    "提出済みの枠だけを操作できます。",
+    "対象に空き枠以外または存在しない枠があります。",
+    "対象に予約中以外または存在しない枠があります。",
+    "存在しない枠が含まれています。",
+  ];
+  for (const [index, [operation,,,,count]] of fixtures.entries()) {
+    for (const mode of ["stalled", "timely", "late-headers"]) {
+      let releaseHeaders, releaseBody, enterBody, signal, calls = 0, bodyReads = 0;
+      const bodyEntered = new Promise(resolve => { enterBody = resolve; });
+      const headers = new Promise(resolve => { releaseHeaders = resolve; });
+      const body = new Promise(resolve => { releaseBody = resolve; });
+      const api = createManageSlotListWriteApi(async (_path, init) => {
+        calls++;
+        signal = init.signal;
+        return headers;
+      }, "ev1", true);
+      const other = createManageSlotListWriteApi(async () => {
+        calls++;
+        return response(success(count));
+      }, "ev1", true);
+      const running = api.execute(operation);
+      const receipt = {status:409, ok:false, type:"basic", redirected:false,
+        headers:new Headers({"content-type":"application/json"}),
+        json:()=>{bodyReads++; enterBody(); return body;}};
+      t.mock.timers.tick(mode === "timely" ? 4_900 : 4_999);
+      if (mode === "late-headers") {
+        t.mock.timers.tick(1);
+        assert.deepEqual(await running,{status:"unverified"});
+        releaseHeaders(receipt);
+        await Promise.resolve();
+        assert.equal(bodyReads,0);
+        assert.equal(signal.aborted,true);
+      } else {
+        releaseHeaders(receipt);
+        await bodyEntered;
+        assert.deepEqual(await other.execute(operation),{status:"busy"});
+        if (mode === "timely") {
+          releaseBody({ok:false,message:messages[index]});
+          assert.deepEqual(await running,{status:"conflict",message:messages[index]});
+          assert.equal(signal.aborted,false);
+        } else {
+          t.mock.timers.tick(1);
+          assert.deepEqual(await running,{status:"conflict"});
+          assert.equal(signal.aborted,true);
+          releaseBody({ok:false,message:messages[index]});
+        }
+        assert.equal(bodyReads,1);
+      }
+      assert.equal(calls,1,"no automatic write replay");
+      // Explicit later operation represents an authorized host readback.
+      assert.deepEqual(await other.execute(operation),{status:"ok",data:success(count)});
+      assert.equal(calls,2);
+      t.mock.timers.tick(250);
+    }
+  }
+});

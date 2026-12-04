@@ -53,7 +53,6 @@ const CONFLICT_BODY_DEADLINE_MS = 250;
 // A complete success body is mandatory, but a stalled body after final
 // HTTP 200 must not keep this event locked forever. Unlike a definite
 // failure, expiry is unverified: the host must read back, never replay.
-// This bounds only receipt decoding after headers, not the mutation itself.
 // One conservative client deadline covers the dispatched row mutation and its
 // final receipt. Expiry is an unknown outcome, never proof of rollback or a
 // reason to replay; the authorized host must reconcile by readback.
@@ -149,6 +148,7 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
       if (activeEvents.has(eventId)) return { status: "busy" };
       activeEvents.add(eventId);
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let directConflict = false;
       try {
         const controller = new AbortController();
         // Start before fetch: response headers and the complete JSON receipt
@@ -183,6 +183,9 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
             case 404: return { status: "notFound" };
             case 400: case 413: return { status: "invalid" };
             case 409: {
+              // The validated direct status is authoritative even if its optional
+              // JSON message cannot finish before the total dispatch deadline.
+              directConflict = true;
               const message = hasCompleteJsonReceipt(response)
                 ? await readConflictMessage(response, plan.conflicts, () => controller.abort()) : undefined;
               return { status: "conflict", ...(message === undefined ? {} : { message }) };
@@ -215,8 +218,10 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
         })();
         return await Promise.race([request, deadline]);
       } catch {
-        // Timeout/transport failure may follow a committed mutation. No auto-retry.
-        return { status: "unverified" };
+        // A validated direct 409 is already definite; only its optional
+        // guidance was lost. Otherwise timeout/transport failure may follow
+        // a committed mutation. No auto-retry in either case.
+        return { status: directConflict ? "conflict" : "unverified" };
       } finally {
         if (timer !== undefined) clearTimeout(timer);
         activeEvents.delete(eventId);
