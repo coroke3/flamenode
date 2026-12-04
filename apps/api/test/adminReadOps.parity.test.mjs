@@ -6738,6 +6738,59 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0626 U05: staged custom receipt snapshots array lengths and own row data", async () => {
+    const { decodeStagedCustomPermissionReceipt, IntegrityCheckUnavailableError } =
+      await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const fields = ["kind", "seq", "total_count", "total_raw_bytes", "complete",
+      "id_hex", "event_id_hex", "x_user_id_hex", "custom_permission_keys_json_hex"];
+    const hex = value => Buffer.from(value, "utf8").toString("hex");
+    const fixture = (count, positional) => {
+      const expected = Array.from({ length: count }, (_, i) => ({
+        id: "staff-" + i, event_id: "ev-日本", x_user_id: "x-" + i,
+        permission_preset: "custom", custom_permission_keys_json: i % 2 ? null : '["event.basic","😀"]',
+      }));
+      const total = expected.reduce((n, row) => n + Buffer.byteLength(row.id + row.event_id +
+        row.x_user_id + (row.custom_permission_keys_json ?? "")), 0);
+      const values = [[0, 0, count, total, 1, null, null, null, null],
+        ...expected.map((row, i) => [1, i + 1, null, null, null,
+          hex(row.id), hex(row.event_id), hex(row.x_user_id),
+          row.custom_permission_keys_json === null ? null : hex(row.custom_permission_keys_json)])];
+      return { expected, rows: values.map(value => positional ? value :
+        Object.assign(Object.create(null), Object.fromEntries(fields.map((key, i) => [key, value[i]])))) };
+    };
+    for (const count of [0, 1, 2, 49, 50, 99, 100]) {
+      for (const positional of [false, true]) {
+        const { expected, rows } = fixture(count, positional);
+        assert.deepEqual(decodeStagedCustomPermissionReceipt(rows), expected);
+        let ordinaryLengthReads = 0, lengthReceipts = 0;
+        const observed = arr => new Proxy(arr, {
+          get(target, key, receiver) {
+            if (key === "length") ordinaryLengthReads++;
+            return Reflect.get(target, key, receiver);
+          },
+          getOwnPropertyDescriptor(target, key) {
+            if (key === "length") lengthReceipts++;
+            return Reflect.getOwnPropertyDescriptor(target, key);
+          },
+        });
+        const receipt = observed(rows.map(row => positional ? observed(row) : row));
+        assert.deepEqual(decodeStagedCustomPermissionReceipt(receipt), expected);
+        assert.equal(ordinaryLengthReads, 0);
+        assert.equal(lengthReceipts, 1 + (positional ? rows.length : 0));
+        // Malformed positional envelopes cannot be interpreted as a complete receipt.
+        if (positional) {
+          for (const index of new Set([0, rows.length - 1])) {
+            for (const delta of [-1, 1]) {
+              const bad = rows.map(row => [...row]);
+              bad[index].length += delta;
+              assert.throws(() => decodeStagedCustomPermissionReceipt(bad), IntegrityCheckUnavailableError);
+            }
+          }
+        }
+      }
+    }
+  });
+
   test("MIG-0626 U05: integrity diagnosis bounds the full UTF-8 response and preserves in-budget issues", async () => {
     const { runIntegrityCheckById } = await import("@flamenode/server-core/admin/integrityChecks");
     const checkId = "audit_videos_orphan";

@@ -84,32 +84,38 @@ export function decodeStagedCustomPermissionReceipt(rawRows: unknown): StagedCus
   try {
     const fields = ["kind", "seq", "total_count", "total_raw_bytes", "complete", "id_hex", "event_id_hex", "x_user_id_hex", "custom_permission_keys_json_hex"];
     const read = (row: unknown): unknown[] => {
-      if (!row || typeof row !== "object" || (Array.isArray(row) && row.length !== fields.length)) return fail();
+      if (!row || typeof row !== "object") return fail();
+      const positional = Array.isArray(row);
+      if (positional && Object.getOwnPropertyDescriptor(row, "length")?.value !== fields.length) return fail();
       return fields.map((name, index) => {
-        const value = Object.getOwnPropertyDescriptor(row, Array.isArray(row) ? String(index) : name);
-        if (!value || !("value" in value)) return fail();
+        const value = Object.getOwnPropertyDescriptor(row, positional ? String(index) : name);
+        if (!value || !Object.hasOwn(value, "value")) return fail();
         return value.value;
       });
     };
-    if (!Array.isArray(rawRows) || rawRows.length < 1 || rawRows.length > CUSTOM_JSON_MAX_ROWS + 1) return fail();
+    if (!Array.isArray(rawRows)) return fail();
+    // Use one own-data length receipt throughout validation and iteration.
+    const length = Object.getOwnPropertyDescriptor(rawRows, "length")?.value;
+    if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+        length < 1 || length > CUSTOM_JSON_MAX_ROWS + 1) return fail();
     // Do not invoke an accessor installed on the result array itself. Row-field
     // descriptors are checked by read(); the array's row slots need the same
     // own-data-property guarantee before retrieving their values.
     const rowAt = (index: number): unknown => {
       const descriptor = Object.getOwnPropertyDescriptor(rawRows, String(index));
-      if (!descriptor || !("value" in descriptor)) return fail();
+      if (!descriptor || !Object.hasOwn(descriptor, "value")) return fail();
       return descriptor.value;
     };
     const [kind, seq, count, rawBytes, complete, ...headerPayload] = read(rowAt(0));
     if (kind !== 0 || seq !== 0 || complete !== 1 ||
         typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > CUSTOM_JSON_MAX_ROWS ||
         typeof rawBytes !== "number" || !Number.isSafeInteger(rawBytes) || rawBytes < 0 ||
-        rawRows.length !== count + 1 || headerPayload.some(value => value !== null) ||
+        length !== count + 1 || headerPayload.some(value => value !== null) ||
         CUSTOM_JSON_HEADER_ENVELOPE_BYTES + CUSTOM_JSON_ROW_ENVELOPE_BYTES * count + 2 * rawBytes > CUSTOM_JSON_MAX_TRANSFER_BYTES) return fail();
     const result: StagedCustomPermissionRow[] = [];
     const seen = new Set<string>();
     let observed = 0;
-    for (let index = 1; index < rawRows.length; index += 1) {
+    for (let index = 1; index < length; index += 1) {
       const [rowKind, rowSeq, rowCount, rowBytes, rowComplete, id, eventId, xId, json] = read(rowAt(index));
       if (rowKind !== 1 || rowSeq !== index || rowCount !== null || rowBytes !== null || rowComplete !== null ||
           typeof id !== "string" || typeof eventId !== "string" || typeof xId !== "string" ||
