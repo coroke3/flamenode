@@ -5227,7 +5227,7 @@ const OPERATION_MODE_KV_BASELINE_BODY_SHA256 = createHash("sha256").update("ok",
 export function operationModeKvBaseline(samples, expected, resolutionMs) {
   const kinds = {};
   for (const kind of ["normal", "limit", "invalid"]) {
-    const rows = samples.filter(r => r.kind === kind);
+    const rows = samples.filter(r => r?.kind === kind);
     kinds[kind] = { ...summarize(rows.map(r => r.cpuMs)), count: rows.length,
       unexpected: rows.filter(r => r.unexpected !== false || r.status !== 200
         || r.bytes !== 2 || r.bodyHash !== OPERATION_MODE_KV_BASELINE_BODY_SHA256
@@ -5241,12 +5241,26 @@ export function operationModeKvBaseline(samples, expected, resolutionMs) {
   return { kinds, max, upper, quiet: upper !== null && upper < QUIET_BASELINE_MAX_MS };
 }
 
+// The collector's unexpected flag is necessary, but not sufficient: a
+// contradictory or incomplete scalar receipt must not qualify after JSON
+// round-trip. This is only a local diagnostic, not an offline acceptance proof.
+function validOperationModeKvPhaseReceipt(row, kind) {
+  return row?.kind === kind && row.unexpected === false
+    && row.status === 200 && row.provenanceValid === true
+    && Number.isFinite(row.cpuMs) && row.cpuMs >= 0
+    && Number.isSafeInteger(row.bytes) && row.bytes > 0 && row.bytes <= 64 * 1024
+    && row.kvGets === (kind === "hit" ? 0 : 1)
+    && row.kvPuts === 0 && row.kvDeletes === 0 && row.kvOther === 0
+    && row.kvGetFailures === 0 && row.d1 === 0
+    && row.isFirstIsolateRequest === (kind === "cold");
+}
+
 export function summarizeOperationModeKvDiagnostic(collected, pre, post, opts, resolutionMs, platform) {
   const phases = ["miss", "hit", "expiry", "cold"];
   const kinds = Object.fromEntries(phases.map(kind => {
-    const rows = collected.samples.filter(s => s.kind === kind);
+    const rows = collected.samples.filter(s => s?.kind === kind);
     return [kind, { ...summarize(rows.map(s => s.cpuMs)), count: rows.length,
-      unexpected: rows.filter(s => s.unexpected !== false).length,
+      unexpected: rows.filter(s => !validOperationModeKvPhaseReceipt(s, kind)).length,
       verifiedStarts: rows.filter(s => s.isFirstIsolateRequest === true).length,
       maxResponseBytes: rows.length ? Math.max(...rows.map(s => s.bytes ?? 0)) : null,
       maxKvGets: rows.length ? Math.max(...rows.map(s => s.kvGets ?? 0)) : null }];
@@ -5266,9 +5280,8 @@ export function summarizeOperationModeKvDiagnostic(collected, pre, post, opts, r
   const warmupReceipts = collected.warmupReceipts;
   if (!verdict && (!Array.isArray(collected.warmupFailures) || collected.warmupFailures.length !== 0
     || !Array.isArray(warmupReceipts) || warmupReceipts.length !== opts.warmup * 3
-    || !Array.from(warmupReceipts).every((row, index) => row?.kind === phases[index % 3]
-      && row.unexpected === false && row.status === 200 && row.provenanceValid === true
-      && Number.isFinite(row.cpuMs) && row.cpuMs >= 0))) verdict = "STOP_RECEIPT";
+    || !Array.from(warmupReceipts).every((row, index) =>
+      validOperationModeKvPhaseReceipt(row, phases[index % 3])))) verdict = "STOP_RECEIPT";
   if (!verdict) verdict = upper !== null && upper < 7 ? "LOCAL_DIAGNOSTIC_WITHIN_S2" : "LOCAL_DIAGNOSTIC_NOT_WITHIN_S2";
   return { kinds, warmMax, upper, verdict, migrationAcceptance: false, productionAcceptance: false };
 }
@@ -5281,8 +5294,9 @@ export async function runOperationModeKvDiagnostic(target, baseline, fixture, op
   const withWarmup = (rows, warmups, resolution) => {
     const measured = operationModeKvBaseline(rows, opts.samples, resolution);
     const warmup = operationModeKvBaseline(warmups, opts.warmup, resolution);
-    const valid = Object.values(warmup.kinds).every(k => k.count === opts.warmup
-      && k.n === opts.warmup && k.unexpected === 0);
+    const valid = warmups.length === opts.warmup * 3
+      && Object.values(warmup.kinds).every(k => k.count === opts.warmup
+        && k.n === opts.warmup && k.unexpected === 0);
     // Validate warmup receipts without folding discarded CPU into measured noise.
     return { ...measured, warmup: { ...warmup, valid }, quiet: measured.quiet && valid };
   };

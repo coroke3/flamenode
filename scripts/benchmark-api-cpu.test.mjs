@@ -1133,10 +1133,13 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   sparseBaseline.length++;
   assert.equal(operationModeKvBaseline(sparseBaseline, 50, .1).quiet, false);
   const samples = Array.from({ length: 200 }, (_, i) => ({ kind: ["miss","hit","expiry","cold"][i % 4],
-    cpuMs: 2, bytes: 31, kvGets: i % 4 === 1 ? 0 : 1, unexpected: false, isFirstIsolateRequest: i % 4 === 3 }));
+    cpuMs: 2, status: 200, provenanceValid: true, bytes: 31, kvGets: i % 4 === 1 ? 0 : 1,
+    kvPuts: 0, kvDeletes: 0, kvOther: 0, kvGetFailures: 0, d1: 0,
+    unexpected: false, isFirstIsolateRequest: i % 4 === 3 }));
   const warmupReceipts = Array.from({ length: 30 }, (_, i) => ({
-    kind: ["miss", "hit", "expiry"][i % 3], cpuMs: 1, status: 200,
-    unexpected: false, provenanceValid: true,
+    kind: ["miss", "hit", "expiry"][i % 3], cpuMs: 1, status: 200, bytes: 31,
+    kvGets: i % 3 === 1 ? 0 : 1, kvPuts: 0, kvDeletes: 0, kvOther: 0, kvGetFailures: 0, d1: 0,
+    unexpected: false, provenanceValid: true, isFirstIsolateRequest: false,
   }));
   const collected = { samples, warmupReceipts, warmupFailures: [], stopReason: null };
   const opts = { samples: 50, warmup: 10, coldSamples: 50, skipCold: false };
@@ -1178,6 +1181,41 @@ test("MIG-0639 native KV diagnostic requires both quiet baselines, complete phas
   assert.equal(result({ ...collected, warmupFailures: undefined }).verdict, "STOP_RECEIPT");
   assert.equal(result({ ...collected, warmupFailures: [warmupReceipts[0]] }).verdict, "STOP_RECEIPT");
   assert.equal(result({ ...collected, warmupReceipts: [], stopReason: "STOP_EXCEPTION" }).verdict, "STOP_EXCEPTION");
+  // The summary must independently reject contradictory scalar receipts,
+  // even when a serialized unexpected flag still says false.
+  for (const kind of ["miss", "hit", "expiry", "cold"]) {
+    const i = samples.findIndex(row => row.kind === kind);
+    for (const patch of [
+      {status: 503}, {status: undefined}, {status: "200"},
+      {provenanceValid: false}, {provenanceValid: undefined},
+      {bytes: 0}, {bytes: -1}, {bytes: 65537}, {bytes: 1.5}, {bytes: "31"}, {bytes: undefined},
+      {kvGets: kind === "hit" ? 1 : 0}, {kvGets: undefined}, {kvGets: "1"},
+      {kvPuts: 1}, {kvDeletes: 1}, {kvOther: 1}, {kvGetFailures: 1}, {d1: 1},
+      {kvPuts: undefined}, {kvDeletes: undefined}, {kvOther: undefined}, {kvGetFailures: undefined}, {d1: undefined},
+      {isFirstIsolateRequest: kind !== "cold"}, {isFirstIsolateRequest: undefined},
+    ]) {
+      const mutated = samples.map((row, j) => i === j ? {...row, ...patch} : row);
+      const damaged = {...collected, samples: mutated};
+      const stop = kind === "cold" ? "STOP_COLD" : "STOP_SAMPLES";
+      for (const input of [damaged, JSON.parse(JSON.stringify(damaged))]) {
+        const summary = result(input);
+        assert.equal(summary.verdict, stop);
+        assert.equal(summary.kinds[kind].unexpected, 1);
+        assert.equal(summary.migrationAcceptance, false);
+        assert.equal(summary.productionAcceptance, false);
+      }
+      if (kind !== "cold") {
+        const warm = warmupReceipts.map((row, j) => j === ["miss","hit","expiry"].indexOf(kind)
+          ? {...row, ...patch} : row);
+        // A first-request flag is always false for warmup rows too.
+        assert.equal(result({...collected, warmupReceipts: warm}).verdict, "STOP_RECEIPT");
+      }
+    }
+  }
+  assert.equal(result({...collected, samples: [...samples, null]}).verdict, "STOP_SAMPLES");
+  assert.equal(operationModeKvBaseline([...base, null], 50, .1).quiet, false);
+  // A transport failure retains precedence, not a new apparent success.
+  assert.equal(result({...collected, samples: [...samples, null], stopReason: "STOP_EXCEPTION"}).verdict, "STOP_EXCEPTION");
   assert.equal(result(JSON.parse(JSON.stringify(collected))).verdict, "LOCAL_DIAGNOSTIC_WITHIN_S2");
 });
 
