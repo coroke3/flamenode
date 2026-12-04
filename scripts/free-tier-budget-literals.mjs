@@ -4,6 +4,66 @@ const CONSTANT_NAME = /^[A-Z][A-Z0-9_]*$/;
 // Keep this separate from the usage reporter so a shared drift cannot self-validate.
 export const OFFICIAL_QUEUE_OPERATIONS_PER_DAY = 10_000;
 
+// Independently pinned from Cloudflare's official D1 pricing, KV pricing/limits,
+// and R2 pricing pages (checked 2026-12-04). These values must not be imported
+// from the reporter modules they are intended to validate.
+// https://developers.cloudflare.com/d1/platform/pricing/
+// https://developers.cloudflare.com/kv/platform/pricing/
+// https://developers.cloudflare.com/kv/platform/limits/
+// https://developers.cloudflare.com/r2/pricing/
+export const OFFICIAL_D1_FREE_LIMITS = Object.freeze({
+  rowsReadPerDay: 5_000_000,
+  rowsWrittenPerDay: 100_000,
+  storageBytesPerAccount: 5_000_000_000,
+  databasesPerAccount: 10,
+});
+
+export const OFFICIAL_KV_FREE_LIMITS = Object.freeze({
+  readsPerDay: 100_000,
+  writesToDifferentKeysPerDay: 1_000,
+  deletesPerDay: 1_000,
+  listRequestsPerDay: 1_000,
+  sameKeyWritesPerSecond: 1,
+  operationsPerWorkerInvocation: 1_000,
+  namespacesPerAccount: 1_000,
+  storageBytesPerAccount: 1_000_000_000,
+  storageBytesPerNamespace: 1_000_000_000,
+  keysPerNamespace: "unlimited",
+  keySizeBytes: 512,
+  keyMetadataJsonBytes: 1_024,
+  valueSizeBytes: 25 * 1024 * 1024,
+  minCacheTtlSeconds: 30,
+  maxCacheTtlSeconds: Number.MAX_SAFE_INTEGER,
+});
+
+export const OFFICIAL_R2_FREE_LIMITS = Object.freeze({
+  standardStorageGbMonth: 10,
+  storageBillingPeriodDays: 30,
+  classAOperationsPerMonth: 1_000_000,
+  classBOperationsPerMonth: 10_000_000,
+  bucketsIncludedPerAccount: 100_000,
+  egress: "free",
+  infrequentAccessDataRetrieval: "not_free_and_not_measured",
+});
+
+function assertPinnedFields(actual, expected, service) {
+  if (!actual || typeof actual !== "object" || Array.isArray(actual)) {
+    throw new TypeError(service + " reporter limits must be an object");
+  }
+  for (const [key, value] of Object.entries(expected)) {
+    if (!Object.hasOwn(actual, key) || actual[key] !== value) {
+      throw new Error(service + " reporter limit drift: " + key);
+    }
+  }
+}
+
+export function assertOfficialResourceReporterLimits({ d1, kv, r2 } = {}) {
+  assertPinnedFields(d1, OFFICIAL_D1_FREE_LIMITS, "D1");
+  assertPinnedFields(kv, OFFICIAL_KV_FREE_LIMITS, "KV");
+  assertPinnedFields(r2, OFFICIAL_R2_FREE_LIMITS, "R2");
+  return true;
+}
+
 export function readPositiveIntegerConstant(source, name, { max = Number.MAX_SAFE_INTEGER } = {}) {
   if (typeof source !== "string") {
     throw new TypeError("Budget source must be a string");

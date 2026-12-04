@@ -25,6 +25,7 @@ import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
 import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
 import {
   OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
+  assertOfficialResourceReporterLimits,
   readPositiveIntegerConstant,
 } from "./free-tier-budget-literals.mjs";
 
@@ -41,6 +42,12 @@ assert.equal(
   OFFICIAL_FREE_LIMITS.queueOperationsPerDay,
   "Queue reporter limit must match the independently pinned Free Tier cap",
 );
+
+assertOfficialResourceReporterLimits({
+  d1: D1_FREE_TIER_LIMITS,
+  kv: KV_FREE_TIER_LIMITS,
+  r2: R2_FREE_TIER_LIMITS,
+});
 
 const workerConfigs = readWorkerConfigs(REPO_ROOT);
 const rootWrangler = workerConfigs[0].text;

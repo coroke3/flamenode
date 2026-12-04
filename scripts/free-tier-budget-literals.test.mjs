@@ -2,8 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
+import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
+import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
+import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import {
+  OFFICIAL_D1_FREE_LIMITS,
+  OFFICIAL_KV_FREE_LIMITS,
+  OFFICIAL_R2_FREE_LIMITS,
   OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
+  assertOfficialResourceReporterLimits,
   readPositiveIntegerConstant,
 } from "./free-tier-budget-literals.mjs";
 
@@ -20,6 +27,58 @@ test("Queue operations cap is independently pinned and reporter drift fails the 
     CHECK_FREE_TIER_BUDGET_SOURCE,
     /assert\.equal\(\s*QUEUE_FREE_TIER_LIMITS\.operationsPerDay,\s*OFFICIAL_FREE_LIMITS\.queueOperationsPerDay/,
   );
+});
+
+test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
+  assert.deepEqual(OFFICIAL_D1_FREE_LIMITS, {
+    rowsReadPerDay: 5_000_000,
+    rowsWrittenPerDay: 100_000,
+    storageBytesPerAccount: 5_000_000_000,
+    databasesPerAccount: 10,
+  });
+  assert.deepEqual(OFFICIAL_KV_FREE_LIMITS, {
+    readsPerDay: 100_000,
+    writesToDifferentKeysPerDay: 1_000,
+    deletesPerDay: 1_000,
+    listRequestsPerDay: 1_000,
+    sameKeyWritesPerSecond: 1,
+    operationsPerWorkerInvocation: 1_000,
+    namespacesPerAccount: 1_000,
+    storageBytesPerAccount: 1_000_000_000,
+    storageBytesPerNamespace: 1_000_000_000,
+    keysPerNamespace: "unlimited",
+    keySizeBytes: 512,
+    keyMetadataJsonBytes: 1_024,
+    valueSizeBytes: 25 * 1024 * 1024,
+    minCacheTtlSeconds: 30,
+    maxCacheTtlSeconds: Number.MAX_SAFE_INTEGER,
+  });
+  assert.deepEqual(OFFICIAL_R2_FREE_LIMITS, {
+    standardStorageGbMonth: 10,
+    storageBillingPeriodDays: 30,
+    classAOperationsPerMonth: 1_000_000,
+    classBOperationsPerMonth: 10_000_000,
+    bucketsIncludedPerAccount: 100_000,
+    egress: "free",
+    infrequentAccessDataRetrieval: "not_free_and_not_measured",
+  });
+
+  const reporters = {
+    d1: D1_FREE_TIER_LIMITS,
+    kv: KV_FREE_TIER_LIMITS,
+    r2: R2_FREE_TIER_LIMITS,
+  };
+  assert.equal(assertOfficialResourceReporterLimits(reporters), true);
+  assert.throws(() => assertOfficialResourceReporterLimits({
+    ...reporters, d1: { ...reporters.d1, rowsReadPerDay: 1 },
+  }), /D1 reporter limit drift: rowsReadPerDay/);
+  assert.throws(() => assertOfficialResourceReporterLimits({
+    ...reporters, kv: { ...reporters.kv, writesToDifferentKeysPerDay: 2 },
+  }), /KV reporter limit drift: writesToDifferentKeysPerDay/);
+  assert.throws(() => assertOfficialResourceReporterLimits({
+    ...reporters, r2: { ...reporters.r2, classAOperationsPerMonth: 2 },
+  }), /R2 reporter limit drift: classAOperationsPerMonth/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /assertOfficialResourceReporterLimits\(/);
 });
 
 test("reads one exact positive integer const declaration", () => {
