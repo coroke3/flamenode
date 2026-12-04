@@ -913,3 +913,47 @@ test("MIG-0603 / MIG-0662 U04: lazy request-local manifest binding survives retr
     }
   }
 });
+
+test("MIG-0603 / MIG-0662 U04: retained public cache key receipts are host-local", () => {
+  const expected = [
+    "videos/random-pool.v1.json",
+    "youtube/related-blocklist.v1.json",
+    "top/sections/recommended.v1.json",
+    "top/sections/latest.v1.json",
+    "top/sections/nostalgic.v1.json",
+    "top/sections/stats.v1.json",
+  ];
+  const create = () => createVideoVisibilityTransitionHost({ env: {} });
+  for (const modify of [
+    keys => keys.splice(0, keys.length),
+    keys => keys.reverse(),
+    keys => { keys[0] = "unexpected"; },
+    keys => keys.push("unexpected"),
+    keys => keys.sort(),
+  ]) {
+    const first = create().publicCacheKeys;
+    const alreadyCreated = create().publicCacheKeys;
+    const saved = [...first.staticObjectKeys];
+    try {
+      modify(first.staticObjectKeys);
+      const next = create().publicCacheKeys;
+      assert.deepEqual(alreadyCreated.staticObjectKeys, expected);
+      assert.deepEqual(next.staticObjectKeys, expected);
+      assert.notStrictEqual(first.staticObjectKeys, alreadyCreated.staticObjectKeys);
+      assert.notStrictEqual(first.staticObjectKeys, next.staticObjectKeys);
+      assert.equal(next.userMaxPages, 5);
+      for (const eventId of ["event", "日本語😀", "a/b", "a%2Fb", "e\u0301"]) {
+        const eventKeys = next.eventObjectKeys(eventId);
+        assert.deepEqual(eventKeys, [
+          "events/" + eventId + ".json",
+          "events/" + eventId + "/base.v1.json",
+          "events/" + eventId + "/slots.v1.json",
+          "events/" + eventId + "/release.v1.json",
+        ]);
+        assert.notStrictEqual(eventKeys, next.eventObjectKeys(eventId));
+      }
+    } finally {
+      first.staticObjectKeys.splice(0, first.staticObjectKeys.length, ...saved);
+    }
+  }
+});

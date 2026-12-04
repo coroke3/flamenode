@@ -334,7 +334,8 @@ export function createVideoVisibilityTransitionHost(
     manifest: createManifestHost(c.env),
     rethrowFrameworkControl: () => undefined,
     publicCacheKeys: {
-      staticObjectKeys: VIDEO_VISIBILITY_STATIC_OBJECT_KEYS,
+      // Match the audit restore host: a retained key receipt belongs to this host.
+      staticObjectKeys: [...VIDEO_VISIBILITY_STATIC_OBJECT_KEYS],
       userMaxPages: VIDEO_VISIBILITY_USER_MAX_PAGES,
       eventObjectKeys: videoVisibilityEventObjectKeys,
     },
