@@ -93,6 +93,40 @@ function validEditAccessSummary(page: EditPageWithHeader): boolean {
   return page.access.canEditAnySection === expected;
 }
 
+// Both CURRENT and the Hono producer derive form-disabled sections,
+// mandatory field restrictions and these two flags from the same resolved
+// section permissions. General owner policy can add more disabled fields;
+// preserve those restrictions (including duplicates) rather than recompute
+// the effective policy in the client. This checks the receipt, not authority.
+function validEditFormControls(page: EditablePage): boolean {
+  const { sections: s, privilegeMode } = page.access;
+  const disabledSections = [
+    !s.identity ? "submitter" : null,
+    !s.basics && !s.youtube && !s.credits ? "video" : null,
+    !s.descriptions ? "descriptions" : null,
+    !s.members && !s.memberChapters ? "members" : null,
+  ].filter((v): v is string => Boolean(v));
+  const requiredDisabledFields = [
+    !s.identity ? "submitter.display_name" : null,
+    !s.identity ? "submitter.icon_url" : null,
+    !s.identity ? "submitter.profile_text" : null,
+    !s.identity ? "submitter.youtube_channel_url" : null,
+    !s.identity ? "submitter.other_social_links" : null,
+    !s.basics ? "video.title" : null,
+    !s.basics ? "video.part" : null,
+    !s.youtube ? "video.youtube_url" : null,
+    !s.credits ? "video.music" : null,
+    !s.credits ? "video.credit" : null,
+    !s.memberChapters ? "chapters" : null,
+    !s.members ? "members" : null,
+  ].filter((v): v is string => Boolean(v));
+  return page.disabledSections.length === disabledSections.length &&
+    disabledSections.every(section => page.disabledSections.includes(section)) &&
+    requiredDisabledFields.every(field => page.disabledFields.includes(field)) &&
+    page.canEditEvents === s.primaryEvent &&
+    page.canChangeSubmitter === (privilegeMode === "admin" && page.user.role === "admin");
+}
+
 // CURRENT's editor receives only public member rows, in stored order.
 // Hono selects is_public_member = 1 with a 101st-row overflow sentinel.
 // The complete form receipt cannot contain hidden editors or contradict
@@ -114,7 +148,8 @@ export function buildEditFormInput(snapshot: EditReadSnapshot, publicOrigin: str
   const { page, options } = snapshot;
   const { video, user, access } = page;
   if (!validResolvedEditMode(page, access.privilegeMode) ||
-      !validEditAccessSummary(page) || !validEditMemberInventory(page) || options.kind !== "ready" ||
+      !validEditAccessSummary(page) || !validEditFormControls(page) ||
+      !validEditMemberInventory(page) || options.kind !== "ready" ||
       options.readScope !== page.readScope || options.truncated || options.nextOffset !== null ||
       options.customAnswersTruncated || options.attachedOptionsTruncated ||
       !validEditCustomAnswers(options.customAnswers) || !validEditStageAnswers(options.stagePermissionAnswers) ||
@@ -200,7 +235,7 @@ export async function readEditSnapshot({ api, videoId, mode, signal }: {
   if (page.kind !== "no_access" &&
       (page.video.id !== videoId || !validResolvedEditMode(page, mode) || !validEditAccessSummary(page))) return UNAVAILABLE;
   if (page.kind !== "edit") return { status: "ok", data: { kind: "read_only", page } };
-  if (!validEditMemberInventory(page)) return UNAVAILABLE;
+  if (!validEditFormControls(page) || !validEditMemberInventory(page)) return UNAVAILABLE;
 
   // Keep the complete authorized pair together for U02c. Publishing just
   // the header would discard the form values and force a second read.

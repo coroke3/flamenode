@@ -27,6 +27,24 @@ const access = (over = {}) => {
 };
 const enabledSections = (...keys) => Object.fromEntries(Object.keys(access().sections).map((key) => [key, keys.includes(key)]));
 const header = (over = {}) => ({ id: "video-1", title: "既存作品", visibility_status: "private", youtube_video_id: "abcdefghijk", ...over });
+// Default synthetic form controls follow the producer's resolved section
+// flags. Explicit overrides below remain available for malformed receipts.
+const formControls = (a, u) => {
+  const s = a.sections;
+  return {
+    disabledSections: [!s.identity && "submitter", !s.basics && !s.youtube && !s.credits && "video",
+      !s.descriptions && "descriptions", !s.members && !s.memberChapters && "members"].filter(Boolean),
+    disabledFields: [
+      ...(!s.identity ? ["submitter.display_name","submitter.icon_url","submitter.profile_text",
+        "submitter.youtube_channel_url","submitter.other_social_links"] : []),
+      ...(!s.basics ? ["video.title","video.part"] : []),
+      !s.youtube && "video.youtube_url", !s.credits && "video.music", !s.credits && "video.credit",
+      !s.memberChapters && "chapters", !s.members && "members",
+    ].filter(Boolean),
+    canEditEvents: s.primaryEvent,
+    canChangeSubmitter: a.privilegeMode === "admin" && u.role === "admin",
+  };
+};
 const editPage = (over = {}) => ({
   kind: "edit", user: user(), access: access(), readScope: READ_SCOPE,
   video: { ...header(), updated_at: 1, scheduling_type: null, collaboration_type: "solo", primary_event_id: null,
@@ -34,7 +52,7 @@ const editPage = (over = {}) => ({
     creator_profile_text: null, creator_youtube_channel_url: null, creator_other_social_links: null, music: null,
     music_reference_url: null, credit: null, intro_comment: null, highlights: null, production_story: null,
     closing_comment: null },
-  disabledSections: [], disabledFields: [], canEditEvents: true, canChangeSubmitter: false, defaultProfile: null,
+  ...formControls(over.access ?? access(), over.user ?? user()), defaultProfile: null,
   softwareLabel: null, isCollab: false, eventIds: [], events: [], members: [], membersTruncated: false, xIdOptions: [],
   permissionSummary: null, collabTruncated: false, ...over,
 });
@@ -1087,7 +1105,9 @@ test("MIG-0717 U02c: join actual page/options reads and project all CURRENT form
     sectionEventSources:{basics:{eventId:"e/2",eventTitle:"別イベント"},descriptions:{eventId:"e/1",eventTitle:null}}});
   const page=editPage({video,access:a,user:user({active_x_user_id:"viewer"}),eventIds:["e/1","missing"],events:[{id:"e/1",title:"所属"}],
     members:[{name:"共同制作者",x_user_id:"member",role:"役割",comment:"コメント",can_edit:1,is_public_member:1}],
-    isCollab:true,disabledSections:["submitter","members"],disabledFields:["video.youtube_url","video.music","video.credit"],
+    isCollab:true,disabledSections:["submitter","members"],disabledFields:[
+      "submitter.display_name","submitter.icon_url","submitter.profile_text","submitter.youtube_channel_url",
+      "submitter.other_social_links","video.youtube_url","video.music","video.credit","chapters","members"],
     canEditEvents:true,canChangeSubmitter:false,softwareLabel:"Tool",defaultProfile:{display_name:"既定",icon_url:null,
       profile_text:null,youtube_channel_url:null,other_social_links:null},xIdOptions:[{id:"viewer",x_name:"Viewer"}]});
   const first=options({eventOptions:[{...eventOption("e/1"),title:"所属"},eventOption("e/2")],truncated:true,nextOffset:1,
@@ -1845,4 +1865,71 @@ test("MIG-0717 U02c: contradictory public member receipt suppresses private shel
   assert.equal(container.querySelector("h1").textContent,"PRIVATE_EDIT_TITLE");
   assert.ok(container.querySelector("#video-collab-perms"));
   assert.equal(container.querySelector("form"),null,"real form mount remains gated by the trusted host");
+});
+
+test("MIG-0717 U02c: form restrictions agree with the resolved edit permissions before options or projection", async () => {
+  for (const mode of ["normal","event","admin"]) {
+    for (const keys of [[],["identity"],["basics","youtube"],["credits","descriptions","members"],
+      ["memberChapters","primaryEvent"],Object.keys(access().sections)]) {
+      const a = access({ privilegeMode: mode, sections: enabledSections(...keys),
+        canOfferEventMode: mode === "event" });
+      const u = user({ role: mode === "admin" ? "admin" : "user" });
+      const page = editPage({access:a,user:u});
+      // A general-owner policy may add conservative restrictions, including
+      // a duplicate mandatory field. Preserve exact input rather than infer policy.
+      if (mode === "normal") page.disabledFields.push("descriptions.custom_answers",
+        "video.music","video.music");
+      const patches = [
+        [{},true],
+        ...page.disabledSections.map(section => [{disabledSections:page.disabledSections.filter(v=>v!==section)},false]),
+        [{disabledSections:[...page.disabledSections,"unexpected"]},false],
+        ...formControls(a,u).disabledFields.map(field =>
+          [{disabledFields:page.disabledFields.filter(v=>v!==field)},false]),
+        [{canEditEvents:!page.canEditEvents},false],
+        [{canChangeSubmitter:!page.canChangeSubmitter},false],
+      ];
+      for (const [patch,accepted] of patches) {
+        const data = {...page,...patch};
+        let calls = 0;
+        const api = {getPage:async()=>({status:"ok",data}),
+          getFormOptions:async()=>{calls++;return {status:"ok",data:options()}}};
+        const result=await readEditSnapshot({api,videoId:"video-1",mode,signal:new AbortController().signal});
+        assert.equal(result.status,accepted?"ok":"unavailable");
+        assert.equal(calls,accepted?1:0);
+        const projected=buildEditFormInput({kind:"editable",page:data,options:options()},"https://public.example.invalid");
+        assert.equal(projected!==null,accepted);
+        if(accepted){
+          assert.deepEqual(projected.disabledSections,data.disabledSections);
+          assert.deepEqual(projected.disabledFields,data.disabledFields);
+          assert.equal(projected.canEditEvents,data.canEditEvents);
+          assert.equal(projected.canChangeSubmitter,data.canChangeSubmitter);
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0717 U02c: contradictory editor controls hide the private shell and recover only on a complete read", async (t) => {
+  const a=access({sections:enabledSections("basics","permissions")});
+  const good=editPage({access:a,video:{...editPage().video,title:"PRIVATE_CONTROL_FIXTURE"}});
+  let requests=[];
+  const make=page=>createVideoEditApi(async path=>{
+    requests.push(path);return json(isOptions(path)?options():page);
+  });
+  const {container,render}=await mountEdit(t,make({...good,canEditEvents:true}));
+  assertUnavailableEditShell(container);
+  assert.equal(requests.length,1);
+  for(const patch of [
+    {disabledSections:good.disabledSections.filter(v=>v!=="submitter")},
+    {disabledFields:good.disabledFields.filter(v=>v!=="video.youtube_url")},
+    {canChangeSubmitter:true},
+  ]){
+    requests=[];await render({api:make({...good,...patch})});
+    assertUnavailableEditShell(container);
+    assert.equal(requests.length,1);
+    assert.doesNotMatch(container.textContent,/PRIVATE_CONTROL_FIXTURE/);
+  }
+  requests=[];await render({api:make(good)});
+  assert.equal(requests.length,2);
+  assert.equal(container.querySelector("h1").textContent,"PRIVATE_CONTROL_FIXTURE");
 });
