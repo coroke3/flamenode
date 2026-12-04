@@ -96,6 +96,9 @@ export function AdminSpreadsheetImportPreview({
       setError("ファイルが大きすぎます（上限 2MB）。");
       return;
     }
+    // The file reader can yield or synchronously reenter before React commits
+    // the disabled controls. Share the immediate request admission lock.
+    inFlight.current = true;
     setBusy(true);
     try {
       const contents = await file.text();
@@ -111,7 +114,10 @@ export function AdminSpreadsheetImportPreview({
     } catch {
       if (id === requestId.current) setError("ファイルの読み込みに失敗しました。");
     } finally {
-      if (id === requestId.current) setBusy(false);
+      if (id === requestId.current) {
+        inFlight.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -170,7 +176,7 @@ export function AdminSpreadsheetImportPreview({
     }
     // The callback can synchronously retire this view, edit its input, or
     // try to invoke a second action. A captured draft is not a live receipt.
-    if (!confirmed || currentScope() !== scope || generation !== requestId.current ||
+    if (confirmed !== true || currentScope() !== scope || generation !== requestId.current ||
         inFlight.current || issued.draftFingerprint !== spreadsheetImportFingerprint(draft)) return;
     inFlight.current = true;
     const controller = new AbortController();
@@ -267,7 +273,13 @@ export function AdminSpreadsheetImportPreview({
       ) : null}
       <label>CSV / TSV ファイル
         <input type="file" accept=".csv,.tsv,text/csv,text/tab-separated-values" disabled={busy}
-          onChange={(e) => void readFile(e.currentTarget.files?.[0] ?? null)} />
+          onChange={(e) => {
+            const file = e.currentTarget.files?.[0] ?? null;
+            // The retained presenter must allow selecting the same file again,
+            // including after a rejected read or a completed import.
+            e.currentTarget.value = "";
+            void readFile(file);
+          }} />
       </label>
       {error ? <p role="alert">{error}</p> : null}
       {message ? <p role="status">{message}</p> : null}

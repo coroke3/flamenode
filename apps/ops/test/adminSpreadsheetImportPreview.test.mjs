@@ -141,7 +141,7 @@ test("MIG-0737 U01: apply is single-use, sends preview token only after explicit
 });
 
 test("MIG-0737 RH-008: confirmation cannot spend a retired preview or reenter an apply", async () => {
-  for (const scenario of ["table", "transport", "aba", "input", "reenter", "throw", "cancel", "normal"]) {
+  for (const scenario of ["table", "transport", "aba", "input", "reenter", "throw", "cancel", "truthy-string", "truthy-object", "normal"]) {
     const requests = [];
     let confirmations = 0, imported = 0;
     let ui;
@@ -174,6 +174,8 @@ test("MIG-0737 RH-008: confirmation cannot spend a retired preview or reenter an
           const button = [...ui.host.querySelectorAll("button")].find(b => b.textContent.trim() === "確認後に反映");
           button.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
         } else if (scenario === "throw") throw Error("PRIVATE_CONFIRM_FAILURE");
+        if (scenario === "truthy-string") return "false";
+        if (scenario === "truthy-object") return {};
         return scenario !== "cancel";
       } };
     ui = await mount(props);
@@ -200,7 +202,9 @@ test("MIG-0737 RH-008: confirmation cannot spend a retired preview or reenter an
         assert.match(ui.host.textContent, /確認操作を完了できませんでした/);
         assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
       }
-      if (scenario === "cancel") assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+      if (["cancel", "truthy-string", "truthy-object"].includes(scenario)) {
+        assert.equal(ui.host.querySelectorAll("button")[1].disabled, false);
+      }
       if (expected) {
         assert.match(ui.host.textContent, /反映完了/);
         assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
@@ -345,6 +349,56 @@ test("MIG-0737 U01: CSV/TSV file upload reads UTF-8 and switches separator witho
     assert.equal(ui.host.querySelectorAll("select")[0].value, "csv");
     assert.equal(ui.host.querySelector("textarea").value, "id,title\n2,charlie");
     assert.equal(ui.host.querySelectorAll("button")[1].disabled, true, "new file invalidates old preview");
+  } finally { await ui.cleanup(); }
+});
+
+
+test("MIG-0737 RH-008: file selection locks synchronous preview reentry and permits the same file again", async () => {
+  const requests = [];
+  let reads = 0;
+  const ui = await mount({ table: "videos", tableLabel: "動画",
+    fetchFn: async (_, init) => {
+      requests.push(JSON.parse(init.body));
+      return json(200, preview);
+    },
+  });
+  try {
+    await typeText(ui, "id,title\n1,old");
+    await click(ui, "サーバーで確認");
+    const input = ui.host.querySelector('input[type="file"]');
+    let pickerValue = "";
+    let resets = 0;
+    // JSDOM cannot open the native file picker. Model its nonempty value
+    // and observe the actual onChange handler clearing it.
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      get: () => pickerValue,
+      set: value => { assert.equal(value, ""); pickerValue = value; resets++; },
+    });
+    const file = {
+      name: "same.csv", size: 32,
+      text: async () => {
+        reads++;
+        const button = [...ui.host.querySelectorAll("button")].find(b => b.textContent.trim() === "サーバーで確認");
+        button.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+        return "id,title\n2,new";
+      },
+    };
+    for (let i = 0; i < 2; i++) {
+      if (i === 1) await typeText(ui, "id,title\n3,edited");
+      pickerValue = "same.csv";
+      await selectFile(ui, file);
+      assert.equal(pickerValue, "");
+      assert.equal(resets, i + 1);
+      assert.equal(reads, i + 1);
+      assert.equal(requests.length, 1, "no preview while file input is being acquired");
+      assert.equal(ui.host.querySelector("textarea").value, "id,title\n2,new");
+      assert.equal(ui.host.querySelectorAll("button")[1].disabled, true);
+    }
+    await click(ui, "サーバーで確認");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].text, "id,title\n2,new");
+    assert.equal(requests[1].dryRun, true);
   } finally { await ui.cleanup(); }
 });
 
