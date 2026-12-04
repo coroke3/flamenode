@@ -1605,3 +1605,72 @@ test("U01 CAS native stream interruption releases reader and retries only with a
     }
   }
 });
+
+test("U01 CAS native manifest reads retain copied chunks when a producer reuses its buffer", async () => {
+  const manifest = { schema_version: 1, revision: 7, generated_at: 1, entities: [{
+    entity_type: "video", entity_id: "v1", fence_token: "token1",
+    blocked_at: 1, reason: "Japan \u65e5\u672c\u{1F600}",
+  }] };
+  const raw = Buffer.from(JSON.stringify({ ...manifest, padding: "abc\u65e5\u672c\u{1F600}".repeat(900) }));
+  for (const size of [undefined, raw.length, raw.length - 1, raw.length + 1]) {
+    const valid = size === undefined || size === raw.length;
+    for (const width of [257, 4095, 8192]) {
+      for (const mode of ["direct", "create", "update"]) {
+        let gets = 0, puts = 0, mutations = 0, texts = 0, buffers = 0, cancels = 0;
+        const streams = [];
+        const current = host({ BUCKET: {
+          get: async () => {
+            gets++;
+            const storage = new Uint8Array(width + 4);
+            let offset = 0;
+            const body = new ReadableStream({
+              pull(controller) {
+                // Reuse the same backing memory, including when closing.
+                // Only the requested subview is valid for this read.
+                storage.fill(0x58);
+                if (offset === raw.length) { controller.close(); return; }
+                const count = Math.min(width, raw.length - offset);
+                storage.set(raw.subarray(offset, offset + count), 2);
+                offset += count;
+                controller.enqueue(storage.subarray(2, 2 + count));
+              },
+              cancel() { cancels++; },
+            }, { highWaterMark: 0 });
+            streams.push(body);
+            return { etag: "existing", size, body,
+              text: async () => { texts++; throw Error("unexpected text"); },
+              arrayBuffer: async () => { buffers++; throw Error("unexpected arrayBuffer"); } };
+          },
+          put: async (_key, value, options) => {
+            puts++;
+            if (puts === 1 || !valid) return null;
+            assert.equal(options.onlyIf.etagMatches, "existing");
+            assert.deepEqual(JSON.parse(value), manifest);
+            return { etag: "new" };
+          },
+        } });
+        const run = () => mode === "direct" ? current.manifest.read() : current.manifest.write(manifest, {
+          ifMatchEtag: mode === "create" ? null : "stale",
+          mutateOnConflict(latest) {
+            mutations++;
+            assert.deepEqual(latest, manifest);
+            return latest;
+          },
+        });
+        if (valid) {
+          const result = await run();
+          if (mode === "direct") assert.deepEqual(result, { manifest, etag: "existing" });
+        } else {
+          await assert.rejects(run, { message: "public_visibility_manifest_malformed" });
+        }
+        assert.equal(gets, mode === "direct" || valid ? 1 : 3);
+        assert.equal(puts, mode === "direct" ? 0 : valid ? 2 : 3);
+        assert.equal(mutations, mode === "direct" || !valid ? 0 : 1);
+        assert.equal(cancels, size === raw.length - 1 ? gets : 0);
+        assert.equal(texts, 0);
+        assert.equal(buffers, 0);
+        assert.ok(streams.every(stream => !stream.locked));
+      }
+    }
+  }
+});
