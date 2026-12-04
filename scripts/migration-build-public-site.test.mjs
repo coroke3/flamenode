@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {readR2Json,MAX_R2_JSON_BYTES} from "../apps/site/scripts/readR2Object.ts";
+import {readR2Json,MAX_R2_JSON_BYTES,MAX_R2_JSON_CHUNKS} from "../apps/site/scripts/readR2Object.ts";
 import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv,captureD1RowReceipts,astroBuildCommand} from "../apps/site/scripts/buildPublicSite.ts";
 import {parseSnapshotCliArgs} from "../apps/site/scripts/produceSnapshots.ts";
 
@@ -82,6 +82,23 @@ test("MIG-0509 U02: R2 fragmented response keeps exact bytes and failure precede
     await assert.rejects(readR2Json({...opts,maxBytes:budget,fetchFn:async()=>new Response(body)}),{message});
     assert.equal(body.locked,false);
   }
+});
+
+test("MIG-0509 U02: R2 stream fragment cap counts empty chunks and releases the reader",async()=>{
+  let fragments=0,cancels=0;
+  const body=new ReadableStream({
+    pull(controller){
+      if(fragments>=MAX_R2_JSON_CHUNKS+1){controller.close();return;}
+      fragments++;
+      controller.enqueue(new Uint8Array(0));
+    },
+    cancel(){cancels++;return new Promise(()=>{});},
+  },{highWaterMark:0});
+  await assert.rejects(readR2Json({...opts,maxBytes:1,fetchFn:async()=>new Response(body,{status:200})}),
+    {message:"R2 read failed (stream)"});
+  assert.equal(fragments,MAX_R2_JSON_CHUNKS+1);
+  assert.equal(cancels,1);
+  assert.equal(body.locked,false);
 });
 
 test("MIG-0509 U02/U03: CLI mutually excludes trending-file and --trending-r2",()=>{
