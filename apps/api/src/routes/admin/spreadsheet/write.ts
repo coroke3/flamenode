@@ -2114,11 +2114,13 @@ export async function resolveSpreadsheetAnnouncementsImportUpsert(
 async function resolveSoftwareCatalogWriteContextWithSnapshot(
   db: D1Database,
   body: ReturnType<typeof parseSpreadsheetCrudBody>,
+  operatorId: string,
   now = Date.now(),
 ): Promise<{
   ctx: SpreadsheetWriteTableContext;
   foreignKeys: readonly SpreadsheetForeignKey[];
   before: Record<string, unknown>;
+  prepared: ReturnType<typeof prepareSpreadsheetGuardedCrudMutation>;
 } | null> {
   if (body.table.trim() !== "software_catalog" ||
       (body.method !== "PATCH" && body.method !== "DELETE")) return null;
@@ -2130,11 +2132,12 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
   // Other columns, empty/null values, overlength/special-policy values,
   // composite keys and unusual schemas use the original guarded path.
   if (body.method === "PATCH") {
-    if (!isSpreadsheetColumnEditable(def, "name") ||
-        body.column !== "name" || typeof body.value !== "string" ||
+    if ((body.column !== "name" && body.column !== "normalized_name") ||
+        !isSpreadsheetColumnEditable(def, body.column) ||
+        typeof body.value !== "string" ||
         body.value.length === 0 || body.value.includes("\0")) return null;
     const namePolicy = getSpreadsheetColumnPolicy(
-      def.table, "name", SPREADSHEET_COLUMN_ENUMS[`${def.table}.name`],
+      def.table, body.column, SPREADSHEET_COLUMN_ENUMS[`${def.table}.${body.column}`],
     );
     if (namePolicy.enum || namePolicy.json || namePolicy.url ||
         body.value.length > (namePolicy.maxLength ?? SPREADSHEET_DEFAULT_MAX_CELL_CHARS)) return null;
@@ -2233,6 +2236,10 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
       foreignKeys.length !== 0 ||
       ctx.columns.some(column => column.name.startsWith("__mig0638_"))) return null;
   if (receiptRows.length !== catalog.rows.length) throw new Error("invalid_snapshot");
+  // The combined read must retain the general planner's column/value/PK
+  // validation precedence even when no before-image exists. Reuse the
+  // admitted mutation receipt rather than validating it a second time.
+  const prepared = prepareSpreadsheetGuardedCrudMutation(ctx, body, operatorId);
   if ((snapshotCount as number) === 0) throw new Error("row_not_found");
 
   let beforeValues: Record<string, unknown> | null = null;
@@ -2259,7 +2266,7 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
   }
   if (!beforeValues) throw new Error("invalid_snapshot");
   const before = snapshotSpreadsheetRawRow(ctx, { id }, beforeValues);
-  return { ctx, foreignKeys, before };
+  return { ctx, foreignKeys, before, prepared };
 }
 
 function spreadsheetOriginOptions(c: Context<AppEnv>) {
@@ -4566,7 +4573,7 @@ async function handleCrudWrite(
     // Track exact handler D1 pre-reads in addition to the shared middleware.
     const readCounter = { reads: 0 };
     const countedDb = countingRawDb(rawDb, readCounter);
-    const catalogSnapshot = await resolveSoftwareCatalogWriteContextWithSnapshot(countedDb, crudBody);
+    const catalogSnapshot = await resolveSoftwareCatalogWriteContextWithSnapshot(countedDb, crudBody, user.id);
     const { ctx, foreignKeys } = catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
       countedDb,
       crudBody.table,
@@ -4577,9 +4584,8 @@ async function handleCrudWrite(
     let videoReads = 0;
 
     if (catalogSnapshot) {
-      const prepared = prepareSpreadsheetGuardedCrudMutation(ctx, crudBody, user.id);
       plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(
-        ctx, prepared, catalogSnapshot.before, user.id,
+        ctx, catalogSnapshot.prepared, catalogSnapshot.before, user.id,
       );
       eventIdsByVideo = new Map();
     } else if (memberMutation && (crudBody.method === "PATCH" || crudBody.method === "DELETE")) {

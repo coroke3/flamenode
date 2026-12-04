@@ -3707,6 +3707,81 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 RH-004: cold normalized-name PATCH shares catalog and before-image read", async () => {
+    const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+    const snapshot = db => db.prepare("SELECT * FROM software_catalog WHERE id = 'sw-base'").get();
+    const fields = [
+      "table_name", "target_id", "operation", "before_json", "after_json",
+      "changed_keys_json", "inverse_patch_json", "actor_user_id",
+      "retention_class", "context", "payload_size_bytes",
+    ];
+    try {
+      resetAllCaches();
+      for (const [cold, value] of [[true, "雪 tool"], [false, "warm tool"], [true, "cold again"]]) {
+        if (cold) resetAllCaches();
+        const payload = { table: "software_catalog", primaryKey: { id: "sw-base" },
+          column: "normalized_name", value };
+        const queue = allQueueRows(honoSqlite);
+        const count = allAudits(honoSqlite).length;
+        const before = { ...honoD1.stats };
+        const cur = await callCurrent(currentDataRoute, "PATCH", "/data", payload);
+        const hono = await callHono("PATCH", "/data", payload);
+        assert.equal(cur.status, 200, cur.text);
+        assert.equal(hono.status, 200, hono.text);
+        assert.deepEqual(hono.body, cur.body);
+        assert.deepEqual(snapshot(honoSqlite), snapshot(curSqlite));
+        assert.equal(snapshot(honoSqlite).normalized_name, value);
+        assert.equal(honoD1.stats.reads - before.reads, 4, "three shared reads plus one handler read");
+        assert.equal(honoD1.stats.writes - before.writes, 0);
+        assert.equal(honoD1.stats.batches - before.batches, 1);
+        assert.equal(allAudits(honoSqlite).length, count + 1);
+        for (const field of fields) {
+          assert.equal(latestAudit(honoSqlite)[field], latestAudit(curSqlite)[field], field);
+        }
+        assert.deepEqual(allQueueRows(honoSqlite), queue);
+      }
+      // Unknown rows still return the legacy error; malformed UTF-16 is
+      // rejected by TARGET input validation ahead of a missing before-image.
+      for (const cold of [true, false]) {
+        if (cold) resetAllCaches();
+        const before = { ...honoD1.stats };
+        const count = allAudits(honoSqlite).length;
+        const payload = { table: "software_catalog", primaryKey: { id: "not-present" },
+          column: "normalized_name", value: "valid" };
+        const cur = await callCurrent(currentDataRoute, "PATCH", "/data", payload);
+        const hono = await callHono("PATCH", "/data", payload);
+        assert.equal(cur.status, 404);
+        assert.equal(hono.status, 404);
+        assert.deepEqual(hono.body, cur.body);
+        assert.deepEqual(hono.body, { error: "row_not_found" });
+        assert.equal(honoD1.stats.reads - before.reads, 4);
+        assert.equal(honoD1.stats.writes - before.writes, 0);
+        assert.equal(honoD1.stats.batches - before.batches, 0);
+        assert.equal(allAudits(honoSqlite).length, count);
+      }
+      for (const column of ["name", "normalized_name"]) {
+        resetAllCaches();
+        const before = { ...honoD1.stats };
+        const count = allAudits(honoSqlite).length;
+        const hono = await callHono("PATCH", "/data", {
+          table: "software_catalog", primaryKey: { id: "not-present" },
+          column, value: "\ud800",
+        });
+        assert.equal(hono.status, 400);
+        assert.deepEqual(hono.body, { error: "invalid_row" });
+        assert.equal(honoD1.stats.reads - before.reads, 4);
+        assert.equal(honoD1.stats.writes - before.writes, 0);
+        assert.equal(honoD1.stats.batches - before.batches, 0);
+        assert.equal(allAudits(honoSqlite).length, count);
+      }
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
