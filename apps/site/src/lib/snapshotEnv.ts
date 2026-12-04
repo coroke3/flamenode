@@ -24,7 +24,9 @@ function isInsideSnapshotRoot(root: string, file: string): boolean {
 // extra byte is an oversize receipt, not a truncated admissible snapshot.
 // A stat size is only an allocation hint: the file may grow or shrink.
 function readBoundedSnapshotFile(file: string, maxBytes = MAX_OBJECT_BYTES): Uint8Array | null {
-  const fd = fs.openSync(file, "r");
+  // A checked regular file can become a FIFO before open; do not wait for
+  // a writer before fstat can reject the changed file type.
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) return null;

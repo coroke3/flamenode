@@ -190,3 +190,50 @@ test("snapshot manifest rejects invalid UTF-8, nonregular input and oversize rec
     assert.equal(new TextDecoder().decode(await snapshotAccessFromEnv(env).source.read("snapshot/video/public.json")), '{"ok":true}');
   });
 });
+
+
+test("snapshot object and manifest reject a FIFO substituted after the regular-file check", { skip: process.platform !== "linux" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  await fixture(async ({ temp, root, access }) => {
+    const key = "snapshot/video/public.json";
+    const manifestFile = path.join(temp, "manifest.json");
+    const env = {
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    };
+    const cases = [
+      { file: fs.realpathSync(path.join(root, key)), read: async () => assert.equal(await access.source.read(key), null) },
+      { file: manifestFile, read: async () => assert.throws(() => snapshotAccessFromEnv(env), /manifest is not a regular file/) },
+    ];
+    for (const [i, entry] of cases.entries()) {
+      const fifo = path.join(temp, "replacement-" + i);
+      const saved = fs.readFileSync(entry.file);
+      const made = spawnSync("mkfifo", [fifo], { encoding: "utf8", timeout: 5000 });
+      assert.equal(made.status, 0, "create a real local FIFO");
+      const open = fs.openSync;
+      let swapped = false;
+      const spy = t.mock.method(fs, "openSync", (file, flags, ...args) => {
+        if (file === entry.file && !swapped) {
+          // Avoid hanging the test on a regressed blocking open. Swap only
+          // after the actual adapter has performed its regular-file check.
+          assert.equal(typeof flags, "number");
+          assert.equal(flags & fs.constants.O_NONBLOCK, fs.constants.O_NONBLOCK);
+          fs.renameSync(fifo, entry.file);
+          swapped = true;
+        }
+        return open(file, flags, ...args);
+      });
+      try {
+        await entry.read();
+        assert.equal(swapped, true);
+      } finally {
+        spy.mock.restore();
+        fs.rmSync(entry.file, { force: true });
+        fs.writeFileSync(entry.file, saved);
+      }
+    }
+    assert.equal(new TextDecoder().decode(await access.source.read(key)), '{"ok":true}');
+    assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, access.options.manifest);
+  });
+});
