@@ -2086,3 +2086,46 @@ test("T97: signed decimal syntax preserves audited Queue bounds and retirement i
     }
   }
 });
+
+test("T98: horizontal table-header whitespace preserves the tracked inventory and section guards",()=>{
+  const allSources={"wrangler.toml":web,[sitePath]:site,[apiPath]:api,[appPath]:app,[opsPath]:ops,
+    [fastPath]:fast,[contentPath]:content,[syncPath]:sync};
+  const baseline=checkResidualInventory({sources:allSources});
+  const headers=/^(\[\[?)([\w.-]+)(\]\]?)([ \t]*(?:#.*)?)$/gm;
+  const formats=[
+    (open,key,close)=>open+" "+key+" "+close,
+    (open,key,close)=>open+"\t"+key+"\t"+close,
+    (open,key,close)=>open+" "+key.replaceAll("."," \t. \t")+" "+close,
+  ];
+  let count=0;
+  for(const [path,source] of Object.entries(allSources)){
+    const rows=extractConfigRows(source,path);
+    const matches=[...source.matchAll(headers)];
+    assert.ok(matches.length>0,path);
+    count+=matches.length;
+    for(const match of matches){
+      for(const format of formats){
+        const changed=source.slice(0,match.index)+format(match[1],match[2],match[3])+match[4]+source.slice(match.index+match[0].length);
+        assert.notEqual(changed,source,path);
+        assert.deepEqual(extractConfigRows(changed,path),rows,path);
+        assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:changed}}),baseline,path);
+      }
+    }
+    const combined=source.replace(headers,(_,open,key,close,comment)=>formats[2](open,key,close)+comment);
+    assert.deepEqual(extractConfigRows(combined,path),rows,path);
+    assert.deepEqual(checkResidualInventory({sources:{...allSources,[path]:combined}}),baseline,path);
+  }
+  assert.ok(count>=8);
+  const source=allSources[fastPath];
+  for(const malformed of ["[ [vars] ]","[[vars] ]","[vars]]","[[ queues..consumers ]]","[[ queues . . consumers ]]"]){
+    assert.throws(()=>extractConfigRows(source+"\n"+malformed+"\n",fastPath),/invalid section/);
+  }
+  assert.throws(()=>extractConfigRows(source+"\n[ \tvars \t]\n",fastPath),/duplicate TOML section vars/);
+  assert.throws(()=>extractConfigRows(source+"\n[ queues . consumers ]\n",fastPath),/expected array section queues\.consumers/);
+  assert.throws(()=>extractConfigRows(source+"\n[[ \tvars ]]\n",fastPath),/expected singleton section vars/);
+  assert.throws(()=>extractConfigRows(source+"\n[[ queues . unknown ]]\n",fastPath),/unreviewed TOML section queues\.unknown/);
+  assert.throws(()=>extractConfigRows(app+"\n[[ queues . consumers ]]\n",appPath),/static-only template cannot declare runtime section/);
+  const changed=source.replace(/^(\[\[queues\.consumers\]\])$/m,"[[ queues . consumers ]]").replace(/^max_concurrency = 1$/m,"max_concurrency = 2");
+  assert.notEqual(changed,source);
+  assert.throws(()=>extractConfigRows(changed,fastPath),/existing doorbell consumer requires concurrency 1 and timeout 1/);
+});

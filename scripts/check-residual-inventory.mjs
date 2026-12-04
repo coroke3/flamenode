@@ -363,26 +363,29 @@ export function extractConfigRows(source,config) {
     try {line=removeComment(raw);} catch(e){throw Error(config+":"+(index+1)+": "+e.message);}
     if(!line) return;
     if(line.startsWith("[")) {
-      const m=/^(\[\[?)([\w.-]+)(\]\]?)$/.exec(line);
+      const m=/^(\[\[?)[ \t]*([\w-]+(?:[ \t]*\.[ \t]*[\w-]+)*)[ \t]*(\]\]?)$/.exec(line);
       if(!m || (m[1].length!==m[3].length)) throw Error(config+":"+(index+1)+": invalid section");
+      // TOML allows horizontal whitespace around bare table-key segments.
+      // Canonicalize before the existing section shape and duplicate checks.
+      const section=m[2].replace(/[ \t]/g,"");
       // Unknown binding families must report "unreviewed", even when
       // declared as [[arrays]]; allow known sections only in their own shape.
-      if(!KNOWN.has(m[2]) && !INERT_SECTIONS.has(m[2]))
-        throw Error(config+":"+(index+1)+": unreviewed TOML section "+m[2]);
-      if(ARRAY_SECTIONS.has(m[2]) && m[1]!=="[[")
-        throw Error(config+":"+(index+1)+": expected array section "+m[2]);
-      if(!ARRAY_SECTIONS.has(m[2]) && m[1]!=="[")
-        throw Error(config+":"+(index+1)+": expected singleton section "+m[2]);
+      if(!KNOWN.has(section) && !INERT_SECTIONS.has(section))
+        throw Error(config+":"+(index+1)+": unreviewed TOML section "+section);
+      if(ARRAY_SECTIONS.has(section) && m[1]!=="[[")
+        throw Error(config+":"+(index+1)+": expected array section "+section);
+      if(!ARRAY_SECTIONS.has(section) && m[1]!=="[")
+        throw Error(config+":"+(index+1)+": expected singleton section "+section);
       // Static-only SPA templates have no runtime Worker to own these resources.
       // Updating the inventory alongside the config must not waive that boundary.
-      if(STATIC_ONLY_CONFIGS.has(config) && (ARRAY_SECTIONS.has(m[2]) || m[2]==="triggers"))
-        throw Error(config+":"+(index+1)+": static-only template cannot declare runtime section "+m[2]+" (review required)");
+      if(STATIC_ONLY_CONFIGS.has(config) && (ARRAY_SECTIONS.has(section) || section==="triggers"))
+        throw Error(config+":"+(index+1)+": static-only template cannot declare runtime section "+section+" (review required)");
       if(m[1]==="[") {
-        if(singletonSections.has(m[2]))
-          throw Error(config+":"+(index+1)+": duplicate TOML section "+m[2]);
-        singletonSections.add(m[2]);
+        if(singletonSections.has(section))
+          throw Error(config+":"+(index+1)+": duplicate TOML section "+section);
+        singletonSections.add(section);
       }
-      blocks.push({section:m[2],fields:Object.create(null),line:index+1});
+      blocks.push({section:section,fields:Object.create(null),line:index+1});
       return;
     }
     const block=blocks.at(-1), m=/^([A-Za-z_][\w-]*)\s*=\s*(.+)$/.exec(line);
