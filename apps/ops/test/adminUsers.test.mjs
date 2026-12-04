@@ -872,7 +872,7 @@ test("MIG-0731 U02b: BAN confirmation locks editor controls without disabling ca
     onConfirm() {},
     onCancel() {},
   }));
-  const cancel = markup.match(/<button[^>]*>キャンセル<\\/button>/)?.[0];
+  const cancel = markup.match(/<button[^>]*>キャンセル<\/button>/)?.[0];
   assert.ok(cancel);
   assert.doesNotMatch(cancel, /disabled/);
   assert.doesNotMatch(markup, /処理中/);
