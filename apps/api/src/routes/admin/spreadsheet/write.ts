@@ -2229,7 +2229,9 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
   } catch {
     throw new Error("spreadsheet_catalog_read_failed");
   }
-  const resolved = buildSpreadsheetWriteContextFromCatalog(def, catalog, now);
+  // The combined receipt is not cacheable until both its catalog and
+  // before-image (including an explicit absence) are proven complete.
+  const resolved = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
   const { ctx, foreignKeys } = resolved;
   if (ctx.def.mode !== "editable" ||
       ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
@@ -2240,7 +2242,6 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
   // validation precedence even when no before-image exists. Reuse the
   // admitted mutation receipt rather than validating it a second time.
   const prepared = prepareSpreadsheetGuardedCrudMutation(ctx, body, operatorId);
-  if ((snapshotCount as number) === 0) throw new Error("row_not_found");
 
   let beforeValues: Record<string, unknown> | null = null;
   for (const candidate of receiptRows) {
@@ -2265,7 +2266,16 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
     }
   }
   if (!beforeValues) throw new Error("invalid_snapshot");
+  if ((snapshotCount as number) === 0) {
+    // A genuine LEFT JOIN absence consists entirely of NULL snapshot cells.
+    if (ctx.columns.some(column => beforeValues?.[column.name] !== null)) {
+      throw new Error("invalid_snapshot");
+    }
+    writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+    throw new Error("row_not_found");
+  }
   const before = snapshotSpreadsheetRawRow(ctx, { id }, beforeValues);
+  writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
   return { ctx, foreignKeys, before, prepared };
 }
 

@@ -3782,6 +3782,86 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+
+  test("MIG-0638 RH-004/006: failed combined catalog snapshot receipts never warm the write cache", async () => {
+    for (const method of ["PATCH", "DELETE"]) {
+      for (const fault of ["incomplete", "contradictory", "invalid-number", "inconsistent-absence", "absent-cell"]) {
+        resetAllCaches();
+        const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+        const originalPrepare = honoD1.prepare;
+        let combinedReads = 0, injected = 0, fail = true;
+        const state = () => ({
+          rows: honoSqlite.prepare("SELECT * FROM software_catalog ORDER BY id").all(),
+          audits: allAudits(honoSqlite), queue: allQueueRows(honoSqlite),
+        });
+        const before = state();
+        const stats = { ...honoD1.stats };
+        const payload = { table: "software_catalog", primaryKey: { id: "sw-base" },
+          ...(method === "PATCH" ? { column: "normalized_name", value: "recovered" } : {}) };
+        try {
+          honoD1.prepare = sql => {
+            const stmt = originalPrepare(sql);
+            if (!sql.includes('SELECT * FROM "software_catalog" WHERE "id" = ? LIMIT 2') ||
+                !sql.includes("__mig0638_catalog_snapshot_count")) return stmt;
+            return { ...stmt, bind(...params) {
+              const bound = stmt.bind(...params);
+              return { ...bound, async all() {
+                combinedReads++;
+                const receipt = await bound.all();
+                if (!fail) return receipt;
+                injected++;
+                const rows = receipt.results.map(row => ({ ...row }));
+                assert.ok(rows.length > 1);
+                if (fault === "incomplete") delete rows[0].normalized_name;
+                if (fault === "contradictory") rows[1].normalized_name = "different";
+                if (fault === "invalid-number") rows[0].created_at = Infinity;
+                if (fault === "inconsistent-absence" || fault === "absent-cell") {
+                  for (const row of rows) {
+                    for (const key of Object.keys(row).filter(k => !k.startsWith("__mig0638_"))) {
+                      row[key] = null;
+                    }
+                    row.__mig0638_catalog_snapshot_count = 0;
+                  }
+                  if (fault === "inconsistent-absence") {
+                    for (const row of rows) row.name = "not an absence";
+                  } else delete rows[0].name;
+                }
+                return { ...receipt, results: rows };
+              } };
+            } };
+          };
+          const rejected = await callHono(method, "/data", payload);
+          assert.equal(rejected.status, 500, method + " " + fault);
+          assert.deepEqual(rejected.body, { error: "internal_error" });
+          assert.match(rejected.headers.get("cache-control"), /private.*no-store/);
+          assert.equal(combinedReads, 1);
+          assert.equal(injected, 1);
+          assert.equal(honoD1.stats.reads - stats.reads, 4);
+          assert.equal(honoD1.stats.writes, stats.writes);
+          assert.equal(honoD1.stats.batches, stats.batches);
+          assert.deepEqual(state(), before);
+          fail = false;
+          // Without resetting caches, a healthy request must take the same
+          // combined cold read, not a warm path based on the failed receipt.
+          const recovered = await callHono(method, "/data", payload);
+          assert.equal(recovered.status, 200, recovered.text);
+          assert.equal(combinedReads, 2);
+          assert.equal(injected, 1);
+          assert.equal(honoD1.stats.reads - stats.reads, 8);
+          assert.equal(honoD1.stats.writes, stats.writes);
+          assert.equal(honoD1.stats.batches, stats.batches + 1);
+          assert.equal(allAudits(honoSqlite).length, before.audits.length + 1);
+          assert.deepEqual(allQueueRows(honoSqlite), before.queue);
+        } finally {
+          honoD1.prepare = originalPrepare;
+          resetAllCaches();
+          curSqlite.close();
+          honoSqlite.close();
+        }
+      }
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
