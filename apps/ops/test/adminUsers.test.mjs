@@ -912,6 +912,7 @@ test("MIG-0731 U02b: an open BAN confirmation stays cancelable and freezes under
     const dialog = target.querySelector('[role="alertdialog"]');
     assert.ok(dialog);
     assert.equal(reason.disabled, true, "the confirmed reason cannot change behind the modal");
+    assert.equal(open.disabled, true, "the BAN trigger is disabled while its confirmation is open");
     const role = [...target.querySelectorAll("button")].find(button => button.textContent === "moderator");
     assert.equal(role.disabled, true, "other privileged mutations stay disabled while confirmation is open");
     const cancel = [...dialog.querySelectorAll("button")].find(button => button.textContent === "キャンセル");

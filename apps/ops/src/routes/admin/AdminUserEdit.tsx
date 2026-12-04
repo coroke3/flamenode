@@ -196,7 +196,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
                 setBanConfirmReason(null);
               }} />
             <button type="button" className="fn-btn fn-btn-danger fn-btn-sm"
-              disabled={locked || !banReason.trim()}
+              disabled={controlsLocked || !banReason.trim()}
               onClick={() => { if (!controlsLocked && banReason.trim()) setBanConfirmReason(banReason.trim()); }}>BAN</button>
           </div>}
       </section>
