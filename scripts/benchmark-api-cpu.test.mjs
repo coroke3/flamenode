@@ -14,7 +14,7 @@ import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
   requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery, requireBenchmarkInspectorIdentity,
-  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses,
+  assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses, assertNewBenchmarkReportPath, writeBenchmarkReportExclusive,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
   BUDGETS_MS, KINDS, MIN_SAMPLES, QUIET_BASELINE_MAX_MS, ROUTE_INVENTORY, SEED, WARM_KINDS, aggregate, applyBudgetVerdicts, benchmarkRequestHeaders, benchmarkRequestEnv, enforceCpuMeasurementEnvironment, enforceCpuCampaignHostContract, buildPendingScenarios, buildScenarios, buildAdminLikeCountDriftScenario, LIKE_COUNT_DRIFT_SCENARIO_ID, likeCountDriftResponseMismatch, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, buildAdminNotificationFailedVolumeScenario, notificationFailedVolumeResponseMismatch, RESERVATION_GROUP_USER_MIX_SCENARIO_ID, buildAdminReservationGroupUserMixScenario, reservationGroupUserMixResponseMismatch, healthDiagnosticBodyContractMismatch, createInprocTarget, openInprocBenchmarkTarget, recordColdRecorderResult, createReplayTarget, openReplayTarget, createReplayInputScope, runCold, runScenario, validateCpuProfilerCalibration, requireCalibrationCpuMs, requireInspectorResult, summarizeCpuProfile, summarizeMeasuredCpuProfile, createInspectorSession, waitForInspectorOpen, fetchWithDeadline, waitForChildExit, eventExportCacheRequestUrls, judge, parseArgs, selectBenchmarkScenarios, percentile, playlistResponseMismatch, templateResponseMismatch, noopResponseMismatch, sessionResponseMismatch, sessionTransportReceiptMismatch, renderMarkdown, returnedRows, replayIdentity, replayEvidenceMismatch, requireBenchmarkControl, requireBenchmarkOkReceipt, snapshotReplayResult, snapshotReplayScript, summarize, workerSource, wranglerProfilerSource, replayProfilerSource,
@@ -3163,6 +3163,90 @@ test("MIG-0639: numeric CLI preflight rejects unsafe counts and invalid local en
     assert.doesNotThrow(() => parseArgs([...skip, "--samples", "11111"]));
     assert.throws(() => parseArgs([...skip, "--samples", "11112"]), /campaign invocation capacity exceeded/);
     assert.doesNotThrow(() => parseArgs([...kv, ...output, "--dry-run", "--samples", String(Number.MAX_SAFE_INTEGER)]));
+  }
+});
+
+test("MIG-0639: CPU and native KV reports never overwrite existing evidence", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-report-exclusive-"));
+  const old = path.join(dir, "old.json");
+  const next = path.join(dir, "next.json");
+  const prior = '{"receipt":"original"}';
+  const replacement = '{"receipt":"new"}';
+  const assertOccupied = output => {
+    assert.throws(() => assertNewBenchmarkReportPath(output), /output already exists/);
+    assert.throws(() => writeBenchmarkReportExclusive(output, replacement), error => error.code === "EEXIST");
+  };
+  try {
+    fs.writeFileSync(old, prior);
+    assertOccupied(old);
+    assert.equal(fs.readFileSync(old, "utf8"), prior);
+    assert.throws(() => assertNewBenchmarkReportPath(""), /nonempty --out path/);
+    assert.throws(() => assertNewBenchmarkReportPath("bad\0path"), /nonempty --out path/);
+    assert.throws(() => assertNewBenchmarkReportPath(null), /nonempty --out path/);
+    assert.throws(() => assertNewBenchmarkReportPath(path.join(dir, "missing", "r.json")), /parent must be an existing directory/);
+    assert.throws(() => assertNewBenchmarkReportPath(dir), /output already exists/);
+
+    const hard = path.join(dir, "hard.json");
+    fs.linkSync(old, hard);
+    assertOccupied(hard);
+    assert.equal(fs.readFileSync(old, "utf8"), prior);
+    if (process.platform !== "win32") {
+      const link = path.join(dir, "link.json");
+      const absent = path.join(dir, "absent.json");
+      const dangling = path.join(dir, "dangling.json");
+      fs.symlinkSync(old, link);
+      fs.symlinkSync(absent, dangling);
+      assertOccupied(link);
+      assertOccupied(dangling);
+      assert.equal(fs.readFileSync(old, "utf8"), prior);
+      assert.equal(fs.existsSync(absent), false);
+    }
+
+    // A competing writer can occupy a path after the preflight.
+    assert.doesNotThrow(() => assertNewBenchmarkReportPath(next));
+    assert.equal(fs.existsSync(next), false);
+    fs.writeFileSync(next, prior);
+    assert.throws(() => writeBenchmarkReportExclusive(next, replacement), error => error.code === "EEXIST");
+    assert.equal(fs.readFileSync(next, "utf8"), prior);
+    const fresh = path.join(dir, "fresh.json");
+    assert.doesNotThrow(() => assertNewBenchmarkReportPath(fresh));
+    writeBenchmarkReportExclusive(fresh, replacement);
+    assert.equal(fs.readFileSync(fresh, "utf8"), replacement);
+    assertOccupied(fresh);
+    assert.equal(fs.readFileSync(fresh, "utf8"), replacement);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MIG-0639: occupied output stops either CLI before acquisition; dry-run does not write", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-report-cli-"));
+  const output = path.join(dir, "receipt.json");
+  const prior = '{"receipt":"original"}';
+  fs.writeFileSync(output, prior);
+  const script = fileURLToPath(new URL("./benchmark-api-cpu.mjs", import.meta.url));
+  try {
+    for (const args of [
+      ["--mode", "inproc", "--only", "BASELINE"],
+      ["--mode", "wrangler", "--d1", "sim", "--operation-mode-kv", "canonical"],
+    ]) {
+      const common = [script, ...args, "--samples", "1", "--warmup", "0", "--skip-cold", "--out", output];
+      const run = dry => spawnSync(process.execPath, [...common, ...(dry ? ["--dry-run"] : [])], {
+        encoding: "utf8", timeout: 15000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
+      });
+      const rejected = run(false);
+      assert.equal(rejected.error, undefined);
+      assert.equal(rejected.status, 1);
+      assert.equal(rejected.stdout, "");
+      assert.match(rejected.stderr, /output already exists/);
+      assert.equal(fs.readFileSync(output, "utf8"), prior);
+      const dry = run(true);
+      assert.equal(dry.error, undefined);
+      assert.equal(dry.status, 0, dry.stderr);
+      assert.equal(fs.readFileSync(output, "utf8"), prior);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

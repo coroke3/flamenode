@@ -5680,6 +5680,27 @@ export function readBenchmarkCheckout(cwd = REPO_ROOT, env = process.env) {
   );
 }
 
+// Raw observations are irreplaceable. Reject occupied or unusable output
+// paths before expensive acquisition, then use an exclusive create at the
+// actual write (the preflight alone cannot prevent a concurrent creator).
+export function assertNewBenchmarkReportPath(outputPath) {
+  if (typeof outputPath !== "string" || outputPath.length === 0 || outputPath.includes("\0")) {
+    throw new Error("benchmark report requires a nonempty --out path");
+  }
+  if (fs.lstatSync(outputPath, { throwIfNoEntry: false }) !== undefined) {
+    throw new Error("benchmark report output already exists; choose a new --out path");
+  }
+  if (!fs.statSync(path.dirname(outputPath), { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error("benchmark report output parent must be an existing directory");
+  }
+}
+
+export function writeBenchmarkReportExclusive(outputPath, serialized) {
+  // Never truncate a prior receipt, hard link or symlink target, even if
+  // the path became occupied after the initial preflight.
+  fs.writeFileSync(outputPath, serialized, { encoding: "utf8", flag: "wx" });
+}
+
 async function runOperationModeKvCli(plan, opts) {
   const fixture = buildOperationModeMirrorFixture(opts.operationModeKvCase);
   const label = "LOCAL NATIVE KV DIAGNOSTIC ONLY — NOT MIG-0639 / PRODUCTION ACCEPTANCE";
@@ -5704,7 +5725,7 @@ async function runOperationModeKvCli(plan, opts) {
     expiryWaitMs: 31000, localNativeKv: true, migrationAcceptance: false, productionAcceptance: false },
     baseline, summary, ...collected };
   console.log(JSON.stringify(report, null, 2));
-  if (opts.out) fs.writeFileSync(opts.out, JSON.stringify(report, null, 2));
+  if (opts.out) writeBenchmarkReportExclusive(opts.out, JSON.stringify(report, null, 2));
   if (summary.verdict !== "LOCAL_DIAGNOSTIC_WITHIN_S2") process.exitCode = 2;
 }
 
@@ -5780,6 +5801,7 @@ export function reconcileBenchmarkCampaignSelection(meta, results) {
 
 export async function main(argv) {
   const opts = parseArgs(argv);
+  if (!opts.dryRun && opts.out !== null) assertNewBenchmarkReportPath(opts.out);
   const plan = { adminToken: `bench-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
     ...(opts.only?.some(id => id === "AUTHJS-SESSION-FRESH" || id === "AUTHJS-SESSION-ACCESS") ? { authJsSession: true } : {}) };
   if (opts.operationModeKv) return runOperationModeKvCli(plan, opts);
@@ -5876,7 +5898,7 @@ export async function main(argv) {
   const md = renderMarkdown(results, { digits: target.digits, label: target.name === "inproc" ? "Node proxy, not workerd" : "local workerd, observed profiler resolution" });
   console.log(`# ${meta.label}\n\n${json(meta)}\n\n${md}`);
   if (opts.out) {
-    fs.writeFileSync(opts.out, json(createBenchmarkJsonReport(meta, results), null, 2));
+    writeBenchmarkReportExclusive(opts.out, json(createBenchmarkJsonReport(meta, results), null, 2));
   }
   if (meta.cleanupFailed) {
     console.error("WARNING: benchmark target cleanup failed. Results are diagnostic only.");
