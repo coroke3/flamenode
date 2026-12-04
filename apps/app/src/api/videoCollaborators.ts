@@ -120,6 +120,8 @@ export async function getEditPermissions({
   if (response.status !== 200) return { status: "unavailable" };
 
   try {
+    // A 200 carrying Content-Range is not the complete private inventory.
+    if (response.headers.get("content-range") !== null) return { status: "invalid" };
     const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (mime !== "application/json") return { status: "invalid" };
     const body = await response.json();
@@ -219,6 +221,10 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike): FetchLike {
       throw new Error("unknown collaborator write outcome");
     }
     if (response.status === 200) {
+      // A partial receipt cannot establish a committed mutation.
+      if (response.headers.get("content-range") !== null) {
+        throw new Error("untrusted partial collaborator write receipt");
+      }
       const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
       if (mime !== "application/json") {
         throw new Error("untrusted collaborator write media type");

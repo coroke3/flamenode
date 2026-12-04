@@ -122,6 +122,28 @@ test("MIG-0715 U01: private GET validates media type, redirect and resource befo
   }
 });
 
+test("MIG-0715 U01: a 200 Content-Range receipt is invalid before private JSON is consumed", async () => {
+  const body = { kind: "no_access", privilegeMode: "normal" };
+  for (const range of ["bytes 0-9/10", "bytes 0-9/100", "bytes */100", "", "unexpected"]) {
+    let calls = 0, reads = 0;
+    const got = await getEditPermissions({
+      videoId: "A", privilegeModes: [], fetchFn: async (_url, init) => {
+        calls++;
+        assert.equal(init.redirect, "manual");
+        return { status: 200, ok: true, redirected: false,
+          headers: new Headers({ "content-type": "application/json", "Content-Range": range }),
+          json: async () => { reads++; return body; } };
+      },
+    });
+    assert.deepEqual(got, { status: "invalid" }, range);
+    assert.equal(calls, 1);
+    assert.equal(reads, 0);
+  }
+  assert.deepEqual(await getEditPermissions({
+    videoId: "A", privilegeModes: [], fetchFn: async () => res(200, body),
+  }), ok(body));
+});
+
 test("MIG-0715 U01: non-final, opaque and contradictory private GET receipts cannot preserve old authority", async () => {
   const body = { kind: "no_access", privilegeMode: "normal" };
   const invalid = [
@@ -202,6 +224,9 @@ test("MIG-0715 U03b: actual private GET transport evicts old inventory after a n
   const priorFetch = globalThis.fetch;
   for (const invalid of [
     () => res(206, permissionReceipt("A", "partial")),
+    () => new Response(JSON.stringify(permissionReceipt("A", "partial")), {
+      status: 200, headers: { "content-type": "application/json", "Content-Range": "bytes 0-9/100" },
+    }),
     () => res(302, null),
     () => ({ status: 0, ok: false, type: "opaqueredirect", redirected: false,
       json: async () => assert.fail("opaque redirect must not be read") }),
@@ -496,6 +521,43 @@ test("MIG-0715 U02: enforce canonical permission write bounds and typed fields b
   assert.equal(calls,13);
 });
 
+
+test("MIG-0715 U02/U04: typed permission preflight and complete write acknowledgement compose", async () => {
+  const single = { videoId: "v", xUserId: "@Person", displayName: "共同作者", canEdit: true, notify: false };
+  const batch = { videoId: "v", notify: false,
+    intents: [{ x_user_id: "@Person", display_name: "共同作者", intent: "off" }] };
+  for (const [method, dispatch, input, invalid, summary] of [
+    ["PUT", upsertVideoCollaborator, single, { ...single, notify: "false" },
+      { granted: ["共同作者"], revoked: [], unchanged: 0 }],
+    ["POST", applyVideoCollaboratorPermissionsBatch, batch,
+      { ...batch, intents: [...batch.intents, { ...batch.intents[0], x_user_id: "https://x.com/person" }] },
+      { granted: [], revoked: ["共同作者"], unchanged: 0 }],
+  ]) {
+    for (const range of [null, "", "bytes 0-9/100"]) {
+      for (const [status, expected] of [[200, range === null ? "ok" : "unavailable"], [401, "anonymous"], [409, "ok"], [503, "unavailable"]]) {
+        let calls = 0, reads = 0;
+        const fetchFn = async (path, init) => {
+          calls++;
+          assert.equal(path, "/api/videos/v/collaborators/" + (method === "PUT" ? "person" : "batch"));
+          assert.equal(init.method, method);
+          assert.equal(init.redirect, "error");
+          const headers = new Headers({ "content-type": "application/json" });
+          if (range !== null) headers.set("Content-Range", range);
+          return { status, ok: status === 200, redirected: false, type: "basic", headers,
+            json: async () => { reads++; return status === 200
+              ? { ok: true, videoId: "v", ...summary }
+              : { ok: false, message: "conflict" }; } };
+        };
+        assert.equal((await dispatch(invalid, fetchFn)).status, "invalid");
+        assert.equal(calls, 0);
+        assert.equal((await dispatch(input, fetchFn)).status, expected);
+        assert.equal(calls, 1);
+        assert.equal(reads, status === 409 || (status === 200 && range === null) ? 1 : 0);
+      }
+    }
+  }
+});
+
 test("MIG-0715 U02 preserves explicit 409/403 denial and distinguishes network/auth/invalid JSON", async () => {
   const payload = {
     videoId: "v", xUserId: "valid", displayName: "A",
@@ -525,6 +587,51 @@ const permissionReceipt = (id, title) => ({
     x_user_id: "coauthor", user_id: null, display_name: "private-" + title, can_edit: 1,
     is_public_member: 0, has_discord_link: false, can_notify: false,
   }], publicMembers: [], truncated: false,
+});
+
+
+test("MIG-0715 U03b: retired effect scopes cannot dispatch deferred private reads", async () => {
+  for (const retireBeforeDispatch of [false, true]) {
+    const container = dom.window.document.createElement("div");
+    const root = createRoot(container);
+    const retirement = createPermissionDocumentRetirement();
+    const events = new dom.window.EventTarget();
+    const requests = [];
+    const load = async options => {
+      requests.push(options);
+      return ok(permissionReceipt("A", "deferred-read"));
+    };
+    function RetireAfterMount() {
+      React.useEffect(() => {
+        if (retireBeforeDispatch) retirement.retire();
+      }, []);
+      return null;
+    }
+    try {
+      await act(async () => {
+        root.render(React.createElement(React.StrictMode, null,
+          React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions"] },
+            React.createElement(Routes, null, React.createElement(Route, {
+              path: "/dashboard/edit/:id/permissions",
+              element: React.createElement(Permissions, {
+                load, reload: () => {}, retirementForTest: retirement, retirementEventsForTest: events,
+              }),
+            }))),
+          React.createElement(RetireAfterMount)));
+      });
+      await flush();
+      assert.equal(requests.length, retireBeforeDispatch ? 0 : 1);
+      assert.ok(requests.every(request => !request.signal.aborted));
+      if (retireBeforeDispatch) {
+        assert.doesNotMatch(container.textContent, /private-deferred-read/);
+        assert.match(container.textContent, /以前の情報と変更操作は非表示/);
+      } else {
+        assert.match(container.textContent, /private-deferred-read/);
+      }
+    } finally {
+      await act(async () => root.unmount());
+    }
+  }
 });
 
 test("MIG-0715 U01: GET refuses a schema-valid receipt for a different video", async () => {
@@ -1306,6 +1413,21 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
       assert.equal(requests, 1);
       assert.equal(reads, 1, "parse the contradictory receipt once");
     }
+    // Even complete-looking JSON with Content-Range cannot acknowledge a write.
+    for (const range of ["bytes 0-9/10", "bytes 0-9/100", "bytes */100", "", "unexpected"]) {
+      for (const ok of [true, false]) {
+        let requests = 0, reads = 0;
+        assert.deepEqual(await call(async (_url, init) => {
+          requests++;
+          assert.equal(init.redirect, "error");
+          return { status: 200, ok: true, redirected: false,
+            headers: new Headers({ "content-type": "application/json", "Content-Range": range }),
+            json: async () => { reads++; return { ok, videoId: "v" }; } };
+        }), { status: "unavailable" });
+        assert.equal(requests, 1);
+        assert.equal(reads, 0);
+      }
+    }
     // Restore the earlier reviewed MIME check without changing 4xx/401 mapping.
     for (const mime of [null, "text/plain", "text/html", "application/jsonp", "application/problem+json"]) {
       let requests = 0, reads = 0;
@@ -1313,7 +1435,7 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
         requests++;
         assert.equal(init.redirect, "error");
         return { status: 200, ok: true, redirected: false,
-          headers: { get: () => mime },
+          headers: { get: name => name === "content-type" ? mime : null },
           json: async () => { reads++; return { ok: true, videoId: "v" }; } };
       }), { status: "unavailable" });
       assert.equal(requests, 1);
@@ -1323,7 +1445,7 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
       const body = { ok: true, videoId: "v", unchanged: 1 };
       let reads = 0;
       assert.deepEqual(await call(async () => ({
-        status: 200, ok: true, redirected: false, headers: { get: () => mime },
+        status: 200, ok: true, redirected: false, headers: { get: name => name === "content-type" ? mime : null },
         json: async () => { reads++; return body; },
       })), { status: "ok", data: body });
       assert.equal(reads, 1);
