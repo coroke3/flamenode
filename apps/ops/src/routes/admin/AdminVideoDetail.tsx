@@ -401,7 +401,9 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
   const { id = "" } = useParams<{ id: string }>();
   const { search } = useLocation();
   const navigate = useNavigate();
-  const eventId = React.useMemo(() => new URLSearchParams(search).get("event") || null, [search]);
+  // CURRENT firstSearchParamValue: the first value wins, with edge whitespace removed.
+  // Bind GET, return link, mutation scope and readback to the same review context.
+  const eventId = React.useMemo(() => new URLSearchParams(search).get("event")?.trim() || null, [search]);
   const [refreshKey, setRefreshKey] = React.useState(0);
   const refresh = React.useCallback(() => setRefreshKey(x => x + 1), []);
   const load = React.useCallback(

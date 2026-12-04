@@ -2005,7 +2005,15 @@ test("MIG-0729 U02: approve-next receipts preserve CURRENT last-item fallback an
 });
 
 test("MIG-0729 U02: last pending video returns to the scoped review queue without document reload", async () => {
-  for(const eventId of ["","event/1"]){
+  for(const [search,eventId] of [
+    ["",""],
+    ["?event=event%2F1","event/1"],
+    ["?event=%20event%2F1%20&event=other","event/1"],
+    ["?event=%E3%80%80event%2F1%C2%A0&event=other","event/1"],
+    ["?event=%20%20&event=other",""],
+    ["?event=&event=other",""],
+    ["?"+new URLSearchParams([["event"," 日本語 & space "],["event","other"]]),"日本語 & space"],
+  ]){
     await withMutationDom(async({dom,root})=>{
       const requests=[];
       const eventQuery=eventId?"&event="+encodeURIComponent(eventId):"";
@@ -2027,11 +2035,13 @@ test("MIG-0729 U02: last pending video returns to the scoped review queue withou
         const location=useLocation();
         return React.createElement("output",{id:"queue-location"},location.pathname+location.search);
       }
-      const route="/admin/videos/video-1"+(eventId?"?event="+encodeURIComponent(eventId):"");
+      const route="/admin/videos/video-1"+search;
       await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:[route]},
         React.createElement(Probe),React.createElement(Routes,null,
           React.createElement(Route,{path:"/admin/videos/:id",element:React.createElement(AdminVideoDetail,{fetchFn})}),
           React.createElement(Route,{path:"/admin/videos",element:React.createElement(AdminVideos,{fetchFn})})))));
+      const back=[...dom.window.document.querySelectorAll("a")].find(a=>a.textContent.trim()==="作品一覧へ");
+      assert.equal(back?.getAttribute("href"),eventId?expected:"/admin/videos");
       const next=[...dom.window.document.querySelectorAll("button")].find(b=>b.textContent.trim()==="承認して次へ");
       assert.ok(next);
       await React.act(async()=>next.click());
