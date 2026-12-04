@@ -87,7 +87,14 @@ function validResolvedEditMode(page: EditPageWithHeader, requested: PrivilegeMod
 // sections. Visibility and collaboration permissions are separate controls;
 // a contradictory summary must not alter the warning or submit-blocked copy.
 function validEditAccessSummary(page: EditPageWithHeader): boolean {
+  // requireAuth denies banned sessions before either private edit handler.
+  // A contradictory 200 receipt is unavailable, not an authoritative ban.
+  if (page.user.is_banned !== 0) return false;
   const sections = page.access.sections;
+  // CURRENT and Hono disclose collaborator management details only with
+  // video.permissions. Reject a contradictory receipt before any private
+  // shell, continuation, or prospective VideoForm can consume it.
+  if (page.kind === "edit" && !sections.permissions && page.permissionSummary !== null) return false;
   const expected = sections.identity || sections.basics || sections.youtube || sections.credits ||
     sections.descriptions || sections.members || sections.memberChapters || sections.primaryEvent;
   return page.access.canEditAnySection === expected;

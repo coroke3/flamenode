@@ -1933,3 +1933,69 @@ test("MIG-0717 U02c: contradictory editor controls hide the private shell and re
   assert.equal(requests.length,2);
   assert.equal(container.querySelector("h1").textContent,"PRIVATE_CONTROL_FIXTURE");
 });
+
+test("MIG-0717 U02c: private editor receipts require a non-banned session and authorized collaborator summary", async () => {
+  for (const mode of ["normal", "event", "admin"]) {
+    for (const permissions of [false, true]) {
+      const a = access({ privilegeMode: mode, canOfferEventMode: mode === "event",
+        sections: { permissions } });
+      const role = mode === "admin" ? "admin" : "user";
+      for (const is_banned of [0, 1, -1, 2, 0.5]) {
+        for (const summary of [null, permissionSummary()]) {
+          const page = editPage({ access: a, user: user({ role, is_banned }), permissionSummary: summary });
+          const allowed = is_banned === 0 && (permissions || summary === null);
+          let calls = 0;
+          const api = createVideoEditApi(async path => {
+            calls++;
+            return json(isOptions(path) ? options() : page);
+          });
+          const result = await readEditSnapshot({ api, videoId: "video-1", mode, signal: new AbortController().signal });
+          assert.equal(result.status, allowed ? "ok" : "unavailable");
+          assert.equal(calls, allowed ? 2 : 1, "invalid receipt must not read options");
+          const projected = buildEditFormInput({ kind: "editable", page, options: options() }, "https://public.example.invalid");
+          assert.equal(projected !== null, allowed, "data-only seam uses the same gate");
+        }
+      }
+    }
+    for (const is_banned of [0, 1, -1, 2, 0.5]) {
+      const page = { kind: "switch_only", user: user({ role: mode === "admin" ? "admin" : "user", is_banned }),
+        access: access({ privilegeMode: mode, canOfferEventMode: mode === "event",
+          sections: enabledSections(), canEditAnySection: false }),
+        video: header(), message: "switch_event", events: [] };
+      let calls = 0;
+      const api = createVideoEditApi(async () => { calls++; return json(page); });
+      const result = await readEditSnapshot({ api, videoId: "video-1", mode, signal: new AbortController().signal });
+      assert.equal(result.status, is_banned === 0 ? "ok" : "unavailable");
+      assert.equal(calls, 1);
+    }
+  }
+});
+
+test("MIG-0717 U02c: denied summary and banned private receipts never render the edit shell", async (t) => {
+  const a = access({ sections: { permissions: false } });
+  const good = editPage({ access: a, video: { ...editPage().video, title: "PRIVATE_EDIT_RECEIPT" } });
+  const invalid = { ...good, permissionSummary: permissionSummary({ displayNames: "PRIVATE_COLLAB_RECEIPT" }) };
+  let requests = [];
+  const make = page => createVideoEditApi(async path => {
+    requests.push(path); return json(isOptions(path) ? options() : page);
+  });
+  const { container, render } = await mountEdit(t, make(invalid));
+  assertUnavailableEditShell(container);
+  assert.doesNotMatch(container.textContent, /PRIVATE_(EDIT|COLLAB)_RECEIPT/);
+  assert.equal(requests.length, 1);
+  requests = [];
+  await render({ api: make({ ...good, user: { ...good.user, is_banned: 1 } }) });
+  assertUnavailableEditShell(container);
+  assert.doesNotMatch(container.textContent, /PRIVATE_EDIT_RECEIPT/);
+  assert.equal(requests.length, 1);
+  requests = [];
+  await render({ api: make(good) });
+  assert.equal(container.querySelector("h1").textContent, "PRIVATE_EDIT_RECEIPT");
+  assert.equal(container.querySelector("#video-collab-perms"), null);
+  assert.equal(requests.length, 2);
+  // A real 403 retains the established banned-state behavior, distinct from
+  // a contradictory successful response.
+  const denied = await readEditSnapshot({ api: createVideoEditApi(async () => json({ error: "Forbidden" }, 403)),
+    videoId: "video-1", mode: "normal", signal: new AbortController().signal });
+  assert.equal(denied.status, "banned");
+});
