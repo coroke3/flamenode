@@ -176,3 +176,41 @@ test("MIG-0650 U03d-2g: Next writer invokes shared projection, retaining canonic
   assert.doesNotMatch(legacy, /const existingPublicByXId = new Map/);
   assert.doesNotMatch(legacy, /const nextMembers: Array</);
 });
+
+
+test("MIG-0650 U03d-2g: indexed X-ID and name-fallback projections retain first public ID and exact carry metadata", () => {
+  const existing = Object.freeze([
+    Object.freeze(row("first", { x_user_id: "former_alice", name: " ＡＬＩＣＥ ", can_edit: 1,
+      edit_granted_by_auth_user_id: "first-granter", edit_granted_at: 0, edit_updated_at: 10 })),
+    Object.freeze(row("second", { x_user_id: "alice", name: "alice", can_edit: 0 })),
+    Object.freeze(row("named", { name: " Ｂｅｔａ ", can_edit: 1,
+      edit_granted_by_auth_user_id: "name-granter", edit_granted_at: 21, edit_updated_at: 22 })),
+  ]);
+  const hidden = Object.freeze(row("hidden", { x_user_id: "former_alice", is_public_member: 0,
+    can_edit: 1, edit_granted_by_auth_user_id: "hidden-granter", edit_granted_at: 30, edit_updated_at: 31 }));
+  const known = new Set(["alice"]);
+  const carry = new Map([["alice", hidden]]);
+  const inputs = [
+    [[], [], [], []],
+    [[member("Alice new", "@ALICE"), member("Other", "outsider"), member("Second", "OUTSIDER")],
+      ["first", "vm_generated_1", "vm_generated_2"], ["hidden-granter", null, null], ["outsider"]],
+    [[member("alice"), member("beta"), member("No match")],
+      ["first", "named", "vm_generated_1"], ["first-granter", "name-granter", null], []],
+    [[member("Alice new", "alice"), member("beta", " "), member("alice")],
+      ["first", "named", "first"], ["hidden-granter", "name-granter", "first-granter"], []],
+  ];
+  for (const [submitted, ids, granters, pending] of inputs) {
+    const members = Object.freeze(submitted.map(Object.freeze));
+    const result = build({ members, existingPublic: existing, permissionCarryByXId: carry, existingXIds: known });
+    assert.deepEqual(result.nextMembers.map(value => value.id), ids);
+    assert.deepEqual(result.nextMembers.map(value => value.edit_granted_by_auth_user_id), granters);
+    assert.deepEqual(result.nextMembers.map(value => value.edit_granted_at), granters.map(granter =>
+      granter === "first-granter" ? 0 : granter === "name-granter" ? 21 : granter === "hidden-granter" ? 30 : null));
+    assert.deepEqual(result.nextMembers.map(value => value.order_index), ids.map((_, index) => index));
+    assert.deepEqual(result.newXUsers.map(value => value.id), pending);
+    assert.ok(result.newXUsers.every(value => value.approval_status === "pending"));
+    assert.equal(result.generated, ids.filter(id => id.startsWith("vm_generated_")).length);
+    assert.deepEqual([...known], ["alice"]);
+    assert.deepEqual([...carry], [["alice", hidden]]);
+  }
+});

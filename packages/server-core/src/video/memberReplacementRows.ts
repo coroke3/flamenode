@@ -38,6 +38,11 @@ export function buildVideoMemberReplacementRows(input: {
     canonicalIdentity, normalizeXId, generateMemberId,
   } = input;
 
+  // The host supplies normalized, materialized member DTOs and a pure X-ID
+  // normalizer. Cache that normalization once and skip the name lookup index
+  // when no submitted member can use the name fallback.
+  const submittedXIds = members.map((member) => normalizeXId(member.x_user_id) || null);
+  const needsNameIndex = submittedXIds.includes(null);
   const existingPublicByXId = new Map<string, MemberRow>();
   const existingPublicByName = new Map<string, MemberRow>();
   for (const row of existingPublic) {
@@ -45,9 +50,11 @@ export function buildVideoMemberReplacementRows(input: {
     if (xId && !existingPublicByXId.has(xId)) {
       existingPublicByXId.set(xId, row);
     }
-    const nameKey = row.name.trim().normalize("NFKC").toLowerCase();
-    if (nameKey && !existingPublicByName.has(nameKey)) {
-      existingPublicByName.set(nameKey, row);
+    if (needsNameIndex) {
+      const nameKey = row.name.trim().normalize("NFKC").toLowerCase();
+      if (nameKey && !existingPublicByName.has(nameKey)) {
+        existingPublicByName.set(nameKey, row);
+      }
     }
   }
 
@@ -55,7 +62,7 @@ export function buildVideoMemberReplacementRows(input: {
   const newXUsers: NewXUserRow[] = [];
   const nextMembers: MemberRow[] = [];
   for (const [index, member] of members.entries()) {
-    const xId = normalizeXId(member.x_user_id) || null;
+    const xId = submittedXIds[index] ?? null;
     if (xId && !existingXIds.has(xId)) {
       newXUsers.push({
         id: xId,
