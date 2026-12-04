@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {readR2Json,MAX_R2_JSON_BYTES} from "../apps/site/scripts/readR2Object.ts";
-import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv,captureD1RowReceipts} from "../apps/site/scripts/buildPublicSite.ts";
+import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv,captureD1RowReceipts,astroBuildCommand} from "../apps/site/scripts/buildPublicSite.ts";
 import {parseSnapshotCliArgs} from "../apps/site/scripts/produceSnapshots.ts";
 
 const opts={accountId:"a".repeat(32),bucket:"flamenode-storage",
@@ -88,6 +88,24 @@ test("MIG-0509 U02/U03: CLI mutually excludes trending-file and --trending-r2",(
   assert.throws(()=>parseSnapshotCliArgs(["--sqlite","x","--out","z","--generation","g",
     "--trending-file","a","--trending-r2"]),/expected exactly one/);
   assert.equal(parseSnapshotCliArgs(["--d1-api","--out","x","--generation","g","--trending-r2"]).trendingR2,true);
+});
+
+test("MIG-0509 U03: explicit Windows npm launcher keeps command text fixed",()=>{
+  const env={FLAMENODE_SNAPSHOT_DIR:"C:\\fixture dir & literal",
+    FLAMENODE_SNAPSHOT_GENERATION:"fixture-generation",SAFE_FLAG:"%PATH% & exit 1"};
+  const windows=astroBuildCommand(env,"win32");
+  assert.equal(windows.command,"cmd.exe");
+  assert.deepEqual(windows.args,["/d","/s","/c","npm.cmd run build --workspace=@flamenode/site"]);
+  assert.equal(windows.env,env);
+  for(const platform of ["linux","darwin","freebsd"]){
+    const command=astroBuildCommand(env,platform);
+    assert.equal(command.command,"npm");
+    assert.deepEqual(command.args,["run","build","--workspace=@flamenode/site"]);
+    assert.equal(command.env,env);
+  }
+  const second=astroBuildCommand({}, "win32");
+  windows.args.push("unexpected");
+  assert.deepEqual(second.args,["/d","/s","/c","npm.cmd run build --workspace=@flamenode/site"]);
 });
 
 test("MIG-0509 U03: build entry requires remote generation and isolates credentials",()=>{
@@ -349,6 +367,7 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     assert.deepEqual(report.staticAssets, staticAssets);
     assert.match(checkedDistDir, /apps[\\/]site[\\/]dist$/);
     assert.equal(commands.length, 1);
+    assert.deepEqual(commands[0], astroBuildCommand(commands[0].env));
     assert.equal(logged.length, 1);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.inventory, inventory);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, expectedReceipts);

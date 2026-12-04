@@ -77,6 +77,17 @@ export function safeBuildEnv(original:NodeJS.ProcessEnv,snapshotDir:string,gener
   }
   return env;
 }
+export function astroBuildCommand(env:NodeJS.ProcessEnv,platform:NodeJS.Platform=process.platform):BuildCommand {
+  // Windows cannot directly execute npm.cmd with spawn(..., {shell:false}).
+  // Use an explicit cmd.exe for this fixed command only. /d disables AutoRun;
+  // never interpolate snapshot paths, user arguments or environment values.
+  if(platform==="win32")return {
+    command:"cmd.exe",
+    args:["/d","/s","/c","npm.cmd run build --workspace=@flamenode/site"],
+    env,
+  };
+  return {command:"npm",args:["run","build","--workspace=@flamenode/site"],env};
+}
 export async function runBuildCommand({command,args,env}:BuildCommand):Promise<void> {
   await new Promise<void>((resolve,reject)=>{
     const child=spawn(command,args,{cwd:REPO,env,stdio:"inherit",shell:false});
@@ -144,8 +155,7 @@ export async function buildPublicSite(
     const d1RowsWritten = aggregateD1ReceiptRows(d1ReadReceipts, "rowsWritten");
     const childEnv=safeBuildEnv(env,snapshotDir,result.manifest.generation);
     const run=options.run??runBuildCommand;
-    const npm=process.platform==="win32"?"npm.cmd":"npm";
-    await run({command:npm,args:["run","build","--workspace=@flamenode/site"],env:childEnv});
+    await run(astroBuildCommand(childEnv));
     const distDir=path.resolve(REPO,"apps/site/dist");
     let budget:StaticAssetReport;
     if(options.checkBudget){
