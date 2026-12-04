@@ -367,6 +367,65 @@ test("backlog and concurrency malformed or duplicate observations fail closed", 
   assert.equal(malformedConcurrency.analytics.consumerConcurrency.reason, "malformed_consumer_concurrency");
 });
 
+test("Queue sample identity is a valid UTC instant, not the timestamp spelling", () => {
+  const datasets = [
+    ["backlogRows","backlog","malformed_backlog_timestamp","duplicate_backlog_group",
+      (q,t)=>backlogRows([[q,t,2,64000]])[0]],
+    ["consumerConcurrencyRows","consumerConcurrency","malformed_consumer_timestamp","duplicate_consumer_concurrency_group",
+      (q,t)=>concurrencyRows([[q,t,2]])[0]],
+    ["delayedBacklogRows","delayedBacklog","malformed_delayed_backlog_timestamp","duplicate_delayed_backlog_group",
+      (q,t)=>delayedBacklogRows([[q,t,2]])[0]],
+  ];
+  const aliases = [
+    [DATE+"T00:00:00Z",DATE+"T00:00:00.000Z"],
+    [DATE+"T00:00:00Z",DATE+"T09:00:00+09:00"],
+    [DATE+"T00:00:00Z","2026-12-02T19:00:00-05:00"],
+    [DATE+"T12:34:56.123456Z",DATE+"T07:34:56.123456000-05:00"],
+    [DATE+"T00:00:00.0000001Z",DATE+"T00:00:00.000000100Z"],
+    [DATE+"T23:59:59Z","2026-12-04T08:59:59+09:00"],
+  ];
+  const badDates = [
+    ["2026-03-01","2026-02-29T00:00:00Z"],
+    ["2026-05-01","2026-04-31T00:00:00Z"],
+    [DATE,"2026-12-02T24:00:00Z"],
+    [DATE,DATE+"T00:60:00Z"],
+    [DATE,DATE+"T00:00:60Z"],
+    [DATE,DATE+"T00:00:00+24:00"],
+    [DATE,DATE+"T00:00:00+00:60"],
+    [DATE,DATE+"T00:00:00+00:01"],
+  ];
+  for(const [input,output,malformed,duplicate,make] of datasets){
+    const report=(date,items)=>buildQueueUsageReport({date,rows:rows(),[input]:items});
+    for(const [a,b] of aliases){
+      for(const [first,second] of [[a,b],[b,a]]){
+        const result=report(DATE,[make("queue-a",first),make("queue-a",second)]);
+        assert.equal(result.analytics[output].reason,duplicate);
+        assert.equal(result.analytics[output].byQueue,null);
+        assert.equal(result.acceptance,"NOT_VERIFIED");
+      }
+      const independent=report(DATE,[make("queue-a",a),make("queue-b",b)]);
+      assert.equal(independent.analytics[output].byQueue.length,2);
+      assert.equal(independent.acceptance,"NOT_VERIFIED");
+    }
+    for(const [date,t] of badDates){
+      const result=report(date,[make("queue-a",t)]);
+      assert.equal(result.analytics[output].reason,malformed);
+      assert.equal(result.analytics[output].byQueue,null);
+      assert.equal(result.acceptance,"NOT_VERIFIED");
+    }
+    const distinct=report(DATE,[
+      make("queue-a",DATE+"T00:00:00.0000001Z"),
+      make("queue-a",DATE+"T00:00:00.0000002Z"),
+      make("queue-a",DATE+"T00:00:00.0000003Z"),
+    ]);
+    assert.equal(distinct.analytics[output].byQueue[0].sampleCount,3);
+    assert.equal(distinct.acceptance,"NOT_VERIFIED");
+    const leap=report("2024-02-29",[make("queue-a","2024-02-29T00:00:00Z")]);
+    assert.equal(leap.analytics[output].byQueue[0].sampleCount,1);
+    assert.equal(leap.acceptance,"NOT_VERIFIED");
+  }
+});
+
 test("backlog and concurrency row-cap saturation are NOT_VERIFIED", () => {
   const backlogCap = Array.from({ length: MAX_QUEUE_ANALYTICS_ROWS }, (_, index) => ({
     dimensions: { queueId: "queue-" + index, datetime: DATE + "T00:00:00.000Z" },

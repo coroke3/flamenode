@@ -63,13 +63,23 @@ function isCanonicalUtcDate(value) {
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
-function isUtcTimestampWithinDate(value, date) {
-  if (
-    typeof value !== "string" ||
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
-  ) return false;
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === date;
+// Canonical identity of the represented instant, not its wire spelling.
+// Date.parse alone normalizes impossible dates and truncates sub-ms digits.
+function utcTimestampKey(value, date) {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match || !isCanonicalUtcDate(match[1]) ||
+      Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59) return null;
+  const timestamp = Date.parse(match[1] + "T" + match[2] + ":" + match[3] + ":" + match[4] + match[6]);
+  if (!Number.isFinite(timestamp)) return null;
+  const second = new Date(timestamp).toISOString();
+  if (second.slice(0, 10) !== date) return null;
+  // Equal decimal fractions differ only by trailing zeros. Keep all
+  // significant digits so distinct sub-millisecond samples stay distinct.
+  const fraction = match[5] ?? "";
+  let end = fraction.length;
+  while (end > 0 && fraction.charCodeAt(end - 1) === 48) end--;
+  return second + ":" + fraction.slice(0, end);
 }
 
 function baseReport(date, reason, details = {}) {
@@ -131,7 +141,8 @@ function summarizeBacklogDataset(rows, date) {
     if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_backlog_queue_dimension");
     }
-    if (!isUtcTimestampWithinDate(datetime, date)) {
+    const instant = utcTimestampKey(datetime, date);
+    if (instant === null) {
       return unavailableMetricDataset(source, "malformed_backlog_timestamp", { queueID });
     }
     if (messages === null) {
@@ -143,7 +154,7 @@ function summarizeBacklogDataset(rows, date) {
     if (sampleInterval === null || sampleInterval <= 0) {
       return unavailableMetricDataset(source, "malformed_backlog_sample_interval", { queueID });
     }
-    const key = queueID + "\u0000" + datetime;
+    const key = queueID + "\u0000" + instant;
     if (seen.has(key)) return unavailableMetricDataset(source, "duplicate_backlog_group", { queueID, datetime });
     seen.add(key);
 
@@ -198,7 +209,8 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
     if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_consumer_queue_dimension");
     }
-    if (!isUtcTimestampWithinDate(datetime, date)) {
+    const instant = utcTimestampKey(datetime, date);
+    if (instant === null) {
       return unavailableMetricDataset(source, "malformed_consumer_timestamp", { queueID });
     }
     if (concurrency === null) {
@@ -207,7 +219,7 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
     if (sampleInterval === null || sampleInterval <= 0) {
       return unavailableMetricDataset(source, "malformed_consumer_sample_interval", { queueID });
     }
-    const key = queueID + "\u0000" + datetime;
+    const key = queueID + "\u0000" + instant;
     if (seen.has(key)) return unavailableMetricDataset(source, "duplicate_consumer_concurrency_group", { queueID, datetime });
     seen.add(key);
 
@@ -264,7 +276,8 @@ function summarizeDelayedBacklogDataset(rows, date) {
     if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_delayed_backlog_queue_dimension");
     }
-    if (!isUtcTimestampWithinDate(datetime, date)) {
+    const instant = utcTimestampKey(datetime, date);
+    if (instant === null) {
       return unavailableMetricDataset(source, "malformed_delayed_backlog_timestamp", { queueID });
     }
     if (messages === null) {
@@ -273,7 +286,7 @@ function summarizeDelayedBacklogDataset(rows, date) {
     if (sampleInterval === null || sampleInterval <= 0) {
       return unavailableMetricDataset(source, "malformed_delayed_backlog_sample_interval", { queueID });
     }
-    const key = queueID + "\u0000" + datetime;
+    const key = queueID + "\u0000" + instant;
     if (seen.has(key)) return unavailableMetricDataset(source, "duplicate_delayed_backlog_group", { queueID, datetime });
     seen.add(key);
 
