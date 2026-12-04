@@ -43,14 +43,20 @@ export function materializeGeneratedSlotRows(
   nextId: () => string,
 ): GeneratedSlotInsertRow[] {
   // Reject malformed internal callers before any future D1 work is attempted.
-  const canonicalEventId = eventId.trim();
-  if (!canonicalEventId || !Number.isSafeInteger(updatedAt) ||
-      candidates.length < 1 || candidates.length > 100) {
+  const canonicalEventId = typeof eventId === "string" ? eventId.trim() : "";
+  if (!canonicalEventId || !Number.isSafeInteger(updatedAt) || updatedAt < 0 ||
+      !Array.isArray(candidates) || candidates.length < 1 || candidates.length > 100) {
     throw new Error("Invalid generated slot row inputs");
   }
   const ids = new Set<string>();
-  return candidates.map((candidate) => {
-    if (!Number.isSafeInteger(candidate.sort_order) || candidate.sort_order < 0 ||
+  const rows: GeneratedSlotInsertRow[] = [];
+  // Array.map skips holes. Do not return a partial row vector for a malformed
+  // internal plan; the atomic INSERT/audit planner requires dense rows.
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    if (!Object.hasOwn(candidates, index) || !candidate ||
+        typeof candidate !== "object" || Array.isArray(candidate) ||
+        !Number.isSafeInteger(candidate.sort_order) || candidate.sort_order < 0 ||
         (candidate.start_time !== null && !Number.isSafeInteger(candidate.start_time)) ||
         (candidate.slot_label !== null && typeof candidate.slot_label !== "string")) {
       throw new Error("Invalid generated slot candidate");
@@ -60,7 +66,7 @@ export function materializeGeneratedSlotRows(
       throw new Error("Invalid or duplicate generated slot ID");
     }
     ids.add(id);
-    return {
+    rows.push({
       id,
       event_id: canonicalEventId,
       reserved_by_user_id: null,
@@ -75,8 +81,9 @@ export function materializeGeneratedSlotRows(
       status: "available",
       updated_at: updatedAt,
       version: 1,
-    };
-  });
+    });
+  }
+  return rows;
 }
 
 const MAX_GENERATED_SLOTS = 100;

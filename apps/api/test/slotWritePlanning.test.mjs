@@ -281,3 +281,76 @@ test("SA-058 whole-plan partition retains global order; independent time plans a
     }
   }
 });
+
+test("MIG-0656 U02b-0: materialized generated rows are dense or explicitly refused", () => {
+  const make = index => ({ start_time: index % 2 === 0 ? index * 60 : null,
+    sort_order: index, slot_label: index % 2 === 0 ? null : "No." + index });
+  const create = (candidates, onId) => materializeGeneratedSlotRows(" event ", candidates, 10, onId);
+  for (let n = 1; n <= 100; n++) {
+    const dense = Object.freeze(Array.from({ length: n }, (_, i) => Object.freeze(make(i))));
+    let calls = 0;
+    const rows = create(dense, () => "slot_" + calls++);
+    assert.equal(rows.length, n);
+    assert.equal(calls, n);
+    for (let i = 0; i < n; i++) {
+      assert.equal(Object.hasOwn(rows, i), true);
+      assert.deepEqual(rows[i], {
+        id: "slot_" + i, event_id: "event", reserved_by_user_id: null,
+        x_user_id: null, reserved_x_id_snapshot: null, display_name: null,
+        slot_label: dense[i].slot_label, start_time: dense[i].start_time,
+        sort_order: i, reservation_group_id: null, video_id: null,
+        status: "available", updated_at: 10, version: 1,
+      });
+    }
+    for (const missing of new Set([0, Math.floor(n / 2), n - 1])) {
+      for (const shape of ["hole", "undefined", "null"]) {
+        const incomplete = dense.slice();
+        if (shape === "hole") delete incomplete[missing];
+        else incomplete[missing] = shape === "undefined" ? undefined : null;
+        calls = 0;
+        assert.throws(() => create(incomplete, () => "slot_" + calls++),
+          { message: "Invalid generated slot candidate" });
+        // A rejected row cannot allocate its own ID or produce a partial receipt.
+        assert.equal(calls, missing);
+      }
+    }
+  }
+});
+
+test("SA-058 materialization rejects incomplete internal candidate vectors before returning a plan", () => {
+  const valid = Object.freeze({ start_time: 0, sort_order: 0, slot_label: null });
+  const invalidRows = [
+    new Array(1), [, valid], [valid, ,], [valid, undefined], [null],
+    [42], [Object.assign([], valid)], [{ ...valid, sort_order: -1 }],
+    [{ ...valid, start_time: Infinity }], [{ ...valid, slot_label: 1 }],
+  ];
+  for (const rows of invalidRows) {
+    let ids = 0;
+    assert.throws(
+      () => materializeGeneratedSlotRows("event", rows, 1, () => "slot_" + ++ids),
+      { message: "Invalid generated slot candidate" },
+    );
+  }
+  for (const rows of [null, { 0: valid, length: 1 }, [], Array(101).fill(valid)]) {
+    let ids = 0;
+    assert.throws(
+      () => materializeGeneratedSlotRows("event", rows, 1, () => "slot_" + ++ids),
+      { message: "Invalid generated slot row inputs" },
+    );
+    assert.equal(ids, 0);
+  }
+  for (const updatedAt of [-1, -0.5, NaN, Infinity]) {
+    let ids = 0;
+    assert.throws(
+      () => materializeGeneratedSlotRows("event", [valid], updatedAt, () => "slot_" + ++ids),
+      { message: "Invalid generated slot row inputs" },
+    );
+    assert.equal(ids, 0);
+  }
+  const rows = materializeGeneratedSlotRows(" event ", Object.freeze([valid]), 0, () => "slot_1");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].event_id, "event");
+  assert.equal(rows[0].start_time, 0);
+  assert.equal(rows[0].updated_at, 0);
+  assert.equal(rows[0].version, 1);
+});
