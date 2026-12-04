@@ -31,7 +31,7 @@ test("unknown or malformed task is rejected",()=>{
  assert.throws(()=>getTaskContext("all tasks"),/exact MIG/);
 });
 
-import { pickNextTask } from "./print-migration-task-context.mjs";
+import { pickNextTask, reconcileCheckpointReservations } from "./print-migration-task-context.mjs";
 
 test("next-task advisory prioritizes performance without requiring D-08 for nonvisual PoC",()=>{
  const status=[
@@ -257,6 +257,7 @@ test("CLI drops tasks owned by the branches passed with --open-pr-branches", () 
  const ready=[...parseTaskRows(status)].filter(([,t])=>t.state==="READY").map(([id])=>id);
  const free=spawnSync(process.execPath,[script,"--next","--open-pr-branches",""],{encoding:"utf8"});
  if(!ready.length){assert.equal(free.status,1);return;}  // late migration: nothing READY, the selector stops
+ if(free.status===1&&/No unclaimed dependency-ready MIG; reconcile historical checkpoint/.test(free.stderr))return;
  assert.equal(free.status,0,free.stderr);
  const first=/advisory candidate=(MIG-\d{4})/.exec(free.stderr)[1];
  const slug="migration/mig-"+first.slice(4)+"-x";
@@ -328,5 +329,36 @@ test("migration:next unlocks only dependencies with a recorded SKIP_APPROVAL",()
    const withoutRealAlt = rows.replace("| MIG-0108 | approved alternate | DONE | — |\n","");
    assert.equal(pickNextTask(withoutRealAlt+"\n\n"+hidden+"\n"+
      approval.replace("ALTERNATIVE=MIG-0108","ALTERNATIVE=MIG-9999"),"").selected,null,hidden);
+ }
+});
+
+test("historical active checkpoint is reserved separately from live PR ownership",()=>{
+ const status="| MIG-0644 | X merge recovery | READY | — |\n| MIG-0645 | next | READY | — |";
+ const checkpoint=(id,state,pr,owner="agent",branch="migration/mig-0644-x")=>
+   "Task: "+id+"\nState: "+state+"\nPR: "+pr+"\nOwner: "+owner+"\nBranch: "+branch+"\n";
+ for(const state of ["IN_PROGRESS","REVIEW","BLOCKED","DONE"]){
+  const entries={"MIG-0644.md":checkpoint("MIG-0644",state,"#522")};
+  const original=pickNextTask(status,"");
+  const result=reconcileCheckpointReservations(original,entries);
+  assert.equal(original.selected,"MIG-0644");
+  assert.equal(result.selected,"MIG-0645");
+  assert.deepEqual(result.ownedByPr,[]);
+  assert.deepEqual([...result.reservedByCheckpoint],[["MIG-0644",{state,pr:"#522"}]]);
+  const withOwner=reconcileCheckpointReservations(pickNextTask(status,"",new Map([["MIG-0644",999]])),entries);
+  assert.equal(withOwner.selected,"MIG-0645");
+  assert.deepEqual(withOwner.ownedByPr,["MIG-0644"]);
+  assert.equal(withOwner.reservedByCheckpoint.size,0);
+  const noFree=reconcileCheckpointReservations(pickNextTask(status,"",new Map([["MIG-0645",999]])),entries);
+  assert.equal(noFree.selected,null);
+  assert.deepEqual(noFree.ownedByPr,["MIG-0645"]);
+ }
+ assert.equal(reconcileCheckpointReservations(pickNextTask(status,""),{}).selected,"MIG-0644");
+ assert.equal(reconcileCheckpointReservations(pickNextTask(status,""),{
+  "MIG-0644.md":checkpoint("MIG-0644","READY","none","none","none")}).selected,"MIG-0644");
+ for(const malformed of [checkpoint("MIG-9999","IN_PROGRESS","#522"),checkpoint("MIG-0644","UNKNOWN","#522"),
+   checkpoint("MIG-0644","IN_PROGRESS","none"),checkpoint("MIG-0644","READY","#522"),
+   checkpoint("MIG-0644","READY","none"),checkpoint("MIG-0644","IN_PROGRESS","#522")+"State: READY\n",
+   checkpoint("MIG-0644","IN_PROGRESS","#522").replace("State: IN_PROGRESS\n","")]){
+  assert.throws(()=>reconcileCheckpointReservations(pickNextTask(status,""),{"MIG-0644.md":malformed}),/reconcile before claiming/);
  }
 });
