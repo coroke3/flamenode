@@ -159,3 +159,50 @@ test("MIG-0651 custom answers: overflow retains late validation and never return
     }
   }
 });
+
+test("MIG-0651 custom answers: mixed draft order and first error survive overflow", () => {
+  const questions = [
+    q("checkbox", { type: "checkbox", options: ["A", "B"] }),
+    q("text", { type: "textarea", max_length: 4 }),
+    q("radio", { type: "radio", options: ["A", "B"] }),
+    q("select", { type: "select", options: ["A", "B"] }),
+    q("inactive", { is_active: false, required: true }),
+    q("overflow"),
+    q("first-error", { type: "checkbox", options: ["A"], required: true }),
+    q("second-error", { required: true, max_length: 1 }),
+  ];
+  // FormData order differs from CURRENT's question order.
+  const entries = [
+    ["select", "B"], ["text", " hi "], ["checkbox", "B"],
+    ["radio", "A"], ["checkbox", "A"], ["checkbox", " B "],
+    ["overflow", "ok"], ["first-error", "wrong"], ["second-error", "too long"],
+  ];
+  const form = input(entries);
+  const draft = (key, answer_text, answer_json = null) => ({
+    event_id: "event-a", question_id: "q-" + key, question_key: key,
+    answer_text, answer_json,
+  });
+  assert.deepEqual(validateSubmissionCustomAnswers(form, questions.slice(0, 5)), {
+    ok: true, drafts: [
+      draft("checkbox", null, '["B","A"]'), draft("text", "hi"),
+      draft("radio", "A"), draft("select", "B"),
+    ],
+  });
+  assert.deepEqual(validateSubmissionCustomAnswers(form, questions.slice(0, 6)), {
+    ok: false, message: "カスタム質問の回答は最大4件まで保存できます。",
+  });
+  const firstError = { ok: false, message: "first-errorは選択肢から選んでください。" };
+  const secondError = { ok: false, message: "second-errorは1文字以内で入力してください。" };
+  assert.deepEqual(validateSubmissionCustomAnswers(form, questions), firstError);
+  assert.deepEqual(validateSubmissionCustomAnswers(form, [
+    ...questions.slice(0, 6), questions[7], questions[6],
+  ]), secondError);
+  const correctedFirst = input(entries.map(([key, value]) =>
+    [key, key === "first-error" ? "A" : value]));
+  assert.deepEqual(validateSubmissionCustomAnswers(correctedFirst, questions), secondError);
+  const correctedBoth = input(entries.map(([key, value]) =>
+    [key, key === "first-error" ? "A" : key === "second-error" ? "B" : value]));
+  assert.deepEqual(validateSubmissionCustomAnswers(correctedBoth, questions), {
+    ok: false, message: "カスタム質問の回答は最大4件まで保存できます。",
+  });
+});
