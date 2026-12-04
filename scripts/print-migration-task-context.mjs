@@ -207,6 +207,12 @@ export function pickNextTask(statusText,decisionText,owned=new Map(),eligible=()
 // recovery, not a new claim. Do not report its historical PR as a live lock.
 // The live PR remains authoritative when one exists.
 export function reconcileCheckpointReservations(next,entries){
+  // Match the work-item checker's canonical filename rule before selecting.
+  // A renamed checkpoint must not silently become an unclaimed task.
+  for(const filename of Object.keys(entries)){
+    if(!/^MIG-\d{4}\.md$/.test(filename))
+      throw new Error("Invalid checkpoint filename: "+filename+"; reconcile before claiming");
+  }
   const owned=new Set(next.ownedByPr);
   const reservedByCheckpoint=new Map();
   for(const id of next.candidates){

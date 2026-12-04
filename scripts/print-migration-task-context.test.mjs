@@ -362,3 +362,18 @@ test("historical active checkpoint is reserved separately from live PR ownership
   assert.throws(()=>reconcileCheckpointReservations(pickNextTask(status,""),{"MIG-0644.md":malformed}),/reconcile before claiming/);
  }
 });
+
+test("next-task checkpoint reservations fail closed on noncanonical ledger filenames",()=>{
+ const next={selected:"MIG-0644",candidates:["MIG-0644","MIG-0645"],ownedByPr:[]};
+ const active="Task: MIG-0644\nState: IN_PROGRESS\nPR: #522\nOwner: agent\nBranch: migration/mig-0644-x\n";
+ const ready="Task: MIG-0644\nState: READY\nPR: none\nOwner: none\nBranch: none\n";
+ for(const name of ["mig-0644.md","Mig-0644.md","MIG-0644-copy.md","MIG-0644 .md","MIG-0644.md.md"]){
+  assert.throws(()=>reconcileCheckpointReservations(next,{[name]:active}),/Invalid checkpoint filename:.*reconcile before claiming/);
+  assert.throws(()=>reconcileCheckpointReservations(next,{"MIG-0644.md":ready,[name]:active}),/Invalid checkpoint filename:.*reconcile before claiming/);
+ }
+ assert.equal(reconcileCheckpointReservations(next,{"MIG-0644.md":active}).selected,"MIG-0645");
+ assert.equal(reconcileCheckpointReservations(next,{"MIG-0644.md":ready}).selected,"MIG-0644");
+ const live={...next,ownedByPr:["MIG-0644"]};
+ assert.equal(reconcileCheckpointReservations(live,{"MIG-0644.md":active}).reservedByCheckpoint.size,0);
+ assert.equal(reconcileCheckpointReservations(live,{"MIG-0644.md":active}).selected,"MIG-0645");
+});
