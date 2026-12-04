@@ -2731,6 +2731,7 @@ test("MIG-0733 U01: private list receipt stays inside exact query, limit and act
   const valid = { ...sample, limit:2, rows:[row({created_at:end}),row({id:"aud-2",created_at:start})] };
   const variants = [
     [valid,true],
+    [{...valid,truncated:true},false],
     [{...valid,rows:[...valid.rows].reverse()},false],
     // Same-second ties are not ordered by ID in CURRENT; allow both orders.
     [{...valid,rows:[row({id:"z",created_at:start}),row({id:"a",created_at:start})]},true],

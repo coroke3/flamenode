@@ -255,6 +255,9 @@ export async function readPinnedAuditPayload(
  */
 export function validAuditListScope(data: AdminAuditListResponse, query: AuditListQuery): boolean {
   if (data.limit !== query.limit || data.rows.length > query.limit ||
+      // The flat producer admits a byte-bounded prefix of at most limit candidates.
+      // A full-limit prefix cannot have omitted any of those candidates.
+      (data.truncated && data.rows.length === query.limit) ||
       new Set(data.rows.map(row => row.id)).size !== data.rows.length) return false;
   // Both producers select newest first; the current list has no specified
   // same-second ID tie-breaker. Preserve any order among equal timestamps.
