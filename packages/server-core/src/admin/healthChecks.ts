@@ -375,6 +375,29 @@ function readDiagnosticRowField(row: unknown, index: number, name: string): unkn
   return field.value;
 }
 
+/** Snapshot the at-most-five provider rows before inspecting their fields.
+ * Do not use the provider array's getters, inherited slots or iterator. */
+function snapshotDiagnosticRows(receipt: unknown, label: string): unknown[] {
+  const invalid = () => new Error(`invalid ${label} diagnostic receipt`);
+  try {
+    if (!Array.isArray(receipt)) throw invalid();
+    const length = Object.getOwnPropertyDescriptor(receipt, "length");
+    if (!length || !("value" in length) ||
+        typeof length.value !== "number" || !Number.isSafeInteger(length.value) ||
+        length.value < 1 || length.value > 5) throw invalid();
+    const count = length.value;
+    const rows: unknown[] = [];
+    for (let index = 0; index < count; index++) {
+      const slot = Object.getOwnPropertyDescriptor(receipt, String(index));
+      if (!slot || !("value" in slot)) throw invalid();
+      rows.push(slot.value);
+    }
+    return rows;
+  } catch {
+    throw invalid();
+  }
+}
+
 function diagnosticNonNegativeSafeInteger(value: unknown): number {
   const decimal = typeof value === "number"
     ? Number.isSafeInteger(value) ? String(value) : ""
@@ -401,7 +424,7 @@ const RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES = 10_000;
  * CURRENT runner until the corresponding Work Order decision is recorded.
  */
 export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Promise<HealthCheckResult> {
-  const rows = await db.all(sql`
+  const rows = snapshotDiagnosticRows(await db.all(sql`
     WITH mixed AS MATERIALIZED (
       SELECT reservation_group_id
       FROM ${slotsTable}
@@ -425,7 +448,7 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
     -- Keep one explicit count/validity receipt even when no groups match.
     FROM bounds LEFT JOIN selected ON 1 = 1
     ORDER BY selected.reservation_group_id
-  `) as unknown[];
+  `), "reservation-group");
   // An empty provider response is not evidence of zero matching groups.
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new Error("missing reservation-group diagnostic receipt");
@@ -484,7 +507,7 @@ const SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLE_BYTES = 10_000;
  * IDs; five eligible left IDs suffice for the first five ordered pairs.
  */
 export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Promise<HealthCheckResult> {
-  const rows = await db.all(sql`
+  const rows = snapshotDiagnosticRows(await db.all(sql`
     WITH suffixes AS MATERIALIZED (
       SELECT id,event_id,start_time,reservation_group_id,
         COUNT(*) OVER (PARTITION BY event_id,start_time ORDER BY id
@@ -519,7 +542,7 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
            summary.total_count,bounds.sample_ok
     FROM summary CROSS JOIN bounds LEFT JOIN selected ON 1=1
     ORDER BY selected.event_id,selected.start_time,selected.left_id,selected.right_id
-  `) as unknown[];
+  `), "slot-pair");
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new Error("missing slot-pair diagnostic receipt");
   }
@@ -577,7 +600,7 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
  * SQL aggregation until that measurement and its owning decision are recorded.
  */
 export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<HealthCheckResult> {
-  const rows = await db.all(sql`
+  const rows = snapshotDiagnosticRows(await db.all(sql`
     WITH observed AS MATERIALIZED (
       SELECT
         v.rowid AS row_order,
@@ -672,7 +695,7 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
     LEFT JOIN samples ON 1 = 1
     ORDER BY samples.row_order
     LIMIT 5
-  `) as unknown[];
+  `), "like-count");
 
   if (!Array.isArray(rows) || rows.length === 0) throw new Error("missing diagnostic summary");
   const first = rows[0];
@@ -950,7 +973,7 @@ const FAILED_NOTIFICATION_MAX_SAMPLE_BYTES = 10_000;
 /** Staged U06 alternative only. The per-check route continues to use the
  * CURRENT two-read runner until the corresponding Work Order decision is recorded. */
 export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Promise<HealthCheckResult> {
-  const rows = await db.all(sql`
+  const rows = snapshotDiagnosticRows(await db.all(sql`
     WITH selected AS MATERIALIZED (
       SELECT id, type, created_at FROM ${notificationOutboxTable}
       WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10
@@ -970,7 +993,7 @@ export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Pr
            summary.total_count, bounds.sample_ok, samples.seq
     FROM bounds CROSS JOIN summary LEFT JOIN samples ON 1 = 1
     ORDER BY samples.seq
-  `) as unknown[];
+  `), "failed-notification");
   if (!Array.isArray(rows) || rows.length === 0 || rows.length > 5) {
     throw new Error("invalid failed-notification diagnostic receipt");
   }
@@ -1171,7 +1194,7 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
     .limit(1);
   const days = Math.max(7, Number(settings[0]?.audit_normal_retention_days ?? 30) || 30);
   const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
-  const rows = await db.all(sql`
+  const rows = snapshotDiagnosticRows(await db.all(sql`
     WITH total AS MATERIALIZED (
       SELECT COUNT(*) AS total_candidates FROM ${auditLogsTable}
       WHERE (retention_class IS NULL OR retention_class = 'normal') AND created_at < ${cutoff}
@@ -1193,7 +1216,7 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
            total.total_candidates, bounds.sample_ok
     FROM total CROSS JOIN bounds LEFT JOIN selected ON 1 = 1
     ORDER BY selected.created_at
-  `) as unknown[];
+  `), "retention");
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new Error("missing retention diagnostic receipt");
   }

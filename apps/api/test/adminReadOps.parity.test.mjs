@@ -5710,6 +5710,84 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(getterCalls, 0);
   });
 
+  test("MIG-0626 U06: staged health receipts snapshot own array slots before field admission", async () => {
+    const {
+      runBoundedReservationGroupUserMixCandidate,
+      runBoundedSlotDuplicateStartTimeCandidate,
+      runBoundedLikeCountDriftCandidate,
+      runBoundedNotificationFailedVolumeCandidate,
+      runBoundedAuditRetentionCandidate,
+    } = await import("@flamenode/server-core/admin/healthChecks");
+    const cases = [
+      [runBoundedReservationGroupUserMixCandidate, ["g", 1, 1], [null, 0, 1], 1, "g"],
+      [runBoundedSlotDuplicateStartTimeCandidate, ["a", "b", 1, 1], [null, null, 0, 1], 1, "a / b"],
+      [runBoundedLikeCountDriftCandidate, ["0", "1", "v", 1, "6", "0", "6", "5", "0", 0],
+        ["0", "0", null, null, null, null, null, null, null, null], 1, "video:v stored:6 actual:0 diff:6 threshold:5 [abs(5)]"],
+      [runBoundedNotificationFailedVolumeCandidate, ["n", "video_bulk", 1, 1, 1],
+        [null, null, 0, 1, null], 1, "n (video_bulk)"],
+      [runBoundedAuditRetentionCandidate, ["a", "seed", 1, 1], [null, null, 0, 1], 2, "a seed"],
+    ];
+    for (const [runner, full, empty, expectedReads, sample] of cases) {
+      let getterCalls = 0;
+      let iteratorCalls = 0;
+      let ordinaryReads = 0;
+      async function execute(receipt, count, accepted = true) {
+        let reads = 0;
+        const db = {
+          all: async () => { reads++; return receipt; },
+          select: () => ({ from: () => ({ limit: async () => { reads++; return []; } }) }),
+        };
+        if (accepted) {
+          const result = await runner(db);
+          assert.equal(result.count, count);
+          assert.deepEqual(result.samples, count ? [sample] : []);
+        } else {
+          await assert.rejects(() => runner(db), /diagnostic/);
+        }
+        assert.equal(reads, expectedReads);
+      }
+      for (const [values, count] of [[full, 1], [empty, 0]]) {
+        const row = Object.freeze([...values]);
+        await execute(Object.freeze([row]), count);
+        const instrumented = new Proxy([row], {
+          get(target, key, receiver) {
+            // Promise resolution probes then before the diagnostic sees the receipt.
+            if (key === "then") return Reflect.get(target, key, receiver);
+            ordinaryReads++;
+            throw new Error("ordinary array access");
+          },
+        });
+        await execute(instrumented, count);
+        const poisonedIterator = [row];
+        Object.defineProperty(poisonedIterator, Symbol.iterator, {
+          get() { iteratorCalls++; throw new Error("receipt iterator access"); },
+        });
+        Object.defineProperty(poisonedIterator, "entries", {
+          get() { iteratorCalls++; throw new Error("receipt entries access"); },
+        });
+        await execute(poisonedIterator, count);
+        const accessor = [];
+        Object.defineProperty(accessor, "0", { get() { getterCalls++; return row; } });
+        await execute(accessor, count, false);
+        const inherited = Array(1);
+        const proto = Object.create(Array.prototype);
+        Object.defineProperty(proto, "0", { value: row });
+        Object.setPrototypeOf(inherited, proto);
+        await execute(inherited, count, false);
+        await execute(Array(1), count, false);
+        await execute([], count, false);
+        await execute(Array(6).fill(row), count, false);
+        const descriptorFailure = new Proxy([row], {
+          getOwnPropertyDescriptor() { throw new Error("provider descriptor failure"); },
+        });
+        await execute(descriptorFailure, count, false);
+      }
+      assert.equal(getterCalls, 0);
+      assert.equal(iteratorCalls, 0);
+      assert.equal(ordinaryReads, 0);
+    }
+  });
+
   test("MIG-0626 U06: retention diagnosis bounds the entire UTF-8 JSON response without changing samples or count", async () => {
     const path = "/api/admin-read/ops/health/checks/audit_logs_retention_candidates";
     const prefix = "retention-byte-bound-";
