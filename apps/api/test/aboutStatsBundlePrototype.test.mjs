@@ -907,6 +907,66 @@ test("U02b cache fragment budget preserves exact bounded EOF and releases excess
   }
 });
 
+
+
+test("U02b cache verifies exact stream completion and intrinsic byte-view lengths", { timeout: 10000 }, async () => {
+  for (const stats of [statsA, { publicVideos: 0, creators: 0, events: 0 },
+    { publicVideos: Number.MAX_SAFE_INTEGER, creators: Number.MAX_SAFE_INTEGER, events: Number.MAX_SAFE_INTEGER }]) {
+    const candidate = descriptor(stats);
+    const canonical = await createAboutStatsBundlePrototypeResponse(candidate, 7, ORIGIN);
+    const bytes = new Uint8Array(await canonical.response.arrayBuffer());
+    const headers = canonical.response.headers;
+    const data = value => ({ done: false, value });
+    const eof = { done: true, value: undefined };
+    const shadowed = (value, length) => Object.defineProperty(value, "byteLength", { value: length });
+    const spoofed = Object.create(Uint8Array.prototype);
+    Object.defineProperty(spoofed, "byteLength", { value: bytes.length });
+    for (const [index, value] of bytes.entries()) Object.defineProperty(spoofed, index, { value });
+    const cases = [
+      ["ordinary", [data(bytes), eof], true, 2, 0],
+      ["Buffer", [data(Buffer.from(bytes)), eof], true, 2, 0],
+      ["shadowed valid length", [data(shadowed(bytes.slice(), 0)), eof], true, 2, 0],
+      ["shadowed overflow", [data(bytes), data(shadowed(Uint8Array.of(0), 0)), eof], false, 2, 1],
+      ["prototype-only view", [data(spoofed), eof], false, 1, 1],
+      ["wrong typed array", [data(Uint8ClampedArray.from(bytes)), eof], false, 1, 1],
+      ["non-view", [data(Array.from(bytes)), eof], false, 1, 1],
+      ["truthy nonboolean EOF", [data(bytes), { done: 1 }], false, 2, 1],
+      ["string EOF", [data(bytes), { done: "true" }], false, 2, 1],
+      ["terminal byte value", [data(bytes), { done: true, value: Uint8Array.of(0) }], false, 2, 1],
+      ["terminal empty value", [data(bytes), { done: true, value: new Uint8Array(0) }], false, 2, 1],
+      ["missing done", [{ value: bytes }, eof], false, 1, 1],
+      ["nonboolean nonterminal", [{ done: 0, value: bytes }, eof], false, 1, 1],
+      ["null read receipt", [null], false, 1, 1],
+      ["short valid EOF", [data(bytes.subarray(0, bytes.length - 1)), eof], false, 2, 0],
+    ];
+    for (const [label, receipts, hit, expectedReads, expectedCancels] of cases) {
+      const cached = new Response(new Uint8Array(0), { headers });
+      const body = cached.body;
+      const getReader = body.getReader.bind(body);
+      let matches = 0, puts = 0, readers = 0, reads = 0, cancels = 0, releases = 0;
+      let repair;
+      body.getReader = () => {
+        readers++;
+        const reader = getReader();
+        const cancel = reader.cancel.bind(reader), release = reader.releaseLock.bind(reader);
+        // Only the adapter receipt is synthetic; cleanup uses the real reader.
+        reader.read = async () => receipts[reads++];
+        reader.cancel = reason => { cancels++; return cancel(reason); };
+        reader.releaseLock = () => { releases++; return release(); };
+        return reader;
+      };
+      const result = await createAboutStatsBundleCachedResponse(candidate, 7, ORIGIN, {
+        async match() { matches++; return cached; },
+        async put(_key, response) { puts++; repair = response.json(); await repair; },
+      });
+      await assertBundleCacheSuccess(result, stats, hit ? "HIT" : "MISS");
+      assert.deepEqual([matches, puts, readers, reads, cancels, releases, body.locked],
+        [1, hit ? 0 : 1, 1, expectedReads, expectedCancels, 1, false], label);
+      if (!hit) assert.deepEqual(await repair, { stats });
+    }
+  }
+});
+
 test("U02b descriptor capture preserves generated, frozen and null-prototype data fields", async () => {
   const expected = await resolveAboutStatsBundlePrototype(descriptor(), 7, ORIGIN);
   assert.ok(expected);

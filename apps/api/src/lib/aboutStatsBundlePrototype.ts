@@ -192,6 +192,12 @@ export type AboutStatsBundleCache = {
 const CACHE_OPERATION_TIMEOUT_MS = 250;
 const CACHE_OPERATION_TIMED_OUT = Symbol("cache-operation-timed-out");
 
+// A cache adapter is expected to return genuine Uint8Array chunks. Use the
+// intrinsic view metadata rather than overridable instance properties.
+const cacheByteViewPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const cacheByteViewTag = Object.getOwnPropertyDescriptor(cacheByteViewPrototype, Symbol.toStringTag)?.get;
+const cacheByteViewLength = Object.getOwnPropertyDescriptor(cacheByteViewPrototype, "byteLength")?.get;
+
 // A discarded lookup owns a Response body even when it settles after the
 // deadline. Do not await cleanup or let a provider accessor/error escape.
 function cancelUnusedAboutStatsCacheResponse(cached: Response | undefined): void {
@@ -221,15 +227,18 @@ async function matchesAboutStatsBundleCache(
       // cannot keep this comparison running indefinitely if reads keep settling.
       for (let chunks = 0; chunks <= bytes.byteLength + 16; chunks++) {
         const { done, value } = await bodyReader.read();
-        if (done) {
+        if (done === true) {
+          if (value !== undefined) return false;
           complete = true;
           return offset === bytes.byteLength;
         }
-        if (!(value instanceof Uint8Array) || value.byteLength > bytes.byteLength - offset) return false;
-        for (let i = 0; i < value.byteLength; i++) {
+        if (done !== false || cacheByteViewTag?.call(value) !== "Uint8Array") return false;
+        const length = cacheByteViewLength?.call(value);
+        if (typeof length !== "number" || length > bytes.byteLength - offset) return false;
+        for (let i = 0; i < length; i++) {
           if (value[i] !== bytes[offset + i]) return false;
         }
-        offset += value.byteLength;
+        offset += length;
       }
       return false;
     };
