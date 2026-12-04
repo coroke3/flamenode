@@ -161,9 +161,11 @@ export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
   const storageStatus = totals.storageBytesPeaks > D1_FREE_TIER_LIMITS.storageBytesPerAccount
     ? "POTENTIAL_OVER_LIMIT"
     : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
-  const databaseCountStatus = storageByDatabase.size > D1_FREE_TIER_LIMITS.databasesPerAccount
+  // Either dataset can expose a database; their union is the defensible lower bound.
+  const observedLowerBoundDatabaseCount = databaseIds.length;
+  const databaseCountStatus = observedLowerBoundDatabaseCount > D1_FREE_TIER_LIMITS.databasesPerAccount
     ? "POTENTIAL_OVER_LIMIT"
-    : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
+    : "NOT_VERIFIED";
   const sameDatabaseCoverage = analyticsByDatabase.size === storageByDatabase.size &&
     [...analyticsByDatabase.keys()].every(id => storageByDatabase.has(id));
 
@@ -201,6 +203,7 @@ export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
       },
       databases: {
         observedStorageDatabaseCount: storageByDatabase.size,
+        observedLowerBoundDatabaseCount,
         includedPerAccount: D1_FREE_TIER_LIMITS.databasesPerAccount,
         observedStatus: databaseCountStatus,
         analyticsDatabaseCount: analyticsByDatabase.size,

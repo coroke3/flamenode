@@ -59,6 +59,8 @@ test("aggregates rows read, rows written and per-database storage peaks without 
   assert.equal(report.analytics.rowsWritten.observedEstimate, 30);
   assert.equal(report.analytics.storage.observedSumOfDatabaseDailyPeaksBytes, 3_000_000);
   assert.equal(report.analytics.databases.observedStorageDatabaseCount, 2);
+  assert.equal(report.analytics.databases.observedLowerBoundDatabaseCount, 2);
+  assert.equal(report.analytics.databases.observedStatus, "NOT_VERIFIED");
   assert.equal(report.analytics.databases.coverageStatus, "MATCHED");
   assert.deepEqual(report.analytics.databases.byDatabase.map(row => row.databaseId), [DB_A, DB_B]);
   assert.equal(report.analytics.unverified.exactSimultaneousStoragePeak, "NOT_VERIFIED");
@@ -79,6 +81,23 @@ test("potential daily row or storage overages are warnings, never PASS", () => {
   assert.equal(report.analytics.rowsRead.observedStatus, "POTENTIAL_OVER_LIMIT");
   assert.equal(report.analytics.rowsWritten.observedStatus, "POTENTIAL_OVER_LIMIT");
   assert.equal(report.analytics.storage.observedStatus, "POTENTIAL_OVER_LIMIT");
+});
+
+test("database count uses the union of analytics and storage IDs as a lower bound", () => {
+  const ids = Array.from({ length: 11 }, (_, index) =>
+    `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+  );
+  const report = buildD1UsageReport({
+    date: DATE,
+    analyticsRows: analyticsRows(ids.map(id => [id, DATE, 1, 0])),
+    storageRows: storageRows([[ids[0], DATE, 1]]),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.databases.analyticsDatabaseCount, 11);
+  assert.equal(report.analytics.databases.storageDatabaseCount, 1);
+  assert.equal(report.analytics.databases.observedLowerBoundDatabaseCount, 11);
+  assert.equal(report.analytics.databases.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
 });
 
 test("missing datasets, invalid dates, row caps and malformed database dimensions fail closed", () => {
