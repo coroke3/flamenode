@@ -301,9 +301,36 @@ test("MIG-0650 Hono fused receipt scope follows real SQLite ASCII folding, not d
       insert("m-" + i, "v1", value);
       sqlite.prepare("INSERT INTO x_users VALUES (?, 'approved')").run(value);
     }
+    // Some node:sqlite versions convert TEXT with embedded NUL to a
+    // shortened JS string even though SQL preserves the complete bytes.
+    // Detect precisely that local adapter behavior; never relax the fused
+    // decoder's scope check to make a lossy receipt pass.
+    const nulProbe = "A\u0000B";
+    const probe = sqlite.prepare(
+      "SELECT CAST(? AS TEXT) AS value, hex(CAST(? AS TEXT)) AS bytes",
+    ).get(nulProbe, nulProbe);
+    assert.equal(probe.bytes, "410042");
+    assert.ok(probe.value === nulProbe || probe.value === "A");
+    const adapterTruncatesNul = probe.value === "A";
     for (const value of values) {
       const expectedMembers = sqlite.prepare("SELECT id FROM video_members WHERE lower(x_user_id)=lower(?)").all(value).map(r=>r.id).sort();
       const expectedProfiles = sqlite.prepare("SELECT id FROM x_users WHERE lower(id)=lower(?) LIMIT 2").all(value).map(r=>r.id).sort();
+      if (value.includes("\u0000")) {
+        // Byte-safe SQL evidence: both distinct case variants survive and
+        // the plain prefix is not part of this selection.
+        const memberBytes = sqlite.prepare("SELECT hex(x_user_id) AS bytes FROM video_members WHERE lower(x_user_id)=lower(?)").all(value).map(r=>r.bytes).sort();
+        const profileBytes = sqlite.prepare("SELECT hex(id) AS bytes FROM x_users WHERE lower(id)=lower(?) LIMIT 2").all(value).map(r=>r.bytes).sort();
+        assert.deepEqual(memberBytes, ["410042", "610062"]);
+        assert.deepEqual(profileBytes, ["410042", "610062"]);
+        if (adapterTruncatesNul) {
+          await assert.rejects(
+            loadPermissionMembersRead(db, "v1", [value], [value]),
+            /permission_members_read_invalid_receipt/,
+            "lossy native SQLite receipt must fail closed",
+          );
+          continue;
+        }
+      }
       const result = await loadPermissionMembersRead(db, "v1", [value], [value]);
       assert.equal(result.ok,true);
       assert.deepEqual(result.existingRows.map(row=>row.id).sort(),expectedMembers);
