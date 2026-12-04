@@ -7837,6 +7837,40 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       localBudgetConsistency: true, commit: sha, scenarioCount: 161,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
+
+    // Buffer.toString("utf8") silently repairs malformed bytes. An ignored
+    // diagnostic extension must not let a malformed report become valid JSON.
+    const metaMarker = '"meta":{';
+    const metaOffset = reportJson.indexOf(metaMarker);
+    assert.ok(metaOffset >= 0);
+    const metaEnd = metaOffset + metaMarker.length;
+    const malformedReport = Buffer.concat([
+      Buffer.from(reportJson.slice(0, metaEnd) + '"opaqueDiagnostic":"', "utf8"),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from('",' + reportJson.slice(metaEnd), "utf8"),
+    ]);
+    const legacyDecodedReport = JSON.parse(malformedReport.toString("utf8"));
+    assert.equal(legacyDecodedReport.meta.opaqueDiagnostic, "\ufffd(");
+    assert.deepEqual(verifyBenchmarkAcceptanceReport(legacyDecodedReport, approved),
+      { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+    fs.writeFileSync(reportPath, malformedReport);
+    assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON must be valid UTF-8/);
+    assert.deepEqual(fs.readFileSync(reportPath), malformedReport);
+    fs.writeFileSync(reportPath, reportJson);
+
+    // The independently supplied approval file uses the same strict decoder.
+    const approvedMarker = '"expectedCommit":"';
+    const approvedOffset = approvedJson.indexOf(approvedMarker);
+    const approvedEnd = approvedOffset + approvedMarker.length;
+    const malformedApproved = Buffer.concat([
+      Buffer.from(approvedJson.slice(0, approvedEnd), "utf8"),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from(approvedJson.slice(approvedEnd), "utf8"),
+    ]);
+    fs.writeFileSync(approvedPath, malformedApproved);
+    assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON must be valid UTF-8/);
+    fs.writeFileSync(approvedPath, approvedJson);
+
     // Report evidence must also be unambiguous at every object depth, not
     // only after JSON.parse silently chooses the last member value.
     for (const ambiguous of [

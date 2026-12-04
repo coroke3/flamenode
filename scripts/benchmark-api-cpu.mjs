@@ -27,6 +27,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { TextDecoder } from "node:util";
 import { isMainThread, parentPort, threadId, Worker, workerData } from "node:worker_threads";
 
 // ---------------------------------------------------------------- pure logic
@@ -5839,6 +5840,19 @@ function parseUniqueBenchmarkJson(source, duplicateMessage) {
   return value;
 }
 
+function readUniqueBenchmarkJsonFile(filePath, duplicateMessage) {
+  const bytes = fs.readFileSync(filePath);
+  let source;
+  try {
+    // Preserve a leading BOM as a character so JSON.parse keeps its existing
+    // rejection behavior; fatal decoding rejects replacement-character repair.
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error("benchmark JSON must be valid UTF-8");
+  }
+  return parseUniqueBenchmarkJson(source, duplicateMessage);
+}
+
 // Read-only verification uses a separately approved source/plan, never the
 // report's own metadata as its acceptance authority. Consistency is not
 // attestation, authorization, or an observation of actual CPU/provider use.
@@ -5848,14 +5862,14 @@ export function verifyBenchmarkReportFiles(argv) {
       typeof value !== "string" || !value || value.startsWith("--") || value.includes("\0"))) {
     throw new Error("usage: --verify-report REPORT.json --approved-plan APPROVED.json (standalone read-only mode)");
   }
-  const approved = parseUniqueBenchmarkJson(fs.readFileSync(argv[3], "utf8"),
+  const approved = readUniqueBenchmarkJsonFile(argv[3],
     "benchmark verification requires a separate approved source/plan JSON");
   if (!approved || typeof approved !== "object" || Array.isArray(approved)
     || Object.keys(approved).length !== 2
     || !Object.hasOwn(approved, "expectedCommit") || !Object.hasOwn(approved, "expectedScenarioIds")) {
     throw new Error("benchmark verification requires a separate approved source/plan JSON");
   }
-  const report = parseUniqueBenchmarkJson(fs.readFileSync(argv[1], "utf8"),
+  const report = readUniqueBenchmarkJsonFile(argv[1],
     "benchmark report JSON contains a duplicate object member");
   return {
     ...verifyBenchmarkAcceptanceReport(report, approved),
