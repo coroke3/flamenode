@@ -217,8 +217,8 @@ const MAX_PAYLOAD_CHUNKS = 100;
 /** Both the current and staged audit producer apply these exact predicates
  * and the requested row limit. An unrelated row or actor is not a valid
  * private receipt, even if its individual fields pass the DTO schema.
- * Invalid date strings are not used as proof of scope: producer versions
- * differ in their treatment of calendar-overflow dates.
+ * CURRENT and the staged producer ignore invalid calendar dates instead of
+ * applying rollover. A valid opposite bound still constrains the receipt.
  */
 export function validAuditListScope(data: AdminAuditListResponse, query: AuditListQuery): boolean {
   if (data.limit !== query.limit || data.rows.length > query.limit ||

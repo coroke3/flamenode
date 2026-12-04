@@ -2583,16 +2583,33 @@ test("MIG-0733 U01: private list receipt stays inside exact query, limit and act
     assert.equal(reads,1);
     if(!accepted)assert.deepEqual(result,{status:"unavailable"});
   }
-  // CURRENT and staged producers differ on calendar rollover; only valid
-  // dates establish a common predicate, not an invented stricter contract.
-  for(const invalid of ["2026-02-30","2026-13-01","not-date"]) {
-    const q=parseAuditListQuery("?since="+invalid);
-    assert.equal(validAuditListScope(sample,q),true);
+  // CURRENT and Hono ignore impossible dates instead of applying rollover.
+  // An invalid bound does not disable a valid opposite bound.
+  const leapDay = "2024-02-29";
+  const lower = Date.parse(leapDay+"T00:00:00+09:00")/1000;
+  const upper = Date.parse(leapDay+"T23:59:59+09:00")/1000;
+  const receipt = created_at => ({...sample,rows:[row({created_at})]});
+  for(const invalid of ["2026-02-30","2026-13-01","not-date","1900-02-29","2100-02-29","2000-02-30","2024-00-01","2024-04-31"]) {
+    const since=parseAuditListQuery("?since="+invalid);
+    const until=parseAuditListQuery("?until="+invalid);
+    assert.equal(validAuditListScope(sample,since),true,invalid);
+    assert.equal(validAuditListScope(sample,until),true,invalid);
+    const upperOnly=parseAuditListQuery("?since="+invalid+"&until="+leapDay);
+    const lowerOnly=parseAuditListQuery("?since="+leapDay+"&until="+invalid);
+    assert.equal(validAuditListScope(receipt(upper),upperOnly),true,invalid);
+    assert.equal(validAuditListScope(receipt(upper+1),upperOnly),false,invalid);
+    assert.equal(validAuditListScope(receipt(lower),lowerOnly),true,invalid);
+    assert.equal(validAuditListScope(receipt(lower-1),lowerOnly),false,invalid);
   }
-  const leap=parseAuditListQuery("?since=2024-02-29&until=2024-02-29");
-  const at=Date.parse("2024-02-29T23:59:59+09:00")/1000;
-  assert.equal(validAuditListScope({...sample,rows:[row({created_at:at})]},leap),true);
-  assert.equal(validAuditListScope({...sample,rows:[row({created_at:at+1})]},leap),false);
+  for(const day of ["0000-02-29","1900-02-28","2000-02-29","2024-02-29","2100-03-01","2400-02-29","2026-12-31","9999-12-31"]) {
+    const bounds=parseAuditListQuery("?since="+day+"&until="+day);
+    const first=Date.parse(day+"T00:00:00+09:00")/1000;
+    const last=Date.parse(day+"T23:59:59+09:00")/1000;
+    assert.equal(last-first,86399,day);
+    for(const [at,accepted] of [[first-1,false],[first,true],[last,true],[last+1,false]]) {
+      assert.equal(validAuditListScope(receipt(at),bounds),accepted,day);
+    }
+  }
 });
 
 test("MIG-0733 U03: settings parent retains pending save lock and retires old result across receipt/authority changes", async () => {
