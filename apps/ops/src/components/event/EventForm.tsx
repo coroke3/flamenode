@@ -682,19 +682,39 @@ function EventFormInstance({
     // Bind the acknowledgement to this submission, not to newer local edits.
     const submittedGeneration = editGenerationRef.current;
     const submittedFingerprint = JSON.stringify(formDataToDraftValue(formData));
+    // A malformed receipt or rejected transport may follow a committed
+    // write. Latch the existing readback fence before another submit event.
+    const lockUnconfirmedSave = () => {
+      readbackRequiredRef.current = true;
+      setReadbackRequired(true);
+      const currentForm = formRef.current;
+      const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;
+      // Keep changed inputs, including untracked edits made while pending.
+      // A pristine form must not overwrite an unrelated/stale stored draft.
+      if (currentDraft !== null &&
+          (dirty || dirtyRef.current || JSON.stringify(currentDraft) !== submittedFingerprint)) {
+        dirtyRef.current = true;
+        setDirty(true);
+        pendingReadbackDraftRef.current = currentDraft;
+        flushDraft(currentDraft);
+      }
+      setError("保存結果を確認できませんでした。入力内容を保持しています。再送信せず、ページを再読み込みし、保存先の最新状態を確認してください。");
+    };
     startTransition(async () => {
+      let saveAcknowledged = false;
       try {
         const result =
           mode === "create" ? await createEvent(formData) : await updateEvent(formData);
         if (activeOwnerRef.current !== submitOwner) return;
         if (!validEventSaveReceipt(result, mode, submittedId)) {
-          setError("保存結果を確認できませんでした。入力内容を保持しています。再試行する前に保存先の最新状態を確認してください。");
+          lockUnconfirmedSave();
           return;
         }
         if (!result.ok) {
           setError(result.message ?? "保存に失敗しました。");
           return;
         }
+        saveAcknowledged = true;
         // Inputs can change while the asynchronous save is pending. Do not
         // clear those edits, navigate, or resubmit a stale revision/create.
         const currentForm = formRef.current;
@@ -731,10 +751,17 @@ function EventFormInstance({
         } else {
           router.refresh();
         }
-      } catch (submitError) {
+      } catch {
         if (activeOwnerRef.current !== submitOwner) return;
-        console.error("[EventForm] submit failed", submitError);
-        setError("保存中に予期しないエラーが発生しました。入力内容を保持したまま再試行してください。");
+        if (saveAcknowledged) {
+          // Navigation/refresh can fail after a confirmed write. Do not
+          // convert that into an invitation to repeat the mutation.
+          readbackRequiredRef.current = true;
+          setReadbackRequired(true);
+          setError("保存は確認できましたが、画面を更新できませんでした。再送信せず、ページを再読み込みしてください。");
+        } else {
+          lockUnconfirmedSave();
+        }
       } finally {
         submitInFlightRef.current = false;
       }

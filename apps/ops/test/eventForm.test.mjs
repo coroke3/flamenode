@@ -42,6 +42,9 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
   const submitBlock = block(target);
   assert.match(submitBlock, /const rawId = formData\.getAll\("id"\)\.at\(-1\);/);
   assert.match(submitBlock, /if \(!validEventSaveReceipt\(result, mode, submittedId\)\)/);
+  assert.match(submitBlock, /const lockUnconfirmedSave = \(\) => \{\s*readbackRequiredRef\.current = true;/);
+  assert.match(submitBlock, /if \(!validEventSaveReceipt\(result, mode, submittedId\)\) \{\s*lockUnconfirmedSave\(\);/);
+  assert.match(submitBlock, /if \(saveAcknowledged\) \{[\s\S]*?readbackRequiredRef\.current = true;[\s\S]*?\} else \{\s*lockUnconfirmedSave\(\);/);
   assert.match(submitBlock, /editGenerationRef\.current !== submittedGeneration/);
   assert.match(submitBlock, /readbackRequiredRef\.current = true/);
   assert.match(submitBlock, /pendingReadbackDraftRef\.current = currentDraft/);
@@ -51,7 +54,12 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
     .replace("    // Bind the acknowledgement to this submission, not to newer local edits.\n    const submittedGeneration = editGenerationRef.current;\n    const submittedFingerprint = JSON.stringify(formDataToDraftValue(formData));\n", "")
     .replace("        // Inputs can change while the asynchronous save is pending. Do not\n        // clear those edits, navigate, or resubmit a stale revision/create.\n        const currentForm = formRef.current;\n        const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;\n        if (editGenerationRef.current !== submittedGeneration || currentDraft === null ||\n            JSON.stringify(currentDraft) !== submittedFingerprint) {\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n          dirtyRef.current = true;\n          setDirty(true);\n          if (currentDraft !== null) {\n            pendingReadbackDraftRef.current = currentDraft;\n            flushDraft(currentDraft);\n          }\n          setSuccess({\n            message: mode === \"create\"\n              ? `送信時点の内容でイベント「${result.eventId}」を作成しました。`\n              : \"送信時点の内容を保存しました。\",\n            pendingPublicReflection: result.pendingPublicReflection,\n          });\n          setError(\"送信後の編集内容は未保存です。再送信せず、必要な入力内容を控えてからページを再読み込みし、保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
     .replace("    // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.\n    // Capture before passing the mutable FormData to the asynchronous port.\n    const rawId = formData.getAll(\"id\").at(-1);\n    const submittedId = typeof rawId === \"string\" ? rawId.trim() : \"\";\n", "")
-    .replace("        if (!validEventSaveReceipt(result, mode, submittedId)) {\n          setError(\"保存結果を確認できませんでした。入力内容を保持しています。再試行する前に保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
+    .replace("    // A malformed receipt or rejected transport may follow a committed\n    // write. Latch the existing readback fence before another submit event.\n    const lockUnconfirmedSave = () => {\n      readbackRequiredRef.current = true;\n      setReadbackRequired(true);\n      const currentForm = formRef.current;\n      const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;\n      // Keep changed inputs, including untracked edits made while pending.\n      // A pristine form must not overwrite an unrelated/stale stored draft.\n      if (currentDraft !== null &&\n          (dirty || dirtyRef.current || JSON.stringify(currentDraft) !== submittedFingerprint)) {\n        dirtyRef.current = true;\n        setDirty(true);\n        pendingReadbackDraftRef.current = currentDraft;\n        flushDraft(currentDraft);\n      }\n      setError(\"保存結果を確認できませんでした。入力内容を保持しています。再送信せず、ページを再読み込みし、保存先の最新状態を確認してください。\");\n    };\n", "")
+    .replace("      let saveAcknowledged = false;\n", "")
+    .replace("        saveAcknowledged = true;\n", "")
+    .replace("        if (!validEventSaveReceipt(result, mode, submittedId)) {\n          lockUnconfirmedSave();\n          return;\n        }\n", "")
+    .replace("      } catch {\n        if (activeOwnerRef.current !== submitOwner) return;", "      } catch (submitError) {\n        if (activeOwnerRef.current !== submitOwner) return;")
+    .replace("        if (saveAcknowledged) {\n          // Navigation/refresh can fail after a confirmed write. Do not\n          // convert that into an invitation to repeat the mutation.\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n          setError(\"保存は確認できましたが、画面を更新できませんでした。再送信せず、ページを再読み込みしてください。\");\n        } else {\n          lockUnconfirmedSave();\n        }", "        console.error(\"[EventForm] submit failed\", submitError);\n        setError(\"保存中に予期しないエラーが発生しました。入力内容を保持したまま再試行してください。\");")
     .replace('if (mode === "create") {', 'if (mode === "create" && result.eventId) {'),
     block(current));
   const renderStart = "  const submitLabel =";
@@ -461,39 +469,103 @@ test("failed save preserves edits; successful save clears the draft through late
   });
 });
 
-test("MIG-0721 U01/U05: committed event identity and typed result are required before clearing a draft", async () => {
+test("MIG-0721 U01/U05: invalid save receipts retain the draft and prohibit resubmission", async () => {
   const invalid = [null, [], {}, {ok:"true",eventId:"event-1"}, {ok:true},
     {ok:true,eventId:null}, {ok:true,eventId:""}, {ok:true,eventId:"another"},
     {ok:true,eventId:"event-1",pendingPublicReflection:"true"},
     {ok:true,eventId:"event-1",message:1}, {ok:false,message:[]},
     {ok:false,eventId:123}, {ok:false,pendingPublicReflection:1}];
-  await withEventForm({}, async ({document,change,flush,read,saved,submit,setOutcome,submissions,refreshes,pushes,guarded})=>{
-    await change('[name="title"]',"Retain this draft");
-    await flush();
-    const before=read();
-    for(const result of invalid){
+  for (const result of invalid) {
+    await withEventForm({}, async ({document,change,flush,saved,submit,setOutcome,submissions,refreshes,pushes,guarded})=>{
+      await change('[name="title"]',"Retain this draft");
+      await flush();
       setOutcome(result);
-      const count=submissions.length;
       await submit();
-      assert.equal(submissions.length,count+1);
+      assert.equal(submissions.length,1);
       assert.match(document.querySelector(".fn-error").textContent,/保存結果を確認できません/);
       assert.equal(document.querySelector(".fn-success"),null);
       assert.equal(document.querySelector('[name="title"]').value,"Retain this draft");
-      assert.equal(read(),before);
       assert.equal(saved().title,"Retain this draft");
       assert.equal(guarded(),true);
+      assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+      setOutcome({ok:true,eventId:"event-1"});
+      await submit();
+      assert.equal(submissions.length,1,"programmatic submit cannot bypass the readback fence");
       assert.equal(refreshes(),0);assert.deepEqual(pushes,[]);
-    }
+      assert.equal(saved().title,"Retain this draft");
+    });
+  }
+  // A definite typed server rejection remains retryable, unlike an unknown result.
+  await withEventForm({}, async ({document,change,flush,read,submit,setOutcome,submissions,refreshes,pushes})=>{
+    await change('[name="title"]',"Retain definite denial");
+    await flush();
+    const before=read();
     setOutcome({ok:false,message:"server rejected"});
     await submit();
     assert.equal(document.querySelector(".fn-error").textContent,"server rejected");
+    assert.equal(document.querySelector('button[type="submit"]').disabled,false);
     assert.equal(read(),before);
     setOutcome({ok:true,eventId:"event-1",pendingPublicReflection:true});
     await submit();
+    assert.equal(submissions.length,2);
     assert.equal(read(),null);
     assert.equal(refreshes(),1);assert.deepEqual(pushes,[]);
     assert.match(document.querySelector(".fn-success").textContent,/保存しました。/);
   });
+});
+
+test("MIG-0721 U01/U05: unknown transport outcomes preserve newer edits and lock create/edit", async () => {
+  for (const mode of ["create", "edit"]) {
+    for (const outcome of ["invalid", "rejected"]) {
+      let calls=0;
+      const pending=Promise.withResolvers();
+      const action=()=>{calls++;return pending.promise;};
+      const initialValue=mode==="edit"?initial:{title:"New event"};
+      const key=mode==="edit"?draftKey:"fn:draft:editor-1:event-create-new:event-form-v3";
+      await withEventForm({props:{mode,initial:initialValue,createEvent:action,updateEvent:action}},async view=>{
+        const {document,change,submit,act,saved,guarded,flush,debounce,detach,read}=view;
+        await change('[name="title"]',"Submitted title");
+        await submit();
+        assert.equal(calls,1);
+        // Preserve a script/autofill change not delivered as a React event.
+        document.querySelector('[name="title"]').value="Newer untracked title";
+        await act(async()=>{
+          if(outcome==="rejected")pending.reject(new Error("connection lost after dispatch"));
+          else pending.resolve({ok:true,eventId:""});
+        });
+        assert.match(document.querySelector(".fn-error").textContent,/保存結果を確認できません/);
+        assert.equal(document.querySelector(".fn-success"),null);
+        assert.equal(document.querySelector('[name="title"]').value,"Newer untracked title");
+        assert.equal(saved(key).title,"Newer untracked title");
+        assert.equal(guarded(),true);
+        assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+        await submit();
+        assert.equal(calls,1);
+        assert.equal(view.refreshes(),0);assert.deepEqual(view.pushes,[]);
+        await debounce();await flush();await detach();
+        assert.equal(JSON.parse(read(key)).value.title,"Newer untracked title");
+      });
+    }
+  }
+});
+
+test("MIG-0721 U01/U05: confirmed save with failed navigation cannot be submitted again", async () => {
+  for (const mode of ["create","edit"]) {
+    let calls=0;
+    const action=async()=>{calls++;return {ok:true,eventId:mode==="create"?"new-event":"event-1"};};
+    const fail=()=>{throw Error("navigation unavailable");};
+    await withEventForm({props:{mode,initial:mode==="edit"?initial:{title:"New event"},
+      createEvent:action,updateEvent:action,router:{push:fail,refresh:fail}}},async view=>{
+      await view.change('[name="title"]',"Confirmed title");
+      await view.submit();
+      assert.match(view.document.querySelector(".fn-success").textContent,/保存しました。/);
+      assert.match(view.document.querySelector(".fn-error").textContent,/保存は確認できましたが/);
+      assert.equal(view.document.querySelector('button[type="submit"]').disabled,true);
+      assert.equal(view.read(mode==="edit"?draftKey:"fn:draft:editor-1:event-create-new:event-form-v3"),null);
+      await view.submit();
+      assert.equal(calls,1);
+    });
+  }
 });
 
 test("MIG-0721 U01/U05: explicit create and server-generated IDs bind the submitted snapshot", async()=>{
@@ -527,6 +599,9 @@ test("MIG-0721 U01/U05: explicit create and server-generated IDs bind the submit
         assert.match(form.querySelector(".fn-error").textContent,/保存結果を確認できません/);
         assert.equal(form.querySelector(".fn-success"),null);
         assert.equal(dom.window.localStorage.getItem(key),"preserve until known");
+        assert.equal(form.querySelector('button[type="submit"]').disabled,true);
+        await React.act(async()=>submit());
+        assert.equal(calls.length,1);
       }
     });
   }
