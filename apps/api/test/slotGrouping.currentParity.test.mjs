@@ -96,3 +96,44 @@ test("untimed duplicate sort_order keeps the CURRENT localeCompare a/B/c counter
     [["a"], ["B", "c"]],
   );
 });
+
+test("MIG-0651 SA-088: slot part boundaries preserve CURRENT order and row identity", () => {
+  const times = [null, -32401, -32400, -31500, -30599, 0, 900, 901, 54000, NaN, Infinity, -Infinity];
+  const orders = [undefined, null, -1, 0, 1, 2, Number.MAX_SAFE_INTEGER + 1];
+  const ids = ["a", "B", "日本", "é", "e\u0301"];
+  const gaps = [undefined, 0, 1, 900, 901, -1, NaN, Infinity];
+  let state = 651088;
+  const pick = values => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return values[state % values.length];
+  };
+  const check = (rows, gap) => {
+    Object.freeze(rows);
+    const expected = currentBuildSlotParts(rows, gap);
+    const actual = buildSlotParts(rows, gap);
+    assert.deepEqual(actual, expected);
+    assert.equal(actual.flatMap(part => part.rows).length, rows.length);
+    for (let i = 0; i < expected.length; i++) {
+      assert.notStrictEqual(actual[i].rows, expected[i].rows);
+      for (let j = 0; j < expected[i].rows.length; j++) {
+        assert.strictEqual(actual[i].rows[j], expected[i].rows[j]);
+      }
+    }
+  };
+  for (const gap of gaps) {
+    for (let n = 0; n <= 20; n++) {
+      for (let sample = 0; sample < 12; sample++) {
+        const rows = Array.from({ length: n }, () => Object.freeze({
+          id: pick(ids), start_time: pick(times), sort_order: pick(orders),
+        }));
+        check(rows, gap);
+      }
+    }
+    check(Array.from({ length: 1500 }, (_, i) => Object.freeze({
+      id: String(i), start_time: i * 60, sort_order: i,
+    })).reverse(), gap);
+    check(Array.from({ length: 1500 }, (_, i) => Object.freeze({
+      id: String(i), start_time: null, sort_order: i * 2,
+    })).reverse(), gap);
+  }
+});

@@ -77,29 +77,22 @@ export function buildSlotParts<
   if (rows.length === 0) return [];
   const ordered = sortSlotsChronologically(rows);
   const parts: SlotPart<T>[] = [];
-  let current: T[] = [];
-  for (const row of ordered) {
-    const previous = current.at(-1);
-    if (previous && !areSlotsInSamePart(previous, row, gapSec)) {
-      parts.push({
-        index: parts.length + 1,
-        rows: current,
-        start_time: finiteStartTime(current[0]?.start_time),
-        last_start_time: finiteStartTime(current.at(-1)?.start_time),
-        is_timeless: finiteStartTime(current[0]?.start_time) === null,
-      });
-      current = [];
-    }
-    current.push(row);
-  }
-  if (current.length > 0) {
+  // The sorted snapshot already contains each contiguous part in order.
+  // Slice once per part rather than appending every row to an intermediate
+  // array. Preserve row identity, adjacency and CURRENT's malformed-time rule.
+  let start = 0;
+  for (let end = 1; end <= ordered.length; end += 1) {
+    if (end < ordered.length &&
+        areSlotsInSamePart(ordered[end - 1], ordered[end], gapSec)) continue;
+    const startTime = finiteStartTime(ordered[start]?.start_time);
     parts.push({
       index: parts.length + 1,
-      rows: current,
-      start_time: finiteStartTime(current[0]?.start_time),
-      last_start_time: finiteStartTime(current.at(-1)?.start_time),
-      is_timeless: finiteStartTime(current[0]?.start_time) === null,
+      rows: ordered.slice(start, end),
+      start_time: startTime,
+      last_start_time: finiteStartTime(ordered[end - 1]?.start_time),
+      is_timeless: startTime === null,
     });
+    start = end;
   }
   return parts;
 }
