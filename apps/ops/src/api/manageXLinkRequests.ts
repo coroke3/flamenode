@@ -25,6 +25,10 @@ export async function readManageXLinkRequests(
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
     if (response.redirected) throw new Error("x_link_queue_redirected");
+    // A 200 carrying Content-Range is not a complete private queue receipt.
+    if (response.status === 200 && response.headers?.get("content-range") != null) {
+      throw new Error("x_link_queue_partial");
+    }
     return response;
   }, "/api/manage/x-link-requests", signal);
   if (result.status !== "ok") return result;

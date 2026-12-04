@@ -285,3 +285,22 @@ test("U03c SA-090/091: only HTTP 200 can certify a completed review", async () =
     }
   }
 });
+
+
+test("U03a private queue rejects Content-Range-marked 200 before parsing private rows", async () => {
+  let bodyReads = 0;
+  const partial = {
+    status: 200,
+    redirected: false,
+    headers: new Headers({ "content-range": "bytes 0-10/100" }),
+    json: async () => { bodyReads++; return { rows: [row] }; },
+  };
+  assert.deepEqual(await readManageXLinkRequests(async () => partial), { status: "unavailable" });
+  assert.equal(bodyReads, 0, "partial private response body must not be parsed");
+  const denied = await readManageXLinkRequests(async () => ({
+    status: 403, redirected: false,
+    headers: new Headers({ "content-range": "bytes 0-10/100" }),
+    json: async () => ({ reason: "manage_access_required", redirect: "/dashboard" }),
+  }));
+  assert.deepEqual(denied, { status: "forbidden", reason: "manage_access_required", redirect: "/dashboard" });
+});
