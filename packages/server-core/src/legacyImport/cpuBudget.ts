@@ -37,7 +37,9 @@ export function legacyImportCpuBudgetErrors(plan: CanonicalLegacyPlan): string[]
   const chaptersByVideo = grouped(plan.videoChapters, (row) => row.video_id);
   const softwaresByVideo = grouped(plan.videoSoftwares, (row) => row.video_id);
   const answersByVideo = grouped(plan.videoCustomAnswers, (row) => row.video_id);
-  const questionsById = new Map(plan.eventCustomQuestions.map((row) => [row.id, row]));
+  // Retain the last row for duplicate IDs, without allocating a tuple array.
+  const questionsById = new Map<string, (typeof plan.eventCustomQuestions)[number]>();
+  for (const row of plan.eventCustomQuestions) questionsById.set(row.id, row);
 
   for (const event of plan.events) {
     const staff = staffByEvent.get(event.id) ?? [];
@@ -56,9 +58,13 @@ export function legacyImportCpuBudgetErrors(plan: CanonicalLegacyPlan): string[]
     const chapters = chaptersByVideo.get(video.id) ?? [];
     const softwares = softwaresByVideo.get(video.id) ?? [];
     const answers = answersByVideo.get(video.id) ?? [];
-    const questions = answers
-      .map((answer) => questionsById.get(answer.question_id))
-      .filter((row) => row !== undefined);
+    // Preserve one question per matching answer (including repeated IDs) and
+    // the answer order. Avoid the intermediate array containing absent rows.
+    const questions: (typeof plan.eventCustomQuestions)[number][] = [];
+    for (const answer of answers) {
+      const question = questionsById.get(answer.question_id);
+      if (question !== undefined) questions.push(question);
+    }
     const limits: Array<[number, number, string]> = [
       [relations.length, MAX_LEGACY_VIDEO_EVENTS_PER_VIDEO, "所属イベント"],
       [members.length, MAX_LEGACY_VIDEO_MEMBERS_PER_VIDEO, "参加メンバー"],

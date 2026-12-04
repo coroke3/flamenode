@@ -171,3 +171,45 @@ test("RH-002 CURRENT bridge: CPU budget function and 250-row cap share one canon
   assert.equal(MAX_LEGACY_IMPORT_SELECTED_ROWS, SHARED_CPU_ROWS);
   assert.equal(SHARED_CPU_ROWS, SHARED_RANGE_LIMIT);
 });
+
+test("RH-002 CURRENT: compact question projection retains last duplicate and repeated references", () => {
+  const cap = MAX_LEGACY_IMPORT_STEP_BYTES;
+  const encoder = new TextEncoder();
+  const size = value => encoder.encode(JSON.stringify(value)).byteLength;
+  for (const reverse of [false, true]) {
+    for (const repeat of [1, 2, 7]) {
+      for (const id of ["q", "質問😀", "__proto__"]) {
+        const small = { id, label: "短い" };
+        const large = { id, label: "😀".repeat(128) };
+        const rows = reverse ? [large, small] : [small, large];
+        const other = { id: "other", label: "other" };
+        const chosen = rows[rows.length - 1];
+        const answers = [];
+        const questions = [];
+        for (let i = 0; i < repeat; i++) {
+          answers.push({ video_id: "v", question_id: id, value: "answer" },
+            { video_id: "v", question_id: "missing", value: "unresolved" },
+            { video_id: "v", question_id: other.id, value: "other" });
+          questions.push(chosen, other);
+        }
+        for (const bytes of [cap - 1, cap, cap + 1]) {
+          const video = { id: "v", title: "" };
+          const envelope = { video, relations: [], members: [], chapters: [],
+            softwares: [], answers, questions };
+          video.title = "a".repeat(bytes - size(envelope));
+          assert.equal(size(envelope), bytes);
+          const plan = { ...emptyPlan(), videos: [video], videoCustomAnswers: [
+            ...answers, { video_id: "unrelated", question_id: id, value: "not selected" },
+          ], eventCustomQuestions: [...rows, other, { id: "unreferenced", label: "unused" }] };
+          const expected = bytes > cap ? [
+            "作品 v の1ステップデータが128KBを超えています。メンバー・チャプター等を整理してください。",
+          ] : [];
+          const before = JSON.stringify(plan);
+          assert.deepEqual(sharedCpuBudgetErrors(plan), expected);
+          assert.deepEqual(legacyImportCpuBudgetErrors(plan), expected);
+          assert.equal(JSON.stringify(plan), before);
+        }
+      }
+    }
+  }
+});
