@@ -745,6 +745,18 @@ test("T70: duplicate or early count markers cannot hide a damaged row",()=>{
     /count marker must be unique/);
   assert.throws(()=>readInventoryRows(docs.replace(countLine,"").replace(header,countLine+"\n"+header)),
     /inventory table boundaries missing/);
+  // The complete tracked section reserves the count marker, even after
+  // headings. An unrelated subsection must not hide declaration-shaped rows.
+  const proposal="### U03 — DEV_ONLY `/dev/ui-surfaces`: decision options, not a cutover";
+  assert.ok(docs.includes(proposal));
+  assert.throws(()=>readInventoryRows(docs.replace(countLine,
+    countLine+"\n\n### Unreviewed subsection\n"+broken+"\n"+countLine)),
+    /count marker must be unique/);
+  assert.throws(()=>readInventoryRows(docs.replace(proposal,
+    "### Unreviewed subsection\n"+row+"\n"+proposal)),
+    /unexpected inventory subsection/);
+  assert.throws(()=>readInventoryRows(docs.replace(proposal,proposal+"\n"+countLine)),
+    /count marker must be unique/);
   // Moving a genuine row out of the table must not be accepted merely
   // because the source/ledger signatures still match.
   for(const tail of [row,row+" trailing non-table text"]) {

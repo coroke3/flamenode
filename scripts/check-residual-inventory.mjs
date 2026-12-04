@@ -581,8 +581,17 @@ export function readInventoryRows(markdown) {
   if(sectionOne.length!==1 || sectionTwo.length!==1 ||
       sectionOne[0].index>=sectionTwo[0].index)
     throw Error("inventory sections 1 and 2 required exactly once in order");
-  const body=normalized.slice(sectionOne[0].index+sectionOne[0][0].length,sectionTwo[0].index)
-    .split(/\n {0,3}#{2,6}\s/)[0];
+  const sectionBody=normalized.slice(sectionOne[0].index+sectionOne[0][0].length,sectionTwo[0].index);
+  // A second count marker must not be hidden by an intervening Markdown heading.
+  const markers=sectionBody.split("\n").filter(line=>
+    line.trim().startsWith("**Counts (tracked source only):**"));
+  if(markers.length>1) throw Error("inventory table count marker must be unique");
+  // Only the explicitly documented U03 proposal may end the audited section.
+  // An arbitrary new heading cannot hide damaged declaration rows.
+  const firstSubheading=/^ {0,3}#{2,6}[ \t]+.*$/m.exec(sectionBody);
+  if(firstSubheading && firstSubheading[0].trim()!=="### U03 — DEV_ONLY `/dev/ui-surfaces`: decision options, not a cutover")
+    throw Error("unexpected inventory subsection before U03 proposal (review required)");
+  const body=firstSubheading?sectionBody.slice(0,firstSubheading.index):sectionBody;
   if(!body) throw Error("inventory sections 1 and 2 required");
   // All nonblank lines between the table header and the audited count marker
   // belong to the table. Filtering only pipe-prefixed lines silently discards
