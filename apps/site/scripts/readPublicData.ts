@@ -680,7 +680,10 @@ export async function readD1HttpJsonResponse(
   let complete = false;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const receipt = await reader.read();
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
+          typeof receipt.done !== "boolean" || (receipt.done && receipt.value !== undefined)) return null;
+      const { done, value } = receipt;
       if (done) {
         complete = true;
         break;

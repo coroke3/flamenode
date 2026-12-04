@@ -1608,6 +1608,39 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("D1 JSON reader requires an explicit complete default-reader EOF", async () => {
+    const prefix = new TextEncoder().encode('{"success":true}');
+    const invalid = [null, undefined, [], {}, {done:1}, {done:"false"},
+      {done:true,value:new Uint8Array(0)}, {done:true,value:prefix},
+      {done:false,value:null}, {done:false,value:"not bytes"}];
+    for (const terminal of invalid) {
+      for (const cleanup of ["resolve","reject","throw","pending"]) {
+        let reads=0,cancels=0,releases=0,bytes=[];
+        const response={body:{getReader(){return {
+          async read(){return ++reads===1?{done:false,value:prefix}:terminal;},
+          cancel(){cancels++;if(cleanup==="reject")return Promise.reject(Error("private"));
+            if(cleanup==="throw")throw Error("private");
+            if(cleanup==="pending")return new Promise(()=>{});
+            return Promise.resolve();},
+          releaseLock(){releases++;},
+        };}}};
+        assert.equal(await MIGRATED.readD1HttpJsonResponse(response,1024,n=>bytes.push(n)),null);
+        assert.deepEqual([reads,cancels,releases],[2,1,1]);
+        assert.deepEqual(bytes,[prefix.byteLength]);
+      }
+    }
+    for(const terminal of [{done:true},{done:true,value:undefined}]){
+      let reads=0,cancels=0,releases=0,bytes=[];
+      const response={body:{getReader(){return {
+        async read(){return ++reads===1?{done:false,value:prefix}:terminal;},
+        async cancel(){cancels++;},releaseLock(){releases++;},
+      };}}};
+      assert.deepEqual(await MIGRATED.readD1HttpJsonResponse(response,1024,n=>bytes.push(n)),{success:true});
+      assert.deepEqual([reads,cancels,releases],[2,0,1]);
+      assert.deepEqual(bytes,[prefix.byteLength]);
+    }
+  });
+
   it("D1 REST row receipts aggregate rows_read and rows_written by fixed scope", async () => {
     const reader = openD1HttpReader({
       accountId: ACCOUNT,
