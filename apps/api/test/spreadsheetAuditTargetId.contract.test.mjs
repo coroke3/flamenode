@@ -509,3 +509,43 @@ test("Issue #674: bounded SQLite candidate fetch can classify mixed new/old hist
     sqlite.close();
   }
 });
+
+test("Issue #674: UTF-8 history bound preserves dense and late Unicode at the exact limit", () => {
+  const limit = 128_000;
+  const lookup = buildSpreadsheetAuditHistoryLookup("video_events", {id:"safe"});
+  const prefix = '{"id":"safe","other":"', suffix = '"}';
+  for (const symbol of ["a", "\x7f", "é", "界", "😀", "\ud800", "\udc00", "\ufffd", "\ufeff"]) {
+    for (const delta of [-1, 0, 1]) {
+      for (const mix of ["dense", "late", "early"]) {
+        const room = limit + delta - Buffer.byteLength(prefix + suffix);
+        const count = mix === "dense" ? Math.floor(room / Buffer.byteLength(symbol)) : 1;
+        const text = symbol.repeat(count);
+        const fill = "a".repeat(room - Buffer.byteLength(text));
+        const snapshot = prefix + (mix === "early" ? text + fill : fill + text) + suffix;
+        assert.equal(Buffer.byteLength(snapshot), limit + delta);
+        assert.equal(classifySpreadsheetAuditHistoryCandidate(lookup, {
+          table_name:lookup.table_name, context:lookup.legacy.context,
+          target_id:lookup.legacy.target_id, before_json:snapshot, after_json:null,
+        }), delta > 0 ? "legacy_ambiguous" : "legacy_snapshot_exact");
+      }
+    }
+  }
+  const overhead = Buffer.byteLength(SPREADSHEET_AUDIT_PK_V1_PREFIX + JSON.stringify([["id", ""]]));
+  for (const symbol of ["a", "é", "界", "😀"]) {
+    for (const delta of [-1, 0, 1]) {
+      const room = limit + delta - overhead;
+      const text = symbol.repeat(Math.floor(room / Buffer.byteLength(symbol)));
+      const id = text + "a".repeat(room - Buffer.byteLength(text));
+      const identity = {context:SPREADSHEET_AUDIT_PK_V1_CONTEXT,
+        target_id:SPREADSHEET_AUDIT_PK_V1_PREFIX + JSON.stringify([["id",id]])};
+      assert.equal(Buffer.byteLength(identity.target_id), limit + delta);
+      if (delta > 0) {
+        assert.throws(() => buildSpreadsheetAuditIdentityV1({id}), /invalid_row/);
+        assert.equal(parseSpreadsheetAuditIdentityV1(identity), null);
+      } else {
+        assert.deepEqual(buildSpreadsheetAuditIdentityV1({id}), identity);
+        assert.deepEqual(parseSpreadsheetAuditIdentityV1(identity), [["id",id]]);
+      }
+    }
+  }
+});

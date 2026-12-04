@@ -19,8 +19,12 @@ export const SPREADSHEET_AUDIT_PK_V1_PREFIX = "spk:v1:";
 const AUDIT_HISTORY_TEXT_MAX_BYTES = 128_000;
 
 function isBoundedAuditHistoryText(value: string): boolean {
-  return value.length <= AUDIT_HISTORY_TEXT_MAX_BYTES &&
-    new TextEncoder().encode(value).byteLength <= AUDIT_HISTORY_TEXT_MAX_BYTES;
+  const length = value.length;
+  if (length > AUDIT_HISTORY_TEXT_MAX_BYTES) return false;
+  // Each UTF-16 code unit contributes at most three UTF-8 bytes (a valid
+  // surrogate pair contributes four in total). ASCII is exactly one byte.
+  if (length * 3 <= AUDIT_HISTORY_TEXT_MAX_BYTES || !/[^\x00-\x7f]/.test(value)) return true;
+  return new TextEncoder().encode(value).byteLength <= AUDIT_HISTORY_TEXT_MAX_BYTES;
 }
 
 export type SpreadsheetAuditIdentityV1 = {
