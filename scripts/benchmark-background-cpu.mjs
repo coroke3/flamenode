@@ -3227,9 +3227,25 @@ function validBackgroundCalibrationReceipts(report, workers) {
   return byKey.size === 0;
 }
 
+// A host receipt is descriptive provenance, not attestation of a quiet or
+// eligible Linux/Workerd host. Missing legacy receipts cannot qualify a new
+// scoped campaign or support a cap recommendation.
+const BACKGROUND_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+function validBackgroundHostReceipt(host) {
+  if (!host || typeof host !== "object" || Array.isArray(host)) return false;
+  const text = v => typeof v === "string" && v.length > 0 &&
+    v === v.trim() && !/[\x00-\x1f\x7f]/.test(v);
+  return ["node", "os", "arch", "osRelease", "cpu", "wrangler"].every(
+    key => Object.hasOwn(host, key) && text(host[key])) &&
+    host.node.startsWith("v") && BACKGROUND_VERSION_PATTERN.test(host.node.slice(1)) &&
+    BACKGROUND_VERSION_PATTERN.test(host.wrangler) && host.cpu.toLowerCase() !== "unknown" &&
+    Object.hasOwn(host, "cpuCount") && Number.isSafeInteger(host.cpuCount) && host.cpuCount > 0;
+}
+
 export function backgroundCampaignReceipt(report) {
   if (!report || typeof report !== "object" || Array.isArray(report)) return "INVALID";
   if (report.campaign === undefined) return "LEGACY";
+  if (report.host !== undefined && !validBackgroundHostReceipt(report.host)) return "INVALID";
   const only = report.campaign?.only;
   const semantics = report.d1CountSemantics;
   if (semantics !== undefined && semantics !== BACKGROUND_D1_COUNT_SEMANTICS) return "INVALID";
@@ -3266,7 +3282,7 @@ export function backgroundCampaignReceipt(report) {
   if (report.calibrationReceipts !== undefined &&
       !validBackgroundCalibrationReceipts(report, expectedWorkers)) return "INVALID";
   if (semantics === undefined || report.warmupDiscarded === undefined ||
-      report.calibrationReceipts === undefined) return "LEGACY";
+      report.calibrationReceipts === undefined || report.host === undefined) return "LEGACY";
   return only === null ? "FULL" : "PARTIAL";
 }
 
@@ -3304,6 +3320,9 @@ export function renderMarkdown(report) {
   lines.push(report.warmupDiscarded === undefined
     ? "Warmup: historical report without verified discarded counts; diagnostic only."
     : "Warmup: " + String(report.warmupDiscarded) + " declared per warm kind; campaign gate requires matching validated counts and at least ten.", "");
+  if (scoped) lines.push(validBackgroundHostReceipt(report.host)
+    ? "Host: recorded local environment and Wrangler version; quiet-host eligibility is not attested."
+    : "Host: NOT_VERIFIED (missing or invalid local environment/version receipt).", "");
   if (scoped) lines.push(calibrationVerified
     ? "D1 calibration: persisted local observations reconcile with the per-worker summaries."
     : "D1 calibration: NOT_MEASURED for campaign eligibility (missing or inconsistent receipts).", "");
@@ -3379,7 +3398,7 @@ export function readBackgroundWranglerVersion(bin, spawnImpl = spawnSync) {
       typeof result.stdout !== "string")
     throw Error("local Wrangler version probe failed");
   const version = result.stdout.trim();
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version))
+  if (!BACKGROUND_VERSION_PATTERN.test(version))
     throw Error("invalid local Wrangler version receipt");
   return version;
 }

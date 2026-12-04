@@ -2538,7 +2538,7 @@ function campaignFixture(only = null, g18 = only === null ? campaignGoldenFixtur
     captureBackgroundCalibration(worker,n,Array.from({length:30},(_,i)=>({
       status:200,responseText:"ok",bytes:2,cpuMs:n/100+i/1000,resolutionMs:0.1,
     })),10)));
-  return { label: "LOCAL ONLY - NOT PRODUCTION", samples: 50, coldSamples: 50, warmupDiscarded:10,
+  return { label: "LOCAL ONLY - NOT PRODUCTION", host: {node:"v22.16.0",os:"linux",arch:"x64",osRelease:"fixture-kernel",cpu:"fixture CPU",cpuCount:4,wrangler:"4.118.0"}, samples: 50, coldSamples: 50, warmupDiscarded:10,
     campaign: { only }, g18, baselineReceipts, calibration:captured.map(r=>r.summary),
     calibrationReceipts:captured.map(r=>r.receipt), d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS,
     triggers: only === null ? plan().filter(s => s.kind === "scheduled").map(row) : [],
@@ -4502,4 +4502,53 @@ test("MIG-0610: historical reports with present contradictory baseline cannot sh
       assert.equal(emitBackgroundMarkdown(report,()=>{}),0);
     }
   }
+});
+
+
+test("MIG-0610: persisted scoped CPU campaigns require explicit local host and version provenance", () => {
+  const check = (report, expected) => {
+    const persisted = JSON.parse(JSON.stringify(report));
+    assert.equal(backgroundCampaignReceipt(persisted), expected);
+    assert.equal(emitBackgroundReport(persisted, {only:persisted.campaign.only}, () => {}, () => {}),
+      ["FULL","PARTIAL"].includes(expected) ? 0 : 2);
+    assert.equal(emitBackgroundMarkdown(persisted, () => {}), ["FULL","PARTIAL"].includes(expected) ? 0 : 2);
+    const md = renderMarkdown(persisted);
+    assert.ok(md.startsWith("Campaign receipt: " + expected + " "));
+    if (["FULL","PARTIAL"].includes(expected)) {
+      assert.match(md, /quiet-host eligibility is not attested/);
+      assert.match(md, /\*\*PASS\*\*/);
+    } else {
+      assert.match(md, /Host: NOT_VERIFIED/);
+      assert.doesNotMatch(md, /\*\*PASS\*\*/);
+    }
+  };
+  for (const only of [null, ["score-recalc"], ["score-recalc","cache-cleanup"]]) {
+    const expected = only === null ? "FULL" : "PARTIAL";
+    check(campaignFixture(only), expected);
+    const legacy = campaignFixture(only); delete legacy.host; check(legacy, "LEGACY");
+    for (const host of [null, [], {}, "linux", 0]) {
+      const report = campaignFixture(only); report.host = host; check(report, "INVALID");
+    }
+    for (const field of ["node","os","arch","osRelease","cpu","cpuCount","wrangler"]) {
+      const missing = campaignFixture(only); delete missing.host[field]; check(missing, "INVALID");
+      for (const value of [null, "", " ", [], {}, false, -1]) {
+        const report = campaignFixture(only); report.host[field] = value; check(report, "INVALID");
+      }
+    }
+    for (const [field,value] of [
+      ["node","22.16.0"], ["node","v22"], ["node","v22.16.0\n"],
+      ["wrangler","v4.118.0"], ["wrangler","4.118"], ["wrangler","4.118.0\n"],
+      ["cpu","unknown"], ["cpu","CPU\nforged"], ["cpu"," fixture CPU"],
+      ["osRelease","foo\u0000bar"], ["cpuCount",0], ["cpuCount",1.5],
+      ["cpuCount","4"], ["cpuCount",Number.MAX_SAFE_INTEGER+1],
+    ]) {
+      const report = campaignFixture(only); report.host[field] = value; check(report, "INVALID");
+    }
+    const diagnostic = campaignFixture(only);
+    Object.assign(diagnostic.host,{os:"win32",arch:"arm64",node:"v22.16.0-rc.1",wrangler:"4.118.0+local"});
+    check(diagnostic, expected); // descriptive receipt, not a quiet Linux eligibility assertion
+  }
+  const historical = campaignFixture(); delete historical.campaign; delete historical.host;
+  assert.equal(backgroundCampaignReceipt(historical), "LEGACY");
+  assert.equal(emitBackgroundMarkdown(historical, () => {}), 0);
 });
