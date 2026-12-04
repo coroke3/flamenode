@@ -1,5 +1,9 @@
 const CONSTANT_NAME = /^[A-Z][A-Z0-9_]*$/;
 
+// Independently pinned against the Cloudflare Queues Free Tier documentation.
+// Keep this separate from the usage reporter so a shared drift cannot self-validate.
+export const OFFICIAL_QUEUE_OPERATIONS_PER_DAY = 10_000;
+
 export function readPositiveIntegerConstant(source, name, { max = Number.MAX_SAFE_INTEGER } = {}) {
   if (typeof source !== "string") {
     throw new TypeError("Budget source must be a string");

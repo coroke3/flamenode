@@ -1,6 +1,26 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
-import { readPositiveIntegerConstant } from "./free-tier-budget-literals.mjs";
+import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
+import {
+  OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
+  readPositiveIntegerConstant,
+} from "./free-tier-budget-literals.mjs";
+
+const CHECK_FREE_TIER_BUDGET_SOURCE = fs.readFileSync(
+  new URL("./check-free-tier-budget.mjs", import.meta.url),
+  "utf8",
+);
+
+test("Queue operations cap is independently pinned and reporter drift fails the guard", () => {
+  assert.equal(OFFICIAL_QUEUE_OPERATIONS_PER_DAY, 10_000);
+  assert.equal(QUEUE_FREE_TIER_LIMITS.operationsPerDay, OFFICIAL_QUEUE_OPERATIONS_PER_DAY);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueOperationsPerDay:\\s*OFFICIAL_QUEUE_OPERATIONS_PER_DAY/);
+  assert.match(
+    CHECK_FREE_TIER_BUDGET_SOURCE,
+    /assert\\.equal\\(\\s*QUEUE_FREE_TIER_LIMITS\\.operationsPerDay,\\s*OFFICIAL_FREE_LIMITS\\.queueOperationsPerDay/,
+  );
+});
 
 test("reads one exact positive integer const declaration", () => {
   assert.equal(readPositiveIntegerConstant("export const MAX_TARGETS = 256;\n", "MAX_TARGETS", { max: 256 }), 256);

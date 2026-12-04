@@ -23,7 +23,10 @@ import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
 import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
 import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
-import { readPositiveIntegerConstant } from "./free-tier-budget-literals.mjs";
+import {
+  OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
+  readPositiveIntegerConstant,
+} from "./free-tier-budget-literals.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OFFICIAL_FREE_LIMITS = Object.freeze({
@@ -31,9 +34,13 @@ const OFFICIAL_FREE_LIMITS = Object.freeze({
   workersCpuMsPerRequest: 10,
   workerCronTriggersPerAccount: 5,
   d1StatementsPerInvocation: 50,
-  queueOperationsPerDay: QUEUE_FREE_TIER_LIMITS.operationsPerDay,
+  queueOperationsPerDay: OFFICIAL_QUEUE_OPERATIONS_PER_DAY,
 });
-
+assert.equal(
+  QUEUE_FREE_TIER_LIMITS.operationsPerDay,
+  OFFICIAL_FREE_LIMITS.queueOperationsPerDay,
+  "Queue reporter limit must match the independently pinned Free Tier cap",
+);
 
 const workerConfigs = readWorkerConfigs(REPO_ROOT);
 const rootWrangler = workerConfigs[0].text;
