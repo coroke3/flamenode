@@ -113,6 +113,21 @@ test("MIG-0731 U04: repeated users URL keys do not select a different privileged
   assert.match(html, /Tester/);
 });
 
+
+test("MIG-0731 U06: native GET fallback preserves the selected users view", () => {
+  for (const view of ["discord", "xid"]) {
+    const html = renderToStaticMarkup(React.createElement(MemoryRouter, {
+      initialEntries: ["/admin/users?view=" + view],
+    }, React.createElement(UserListContent, {
+      data: { ...fixture, q: "" }, onSaved() {}, onAccessRevoked() {},
+    })));
+    assert.ok(html.includes('<input type="hidden" name="view" value="' + view + '"'));
+    assert.ok(html.includes('action="/admin/users"'));
+    assert.equal(html.split('name="view"').length - 1, 1);
+  }
+});
+
+
 test("MIG-0731 U04: shared CURRENT pagination preserves filters and recovers out-of-range pages", () => {
   const render = (view, page, total, status = "banned") => {
     const q = "A&B";

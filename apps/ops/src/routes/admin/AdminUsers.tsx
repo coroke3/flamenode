@@ -187,6 +187,7 @@ export function UserListContent({ data, onSaved, onAccessRevoked, permissionActi
           <form key={searchParams.toString()} action="/admin/users" onSubmit={(event) => {
             event.preventDefault(); submitFilters(event.currentTarget);
           }} style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 16 }}>
+            <input type="hidden" name="view" value={view} />
             <input className="fn-input" type="search" name="q" defaultValue={q}
               placeholder="Discord / X ID / 名前" aria-label="ユーザー検索" />
             {view === "discord" ? (
