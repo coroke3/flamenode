@@ -257,9 +257,9 @@ test("MIG-0722 U03c: only operation-specific CURRENT conflict messages survive d
 });
 
 test("MIG-0722 U03c: stalled optional conflict body settles without replay or retaining event lock", {timeout:5000}, async()=>{
-  let calls=0,reads=0,rejectBody;
+  let calls=0,reads=0,rejectBody,signal;
   const pending=new Promise((_,reject)=>{rejectBody=reject});
-  const first=createManageSlotListWriteApi(async()=>{calls++;return {
+  const first=createManageSlotListWriteApi(async(_path,init)=>{calls++;signal=init.signal;return {
     status:409,ok:false,type:"basic",redirected:false,headers:new Headers({"content-type":"application/json"}),json:()=>{reads++;return pending},
   }},"ev1",true);
   const other=createManageSlotListWriteApi(async()=>{calls++;return response(success(1))},"ev1",true);
@@ -267,6 +267,7 @@ test("MIG-0722 U03c: stalled optional conflict body settles without replay or re
   assert.deepEqual(await other.execute(fixtures[0][0]),{status:"busy"});
   assert.deepEqual(await running,{status:"conflict"});
   assert.equal(reads,1);
+  assert.equal(signal.aborted,true,"bounded conflict-body timeout aborts the response stream");
   rejectBody(Error("late PRIVATE_PROVIDER"));
   assert.equal(calls,1);
   assert.equal((await other.execute(fixtures[0][0])).status,"ok");
@@ -326,5 +327,64 @@ test("MIG-0722 U03c: timely complete success bodies retain exact operation recei
     assert.deepEqual(await running, {status:"ok",data:success(count)});
     t.mock.timers.tick(1);
     assert.equal(calls,1);
+  }
+});
+
+
+test("MIG-0722 U03c: one deadline aborts stalled mutation headers without parsing a late receipt", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [operation,,,,count] of fixtures) {
+    let releaseHeaders, enterHeaders, signal, calls=0, bodyReads=0;
+    const entered = new Promise(resolve => { enterHeaders=resolve; });
+    const headers = new Promise(resolve => { releaseHeaders=resolve; });
+    const api = createManageSlotListWriteApi(async (_path, init) => {
+      calls++;
+      signal=init.signal;
+      enterHeaders();
+      return headers;
+    }, "ev1", true);
+    const pending = api.execute(operation);
+    await entered;
+    t.mock.timers.tick(5_000);
+    assert.deepEqual(await pending,{status:"unverified"});
+    assert.equal(signal.aborted,true,"header timeout aborts the outstanding POST");
+    releaseHeaders({status:200,ok:true,type:"basic",redirected:false,
+      headers:new Headers({"content-type":"application/json"}),
+      json:()=>{bodyReads++;return Promise.resolve(success(count));}});
+    await Promise.resolve();
+    assert.equal(bodyReads,0,"late headers are not decoded");
+    assert.equal(calls,1,"no POST replay");
+  }
+});
+
+test("MIG-0722 U03c: the same five-second deadline spans headers and success body", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [operation,,,,count] of fixtures) {
+    let releaseHeaders, releaseBody, enterHeaders, enterBody, signal, calls=0, bodyReads=0;
+    const headersEntered = new Promise(resolve => { enterHeaders=resolve; });
+    const bodyEntered = new Promise(resolve => { enterBody=resolve; });
+    const headers = new Promise(resolve => { releaseHeaders=resolve; });
+    const body = new Promise(resolve => { releaseBody=resolve; });
+    const api = createManageSlotListWriteApi(async (_path, init) => {
+      calls++;
+      signal=init.signal;
+      enterHeaders();
+      return headers;
+    }, "ev1", true);
+    const pending = api.execute(operation);
+    await headersEntered;
+    t.mock.timers.tick(3_000);
+    releaseHeaders({status:200,ok:true,type:"basic",redirected:false,
+      headers:new Headers({"content-type":"application/json"}),
+      json:()=>{bodyReads++;enterBody();return body;}});
+    await bodyEntered;
+    assert.equal(signal.aborted,false,"headers alone do not restart or expire the deadline");
+    t.mock.timers.tick(2_000);
+    assert.deepEqual(await pending,{status:"unverified"});
+    assert.equal(signal.aborted,true,"the original dispatch deadline aborts the body stream");
+    releaseBody(success(count));
+    await Promise.resolve();
+    assert.equal(bodyReads,1);
+    assert.equal(calls,1,"no POST replay");
   }
 });

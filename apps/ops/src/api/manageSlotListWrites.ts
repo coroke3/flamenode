@@ -54,18 +54,10 @@ const CONFLICT_BODY_DEADLINE_MS = 250;
 // HTTP 200 must not keep this event locked forever. Unlike a definite
 // failure, expiry is unverified: the host must read back, never replay.
 // This bounds only receipt decoding after headers, not the mutation itself.
-const SUCCESS_BODY_DEADLINE_MS = 5_000;
-async function readSuccessReceipt(response: Response): Promise<unknown> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      Promise.resolve().then(() => response.json()),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SUCCESS_BODY_DEADLINE_MS); }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
+// One conservative client deadline covers the dispatched row mutation and its
+// final receipt. Expiry is an unknown outcome, never proof of rollback or a
+// reason to replay; the authorized host must reconcile by readback.
+const SLOT_LIST_WRITE_DEADLINE_MS = 5_000;
 // The staged Hono handlers return complete JSON, never range representations.
 // A success-shaped partial or non-JSON body cannot certify a committed write.
 // Direct HTTP denial/conflict status is still authoritative without a body.
@@ -73,12 +65,18 @@ function hasCompleteJsonReceipt(response: Response): boolean {
   return response.headers.get("content-range") === null &&
     response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "application/json";
 }
-async function readConflictMessage(response: Response, allowed: readonly string[]): Promise<string | undefined> {
+async function readConflictMessage(
+  response: Response,
+  allowed: readonly string[],
+  onTimeout: () => void,
+): Promise<string | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const raw: unknown = await Promise.race([
       Promise.resolve().then(() => response.json()).catch(() => null),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), CONFLICT_BODY_DEADLINE_MS); }),
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => { onTimeout(); resolve(null); }, CONFLICT_BODY_DEADLINE_MS);
+      }),
     ]);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
     const receipt = raw as Record<string, unknown>;
@@ -150,57 +148,77 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
       if (!plan) return { status: "invalid" };
       if (activeEvents.has(eventId)) return { status: "busy" };
       activeEvents.add(eventId);
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const response = await fetchFn(plan.path, {
-          method: plan.method, credentials: "same-origin", cache: "no-store", redirect: "error",
-          headers: plan.body === undefined ? { accept: "application/json" }
-            : { accept: "application/json", "content-type": "application/json" },
-          ...(plan.body === undefined ? {} : { body: plan.body }),
+        const controller = new AbortController();
+        // Start before fetch: response headers and the complete JSON receipt
+        // share one deadline. AbortSignal also cancels a native response stream.
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new TypeError("Slot list write timed out"));
+          }, SLOT_LIST_WRITE_DEADLINE_MS);
         });
-        const status = response.status;
-        if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
-            response.type === "error" || !Number.isInteger(status) ||
-            (status !== 200 && (status < 400 || status > 599)) ||
-            response.ok !== (status === 200)) return { status: "unverified" };
-        // Only direct HTTP status can classify these outcomes; do not trust a
-        // body-supplied redirect or expose provider diagnostic text.
-        switch (status) {
-          case 401: return { status: "anonymous" };
-          case 403: return { status: "forbidden" };
-          case 404: return { status: "notFound" };
-          case 400: case 413: return { status: "invalid" };
-          case 409: {
-            const message = hasCompleteJsonReceipt(response)
-              ? await readConflictMessage(response, plan.conflicts) : undefined;
-            return { status: "conflict", ...(message === undefined ? {} : { message }) };
+        const request = (async (): Promise<ManageSlotListWriteResult> => {
+          const response = await fetchFn(plan.path, {
+            method: plan.method, credentials: "same-origin", cache: "no-store", redirect: "error",
+            headers: plan.body === undefined ? { accept: "application/json" }
+              : { accept: "application/json", "content-type": "application/json" },
+            ...(plan.body === undefined ? {} : { body: plan.body }),
+            signal: controller.signal,
+          });
+          // Some injected fetch ports ignore AbortSignal. A late header must
+          // not be classified or have its body consumed after the deadline.
+          if (controller.signal.aborted) return { status: "unverified" };
+          const status = response.status;
+          if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
+              response.type === "error" || !Number.isInteger(status) ||
+              (status !== 200 && (status < 400 || status > 599)) ||
+              response.ok !== (status === 200)) return { status: "unverified" };
+          // Only direct HTTP status can classify these outcomes; do not trust a
+          // body-supplied redirect or expose provider diagnostic text.
+          switch (status) {
+            case 401: return { status: "anonymous" };
+            case 403: return { status: "forbidden" };
+            case 404: return { status: "notFound" };
+            case 400: case 413: return { status: "invalid" };
+            case 409: {
+              const message = hasCompleteJsonReceipt(response)
+                ? await readConflictMessage(response, plan.conflicts, () => controller.abort()) : undefined;
+              return { status: "conflict", ...(message === undefined ? {} : { message }) };
+            }
+            case 501: return { status: "unsupported" };
           }
-          case 501: return { status: "unsupported" };
-        }
-        if (status !== 200 || !hasCompleteJsonReceipt(response)) return { status: "unverified" };
-        const raw = await readSuccessReceipt(response);
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "unverified" };
-        const receipt = raw as Record<string, unknown>;
-        const ok = receipt.ok;
-        const message = receipt.message;
-        const created = receipt.created;
-        const pending = receipt.pendingPublicReflection;
-        // Both available-delete paths return exact selected-row count. Other
-        // operations can affect a whole group; never infer a count from the
-        // number of selected IDs. The staged success shape always has text.
-        if (ok !== true || typeof message !== "string" || !message.trim() ||
-            (pending !== undefined && typeof pending !== "boolean") ||
-            (plan.deletedCount === undefined ? created !== undefined : created !== plan.deletedCount)) {
-          return { status: "unverified" };
-        }
-        return { status: "ok", data: {
-          ok: true, message,
-          ...(plan.deletedCount === undefined ? {} : { created: plan.deletedCount }),
-          ...(typeof pending === "boolean" ? { pendingPublicReflection: pending } : {}),
-        } };
+          if (status !== 200 || !hasCompleteJsonReceipt(response)) return { status: "unverified" };
+          const raw: unknown = await response.json();
+          // A custom response adapter may ignore abort while JSON is pending.
+          if (controller.signal.aborted) return { status: "unverified" };
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "unverified" };
+          const receipt = raw as Record<string, unknown>;
+          const ok = receipt.ok;
+          const message = receipt.message;
+          const created = receipt.created;
+          const pending = receipt.pendingPublicReflection;
+          // Both available-delete paths return exact selected-row count. Other
+          // operations can affect a whole group; never infer a count from the
+          // number of selected IDs. The staged success shape always has text.
+          if (ok !== true || typeof message !== "string" || !message.trim() ||
+              (pending !== undefined && typeof pending !== "boolean") ||
+              (plan.deletedCount === undefined ? created !== undefined : created !== plan.deletedCount)) {
+            return { status: "unverified" };
+          }
+          return { status: "ok", data: {
+            ok: true, message,
+            ...(plan.deletedCount === undefined ? {} : { created: plan.deletedCount }),
+            ...(typeof pending === "boolean" ? { pendingPublicReflection: pending } : {}),
+          } };
+        })();
+        return await Promise.race([request, deadline]);
       } catch {
-        // Transport failure may follow a committed mutation. No auto-retry.
+        // Timeout/transport failure may follow a committed mutation. No auto-retry.
         return { status: "unverified" };
       } finally {
+        if (timer !== undefined) clearTimeout(timer);
         activeEvents.delete(eventId);
       }
     },
