@@ -122,3 +122,35 @@ test("MIG-0650 U03d-2h: Next uses core projection and preserves SQL CAS/audit wi
   assert.doesNotMatch(legacy, /const existingChapterById = new Map/);
   assert.doesNotMatch(legacy, /nextManagedChapters\.push/);
 });
+
+test("MIG-0650 U03d-2h: preserve last-row timestamp on duplicate legacy IDs and exact member/chapter ordering", () => {
+  for (const count of [0, 1, 2, 20, 100]) {
+    const members = Object.freeze(Array.from({ length: count }, (_, i) =>
+      Object.freeze(member("vm_" + i, i % 2 === 0 ? "alice" : null))
+    ));
+    const old = Object.freeze(members.flatMap((m, i) => [
+      Object.freeze(chapter(m.id + ":member:0", { created_at: 500 + i })),
+      Object.freeze(chapter(m.id + ":member:0", { created_at: i })),
+      Object.freeze(chapter(m.id + ":member:1", { created_at: 1000 + i })),
+    ]).reverse());
+    // Reversing intentionally makes the first duplicate in the original
+    // fixture the last duplicate in DB order, including created_at = 0.
+    const ordered = Object.freeze([...old].reverse());
+    for (const existing of [old, ordered]) {
+      const chaptersByIndex = new Map(members.map((_, i) => [
+        i, Object.freeze([Object.freeze(item(i, "Intro", "")), Object.freeze(item(i + 1, "Next", "note"))]),
+      ]));
+      const rows = build({ existingManagedChapters: existing, nextMembers: members, chaptersByIndex });
+      assert.equal(rows.length, count * 2);
+      assert.deepEqual(rows.map(r => r.id), members.flatMap(m => [m.id + ":member:0", m.id + ":member:1"]));
+      assert.deepEqual(rows.map(r => r.created_at), members.flatMap((_, i) => [
+        existing === old ? 500 + i : i, 1000 + i,
+      ]));
+      assert.deepEqual(rows.map(r => r.note), members.flatMap(() => [null, "note"]));
+      assert.deepEqual(rows.map(r => r.x_user_id), members.flatMap(m => [m.x_user_id, m.x_user_id]));
+      assert.ok(rows.every(r => r.updated_at === rows[0]?.updated_at));
+      assert.equal(existing.length, count * 3);
+      assert.equal(chaptersByIndex.size, count);
+    }
+  }
+});

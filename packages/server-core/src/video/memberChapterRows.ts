@@ -23,9 +23,12 @@ export function buildVideoMemberManagedChapterRows(input: {
   chaptersByIndex?: ReadonlyMap<number, readonly ParsedMemberChapter[]>;
 }): ManagedChapterRow[] {
   const { videoId, existingManagedChapters, nextMembers, chaptersByIndex } = input;
-  const existingChapterById = new Map(
-    existingManagedChapters.map((chapter) => [chapter.id, chapter]),
-  );
+  // Preserve last-row-wins lookup semantics without allocating an array
+  // of key/value tuples for the already materialized chapter snapshot.
+  const existingChapterById = new Map<string, ManagedChapterRow>();
+  existingManagedChapters.forEach((chapter) => {
+    existingChapterById.set(chapter.id, chapter);
+  });
   const now = Math.floor(Date.now() / 1000);
   const nextManagedChapters: Array<typeof videoChapters.$inferSelect> = [];
   for (const [memberIndex, member] of nextMembers.entries()) {
