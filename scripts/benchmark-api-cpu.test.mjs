@@ -7895,6 +7895,37 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
     assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentReport);
+    // Read the original UTF-8 bytes without silently replacing malformed input.
+    // A legitimately encoded U+FFFD is data, not a decoding error.
+    const unicodeReport = '{"encodingDiagnostic":"日本😀�",' + reportJson.slice(1);
+    fs.writeFileSync(reportPath, unicodeReport);
+    assert.deepEqual(verifyBenchmarkReportFiles(args), {
+      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
+    });
+    assert.equal(fs.readFileSync(reportPath, "utf8"), unicodeReport);
+    for (const raw of [[0x80], [0xe2, 0x82], [0xed, 0xa0, 0x80]]) {
+      const badReport = Buffer.concat([Buffer.from('{"encodingDiagnostic":"'), Buffer.from(raw),
+        Buffer.from('",'+reportJson.slice(1))]);
+      fs.writeFileSync(reportPath, badReport);
+      assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON must be valid UTF-8/);
+      assert.deepEqual(fs.readFileSync(reportPath), badReport);
+      fs.writeFileSync(reportPath, reportJson);
+      const badPlan = Buffer.concat([Buffer.from('{"expectedCommit":"'), Buffer.from(raw),
+        Buffer.from('","expectedScenarioIds":'+JSON.stringify(approved.expectedScenarioIds)+'}')]);
+      fs.writeFileSync(approvedPath, badPlan);
+      assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON must be valid UTF-8/);
+      assert.deepEqual(fs.readFileSync(approvedPath), badPlan);
+      fs.writeFileSync(approvedPath, approvedJson);
+    }
+    // Preserve the existing JSON.parse rejection of a leading BOM.
+    for (const [file, original] of [[reportPath, reportJson], [approvedPath, approvedJson]]) {
+      const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(original)]);
+      fs.writeFileSync(file, bom);
+      assert.throws(() => verifyBenchmarkReportFiles(args), SyntaxError);
+      assert.deepEqual(fs.readFileSync(file), bom);
+      fs.writeFileSync(file, original);
+    }
     fs.writeFileSync(reportPath, reportJson);
     for (const invalid of [[], args.slice(0, 3), [...args, "--dry-run"],
       [...args, "--out", "unused.json"], ["--verify-report", "", "--approved-plan", approvedPath],
