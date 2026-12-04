@@ -4,16 +4,13 @@ import { revalidatePath } from "next/cache";
 import { unstable_rethrow } from "next/navigation";
 import {
   and,
-  asc,
   desc,
   eq,
   inArray,
   isNotNull,
-  isNull,
   ne,
-  or,
-  sql,
 } from "drizzle-orm";
+import { buildXIdSlotBindCandidateQuery, XID_SLOT_BIND_PAGE_SIZE, beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
 import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
@@ -29,7 +26,6 @@ import { buildNotificationOutboxStatement } from "@/lib/notifications/enqueue";
 import { mutateWithAudit } from "@/lib/audit/mutate";
 import { runPostCommitBestEffort } from "@/lib/audit/postCommit";
 import { createTraceId } from "@/lib/observability/flowTrace";
-import { expectedRowCondition } from "@/lib/audit/expectedRowCondition";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { WriteAuditLogInput } from "@/lib/audit/types";
 import {
@@ -40,16 +36,10 @@ import {
 } from "@/lib/auth/xIdentity";
 import { isApprovedLinkedXUser } from "@/lib/auth/approvedX";
 import { validateXIdentityRequestShape, buildXIdentityDecisionFields } from "@/lib/auth/xIdentityRequestCore";
-import {
-  buildStaticRebuildQueueBatch,
-  STATIC_REBUILD_BULK_UPSERT_ROWS,
-} from "@/lib/staticRebuild/enqueue";
+import { buildStaticRebuildQueueBatch } from "@/lib/staticRebuild/enqueue";
 import { MAX_ATOMIC_SLOT_ROWS } from "@/lib/slots/atomicLimits";
 import { versionedSlotWhere } from "@/lib/slots/versionedPredicate";
-import {
-  D1_MAX_BATCH_QUERIES,
-  planD1AuditMutationBudget,
-} from "@/lib/audit/mutateBudget";
+
 import {
   isRetryableXIdMutationError,
   processedXIdRequestMessage,
@@ -68,7 +58,7 @@ type XIdLinkOperator = Extract<XIdLinkOperatorResult, { ok: true }>;
 type SlotRow = typeof slots.$inferSelect;
 
 /** 承認時に一括で x_user_id を埋める reserved 枠の上限（D1 batch 予算保護）。 */
-const RESERVED_SLOT_BIND_CAP = 30;
+const RESERVED_SLOT_BIND_CAP = XID_SLOT_BIND_PAGE_SIZE;
 /** 1回のWeb Action/retryで読むbind page数。残件はpendingのままrecoveryへ渡す。 */
 const MAX_SLOT_BIND_PAGES_PER_REQUEST = 2;
 const SLOT_BIND_REQUEST_TYPES = ["new_link", "existing_link", "alias"] as const;
@@ -127,85 +117,33 @@ function mutationError(error: unknown): XIdAdminResult {
   };
 }
 
-function snapshotSlot(row: SlotRow): Record<string, unknown> {
-  return { ...row };
-}
-
-function applySlotXUserBind(
-  before: SlotRow,
-  bindTargetXUserId: string,
-  now: number,
-): SlotRow {
-  return {
-    ...before,
-    x_user_id: bindTargetXUserId,
-    updated_at: now,
-    version: before.version + 1,
-  };
-}
-
 function groupSlotBindChunks(rows: readonly SlotRow[]): SlotRow[][] {
-  const byEvent = new Map<string, SlotRow[]>();
-  for (const row of rows) {
-    const current = byEvent.get(row.event_id) ?? [];
-    current.push(row);
-    byEvent.set(row.event_id, current);
-  }
-  const chunks: SlotRow[][] = [];
-  for (const eventRows of byEvent.values()) {
-    for (let index = 0; index < eventRows.length; index += MAX_ATOMIC_SLOT_ROWS) {
-      chunks.push(eventRows.slice(index, index + MAX_ATOMIC_SLOT_ROWS));
-    }
-  }
-  return chunks;
+  return groupXIdSlotBindChunks(rows, MAX_ATOMIC_SLOT_ROWS);
 }
 
-function planSlotBindBatchBudget(chunks: readonly SlotRow[][]): {
+/**
+ * `queueStatementCount` and `D1_MAX_BATCH_QUERIES` are enforced by the shared
+ * planner, including the bulk queue UPSERT, singleton public_build_state
+ * invalidation/update assertion, strict actor-X validation and caller reserve.
+ */
+function planSlotBindBatchBudget(
+  chunks: readonly SlotRow[][],
+  actorXUserId: string | null,
+): {
   chunks: SlotRow[][];
   deferred: number;
 } {
-  const accepted: SlotRow[][] = [];
-  for (const chunk of chunks) {
-    const slotCount = accepted.reduce((sum, rows) => sum + rows.length, 0) + chunk.length;
-    const eventIds = new Set(
-      [...accepted, chunk].flatMap((rows) => rows.map((row) => row.event_id)),
-    );
-    // queue statements are appended to mutationStatements below and each has
-    // its own expected changes assertion. Keep the budget model identical to
-    // the actual mutateWithAudit batch instead of treating them as post-audit
-    // work (which would under/over-count depending on event count).
-    const queueStatementCount = Math.ceil(
-      eventIds.size / STATIC_REBUILD_BULK_UPSERT_ROWS,
-    );
-    const budget = planD1AuditMutationBudget({
-      mutationStatementCount: accepted.length + queueStatementCount,
-      mutationAssertionCount: accepted.length + queueStatementCount,
-      auditEntryCount: slotCount,
-      postAuditStatementCount: 0,
-      distinctActorCount: 1,
-    });
-    if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
-      break;
-    }
-    accepted.push(chunk);
-  }
-  const bound = accepted.reduce((sum, rows) => sum + rows.length, 0);
-  return {
-    chunks: accepted,
-    deferred: chunks.reduce((sum, rows) => sum + rows.length, 0) - bound,
-  };
+  return planXIdSlotBindBatchBudget(chunks, {
+    actorXValidationQueryCount: actorXUserId?.trim() ? 1 : 0,
+  });
 }
+
 
 type XIdentityRequestRow = typeof xIdentityRequests.$inferSelect;
 
 type SlotBindResult = {
   eventIds: string[];
   complete: boolean;
-};
-
-type SlotBindCasToken = {
-  updatedAt: number;
-  attemptCount: number;
 };
 
 function isSlotBindRequestType(
@@ -285,151 +223,6 @@ async function canBindUnassignedSlotsAfterApproval(args: {
   });
 }
 
-async function markSlotBindAttempt(args: {
-  db: DB;
-  requestId: string;
-  actorUserId: string;
-  actorXUserId: string | null;
-}): Promise<SlotBindCasToken | null> {
-  const current = (
-    await args.db
-      .select()
-      .from(xIdentityRequests)
-      .where(eq(xIdentityRequests.id, args.requestId))
-      .limit(1)
-  )[0];
-  if (
-    !current ||
-    current.status !== "approved" ||
-    current.slot_bind_status !== "pending"
-  ) {
-    return null;
-  }
-
-  const now = Math.floor(Date.now() / 1000);
-  const slotBindVersionCondition =
-    current.slot_bind_updated_at === null
-      ? isNull(xIdentityRequests.slot_bind_updated_at)
-      : eq(xIdentityRequests.slot_bind_updated_at, current.slot_bind_updated_at);
-  const after = {
-    ...current,
-    slot_bind_attempt_count: current.slot_bind_attempt_count + 1,
-    slot_bind_updated_at: now,
-  };
-  await mutateWithAudit(args.db, {
-    mutationStatements: [
-      args.db
-        .update(xIdentityRequests)
-        .set({
-          slot_bind_attempt_count: sql`${xIdentityRequests.slot_bind_attempt_count} + 1`,
-          slot_bind_updated_at: now,
-        })
-        .where(
-          and(
-            eq(xIdentityRequests.id, current.id),
-            eq(xIdentityRequests.status, "approved"),
-            eq(xIdentityRequests.slot_bind_status, "pending"),
-            eq(
-              xIdentityRequests.slot_bind_attempt_count,
-              current.slot_bind_attempt_count,
-            ),
-            slotBindVersionCondition,
-          )!,
-        ),
-    ],
-    expectedMutationChanges: [1],
-    audits: [
-      {
-        table_name: "x_identity_requests",
-        target_id: current.id,
-        operation: "UPDATE",
-        before: { ...current },
-        after,
-        actor_user_id: args.actorUserId,
-        actor_x_user_id: args.actorXUserId,
-        reason: "承認済みX IDの予約枠bindを開始",
-        context: "x-identity-request:slot-bind",
-        retention_class: "normal",
-      },
-    ],
-  });
-  return {
-    updatedAt: now,
-    attemptCount: current.slot_bind_attempt_count + 1,
-  };
-}
-
-async function markSlotBindComplete(args: {
-  db: DB;
-  requestId: string;
-  expectedSlotBindUpdatedAt: number | null;
-  expectedSlotBindAttemptCount: number;
-  actorUserId: string;
-  actorXUserId: string | null;
-}): Promise<boolean> {
-  const current = (
-    await args.db
-      .select()
-      .from(xIdentityRequests)
-      .where(eq(xIdentityRequests.id, args.requestId))
-      .limit(1)
-  )[0];
-  if (!current) return false;
-  if (current.slot_bind_status === "complete") return true;
-  if (current.status !== "approved" || current.slot_bind_status !== "pending") {
-    return false;
-  }
-
-  const now = Math.floor(Date.now() / 1000);
-  const slotBindVersionCondition =
-    args.expectedSlotBindUpdatedAt === null
-      ? isNull(xIdentityRequests.slot_bind_updated_at)
-      : eq(xIdentityRequests.slot_bind_updated_at, args.expectedSlotBindUpdatedAt);
-  const after = {
-    ...current,
-    slot_bind_status: "complete" as const,
-    slot_bind_updated_at: now,
-  };
-  await mutateWithAudit(args.db, {
-    mutationStatements: [
-      args.db
-        .update(xIdentityRequests)
-        .set({
-          slot_bind_status: "complete",
-          slot_bind_updated_at: now,
-        })
-        .where(
-          and(
-            eq(xIdentityRequests.id, current.id),
-            eq(xIdentityRequests.status, "approved"),
-            eq(xIdentityRequests.slot_bind_status, "pending"),
-            eq(
-              xIdentityRequests.slot_bind_attempt_count,
-              args.expectedSlotBindAttemptCount,
-            ),
-            slotBindVersionCondition,
-          )!,
-        ),
-    ],
-    expectedMutationChanges: [1],
-    audits: [
-      {
-        table_name: "x_identity_requests",
-        target_id: current.id,
-        operation: "UPDATE",
-        before: { ...current },
-        after,
-        actor_user_id: args.actorUserId,
-        actor_x_user_id: args.actorXUserId,
-        reason: "承認済みX IDの予約枠bindを完了",
-        context: "x-identity-request:slot-bind",
-        retention_class: "normal",
-      },
-    ],
-  });
-  return true;
-}
-
 /**
  * Alias/slot bind は既存の正本を再利用するため、canonical resolver の
  * pending/imported 許容をそのまま使わず、公開可能な approved 行へ限定する。
@@ -480,62 +273,36 @@ async function bindReservedSlotsOnXApproval(args: {
     requestedAuthUserId: args.requestedAuthUserId,
     bindTargetXUserId: args.bindTargetXUserId,
   });
-  // Migration 0053 preserves legacy raw snapshots.  New reservations store
-  // normalized IDs, but old rows may still contain casing, @ prefixes, or
-  // surrounding whitespace.  Match by the same identity key as normalizeXId
-  // so an approved reservation is not stranded during bind/recovery.
-  const normalizedSnapshotCondition = sql`
-    lower(trim(ltrim(${slots.reserved_x_id_snapshot}, '@'))) = ${args.submittedXUserId}
-  `;
-  const snapshotCondition = allowNullSnapshot
-    ? or(
-        isNull(slots.reserved_x_id_snapshot),
-        normalizedSnapshotCondition,
-      )!
-    : normalizedSnapshotCondition;
   const allAffectedEventIds = new Set<string>();
   let complete = false;
   // Keep the CAS token owned by this binder. Re-reading the latest token at
   // completion could let a concurrent retry complete a request while new
   // unbound reservations are still being added.
-  let lastSlotBindToken: SlotBindCasToken | null = null;
+  let lastSlotBindToken: XIdSlotBindCasToken | null = null;
 
   for (let page = 0; page < MAX_SLOT_BIND_PAGES_PER_REQUEST; page += 1) {
-    const candidateRows = await args.db
-      .select()
-      .from(slots)
-      .where(
-        and(
-          eq(slots.reserved_by_user_id, args.requestedAuthUserId),
-          eq(slots.status, "reserved"),
-          isNull(slots.x_user_id),
-          snapshotCondition,
-        )!,
-      )
-      .orderBy(
-        asc(slots.event_id),
-        asc(slots.start_time),
-        asc(slots.sort_order),
-        asc(slots.id),
-      )
-      .limit(RESERVED_SLOT_BIND_CAP);
+    const candidateRows = await buildXIdSlotBindCandidateQuery(args.db, {
+      requestedAuthUserId: args.requestedAuthUserId,
+      submittedXUserId: args.submittedXUserId,
+      allowNullSnapshot,
+    });
 
     if (candidateRows.length === 0) {
       complete = true;
       break;
     }
 
-    const bindUpdatedAt = await markSlotBindAttempt({
-      db: args.db,
+    const bindUpdatedAt = await beginXIdSlotBindAttempt(args.db, {
       requestId: args.requestId,
       actorUserId: args.operatorAuthUserId,
       actorXUserId: args.operatorActorXUserId,
-    });
+      now: Math.floor(Date.now() / 1000),
+    }, (mutation) => mutateWithAudit(args.db, mutation));
     if (bindUpdatedAt === null) break;
     lastSlotBindToken = bindUpdatedAt;
 
     const allChunks = groupSlotBindChunks(candidateRows);
-    const { chunks, deferred } = planSlotBindBatchBudget(allChunks);
+    const { chunks, deferred } = planSlotBindBatchBudget(allChunks, args.operatorActorXUserId);
     if (chunks.length === 0) {
       console.warn(
         "[xid-admin] reserved slot bind deferred due to D1 batch budget",
@@ -545,61 +312,23 @@ async function bindReservedSlotsOnXApproval(args: {
     }
 
     const now = Math.floor(Date.now() / 1000);
-    const mutationStatements: BatchItem<"sqlite">[] = [];
-    const expectedMutationChanges: Array<number | null> = [];
-    const audits: WriteAuditLogInput[] = [];
-    const batchEventIds = new Set<string>();
-
-    for (const chunk of chunks) {
-      const eventId = chunk[0]!.event_id;
-      mutationStatements.push(
-        args.db
-          .update(slots)
-          .set({
-            x_user_id: args.bindTargetXUserId,
-            updated_at: now,
-            version: sql`${slots.version} + 1`,
-          })
-          .where(versionedSlotWhere(eventId, chunk, "reserved")),
-      );
-      expectedMutationChanges.push(chunk.length);
-      for (const before of chunk) {
-        audits.push({
-          table_name: "slots",
-          target_id: before.id,
-          operation: "UPDATE",
-          before: snapshotSlot(before),
-          after: snapshotSlot(
-            applySlotXUserBind(before, args.bindTargetXUserId, now),
-          ),
-          actor_user_id: args.operatorAuthUserId,
-          actor_x_user_id: args.operatorActorXUserId,
-          reason: "slot bind on X approve",
-          context: "x-identity-request",
-          retention_class: "normal",
-        });
-      }
-      batchEventIds.add(eventId);
-      allAffectedEventIds.add(eventId);
-    }
-
-    const rebuildTargets = [...batchEventIds].map((eventId) => ({
-      targetType: "event_slots" as const,
-      targetId: eventId,
-      reason: "x_id_approved_slot_bind",
-      priority: "high" as const,
-      requestedByUserId: args.operatorAuthUserId,
-    }));
-    const queue = await buildStaticRebuildQueueBatch(args.db, rebuildTargets);
-    mutationStatements.push(...queue.statements);
-    expectedMutationChanges.push(...queue.expectedChanges);
+    const pagePlan = planXIdSlotBindPage(args.db, {
+      chunks,
+      bindTargetXUserId: args.bindTargetXUserId,
+      actorUserId: args.operatorAuthUserId,
+      actorXUserId: args.operatorActorXUserId,
+      now,
+      versionedWhere: versionedSlotWhere,
+    });
+    const queue = await buildStaticRebuildQueueBatch(args.db, pagePlan.rebuildTargets);
 
     await mutateWithAudit(args.db, {
-      mutationStatements,
-      expectedMutationChanges,
-      audits,
+      mutationStatements: [...pagePlan.mutationStatements, ...queue.statements],
+      expectedMutationChanges: [...pagePlan.expectedMutationChanges, ...queue.expectedChanges],
+      audits: pagePlan.audits,
       staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,
     });
+    for (const eventId of pagePlan.eventIds) allAffectedEventIds.add(eventId);
 
     if (deferred > 0) {
       console.warn(
@@ -638,14 +367,15 @@ async function bindReservedSlotsOnXApproval(args: {
       expectedSlotBindAttemptCount !== null &&
       (expectedSlotBindUpdatedAt !== null || lastSlotBindToken === null)
     ) {
-      await markSlotBindComplete({
-        db: args.db,
+      await completeXIdSlotBind(args.db, {
         requestId: args.requestId,
-        expectedSlotBindUpdatedAt,
-        expectedSlotBindAttemptCount,
+        expectedToken: {
+          updatedAt: expectedSlotBindUpdatedAt,
+          attemptCount: expectedSlotBindAttemptCount,
+        },
         actorUserId: args.operatorAuthUserId,
         actorXUserId: args.operatorActorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(args.db, mutation));
     }
   }
 
@@ -671,14 +401,15 @@ async function retryApprovedSlotBind(
         .limit(1)
     )[0];
     if (current) {
-      await markSlotBindComplete({
-        db: operator.db,
+      await completeXIdSlotBind(operator.db, {
         requestId: request.id,
-        expectedSlotBindUpdatedAt: current.slot_bind_updated_at,
-        expectedSlotBindAttemptCount: current.slot_bind_attempt_count,
+        expectedToken: {
+          updatedAt: current.slot_bind_updated_at,
+          attemptCount: current.slot_bind_attempt_count,
+        },
         actorUserId: operator.authUserId,
         actorXUserId: operator.actorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(operator.db, mutation));
     }
     return [];
   }
@@ -697,14 +428,15 @@ async function retryApprovedSlotBind(
         .limit(1)
     )[0];
     if (current) {
-      await markSlotBindComplete({
-        db: operator.db,
+      await completeXIdSlotBind(operator.db, {
         requestId: request.id,
-        expectedSlotBindUpdatedAt: current.slot_bind_updated_at,
-        expectedSlotBindAttemptCount: current.slot_bind_attempt_count,
+        expectedToken: {
+          updatedAt: current.slot_bind_updated_at,
+          attemptCount: current.slot_bind_attempt_count,
+        },
         actorUserId: operator.authUserId,
         actorXUserId: operator.actorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(operator.db, mutation));
     }
     return [];
   }
@@ -807,40 +539,15 @@ async function approveXIdLinkRequestOnce(
           : `@${submittedXUserId} の既存aliasまたは正本が不整合のため、別名を安全に追加できません。`,
       };
     }
-    const alias = { x_user_id: targetXUserId, alias_x_id: submittedXUserId };
-    // The read above is advisory only. This conditional INSERT is the actual
-    // race-safe integrity gate: a new canonical row or any normalized alias
-    // inserted concurrently makes changes()=0 and rolls back the whole batch.
-    statements.push(db.run(sql`
-      INSERT INTO x_user_aliases (x_user_id, alias_x_id)
-      SELECT ${targetXUserId}, ${submittedXUserId}
-      WHERE EXISTS (
-        SELECT 1 FROM x_users
-        WHERE id = ${targetXUserId}
-          AND approval_status = 'approved'
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM x_users
-        WHERE lower(trim(ltrim(trim(id), '@'))) = lower(${submittedXUserId})
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM x_user_aliases
-        WHERE lower(trim(ltrim(trim(alias_x_id), '@'))) = lower(${submittedXUserId})
-      )
-    `));
-    expected.push(1);
-    audits.push({
-      table_name: "x_user_aliases",
-      target_id: `${targetXUserId}:${submittedXUserId}`,
-      operation: "CREATE",
-      before: null,
-      after: alias,
-      actor_user_id: operatorAuthUserId,
-      actor_x_user_id: operatorActorXUserId,
-      reason: "X名義の別名申請を承認",
-      context: "x-identity-request",
-      retention_class: "long_audit",
+    const aliasPlan = planXIdAliasApproval(db, {
+      targetXUserId,
+      submittedXUserId,
+      actorUserId: operatorAuthUserId,
+      actorXUserId: operatorActorXUserId,
     });
+    statements.push(aliasPlan.statement);
+    expected.push(aliasPlan.expectedChanges);
+    audits.push(aliasPlan.audit);
     notificationXUserId = targetXUserId;
   } else {
     if (!submittedXUserId) return { ok: false, message: "申請 X ID がありません。" };
@@ -883,55 +590,17 @@ async function approveXIdLinkRequestOnce(
         )
         .limit(1)
     )[0];
-    if (!xUser) {
-      const newXUser = {
-        id: effectiveXUserId,
-        x_name: `@${effectiveXUserId}`,
-        icon_url: null,
-        profile_text: null,
-        portfolio_contact: null,
-        youtube_channel_url: null,
-        other_social_links: null,
-        creative_start_date: null,
-        approval_status: "approved" as const,
-      };
-      statements.push(db.insert(xUsers).values(newXUser));
-      expected.push(1);
+    const xUserPlan = planXIdCanonicalApproval(db, {
+      effectiveXUserId,
+      xUser,
+      actorUserId: operatorAuthUserId,
+      actorXUserId: operatorActorXUserId,
+    });
+    if (xUserPlan) {
+      statements.push(xUserPlan.statement);
+      expected.push(xUserPlan.expectedChanges);
       publicVisibilityChanged = true;
-      audits.push({
-        table_name: "x_users",
-        target_id: effectiveXUserId,
-        operation: "CREATE",
-        before: null,
-        after: newXUser,
-        actor_user_id: operatorAuthUserId,
-        actor_x_user_id: operatorActorXUserId,
-        reason: "新規X名義申請を承認",
-        context: "x-identity-request",
-        retention_class: "long_audit",
-      });
-    } else if (xUser.approval_status !== "approved") {
-      const afterXUser = { ...xUser, approval_status: "approved" as const };
-      statements.push(
-        db
-          .update(xUsers)
-          .set({ approval_status: "approved" })
-          .where(expectedRowCondition({ expectedCurrent: xUser })),
-      );
-      expected.push(1);
-      publicVisibilityChanged = true;
-      audits.push({
-        table_name: "x_users",
-        target_id: effectiveXUserId,
-        operation: "UPDATE",
-        before: { ...xUser },
-        after: afterXUser,
-        actor_user_id: operatorAuthUserId,
-        actor_x_user_id: operatorActorXUserId,
-        reason: "既存X名義の連携申請を承認",
-        context: "x-identity-request",
-        retention_class: "long_audit",
-      });
+      audits.push(xUserPlan.audit);
     }
 
     if (!duplicateLink) {
@@ -943,50 +612,32 @@ async function approveXIdLinkRequestOnce(
         created_at: now,
         updated_at: now,
       };
-      statements.push(db.insert(xUserAccountLinks).values(link));
-      expected.push(1);
-      audits.push({
-        table_name: "x_user_account_links",
-        target_id: `${effectiveXUserId}:${requestedAuthUserId}`,
-        operation: "CREATE",
-        before: null,
-        after: link,
-        actor_user_id: operatorAuthUserId,
-        actor_x_user_id: operatorActorXUserId,
-        reason: "X名義と認証ユーザーを連携",
-        context: "x-identity-request",
-        retention_class: "long_audit",
+      const linkPlan = planXIdAccountLinkInsert(db, {
+        link,
+        actorUserId: operatorAuthUserId,
+        actorXUserId: operatorActorXUserId,
       });
+      statements.push(linkPlan.statement);
+      expected.push(linkPlan.expectedChanges);
+      audits.push(linkPlan.audit);
     }
 
     const authUser = (
       await db.select().from(users).where(eq(users.id, requestedAuthUserId)).limit(1)
     )[0];
-    if (authUser && !authUser.active_x_user_id) {
-      requesterPostApprovalActiveX = {
-        activeXId: effectiveXUserId,
-        activeXName: xUser?.x_name ?? `@${effectiveXUserId}`,
-      };
-      const afterUser = { ...authUser, active_x_user_id: effectiveXUserId };
-      statements.push(
-        db
-          .update(users)
-          .set({ active_x_user_id: effectiveXUserId })
-          .where(expectedRowCondition({ expectedCurrent: authUser })),
-      );
-      expected.push(1);
-      audits.push({
-        table_name: "user",
-        target_id: requestedAuthUserId,
-        operation: "UPDATE",
-        before: { ...authUser },
-        after: afterUser,
-        actor_user_id: operatorAuthUserId,
-        actor_x_user_id: operatorActorXUserId,
-        reason: "初回連携X名義をアクティブに設定",
-        context: "x-identity-request",
-        retention_class: "normal",
-      });
+    const activeXPlan = planXIdInitialActiveSelection(db, {
+      authUser: authUser ?? null,
+      effectiveXUserId,
+      requestedAuthUserId,
+      xName: xUser?.x_name ?? null,
+      actorUserId: operatorAuthUserId,
+      actorXUserId: operatorActorXUserId,
+    });
+    if (activeXPlan) {
+      requesterPostApprovalActiveX = activeXPlan.notificationActiveX;
+      statements.push(activeXPlan.statement);
+      expected.push(activeXPlan.expectedChanges);
+      audits.push(activeXPlan.audit);
     }
     notificationXUserId = effectiveXUserId;
 
@@ -1003,145 +654,109 @@ async function approveXIdLinkRequestOnce(
         )!,
       );
     for (const sibling of siblingPendings) {
-      const afterSibling = {
-        ...sibling,
-        status: "cancelled" as const,
-        updated_at: now,
-        ...buildXIdentityDecisionFields({
-          decidedByAuthUserId: operatorAuthUserId,
-          decisionReason: "同一X IDの重複pending申請を取り消す",
-          decidedAt: now,
-        }),
-      };
+      const cancellation = planXIdSiblingCancellation({
+        sibling,
+        actorUserId: operatorAuthUserId,
+        actorXUserId: operatorActorXUserId,
+        reason: "同一X IDの重複pending申請を取り消す",
+        now,
+      });
       statements.push(
         db
           .update(xIdentityRequests)
-          .set({
-            status: "cancelled",
-            updated_at: now,
-            ...buildXIdentityDecisionFields({
-              decidedByAuthUserId: operatorAuthUserId,
-              decisionReason: "同一X IDの重複pending申請を取り消す",
-              decidedAt: now,
-            }),
-          })
-          .where(
-            and(
-              eq(xIdentityRequests.id, sibling.id),
-              eq(xIdentityRequests.status, "pending"),
-            )!,
-          ),
+          .set(cancellation.update)
+          .where(pendingXIdRequestSnapshotCondition(sibling)),
       );
       expected.push(1);
-      audits.push({
-        table_name: "x_identity_requests",
-        target_id: sibling.id,
-        operation: "UPDATE",
-        before: { ...sibling },
-        after: afterSibling,
-        actor_user_id: operatorAuthUserId,
-        actor_x_user_id: operatorActorXUserId,
-        reason: "同一X IDの重複pending申請を取り消す",
-        context: "x-identity-request",
-        retention_class: "long_audit",
-      });
+      audits.push(cancellation.audit);
     }
   }
 
-  const afterRequest = {
-    ...request,
+  const approvalUpdate = {
     status: "approved" as const,
     slot_bind_status: "pending" as const,
     slot_bind_updated_at: now,
     updated_at: now,
     ...decisionFields,
   };
-  statements.push(
-    db
-      .update(xIdentityRequests)
-      .set({
-        status: "approved",
-        slot_bind_status: "pending",
-        slot_bind_updated_at: now,
-        updated_at: now,
-        ...decisionFields,
-      })
-      .where(
-        and(
-          eq(xIdentityRequests.id, request.id),
-          eq(xIdentityRequests.status, "pending"),
-        )!,
-      ),
-  );
-  expected.push(1);
-  audits.push({
-    table_name: "x_identity_requests",
-    target_id: request.id,
-    operation: "UPDATE",
-    before: { ...request },
-    after: afterRequest,
-    actor_user_id: operatorAuthUserId,
-    actor_x_user_id: operatorActorXUserId,
-    reason: "X ID申請を承認",
-    context: "x-identity-request",
-    retention_class: "long_audit",
-  });
-
-  const {
-    buildXIdApprovedNotification,
-    buildXIdAliasApprovedNotification,
-  } = await import("@/lib/notifications/templates/xid");
-  const notification = await buildNotificationOutboxStatement(db, {
-    recipientUserId: requestedAuthUserId,
-    type: request.request_type === "alias" ? "x_id_alias_approved" : "x_id_approved",
-    payload:
-      request.request_type === "alias"
-        ? buildXIdAliasApprovedNotification({
-            xUserId: submittedXUserId,
-            requestId: request.id,
-          })
-        : buildXIdApprovedNotification({
-            xUserId: notificationXUserId,
-            requestId: request.id,
-          }),
-    dedupeKey: `xid_approved:${request.id}`,
-  });
-  const {
-    overlayNotificationActorActiveX,
-    resolveNotificationActor,
-  } = await import("@/lib/notifications/actor");
-  const {
-    buildChannelXIdApprovedNotification,
-    buildXIdApproveThreadName,
-  } = await import("@/lib/notifications/templates/xidChannel");
-  const { buildOpsChannelWebhookStatement } = await import(
-    "@/lib/notifications/opsWebhook"
-  );
-  const requester = overlayNotificationActorActiveX(
-    await resolveNotificationActor(db, requestedAuthUserId),
-    requesterPostApprovalActiveX,
-  );
-  const operatorActor = await resolveNotificationActor(db, operatorAuthUserId);
-  const approveXIdLabel =
-    submittedXUserId ??
-    request.requested_x_id ??
-    request.source_x_user_id ??
-    "不明";
-  const channelNotification = await buildOpsChannelWebhookStatement(db, {
-    target: "account",
-    threadName: buildXIdApproveThreadName(approveXIdLabel, requester),
+  const approvalPlan = planXIdLinkRequestApprovalDecision(db, {
+    request,
     actorUserId: operatorAuthUserId,
-    payload: buildChannelXIdApprovedNotification({
-      requestId: request.id,
-      requestType: request.request_type,
-      requestedXId: request.requested_x_id,
-      sourceXUserId: request.source_x_user_id,
-      targetXUserId: request.target_x_user_id,
-      requester,
-      operator: operatorActor,
-      approvedAt: now,
-    }),
-    dedupeKey: `xid_approve_webhook:${request.id}`,
+    actorXUserId: operatorActorXUserId,
+    update: approvalUpdate,
+  });
+  statements.push(approvalPlan.statement);
+  expected.push(approvalPlan.expectedChanges);
+  audits.push(approvalPlan.audit);
+
+  const reviewRequestType = request.request_type;
+  const approvedSubmittedXId = submittedXUserId;
+  const approvedNotificationXId = notificationXUserId;
+  const { notification, channelNotification } = await prepareXIdReviewNotifications({
+    requesterUserId: requestedAuthUserId,
+    operatorUserId: operatorAuthUserId,
+    buildDm: async () => {
+      const {
+        buildXIdApprovedNotification,
+        buildXIdAliasApprovedNotification,
+      } = await import("@/lib/notifications/templates/xid");
+      return buildNotificationOutboxStatement(db, {
+        recipientUserId: requestedAuthUserId,
+        type: reviewRequestType === "alias" ? "x_id_alias_approved" : "x_id_approved",
+        payload:
+          reviewRequestType === "alias"
+            ? buildXIdAliasApprovedNotification({
+                xUserId: approvedSubmittedXId,
+                requestId: request.id,
+              })
+            : buildXIdApprovedNotification({
+                xUserId: approvedNotificationXId,
+                requestId: request.id,
+              }),
+        dedupeKey: `xid_approved:${request.id}`,
+      });
+    },
+    loadChannel: async () => {
+      const {
+        overlayNotificationActorActiveX,
+        resolveNotificationActor,
+      } = await import("@/lib/notifications/actor");
+      const {
+        buildChannelXIdApprovedNotification,
+        buildXIdApproveThreadName,
+      } = await import("@/lib/notifications/templates/xidChannel");
+      const { buildOpsChannelWebhookStatement } = await import(
+        "@/lib/notifications/opsWebhook"
+      );
+      return {
+        resolveActor: (userId) => resolveNotificationActor(db, userId),
+        overlayRequester: (actor) =>
+          overlayNotificationActorActiveX(actor, requesterPostApprovalActiveX),
+        build: (requester, operatorActor) => {
+          const approveXIdLabel =
+            submittedXUserId ??
+            request.requested_x_id ??
+            request.source_x_user_id ??
+            "不明";
+          return buildOpsChannelWebhookStatement(db, {
+            target: "account",
+            threadName: buildXIdApproveThreadName(approveXIdLabel, requester),
+            actorUserId: operatorAuthUserId,
+            payload: buildChannelXIdApprovedNotification({
+              requestId: request.id,
+              requestType: reviewRequestType,
+              requestedXId: request.requested_x_id,
+              sourceXUserId: request.source_x_user_id,
+              targetXUserId: request.target_x_user_id,
+              requester,
+              operator: operatorActor,
+              approvedAt: now,
+            }),
+            dedupeKey: `xid_approve_webhook:${request.id}`,
+          });
+        },
+      };
+    },
   });
   if (notification) {
     statements.push(notification.statement);
@@ -1225,14 +840,15 @@ async function approveXIdLinkRequestOnce(
         .limit(1)
     )[0];
     if (current) {
-      await markSlotBindComplete({
-        db,
+      await completeXIdSlotBind(db, {
         requestId: request.id,
-        expectedSlotBindUpdatedAt: current.slot_bind_updated_at,
-        expectedSlotBindAttemptCount: current.slot_bind_attempt_count,
+        expectedToken: {
+          updatedAt: current.slot_bind_updated_at,
+          attemptCount: current.slot_bind_attempt_count,
+        },
         actorUserId: operatorAuthUserId,
         actorXUserId: operatorActorXUserId,
-      });
+      }, (mutation) => mutateWithAudit(db, mutation));
     }
   }
 
@@ -1323,110 +939,48 @@ async function rejectXIdLinkRequestOnce(
   }
 
   const now = Math.floor(Date.now() / 1000);
-  const decisionFields = buildXIdentityDecisionFields({
-    decidedByAuthUserId: operatorAuthUserId,
-    decisionReason: reason || "X ID申請を却下",
-    decidedAt: now,
-  });
-  const afterRequest = {
-    ...request,
-    status: "rejected" as const,
-    updated_at: now,
-    ...decisionFields,
-  };
-  const rejectedXIdLabel =
-    request.requested_x_id ?? request.source_x_user_id ?? "不明";
-  const { buildXIdRejectedNotification } = await import(
-    "@/lib/notifications/templates/xid"
-  );
-  const notification = await buildNotificationOutboxStatement(db, {
-    recipientUserId: request.requested_by_auth_user_id,
-    type: "x_id_rejected",
-    payload: buildXIdRejectedNotification({
-      requestedXId: request.requested_x_id ?? rejectedXIdLabel,
-      requestId: request.id,
-      reason: reason || null,
-    }),
-    dedupeKey: `xid_rejected:${request.id}`,
-  });
-  const { resolveNotificationActor } = await import(
-    "@/lib/notifications/actor"
-  );
-  const {
-    buildChannelXIdRejectedNotification,
-    buildXIdRejectThreadName,
-  } = await import("@/lib/notifications/templates/xidChannel");
-  const { buildOpsChannelWebhookStatement } = await import(
-    "@/lib/notifications/opsWebhook"
-  );
-  const requester = await resolveNotificationActor(
-    db,
-    request.requested_by_auth_user_id,
-  );
-  const operatorActor = await resolveNotificationActor(db, operatorAuthUserId);
-  const rejectXIdLabel =
-    request.requested_x_id ?? request.source_x_user_id ?? "不明";
-  const channelNotification = await buildOpsChannelWebhookStatement(db, {
-    target: "account",
-    threadName: buildXIdRejectThreadName(rejectXIdLabel, requester),
+  const mutation = await prepareXIdLinkRejectionMutation(db, {
+    request,
     actorUserId: operatorAuthUserId,
-    payload: buildChannelXIdRejectedNotification({
-      requestId: request.id,
-      requestType: request.request_type,
-      requestedXId: request.requested_x_id,
-      sourceXUserId: request.source_x_user_id,
-      targetXUserId: request.target_x_user_id,
-      requester,
-      operator: operatorActor,
-      reason: reason || null,
-      rejectedAt: now,
-    }),
-    dedupeKey: `xid_reject_webhook:${request.id}`,
+    actorXUserId: operatorActorXUserId,
+    reason,
+    now,
+    buildDm: async ({ recipientUserId, type, template, dedupeKey }) => {
+      const { buildXIdRejectedNotification } = await import(
+        "@/lib/notifications/templates/xid"
+      );
+      return buildNotificationOutboxStatement(db, {
+        recipientUserId,
+        type,
+        payload: buildXIdRejectedNotification(template),
+        dedupeKey,
+      });
+    },
+    loadChannel: async () => {
+      const { resolveNotificationActor } = await import(
+        "@/lib/notifications/actor"
+      );
+      const {
+        buildChannelXIdRejectedNotification,
+        buildXIdRejectThreadName,
+      } = await import("@/lib/notifications/templates/xidChannel");
+      const { buildOpsChannelWebhookStatement } = await import(
+        "@/lib/notifications/opsWebhook"
+      );
+      return {
+        resolveActor: (userId) => resolveNotificationActor(db, userId),
+        build: ({ target, threadXId, actorUserId, template, dedupeKey }) =>
+          buildOpsChannelWebhookStatement(db, {
+            target,
+            threadName: buildXIdRejectThreadName(threadXId, template.requester),
+            actorUserId,
+            payload: buildChannelXIdRejectedNotification(template),
+            dedupeKey,
+          }),
+      };
+    },
   });
-  const statements: BatchItem<"sqlite">[] = [
-    db
-      .update(xIdentityRequests)
-      .set({
-        status: "rejected",
-        updated_at: now,
-        ...decisionFields,
-      })
-      .where(
-        and(
-          eq(xIdentityRequests.id, request.id),
-          eq(xIdentityRequests.status, "pending"),
-        )!,
-      ),
-  ];
-  const expected: Array<number | null> = [1];
-  if (notification) {
-    statements.push(notification.statement);
-    expected.push(null);
-  }
-  if (channelNotification) {
-    statements.push(channelNotification.statement);
-    expected.push(null);
-  }
-  await mutateWithAudit(db, {
-    mutationStatements: statements,
-    expectedMutationChanges: expected,
-    audits: [
-      {
-        table_name: "x_identity_requests",
-        target_id: request.id,
-        operation: "UPDATE",
-        before: { ...request },
-        after: afterRequest,
-        actor_user_id: operatorAuthUserId,
-        actor_x_user_id: operatorActorXUserId,
-        reason: reason || "X ID申請を却下",
-        context: "x-identity-request",
-        retention_class: "long_audit",
-      },
-    ],
-    notificationWakeSource:
-      notification || channelNotification ? "admin" : undefined,
-  });
+  await mutateWithAudit(db, mutation);
   await runXIdAdminPostCommit("xid-admin.rejectXIdLinkRequest", () => {
     revalidateIdentityAdminPaths();
   });
