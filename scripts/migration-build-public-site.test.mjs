@@ -518,3 +518,40 @@ test("MIG-0509 capacity receipt: 16,000-file target is distinct from the 18,000 
     console.log = originalLog;
   }
 });
+
+test("MIG-0509: producer report, manifest and snapshot count must share one generation before Astro or R2",async()=>{
+  const base={
+    snapshots:[],
+    manifest:{schemaVersion:1,generation:"manifest-generation",allowedKeys:[],blockedKeys:[]},
+    publicEventIds:[],rules:null,
+    report:{generation:"manifest-generation",keys:0,bytes:0,d1Statements:0,d1ResponseBytes:null,
+      d1ReadReceipts:[],mirrorTables:{},inventory:{},creators:0,mirroredRows:0,skippedCreators:[],
+      blockedKeys:0,trending:"produced",rules:false,elapsedMs:1},
+  };
+  let runs=0,budgets=0,gets=0,puts=0,logs=0;
+  const originalLog=console.log;
+  console.log=()=>{logs++};
+  const bucket={async get(){gets++;return null},async put(){puts++}};
+  try{
+    for(const damage of [
+      {report:{...base.report,generation:"other-generation"}},
+      {manifest:{...base.manifest,generation:""}},
+      {report:{...base.report,keys:1}},
+      {manifest:{...base.manifest,allowedKeys:["snapshot/video-detail/v1.json"]}},
+      {snapshots:[{key:"snapshot/video-detail/v1.json"}]},
+    ]){
+      await assert.rejects(buildPublicSite(["--d1-api","--generation","fixture","--publish-api-artifacts"],{
+        produce:async()=>({...base,...damage}),run:async()=>{runs++},
+        checkBudget:()=>{budgets++;throw Error("unexpected budget")},apiArtifactBucket:bucket,
+      }),/inconsistent snapshot generation receipt/);
+      assert.deepEqual([runs,budgets,gets,puts,logs],[0,0,0,0,0]);
+    }
+    const accepted=await buildPublicSite(["--sqlite","fixture.sqlite"],{
+      produce:async()=>base,run:async()=>{runs++},checkBudget:()=>({totalFiles:1,largestAssetBytes:1,
+        maxAssetBytes:25*1024*1024,maxAllowed:20000,warnThreshold:18000,margin:19999,status:"OK",
+        breakdown:{html:1,js:0,css:0,font:0,image:0,redirect:0,other:0}}),
+    });
+    assert.equal(accepted.generation,"manifest-generation");
+    assert.equal(runs,1);
+  }finally{console.log=originalLog}
+});

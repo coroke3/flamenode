@@ -157,6 +157,18 @@ export async function buildPublicSite(
   try{
     const produce=options.produce??produceMain;
     const result=await produce([...args,"--out",snapshotDir],{env,fetchFn:options.fetchFn,quiet:true});
+    // The build environment reads the manifest generation while the final
+    // report reads the producer report generation. They must be one receipt;
+    // otherwise this build cannot be attributed to the bytes it actually used.
+    if (!result || !result.manifest || typeof result.manifest.generation !== "string" ||
+        result.manifest.generation.length === 0 || !result.report ||
+        result.report.generation !== result.manifest.generation ||
+        !Array.isArray(result.manifest.allowedKeys) ||
+        !Array.isArray(result.snapshots) ||
+        result.report.keys !== result.manifest.allowedKeys.length ||
+        result.snapshots.length !== result.manifest.allowedKeys.length) {
+      throw new Error("public build aborted: inconsistent snapshot generation receipt");
+    }
     // Required content includes trending. Missing R2 object is not replaced with arbitrary fake data.
     if(result.report.trending==="missing")throw new Error("public build aborted: trending snapshot is unavailable");
     const d1ReadReceipts = captureD1RowReceipts(result.report.d1ReadReceipts);
