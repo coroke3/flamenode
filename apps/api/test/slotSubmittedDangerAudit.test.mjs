@@ -161,3 +161,76 @@ test("SA-056/057 complete-audit helper never mounts a Hono route",async()=>{
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotSubmittedVideoAudit|slotSubmittedDangerAudit/);
 });
+
+test("SA-056/057: strict audit before/after parity at every complete group size", () => {
+  for (const kind of ["force-release", "keep-reservation"]) {
+    for (let size = 1; size <= 20; size++) {
+      for (const detach of [false, true]) {
+        // Without detachment, retain a valid additional reference, except
+        // when the full 20-row group already fills the reference cap.
+        if (!detach && size === 20) continue;
+        for (const legacy of [false, true]) {
+          const rows = Object.freeze(Array.from({ length: size }, (_, i) => Object.freeze(slot("s" + i, {
+            sort_order: legacy ? null : i,
+            start_time: i % 2 ? null : 1000 + i,
+            slot_label: legacy ? " 日本語😀\n " : null,
+            display_name: legacy ? " 予約者 " : "Person",
+            version: legacy ? Number.MAX_SAFE_INTEGER - 1 : i,
+          }))));
+          const before = Object.freeze(video({
+            music: legacy ? null : "音楽😀",
+            creator_profile_text: legacy ? "本文\n\t" : null,
+            score: legacy ? 0 : 2.75,
+            score_updated_at: legacy ? null : 250,
+          }));
+          const ids = rows.map(row => row.id);
+          const selection = Object.freeze({
+            ok: true, rows, groupId: "group", videoId: before.id,
+            videoBefore: before, videoAuditBefore: before,
+            shouldDetachVideoSchedulingAtRead: detach,
+            submittedVideoRefIds: detach ? ids : [...ids, "other"],
+          });
+          // Isolate the pure audit builder from SQL; these are shape-only
+          // statement placeholders, never executed as D1 mutations.
+          const plan = Object.freeze({
+            affectedSlotIds: ids,
+            mutationStatements: detach ? [{}, {}] : [{}],
+            expectedMutationChanges: detach ? [size, 1] : [size],
+            updatesVideoScheduling: detach,
+          });
+          const actorUserId = "admin";
+          const updatedAt = legacy ? Number.MAX_SAFE_INTEGER : 500;
+          const clear = kind === "force-release";
+          const context = clear ? "slot-admin:force-release-submitted" : "slot-admin:release-submitted-video";
+          const reason = clear ? "管理者が提出済み枠を作品を削除せず強制解放" : "予約を維持したまま提出作品を解除";
+          const expected = rows.map(row => ({
+            table_name: "slots", target_id: row.id, operation: "UPDATE",
+            before: { ...row },
+            after: { ...row, status: clear ? "available" : "reserved",
+              ...(clear ? { reserved_by_user_id: null, x_user_id: null,
+                reserved_x_id_snapshot: null, display_name: null, reservation_group_id: null } : {}),
+              video_id: null, updated_at: updatedAt, version: row.version + 1 },
+            actor_user_id: actorUserId, context, reason, retention_class: "long_audit", strict: true,
+          }));
+          if (detach) expected.push({
+            table_name: "videos", target_id: before.id, operation: "UPDATE",
+            before: { ...before }, after: { ...before, scheduling_type: "manual", updated_at: updatedAt },
+            actor_user_id: actorUserId, context,
+            reason: clear ? "最後の提出済み枠を解放したため作品をmanual schedulingへ移行"
+              : "提出済み参照がなくなったため manual scheduling へ戻す",
+            retention_class: "long_audit", strict: true,
+          });
+          const actual = buildSubmittedDangerStrictAudits({ kind, selection, plan, actorUserId, updatedAt });
+          assert.deepEqual(actual, expected);
+          assert.equal(actual.length, size + Number(detach));
+          for (const [index, entry] of actual.entries()) {
+            assert.notStrictEqual(entry.before, index < size ? rows[index] : before);
+            assert.notStrictEqual(entry.before, entry.after);
+            assert.equal(Object.keys(entry.before).length, index < size ? 14 : 30);
+            assert.equal(Object.keys(entry.after).length, index < size ? 14 : 30);
+          }
+        }
+      }
+    }
+  }
+});

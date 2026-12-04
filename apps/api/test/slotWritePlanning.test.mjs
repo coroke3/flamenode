@@ -157,3 +157,57 @@ test("MIG-0656 SA-058: validated generation is identical to the previous reparse
     assert.deepEqual(planGeneratedSlots(invalid), { ok: false, message: "入力エラー" });
   }
 });
+
+test("SA-058 generated rows preserve CURRENT calendar boundaries and the full 100-row envelope", () => {
+  const now = 1796353200;
+  const formatJst = epoch => new Date((epoch + 9 * 3600) * 1000).toISOString().slice(0, 19);
+  const verify = (data, expected) => {
+    const plan = planValidatedGeneratedSlots(Object.freeze(data));
+    assert.deepEqual(plan, expected);
+    if (!plan.ok) return;
+    let id = 0;
+    const candidates = Object.freeze(plan.candidates.map(Object.freeze));
+    const rows = materializeGeneratedSlotRows("event", candidates, now, () => "slot_" + (++id));
+    assert.deepEqual(rows, expected.candidates.map((row, index) => ({
+      id: "slot_" + (index + 1), event_id: "event",
+      reserved_by_user_id: null, x_user_id: null, reserved_x_id_snapshot: null,
+      display_name: null, slot_label: row.slot_label, start_time: row.start_time,
+      sort_order: row.sort_order, reservation_group_id: null, video_id: null,
+      status: "available", updated_at: now, version: 1,
+    })));
+    assert.equal(id, expected.candidates.length);
+  };
+  for (const origin of [
+    "0100-01-01T09:00:01Z", "1969-12-31T23:59:59Z", "1970-01-01T00:00:00Z",
+    "2024-02-28T14:59:59Z", "2026-12-31T14:59:30Z", "2027-01-31T14:59:00Z",
+    "9999-01-01T00:00:01Z",
+  ]) {
+    const epoch = Date.parse(origin) / 1000;
+    for (const minutes of [1, 5, 7, 30, 60, 1440]) {
+      for (const count of [0, 1, 2, 3, 99, 100, 101]) {
+        for (const tail of [0, minutes * 60 - 1]) {
+          const data = { mode: "time", start_at: formatJst(epoch),
+            end_at: formatJst(epoch + count * minutes * 60 + tail), interval_minutes: minutes };
+          const expected = count === 0
+            ? { ok: false, message: tail === 0 ? "開始・終了日時を正しく指定してください。" : "作成対象の枠がありません。" }
+            : count > 100 ? { ok: false, message: "一度に作成できる枠は 100 件までです。" }
+            : { ok: true, candidates: Array.from({ length: count }, (_, i) =>
+              ({ start_time: epoch + i * minutes * 60, sort_order: i, slot_label: null })) };
+          verify(data, expected);
+        }
+      }
+    }
+  }
+  for (const count of [1, 2, 3, 99, 100]) {
+    for (const start_index of [0, 1, 9, 9998, 9999]) {
+      for (const label_prefix of [null, "", " ", "No.", "第😀", "第".repeat(40)]) {
+        const data = { mode: "count", count, start_index, label_prefix };
+        const first = Math.max(1, start_index);
+        const prefix = label_prefix?.trim() || "No.";
+        verify(data, { ok: true, candidates: Array.from({ length: count }, (_, index) => ({
+          start_time: null, sort_order: first + index, slot_label: prefix + (first + index),
+        })) });
+      }
+    }
+  }
+});
