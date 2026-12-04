@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { AdminAuditDetailResponse } from "@flamenode/contracts";
-import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
+import { createAdminAuditApi, readPinnedAuditPayload, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
@@ -130,14 +130,8 @@ function AuditDetailBody({id,detail,api,allowRestore,restoreActivity,onRetry}:{
       if(!controller.signal.aborted)setReceipt({id,detail,api,result});
     };
     // The detail screen displays all three raw fields; list view does not.
-    const read=async(field:"before"|"after"|"inverse")=>{
-      const expectedTotal=detail.payload[field];
-      if(expectedTotal===null)return {status:"ok" as const,data:null};
-      const fetched=await api.payload(id,field,controller.signal,expectedTotal);
-      // A non-null length and a missing payload is an inconsistency, not valid SQL NULL.
-      return fetched.status==="ok" && fetched.data===null
-        ? {status:"unavailable" as const} : fetched;
-    };
+    const read=(field:"before"|"after"|"inverse")=>
+      readPinnedAuditPayload(api,id,field,detail.payload[field],controller.signal);
     void Promise.all([read("before"),read("after"),read("inverse")])
       .then(([before,after,inverse])=>{
         if(before.status==="ok"&&after.status==="ok"&&inverse.status==="ok")

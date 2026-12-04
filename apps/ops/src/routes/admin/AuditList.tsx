@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { createAdminAuditApi, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
-import type { OpsFetch, OpsResult } from "../../api/read.js";
+import { createAdminAuditApi, readPinnedAuditPayload, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
+import type { OpsFetch } from "../../api/read.js";
 import { auditDetailSegment, auditFilterHref, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
@@ -390,12 +390,8 @@ export function AuditDiff({ row, api }: { row: AuditRow; api: AuditAuditApi }): 
     const finish = (result: AuditDiffResult) => {
       if (!controller.signal.aborted) setReceipt({opening,row,api,result});
     };
-    const read = async (field: "before"|"after"): Promise<OpsResult<string|null>> => {
-      const expectedTotal = row.payload[field];
-      if (expectedTotal===null) return {status:"ok",data:null};
-      const fetched = await api.payload(row.id,field,controller.signal,expectedTotal);
-      return fetched.status==="ok" && fetched.data===null ? {status:"unavailable"} : fetched;
-    };
+    const read = (field: "before"|"after") =>
+      readPinnedAuditPayload(api,row.id,field,row.payload[field],controller.signal);
     void Promise.all([read("before"),read("after")]).then(([before,after]) => {
       if (before.status !== "ok" || after.status !== "ok") finish({status:"unavailable"});
       else finish({status:"ok",before:before.data,after:after.data});

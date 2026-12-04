@@ -214,6 +214,39 @@ const MIG_0626_PAYLOAD_CHUNK_CHARS = 10_000;
 const MAX_PAYLOAD_CHARS = 1_000_000;
 const MAX_PAYLOAD_CHUNKS = 100;
 
+/** Validate the final presenter receipt as well as the HTTP chunks.
+ * The metadata counts SQLite TEXT code points, not UTF-16 code units.
+ * SQL NULL is not a zero-length string. Do not parse or repair raw JSON:
+ * CURRENT intentionally displays malformed historical values verbatim.
+ */
+export async function readPinnedAuditPayload(
+  api: Pick<AuditAuditApi, "payload">, id: string, field: AuditPayloadField,
+  expectedTotal: number | null, signal: AbortSignal,
+): Promise<OpsResult<string | null>> {
+  if (signal.aborted) return { status: "unavailable" };
+  if (expectedTotal === null) return { status: "ok", data: null };
+  if (!Number.isSafeInteger(expectedTotal) || expectedTotal < 0 ||
+      expectedTotal > MAX_PAYLOAD_CHARS) return { status: "unavailable" };
+  try {
+    const result = await api.payload(id, field, signal, expectedTotal);
+    if (signal.aborted) return { status: "unavailable" };
+    if (result.status !== "ok") return result;
+    const raw = result.data;
+    // Bound the cheap UTF-16 length before walking the string. Avoid
+    // allocating Array.from(raw) for a large or untrusted injected result.
+    if (typeof raw !== "string" || raw.length < expectedTotal ||
+        raw.length > expectedTotal * 2) return { status: "unavailable" };
+    let count = 0;
+    for (const _ of raw) {
+      if (++count > expectedTotal) return { status: "unavailable" };
+    }
+    return count === expectedTotal ? { status: "ok", data: raw } : { status: "unavailable" };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
+
 /** Both the current and staged audit producer apply these exact predicates
  * and the requested row limit. An unrelated row or actor is not a valid
  * private receipt, even if its individual fields pass the DTO schema.

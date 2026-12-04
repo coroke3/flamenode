@@ -13,8 +13,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
-import { createAdminAuditApi, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback, validAuditMutationId } from "../.test-dist/apps/ops/src/api/adminAudit.js";
-import { AuditList, AuditListContent, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
+import { createAdminAuditApi, readPinnedAuditPayload, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback, validAuditMutationId } from "../.test-dist/apps/ops/src/api/adminAudit.js";
+import { AuditList, AuditListContent, AuditDiff, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
 import { MemoryRouter, Routes, Route, useNavigate, useLocation, matchRoutes } from "react-router-dom";
@@ -1239,6 +1239,99 @@ test("MIG-0733 U02: mismatched detail payload receipt keeps mounted restore and 
   }
 });
 
+
+test("MIG-0733 U01/U02: pinned final payload admission preserves exact code points and raw legacy bytes", async () => {
+  const variants = [
+    [null, "must not be read", true, 0],
+    [0, "", true, 1], [1, "😀", true, 1], [2, "e\u0301", true, 1],
+    [3, "a😀b", true, 1], [3, "{x}", true, 1],
+    [0, null, false, 1], [0, "x", false, 1], [1, "", false, 1],
+    [1, "ab", false, 1], [2, "😀", false, 1], [2, "a", false, 1],
+    [2, null, false, 1], [2, {}, false, 1], [2, 12, false, 1],
+    [2, ["a","b"], false, 1], [1, undefined, false, 1],
+    [-1, "", false, 0], [0.5, "", false, 0], [NaN, "", false, 0],
+    [1000001, "x", false, 0], [undefined, "", false, 0],
+    ["2", "ab", false, 0],
+    [1000000, "😀".repeat(1000000), true, 1],
+    [1000000, "x".repeat(1000001), false, 1],
+  ];
+  for (const field of ["before","after","inverse"]) {
+    for (const [expected, raw, accepted, expectedCalls] of variants) {
+      const controller = new AbortController();
+      let calls=0;
+      const result=await readPinnedAuditPayload({payload:async(id,gotField,signal,total)=>{
+        calls++;
+        assert.equal(id,"aud-1");assert.equal(gotField,field);
+        assert.equal(signal,controller.signal);assert.equal(total,expected);
+        return {status:"ok",data:raw};
+      }},"aud-1",field,expected,controller.signal);
+      assert.equal(calls,expectedCalls);
+      assert.deepEqual(result,accepted?{status:"ok",data:expected===null?null:raw}:{status:"unavailable"});
+    }
+    for (const status of ["anonymous","forbidden","notFound","unsupported","unavailable"]) {
+      const result=await readPinnedAuditPayload({payload:async()=>({status})},"aud-1",field,2,new AbortController().signal);
+      assert.deepEqual(result,{status});
+    }
+    const controller=new AbortController();
+    let calls=0;
+    const api={payload:async()=>{calls++;controller.abort();return {status:"ok",data:"{}"};}};
+    assert.deepEqual(await readPinnedAuditPayload(api,"aud-1",field,2,controller.signal),{status:"unavailable"});
+    assert.deepEqual(await readPinnedAuditPayload(api,"aud-1",field,2,controller.signal),{status:"unavailable"});
+    assert.equal(calls,1);
+    assert.deepEqual(await readPinnedAuditPayload({payload:async()=>{throw Error("private");}},
+      "aud-1",field,2,new AbortController().signal),{status:"unavailable"});
+  }
+});
+
+test("MIG-0733 U01/U02: direct list diff and detail reject wrong final length without exposing stale payload or restore", async () => {
+  const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","MouseEvent"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  let root,target;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    for(const surface of ["list","detail"]){
+      for(const field of surface==="list"?["before","after"]:["before","after","inverse"]){
+        for(const raw of ["😀","PRIVATE_PAYLOAD_TOO_LONG",null]){
+          let calls=[];
+          const bad={payload:async(id,f,signal,expected)=>{
+            calls.push([id,f,expected]);
+            return {status:"ok",data:raw};
+          }};
+          const good={payload:async(id,f,signal,expected)=>{
+            calls.push([id,f,expected]);
+            return {status:"ok",data:"{}"};
+          }};
+          const payload={before:null,after:null,inverse:null,[field]:2};
+          const data={...detailFixture,payload};
+          const listRow=row({payload});
+          const render=api=>React.act(async()=>root.render(surface==="list"
+            ?React.createElement(AuditDiff,{row:listRow,api})
+            :React.createElement(AuditDetailContent,{id:"aud-1",state:{status:"ok",data},api,allowRestore:true})));
+          target=document.createElement("div");document.body.append(target);root=createRoot(target);
+          await render(bad);
+          if(surface==="list")await React.act(async()=>target.querySelector("button").click());
+          assert.deepEqual(calls,[["aud-1",field,2]]);
+          assert.match(target.textContent,/差分の取得に失敗しました|JSONの取得に失敗しました/);
+          assert.doesNotMatch(target.textContent,/PRIVATE_PAYLOAD_TOO_LONG|😀|確認テキスト:/);
+          assert.equal(target.querySelector("pre"),null);
+          await render(good);
+          assert.deepEqual(calls,[["aud-1",field,2],["aud-1",field,2]]);
+          assert.doesNotMatch(target.textContent,/取得に失敗しました|PRIVATE_PAYLOAD_TOO_LONG/);
+          assert.ok([...target.querySelectorAll("pre")].some(pre=>pre.textContent==="{}"));
+          if(surface==="detail")assert.match(target.textContent,/確認テキスト:/);
+          await React.act(async()=>root.unmount());root=undefined;target.remove();target=undefined;
+        }
+      }
+    }
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    target?.remove();
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
 
 test("MIG-0733 U02: committed detail frames never mix payload receipts across metadata or API changes", async () => {
   const dom=new JSDOM("<!doctype html><html><body></body></html>",{url:"https://flamenode.test/admin/audit/aud-1"});
