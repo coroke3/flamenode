@@ -31,6 +31,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   let unverified = false;
   let responseStatus: number | null = null;
   let receiptTimer: ReturnType<typeof setTimeout> | undefined;
+  let receiptController: AbortController | undefined;
   let expireReceipt: (() => void) | undefined;
   const deadline = new Promise<OpsWriteResult<T>>(resolve => {
     expireReceipt = () => resolve({ status: "unavailable" });
@@ -39,7 +40,9 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     // These privileged requests must not follow 307/308 and replay a write
     // body at another destination. A followed denial/success is not proof
     // of this operation's result; never decode its body or retry the write.
-    const response = await fetchFn(url, { ...init, redirect: "error" });
+    const controller = new AbortController();
+    receiptController = controller;
+    const response = await fetchFn(url, { ...init, redirect: "error", signal: controller.signal });
     const status = response.status;
     responseStatus = status;
     observeStatus?.(status);
@@ -73,7 +76,12 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     // send() maps authoritative 401 without decoding. For all admitted JSON
     // responses, stop waiting if their body never settles. Keep the original
     // transport intact; the already-dispatched write may have committed.
-    if (status !== 401) receiptTimer = setTimeout(() => expireReceipt?.(), ADMIN_WRITE_RECEIPT_DEADLINE_MS);
+    if (status !== 401) receiptTimer = setTimeout(() => {
+      // Headers have arrived. Abort only the stalled response body; the write may
+      // already have committed, so this remains unverified and is never replayed.
+      receiptController?.abort();
+      expireReceipt?.();
+    }, ADMIN_WRITE_RECEIPT_DEADLINE_MS);
     return response;
   }, method, path, body), deadline]).finally(() => {
     if (receiptTimer !== undefined) clearTimeout(receiptTimer);

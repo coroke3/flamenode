@@ -2741,18 +2741,22 @@ test("MIG-0731 U02/U04: a stalled final JSON receipt is unverified across user a
   ];
   for (const [name, invoke, method] of actions) for (const status of [200,400,404,409,413])
     for (const late of ["resolve","reject"]) {
-      let enter, release, fail, calls=0, reads=0;
+      let enter, release, fail, calls=0, reads=0, receiptSignal;
       const entered = new Promise(resolve => { enter=resolve; });
       const body = new Promise((resolve,reject) => { release=resolve; fail=reject; });
       const pending=invoke(async(_path,init)=>{
         calls++;
         assert.equal(init.method,method);
         assert.equal(init.redirect,"error");
+        receiptSignal=init.signal;
+        assert.ok(receiptSignal instanceof AbortSignal);
+        receiptSignal.addEventListener("abort",()=>fail(new Error("receipt body aborted")),{once:true});
         return {status,ok:status===200,type:"basic",redirected:false,
           headers:new Headers({"content-type":"application/json"}),json:()=>{reads++;enter();return body;}};
       });
       await entered;
       t.mock.timers.tick(5_000);
+      assert.equal(receiptSignal.aborted,true,"deadline cancels only the unread final response body");
       assert.deepEqual(await pending,{status:"unverified"},name+" "+status+" "+late);
       if(late==="resolve")release(status===200?{ok:true,message:"saved",settings:{
         default_editable_fields:"title",upcoming_editable_fields:"chapters"}}:{ok:false,message:"rejected"});
@@ -2767,17 +2771,20 @@ test("MIG-0731 U02/U04: a stalled final JSON receipt is unverified across user a
 test("MIG-0731 U02/U04: timely final receipt retains success, CAS conflict and authoritative denial", async t=>{
   t.mock.timers.enable({apis:["setTimeout"]});
   for(const status of [200,400,404,409,413,401,403,503]){
-    let release,enter,calls=0,reads=0;
+    let release,enter,calls=0,reads=0,receiptSignal;
     const entered=new Promise(resolve=>{enter=resolve;});
     const body=new Promise(resolve=>{release=resolve;});
-    const pending=createAdminUserEditMutations(async()=>{
+    const pending=createAdminUserEditMutations(async(_path,init)=>{
       calls++;
+      receiptSignal=init.signal;
+      assert.ok(receiptSignal instanceof AbortSignal);
       return {status,ok:status===200,type:"basic",redirected:false,headers:new Headers({"content-type":"application/json"}),
         json:()=>{reads++;enter();return body;}};
     }).setRole("u1","moderator");
     if([401,403,503].includes(status)){
       assert.equal((await pending).status,status===401?"anonymous":status===403?"forbidden":"unverified");
       assert.equal(reads,0);
+      assert.equal(receiptSignal.aborted,false);
     }else{
       await entered;
       t.mock.timers.tick(4_999);
@@ -2787,6 +2794,7 @@ test("MIG-0731 U02/U04: timely final receipt retains success, CAS conflict and a
       assert.deepEqual(await pending,expected);
       t.mock.timers.tick(1);
       assert.equal(reads,1);
+      assert.equal(receiptSignal.aborted,false,"timely receipt must not abort the response");
     }
     assert.equal(calls,1);
   }
