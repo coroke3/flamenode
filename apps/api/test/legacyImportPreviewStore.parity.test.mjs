@@ -953,3 +953,95 @@ test("RH-002 shared R2 preview: ambiguous progress PUT within a stage retains ex
     }
   }
 });
+
+test("RH-002 Hono apply pipeline: final committed R2 PUT with lost ACK returns durable completion on replay", async () => {
+  const { runLegacyImportApplyPipeline } =
+    await import("../src/routes/admin/legacyImportApplyPipeline.ts");
+  // The R2 store and pipeline are real; the single D1 step and lost ACK
+  // are injected. This is not evidence of native provider/D1 marker recovery.
+  for (const classifier of ["transient", "permanent", "throws"]) {
+    const { bucket, records, calls } = bucketFixture();
+    const input = previewInput();
+    input.plan.videos = [{ id: "v-1" }];
+    const now = 1700000000;
+    const credential = await createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+    const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+    const stages = ["system_user", "x_users", "softwares", "events", "custom_questions", "videos"];
+    for (let i = 0; i < stages.length - 1; i++) {
+      const claim = await claimLegacyImportPreview(bucket, lookup, { now: now + i + 1, claimId: CLAIM });
+      assert.equal(claim.progress.stage, stages[i]);
+      await claim.advance({ ...claim.progress, stage: stages[i + 1], index: 0 });
+    }
+    const formData = new FormData();
+    formData.set("preview_token", TOKEN);
+    formData.set("plan_hash", credential.planHash);
+    const [key] = records.keys();
+    const originalPut = bucket.put.bind(bucket);
+    const lost = new Error("fixture-final-ack-lost");
+    let finalPuts = 0, d1Steps = 0, requests = 0;
+    bucket.put = async (putKey, value, options) => {
+      if (JSON.parse(String(value)).status === "completed") {
+        finalPuts++;
+        assert.equal(putKey, key);
+        assert.equal(options.onlyIf.etagMatches, records.get(key).etag);
+        assert.ok(await originalPut(putKey, value, options));
+        throw lost;
+      }
+      return originalPut(putKey, value, options);
+    };
+    const args = {
+      formData, authUserId: input.authUserId,
+      claimPreview: async (credentials) => {
+        assert.deepEqual(credentials, lookup);
+        requests++;
+        return claimLegacyImportPreview(bucket, credentials, {
+          now: now + 5 + requests, claimId: requests === 1 ? CLAIM : "c".repeat(32),
+        });
+      },
+      applyStep: async ({ progress }) => {
+        d1Steps++;
+        assert.equal(progress.stage, "videos");
+        assert.equal(progress.counts.createdVideos, 0);
+        return { complete: true, progress: {
+          ...progress, stage: "complete", index: 0,
+          counts: { ...progress.counts, createdVideos: 1 },
+        } };
+      },
+      mapPreviewError: () => { throw new Error("unexpected claim error"); },
+      isTransientApplyFailure: (cause) => {
+        assert.equal(cause, lost);
+        if (classifier === "throws") throw new Error("fixture classifier");
+        return classifier === "transient";
+      },
+    };
+    const pending = await runLegacyImportApplyPipeline(args);
+    assert.equal(pending.status, classifier === "transient" ? 503 : 409);
+    assert.equal(pending.body.kind, "committed_progress_pending");
+    assert.equal(pending.body.committed, true);
+    assert.equal(pending.body.requires_repreview, false);
+    assert.equal(pending.body.retryable, true);
+    assert.equal(pending.body.result.complete, true);
+    assert.equal(pending.body.result.created.videos, 1);
+    assert.equal(pending.body.progress.stage, "complete");
+    assert.equal(d1Steps, 1);
+    assert.equal(finalPuts, 1);
+    const saved = records.get(key);
+    const stored = JSON.parse(saved.data);
+    assert.equal(stored.status, "completed");
+    assert.equal(stored.progress.counts.createdVideos, 1);
+    assert.equal(stored.attempt, pending.body.attempt);
+    const putsBeforeReplay = calls.filter(([method]) => method === "put").length;
+    const replay = await runLegacyImportApplyPipeline(args);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.ok, true);
+    assert.equal(replay.body.continuation_required, false);
+    assert.equal(replay.body.attempt, pending.body.attempt);
+    assert.equal(replay.body.expires_at, stored.expiresAt);
+    assert.deepEqual(replay.body.result, pending.body.result);
+    assert.deepEqual(replay.body.progress, pending.body.progress);
+    assert.equal(d1Steps, 1, "completed preview must not execute another D1 step");
+    assert.equal(finalPuts, 1);
+    assert.equal(calls.filter(([method]) => method === "put").length, putsBeforeReplay);
+    assert.deepEqual(records.get(key), saved);
+  }
+});
