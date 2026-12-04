@@ -470,4 +470,68 @@ if (runTestWithTsx(import.meta.url)) {
       }
     } finally { sqlite.close(); }
   });
+
+
+  test("MIG-0650 U03 S3: one legacy member forces whole mixed snapshot fallback", async () => {
+    const sqlite = createDatabase();
+    try {
+      const insertMember = sqlite.prepare(
+        "INSERT INTO video_members (id,video_id,x_user_id,name,order_index,is_public_member) VALUES (?,?,'x_0','Member',?,?)",
+      );
+      const insertChapter = sqlite.prepare(
+        "INSERT INTO video_chapters (id,video_id,x_user_id,chapter_time,chapter_label,note,visibility,created_at,updated_at) VALUES (?,?,'x_0',?,'Chapter',?,'public',1,2)",
+      );
+      for (const reverse of [0,1]) {
+        sqlite.exec("PRAGMA reverse_unordered_selects = " + reverse);
+        for (const count of [2,8,100,101]) {
+          for (const legacy of ["root:member:nested","root:legacy","日本","\tlegacy"]) {
+            for (const position of [0,Math.floor(count/2),count-1]) {
+              sqlite.exec("DELETE FROM video_members; DELETE FROM video_chapters;");
+              insertMember.run("hidden","video-1",-1,0);
+              insertChapter.run("hidden:member:0","video-1",-1,"decoy");
+              const ids=Array.from({length:count},(_,i)=>"vm-"+i);
+              ids[position]=legacy;
+              ids[(position+1)%count]="root";
+              for (const [i,id] of ids.entries()) {
+                insertMember.run(id,"video-1",i%3,1);
+                insertChapter.run(id+":member:0","video-1",1,"note");
+                insertChapter.run(id+":legacy:0","video-1",0,null);
+                insertChapter.run(id+":manual:0","video-1",-1,"decoy");
+                insertChapter.run(id+":member:foreign","video-2",-1,"decoy");
+              }
+              const before=sqlite.prepare("SELECT total_changes() AS n").get().n;
+              const args={videoId:"video-1",members:[],actorUserId:"operator-1"};
+              const oldCalls=[],newCalls=[];
+              const current=()=>buildReplaceVideoMembersPlan(makeDb(sqlite,oldCalls),args);
+              const fused=()=>buildReplaceVideoMembersPlan(makeDb(sqlite,newCalls),
+                {...args,fusePublicChapterRead:true});
+              if(count>100){
+                await assert.rejects(current,/video_member_existing_limit_exceeded/);
+                await assert.rejects(fused,/video_member_existing_limit_exceeded/);
+                assert.equal(oldCalls.length,1);
+                assert.equal(newCalls.length,1);
+              }else{
+                const expected=await current(),actual=await fused();
+                assert.deepEqual(actual.audits,expected.audits);
+                assert.deepEqual(actual.expectedChanges,expected.expectedChanges);
+                assert.deepEqual(actual.statements.map(queryOf),expected.statements.map(queryOf));
+                assert.equal(oldCalls.length,2);
+                assert.equal(newCalls.length,2);
+                const summary=actual.audits.find(a=>a.table_name==="video_chapters_member_set");
+                // A nested marker owner's :manual: row is still managed
+                // by the shorter root prefix, for either marker spelling.
+                // The old literal predicate is the authority for this overlap.
+                const expectedCount=2*count+(legacy==="root:member:nested"||legacy==="root:legacy"?1:0);
+                assert.equal(summary?.before.row_count,expectedCount);
+              }
+              assert.match(newCalls[0].query,/WITH public_members AS MATERIALIZED/i);
+              assert.equal(newCalls[0].params.length,4);
+              assert.ok(newCalls.every(call=>/^\s*select\b/i.test(call.query)));
+              assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n,before);
+            }
+          }
+        }
+      }
+    } finally { sqlite.close(); }
+  });
 }
