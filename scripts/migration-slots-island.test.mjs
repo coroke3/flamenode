@@ -12,7 +12,7 @@ function server(status, body) {
   const calls = [];
   const fetcher = async (url, init) => {
     calls.push({ url, init });
-    return { ok: status >= 200 && status < 300, status, json: async () => body };
+    return { ok: status >= 200 && status < 300, status, headers: new Headers({ "content-type": "application/json" }), json: async () => body };
   };
   return { fetcher, calls };
 }
@@ -218,6 +218,51 @@ test("U03 SA-065..068 non-final or contradictory HTTP receipts cannot settle a r
   }
 });
 
+test("MIG-0514: only complete JSON HTTP 200 receipts can acknowledge reservation mutations", async () => {
+  for (const [index, [id, mutate]] of slotMutationCalls.entries()) {
+    const body = { ok: true, slotId: id === "SA-067" ? "neighbor" : "s", slotCount: 1, groupSize: 1 };
+    for (const headers of [
+      {},
+      { "content-type": "text/html" },
+      { "content-type": "text/plain" },
+      { "content-type": "application/jsonp" },
+      { "content-type": "application/problem+json" },
+      { "content-type": "application/json", "content-range": "bytes 0-9/100" },
+      { "content-type": "application/json", "content-range": "bytes 0-9/10" },
+      { "content-type": "application/json", "content-range": "" },
+    ]) {
+      let requests = 0, reads = 0;
+      const outcome = await runSlotMutation(settlementPresentations[index],
+        () => mutate(async (_url, init) => {
+          requests++;
+          assert.equal(init.redirect, "error");
+          return { status: 200, ok: true, redirected: false, headers: new Headers(headers),
+            json: async () => { reads++; return body; } };
+        }), () => assert.fail("unconfirmed receipt must not navigate"));
+      assert.equal(outcome.kind, "communication-error", id);
+      assert.equal(outcome.refresh, true);
+      assert.equal(requests, 1);
+      assert.equal(reads, 0, "untrusted success headers must be rejected before JSON");
+    }
+    for (const mime of ["application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
+      let requests = 0;
+      const result = await mutate(async () => {
+        requests++;
+        return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": mime } });
+      });
+      assert.deepEqual(result, { status: 200, result: body });
+      assert.equal(requests, 1);
+    }
+    // Existing typed HTTP denials, including the conflict reconciliation
+    // path, are not success acknowledgements and keep their previous mapping.
+    for (const status of [401, 403, 409, 503]) {
+      const denial = { ok: false, message: "denied" };
+      assert.deepEqual(await mutate(async () => Response.json(denial, { status })),
+        { status, result: denial });
+    }
+  }
+});
+
 test("U03y SA-065..068 malformed present feedback fields are ambiguous, not success or typed denial", async () => {
   const malformed = [];
   for (const value of [null, "", 7, {}, []]) {
@@ -259,7 +304,7 @@ test("U03y SA-065..068 malformed present feedback fields are ambiguous, not succ
       const result = await runSlotMutation(settlementPresentations[index],
         () => mutate(async () => {
           requests++;
-          return new Response(`{"ok":true,"${key}":1e400}`, { status: 200 });
+          return new Response(`{"ok":true,"${key}":1e400}`, { status: 200, headers: { "content-type": "application/json" } });
         }), () => settlementPath);
       assert.equal(result.kind, "communication-error");
       assert.equal(result.refresh, true);
@@ -500,6 +545,7 @@ test("MIG-0514 staged Hono: HTTP 200 denial cannot settle or redirect any reserv
       const result = await runSlotMutation(settlementPresentations[index], () => mutate(async () => {
         requests++;
         return { status: 200, ok: true, redirected: false,
+          headers: new Headers({ "content-type": "application/json" }),
           json: async () => { reads++; return body; } };
       }), () => { throw new Error("contradictory receipt must not navigate"); });
       assert.equal(result.kind, "communication-error", id);

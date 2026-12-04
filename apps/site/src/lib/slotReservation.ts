@@ -128,6 +128,14 @@ async function post(
       response.ok !== (response.status === 200)) {
     throw new TypeError("Invalid slot reservation response: unconfirmed HTTP status");
   }
+  // Only a complete JSON HTTP 200 can acknowledge a committed reservation.
+  // Preserve existing typed error/guard handling for actual 4xx/5xx.
+  if (response.status === 200) {
+    const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mime !== "application/json" || response.headers.get("content-range") !== null) {
+      throw new TypeError("Invalid slot reservation response: incomplete JSON receipt");
+    }
+  }
   const result = parseResult(await response.json());
   // The staged MIG-0657 Hono producer returns 200 only for a successful
   // mutation; every typed denial uses a non-200 status. A contradictory
