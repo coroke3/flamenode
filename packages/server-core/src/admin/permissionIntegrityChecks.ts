@@ -29,7 +29,15 @@ function decodeCustomTextHex(value: unknown): string {
   if (typeof value !== "string" || value.length > CUSTOM_JSON_MAX_TRANSFER_BYTES ||
       value.length % 2 !== 0 || !/^(?:[0-9a-f]{2})*$/i.test(value)) throw new IntegrityCheckUnavailableError();
   const bytes = new Uint8Array(value.length / 2);
-  for (let i = 0; i < bytes.length; i += 1) bytes[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  // The complete hex alphabet has already been validated above. Decode
+  // directly from code units rather than creating and parsing one string
+  // per byte. ASCII a-f and A-F share the same low five bits.
+  for (let i = 0; i < bytes.length; i += 1) {
+    const high = value.charCodeAt(i * 2);
+    const low = value.charCodeAt(i * 2 + 1);
+    bytes[i] = ((high <= 57 ? high - 48 : (high & 31) + 9) << 4) |
+      (low <= 57 ? low - 48 : (low & 31) + 9);
+  }
   try {
     const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     if (decoded.includes("\0")) throw new IntegrityCheckUnavailableError();

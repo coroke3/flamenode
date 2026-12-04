@@ -7016,6 +7016,43 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     }
   });
 
+  test("MIG-0626 U05: staged custom receipt preserves hex case and strict UTF-8 byte boundaries", async () => {
+    const { decodeStagedCustomPermissionReceipt, IntegrityCheckUnavailableError } =
+      await import("@flamenode/server-core/admin/permissionIntegrityChecks");
+    const fields = ["kind", "seq", "total_count", "total_raw_bytes", "complete",
+      "id_hex", "event_id_hex", "x_user_id_hex", "custom_permission_keys_json_hex"];
+    const hex = value => Buffer.from(value, "utf8").toString("hex");
+    const make = (payload, named, casing) => {
+      const cast = s => casing === "upper" ? s.toUpperCase() :
+        casing === "mixed" ? s.replace(/[a-f]/g, (ch, i) => i % 2 ? ch.toUpperCase() : ch) : s;
+      const id = cast(hex("staff")), event = cast(hex("event")), xid = cast(hex("x-id"));
+      const total = (id.length + event.length + xid.length + (payload?.length ?? 0)) / 2;
+      const rows = [[0, 0, 1, total, 1, null, null, null, null],
+        [1, 1, null, null, null, id, event, xid, payload === null ? null : cast(payload)]];
+      return named ? rows.map(row => Object.fromEntries(fields.map((key, i) => [key, row[i]]))) : rows;
+    };
+    const payloads = [null, "", "ASCII 0123456789abcdefABCDEF", "日本語😀", "\uFEFFbom",
+      "\u007f\u0080\u07ff\u0800\ud7ff\ue000\uffff\u{10000}\u{10ffff}",
+      ...Array.from({ length: 127 }, (_, i) => String.fromCharCode(i + 1))];
+    // Exact raw-byte allowance: 48 KiB less fixed header, row and identity bytes.
+    const room = (48 * 1024 - 1024 - 256) / 2 - Buffer.byteLength("staffeventx-id");
+    payloads.push("a".repeat(room), "日".repeat(Math.floor(room / 3)) + "a".repeat(room % 3));
+    for (const named of [false, true]) for (const casing of ["lower", "upper", "mixed"]) {
+      for (const value of payloads) {
+        const rows = make(value === null ? null : hex(value), named, casing);
+        assert.deepEqual(decodeStagedCustomPermissionReceipt(rows), [{
+          id: "staff", event_id: "event", x_user_id: "x-id", permission_preset: "custom",
+          custom_permission_keys_json: value,
+        }]);
+      }
+      for (const bad of ["00", "610062", "80", "c080", "eda080", "f4908080",
+        "e381", "zz", "0g", hex("a".repeat(room + 1))]) {
+        assert.throws(() => decodeStagedCustomPermissionReceipt(make(bad, named, casing)),
+          IntegrityCheckUnavailableError);
+      }
+    }
+  });
+
   test("MIG-0626 U05: integrity diagnosis bounds the full UTF-8 response and preserves in-budget issues", async () => {
     const { runIntegrityCheckById } = await import("@flamenode/server-core/admin/integrityChecks");
     const checkId = "audit_videos_orphan";
