@@ -3159,7 +3159,7 @@ function validPersistedG18Golden(g18) {
     g18.expectedHash === G18_BASELINE_HASH && g18.added === 1 &&
     g18.hash === G18_BASELINE_HASH && validG18GoldenResult(g18) &&
     Array.isArray(g18.receipts) && g18.receipts.length === 2 &&
-    g18.receipts.every(result => result?.added === 1 &&
+    Array.from(g18.receipts).every((result, index) => Object.hasOwn(g18.receipts, index) && result?.added === 1 &&
       result.hash === G18_BASELINE_HASH && validG18GoldenResult(result));
 }
 
@@ -3264,7 +3264,8 @@ export function backgroundCampaignReceipt(report) {
   if (semantics !== undefined && semantics !== BACKGROUND_D1_COUNT_SEMANTICS) return "INVALID";
   if (only !== null && (!Array.isArray(only) || only.length === 0 ||
       new Set(only).size !== only.length ||
-      only.some(id => typeof id !== "string" || !jobById(id) || jobById(id).golden))) return "INVALID";
+      Array.from(only).some((id, index) => !Object.hasOwn(only, index) ||
+        typeof id !== "string" || !jobById(id) || jobById(id).golden))) return "INVALID";
   if (!Number.isSafeInteger(report.samples) || report.samples < MIN_SAMPLES ||
       report.samples > MAX_BACKGROUND_PHASE_SAMPLES ||
       !Number.isSafeInteger(report.coldSamples) || report.coldSamples < MIN_SAMPLES ||
@@ -3428,12 +3429,16 @@ export function emitBackgroundReport(report, opts, writeFile = fs.writeFileSync,
   const json = JSON.stringify(report, null, 2);
   if (opts.out) writeFile(opts.out, json);
   log(json);
-  const receipt = backgroundCampaignReceipt(report);
-  const declared = report.campaign?.only;
+  // Validate exactly the JSON that was written/logged, not the mutable
+  // source object. JSON serialization can change sparse arrays and values.
+  const persisted = typeof json === "string" ? JSON.parse(json) : null;
+  const receipt = backgroundCampaignReceipt(persisted);
+  const declared = persisted?.campaign?.only;
   const scopeMatches = opts.only === null ? declared === null :
     Array.isArray(opts.only) && Array.isArray(declared) &&
     new Set(opts.only).size === opts.only.length &&
-    opts.only.length === declared.length && opts.only.every(id => declared.includes(id));
+    opts.only.length === declared.length && Array.from(opts.only).every((id, index) =>
+      Object.hasOwn(opts.only, index) && declared.includes(id));
   return scopeMatches && (receipt === "FULL" || receipt === "PARTIAL") ? 0 : 2;
 }
 

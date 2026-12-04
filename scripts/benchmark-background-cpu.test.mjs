@@ -2596,6 +2596,54 @@ test("MIG-0610 T00b2: report receipt persists before exit and full G18 must matc
   assert.deepEqual(events, []);
 });
 
+
+test("MIG-0610: exit status and persisted campaign evidence agree for sparse and serialized receipts", () => {
+  const emit = (report, only, out) => {
+    const events = [];
+    const code = emitBackgroundReport(report, { only, out },
+      (name, json) => events.push(["write", name, json]),
+      json => events.push(["log", json]));
+    const json = events.at(-1)[1];
+    assert.deepEqual(events, out ? [["write", out, json], ["log", json]] : [["log", json]]);
+    return { code, receipt: backgroundCampaignReceipt(JSON.parse(json)) };
+  };
+  for (const out of [undefined, "report.json"]) {
+    for (const missing of [0, 1, "both"]) {
+      const report = campaignFixture();
+      if (missing === "both") report.g18.receipts = new Array(2);
+      else delete report.g18.receipts[missing];
+      assert.equal(backgroundCampaignReceipt(report), "INVALID");
+      assert.deepEqual(emit(report, null, out), { code: 2, receipt: "INVALID" });
+    }
+    for (const missing of [0, 1]) {
+      const only = ["score-recalc", "cache-cleanup"];
+      delete only[missing];
+      const partial = campaignFixture(only.filter(Boolean));
+      partial.campaign.only = only;
+      assert.equal(backgroundCampaignReceipt(partial), "INVALID");
+      assert.deepEqual(emit(partial, only, out), { code: 2, receipt: "INVALID" });
+    }
+    const full = campaignFixture();
+    assert.deepEqual(emit(full, null, out), { code: 0, receipt: "FULL" });
+    const partial = campaignFixture(["score-recalc", "cache-cleanup"]);
+    assert.deepEqual(emit(partial, ["cache-cleanup", "score-recalc"], out),
+      { code: 0, receipt: "PARTIAL" });
+    const sparseRequested = ["score-recalc"];
+    sparseRequested.length = 2;
+    assert.deepEqual(emit(partial, sparseRequested, out), { code: 2, receipt: "PARTIAL" });
+    // A serialization hook can invalidate otherwise complete source
+    // evidence. The report exit status must follow the emitted bytes.
+    for (const scope of [null, ["score-recalc"]]) {
+      const report = campaignFixture(scope);
+      const serialized = JSON.parse(JSON.stringify(report));
+      serialized.jobs[0].summary.kinds.limit.unexpectedStatus = 1;
+      report.toJSON = () => serialized;
+      assert.equal(backgroundCampaignReceipt(report), scope === null ? "FULL" : "PARTIAL");
+      assert.deepEqual(emit(report, scope, out), { code: 2, receipt: "INVALID" });
+    }
+  }
+});
+
 test("MIG-0610: campaign receipt requires exact scope, inventory and row evidence without conflating execution and CPU PASS", () => {
   const check = (report, expected, only = report.campaign?.only) => {
     assert.equal(backgroundCampaignReceipt(report), expected);
