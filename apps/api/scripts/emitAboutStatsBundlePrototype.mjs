@@ -115,9 +115,17 @@ export function selectAboutStatsProducerReceipt(result) {
     || !Array.isArray(result.snapshots)) {
     throw new Error("about-stats bundle: invalid producer manifest receipt");
   }
-  const matches = result.snapshots.filter(snapshot => snapshot?.key === ABOUT_STATS_BUNDLE_KEY);
-  const entry = matches[0];
-  if (matches.length !== 1 || typeof entry.json !== "string"
+  // The producer can emit many snapshots. Keep only the first matching
+  // entry and a count, not a second array of matching artifact references.
+  let entry;
+  let matchCount = 0;
+  result.snapshots.forEach(snapshot => {
+    if (snapshot?.key === ABOUT_STATS_BUNDLE_KEY) {
+      if (matchCount === 0) entry = snapshot;
+      matchCount++;
+    }
+  });
+  if (matchCount !== 1 || typeof entry.json !== "string"
     || Buffer.byteLength(entry.json, "utf8") > ABOUT_STATS_BUNDLE_MAX_BYTES
     || typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256)) {
     throw new Error("about-stats bundle: invalid producer artifact receipt");

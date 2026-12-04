@@ -413,6 +413,40 @@ for (const [name, mutate] of [
   });
 }
 
+test("U02b producer receipt selects one artifact across the full inventory", () => {
+  for (const size of [1, 2, 17, 1000, 10000]) {
+    for (const position of new Set([0, Math.floor(size / 2), size - 1])) {
+      const result = producerResult();
+      const artifact = Object.freeze(result.snapshots[0]);
+      const expected = selectAboutStatsProducerReceipt(result);
+      const inventory = Array.from({ length: size }, (_, i) =>
+        Object.freeze({ key: "snapshot/other/" + i + ".json" })
+      );
+      inventory[position] = artifact;
+      result.snapshots = Object.freeze(inventory);
+      assert.deepEqual(selectAboutStatsProducerReceipt(result), expected);
+      assert.equal(result.snapshots[position], artifact);
+      for (const duplicatePosition of new Set([0, size - 1])) {
+        if (duplicatePosition === position) continue;
+        const duplicate = inventory.slice();
+        duplicate[duplicatePosition] = artifact;
+        result.snapshots = Object.freeze(duplicate);
+        assert.throws(() => selectAboutStatsProducerReceipt(result),
+          /invalid producer artifact receipt/);
+      }
+      // Manifest errors still take precedence over a missing/duplicate artifact.
+      result.manifest.blockedKeys = [ABOUT_STATS_BUNDLE_KEY];
+      assert.throws(() => selectAboutStatsProducerReceipt(result),
+        /invalid producer manifest receipt/);
+    }
+  }
+  const sparse = producerResult();
+  const artifact = sparse.snapshots[0];
+  const expected = selectAboutStatsProducerReceipt(sparse);
+  sparse.snapshots = Object.freeze([, null, { key: "unrelated" }, artifact, , undefined]);
+  assert.deepEqual(selectAboutStatsProducerReceipt(sparse), expected);
+});
+
 for (const [name, raw, incorrectReceiptDigest] of [
   ["stale generation", snapshot(statsA, "old"), false],
   ["same-generation replacement", snapshot(statsB), false],
