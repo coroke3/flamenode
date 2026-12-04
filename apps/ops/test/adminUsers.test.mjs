@@ -127,6 +127,48 @@ test("MIG-0731 U06: native GET fallback preserves the selected users view", () =
   }
 });
 
+test("MIG-0731 U06: rendered GET controls serialize to the selected view and first-page API query", () => {
+  const terms = ["", "A&B + 日本語", "@x=#%?", "x y"];
+  for (const view of ["discord", "xid"]) {
+    const html = renderToStaticMarkup(React.createElement(MemoryRouter, {
+      initialEntries: ["/admin/users?view=" + view + "&q=old&page=4"],
+    }, React.createElement(UserListContent, {
+      data: { ...fixture, view, q: "old", paging: { page: 4, pageSize: 50, total: 501 } },
+      onSaved() {}, onAccessRevoked() {},
+    })));
+    const dom = new JSDOM(html, { url: "https://flamenode.test/admin/users" });
+    try {
+      const form = dom.window.document.querySelector('form[action="/admin/users"]');
+      assert.ok(form);
+      assert.equal(form.method, "get");
+      const search = form.querySelector('input[name="q"]');
+      assert.ok(search);
+      const status = form.querySelector('select[name="status"]');
+      assert.equal(Boolean(status), view === "discord");
+      const choices = status ? Array.from(status.options, option => option.value) : [""];
+      assert.ok(choices.length > (view === "discord" ? 1 : 0));
+      for (const q of terms) {
+        for (const choice of choices) {
+          search.value = q;
+          if (status) status.value = choice;
+          const data = new dom.window.FormData(form);
+          assert.deepEqual(data.getAll("view"), [view]);
+          assert.deepEqual(data.getAll("q"), [q]);
+          assert.deepEqual(data.getAll("status"), status ? [choice] : []);
+          assert.equal(data.has("page"), false);
+          const parsed = usersQueryFromSearchParams(new URLSearchParams(data));
+          assert.equal(parsed.ambiguousSearch, false);
+          assert.equal(parsed.page, null);
+          const expected = new URLSearchParams({ view });
+          if (q) expected.set("q", q);
+          if (status && choice) expected.set("status", choice);
+          assert.equal(usersListPath(parsed), "/api/admin-read/users?" + expected);
+        }
+      }
+    } finally { dom.window.close(); }
+  }
+});
+
 
 test("MIG-0731 U04: shared CURRENT pagination preserves filters and recovers out-of-range pages", () => {
   const render = (view, page, total, status = "banned") => {
