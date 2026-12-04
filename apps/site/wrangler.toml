@@ -16,7 +16,6 @@ not_found_handling = "404-page"
 NEXT_PUBLIC_SITE_URL = "https://flamenode.net"
 AUTH_URL = "https://flamenode.net"
 MAINTENANCE_MODE = "0"
-PUBLIC_PAGE_STYLESHEETS = ""
 
 # Cloudflare IDs must remain placeholders in this tracked template.
 [[d1_databases]]
