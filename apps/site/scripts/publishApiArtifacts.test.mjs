@@ -974,7 +974,7 @@ test("MIG-0666 build wiring: failed local site verification must never PUT an AP
       apiArtifactBucket: b,
       produce: async () => ({
         ...fixture([]),
-        report: { trending: "produced", generation: "test-generation-1", elapsedMs: 0 },
+        report: { keys: 1, trending: "produced", generation: "test-generation-1", elapsedMs: 0 },
       }),
       run: async () => { throw new Error("local-build-failed"); },
     }), /local-build-failed/,
