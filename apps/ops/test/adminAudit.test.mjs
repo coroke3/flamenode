@@ -3399,3 +3399,95 @@ test("MIG-0733 U02/U03: range-marked audit POSTs cannot certify preview, restore
     assert.equal(auditRestoreNeedsReadback(actual), true);
   }
 });
+
+test("MIG-0733 U01: the admitted list scope is fixed at dispatch even if the caller mutates its query",async()=>{
+  const date=1735689600;
+  const defaults=parseAuditListQuery("?limit=50");
+  const cases=[
+    ["table","videos","events",{table_name:"events"}],
+    ["operation","UPDATE","DELETE",{operation:"DELETE"}],
+    ["actor","op1","op2",{actor_user_id:"op2"}],
+    ["record","v1","v2",{target_id:"v2"}],
+    ["restore_status","not_restorable","expired",{restore_status:"expired"}],
+    ["since","2025-01-01","2024-01-01",{created_at:date-86400}],
+    ["until","2025-01-01","2026-01-01",{created_at:date+86400}],
+    ["limit",50,1,{}],
+  ];
+  for(const [key,initial,replacement,foreign] of cases)for(const useForeign of [false,true]){
+    const query={...defaults,[key]:initial};
+    const path=auditListApiPath(query);
+    const payload=useForeign?{...sample,limit:key==="limit"?replacement:50,
+      rows:[row(foreign)],operators:[]}:sample;
+    let calls=0;
+    const result=await createAdminAuditApi(async(url,init)=>{
+      calls++;
+      assert.equal(url,path);
+      assert.equal(init.method,"GET");
+      query[key]=replacement;
+      return new Response(JSON.stringify(payload),{status:200,headers:{"content-type":"application/json"}});
+    }).list(query);
+    assert.equal(result.status,useForeign?"unavailable":"ok",key);
+    assert.equal(calls,1);
+    if(useForeign)assert.deepEqual(result,{status:"unavailable"});
+    else assert.equal(result.data.rows[0].id,"aud-1");
+  }
+});
+
+test("MIG-0733 U01/U02/U03: all five audit GET consumers retire a cancelled decoded receipt",async()=>{
+  const reads=[
+    ["list",a=>a.list(parseAuditListQuery("?limit=50"),controller.signal),sample,"/api/admin-read/audit?limit=50"],
+    ["detail",a=>a.detail("aud-1",controller.signal),detailFixture,"/api/admin-read/audit/aud-1"],
+    ["runs",a=>a.runs(controller.signal),{runs:[]},"/api/admin-read/audit/restore"],
+    ["settings",a=>a.settings(controller.signal),{settings:settingsFixture},"/api/admin-read/audit-settings"],
+    ["payload",a=>a.payload("aud-1","before",controller.signal,1),{field:"before",offset:0,total:1,chunk:"x",nextOffset:null},"/api/admin-read/audit/aud-1/payload/before?offset=0"],
+  ];
+  let controller;
+  for(const [name,invoke,payload,path] of reads)for(const delay of [0,2,3]){
+    // Two queued microtasks retire the shared mapper result; the third
+    // exercises detail/history's additional validated mapper boundary.
+    // Three is after the final admission for one-await consumers.
+    if(delay===3&&name!=="detail"&&name!=="runs")continue;
+    controller=new AbortController();
+    let calls=0,bodyReads=0;
+    const api=createAdminAuditApi(async(url,init)=>{
+      calls++;
+      assert.equal(url,path);
+      assert.equal(init.signal,controller.signal);
+      return {status:200,ok:true,type:"basic",redirected:false,
+        headers:new Headers({"content-type":"application/json"}),json:()=>{
+          bodyReads++;
+          if(delay===2)void Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort()));
+          if(delay===3)void Promise.resolve().then(()=>Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort())));
+          return Promise.resolve(payload);
+        }};
+    });
+    const result=await invoke(api);
+    assert.equal(result.status,delay?"unavailable":"ok",name+" "+delay);
+    assert.equal(calls,1);assert.equal(bodyReads,1);
+  }
+});
+
+test("MIG-0733 U02: cancelling an unpinned SQL-NULL receipt or a nonfinal payload never admits data or dispatches another page",async()=>{
+  for(const status of [200,404])for(const cancel of [false,true]){
+    const controller=new AbortController();
+    let calls=0;
+    const chunk="x".repeat(12000);
+    const result=await createAdminAuditApi(async(path,init)=>{
+      calls++;
+      assert.equal(init.signal,controller.signal);
+      if(status===404){
+        if(cancel)void Promise.resolve().then(()=>Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort())));
+        return {status:404,ok:false,type:"basic",redirected:false,headers:new Headers(),json:()=>{throw Error("no body")}};
+      }
+      if(calls===1)return {status:200,ok:true,type:"basic",redirected:false,headers:new Headers(),
+        json:()=>{
+          if(cancel)void Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort()));
+          return Promise.resolve({field:"before",offset:0,total:12001,chunk,nextOffset:12000});
+        }};
+      assert.match(path,/offset=12000$/);
+      return new Response(JSON.stringify({field:"before",offset:12000,total:12001,chunk:"y",nextOffset:null}),{status:200});
+    }).payload("aud-1","before",controller.signal);
+    assert.deepEqual(result,cancel?{status:"unavailable"}:{status:"ok",data:status===404?null:chunk+"y"});
+    assert.equal(calls,cancel||status===404?1:2);
+  }
+});

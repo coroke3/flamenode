@@ -59,6 +59,7 @@ function validAuditDiff(value: unknown): boolean {
 }
 async function getValidated<T>(fetchFn: OpsFetch, path: string, schema: {safeParse(v: unknown): {success:boolean;data?:T}}, signal?: AbortSignal): Promise<OpsResult<T>> {
   const read = await getJson<unknown>(fetchFn,path,signal);
+  if (signal?.aborted) return { status: "unavailable" };
   if (read.status !== "ok") return read;
   const parsed = schema.safeParse(read.data);
   return parsed.success && parsed.data !== undefined
@@ -347,6 +348,8 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       if (segment === null) return { status: "unavailable" };
       const result = await getValidated<AdminAuditDetailResponse>(readFetch,
         "/api/admin-read/audit/" + segment, AdminAuditDetailResponseSchema, signal);
+      // The validated mapper can settle just before the caller is retired.
+      if (signal?.aborted) return { status: "unavailable" };
       if (result.status !== "ok") return result;
       // The detail query selects a single exact audit ID. Never associate another
       // row's metadata or restore eligibility with the requested payload.
@@ -355,6 +358,8 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
     async runs(signal) {
       const result = await getValidated<AdminAuditRestoreResponse>(readFetch,
         "/api/admin-read/audit/restore", AdminAuditRestoreResponseSchema, signal);
+      // The validated mapper can settle just before the caller is retired.
+      if (signal?.aborted) return { status: "unavailable" };
       if (result.status !== "ok") return result;
       return validAuditRestoreHistory(result.data) ? result : { status: "unavailable" };
     },
@@ -455,7 +460,11 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       return result;
     },
     async list(query, signal) {
-      const result = await getJson<unknown>(readFetch, auditListApiPath(query), signal);
+      // Bind validation to the same primitive filters used to dispatch the
+      // request. Readonly is a TS constraint, not a runtime snapshot.
+      const requestedQuery = { ...query };
+      const result = await getJson<unknown>(readFetch, auditListApiPath(requestedQuery), signal);
+      if (signal?.aborted) return { status: "unavailable" };
       if (result.status !== "ok") return result;
       if (typeof result.data !== "object" || result.data === null || Array.isArray(result.data) ||
           !Array.isArray((result.data as Record<string, unknown>).rows)) {
@@ -474,7 +483,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       });
       const parsed = AdminAuditListResponseSchema.safeParse({ ...result.data, rows: schemaRows });
       if (!parsed.success || rawRows.length !== parsed.data.rows.length ||
-          !validAuditListScope(parsed.data, query)) {
+          !validAuditListScope(parsed.data, requestedQuery)) {
         return { status: "unavailable" };
       }
       const rows: AdminAuditListResponseWithDiffSummary["rows"] = [];
@@ -523,6 +532,8 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       for (let n = 0; n < MAX_PAYLOAD_CHUNKS; n++) {
         if (signal?.aborted) return { status: "unavailable" };
         const result = await getJson<unknown>(readFetch, path + "?offset=" + offset, signal);
+        // A cancelled page is not evidence of content, SQL NULL or denial.
+        if (signal?.aborted) return { status: "unavailable" };
         // SQL NULL is represented as 404 by the source API, not as an empty JSON string.
         if (result.status === "notFound" && n === 0) {
           return expectedTotal === undefined ? { status: "ok", data: null } : { status: "unavailable" };
