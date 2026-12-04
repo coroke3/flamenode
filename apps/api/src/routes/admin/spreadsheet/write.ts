@@ -4959,6 +4959,133 @@ async function resolveColdMemberMutationWithCatalog(
   return { ctx, foreignKeys, plan, eventIdsByVideo: validated.eventIdsByVideo };
 }
 
+// RH-005: only cold member INSERT with one explicit canonical video FK.
+// Complete defaults using the live catalog before consuming preloaded FK/release
+// rows; a mismatched plan falls back to the ordinary validated path.
+function buildColdMemberInsertRead(videoId: string) {
+  const row = { video_id: videoId };
+  const lookup = buildSpreadsheetMemberFkReleaseLookup(
+    COLD_MEMBER_MUTATION_FKS, [row],
+    [{ table_name: "video_members", before: null, after: row }],
+  );
+  if (!lookup) return null;
+  const metadata = ["name", "type", "not_null", "pk", "dflt_value", "hidden",
+    "foreign_keys_json", "primary_keys_json"];
+  const jsonColumns = metadata.flatMap(key => ["'" + key + "'", "c." + quoteIdent(key)]).join(", ");
+  const statement = "WITH member_insert_receipt AS MATERIALIZED (" + lookup.statement +
+    "), catalog AS MATERIALIZED (" + TABLE_WRITE_COLUMNS_SQL.replace(
+      "SELECT x.name AS name", "SELECT x.cid AS cid, x.name AS name",
+    ) + " LIMIT 65) " +
+    'SELECT m.*, NULL AS "__mig0638_catalog_count", NULL AS "__mig0638_catalog_json", ' +
+    'NULL AS "__mig0638_receipt_count" FROM member_insert_receipt m ' +
+    "UNION ALL SELECT 'catalog', NULL, NULL, NULL, NULL, NULL, " +
+    "(SELECT COUNT(*) FROM catalog), " +
+    "(SELECT json_group_array(json_object(" + jsonColumns +
+    ")) FROM (SELECT * FROM catalog ORDER BY cid LIMIT 65) c), " +
+    "(SELECT COUNT(*) FROM member_insert_receipt) LIMIT " +
+    (SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 4);
+  return { lookup, statement, binds: Object.freeze([...lookup.binds,
+    "video_members", "video_members", "video_members", "video_members"]) };
+}
+
+async function resolveColdMemberInsertWithCatalog(
+  db: D1Database,
+  body: ReturnType<typeof parseSpreadsheetCrudBody>,
+  operatorId: string,
+  now = Date.now(),
+): Promise<{
+  ctx: SpreadsheetWriteTableContext;
+  foreignKeys: readonly SpreadsheetForeignKey[];
+  plan: SpreadsheetAuditedSqlPlan;
+  eventIdsByVideo: Map<string, string[]>;
+} | null> {
+  if (body.table !== "video_members" || body.method !== "POST") return null;
+  const videoId = body.row.video_id;
+  if (typeof videoId !== "string" || !videoId || videoId !== videoId.trim() ||
+      videoId.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS ||
+      /[\u0000\uD800-\uDFFF]/u.test(videoId) ||
+      ["x_user_id", "edit_granted_by_auth_user_id"].some(key =>
+        body.row[key] != null && body.row[key] !== "")) return null;
+  const def = buildSpreadsheetTableDefs(["video_members"], SPREADSHEET_SCHEMA_TABLES)[0];
+  if (!def || def.mode !== "editable") return null;
+  const hit = writeContextCache.get(def.table);
+  if (hit && now - hit.cachedAt < WRITE_CACHE_TTL_MS) return null;
+  const query = buildColdMemberInsertRead(videoId);
+  if (!query) return null;
+  const own = (object: object, key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(object, key);
+    if (!field || !Object.hasOwn(field, "value")) throw new Error("invalid_snapshot");
+    return field.value;
+  };
+  const receiptRows: Record<string, unknown>[] = [];
+  let catalog: ReturnType<typeof snapshotSpreadsheetWriteCatalog> | undefined;
+  let declaredCount: number | undefined;
+  try {
+    const receipt = await db.prepare(query.statement).bind(...query.binds).all<unknown>();
+    if (!receipt || own(receipt, "success") !== true) throw new Error("invalid_snapshot");
+    const rows = own(receipt, "results");
+    if (!Array.isArray(rows)) throw new Error("invalid_snapshot");
+    const length = own(rows, "length");
+    if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+        length < 1 || length > SPREADSHEET_STATIC_REBUILD_TARGET_LIMIT + 4) throw new Error("invalid_snapshot");
+    for (let i = 0; i < length; i++) {
+      const row = own(rows, String(i));
+      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("invalid_snapshot");
+      const count = own(row, "__mig0638_catalog_count");
+      const json = own(row, "__mig0638_catalog_json");
+      const receiptCount = own(row, "__mig0638_receipt_count");
+      const cells = Object.fromEntries(["kind", "fkIndex", "value", "videoId", "eventId", "primaryEventId"]
+        .map(key => [key, own(row, key)]));
+      if (cells.kind !== "catalog") {
+        if (count !== null || json !== null || receiptCount !== null) throw new Error("invalid_snapshot");
+        receiptRows.push(cells);
+        continue;
+      }
+      if (catalog || typeof count !== "number" || !Number.isSafeInteger(count) ||
+          count < 0 || count > 64 || typeof json !== "string" || json.length > 128 * 1024 ||
+          typeof receiptCount !== "number" || !Number.isSafeInteger(receiptCount) ||
+          receiptCount < 0 || receiptCount !== length - 1 ||
+          Object.entries(cells).some(([key, value]) => key !== "kind" && value !== null)) {
+        throw new Error("invalid_snapshot");
+      }
+      const parsed: unknown = JSON.parse(json);
+      if (!Array.isArray(parsed) || parsed.length !== count) throw new Error("invalid_snapshot");
+      catalog = snapshotSpreadsheetWriteCatalog(parsed);
+      declaredCount = receiptCount;
+    }
+    if (!catalog || declaredCount !== receiptRows.length) throw new Error("invalid_snapshot");
+  } catch {
+    throw new Error("spreadsheet_catalog_read_failed");
+  }
+  const { ctx, foreignKeys } = buildSpreadsheetWriteContextFromCatalog(def, catalog, now, false);
+  if (ctx.primaryKeys.length !== 1 || ctx.primaryKeys[0] !== "id" ||
+      ctx.columns.length !== COLD_MEMBER_MUTATION_COLUMNS.length ||
+      COLD_MEMBER_MUTATION_COLUMNS.some(name => !ctx.columnNames.includes(name)) ||
+      foreignKeys.length !== COLD_MEMBER_MUTATION_FKS.length ||
+      COLD_MEMBER_MUTATION_FKS.some(expected => !foreignKeys.some(fk =>
+        fk.column === expected.column && fk.referencedTable === expected.referencedTable &&
+        fk.referencedColumn === expected.referencedColumn))) return null;
+
+  // The normal INSERT planner validates columns, defaults and audit values.
+  // Never consume a provisional lookup if the actual after-image differs.
+  const plan = await planSpreadsheetGuardedCrud(
+    db, ctx, body, [], operatorId, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
+  );
+  const fkRow = spreadsheetMemberForeignKeyRowFromAudit(plan.audit, foreignKeys);
+  const actual = buildSpreadsheetMemberFkReleaseLookup(foreignKeys, [fkRow], [plan.audit]);
+  if (!actual || actual.statement !== query.lookup.statement ||
+      actual.binds.length !== query.lookup.binds.length ||
+      actual.binds.some((value, i) => value !== query.lookup.binds[i])) return null;
+  const { eventIdsByVideo } = validateSpreadsheetMemberFkReleaseLookupReceipt(
+    actual, { success: true, results: receiptRows },
+  );
+  // The admitted raw video FK and trimmed release ID are identical. An
+  // existing video must return at least the LEFT JOIN absence placeholder.
+  if (!eventIdsByVideo.has(videoId)) throw new Error("invalid_snapshot");
+  writeContextCache.set(def.table, { ctx, foreignKeys, cachedAt: now });
+  return { ctx, foreignKeys, plan, eventIdsByVideo };
+}
+
 async function handleCrudWrite(
   c: Context<AppEnv>,
   method: SpreadsheetCrudMethod,
@@ -4980,7 +5107,8 @@ async function handleCrudWrite(
     const slotInsert = await resolveSlotInsertWithCatalog(countedDb, crudBody, user.id);
     const slotPatch = await resolveColdSlotEventPatchWithCatalog(countedDb, crudBody, user.id);
     const slotPlan = slotInsert ?? slotPatch;
-    const memberPlan = await resolveColdMemberMutationWithCatalog(countedDb, crudBody, user.id);
+    const memberPlan = await resolveColdMemberInsertWithCatalog(countedDb, crudBody, user.id) ??
+      await resolveColdMemberMutationWithCatalog(countedDb, crudBody, user.id);
     const { ctx, foreignKeys } = slotPlan ?? memberPlan ?? catalogSnapshot ?? await resolveSpreadsheetWriteTableContext(
       countedDb,
       crudBody.table,

@@ -3991,6 +3991,98 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 RH-005: cold member POST combines catalog, FK and release receipts without publishing incomplete cache", async () => {
+    const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+    const originalPrepare = honoD1.prepare;
+    const payload = { table: "video_members", row: { id: "cold-insert-member",
+      video_id: "av-pending-1", name: "Cold member" } };
+    const state = () => ({
+      rows: honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
+      audits: allAudits(honoSqlite), queue: honoSqlite.prepare("SELECT * FROM static_rebuild_queue ORDER BY rowid").all(),
+    });
+    let combined = 0, getterCalls = 0;
+    const isCombined = sql => sql.startsWith("WITH member_insert_receipt AS MATERIALIZED (");
+    const faults = [
+      rows => rows.filter(row => row.kind !== "catalog"),
+      rows => [...rows, rows.find(row => row.kind === "catalog")],
+      rows => rows.filter(row => row.kind !== "release"),
+      rows => rows.map(row => row.kind !== "catalog" ? row :
+        { ...row, __mig0638_receipt_count: 0 }),
+      rows => rows.map(row => row.kind !== "catalog" ? row :
+        Object.defineProperty({ ...row }, "__mig0638_catalog_json", {
+          get() { getterCalls++; return row.__mig0638_catalog_json; },
+        })),
+    ];
+    try {
+      for (const fault of faults) {
+        resetAllCaches();
+        const before = state(), stats = { ...honoD1.stats }, previous = combined;
+        honoD1.prepare = sql => {
+          const stmt = originalPrepare(sql);
+          if (!isCombined(sql)) return stmt;
+          return { ...stmt, bind(...args) {
+            assert.equal(args.length, 6);
+            const bound = stmt.bind(...args);
+            return { ...bound, async all() {
+              combined++;
+              const receipt = await bound.all();
+              assert.equal(receipt.results.filter(row => row.kind === "catalog").length, 1);
+              assert.ok(receipt.results.some(row => row.kind === "release"));
+              return { ...receipt, results: fault(receipt.results) };
+            } };
+          } };
+        };
+        const rejected = await callHono("POST", "/data", payload);
+        assert.equal(rejected.status, 500, rejected.text);
+        assert.deepEqual(rejected.body, { error: "internal_error" });
+        assert.equal(combined, previous + 1);
+        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.batches, stats.batches);
+        assert.equal(honoD1.stats.writes, stats.writes);
+        assert.deepEqual(state(), before);
+      }
+      assert.equal(getterCalls, 0);
+      // No cache reset after refusal: a failed receipt cannot warm the context.
+      honoD1.prepare = sql => {
+        if (isCombined(sql)) combined++;
+        return originalPrepare(sql);
+      };
+      const before = state(), stats = { ...honoD1.stats }, previous = combined;
+      const missing = await callHono("POST", "/data", { ...payload,
+        row: { ...payload.row, video_id: "no-such-video" } });
+      assert.equal(missing.status, 400, missing.text);
+      assert.deepEqual(missing.body, { error: "foreign_key_violation" });
+      assert.equal(combined, previous + 1);
+      assert.equal(honoD1.stats.reads - stats.reads, 4);
+      assert.equal(honoD1.stats.batches, stats.batches);
+      assert.equal(honoD1.stats.writes, stats.writes);
+      assert.deepEqual(state(), before);
+      const cur = await callCurrent(currentDataRoute, "POST", "/data", payload);
+      const nextStats = { ...honoD1.stats }, nextCombined = combined;
+      const hono = await callHono("POST", "/data", payload);
+      assert.equal(hono.status, 200, hono.text);
+      assert.equal(hono.status, cur.status);
+      assert.deepEqual(hono.body, cur.body);
+      assert.equal(combined, nextCombined + 1);
+      assert.equal(honoD1.stats.reads - nextStats.reads, 4);
+      assert.equal(honoD1.stats.batches - nextStats.batches, 1);
+      assert.equal(honoD1.stats.writes, nextStats.writes);
+      assert.deepEqual(honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
+        curSqlite.prepare("SELECT * FROM video_members ORDER BY id").all());
+      for (const field of ["table_name", "target_id", "operation", "before_json", "after_json",
+        "changed_keys_json", "inverse_patch_json", "actor_user_id", "retention_class",
+        "context", "payload_size_bytes"]) {
+        assert.equal(latestAudit(honoSqlite)[field], latestAudit(curSqlite)[field], field);
+      }
+      assert.deepEqual(allQueueRows(honoSqlite), allQueueRows(curSqlite));
+    } finally {
+      honoD1.prepare = originalPrepare;
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 RH-006: cold member DELETE reads the catalog once and rejects incomplete tagged receipts", async () => {
     const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
     const originalPrepare = honoD1.prepare;
@@ -4260,7 +4352,7 @@ if (runUnderRootTsx(import.meta.url)) {
                 assert.equal(body.pendingPublicReflection, true);
                 assert.equal(tableRows("video_members").some(row => row.id === id), method === "POST");
                 assertMemberQueue(beforeActive, video, linked);
-              }, method === "DELETE" ? 0 : 1);
+              }, 0);
           }
         }
       }
