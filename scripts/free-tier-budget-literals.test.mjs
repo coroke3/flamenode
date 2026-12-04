@@ -197,3 +197,36 @@ test("rejects malformed source, names and bounds", () => {
   assert.throws(() => readPositiveIntegerConstant("const max_targets = 1;", "max_targets"), /uppercase identifier/);
   assert.throws(() => readPositiveIntegerConstant("const MAX_TARGETS = 1;", "MAX_TARGETS", { max: 0 }), /maximum must be a positive safe integer/);
 });
+
+test("reads only real top-level declarations, not comments, templates or nested scope", () => {
+  for (const fake of [
+    "/*\nconst MAX_TARGETS = 1;\n*/",
+    "const example = `\nconst MAX_TARGETS = 1;\n`;",
+    "function local() {\nconst MAX_TARGETS = 1;\n}",
+    "namespace Local {\nconst MAX_TARGETS = 1;\n}",
+    "if (true) {\nconst MAX_TARGETS = 1;\n}",
+  ]) {
+    assert.throws(() => readPositiveIntegerConstant(fake, "MAX_TARGETS"), /found 0/, fake);
+    assert.equal(
+      readPositiveIntegerConstant(fake + "\nexport const MAX_TARGETS = 256;\n", "MAX_TARGETS", { max: 256 }),
+      256,
+      fake,
+    );
+  }
+});
+
+test("rejects non-const, ambient, multi-binding and malformed TypeScript declarations", () => {
+  for (const source of [
+    "let MAX_TARGETS = 1;",
+    "declare const MAX_TARGETS = 1;",
+    "const MAX_TARGETS = 1, OTHER = 2;",
+    "const MAX_TARGETS: number = 1;",
+    "const MAX_TARGETS = 1",
+  ]) {
+    assert.throws(() => readPositiveIntegerConstant(source, "MAX_TARGETS"), /plain decimal integer literal/, source);
+  }
+  assert.throws(
+    () => readPositiveIntegerConstant("const MAX_TARGETS = 1;\nfunction broken(", "MAX_TARGETS"),
+    /malformed TypeScript source/,
+  );
+});
