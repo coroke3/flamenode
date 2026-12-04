@@ -47,7 +47,7 @@ const concurrencyRows = (items = [
 test("query uses account-wide Queue operations, backlog and concurrency with bounded row counts", () => {
   assert.match(QUEUE_ANALYTICS_QUERY, /\$accountTag: string!, \$startDate: Date!, \$endDate: Date!, \$startTime: Time!, \$endTime: Time!/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueMessageOperationsAdaptiveGroups/);
-  assert.match(QUEUE_ANALYTICS_QUERY, /queueBacklogAdaptiveGroups/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queuesBacklogAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueConsumerMetricsAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /datetime_geq: \$startTime, datetime_leq: \$endTime/);
   assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$startDate, date_leq: \$endDate/);
@@ -179,6 +179,58 @@ test("missing or inactive backlog and concurrency datasets remain NOT_VERIFIED, 
   assert.equal(report.analytics.consumerConcurrency.maxObservedSampleAverageConcurrency, undefined);
 });
 
+test("null, boolean and object metric values fail closed instead of coercing to zero or one", () => {
+  for (const value of [null, true, false, {}, ""]) {
+    const operationCount = buildQueueUsageReport({
+      date: DATE,
+      rows: rows([["queue-a", "WriteMessage", value, 64_000]]),
+    });
+    assert.equal(operationCount.reason, "malformed_operation_count");
+
+    const operationBytes = buildQueueUsageReport({
+      date: DATE,
+      rows: rows([["queue-a", "WriteMessage", 1, value]]),
+    });
+    assert.equal(operationBytes.reason, "malformed_operation_bytes");
+
+    const backlog = buildQueueUsageReport({
+      date: DATE,
+      rows: rows(),
+      backlogRows: backlogRows([["queue-a", DATE + "T00:00:00.000Z", value, 64_000]]),
+    });
+    assert.equal(backlog.analytics.backlog.reason, "malformed_backlog_messages");
+
+    const concurrency = buildQueueUsageReport({
+      date: DATE,
+      rows: rows(),
+      consumerConcurrencyRows: concurrencyRows([["queue-a", DATE + "T00:00:00.000Z", value]]),
+    });
+    assert.equal(concurrency.analytics.consumerConcurrency.reason, "malformed_consumer_concurrency");
+  }
+});
+
+test("queue identifiers with surrounding whitespace fail closed across analytics datasets", () => {
+  const operations = buildQueueUsageReport({
+    date: DATE,
+    rows: rows([[" queue-a ", "WriteMessage", 1, 64_000]]),
+  });
+  assert.equal(operations.reason, "malformed_queue_dimension");
+
+  const backlog = buildQueueUsageReport({
+    date: DATE,
+    rows: rows(),
+    backlogRows: backlogRows([[" queue-a ", DATE + "T00:00:00.000Z", 1, 64_000]]),
+  });
+  assert.equal(backlog.analytics.backlog.reason, "malformed_backlog_queue_dimension");
+
+  const concurrency = buildQueueUsageReport({
+    date: DATE,
+    rows: rows(),
+    consumerConcurrencyRows: concurrencyRows([[" queue-a ", DATE + "T00:00:00.000Z", 1]]),
+  });
+  assert.equal(concurrency.analytics.consumerConcurrency.reason, "malformed_consumer_queue_dimension");
+});
+
 test("backlog and concurrency malformed or duplicate observations fail closed", () => {
   const malformedBacklog = buildQueueUsageReport({
     date: DATE,
@@ -262,7 +314,7 @@ test("GraphQL request is read-only, redirect-safe and does not leak the token", 
         async json() {
           return { data: { viewer: { accounts: [{
             queueMessageOperationsAdaptiveGroups: rows(),
-            queueBacklogAdaptiveGroups: backlogRows(),
+            queuesBacklogAdaptiveGroups: backlogRows(),
             queueConsumerMetricsAdaptiveGroups: concurrencyRows(),
           }] } }, errors: null };
         },

@@ -22,7 +22,7 @@ export const QUEUE_ANALYTICS_QUERY = [
   "        sum { billableOperations bytes }",
   "        dimensions { queueID actionType }",
   "      }",
-  "      queueBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
+  "      queuesBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
   "        avg { messages bytes }",
   "        dimensions { queueID datetime }",
   "      }",
@@ -43,12 +43,14 @@ const ACTION_TYPES = Object.freeze({
 });
 
 function finiteNonNegative(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
   if (typeof value === "string" && !/^\d+$/.test(value)) return null;
   const number = Number(value);
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
 function finiteNonNegativeMetric(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
   if (typeof value === "string" && !/^\d+(?:\.\d+)?$/.test(value)) return null;
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 && number <= Number.MAX_SAFE_INTEGER ? number : null;
@@ -113,7 +115,7 @@ function metricDatasetFailure(rows, source) {
 }
 
 function summarizeBacklogDataset(rows, date) {
-  const source = "queueBacklogAdaptiveGroups";
+  const source = "queuesBacklogAdaptiveGroups";
   const failure = metricDatasetFailure(rows, source);
   if (failure) return failure;
 
@@ -124,7 +126,7 @@ function summarizeBacklogDataset(rows, date) {
     const datetime = row?.dimensions?.datetime;
     const messages = finiteNonNegativeMetric(row?.avg?.messages);
     const bytes = finiteNonNegativeMetric(row?.avg?.bytes);
-    if (typeof queueID !== "string" || queueID.trim() === "") {
+    if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_backlog_queue_dimension");
     }
     if (!isUtcTimestampWithinDate(datetime, date)) {
@@ -181,7 +183,7 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
     const queueID = row?.dimensions?.queueID;
     const datetime = row?.dimensions?.datetime;
     const concurrency = finiteNonNegativeMetric(row?.avg?.concurrency);
-    if (typeof queueID !== "string" || queueID.trim() === "") {
+    if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_consumer_queue_dimension");
     }
     if (!isUtcTimestampWithinDate(datetime, date)) {
@@ -242,7 +244,7 @@ export function buildQueueUsageReport({ date, rows, backlogRows, consumerConcurr
     const queueID = row?.dimensions?.queueID;
     const actionType = row?.dimensions?.actionType;
     const action = ACTION_TYPES[actionType];
-    if (typeof queueID !== "string" || queueID.trim() === "") {
+    if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return baseReport(date, "malformed_queue_dimension");
     }
     if (!action) return baseReport(date, "unknown_action_type", { actionType });
@@ -392,7 +394,7 @@ export async function fetchQueueAnalytics({
     return buildQueueUsageReport({
       date,
       rows: account?.queueMessageOperationsAdaptiveGroups,
-      backlogRows: account?.queueBacklogAdaptiveGroups,
+      backlogRows: account?.queuesBacklogAdaptiveGroups,
       consumerConcurrencyRows: account?.queueConsumerMetricsAdaptiveGroups,
     });
   } catch {
