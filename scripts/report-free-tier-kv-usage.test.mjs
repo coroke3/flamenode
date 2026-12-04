@@ -472,6 +472,13 @@ test("KV analytics requires direct complete HTTP 200 before accepting JSON obser
     [{status:undefined}, "analytics_http_error"],
     [{status:500,ok:false}, "analytics_http_error"],
     [{redirected:true}, "analytics_redirected_response"],
+    [{redirected:undefined}, "analytics_incomplete_http_receipt"],
+    [{redirected:"false"}, "analytics_incomplete_http_receipt"],
+    [{headers:undefined}, "analytics_incomplete_http_receipt"],
+    [{headers:{}}, "analytics_incomplete_http_receipt"],
+    [{headers:{has:()=>undefined}}, "analytics_incomplete_http_receipt"],
+    [{headers:{has:()=>0}}, "analytics_incomplete_http_receipt"],
+    [{headers:{has(){throw Error("private-test-token");}}}, "analytics_incomplete_http_receipt"],
     [{headers:{has:name=>name==="content-range"}}, "analytics_partial_response"],
     [{status:302,ok:false}, "analytics_http_error"],
   ];
@@ -505,7 +512,7 @@ test("KV analytics requires direct complete HTTP 200 before accepting JSON obser
   assert.equal(direct.status,"NOT_VERIFIED");
   assert.equal(direct.reason,"dashboard_billing_reconciliation_required");
   assert.ok(direct.analytics);
-  assert.deepEqual([requests,parsed,cancelled],[40,0,40]);
+  assert.deepEqual([requests,parsed,cancelled],[cases.length*4,0,cases.length*4]);
 });
 
 test("KV analytics bounds decoded response bytes and fragments before JSON parsing", async () => {
@@ -523,7 +530,7 @@ test("KV analytics bounds decoded response bytes and fragments before JSON parsi
     let index=0;
     const report=await fetchKvAnalytics({...options,fetchImpl:async()=>{
       requests++;
-      return {ok:true,status:200,headers:{has:()=>false},json(){jsonCalls++;return payload;},body:{
+      return {ok:true,status:200,redirected:false,headers:{has:()=>false},json(){jsonCalls++;return payload;},body:{
         getReader(){return {
           async read(){reads++;if(index===failAt)throw Error("private-test-token");
             return index<parts.length?{done:false,value:parts[index++]}:{done:true};},
@@ -714,7 +721,7 @@ test("KV analytics bounds noncooperative request and body with one deadline", as
       fetchImpl:async (_url,init)=>{signal=init.signal;return headersPending;},
     });
     t.mock.timers.tick(10);
-    headers({ok:true,status:200,headers:{has:()=>false},body:{getReader(){return {
+    headers({ok:true,status:200,redirected:false,headers:{has:()=>false},body:{getReader(){return {
       read(){entered();return new Promise(()=>{});},
       cancel(){cancels++;return Promise.resolve();},releaseLock(){releases++;},
     };}}});

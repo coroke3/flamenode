@@ -126,9 +126,16 @@ export async function readBoundedAnalyticsJson(response, signal) {
       let bytes = 0;
       // Bound fragment count too: a stream of empty chunks is not progress.
       for (let count = 0; count <= MAX_ANALYTICS_RESPONSE_CHUNKS; count++) {
-        const { done, value } = await bodyReader.read();
+        const receipt = await bodyReader.read();
         // A late read must not restart the loop or yield accepted evidence.
         if (signal?.aborted) return RESPONSE_TIMEOUT;
+        if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+          return { error: "analytics_response_not_json" };
+        }
+        const { done, value } = receipt;
+        if (typeof done !== "boolean" || (done && value !== undefined)) {
+          return { error: "analytics_response_not_json" };
+        }
         if (done) {
           complete = true;
           parts.push(decoder.decode());
@@ -189,14 +196,29 @@ export async function fetchAnalyticsJson(url, init, fetchImpl, timeoutMs) {
       void request.then(disposeAnalyticsResponse, () => {});
       return { error: "analytics_request_failed" };
     }
-    const error = response?.redirected === true ? "analytics_redirected_response"
-      : response?.ok !== true || response.status !== 200 ? "analytics_http_error"
-      : response.headers?.has?.("content-range") ? "analytics_partial_response" : null;
+    // A parseable prefix is not a complete receipt. Require explicit direct
+    // HTTP metadata; unknown/throwing adapters must not become observations.
+    let error;
+    let httpStatus = null;
+    try {
+      const status = response?.status;
+      httpStatus = Number.isInteger(status) ? status : null;
+      const redirected = response?.redirected;
+      if (redirected === true) error = "analytics_redirected_response";
+      else if (response?.ok !== true || status !== 200) error = "analytics_http_error";
+      else if (redirected !== false || typeof response.headers?.has !== "function") {
+        error = "analytics_incomplete_http_receipt";
+      } else {
+        const partial = response.headers.has("content-range");
+        if (partial === true) error = "analytics_partial_response";
+        else if (partial !== false) error = "analytics_incomplete_http_receipt";
+      }
+    } catch {
+      error = "analytics_incomplete_http_receipt";
+    }
     if (error) {
       disposeAnalyticsResponse(response);
-      return { error, details: error === "analytics_http_error" ? {
-        httpStatus: Number.isInteger(response?.status) ? response.status : null,
-      } : {} };
+      return { error, details: error === "analytics_http_error" ? { httpStatus } : {} };
     }
     return await readBoundedAnalyticsJson(response, controller.signal);
   } catch {

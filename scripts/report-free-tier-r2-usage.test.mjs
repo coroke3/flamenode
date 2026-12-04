@@ -422,6 +422,13 @@ test("R2 analytics requires direct complete HTTP 200 before accepting JSON obser
     [{status:undefined}, "analytics_http_error"],
     [{status:500,ok:false}, "analytics_http_error"],
     [{redirected:true}, "analytics_redirected_response"],
+    [{redirected:undefined}, "analytics_incomplete_http_receipt"],
+    [{redirected:"false"}, "analytics_incomplete_http_receipt"],
+    [{headers:undefined}, "analytics_incomplete_http_receipt"],
+    [{headers:{}}, "analytics_incomplete_http_receipt"],
+    [{headers:{has:()=>undefined}}, "analytics_incomplete_http_receipt"],
+    [{headers:{has:()=>0}}, "analytics_incomplete_http_receipt"],
+    [{headers:{has(){throw Error("private-test-token");}}}, "analytics_incomplete_http_receipt"],
     [{headers:{has:name=>name==="content-range"}}, "analytics_partial_response"],
     [{status:302,ok:false}, "analytics_http_error"],
   ];
@@ -455,7 +462,7 @@ test("R2 analytics requires direct complete HTTP 200 before accepting JSON obser
   assert.equal(direct.status,"NOT_VERIFIED");
   assert.equal(direct.reason,"owner_dashboard_billing_reconciliation_required");
   assert.ok(direct.analytics);
-  assert.deepEqual([requests,parsed,cancelled],[40,0,40]);
+  assert.deepEqual([requests,parsed,cancelled],[cases.length*4,0,cases.length*4]);
 });
 
 test("R2 analytics bounds decoded response bytes and fragments before JSON parsing", async () => {
@@ -473,7 +480,7 @@ test("R2 analytics bounds decoded response bytes and fragments before JSON parsi
     let index=0;
     const report=await fetchR2Analytics({...options,fetchImpl:async()=>{
       requests++;
-      return {ok:true,status:200,headers:{has:()=>false},json(){jsonCalls++;return payload;},body:{
+      return {ok:true,status:200,redirected:false,headers:{has:()=>false},json(){jsonCalls++;return payload;},body:{
         getReader(){return {
           async read(){reads++;if(index===failAt)throw Error("private-test-token");
             return index<parts.length?{done:false,value:parts[index++]}:{done:true};},
@@ -692,7 +699,7 @@ test("R2 analytics bounds noncooperative request and body with one deadline", as
       fetchImpl:async (_url,init)=>{signal=init.signal;return headersPending;},
     });
     t.mock.timers.tick(10);
-    headers({ok:true,status:200,headers:{has:()=>false},body:{getReader(){return {
+    headers({ok:true,status:200,redirected:false,headers:{has:()=>false},body:{getReader(){return {
       read(){entered();return new Promise(()=>{});},
       cancel(){cancels++;return Promise.resolve();},releaseLock(){releases++;},
     };}}});
@@ -1045,4 +1052,29 @@ test("incoherent month windows fail closed before analytics parsing or network a
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.reason, "invalid_month_window");
   assert.equal(networkCalls, 0);
+});
+
+
+test("analytics response rejects malformed default-reader receipts after a valid JSON prefix", async () => {
+  const prefix = new TextEncoder().encode('{"requests":1}');
+  const malformed = [null, undefined, [], {}, {done:1}, {done:"true"}, {done:"false"},
+    {done:true,value:null}, {done:true,value:Uint8Array.of(123)},
+    {done:false,value:undefined}, Object.assign([], {done:true})];
+  for (const eof of [...malformed, {done:true}, {done:true,value:undefined}]) {
+    for (const cleanup of ["resolve", "reject", "throw", "pending"]) {
+      let reads=0, cancels=0, releases=0;
+      const response={body:{getReader(){return {
+        async read(){return ++reads===1?{done:false,value:prefix}:eof;},
+        cancel(){cancels++;if(cleanup==="throw")throw Error("synthetic");
+          if(cleanup==="reject")return Promise.reject(Error("synthetic"));
+          if(cleanup==="pending")return new Promise(()=>{});
+          return Promise.resolve();},
+        releaseLock(){releases++;},
+      };}}};
+      const result=await readBoundedAnalyticsJson(response);
+      const valid=!malformed.includes(eof);
+      assert.deepEqual(result,valid?{payload:{requests:1}}:{error:"analytics_response_not_json"});
+      assert.deepEqual([reads,cancels,releases],[2,valid?0:1,1]);
+    }
+  }
 });
