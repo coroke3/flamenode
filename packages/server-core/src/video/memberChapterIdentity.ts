@@ -63,18 +63,29 @@ export function remapMemberChaptersByIdentity(
 ): MemberChapterIdentityRemap {
   const baselineByX = new Map<string, number[]>();
   const baselineByName = new Map<string, number[]>();
-  const submittedByX = new Map<string, number[]>();
+  const submittedXIds: string[] = [];
+  const seenSubmittedX = new Set<string>();
+  let duplicateSubmittedX = false;
   for (const [index, member] of baseline.members.entries()) {
     addIndex(baselineByX, normalizedMemberXId(member.x_user_id), index);
     addIndex(baselineByName, normalizedMemberName(member.name), index);
   }
-  for (const [index, member] of submitted.members.entries()) {
-    addIndex(submittedByX, normalizedMemberXId(member.x_user_id), index);
+  for (const member of submitted.members) {
+    const xId = normalizedMemberXId(member.x_user_id);
+    submittedXIds.push(xId);
+    if (xId) {
+      if (seenSubmittedX.has(xId)) duplicateSubmittedX = true;
+      else seenSubmittedX.add(xId);
+    }
   }
-  if ([...baselineByX.values()].some((values) => values.length > 1)) {
-    return { ok: false, reason: "duplicate_baseline_x_user_id" };
+  // Keep CURRENT's error precedence: baseline duplicate before submitted
+  // duplicate, and finish identity indexing before the remap.
+  for (const values of baselineByX.values()) {
+    if (values.length > 1) {
+      return { ok: false, reason: "duplicate_baseline_x_user_id" };
+    }
   }
-  if ([...submittedByX.values()].some((values) => values.length > 1)) {
+  if (duplicateSubmittedX) {
     return { ok: false, reason: "duplicate_submitted_x_user_id" };
   }
 
@@ -82,7 +93,7 @@ export function remapMemberChaptersByIdentity(
   const consumedBaseline = new Set<number>();
   let unmatchedSubmittedWithChapters = false;
   for (const [submittedIndex, member] of submitted.members.entries()) {
-    const xId = normalizedMemberXId(member.x_user_id);
+    const xId = submittedXIds[submittedIndex]!;
     const name = normalizedMemberName(member.name);
     const xMatch = xId ? uniqueIndexValue(baselineByX, xId) : null;
     const nameValues = baselineByName.get(name) ?? [];
