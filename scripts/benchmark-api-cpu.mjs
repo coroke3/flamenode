@@ -1057,6 +1057,13 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     || !Number.isFinite(meta.resolutionMs) || meta.resolutionMs < meta.samplingUs / 1000) {
     fail("missing or ineligible full-campaign metadata");
   }
+  // Full Wrangler reports originate from integer-microsecond CDP receipts.
+  // Keep the generic/proxy judge unchanged; reject impossible acquisition values only here.
+  const onAcquisitionGrid = value => {
+    const us = calibrationMicroseconds(value);
+    return us !== null && us / 1000 === value;
+  };
+  if (!onAcquisitionGrid(meta.resolutionMs)) fail("resolution is not on the acquisition microsecond grid");
   verifyBenchmarkCalibrationReceipt(meta.clockCalibration);
   const plan = buildBenchmarkCampaignScenarios({ adminToken: "report-verification-only" }, inputs);
   if (!same(expectedScenarioIds, plan.map(row => row.id))
@@ -1107,6 +1114,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
         // Even a self-consistent report cannot contain an observation that
         // the acquisition path would have rejected before returning bytes.
         if (tuple[3] > MAX_BENCHMARK_RESPONSE_BYTES) fail("observation exceeds benchmark response byte limit");
+        if (!onAcquisitionGrid(tuple[0])) fail("observation CPU is not on the acquisition microsecond grid");
         checkStatus(scenario, kind, i, tuple[1]);
         if (scenario.id === "BASELINE" && (tuple[3] !== 2 || tuple[4] !== 0 || vector.length !== 0)) fail("baseline response receipt differs from source expectation");
         // S4's live checker requires an exact session state body and one
@@ -1144,6 +1152,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
       const receipt = warmup.receipts[i];
       const kind = warmKinds[Math.floor(i / meta.warmupDiscarded)];
       if (receipt?.kind !== kind || !validMeasuredHttpReceipt(receipt)) fail("invalid warmup observation receipt");
+      if (!onAcquisitionGrid(receipt.cpuMs)) fail("warmup CPU is not on the acquisition microsecond grid");
       checkStatus(scenario, kind, i % meta.warmupDiscarded, receipt.status, true);
     }
     return { id: scenario.id, title: scenario.title, runtimeClass: scenario.runtimeClass,

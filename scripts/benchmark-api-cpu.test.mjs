@@ -7630,6 +7630,60 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     }
   }
 
+  // Full Wrangler CPU receipts use integer microseconds. Rebuild consistent
+  // aggregate evidence so this guard cannot pass merely on a stale summary.
+  for (const [id, kind] of [["RH-017", "normal"], ["RH-017", "cold"],
+    ["RH-013", "realtime-warm"]]) {
+    const row = results.find(r => r.id === id);
+    const i = row.samples.findIndex(sample => sample.kind === kind);
+    const original = row.samples[i];
+    try {
+      for (const cpuMs of [0.501, 0.5005]) {
+        row.samples[i] = { ...original, cpuMs };
+        applyBudgetVerdicts(results, opts);
+        const complete = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+        assert.equal(complete.results.find(r => r.id === id).samplesByKind[kind][0][0], cpuMs);
+        if (cpuMs === 0.501) assert.deepEqual(verifyBenchmarkAcceptanceReport(complete, approved),
+          { localBudgetConsistency: true, commit: sha, scenarioCount: plan.length });
+        else assert.throws(() => verifyBenchmarkAcceptanceReport(complete, approved),
+          /observation CPU is not on the acquisition microsecond grid/);
+      }
+    } finally {
+      row.samples[i] = original;
+      applyBudgetVerdicts(results, opts);
+    }
+  }
+  const warmRow = results.find(r => r.id === "RH-013");
+  const warmIndex = warmRow.standardWarmupReceipts.findIndex(r => r.kind === "scheduled-warm");
+  const originalWarmup = warmRow.standardWarmupReceipts[warmIndex];
+  try {
+    for (const cpuMs of [0.501, 0.5005]) {
+      warmRow.standardWarmupReceipts[warmIndex] = { ...originalWarmup, cpuMs };
+      applyBudgetVerdicts(results, opts);
+      const complete = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
+      if (cpuMs === 0.501) assert.deepEqual(verifyBenchmarkAcceptanceReport(complete, approved),
+        { localBudgetConsistency: true, commit: sha, scenarioCount: plan.length });
+      else assert.throws(() => verifyBenchmarkAcceptanceReport(complete, approved),
+        /warmup CPU is not on the acquisition microsecond grid/);
+    }
+  } finally {
+    warmRow.standardWarmupReceipts[warmIndex] = originalWarmup;
+    applyBudgetVerdicts(results, opts);
+  }
+  for (const resolutionMs of [0.101, 0.1005]) {
+    try {
+      const revisedEvidence = applyBudgetVerdicts(results, { ...opts, resolutionMs });
+      const complete = JSON.parse(JSON.stringify(createBenchmarkJsonReport(
+        { ...meta, ...revisedEvidence, resolutionMs }, results)));
+      if (resolutionMs === 0.101) assert.deepEqual(verifyBenchmarkAcceptanceReport(complete, approved),
+        { localBudgetConsistency: true, commit: sha, scenarioCount: plan.length });
+      else assert.throws(() => verifyBenchmarkAcceptanceReport(complete, approved),
+        /resolution is not on the acquisition microsecond grid/);
+    } finally {
+      applyBudgetVerdicts(results, opts);
+    }
+  }
+
   // Missing or malformed acquisition evidence must not be reconstructed
   // into acceptance just because the route observations still agree.
   const calibrationFaults = [
