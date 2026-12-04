@@ -68,9 +68,9 @@ function jsonKeys(raw:string|null):string[] {
     return Array.isArray(value)?value.filter((x):x is string=>typeof x==="string"):[];
   }catch{return [];}
 }
-function Meta({label,value,href}:{label:string;value:string;href?:string}):React.ReactElement {
+function Meta({label,value,href,auditNavigation=false}:{label:string;value:string;href?:string;auditNavigation?:boolean}):React.ReactElement {
   return <div className="fn-panel-actions"><span className="fn-text-muted-sm">{label}</span>
-    {href?<a href={href}>{value}</a>:<span>{value}</span>}</div>;
+    {href?(auditNavigation?<AuditNavigationLink href={href}>{value}</AuditNavigationLink>:<a href={href}>{value}</a>):<span>{value}</span>}</div>;
 }
 type AuditPayloads = {before:string|null;after:string|null;inverse:string|null};
 type AuditPayloadState = {status:"loading"}|{status:"error"}|{status:"ok";value:AuditPayloads};
@@ -159,7 +159,7 @@ function AuditDetailBody({id,detail,api,allowRestore,restoreActivity,onRetry}:{
       <Meta label="ID" value={row.id}/><Meta label="テーブル" value={row.table_name}/>
       <Meta label="操作種別" value={row.operation}/>
       <Meta label="対象レコード ID" value={row.target_id}
-        href={historyHref}/>
+        href={historyHref} auditNavigation/>
       <Meta label="実行者 user_id" value={row.actor_user_id}
         href={targetPath("/admin/users/",row.actor_user_id)}/>
       {row.context&&<Meta label="コンテキスト" value={row.context}/>}

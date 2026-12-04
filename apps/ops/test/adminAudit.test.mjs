@@ -3062,11 +3062,19 @@ test("MIG-0733 U01: mounted filter, view switch and retry stay inside the audit 
     assert.equal(pending.length,5);
     assert.equal(pending[4].url,apiPath);
     assert.equal(pending[3].init.signal.aborted,true);
-    await settle(4,200,marker("NEW/ACTOR &?#"));
+    const slotRow=row({table_name:"slots",target_id:"slot/1 &?#",actor_user_id:"NEW/ACTOR &?#"});
+    await settle(4,200,{...sample,limit:25,rows:[slotRow],operators:[]});
+    await click("管理");
+    assert.equal(target.querySelector("#route").textContent,"/admin/audit?table=slots&record=slot%2F1%20%26%3F%23");
+    assert.equal(pending.length,6);
+    assert.equal(pending[5].url,"/api/admin-read/audit?table=slots&record=slot%2F1+%26%3F%23&limit=50");
+    assert.equal(pending[4].init.signal.aborted,true);
+    assert.doesNotMatch(target.textContent,/NEW\/ACTOR/);
+    await settle(5,200,{...sample,rows:[slotRow],operators:[]});
     await click("復元履歴");
     assert.match(target.textContent,/RESTORE_ROUTE/);
     assert.equal(target.querySelector("#route").textContent,"/admin/audit/restore");
-    assert.equal(pending[4].init.signal.aborted,true);
+    assert.equal(pending[5].init.signal.aborted,true);
     assert.equal(dom.window.location.href,"https://flamenode.test/admin/audit");
     assert.ok(pending.every(call=>call.init.method==="GET"&&call.init.cache==="no-store"&&call.init.credentials==="same-origin"));
   } finally {
@@ -3180,6 +3188,53 @@ test("MIG-0733 U02/U03: mounted audit navigation and explicit recovery use fresh
   }
 });
 
+
+
+test("MIG-0733 U02: target-ID history link navigates through the mounted Ops router", async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.test/admin/audit/aud-1"});
+  const globals=Object.fromEntries(["window","document","navigator","HTMLElement","Node","Event"].map(k=>[k,k==="window"?dom.window:dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT=true;
+  const previous=new Map(Object.keys(globals).map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  const pending=[];
+  const fetchFn=(url,init)=>new Promise(resolve=>pending.push({url,init,resolve}));
+  let root;
+  try{
+    for(const [k,v] of Object.entries(globals))Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:v});
+    const target=document.getElementById("root");
+    root=createRoot(target);
+    function Probe(){const loc=useLocation();return React.createElement("output",{id:"route"},loc.pathname+loc.search);}
+    await React.act(async()=>root.render(React.createElement(MemoryRouter,{initialEntries:["/admin/audit/aud-1"]},
+      React.createElement(Probe),React.createElement(Routes,null,
+        React.createElement(Route,{path:"/admin/audit",element:React.createElement(AuditList,{fetchFn})}),
+        React.createElement(Route,{path:"/admin/audit/:id",element:React.createElement(AdminAuditDetailRoute,{fetchFn})})))));
+    assert.equal(pending[0].url,"/api/admin-read/audit/aud-1");
+    const targetId="v/1 &?#";
+    const detail={...detailFixture,row:{...detailFixture.row,target_id:targetId,reason:"DETAIL_MARKER",payload_size_bytes:0},
+      payload:{before:null,after:null,inverse:null},prev:null,next:null};
+    await React.act(async()=>pending[0].resolve(new Response(JSON.stringify(detail),{status:200})));
+    assert.match(target.textContent,/DETAIL_MARKER/);
+    const link=[...target.querySelectorAll('section[aria-label="基本情報"] a')].find(a=>a.textContent===targetId);
+    assert.ok(link);
+    const href="/admin/audit?table="+encodeURIComponent(detail.row.table_name)+"&record="+encodeURIComponent(targetId);
+    assert.equal(link.getAttribute("href"),href);
+    await React.act(async()=>link.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true,button:0})));
+    assert.equal(target.querySelector("#route").textContent,href);
+    assert.equal(pending.length,2);
+    const expected=new URLSearchParams({table:detail.row.table_name,record:targetId,limit:"50"});
+    assert.equal(pending[1].url,"/api/admin-read/audit?"+expected.toString());
+    assert.equal(pending[0].init.signal.aborted,true);
+    assert.doesNotMatch(target.textContent,/DETAIL_MARKER/);
+    await React.act(async()=>pending[1].resolve(new Response(JSON.stringify({...sample,rows:[],operators:[]}),{status:200})));
+    assert.match(target.textContent,/該当する監査ログはありません/);
+    assert.equal(target.querySelector('input[name="record"]').value,targetId);
+    assert.equal(dom.window.location.href,"https://flamenode.test/admin/audit/aud-1");
+    assert.ok(pending.every(({init})=>init.method==="GET"&&init.cache==="no-store"&&init.credentials==="same-origin"));
+  }finally{
+    if(root)await React.act(async()=>root.unmount());
+    for(const [k,v] of previous){if(v)Object.defineProperty(globalThis,k,v);else delete globalThis[k];}
+    dom.window.close();
+  }
+});
 
 test("MIG-0733 U02: audit dry run and restore cannot normalize to another stored audit ID",async()=>{
   const invalid=[""," "," aud-1","aud-1 ","\u00a0aud-1","aud-1\ufeff","\u3000aud-1","\ud800","a\udc00","a\ud800b",null,undefined,1];

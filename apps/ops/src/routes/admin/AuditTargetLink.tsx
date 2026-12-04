@@ -30,8 +30,11 @@ export function AuditTargetLink({tableName,recordId,maxChars=24}:{
   const text=recordId.length>maxChars?recordId.slice(0,maxChars)+"…":recordId;
   return <span style={{display:"inline-flex",gap:4,flexWrap:"wrap",alignItems:"center",minWidth:0}}>
     <code title={recordId}>{text}</code>
-    {links.adminHref&&<a href={links.adminHref} className="fn-btn fn-btn-ghost fn-btn-sm"
-      aria-label="管理画面で開く">管理</a>}
+    {links.adminHref&&(tableName==="slots"
+      ? <AuditNavigationLink href={links.adminHref} className="fn-btn fn-btn-ghost fn-btn-sm"
+          aria-label="管理画面で開く">管理</AuditNavigationLink>
+      : <a href={links.adminHref} className="fn-btn fn-btn-ghost fn-btn-sm"
+          aria-label="管理画面で開く">管理</a>)}
     {links.publicHref&&<a href={links.publicHref} className="fn-btn fn-btn-ghost fn-btn-sm"
       aria-label="公開ページを開く">公開</a>}
   </span>;
