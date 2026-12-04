@@ -177,7 +177,7 @@ test("MIG-0716 U01b: Entry option lists are aggregated only across matching rece
     const first = fixture();
     first.eventOptions = [...first.eventOptions, makeOption("first")];
     first.truncated = true;
-    first.nextOffset = method === "getSlottedEntry" ? first.eventOptions.length : 1;
+    first.nextOffset = 1; // Only accepting rows advance the cursor; the fixed slot event does not.
     const second = fixture();
     second.eventOptions = [makeOption("second")];
     second.truncated = false;
@@ -231,29 +231,26 @@ test("MIG-0716 U01b: a ready slotted read requires the requested slot and exactl
   }
   assert.deepEqual(await createPersonalApi(async () => respond(200, good)).getSlottedEntry("slot_1"), { status: "ok", data: good });
 
-  // An eligible fixed event may be outside the first 100-row page. It must
-  // be found on a continuation before the complete form is published.
+  // The producer must emit the fixed event on page zero. If its byte
+  // budget cannot include it, it fails closed rather than postponing it.
   const firstWithoutFixed = { ...good, eventOptions: [other], truncated: true, nextOffset: 1 };
-  const lastWithFixed = { ...good, eventOptions: [fixed], truncated: false, nextOffset: null };
-  let laterCalls = 0;
-  const laterResult = await createPersonalApi(async () => respond(200, laterCalls++ === 0 ? firstWithoutFixed : lastWithFixed)
-  ).getSlottedEntry("slot_1");
-  assert.deepEqual(laterResult, {
-    status: "ok",
-    data: { ...good, eventOptions: [other, fixed], truncated: false, nextOffset: null },
-  });
-  assert.equal(laterCalls, 2);
-
-  let missingCalls = 0;
-  const missingResult = await createPersonalApi(async () => respond(200, missingCalls++ === 0
-    ? firstWithoutFixed
-    : { ...good, eventOptions: [{ ...other, id: "last" }], truncated: false, nextOffset: null })
-  ).getSlottedEntry("slot_1");
-  assert.deepEqual(missingResult, { status: "unavailable" });
-  assert.equal(missingCalls, 2);
+  for (const last of [fixed, { ...other, id: "last" }]) {
+    let calls = 0;
+    const result = await createPersonalApi(async () => respond(200, calls++ === 0
+      ? firstWithoutFixed
+      : { ...good, eventOptions: [last], truncated: false, nextOffset: null })
+    ).getSlottedEntry("slot_1");
+    assert.deepEqual(result, { status: "unavailable" });
+    assert.equal(calls, 1, "the missing fixed event cannot be repaired by continuation");
+  }
 
   // Page-zero fixed event in CURRENT order, rather than at array index zero.
-  const first = { ...good, eventOptions: [other, fixed], truncated: true, nextOffset: 2 };
+  const first = { ...good, eventOptions: [other, fixed], truncated: true, nextOffset: 1 };
+  let wrongOffsetCalls = 0;
+  assert.deepEqual(await createPersonalApi(async () => {
+    wrongOffsetCalls++; return respond(200, { ...first, nextOffset: 2 });
+  }).getSlottedEntry("slot_1"), { status: "unavailable" });
+  assert.equal(wrongOffsetCalls, 1, "the fixed event must not advance the accepting cursor");
   const last = { ...good, eventOptions: [{ ...other, id: "last" }] };
   for (const repeatedFixed of [false, true]) {
     let calls = 0;
@@ -839,7 +836,7 @@ test("MIG-0716 U01b: unslotted option status labels match CURRENT and Hono on ev
 test("MIG-0716 U01b: slotted header and fixed event agree with the same producer summary", async () => {
   const good=slottedRead(), fixed=good.eventOptions[0];
   const other={...fixed,id:"extra",title:"その他"};
-  const terminal={...good,eventOptions:[other]};
+  const terminal={...good,eventOptions:[{...other,id:"last"}]};
   const malformed=[
     {event:{...good.event,title:"FOREIGN_TITLE"}},
     {eventOptions:[{...fixed,title:"FOREIGN_OPTION"}]},
@@ -870,7 +867,7 @@ test("MIG-0716 U01b: slotted header and fixed event agree with the same producer
     for(const paged of [false,true]){
       const base={...good,...patch};
       const first={...base,eventOptions:paged?[other,...base.eventOptions]:base.eventOptions,
-        truncated:paged,nextOffset:paged?base.eventOptions.length+1:null};
+        truncated:paged,nextOffset:paged?base.eventOptions.length:null};
       const second={...base,eventOptions:[{...other,id:"last"}],truncated:false,nextOffset:null};
       let calls=0;
       const result=await createPersonalApi(async(_target,init)=>{
@@ -889,7 +886,7 @@ test("MIG-0716 U01b: slotted header and fixed event agree with the same producer
   }
   // A continuation must not carry a different group summary even when it
   // would otherwise be coherent for a separate slot snapshot.
-  const first={...good,eventOptions:[fixed,other],truncated:true,nextOffset:2};
+  const first={...good,eventOptions:[fixed,other],truncated:true,nextOffset:1};
   for(const patch of [
     {slot:{...good.slot,has_reservation_group:true,group_size:2}},
     {slot:{...good.slot,start_time:10,end_time:10}},
