@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildFreeVideoRebuildTargets } from "@flamenode/server-core/video/freeVideoRebuildTargets";
-import { topVideoVisibilityTargets } from "@flamenode/server-core/staticRebuild/hooks";
 
 const videoId = "v-1";
 const userId = "u-1";
@@ -16,7 +15,14 @@ function expectedCoreTargets() {
     { targetType: "search_index", targetId: "global", reason },
     { targetType: "users_index", targetId: "global", reason },
     { targetType: "member_suggestions", targetId: "global", reason },
-    ...topVideoVisibilityTargets(reason),
+    // Frozen from CURRENT 9db01be: staticRebuild/hooks.ts expands these
+    // five entries in this order, with no explicit priority or requester.
+    // Do not derive this expectation from the implementation under test.
+    { targetType: "top_recommended", targetId: "global", reason },
+    { targetType: "top_latest", targetId: "global", reason },
+    { targetType: "top_nostalgic", targetId: "global", reason },
+    { targetType: "top_stats", targetId: "global", reason },
+    { targetType: "recommend_core", targetId: "global", reason },
     { targetType: "random_video_pool", targetId: "global", reason, priority: "normal", requestedByUserId: userId },
     { targetType: "user", targetId: activeXId, reason },
   ];
@@ -43,10 +49,18 @@ test("MIG-0651 U02: linked event appends the three high-priority event targets, 
   assert.equal(new Set(targets.map(({ targetType, targetId }) => targetType + ":" + targetId)).size, 16);
 });
 test("MIG-0651 U02: building targets twice does not share mutable request state", () => {
-  const a = buildFreeVideoRebuildTargets({ ...args, eventId: null });
-  const b = buildFreeVideoRebuildTargets({ ...args, eventId: null });
-  assert.notStrictEqual(a, b);
-  assert.notStrictEqual(a[0], b[0]);
-  a[0].priority = "low";
-  assert.equal(b[0].priority, "high");
+  for (const eventId of [null, "event-1"]) {
+    const a = buildFreeVideoRebuildTargets({ ...args, eventId });
+    const b = buildFreeVideoRebuildTargets({ ...args, eventId });
+    const before = structuredClone(b);
+    assert.notStrictEqual(a, b);
+    for (const [index, target] of a.entries()) {
+      assert.notStrictEqual(target, b[index]);
+      target.targetId = "changed";
+      target.reason = "changed";
+      target.priority = "low";
+      target.requestedByUserId = "changed";
+    }
+    assert.deepEqual(b, before);
+  }
 });
