@@ -932,7 +932,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("S2 bounds: slotted terminal page includes the eligible fixed event in 999 / 1000 / 1001 accepting rows", async () => {
+  test("S2 bounds: slotted terminal page counts 999 / 1000 / 1001 nonfixed accepting rows", async () => {
     const prefix = "sl_lm_";
     const fixed = "zzzzzz_lm_fixed";
     const slot = "sl-lm-boundary";
@@ -961,30 +961,35 @@ if (runUnderRootTsx(import.meta.url)) {
       add(fixed, 0);
       sqlite.prepare("INSERT INTO slots (id,event_id,status,reserved_by_user_id,x_user_id,start_time,sort_order) VALUES (?,?,?,?,?,?,?)")
         .run(slot, fixed, "reserved", "u_alice", "alice_x", NOW + 900_000, 0);
-      for (let i = 0; i < 998 - base; i += 1) add(`${prefix}${String(i).padStart(4, "0")}`, i);
+      for (let i = 0; i < 999 - base; i += 1) add(`${prefix}${String(i).padStart(4, "0")}`, i);
 
       const slottedPath = `/api/personal/entry/slotted?slot=${slot}`;
       const slottedFirst = await call(slottedPath, "tok-alice");
+      assert.equal(slottedFirst.status, 200);
+      assert.equal(slottedFirst.body.kind, "ready");
+      assert.equal(slottedFirst.body.eventOptions.filter(o => o.id === fixed).length, 1);
+      assert.equal(slottedFirst.body.nextOffset, 100);
+      assertBudget(slottedFirst);
       const at = async () => callContinuation(slottedPath, "tok-alice", 900, slottedFirst.body);
       const p999 = await at();
       assert.equal(p999.body.kind, "ready");
       assert.deepEqual([p999.body.eventOptions.length, p999.body.truncated, p999.body.nextOffset], [99, false, null]);
-      assert.ok(p999.body.eventOptions.some(o => o.id === fixed), "fixed event stays in its natural terminal-page position");
+      assert.equal(p999.body.eventOptions.some(o => o.id === fixed), false, "fixed event is excluded from continuations");
       assertBudget(p999);
 
-      // The fixed event remains in the accepting stream and contributes to its count.
+      // Terminal receipts count nonfixed accepting rows, excluding the pinned option.
       add(`${prefix}extra999`, 999);
       const p1000 = await at();
       assert.equal(p1000.body.kind, "ready");
       assert.deepEqual([p1000.body.eventOptions.length, p1000.body.truncated, p1000.body.nextOffset], [100, false, null]);
-      assert.ok(p1000.body.eventOptions.some(o => o.id === fixed));
+      assert.equal(p1000.body.eventOptions.some(o => o.id === fixed), false);
       assertBudget(p1000);
 
       add(`${prefix}extra1000`, 1000);
       const p1001 = await at();
       assert.equal(p1001.body.kind, "ready");
       assert.deepEqual([p1001.body.eventOptions.length, p1001.body.truncated, p1001.body.nextOffset], [100, true, null]);
-      assert.ok(p1001.body.eventOptions.some(o => o.id === fixed));
+      assert.equal(p1001.body.eventOptions.some(o => o.id === fixed), false);
       assertBudget(p1001);
     } finally {
       sqlite.prepare("DELETE FROM slots WHERE id = ?").run(slot);
@@ -1334,8 +1339,8 @@ if (runUnderRootTsx(import.meta.url)) {
       const first = await call(path, "tok-alice");
       assert.equal(first.status, 200);
       assert.equal(first.body.kind, "ready");
-      assert.equal(first.body.eventOptions.some((option) => option.id === fixed), false);
-      assert.deepEqual(first.body.eventOptions.map((option) => option.id), expected.slice(0, 100));
+      const expectedNonfixed = expected.filter(id => id !== fixed);
+      assert.deepEqual(first.body.eventOptions.map((option) => option.id), [fixed, ...expectedNonfixed.slice(0, 100)]);
       assert.equal(first.body.truncated, true);
       assert.equal(first.body.nextOffset, 100);
 
@@ -1346,7 +1351,9 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual([...fixtureIds].sort(), [...eventIds].sort(), "all 150 fixture events are returned exactly once");
       assert.equal(new Set(ids).size, ids.length, "unrelated seeded events are not repeated either");
       assert.equal(ids.filter((id) => id === fixed).length, 1);
-      assert.equal(second.body.eventOptions.some((option) => option.id === fixed), true);
+      assert.equal(second.body.eventOptions.some((option) => option.id === fixed), false);
+      assert.deepEqual(second.body.eventOptions.map(option => option.id), expectedNonfixed.slice(100));
+      assert.equal(second.body.truncated, false);
       assert.equal(second.body.nextOffset, null);
       assert.ok(Buffer.byteLength(first.text) <= 64 * 1024);
       assert.ok(Buffer.byteLength(second.text) <= 64 * 1024);
@@ -1359,7 +1366,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
-  test("S2 bounds: an accepting slot event keeps CURRENT order and is counted in the continuation cursor", async () => {
+  test("S2 bounds: an accepting slot event keeps CURRENT order and is excluded from the continuation cursor", async () => {
     const prefix = "a_u01border_";
     const eventIds = Array.from({ length: 131 }, (_, index) => `${prefix}${String(index).padStart(3, "0")}`);
     const fixed = eventIds[50];
@@ -1380,7 +1387,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const result = await allPages(path, "tok-alice", "eventOptions");
       assert.equal(result.pages[0].eventOptions.length, 100);
       assert.equal(result.pages[0].eventOptions[50].id, fixed);
-      assert.equal(result.pages[0].nextOffset, 100, "the eligible fixed event counts as an accepting row");
+      assert.equal(result.pages[0].nextOffset, 99, "only returned nonfixed accepting rows advance the cursor");
       assert.equal(result.pages[1].eventOptions[0].id, eventIds[100]);
       assert.equal(result.pages[1].eventOptions.some((option) => option.id === fixed), false);
       assert.deepEqual(result.ids, expected);
