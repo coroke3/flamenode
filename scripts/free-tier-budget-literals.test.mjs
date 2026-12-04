@@ -60,13 +60,13 @@ test("Workers Free request, CPU, subrequest, Cron and asset limits are independe
     routesPerZoneRemoteDev: 50,
     customDomainsPerZone: 100,
     routedZonesPerWorker: 1_000,
-    cacheApiMaxObjectBytes: 512 * 1024 * 1024,
+    cacheApiMaxObjectMb: 512,
     cacheApiCallsPerRequest: 50,
-    logBytesPerRequest: 256 * 1024,
+    logDataPerRequestKb: 256,
   });
   assert.deepEqual(OFFICIAL_ZONE_FREE_LIMITS, {
-    maxHttpRequestBodyBytes: 100 * 1024 * 1024,
-    cdnCacheMaxObjectBytes: 512 * 1024 * 1024,
+    maxHttpRequestBodyMb: 100,
+    cdnCacheMaxObjectMb: 512,
   });
   assert.deepEqual(OFFICIAL_QUEUE_FREE_LIMITS, {
     operationsPerDay: 10_000,
@@ -92,8 +92,12 @@ test("Workers Free request, CPU, subrequest, Cron and asset limits are independe
     delaySeconds: 86_400,
   });
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersHttpCpuUsage[\s\S]*?NOT_VERIFIED/);
+  assert.match(
+    CHECK_FREE_TIER_BUDGET_SOURCE,
+    /import\s*\{\s*QUEUE_FREE_TIER_LIMITS\s*,\s*QUEUE_PLATFORM_LIMITS\s*\}\s*from\s*["']\.\/report-free-tier-queue-usage\.mjs["']/,
+  );
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersCronCpuUsage[\s\S]*?NOT_VERIFIED/);
-  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueConsumerCpuUsage[\s\S]*?NOT_VERIFIED/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /consumerCpuUsage[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersRequestsPerDay[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersInvocationLimits[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /externalSubrequestsPerInvocation/);
@@ -103,7 +107,7 @@ test("Workers Free request, CPU, subrequest, Cron and asset limits are independe
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /versionRetentionDays/);
 });
 
-test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
+test("D1, KV, R2 and Queue reporter limits match independent Cloudflare pins", () => {
   assert.deepEqual(OFFICIAL_D1_FREE_LIMITS, {
     rowsReadPerDay: 5_000_000,
     rowsWrittenPerDay: 100_000,

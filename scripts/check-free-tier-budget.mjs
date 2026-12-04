@@ -22,7 +22,7 @@ import {
 import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
 import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
-import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
+import { QUEUE_FREE_TIER_LIMITS, QUEUE_PLATFORM_LIMITS } from "./report-free-tier-queue-usage.mjs";
 import {
   OFFICIAL_QUEUE_FREE_LIMITS,
   OFFICIAL_QUEUE_PLATFORM_LIMITS,

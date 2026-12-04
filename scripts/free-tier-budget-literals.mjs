@@ -71,14 +71,14 @@ export const OFFICIAL_WORKERS_PLATFORM_LIMITS = Object.freeze({
   routesPerZoneRemoteDev: 50,
   customDomainsPerZone: 100,
   routedZonesPerWorker: 1_000,
-  cacheApiMaxObjectBytes: 512 * 1024 * 1024,
+  cacheApiMaxObjectMb: 512,
   cacheApiCallsPerRequest: 50,
-  logBytesPerRequest: 256 * 1024,
+  logDataPerRequestKb: 256,
 });
 
 export const OFFICIAL_ZONE_FREE_LIMITS = Object.freeze({
-  maxHttpRequestBodyBytes: 100 * 1024 * 1024,
-  cdnCacheMaxObjectBytes: 512 * 1024 * 1024,
+  maxHttpRequestBodyMb: 100,
+  cdnCacheMaxObjectMb: 512,
 });
 
 export const OFFICIAL_QUEUE_FREE_LIMITS = Object.freeze({
