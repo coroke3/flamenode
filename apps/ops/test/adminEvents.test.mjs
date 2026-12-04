@@ -2613,3 +2613,58 @@ test("MIG-0721 U02/U03: edit and creation GETs require coherent HTTP status/ok m
   }
 });
 
+test("MIG-0721 U02/U03: retired form reads settle before noncooperative fetch or JSON completes", async () => {
+  const { getEventListeners } = await import("node:events");
+  function within(pending) {
+    let timer;
+    return Promise.race([pending, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error("retired event form did not settle")), 1000);
+    })]).finally(() => clearTimeout(timer));
+  }
+  for (const [read, body, expectedPath] of [
+    [(fetch, signal) => readManageEventEdit("event-1", fetch, signal), editFixture(), "/api/manage/events/event-1/edit"],
+    [(fetch, signal) => readAdminEventNew("t1", fetch, signal), eventNew, "/api/admin-read/events/new?template=t1"],
+  ]) {
+    for (const stage of ["fetch", "json200", "json403"]) for (const late of ["success", "reject"]) {
+      const controller = new AbortController();
+      let entered, resolveLate, rejectLate, calls = 0, reads = 0;
+      const started = new Promise(resolve => { entered = resolve; });
+      const blocked = new Promise((resolve, reject) => { resolveLate = resolve; rejectLate = reject; });
+      const pending = read(async (path, init) => {
+        calls++;
+        assert.equal(path, expectedPath);
+        assert.equal(init.signal, controller.signal);
+        assert.equal(init.method, "GET");
+        assert.equal(init.redirect, "error");
+        assert.equal(init.cache, "no-store");
+        if (stage === "fetch") { entered(); return blocked; }
+        const res = json(stage === "json403" ? 403 : 200, {});
+        res.json = () => { reads++; entered(); return blocked; };
+        return res;
+      }, controller.signal);
+      try {
+        await within(started);
+        controller.abort();
+        assert.deepEqual(await within(pending), { status: "unavailable" });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+        assert.equal(calls, 1);
+        if (late === "reject") rejectLate(Error("late retired form read"));
+        else if (stage === "fetch") {
+          const res = json(200, body);
+          res.json = async () => { reads++; return body; };
+          resolveLate(res);
+        } else resolveLate(stage === "json403" ? { redirect: "/dashboard" } : body);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(reads, stage === "fetch" ? 0 : 1);
+        assert.equal(calls, 1);
+        const fresh = new AbortController();
+        assert.equal((await within(read(async () => json(200, body), fresh.signal))).status, "ok");
+        assert.equal(getEventListeners(fresh.signal, "abort").length, 0);
+      } finally {
+        controller.abort();
+        resolveLate(null);
+      }
+    }
+  }
+});

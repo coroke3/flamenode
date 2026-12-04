@@ -13,6 +13,7 @@ import {
 } from "@flamenode/contracts";
 import { parseEventTemplateSnapshot, snapshotToFormInitial } from "@flamenode/domain/eventTemplates";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { readEventFormJson } from "./eventLifecycle.js";
 
 type Parser<T> = { safeParse(input: unknown): { success: true; data: T } | { success: false } };
 async function readAdmin<T>(
@@ -110,34 +111,13 @@ export async function readAdminEventNew(
   // canonical ID actually sent on the wire, not the unencoded caller value.
   const expectedTemplateId = selection.get("template") ?? "";
   const query = expectedTemplateId ? "?" + selection : "";
-  const directFetch: OpsFetch = async (path, init) => {
-    const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected || response.type === "opaque" ||
-        response.type === "opaqueredirect" || response.type === "error" ||
-        !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
-        response.ok !== (response.status >= 200 && response.status < 300) ||
-        (response.status >= 300 && response.status < 400)) {
-      throw new Error("Unexpected new-event read receipt");
-    }
-    // The producer emits a complete JSON representation. A 200 from a
-    // partial/range response or a non-JSON transport cannot admit a private
-    // editable snapshot. Leave direct denial statuses to the shared mapper.
-    if (response.status === 200) {
-      const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-      if (response.ok !== true || mime !== "application/json" ||
-          response.headers.get("content-range") !== null) {
-        throw new Error("Incomplete event form read receipt");
-      }
-    }
-    return response;
-  };
-  const response = await readAdmin<AdminEventNewResponse>(
-    "events/new" + query, AdminEventNewResponseSchema, directFetch, signal,
-  );
+  const response = await readEventFormJson(fetchFn, "/api/admin-read/events/new" + query, signal);
   // The outer template/form consumer may resume after its read was retired.
   if (signal?.aborted) return { status: "unavailable" };
   if (response.status !== "ok") return response;
-  const data = response.data;
+  const parsed = AdminEventNewResponseSchema.safeParse(response.data);
+  if (!parsed.success) return { status: "unavailable" };
+  const data = parsed.data;
   // Hono echoes the normalized requested ID even for a missing template or
   // a guard-denied template list. A different ID cannot seed this form/draft.
   if (data.templateId !== expectedTemplateId || !validNewEventReceipt(data)) return { status: "unavailable" };

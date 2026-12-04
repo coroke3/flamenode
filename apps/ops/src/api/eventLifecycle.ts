@@ -66,6 +66,55 @@ function validEditReceipt(data: ManageEventEditResponse): boolean {
     (!data.isAdmin || Object.values(data.editableSections).every(Boolean));
 }
 
+/** Only the two MIG-0721 protected form reads use this boundary.
+ * Retire the consumer even if its injected fetch or body ignores AbortSignal.
+ * The shared Ops mapper still owns live HTTP denial semantics.
+ */
+export async function readEventFormJson(
+  fetchFn: OpsFetch,
+  path: string,
+  signal?: AbortSignal,
+): Promise<OpsResult<unknown>> {
+  const unavailable = { status: "unavailable" } as const;
+  if (signal?.aborted) return unavailable;
+  let onAbort: (() => void) | undefined;
+  const cancelled = signal ? new Promise<typeof unavailable>(resolve => {
+    onAbort = () => resolve(unavailable);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) resolve(unavailable);
+  }) : null;
+  try {
+    if (signal?.aborted) return unavailable;
+    const noRedirectFetch: OpsFetch = async (path, init) => {
+      const response = await fetchFn(path, { ...init, redirect: "error" });
+      if (signal?.aborted) throw new Error("Retired event form read");
+      if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
+          response.type === "error" || !Number.isInteger(response.status) ||
+          response.status < 200 || response.status > 599 ||
+          response.ok !== (response.status >= 200 && response.status < 300) ||
+          (response.status >= 300 && response.status < 400)) {
+        throw new Error("Unexpected event form redirect or opaque receipt");
+      }
+      // The producer emits a complete JSON representation. A 200 from a
+      // partial/range response or a non-JSON transport cannot admit a private
+      // editable snapshot. Leave direct denial statuses to the shared mapper.
+      if (response.status === 200) {
+        const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+        if (response.ok !== true || mime !== "application/json" ||
+            response.headers.get("content-range") !== null) {
+          throw new Error("Incomplete event form read receipt");
+        }
+      }
+      return response;
+    };
+    const pending = getJson<unknown>(noRedirectFetch, path, signal);
+    const result = cancelled ? await Promise.race([pending, cancelled]) : await pending;
+    return signal?.aborted ? unavailable : result;
+  } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Preserve the server-resolved access snapshot; parsing is not authorization. */
 export async function readManageEventEdit(
   eventId: string,
@@ -83,32 +132,8 @@ export async function readManageEventEdit(
   } catch {
     return { status: "unavailable" };
   }
-  // A successful DTO must come from the requested route itself. Fetch's
-  // redirect:"error" rejects real 3xx navigation; the explicit response check
-  // also protects injected/custom fetchers that return a followed response.
-  const noRedirectFetch: OpsFetch = async (path, init) => {
-    const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
-        response.type === "error" || !Number.isInteger(response.status) ||
-        response.status < 200 || response.status > 599 ||
-        response.ok !== (response.status >= 200 && response.status < 300) ||
-        (response.status >= 300 && response.status < 400)) {
-      throw new Error("unexpected Manage EventEdit redirect or opaque receipt");
-    }
-    // The producer emits a complete JSON representation. A 200 from a
-    // partial/range response or a non-JSON transport cannot admit a private
-    // editable snapshot. Leave direct denial statuses to the shared mapper.
-    if (response.status === 200) {
-      const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-      if (response.ok !== true || mime !== "application/json" ||
-          response.headers.get("content-range") !== null) {
-        throw new Error("Incomplete event form read receipt");
-      }
-    }
-    return response;
-  };
-  const response = await getJson<unknown>(
-    noRedirectFetch,
+  const response = await readEventFormJson(
+    fetchFn,
     "/api/manage/events/" + encodedId + "/edit",
     signal,
   );
