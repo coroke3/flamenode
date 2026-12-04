@@ -31,7 +31,7 @@ test("unknown or malformed task is rejected",()=>{
  assert.throws(()=>getTaskContext("all tasks"),/exact MIG/);
 });
 
-import { pickNextTask } from "./print-migration-task-context.mjs";
+import { pickNextTask, reconcileCheckpointReservations, readSelectorWorkItems } from "./print-migration-task-context.mjs";
 
 test("next-task advisory prioritizes performance without requiring D-08 for nonvisual PoC",()=>{
  const status=[
@@ -257,6 +257,7 @@ test("CLI drops tasks owned by the branches passed with --open-pr-branches", () 
  const ready=[...parseTaskRows(status)].filter(([,t])=>t.state==="READY").map(([id])=>id);
  const free=spawnSync(process.execPath,[script,"--next","--open-pr-branches",""],{encoding:"utf8"});
  if(!ready.length){assert.equal(free.status,1);return;}  // late migration: nothing READY, the selector stops
+ if(free.status===1&&/No unclaimed dependency-ready MIG; reconcile historical checkpoint/.test(free.stderr))return;
  assert.equal(free.status,0,free.stderr);
  const first=/advisory candidate=(MIG-\d{4})/.exec(free.stderr)[1];
  const slug="migration/mig-"+first.slice(4)+"-x";
@@ -329,4 +330,88 @@ test("migration:next unlocks only dependencies with a recorded SKIP_APPROVAL",()
    assert.equal(pickNextTask(withoutRealAlt+"\n\n"+hidden+"\n"+
      approval.replace("ALTERNATIVE=MIG-0108","ALTERNATIVE=MIG-9999"),"").selected,null,hidden);
  }
+});
+
+test("historical active checkpoint is reserved separately from live PR ownership",()=>{
+ const status="| MIG-0644 | X merge recovery | READY | — |\n| MIG-0645 | next | READY | — |";
+ const checkpoint=(id,state,pr,owner="agent",branch="migration/mig-0644-x")=>
+   "Task: "+id+"\nState: "+state+"\nPR: "+pr+"\nOwner: "+owner+"\nBranch: "+branch+"\n";
+ for(const state of ["IN_PROGRESS","REVIEW","BLOCKED","DONE"]){
+  const entries={"MIG-0644.md":checkpoint("MIG-0644",state,"#522")};
+  const original=pickNextTask(status,"");
+  const result=reconcileCheckpointReservations(original,entries);
+  assert.equal(original.selected,"MIG-0644");
+  assert.equal(result.selected,"MIG-0645");
+  assert.deepEqual(result.ownedByPr,[]);
+  assert.deepEqual([...result.reservedByCheckpoint],[["MIG-0644",{state,pr:"#522"}]]);
+  const withOwner=reconcileCheckpointReservations(pickNextTask(status,"",new Map([["MIG-0644",999]])),entries);
+  assert.equal(withOwner.selected,"MIG-0645");
+  assert.deepEqual(withOwner.ownedByPr,["MIG-0644"]);
+  assert.equal(withOwner.reservedByCheckpoint.size,0);
+  const noFree=reconcileCheckpointReservations(pickNextTask(status,"",new Map([["MIG-0645",999]])),entries);
+  assert.equal(noFree.selected,null);
+  assert.deepEqual(noFree.ownedByPr,["MIG-0645"]);
+ }
+ assert.equal(reconcileCheckpointReservations(pickNextTask(status,""),{}).selected,"MIG-0644");
+ assert.equal(reconcileCheckpointReservations(pickNextTask(status,""),{
+  "MIG-0644.md":checkpoint("MIG-0644","READY","none","none","none")}).selected,"MIG-0644");
+ for(const malformed of [checkpoint("MIG-9999","IN_PROGRESS","#522"),checkpoint("MIG-0644","UNKNOWN","#522"),
+   checkpoint("MIG-0644","IN_PROGRESS","none"),checkpoint("MIG-0644","READY","#522"),
+   checkpoint("MIG-0644","READY","none"),checkpoint("MIG-0644","IN_PROGRESS","#522")+"State: READY\n",
+   checkpoint("MIG-0644","IN_PROGRESS","#522").replace("State: IN_PROGRESS\n","")]){
+  assert.throws(()=>reconcileCheckpointReservations(pickNextTask(status,""),{"MIG-0644.md":malformed}),/reconcile before claiming/);
+ }
+});
+
+test("next-task checkpoint reservations fail closed on noncanonical ledger filenames",()=>{
+ const next={selected:"MIG-0644",candidates:["MIG-0644","MIG-0645"],ownedByPr:[]};
+ const active="Task: MIG-0644\nState: IN_PROGRESS\nPR: #522\nOwner: agent\nBranch: migration/mig-0644-x\n";
+ const ready="Task: MIG-0644\nState: READY\nPR: none\nOwner: none\nBranch: none\n";
+ for(const name of ["mig-0644.md","Mig-0644.md","MIG-0644-copy.md","MIG-0644 .md","MIG-0644.md.md"]){
+  assert.throws(()=>reconcileCheckpointReservations(next,{[name]:active}),/Invalid checkpoint filename:.*reconcile before claiming/);
+  assert.throws(()=>reconcileCheckpointReservations(next,{"MIG-0644.md":ready,[name]:active}),/Invalid checkpoint filename:.*reconcile before claiming/);
+ }
+ assert.equal(reconcileCheckpointReservations(next,{"MIG-0644.md":active}).selected,"MIG-0645");
+ assert.equal(reconcileCheckpointReservations(next,{"MIG-0644.md":ready}).selected,"MIG-0644");
+ const live={...next,ownedByPr:["MIG-0644"]};
+ assert.equal(reconcileCheckpointReservations(live,{"MIG-0644.md":active}).reservedByCheckpoint.size,0);
+ assert.equal(reconcileCheckpointReservations(live,{"MIG-0644.md":active}).selected,"MIG-0645");
+});
+
+test("next-task selector rejects omitted checkpoint aliases at directory ingestion",()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),"migration-selector-"));
+ try{
+  const dir=path.join(root,"docs","migration","work-items");
+  fs.mkdirSync(dir,{recursive:true});
+  const next={selected:"MIG-0644",candidates:["MIG-0644","MIG-0645"],ownedByPr:[]};
+  const active="Task: MIG-0644\nState: IN_PROGRESS\nPR: #522\nOwner: agent\nBranch: migration/mig-0644-x\n";
+  const ready=id=>"Task: "+id+"\nState: READY\nPR: none\nOwner: none\nBranch: none\n";
+  fs.writeFileSync(path.join(dir,"MIG-0645.md"),ready("MIG-0645"));
+  for(const name of ["README.md","TEMPLATE.md","notes.txt"])fs.writeFileSync(path.join(dir,name),"auxiliary");
+  const canonical=path.join(dir,"MIG-0644.md");
+  fs.writeFileSync(canonical,active);
+  assert.equal(reconcileCheckpointReservations(next,readSelectorWorkItems(root)).selected,"MIG-0645");
+  for(const name of ["MIG-0644.MD","mig-0644.Md","MIG-0644.md.bak","MIG-0644","MIG-0644.txt","MIG-0644.md~"]){
+   const alias=path.join(dir,name);
+   fs.rmSync(canonical);
+   fs.writeFileSync(alias,active);
+   assert.throws(()=>readSelectorWorkItems(root),/Invalid checkpoint filename:.*reconcile before claiming/);
+   // Case-only names may share a path on case-insensitive filesystems.
+   if(!fs.existsSync(canonical)){
+    fs.writeFileSync(canonical,ready("MIG-0644"));
+    assert.throws(()=>readSelectorWorkItems(root),/Invalid checkpoint filename:.*reconcile before claiming/);
+    fs.rmSync(canonical);
+   }
+   fs.rmSync(alias);
+   fs.writeFileSync(canonical,active);
+  }
+  fs.writeFileSync(canonical,ready("MIG-0644"));
+  assert.equal(reconcileCheckpointReservations(next,readSelectorWorkItems(root)).selected,"MIG-0644");
+  fs.writeFileSync(canonical,active);
+  const live={...next,ownedByPr:["MIG-0644"]};
+  assert.equal(reconcileCheckpointReservations(live,readSelectorWorkItems(root)).selected,"MIG-0645");
+  fs.rmSync(canonical);
+  fs.mkdirSync(canonical);
+  assert.throws(()=>readSelectorWorkItems(root),/not a regular file/);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
