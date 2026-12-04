@@ -1935,15 +1935,25 @@ function scoreDiagnosticPrelude(jobSource, rootDir) {
 }
 export async function readScoreDiagnosticText(message, maxBytes = D1_TRACE_PART_BUDGET) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > D1_TRACE_PART_BUDGET) throw Error("invalid score diagnostic wire budget");
-  if (!message.body) return "";
+  if (message.body === null) return "";
+  if (!message.body || typeof message.body.getReader !== "function") throw Error("invalid score diagnostic wire body");
   const reader = message.body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0, text = "", complete = false;
+  // This helper is also embedded in generated diagnostic Workers. Keep the
+  // independent local iteration limit here; empty chunks count as reads.
+  const maxChunks = 65_536;
+  let bytes = 0, chunks = 0, text = "", complete = false;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const receipt = await reader.read();
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
+          typeof receipt.done !== "boolean" || (receipt.done && receipt.value !== undefined)) {
+        throw Error("invalid score diagnostic wire receipt");
+      }
+      const { done, value } = receipt;
       if (done) break;
       if (!(value instanceof Uint8Array) || value.byteLength > maxBytes - bytes) throw Error("score diagnostic wire budget exceeded");
+      if (++chunks > maxChunks) throw Error("score diagnostic wire chunk limit exceeded");
       bytes += value.byteLength;
       text += decoder.decode(value, { stream: true });
     }
@@ -1951,9 +1961,13 @@ export async function readScoreDiagnosticText(message, maxBytes = D1_TRACE_PART_
     complete = true;
     return text;
   } finally {
-    // Do not await a producer's cancellation acknowledgement on a failed read.
-    if (!complete) void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    // Do not await cancellation or let synchronous/rejected cleanup replace
+    // an invalid receipt's original failure. A successful read still requires
+    // its reader to be released normally.
+    if (!complete) {
+      try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* best effort */ }
+    }
+    try { reader.releaseLock(); } catch (error) { if (complete) throw error; }
   }
 }
 

@@ -2004,6 +2004,45 @@ test("MIG-0610 T00b2: score diagnostic wire reads bound actual UTF-8 bytes and c
   const broken = new ReadableStream({ pull(controller) { controller.error(Error("transport failure")); } });
   await assert.rejects(readScoreDiagnosticText({ body: broken }, 8), /transport failure/);
   assert.equal(broken.locked, false);
+
+  // Nonterminal reads, including empty byte chunks, have their own bound.
+  for (const count of [65_536, 65_537]) {
+    let reads = 0, cancelled = 0;
+    const body = new ReadableStream({
+      pull(c) {
+        if (reads === count) c.close();
+        else { reads++; c.enqueue(new Uint8Array(0)); }
+      },
+      cancel() { cancelled++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    if (count === 65_536) assert.equal(await readScoreDiagnosticText({ body }, 0), "");
+    else await assert.rejects(readScoreDiagnosticText({ body }, 0), /wire chunk limit exceeded/);
+    assert.equal(reads, count);
+    assert.equal(cancelled, Number(count > 65_536));
+    assert.equal(body.locked, false);
+  }
+  // A valid JSON prefix is not evidence of complete transport.
+  for (const receipt of [null, [], {}, {done:1}, {done:"false"},
+    {done:true,value:Uint8Array.of(1)}, {done:0,value:Uint8Array.of(1)}, {done:null}]) {
+    for (const cleanup of ["pending", "throw", "reject", "release", "undefined"]) {
+      let reads = 0, cancels = 0, releases = 0;
+      const body = {getReader() { return {
+        async read() { return ++reads === 1 ? {done:false,value:encode('{"ok":true}')} : receipt; },
+        cancel() {
+          cancels++;
+          if (cleanup === "throw") throw Error("cancel failure");
+          if (cleanup === "reject") return Promise.reject(Error("cancel failure"));
+          if (cleanup === "pending") return new Promise(() => {});
+        },
+        releaseLock() { releases++; if (cleanup === "release") throw Error("release failure"); },
+      }; }};
+      await assert.rejects(readScoreDiagnosticText({body}), /invalid score diagnostic wire receipt/);
+      assert.equal(reads, 2); assert.equal(cancels, 1); assert.equal(releases, 1);
+    }
+  }
+  for (const body of [undefined, false, 0, "", {}, []]) {
+    await assert.rejects(readScoreDiagnosticText({body}), /invalid score diagnostic wire body/);
+  }
 });
 
 test("MIG-0610 T00b2: generated local score diagnostic route runs the pinned job body", async () => {
