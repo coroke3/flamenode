@@ -761,15 +761,17 @@ function buildFreeVideoNotifications(args: {
   };
 }
 
-function isMemberValidationError(error: unknown): boolean {
+function memberFailureKind(error: unknown): "receipt" | "validation" | null {
   // Provider errors are untrusted. A throwing prototype/message accessor or
   // malformed message must not mask the original failed mutation response.
   try {
-    if (!(error instanceof Error)) return false;
+    if (!(error instanceof Error)) return null;
     const message = error.message;
-    return typeof message === "string" && message.startsWith("free_video_new_member_");
+    if (message === "free_video_new_member_identity_result_invalid") return "receipt";
+    return typeof message === "string" && message.startsWith("free_video_new_member_")
+      ? "validation" : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -895,6 +897,7 @@ export function createFreeVideoSubmitRoutes(
       (hasMemberXIds ? 1 : 0) +
       (softwareLabels.length > 0 ? 1 : 0);
 
+    let batchStarted = false;
     try {
       const plan = await buildFreeVideoSubmissionWithRebuildPlan(db, {
         videoAfter,
@@ -912,6 +915,7 @@ export function createFreeVideoSubmitRoutes(
       });
 
       // D-0603-1: notificationWakeSource and staticRebuildWakeSource omitted (wake=0).
+      batchStarted = true;
       await mutateWithAudit(db, {
         mutationStatements: plan.statements,
         expectedMutationChanges: plan.expectedChanges,
@@ -921,7 +925,13 @@ export function createFreeVideoSubmitRoutes(
       });
     } catch (error) {
       await rollbackUploadedVideoIcon(iconResolved.bucket, iconResolved.uploadedKey);
-      if (isMemberValidationError(error)) {
+      const memberFailure = memberFailureKind(error);
+      // A malformed D1 identity read before the atomic batch is a provider
+      // failure, not a user-input denial. No write was attempted.
+      if (!batchStarted && memberFailure === "receipt") {
+        return failSubmit(c, 503, UNEXPECTED_SUBMIT_ERROR_MESSAGE);
+      }
+      if (memberFailure === "validation") {
         return failSubmit(c, 400, "合作メンバーの入力内容を確認してください。");
       }
       if (isYoutubeIdUniqueConstraintError(error)) {

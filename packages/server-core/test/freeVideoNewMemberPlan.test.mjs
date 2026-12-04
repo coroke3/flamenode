@@ -11,7 +11,7 @@ import { buildFreeVideoNewMemberPlan as publicBuilder } from "@flamenode/server-
 import { D1_MAX_BIND_PARAMETERS } from "../src/audit/mutateBudget.ts";
 
 const NOW = 1770000000;
-function dbFor(sqlite, stats) {
+function dbFor(sqlite, stats, transformIdentityRows) {
   const proxy = drizzle(async (query, params, method) => {
     stats.reads++;
     if (/UNION ALL/i.test(query)) {
@@ -31,7 +31,8 @@ function dbFor(sqlite, stats) {
       assert.ok(!details.some(d => /SCAN (?:x_user_aliases|x_users)\b/i.test(d)),
         "one-query canonical X resolution must not full-scan either base table");
     }
-    const rows = sqlite.prepare(query).all(...params);
+    let rows = sqlite.prepare(query).all(...params);
+    if (transformIdentityRows && /UNION ALL/i.test(query)) rows = transformIdentityRows(rows);
     return { rows: method === "all" || method === "values"
       ? rows.map(row => Object.values(row)) : rows };
   }, { schema });
@@ -211,6 +212,52 @@ test("MIG-0651 new members: asynchronous lookup cannot replace validated member/
       assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, linked ? 1 : 0);
     } finally { sqlite.close(); }
   }
+});
+
+test("MIG-0651 new members: malformed UNION rows are not absent identities and cannot prepare pending profiles", async () => {
+  const alias = { row_kind: "alias", alias_x_id: "legacy", target_x_user_id: "canonical",
+    target_approval_status: "approved", id: null, approval_status: null };
+  const direct = { row_kind: "direct", alias_x_id: null, target_x_user_id: null,
+    target_approval_status: null, id: "legacy", approval_status: "approved" };
+  const malformed = [
+    { ...alias, alias_x_id: null }, { ...alias, alias_x_id: "" },
+    { ...alias, alias_x_id: 42 }, { ...alias, target_x_user_id: 7 },
+    { ...alias, target_approval_status: true }, { ...alias, target_x_user_id: null },
+    { ...alias, id: "unexpected" }, { ...alias, approval_status: "approved" },
+    { ...direct, id: 123 }, { ...direct, approval_status: 1 },
+    { ...direct, alias_x_id: "legacy" }, { ...direct, target_x_user_id: "canonical" },
+    { ...direct, target_approval_status: "approved" }, { ...direct, row_kind: "unknown" },
+  ];
+  const sqlite = createSqlite();
+  try {
+    const submission = parsedMemberSubmission([{ name: "Legacy", x_user_id: "legacy" }]);
+    for (const invalid of malformed) {
+      const stats = { reads: 0 };
+      await assert.rejects(buildFreeVideoNewMemberPlan(dbFor(sqlite, stats, () => [invalid]), args(submission)),
+        /free_video_new_member_identity_result_invalid/);
+      assert.equal(stats.reads, 1);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, 0);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM video_members").get().n, 0);
+    }
+    // LEFT JOIN misses and unknown text states are genuine domain denials,
+    // not malformed transport. True absence still creates the normal plan.
+    for (const denial of [
+      { ...alias, target_x_user_id: null, target_approval_status: null },
+      { ...alias, target_approval_status: "rejected" },
+      { ...direct, approval_status: null },
+      { ...direct, approval_status: "legacy-unknown" },
+    ]) {
+      const stats = { reads: 0 };
+      await assert.rejects(buildFreeVideoNewMemberPlan(dbFor(sqlite, stats, () => [denial]), args(submission)),
+        /free_video_new_member_identity_unresolvable/);
+      assert.equal(stats.reads, 1);
+    }
+    const stats = { reads: 0 };
+    const plan = await buildFreeVideoNewMemberPlan(dbFor(sqlite, stats, () => []), args(submission));
+    assert.equal(stats.reads, 1);
+    assert.equal(plan.audits[0].after.rows[0].id, "legacy");
+    assert.equal(plan.audits[0].after.rows[0].approval_status, "pending");
+  } finally { sqlite.close(); }
 });
 
 test("MIG-0651 new members: rejected alias and duplicate canonical IDs fail before any mutation", async () => {

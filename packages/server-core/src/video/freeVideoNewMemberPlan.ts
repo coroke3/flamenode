@@ -35,6 +35,30 @@ function memberCandidatesWhere(column: SQLWrapper, candidates: readonly string[]
     SELECT value FROM json_each(${JSON.stringify(candidates)})
   )`;
 }
+/** The UNION projects two disjoint row shapes. A missing or malformed
+ * identity is not evidence of absence and cannot mint a pending X profile.
+ * Preserve raw legacy text and unknown/null approval statuses for the
+ * canonical resolver; the LEFT JOIN may legitimately have no target.
+ */
+function assertMemberIdentityRows(rows: unknown): void {
+  const invalid = () => new Error("free_video_new_member_identity_result_invalid");
+  if (!Array.isArray(rows)) throw invalid();
+  const nullableText = (value: unknown) => value === null || typeof value === "string";
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw invalid();
+    if (row.row_kind === "alias") {
+      if (typeof row.alias_x_id !== "string" || !row.alias_x_id ||
+          !nullableText(row.target_x_user_id) || !nullableText(row.target_approval_status) ||
+          (row.target_x_user_id === null && row.target_approval_status !== null) ||
+          row.id !== null || row.approval_status !== null) throw invalid();
+    } else if (row.row_kind === "direct") {
+      if (typeof row.id !== "string" || !row.id || !nullableText(row.approval_status) ||
+          row.alias_x_id !== null || row.target_x_user_id !== null ||
+          row.target_approval_status !== null) throw invalid();
+    } else throw invalid();
+  }
+}
+
 async function resolveFreeVideoMemberXResolutions(
   db: ServerCoreDb,
   candidates: readonly string[],
@@ -66,11 +90,7 @@ async function resolveFreeVideoMemberXResolutions(
         approval_status: sql<string | null>`${xUsers.approval_status}`.as("approval_status"),
       }).from(xUsers).where(memberCandidatesWhere(xUsers.id, chunk)),
     );
-    if (rows.some((row) =>
-      (row.row_kind !== "alias" && row.row_kind !== "direct") ||
-      (row.row_kind === "direct" && !row.id))) {
-      throw new Error("free_video_new_member_identity_result_invalid");
-    }
+    assertMemberIdentityRows(rows);
     const aliases = rows.filter((row) => row.row_kind === "alias").map((row) => ({
       alias_x_id: row.alias_x_id,
       target_x_user_id: row.target_x_user_id,

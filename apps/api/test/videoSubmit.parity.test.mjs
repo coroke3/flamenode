@@ -995,6 +995,63 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("T04 SA-086: malformed collaborator identity read is temporary, compensates its icon and never starts the batch", async () => {
+    for (const malformed of [null, "", 42]) {
+      const w = seedWorld();
+      const before = snapshotDb(w.sqlite);
+      const wakes = [];
+      const prepare = w.d1.prepare;
+      let altered = 0;
+      // Alter only the canonical member UNION's alias identity column.
+      // Execute the real SELECT, preserving the remaining projected fields.
+      w.d1.prepare = sql => {
+        const prepared = prepare(sql);
+        if (!/UNION ALL/i.test(sql) || !sql.includes("member_canonical_alias_target")) return prepared;
+        const bind = prepared.bind;
+        return { ...prepared, bind(...params) {
+          const stmt = bind(...params);
+          return { ...stmt,
+            async raw() {
+              const rows = await stmt.raw();
+              return rows.map(row => {
+                if (row[0] !== "alias") return row;
+                altered++;
+                return [row[0], malformed, ...row.slice(2)];
+              });
+            },
+            async all() {
+              const result = await stmt.all();
+              return { ...result, results: result.results.map(row => {
+                if (row.row_kind !== "alias") return row;
+                altered++;
+                return { ...row, alias_x_id: malformed };
+              }) };
+            },
+          };
+        } };
+      };
+      try {
+        const form = baseForm();
+        form.set("is_collab", "on");
+        form.set("members_json", JSON.stringify([{ name: "Collaborator", x_user_id: "x_alias" }]));
+        form.set("icon_mode", "upload");
+        form.set("icon_file", new File([buildPng()], "icon.png", { type: "image/png" }));
+        const res = await submitApp(w.d1, "u_owner", w.bucket, wakes)(form);
+        assert.equal(altered, 1);
+        assert.equal(res.status, 503);
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(await res.json(), { ok: false, message:
+          "投稿処理中に一時的なエラーが発生しました。入力内容を確認して、もう一度お試しください。" });
+        assert.equal(w.d1.stats.batches, 0);
+        assert.deepEqual(snapshotDb(w.sqlite), before);
+        assert.equal(w.bucket.puts.length, 1);
+        assert.deepEqual(w.bucket.deletes, [w.bucket.puts[0].key]);
+        assert.equal(w.bucket.objects.size, 0);
+        assert.deepEqual(wakes, []);
+      } finally { w.sqlite.close(); }
+    }
+  });
+
   test("T04 SEC: hostile failed-batch error classification preserves SA-086 response and compensates upload", async () => {
     const genericConflict = "イベント設定が変更されたか、保存内容が競合しました。入力内容を確認して再試行してください。";
     const duplicateMessage = "このYouTube動画は既に登録されています。";
@@ -1012,6 +1069,7 @@ if (runUnderRootTsx(import.meta.url)) {
       }), 409, genericConflict],
       ["ordinary failure", new Error("SYNTHETIC_BATCH_FAILURE"), 409, genericConflict],
       ["member error", new Error("free_video_new_member_invalid"), 400, memberMessage],
+      ["receipt-code after batch dispatch is not pre-batch provider evidence", new Error("free_video_new_member_identity_result_invalid"), 409, genericConflict],
       ["YouTube unique error", new Error("UNIQUE constraint failed: videos.youtube_video_id"), 409, duplicateMessage],
       ["non-Error duplicate string", "UNIQUE constraint failed: videos.youtube_video_id", 409, duplicateMessage],
       ["non-Error member string remains generic", "free_video_new_member_invalid", 409, genericConflict],
