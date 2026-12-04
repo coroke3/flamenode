@@ -87,7 +87,7 @@ if (runUnderRootTsx(import.meta.url)) {
   const TRACE_TABLES = new Set([
     "session", "sessions", "user", "users", "system_settings", "terms_versions",
     "user_tos_consents", "x_users", "x_user_account_links", "x_user_aliases",
-    "x_identity_requests", "videos", "video_members", "video_chapters",
+    "x_identity_requests", "videos", "video_events", "video_members", "video_chapters",
     "slots", "slot_reservation_groups", "video_moderation_cases",
     "video_interactions", "events", "event_staff", "audit_logs",
     "static_rebuild_queue", "notifications",
@@ -184,6 +184,16 @@ if (runUnderRootTsx(import.meta.url)) {
       reads,
     };
   }
+
+  test("MIG-0644: standalone read hints retain the video-event resource classification", () => {
+    assert.deepEqual(readTableHints("SELECT video_id FROM video_events"), ["video_events"]);
+    assert.deepEqual(readTableHints('SELECT "video_id" FROM "video_events"'), ["video_events"]);
+    assert.deepEqual(readTableHints("SELECT COUNT(*) FROM VIDEO_EVENTS"), ["video_events"]);
+    assert.deepEqual(readTableHints("SELECT COUNT(*) FROM video_events WHERE video_id IN (SELECT id FROM videos UNION SELECT video_id FROM video_members)"), ["video_events", "video_members", "videos"]);
+    assert.deepEqual(readTableHints('SELECT 1 FROM "video_events" JOIN "events" ON 1 = 1 JOIN video_events AS v ON 1 = 1'), ["events", "video_events"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM other_table"), ["other"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM x_identity_requests"), ["x_identity_requests"]);
+  });
 
   function createMemoryBucket() {
     const store = new Map();
