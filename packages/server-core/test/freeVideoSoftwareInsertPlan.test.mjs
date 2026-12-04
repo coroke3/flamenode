@@ -335,6 +335,65 @@ test("MIG-0651 software: bounded lookup receipt cannot silently replace alias or
   assert.equal(hooks,0);
 });
 
+test("MIG-0651 software: CAS rechecks even later aliases collapsed into the first link", async () => {
+  const labels = ["One", "Two", "Three"];
+  const permutations = labels.flatMap(first =>
+    labels.filter(second => second !== first).map(second =>
+      [first, second, labels.find(third => third !== first && third !== second)]));
+  for (const ordered of permutations) {
+    const sqlite = createSqlite();
+    try {
+      for (const [id, name, active] of [
+        ["original", "studio", 1], ["other", "other", 1], ["inactive", "inactive", 0],
+        ...labels.map(label => ["shadow-" + label, label.toLowerCase(), 1]),
+      ]) {
+        insert(sqlite, "software_catalog", {
+          id, name, normalized_name: name, is_active: active,
+          is_verified: 0, usage_count: 0, created_at: NOW, updated_at: NOW,
+        });
+      }
+      for (const label of labels) {
+        insert(sqlite, "software_aliases", {
+          software_id: "original", alias: label, normalized_alias: label.toLowerCase(),
+        });
+      }
+      const stats = { reads: 0 };
+      const plan = await buildFreeVideoSoftwareInsertPlan(liveDb(sqlite, stats), {
+        videoId: "v", actorUserId: "u", raw: ordered.join(","), now: NOW,
+      });
+      assert.equal(stats.reads, 1);
+      assert.deepEqual(plan.expectedChanges, [null, 1]);
+      assert.equal(plan.audits.length, 1);
+      assert.equal(plan.audits[0].after.raw_label, ordered[0]);
+      assert.equal(plan.audits[0].after.software_id, "original");
+      executeGuard(sqlite, plan);
+      for (const label of ordered.slice(1)) {
+        for (const mode of ["retarget", "delete", "inactive"]) {
+          sqlite.exec("SAVEPOINT alias_change");
+          try {
+            if (mode === "delete") {
+              sqlite.prepare("DELETE FROM software_aliases WHERE normalized_alias=?")
+                .run(label.toLowerCase());
+            } else {
+              sqlite.prepare("UPDATE software_aliases SET software_id=? WHERE normalized_alias=?")
+                .run(mode === "retarget" ? "other" : "inactive", label.toLowerCase());
+            }
+            assert.equal(sqlite.prepare("SELECT software_id FROM software_aliases WHERE normalized_alias=?")
+              .get(ordered[0].toLowerCase()).software_id, "original");
+            assert.throws(() => executeGuard(sqlite, plan), /malformed JSON/);
+            assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM video_softwares").get().n, 0);
+          } finally {
+            sqlite.exec("ROLLBACK TO alias_change");
+            sqlite.exec("RELEASE alias_change");
+          }
+          executeGuard(sqlite, plan);
+        }
+      }
+      assert.equal(stats.reads, 1, "CAS checks do not cause additional pre-reads");
+    } finally { sqlite.close(); }
+  }
+});
+
 test("MIG-0651 software: alias collapse keeps first raw label, complete selection guard and ordered CREATE audits", async () => {
   const videoId = "video:投稿";
   const actorUserId = "actor-1";
