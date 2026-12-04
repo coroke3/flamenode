@@ -2526,6 +2526,59 @@ test("MIG-0650 U03cw CURRENT parity: related-event overflow precedes member vali
   assert.deepEqual(overflow.stats(), { invoked: 1, prematureDb: 0 });
 });
 
+test("MIG-0650 SA-085 releases only its own reader after success or failure", async () => {
+  const encoder = new TextEncoder();
+  const make = (chunks, { fail = false, stall = false, signal } = {}) => {
+    let index = 0, cancellations = 0, entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    const body = new ReadableStream({
+      pull(controller) {
+        if (index < chunks.length) { controller.enqueue(chunks[index++]); return; }
+        entered();
+        if (fail) controller.error(new Error("fixture read failure"));
+        else if (stall) return new Promise(() => {});
+        else controller.close();
+      },
+      cancel() { cancellations++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    return { request: new Request("https://flamenode.test/sa085", {
+      method: "POST", body, duplex: "half", signal,
+    }), started, cancellations: () => cancellations };
+  };
+  for (const [chunks, options, expected] of [
+    [[encoder.encode("{") , encoder.encode("}")], {}, { kind: "ok", value: {} }],
+    [[encoder.encode("{")], {}, { kind: "invalid" }],
+    [[Uint8Array.of(255)], {}, { kind: "invalid" }],
+    [[new Uint8Array(MAX_ADMIN_VIDEO_MEMBERS_JSON_BODY_BYTES + 1)], {}, { kind: "too_large" }],
+    [[encoder.encode("{")], { fail: true }, { kind: "invalid" }],
+    [Array.from({ length: MAX_ADMIN_VIDEO_MEMBERS_EMPTY_CHUNKS + 1 }, () => new Uint8Array()), {}, { kind: "invalid" }],
+  ]) {
+    const { request } = make(chunks, options);
+    assert.deepEqual(await readAdminVideoMembersJsonBody(request), expected);
+    assert.equal(request.bodyUsed, true);
+    assert.equal(request.body.locked, false);
+    assert.deepEqual(await readAdminVideoMembersJsonBody(request), { kind: "invalid" });
+    assert.equal(request.body.locked, false);
+  }
+  const controller = new AbortController();
+  const stalled = make([], { stall: true, signal: controller.signal });
+  const pending = readAdminVideoMembersJsonBody(stalled.request);
+  await stalled.started;
+  controller.abort();
+  assert.deepEqual(await pending, { kind: "invalid" });
+  assert.equal(stalled.cancellations(), 1);
+  assert.equal(stalled.request.bodyUsed, true);
+  assert.equal(stalled.request.body.locked, false);
+  const foreign = make([encoder.encode("{}")]).request;
+  const owner = foreign.body.getReader();
+  try {
+    assert.deepEqual(await readAdminVideoMembersJsonBody(foreign), { kind: "invalid" });
+    assert.equal(foreign.body.locked, true);
+    assert.equal(foreign.bodyUsed, false);
+  } finally { owner.releaseLock(); }
+  assert.equal(foreign.body.locked, false);
+});
+
 test("MIG-0650 U03 SA-085 refuses a disturbed unlocked body even when its unread suffix is valid JSON", async () => {
   const payloads = [
     { is_collab: ["false"], members_json: "[]" },

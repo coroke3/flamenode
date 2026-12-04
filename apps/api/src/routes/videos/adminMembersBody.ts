@@ -104,6 +104,9 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
     return { kind: "invalid" };
   } finally {
     if (notifyAbort) request.signal.removeEventListener("abort", notifyAbort);
+    // Release our reader on every exit; the disturbed request remains consumed.
+    // A failed/aborted transport must not mask the original disposition.
+    try { reader.releaseLock(); } catch {}
   }
   if (request.signal.aborted) return { kind: "invalid" };
   const bytes = new Uint8Array(total);
