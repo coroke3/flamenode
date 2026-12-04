@@ -2727,6 +2727,24 @@ export async function readBackgroundInspectorDiscovery({ inspectorPort, fetchImp
   return requireBackgroundInspectorUrl(targets, inspectorPort);
 }
 
+// Ordinary samples must release the profiler even when the tagged HTTP
+// receipt cannot be admitted. Do not export a partial sample on any failure.
+export async function profileBackgroundSample({tag,call,request,isAlive}) {
+  if (!isAlive()) throw Error("local benchmark target exited");
+  await requireBackgroundInspectorBuild(call, tag);
+  requireBackgroundInspectorResult(await call("Profiler.start"), "Profiler.start");
+  let response, result;
+  try {
+    response = await request();
+  } finally {
+    result = requireBackgroundInspectorResult(await call("Profiler.stop"), "Profiler.stop");
+  }
+  await requireBackgroundInspectorBuild(call, tag);
+  if (!isAlive()) throw Error("local benchmark target exited");
+  return {status:response.status, ...decodeBackgroundResponseBody(response.body),
+    ...cpuFromProfile(result.profile)};
+}
+
 async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2739,19 +2757,19 @@ async function localTarget(worker, opts) {
   const buildTag=randomUUID();
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "fn-background-bench-"));
   const state = path.join(workDir, "state");
-  let mig = diagnostic ? null : await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
+  let mig = null;
   const toml = path.join(workDir, "wrangler.toml");
   const workerPath = path.join(workDir, auditSource!==null?"worker.ts":"worker.mjs");
   let child, socket, seq = 0, log = "", build = 0, spawnFailed = false;
   const pending = new Map();
   const cleanup = async () => {
     try { socket?.terminate(); } catch { /* ignore */ }
-    if(diagnostic) await terminateScoreDiagnosticGroup(child);
+    if(process.platform==="linux") await terminateScoreDiagnosticGroup(child);
     else{kill(child);await sleep(1000);}
     fs.rmSync(workDir, {recursive:true, force:true, maxRetries:10, retryDelay:300});
   };
   try {
-    if (!mig) mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
+    mig = await materializeD1CompatibleMigrations(path.join(ROOT,"migrations"));
     fs.writeFileSync(workerPath, opts.pageRenderDiagnostic?pageRenderDiagnosticWrapperSource(ROOT,buildTag):auditSource!==null?auditCleanupDiagnosticWrapperSource(auditSource,ROOT,buildTag):wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), buildTag, scoreSource));
     fs.writeFileSync(toml, [
       'name = "flamenode-background-bench-local"',
@@ -2768,11 +2786,12 @@ async function localTarget(worker, opts) {
     progress("migrations apply (" + worker.id + ")");
     const migrationArgs = [wranglerBin,"d1","migrations","apply","flamenode_db",
       "--local","--config",toml,"--persist-to",state];
-    if (diagnostic) {
+    if (process.platform === "linux") {
       await runScoreDiagnosticMigration(process.execPath, migrationArgs, {cwd:workDir});
     } else {
-      const apply = spawnSync(process.execPath, migrationArgs, {cwd:workDir, encoding:"utf8", timeout:120000});
-      if (apply.status !== 0) throw Error("local D1 migration failed: "+String(apply.stderr).slice(-500));
+      const apply = spawnSync(process.execPath, migrationArgs, {cwd:workDir, encoding:"utf8", timeout:120000,
+        killSignal:"SIGKILL", maxBuffer:1024*1024, env:{...process.env,WRANGLER_SEND_METRICS:"false"}});
+      if (apply.error || apply.signal || apply.status !== 0) throw Error("local D1 migration failed");
     }
     const base = "http://127.0.0.1:" + opts.port;
     child = spawn(process.execPath, [wranglerBin,"dev","--local","--config",toml,
@@ -2844,19 +2863,12 @@ async function localTarget(worker, opts) {
     if(profileReplay)return {...pageRenderPorts,pageRenderProfile:input=>profilePageRenderReplay({
       input,call,request:pageRenderPorts.pageRenderRequest,isAlive})};
     let expectedTag = buildTag;
-    const run=async(spec)=>{
-      if (!isAlive()) throw Error("local benchmark target exited");
-      await requireBackgroundInspectorBuild(call, expectedTag);
-      requireBackgroundInspectorResult(await call("Profiler.start"), "Profiler.start");
-      const response = await readBackgroundBuildResponse({
+    const run=async(spec)=>profileBackgroundSample({
+      tag:expectedTag,call,isAlive,
+      request:()=>readBackgroundBuildResponse({
         url: base + spec.path, tag: expectedTag, isAlive, body: spec.body,
-      });
-      const result=requireBackgroundInspectorResult(await call("Profiler.stop"), "Profiler.stop");
-      await requireBackgroundInspectorBuild(call, expectedTag);
-      if (!isAlive()) throw Error("local benchmark target exited");
-      return {status:response.status, ...decodeBackgroundResponseBody(response.body),
-        ...cpuFromProfile(result.profile)};
-    };
+      }),
+    });
     const reload=async()=>{
       build++;
       if (!isAlive()) throw Error("local benchmark target exited");
@@ -2874,8 +2886,7 @@ async function localTarget(worker, opts) {
       const { responseText: text } = decodeBackgroundResponseBody(response.body);
       if(!validBackgroundSeedResponse(response.status,text)) throw Error("seed failed: "+text.slice(0,400));
     };
-    return {run,reload,seed,cleanup,wrangler:spawnSync(process.execPath,[wranglerBin,"--version"],
-      {encoding:"utf8"}).stdout.trim()};
+    return {run,reload,seed,cleanup};
   } catch(error) {
     await cleanup();
     throw error;

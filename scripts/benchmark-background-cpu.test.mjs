@@ -22,6 +22,7 @@ import {
   MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, readBackgroundResponseBytes, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild, readBackgroundBuildResponse, readBackgroundDiagnosticResponse,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
   requireBackgroundInspectorBuild, requireBackgroundInspectorUrl, readBackgroundInspectorDiscovery,
+  profileBackgroundSample,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost, readBackgroundWranglerVersion,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
@@ -4738,8 +4739,86 @@ test("MIG-0610: ordinary profiler build identity is checked outside the sample w
   assert.ok(section.includes("await connect(tag)"));
   assert.ok(section.includes("await readBackgroundInspectorDiscovery({ inspectorPort: opts.inspectorPort })"));
   const run = section.slice(section.indexOf("const run=async(spec)"), section.indexOf("const reload=async"));
-  const checks = [...run.matchAll(/await requireBackgroundInspectorBuild\(call, expectedTag\)/g)].map(m => m.index);
+  assert.ok(run.includes("profileBackgroundSample({"));
+  assert.ok(run.includes("tag:expectedTag,call,isAlive"));
+  assert.ok(run.includes("request:()=>readBackgroundBuildResponse({"));
+  const profile = source.slice(source.indexOf("export async function profileBackgroundSample("), source.indexOf("async function localTarget("));
+  const checks = [...profile.matchAll(/await requireBackgroundInspectorBuild\(call, tag\)/g)].map(m => m.index);
   assert.equal(checks.length, 2);
-  assert.ok(checks[0] < run.indexOf('call("Profiler.start"'));
-  assert.ok(checks[1] > run.indexOf('call("Profiler.stop"'));
+  assert.ok(checks[0] < profile.indexOf('call("Profiler.start"'));
+  assert.ok(checks[1] > profile.indexOf('call("Profiler.stop"'));
+});
+
+
+test("MIG-0610: ordinary profiler stops after admitted start even on failed HTTP receipt", async () => {
+  const tag = "test-build";
+  const profile = { startTime: 0, endTime: 300, nodes: [
+    { id: 1, callFrame: { functionName: "job" } },
+    { id: 2, callFrame: { functionName: "(idle)" } },
+  ], samples: [1,2], timeDeltas: [100,100] };
+  const full = ["Runtime.evaluate", "Profiler.start", "request", "Profiler.stop", "Runtime.evaluate"];
+  const cases = [
+    ["success", full, null],
+    ["dead-before", [], /target exited/],
+    ["stale-before", full.slice(0,1), /build mismatch/],
+    ["start-error", full.slice(0,2), /invalid inspector receipt/],
+    ["start-reject", full.slice(0,2), /start failed/],
+    ["request-reject", full.slice(0,4), /request failed/],
+    ["request-throw", full.slice(0,4), /request failed/],
+    ["stop-error", full.slice(0,4), /invalid inspector receipt/],
+    ["stop-reject", full.slice(0,4), /stop failed/],
+    ["stale-after", full, /build mismatch/],
+    ["dead-after", full, /target exited/],
+    ["invalid-profile", full, /malformed CPU profile/],
+    ["invalid-utf8", full, /encoded data|UTF-8/i],
+  ];
+  for (const [fault, expected, rejection] of cases) {
+    const calls = [];
+    let evals = 0, alive = fault !== "dead-before";
+    const call = async method => {
+      calls.push(method);
+      if (method === "Runtime.evaluate") {
+        evals++;
+        return {id:calls.length,result:{result:{type:"string",value:
+          fault === (evals === 1 ? "stale-before" : "stale-after") ? "stale" : tag}}};
+      }
+      if (fault === (method === "Profiler.start" ? "start-error" : "stop-error")) {
+        return {id:calls.length,error:{message:"error"}};
+      }
+      if (fault === (method === "Profiler.start" ? "start-reject" : "stop-reject")) {
+        throw Error(method === "Profiler.start" ? "start failed" : "stop failed");
+      }
+      return {id:calls.length,result:method === "Profiler.stop" ?
+        {profile:fault === "invalid-profile" ? {} : profile} : {}};
+    };
+    const request = () => {
+      calls.push("request");
+      if (fault === "request-throw") throw Error("request failed");
+      if (fault === "request-reject") return Promise.reject(Error("request failed"));
+      if (fault === "dead-after") alive = false;
+      return Promise.resolve({status:200,body:new Uint8Array(fault === "invalid-utf8" ? [255] : [111,107])});
+    };
+    const run = profileBackgroundSample({tag,call,request,isAlive:()=>alive});
+    if (rejection) await assert.rejects(run,rejection,fault);
+    else assert.deepEqual(await run,{status:200,bytes:2,responseText:"ok",cpuMs:0.1,resolutionMs:0.2});
+    assert.deepEqual(calls,expected,fault);
+    assert.equal(calls.filter(x=>x==="Profiler.stop").length,expected.includes("Profiler.stop")?1:0,fault);
+  }
+});
+
+test("MIG-0610: ordinary Linux acquisition uses bounded migration and group cleanup", () => {
+  const source = fs.readFileSync(new URL("./benchmark-background-cpu.mjs", import.meta.url), "utf8");
+  const local = source.slice(source.indexOf("async function localTarget("), source.indexOf("export function validateJobSample("));
+  assert.ok(local.indexOf("let mig = null;") >= 0);
+  const cleanup = local.slice(local.indexOf("const cleanup ="),local.indexOf("  try {\n    mig ="));
+  assert.ok(cleanup.includes('if(process.platform==="linux") await terminateScoreDiagnosticGroup(child)'));
+  assert.ok(cleanup.includes("fs.rmSync(workDir"));
+  assert.ok(local.indexOf("  try {\n    mig = await materializeD1CompatibleMigrations") > local.indexOf("const cleanup ="));
+  assert.ok(local.includes('if (process.platform === "linux") {\n      await runScoreDiagnosticMigration(process.execPath, migrationArgs, {cwd:workDir});'));
+  assert.ok(local.includes('killSignal:"SIGKILL", maxBuffer:1024*1024'));
+  assert.ok(local.includes('if (apply.error || apply.signal || apply.status !== 0)'));
+  assert.ok(local.includes("return {run,reload,seed,cleanup};"));
+  assert.ok(!local.includes('"--version"'));
+  assert.ok(local.includes("await cleanup();\n    throw error;"));
+  assert.ok(local.includes("if (mig) fs.rmSync(mig.workspace"));
 });
