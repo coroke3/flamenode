@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {readR2Json,MAX_R2_JSON_BYTES} from "../apps/site/scripts/readR2Object.ts";
-import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv} from "../apps/site/scripts/buildPublicSite.ts";
+import {buildPublicSite,buildPublicSiteArgs,safeBuildEnv,captureD1RowReceipts} from "../apps/site/scripts/buildPublicSite.ts";
 import {parseSnapshotCliArgs} from "../apps/site/scripts/produceSnapshots.ts";
 
 const opts={accountId:"a".repeat(32),bucket:"flamenode-storage",
@@ -292,6 +292,7 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     rowsRead: 17,
     rowsWritten: 0,
   }];
+  const expectedReceipts=structuredClone(receipts);
   const staticAssets = {
     totalFiles: 123,
     largestAssetBytes: 456,
@@ -333,11 +334,16 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
           elapsedMs: 12,
         },
       }),
-      run: async (command) => { commands.push(command); },
+      run: async (command) => {
+        commands.push(command);
+        receipts[0].rowsRead=999;
+        receipts[0].rowsWritten=1;
+        receipts.push({scope:"late"});
+      },
       checkBudget: (distDir) => { checkedDistDir = distDir; return staticAssets; },
     });
     assert.deepEqual(report.inventory, inventory);
-    assert.deepEqual(report.d1ReadReceipts, receipts);
+    assert.deepEqual(report.d1ReadReceipts, expectedReceipts);
     assert.equal(report.d1RowsRead, 17);
     assert.equal(report.d1RowsWritten, 0);
     assert.deepEqual(report.staticAssets, staticAssets);
@@ -345,7 +351,7 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
     assert.equal(commands.length, 1);
     assert.equal(logged.length, 1);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.inventory, inventory);
-    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, receipts);
+    assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.d1ReadReceipts, expectedReceipts);
     assert.equal(JSON.parse(logged[0]).buildPublicSite.d1RowsRead, 17);
     assert.equal(JSON.parse(logged[0]).buildPublicSite.d1RowsWritten, 0);
     assert.deepEqual(JSON.parse(logged[0]).buildPublicSite.staticAssets, staticAssets);
@@ -354,6 +360,29 @@ test("MIG-0509 U02: build report carries maximum D1 response bytes and exact sna
   }
 });
 
+
+test("MIG-0509: contradictory D1 row metrics stop before build or optional publication",async()=>{
+  const base={scope:"mirror:videos",statements:1,responseBytes:10,maxResponseBytes:10,rowsRead:7,rowsWritten:0};
+  const result=row=>({
+    snapshots:[],manifest:{schemaVersion:1,generation:"fixture",allowedKeys:[],blockedKeys:[]},
+    publicEventIds:[],rules:null,report:{generation:"fixture",trending:"produced",d1ReadReceipts:[row]},
+  });
+  let runs=0,budgets=0,gets=0,puts=0;
+  const bucket={async get(){gets++;return null;},async put(){puts++;}};
+  for(const damage of [
+    {rowsRead:-1},{rowsRead:1.5},{rowsRead:"7"},{rowsRead:Infinity},{rowsRead:NaN},{rowsRead:false},
+    {rowsWritten:1},{rowsWritten:-1},{rowsWritten:"0"},{rowsWritten:false},{rowsWritten:Infinity},
+  ]){
+    await assert.rejects(buildPublicSite(["--d1-api","--generation","fixture","--publish-api-artifacts"],{
+      produce:async()=>result({...base,...damage}),run:async()=>{runs++;},
+      checkBudget:()=>{budgets++;throw Error("unexpected budget");},apiArtifactBucket:bucket,
+    }),/invalid D1 row-count receipt/);
+    assert.deepEqual([runs,budgets,gets,puts],[0,0,0,0]);
+  }
+  assert.deepEqual(captureD1RowReceipts([{...base,rowsRead:undefined,rowsWritten:undefined}]),
+    [{...base,rowsRead:null,rowsWritten:null}]);
+  for(const bad of [null,{},[null],[[]],[,]])assert.throws(()=>captureD1RowReceipts(bad),/invalid D1 row-count receipt/);
+});
 
 test("MIG-0509 capacity receipt: 16,000-file target is distinct from the 18,000 warning threshold", async () => {
   const originalLog = console.log;

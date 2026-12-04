@@ -777,6 +777,7 @@ export function openD1HttpReader(options: {
   let totalResponseBytes = 0;
   let currentScope = "unscoped";
   const scopedReceipts = new Map<string, D1ReadReceipt>();
+  const pendingByScope = new Map<string, number>();
   const setScope = (scope: string): void => {
     if (typeof scope !== "string" || !/^[A-Za-z0-9:_-]{1,96}$/.test(scope)) {
       throw new RangeError("D1 read scope must be a short alphanumeric label");
@@ -784,7 +785,9 @@ export function openD1HttpReader(options: {
     currentScope = scope;
   };
   const readReceipts = (): D1ReadReceipt[] => [...scopedReceipts.values()]
-    .map((receipt) => ({ ...receipt }));
+    .map((receipt) => (pendingByScope.has(receipt.scope)
+      ? { ...receipt, rowsRead: null, rowsWritten: null }
+      : { ...receipt }));
   const statement = (sql: string, params: unknown[] = []): D1PreparedStatementLike => ({
     bind: (...next: unknown[]) => statement(sql, next),
     async all<T>() {
@@ -800,85 +803,98 @@ export function openD1HttpReader(options: {
       };
       receipt.statements += 1;
       scopedReceipts.set(scope, receipt);
-      let response: Response;
+      pendingByScope.set(scope, (pendingByScope.get(scope) ?? 0) + 1);
       try {
-        response = await fetchFn(url, {
-          method: "POST",
-          redirect: "error",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ sql, params }),
-          signal: AbortSignal.timeout(D1_HTTP_TIMEOUT_MS),
-        });
-      } catch {
-        throw new Error("D1 API request failed (network or timeout)");
-      }
-      // A well-formed success envelope is not proof of a complete direct read.
-      // Reject unexpected 2xx, partial receipts and adapter-followed redirects
-      // before consuming the body; retain ordinary non-2xx error-code handling.
-      if (response.redirected || (response.ok && (response.status !== 200 || response.headers.has("content-range")))) {
-        try { void response.body?.cancel().catch(() => {}); } catch { /* Preserve the controlled rejection. */ }
-        throw new Error(`D1 API query failed (status=${response.status}, incomplete or redirected response)`);
-      }
-      const body = await readD1HttpJsonResponse(response, MAX_D1_HTTP_RESPONSE_BYTES, (bytes) => {
-        totalResponseBytes += bytes;
-        receipt.responseBytes += bytes;
-        receipt.maxResponseBytes = Math.max(receipt.maxResponseBytes, bytes);
-      }) as {
-        success?: boolean;
-        result?: { success?: boolean; results?: T[]; meta?: { rows_read?: unknown; rows_written?: unknown } }[];
-        errors?: { code?: number; message?: string }[];
-      } | null;
-      // This client sends one SQL statement per request. Never interpret a
-      // malformed envelope or a multi-statement receipt as a successful read.
-      const first = Array.isArray(body?.result) && body.result.length === 1 ? body.result[0] : undefined;
-      // Success may omit the errors field or supply an empty array, but must
-      // not contradict itself with a nonempty or malformed error collection.
-      const noErrors = body?.errors === undefined || (Array.isArray(body.errors) && body.errors.length === 0);
-      if (!response.ok || body?.success !== true || !noErrors || first?.success !== true || !Array.isArray(first.results)) {
-        // Cloudflare errors are untrusted JSON. A malformed error collection
-        // must still report a controlled D1 API failure, not throw TypeError.
-        // Limit work on untrusted error arrays, not just the final message:
-        // a malformed upstream response may contain thousands of entries.
-        const codes = (Array.isArray(body?.errors) ? body.errors : [])
-          .slice(0, 64)
-          .flatMap((error) => error && typeof error === "object" &&
-            typeof error.code === "number" && Number.isSafeInteger(error.code) ? [error.code] : [])
-          .slice(0, 8)
-          .join(",");
-        throw new Error(`D1 API query failed (status=${response.status}${codes ? `, codes=${codes}` : ""})`);
-      }
-      // D1 returns per-query row accounting in meta. Missing or malformed metrics
-      // remain null in the receipt (never zero); a read-only build reporting writes
-      // is rejected rather than accepted as a harmless observation.
-      const rowsRead = safeD1RowCount(first.meta?.rows_read);
-      const rowsWritten = safeD1RowCount(first.meta?.rows_written);
-      if (rowsWritten !== null && rowsWritten > 0) {
-        throw new Error("D1 API read-only query reported rows_written");
-      }
-      receipt.rowsRead = addD1RowCount(receipt.rowsRead, rowsRead);
-      receipt.rowsWritten = addD1RowCount(receipt.rowsWritten, rowsWritten);
-
-      // Preserve the fixed CLI's transport-level COUNT rejection and use the
-      // same admission rule as the builder's generic adapter boundary.
-      if (fixedEventsIndex && fixedEventsIndexReads.get(sql)?.kind === "count") {
-        checkedEventsIndexCount(first.results, "D1 API invalid events-index count receipt");
-      }
-      // Bound response cardinality as well as request count. The SQL templates
-      // already impose these per-family limits; reject an inconsistent REST
-      // receipt before the CLI can serialize an oversized snapshot.
-      if (fixedEventsIndex) {
-        const kind = fixedEventsIndexReads.get(sql)?.kind;
-        const maxRows = kind === "staff" ? (params.length - 1) * 20
-          : kind === "junction" ? Math.min((params.length - 2) * 20, 1000)
-          : kind === "group" ? 50
-          : kind === "count" ? 1
-          : kind === "index" ? params.at(-1) as number
-          : 0;
-        if (first.results.length > maxRows) {
-          throw new Error("D1 API events-index row receipt exceeds limit");
+        let response: Response;
+        try {
+          response = await fetchFn(url, {
+            method: "POST",
+            redirect: "error",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ sql, params }),
+            signal: AbortSignal.timeout(D1_HTTP_TIMEOUT_MS),
+          });
+        } catch {
+          throw new Error("D1 API request failed (network or timeout)");
         }
+        // A well-formed success envelope is not proof of a complete direct read.
+        // Reject unexpected 2xx, partial receipts and adapter-followed redirects
+        // before consuming the body; retain ordinary non-2xx error-code handling.
+        if (response.redirected || (response.ok && (response.status !== 200 || response.headers.has("content-range")))) {
+          try { void response.body?.cancel().catch(() => {}); } catch { /* Preserve the controlled rejection. */ }
+          throw new Error(`D1 API query failed (status=${response.status}, incomplete or redirected response)`);
+        }
+        const body = await readD1HttpJsonResponse(response, MAX_D1_HTTP_RESPONSE_BYTES, (bytes) => {
+          totalResponseBytes += bytes;
+          receipt.responseBytes += bytes;
+          receipt.maxResponseBytes = Math.max(receipt.maxResponseBytes, bytes);
+        }) as {
+          success?: boolean;
+          result?: { success?: boolean; results?: T[]; meta?: { rows_read?: unknown; rows_written?: unknown } }[];
+          errors?: { code?: number; message?: string }[];
+        } | null;
+        // This client sends one SQL statement per request. Never interpret a
+        // malformed envelope or a multi-statement receipt as a successful read.
+        const first = Array.isArray(body?.result) && body.result.length === 1 ? body.result[0] : undefined;
+        // Success may omit the errors field or supply an empty array, but must
+        // not contradict itself with a nonempty or malformed error collection.
+        const noErrors = body?.errors === undefined || (Array.isArray(body.errors) && body.errors.length === 0);
+        if (!response.ok || body?.success !== true || !noErrors || first?.success !== true || !Array.isArray(first.results)) {
+          // Cloudflare errors are untrusted JSON. A malformed error collection
+          // must still report a controlled D1 API failure, not throw TypeError.
+          // Limit work on untrusted error arrays, not just the final message:
+          // a malformed upstream response may contain thousands of entries.
+          const codes = (Array.isArray(body?.errors) ? body.errors : [])
+            .slice(0, 64)
+            .flatMap((error) => error && typeof error === "object" &&
+              typeof error.code === "number" && Number.isSafeInteger(error.code) ? [error.code] : [])
+            .slice(0, 8)
+            .join(",");
+          throw new Error(`D1 API query failed (status=${response.status}${codes ? `, codes=${codes}` : ""})`);
+        }
+        // D1 returns per-query row accounting in meta. Missing or malformed metrics
+        // remain null in the receipt (never zero); a read-only build reporting writes
+        // is rejected rather than accepted as a harmless observation.
+        const rowsRead = safeD1RowCount(first.meta?.rows_read);
+        const rowsWritten = safeD1RowCount(first.meta?.rows_written);
+        if (rowsWritten !== null && rowsWritten > 0) {
+          throw new Error("D1 API read-only query reported rows_written");
+        }
+        receipt.rowsRead = addD1RowCount(receipt.rowsRead, rowsRead);
+        receipt.rowsWritten = addD1RowCount(receipt.rowsWritten, rowsWritten);
+
+        // Preserve the fixed CLI's transport-level COUNT rejection and use the
+        // same admission rule as the builder's generic adapter boundary.
+        if (fixedEventsIndex && fixedEventsIndexReads.get(sql)?.kind === "count") {
+          checkedEventsIndexCount(first.results, "D1 API invalid events-index count receipt");
+        }
+        // Bound response cardinality as well as request count. The SQL templates
+        // already impose these per-family limits; reject an inconsistent REST
+        // receipt before the CLI can serialize an oversized snapshot.
+        if (fixedEventsIndex) {
+          const kind = fixedEventsIndexReads.get(sql)?.kind;
+          const maxRows = kind === "staff" ? (params.length - 1) * 20
+            : kind === "junction" ? Math.min((params.length - 2) * 20, 1000)
+            : kind === "group" ? 50
+            : kind === "count" ? 1
+            : kind === "index" ? params.at(-1) as number
+            : 0;
+          if (first.results.length > maxRows) {
+            throw new Error("D1 API events-index row receipt exceeds limit");
+          }
+        }
+        return { results: first.results };
+      } catch (error) {
+        // A failed admitted query may have consumed provider rows without a
+        // usable receipt. Keep the whole scope unknown even after later successes.
+        receipt.rowsRead = null;
+        receipt.rowsWritten = null;
+        throw error;
+      } finally {
+        const pending = (pendingByScope.get(scope) ?? 1) - 1;
+        if (pending === 0) pendingByScope.delete(scope);
+        else pendingByScope.set(scope, pending);
       }
-      return { results: first.results };
     },
   });
   return {

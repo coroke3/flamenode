@@ -1660,6 +1660,44 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     }
   });
 
+  it("admitted pending or failed D1 reads cannot report complete zero or partial row totals", async () => {
+    const success = (read=7, written=0) => new Response(JSON.stringify({
+      success:true,result:[{success:true,results:[],meta:{rows_read:read,rows_written:written}}],
+    }));
+    for (const failure of ["network", "envelope", "positive-write", "success"]) {
+      let settle, calls=0;
+      const reader=openD1HttpReader({
+        accountId:ACCOUNT,databaseId:DATABASE,token:TOKEN,
+        fetchFn:async()=>{
+          calls++;
+          if(calls===2)return new Promise((resolve,reject)=>{settle=()=>{
+            if(failure==="network")reject(Error("fixture"));
+            else if(failure==="envelope")resolve(new Response(JSON.stringify({success:false}),{status:503}));
+            else resolve(success(7,failure==="positive-write"?1:0));
+          };});
+          return success();
+        },
+      });
+      reader.setScope("fixture");
+      await reader.db.prepare("SELECT 1").all();
+      const pending=reader.db.prepare("SELECT 2").all();
+      assert.equal(reader.readReceipts()[0].rowsRead,null);
+      assert.equal(reader.readReceipts()[0].rowsWritten,null);
+      await reader.db.prepare("SELECT 3").all();
+      assert.equal(reader.readReceipts()[0].rowsRead,null);
+      assert.equal(reader.readReceipts()[0].rowsWritten,null);
+      settle();
+      if(failure==="success")await pending;
+      else await assert.rejects(pending);
+      await reader.db.prepare("SELECT 4").all();
+      const [receipt]=reader.readReceipts();
+      assert.equal(receipt.statements,4);
+      assert.equal(receipt.rowsRead,failure==="success"?28:null);
+      assert.equal(receipt.rowsWritten,failure==="success"?0:null);
+      assert.equal(calls,4);
+    }
+  });
+
   it("read-only D1 receipt rejects a non-zero rows_written metric", async () => {
     const reader = openD1HttpReader({
       accountId: ACCOUNT,

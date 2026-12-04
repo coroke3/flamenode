@@ -84,6 +84,25 @@ export async function runBuildCommand({command,args,env}:BuildCommand):Promise<v
     child.on("close",code=>code===0?resolve():reject(new Error("build command failed with exit="+code)));
   });
 }
+// Capture the row evidence before any child command or optional publisher.
+// Historical injected receipts without row metrics remain unknown.
+export function captureD1RowReceipts(receipts: readonly D1ReadReceipt[] | undefined): D1ReadReceipt[] {
+  if (receipts === undefined) return [];
+  const invalid = () => new Error("public build aborted: invalid D1 row-count receipt");
+  if (!Array.isArray(receipts)) throw invalid();
+  const captured: D1ReadReceipt[] = [];
+  for (const receipt of receipts) {
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) throw invalid();
+    const {scope, statements, responseBytes, maxResponseBytes} = receipt;
+    const rowsRead = receipt.rowsRead ?? null;
+    const rowsWritten = receipt.rowsWritten ?? null;
+    if ((rowsRead !== null && (typeof rowsRead !== "number" || !Number.isSafeInteger(rowsRead) || rowsRead < 0)) ||
+        (rowsWritten !== null && rowsWritten !== 0)) throw invalid();
+    captured.push({scope, statements, responseBytes, maxResponseBytes, rowsRead, rowsWritten});
+  }
+  return captured;
+}
+
 function aggregateD1ReceiptRows(
   receipts: readonly { rowsRead: number | null; rowsWritten: number | null }[],
   field: "rowsRead" | "rowsWritten",
@@ -120,6 +139,9 @@ export async function buildPublicSite(
     const result=await produce([...args,"--out",snapshotDir],{env,fetchFn:options.fetchFn,quiet:true});
     // Required content includes trending. Missing R2 object is not replaced with arbitrary fake data.
     if(result.report.trending==="missing")throw new Error("public build aborted: trending snapshot is unavailable");
+    const d1ReadReceipts = captureD1RowReceipts(result.report.d1ReadReceipts);
+    const d1RowsRead = aggregateD1ReceiptRows(d1ReadReceipts, "rowsRead");
+    const d1RowsWritten = aggregateD1ReceiptRows(d1ReadReceipts, "rowsWritten");
     const childEnv=safeBuildEnv(env,snapshotDir,result.manifest.generation);
     const run=options.run??runBuildCommand;
     const npm=process.platform==="win32"?"npm.cmd":"npm";
@@ -154,11 +176,10 @@ export async function buildPublicSite(
       margin:STATIC_ASSET_CAPACITY_TARGET_FILES-budget.totalFiles,
       status:budget.totalFiles<=STATIC_ASSET_CAPACITY_TARGET_FILES?"WITHIN_TARGET":"OVER_TARGET",
     } as const;
-    const d1ReadReceipts = result.report.d1ReadReceipts ?? [];
     const report={keys:result.report.keys,bytes:result.report.bytes,d1Statements:result.report.d1Statements,
       d1ResponseBytes:result.report.d1ResponseBytes??null,
-      d1RowsRead:aggregateD1ReceiptRows(d1ReadReceipts, "rowsRead"),
-      d1RowsWritten:aggregateD1ReceiptRows(d1ReadReceipts, "rowsWritten"),
+      d1RowsRead,
+      d1RowsWritten,
       d1ReadReceipts,
       inventory:result.report.inventory,
       mirrorTables:result.report.mirrorTables??{},
