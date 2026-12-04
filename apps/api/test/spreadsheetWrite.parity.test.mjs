@@ -26,7 +26,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
   const { app } = await import("../src/app.ts");
   const { invalidateSpreadsheetCaches } = await import("../src/routes/admin/spreadsheet/catalog.ts");
-  const { invalidateSpreadsheetWriteCaches } = await import("../src/routes/admin/spreadsheet/write.ts");
+  const { invalidateSpreadsheetWriteCaches, resolveSpreadsheetWriteTableContext } = await import("../src/routes/admin/spreadsheet/write.ts");
   const currentDiscovery = await import("../../../src/lib/admin/spreadsheet/discovery.ts");
   const currentColumns = await import("../../../src/lib/admin/spreadsheet/tableContext.ts");
   const currentDataRoute = await import("../../../app/api/admin/spreadsheet/data/route.ts");
@@ -2056,6 +2056,12 @@ if (runUnderRootTsx(import.meta.url)) {
           .map(row => row.from);
         for (const [faultIndex, fault] of methodFaults.entries()) {
           resetAllCaches();
+          // Keep this original member-only receipt matrix on the warm path.
+          // Separate cold tagged-receipt tests cover fusion.
+          if (snapshotCte) {
+            honoD1.prepare = originalPrepare;
+            await resolveSpreadsheetWriteTableContext(honoD1, "video_members");
+          }
           const prior = injected;
           let actualReadError = null;
           honoD1.prepare = sql => {
@@ -4066,6 +4072,83 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("MIG-0638 RH-004: cold member PATCH binds effective FK and preserves release targets", async () => {
+    const { curSqlite, honoSqlite, honoD1, callHono, callCurrent } = createFixture();
+    const originalPrepare = honoD1.prepare;
+    const state = () => ({
+      rows: honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
+      audits: allAudits(honoSqlite), queue: allQueueRows(honoSqlite),
+    });
+    let reads = 0, getterCalls = 0;
+    try {
+      for (const [column, value] of [["name", "Renamed 日本"], ["video_id", "av-overflow"]]) {
+        const payload = { table: "video_members", primaryKey: { id: "vm-1" }, column, value };
+        resetAllCaches();
+        const before = state(), stats = { ...honoD1.stats };
+        honoD1.prepare = statement => {
+          const stmt = originalPrepare(statement);
+          if (!statement.startsWith("WITH member_receipt AS (")) return stmt;
+          return { ...stmt, bind(...args) {
+            assert.deepEqual(args.slice(0, 3), ["vm-1", column, value]);
+            assert.equal(args.length, 11);
+            const bound = stmt.bind(...args);
+            return { ...bound, async all() {
+              reads++;
+              const receipt = await bound.all();
+              const members = receipt.results.filter(row => row.__mig0638_catalog_count === null);
+              assert.ok(members.length > 0);
+              assert.ok(members.every(row => row.video_id === "av-pending-1"));
+              assert.ok(members.every(row => row.__mig0638_fk_0_expected ===
+                (column === "video_id" ? value : "av-pending-1")));
+              return { ...receipt, results: receipt.results.map(row =>
+                row.__mig0638_catalog_count !== null ? row :
+                Object.defineProperty({ ...row }, "__mig0638_fk_0_expected", {
+                  get() { getterCalls++; return "av-pending-1"; },
+                })) };
+            } };
+          } };
+        };
+        const denied = await callHono("PATCH", "/data", payload);
+        assert.equal(denied.status, 500, denied.text);
+        assert.deepEqual(denied.body, { error: "internal_error" });
+        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.batches, stats.batches);
+        assert.equal(honoD1.stats.writes, stats.writes);
+        assert.deepEqual(state(), before);
+        assert.equal(getterCalls, 0);
+        // Failure must not warm the catalog; recover without a cache reset.
+        honoD1.prepare = statement => {
+          if (statement.startsWith("WITH member_receipt AS (")) reads++;
+          return originalPrepare(statement);
+        };
+        const nextStats = { ...honoD1.stats }, priorReads = reads;
+        const cur = await callCurrent(currentDataRoute, "PATCH", "/data", payload);
+        const hono = await callHono("PATCH", "/data", payload);
+        assert.equal(hono.status, 200, hono.text);
+        assert.equal(hono.status, cur.status);
+        assert.deepEqual(hono.body, cur.body);
+        assert.equal(reads, priorReads + 1);
+        assert.equal(honoD1.stats.reads - nextStats.reads, 4);
+        assert.equal(honoD1.stats.batches - nextStats.batches, 1);
+        assert.equal(honoD1.stats.writes, nextStats.writes);
+        assert.deepEqual(honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
+          curSqlite.prepare("SELECT * FROM video_members ORDER BY id").all());
+        for (const field of ["table_name", "target_id", "operation", "before_json", "after_json",
+          "changed_keys_json", "inverse_patch_json", "actor_user_id", "retention_class",
+          "context", "payload_size_bytes"]) {
+          assert.equal(latestAudit(honoSqlite)[field], latestAudit(curSqlite)[field], field);
+        }
+        assert.deepEqual(allQueueRows(honoSqlite), allQueueRows(curSqlite));
+      }
+      assert.equal(reads, 4);
+    } finally {
+      honoD1.prepare = originalPrepare;
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
   test("MIG-0638 T06: cold/warm CRUD, FK, release and signed import read accounting (#893)", async (t) => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
@@ -4159,7 +4242,7 @@ if (runUnderRootTsx(import.meta.url)) {
               assert.equal(body.pendingPublicReflection, true);
               assert.equal(tableRows("video_members").find(row => row.id === id).name, name);
               assertMemberQueue(beforeActive, video, linked);
-            });
+            }, 0);
         }
       }
 
@@ -4193,7 +4276,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(body.pendingPublicReflection, true);
           assert.equal(tableRows("video_members").find(row => row.id === "vm-1").video_id, targetVideo);
           assertQueueAdvanced(beforeActive, ["video:" + targetVideo, "users_index:global", "event_release:a-open"]);
-        });
+        }, 0);
       }
 
       // Non-enqueue cases must run with existing active targets, otherwise a
