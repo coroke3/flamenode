@@ -46,3 +46,51 @@ test("MIG-0651 SA-089: normalized duplicate precedence and ordered chapter proje
   assert.deepEqual([...stored.chaptersByIndex], [[0, a], [1, b]]);
   assert.deepEqual([...submitted.chaptersByIndex], [[0, edited], [1, []]]);
 });
+
+test("MIG-0651 SA-089: member reorder, removal and new rows preserve chapter identity and order", () => {
+  const member = (name, x_user_id = "") => Object.freeze({
+    name, x_user_id, role: "", comment: "", chapters: Object.freeze([]),
+  });
+  const chapter = n => Object.freeze([Object.freeze({
+    time_seconds: n, label: String(n), note: "", order_index: 0,
+  })]);
+  const make = (members, entries) => Object.freeze({
+    members: Object.freeze(members), chaptersByIndex: new Map(entries),
+  });
+  const a = chapter(10), b = chapter(20), c = chapter(30), edited = chapter(40);
+  const originals = [member("Ａｌｐｈａ"), member("Beta", "beta"), member("Gamma", "gamma")];
+  const stored = make(originals, [[2, c], [0, a], [1, b]]);
+  const variants = [member("alpha"), member("Renamed Beta", " @BETA "), member("Gamma", "GAMMA")];
+  const selections = [[], [0], [1], [2], [0, 1], [1, 0], [0, 2], [2, 0], [1, 2], [2, 1],
+    [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (const order of selections) {
+    for (const editMask of [0, 1, 2, 3, 4, 5, 6, 7]) {
+      for (const freshPosition of [-1, 0, order.length]) {
+        for (const freshHasChapters of [false, true]) {
+          const sequence = order.slice();
+          if (freshPosition >= 0) sequence.splice(freshPosition, 0, 3);
+          const originalChapters = [a, b, c];
+          const members = sequence.map(i => i === 3 ? member("New member", "new") : variants[i]);
+          const entries = sequence.map((i, at) => [at, i === 3
+            ? (freshHasChapters ? edited : Object.freeze([]))
+            : ((editMask & (1 << i)) ? edited : Object.freeze([]))]);
+          const submitted = make(members, entries);
+          const result = remapMemberChaptersByIdentity(stored, submitted);
+          assert.equal(result.ok, true);
+          const expectedSubmitted = sequence.flatMap((i, at) => i === 3 ? [] : [[at, originalChapters[i]]]);
+          const expectedBaseline = order.map(i => [i, (editMask & (1 << i)) ? edited : originalChapters[i]]);
+          for (const [i, chapters] of stored.chaptersByIndex) {
+            if (!order.includes(i)) expectedBaseline.push([i, chapters]);
+          }
+          assert.deepEqual([...result.bySubmittedIndex], expectedSubmitted);
+          assert.deepEqual([...result.byBaselineIndex], expectedBaseline);
+          assert.equal(result.unmatchedSubmittedWithChapters, freshPosition >= 0 && freshHasChapters);
+          for (const [i, chapters] of expectedSubmitted) assert.strictEqual(result.bySubmittedIndex.get(i), chapters);
+          for (const [i, chapters] of expectedBaseline) assert.strictEqual(result.byBaselineIndex.get(i), chapters);
+          assert.deepEqual([...stored.chaptersByIndex], [[2, c], [0, a], [1, b]]);
+          assert.deepEqual([...submitted.chaptersByIndex], entries);
+        }
+      }
+    }
+  }
+});
