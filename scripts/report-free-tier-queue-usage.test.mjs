@@ -852,3 +852,83 @@ test("Queue averages reject nonzero values rounded to zero", async () => {
     assert.equal(report.status,"NOT_VERIFIED");
   }
 });
+
+
+test("invalid operations retain only independent positive Queue warnings", () => {
+  const instant = DATE + "T00:00:00.000Z";
+  const overBacklog = backlogRows([["queue-a", instant, 4, 25_000_000_001]]);
+  const overConcurrency = concurrencyRows([["queue-b", instant, 251]]);
+  const badOperations = [
+    [undefined, "missing_operations_dataset"],
+    [[], "missing_operations_dataset"],
+    [{}, "missing_operations_dataset"],
+    [Array(MAX_QUEUE_ANALYTICS_ROWS).fill(null), "analytics_row_limit_reached"],
+    [rows([["", "WriteMessage", 1, 1]]), "malformed_queue_dimension"],
+    [rows([["queue-a", "PurgeMessage", 1, 1]]), "unknown_action_type"],
+    [rows([["queue-a", "WriteMessage", null, 1]]), "malformed_operation_count"],
+    [rows([["queue-a", "WriteMessage", 1, -1]]), "malformed_operation_bytes"],
+    [rows([["queue-a", "WriteMessage", 1, 1], ["queue-a", "WriteMessage", 2, 2]]), "duplicate_operation_group"],
+    [rows([["queue-a", "WriteMessage", Number.MAX_SAFE_INTEGER, 1], ["queue-b", "WriteMessage", 1, 1]]), "operation_aggregate_overflow"],
+    [rows([["queue-a", "WriteMessage", 1, Number.MAX_SAFE_INTEGER], ["queue-b", "WriteMessage", 1, 1]]), "operation_aggregate_overflow"],
+  ];
+  for (const [bad, reason] of badOperations) {
+    const report = buildQueueUsageReport({ date: DATE, rows: bad,
+      backlogRows: overBacklog, consumerConcurrencyRows: overConcurrency });
+    assert.equal(report.reason, reason);
+    assert.equal(report.status, "NOT_VERIFIED");
+    assert.equal(report.acceptance, "NOT_VERIFIED");
+    assert.equal(report.analytics, null);
+    assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
+    assert.equal(report.partialWarning.status, "NOT_VERIFIED");
+    assert.equal(report.partialWarning.observedStatus, "POTENTIAL_OVER_LIMIT");
+    assert.equal(report.partialWarning.backlog.maxObservedSampleAverageBytes, 25_000_000_001);
+    assert.equal(report.partialWarning.consumerConcurrency.maxObservedSampleAverageConcurrency, 251);
+    assert.equal(report.partialWarning.consumerConcurrency.warningBasis.includes("push-based only"), true);
+    assert.equal(Object.hasOwn(report.partialWarning, "operations"), false);
+  }
+  const reportFor = (extra) => buildQueueUsageReport({ date: DATE, rows: [], ...extra });
+  const atLimits = reportFor({
+    backlogRows: backlogRows([["queue-a", instant, 1, 25_000_000_000]]),
+    consumerConcurrencyRows: concurrencyRows([["queue-b", instant, 250]]),
+  });
+  assert.equal(atLimits.observedStatus, "NOT_VERIFIED");
+  assert.equal(Object.hasOwn(atLimits, "partialWarning"), false);
+  const invalidBacklog = reportFor({
+    backlogRows: [...overBacklog, ...overBacklog],
+    consumerConcurrencyRows: overConcurrency,
+  });
+  assert.equal(Object.hasOwn(invalidBacklog.partialWarning, "backlog"), false);
+  assert.equal(invalidBacklog.partialWarning.consumerConcurrency.maxObservedSampleAverageConcurrency, 251);
+  const invalidConcurrency = reportFor({
+    backlogRows: overBacklog,
+    consumerConcurrencyRows: [...overConcurrency, ...overConcurrency],
+  });
+  assert.equal(Object.hasOwn(invalidConcurrency.partialWarning, "consumerConcurrency"), false);
+  assert.equal(invalidConcurrency.partialWarning.backlog.maxObservedSampleAverageBytes, 25_000_000_001);
+  const malformed = reportFor({backlogRows: [...overBacklog, null], consumerConcurrencyRows: [...overConcurrency, null]});
+  assert.equal(Object.hasOwn(malformed, "partialWarning"), false);
+  const capped = reportFor({backlogRows: Array(MAX_QUEUE_ANALYTICS_ROWS).fill(overBacklog[0]), consumerConcurrencyRows: overConcurrency});
+  assert.equal(Object.hasOwn(capped.partialWarning, "backlog"), false);
+  assert.equal(capped.partialWarning.consumerConcurrency.maxObservedSampleAverageConcurrency, 251);
+  const invalidDate = buildQueueUsageReport({ date: "2026-02-30", rows: [], backlogRows: overBacklog, consumerConcurrencyRows: overConcurrency });
+  assert.equal(invalidDate.reason, "invalid_utc_date");
+  assert.equal(Object.hasOwn(invalidDate, "partialWarning"), false);
+});
+
+test("partial Queue count warning uses the deduplicated union of valid queried datasets only", () => {
+  const instant = DATE + "T00:00:00.000Z";
+  const backlog = backlogRows(Array.from({length: 6000}, (_, i) => ["q" + i, instant, 0, 0]));
+  const concurrency = concurrencyRows(Array.from({length: 4000}, (_, i) => ["q" + (i + 6000), instant, 0]));
+  const delayed = delayedBacklogRows([["q0", instant, 1], ["q10000", instant, 1]]);
+  const base = { date: DATE, rows: [], backlogRows: backlog, consumerConcurrencyRows: concurrency, delayedBacklogRows: delayed };
+  const equal = buildQueueUsageReport({...base, delayedBacklogQueried: false});
+  assert.equal(equal.observedStatus, "NOT_VERIFIED");
+  assert.equal(Object.hasOwn(equal, "partialWarning"), false);
+  const above = buildQueueUsageReport(base);
+  assert.equal(above.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(above.acceptance, "NOT_VERIFIED");
+  assert.equal(above.analytics, null);
+  assert.deepEqual(above.partialWarning.queues, { observedLowerBound: 10_001, includedPerAccount: 10_000 });
+  const invalid = buildQueueUsageReport({...base, delayedBacklogRows: [...delayed, delayed[0]]});
+  assert.equal(Object.hasOwn(invalid, "partialWarning"), false);
+});

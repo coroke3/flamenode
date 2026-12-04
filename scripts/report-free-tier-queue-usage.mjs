@@ -324,9 +324,50 @@ function summarizeDelayedBacklogDataset(rows, date) {
 
 export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogRows, delayedBacklogQueried = true, consumerConcurrencyRows }) {
   if (!isCanonicalUtcDate(date)) return baseReport(date, "invalid_utc_date");
-  if (!Array.isArray(rows) || rows.length === 0) return baseReport(date, "missing_operations_dataset");
+  // Operations can be unavailable while independently validated adaptive
+  // datasets contain positive warnings. Never promote partial data to PASS.
+  const failOperations = (reason, details) => {
+    const report = baseReport(date, reason, details);
+    const backlog = summarizeBacklogDataset(backlogRows, date);
+    const delayed = delayedBacklogQueried
+      ? summarizeDelayedBacklogDataset(delayedBacklogRows, date) : null;
+    const concurrency = summarizeConsumerConcurrencyDataset(consumerConcurrencyRows, date);
+    const partialWarning = {};
+    if (backlog.observedStatus === "POTENTIAL_OVER_LIMIT") {
+      partialWarning.backlog = {
+        source: backlog.source,
+        maxObservedSampleAverageBytes: backlog.maxObservedSampleAverageBytes,
+        perQueueBacklogLimitBytes: backlog.perQueueBacklogLimitBytes,
+      };
+    }
+    if (concurrency.observedStatus === "POTENTIAL_OVER_LIMIT") {
+      partialWarning.consumerConcurrency = {
+        source: concurrency.source,
+        maxObservedSampleAverageConcurrency: concurrency.maxObservedSampleAverageConcurrency,
+        pushConsumerConcurrencyLimit: concurrency.pushConsumerConcurrencyLimit,
+        warningBasis: concurrency.warningBasis,
+      };
+    }
+    const ids = new Set();
+    for (const dataset of [backlog, delayed, concurrency]) {
+      for (const item of dataset?.byQueue ?? []) ids.add(item.queueID);
+    }
+    if (ids.size > QUEUE_FREE_TIER_LIMITS.queuesPerAccount) {
+      partialWarning.queues = {
+        observedLowerBound: ids.size,
+        includedPerAccount: QUEUE_FREE_TIER_LIMITS.queuesPerAccount,
+      };
+    }
+    if (Object.keys(partialWarning).length === 0) return report;
+    return {
+      ...report,
+      observedStatus: "POTENTIAL_OVER_LIMIT",
+      partialWarning: { status: "NOT_VERIFIED", observedStatus: "POTENTIAL_OVER_LIMIT", ...partialWarning },
+    };
+  };
+  if (!Array.isArray(rows) || rows.length === 0) return failOperations("missing_operations_dataset");
   if (rows.length >= MAX_QUEUE_ANALYTICS_ROWS) {
-    return baseReport(date, "analytics_row_limit_reached", { rowLimit: MAX_QUEUE_ANALYTICS_ROWS });
+    return failOperations("analytics_row_limit_reached", { rowLimit: MAX_QUEUE_ANALYTICS_ROWS });
   }
 
   const totals = {
@@ -350,10 +391,10 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
         typeof actionType !== "string" ||
         (rawConsumerType !== null && typeof rawConsumerType !== "string") ||
         (rawOutcome !== null && typeof rawOutcome !== "string")) {
-      return baseReport(date, "malformed_queue_dimension");
+      return failOperations("malformed_queue_dimension");
     }
     if (!Object.hasOwn(ACTION_TYPES, actionType)) {
-      return baseReport(date, "unknown_action_type", { actionType });
+      return failOperations("unknown_action_type", { actionType });
     }
     const action = ACTION_TYPES[actionType];
     const consumerType = rawConsumerType === "worker" || rawConsumerType === "http"
@@ -374,18 +415,18 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
     }
     const operations = finiteNonNegative(row?.sum?.billableOperations);
     const bytes = finiteNonNegative(row?.sum?.bytes);
-    if (operations === null) return baseReport(date, "malformed_operation_count", { queueID, actionType });
-    if (bytes === null) return baseReport(date, "malformed_operation_bytes", { queueID, actionType });
+    if (operations === null) return failOperations("malformed_operation_count", { queueID, actionType });
+    if (bytes === null) return failOperations("malformed_operation_bytes", { queueID, actionType });
 
     const key = JSON.stringify([queueID, actionType, rawConsumerType, rawOutcome]);
-    if (seen.has(key)) return baseReport(date, "duplicate_operation_group", { queueID, actionType });
+    if (seen.has(key)) return failOperations("duplicate_operation_group", { queueID, actionType });
     seen.add(key);
 
     const nextTotal = addWithinSafeRange(totals.total, operations);
     const nextAction = addWithinSafeRange(totals[action], operations);
     const nextBytes = addWithinSafeRange(totals.bytes, bytes);
     if (nextTotal === null || nextAction === null || nextBytes === null) {
-      return baseReport(date, "operation_aggregate_overflow", { queueID, actionType });
+      return failOperations("operation_aggregate_overflow", { queueID, actionType });
     }
     totals.total = nextTotal;
     totals[action] = nextAction;
@@ -404,20 +445,20 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
     const queueOperations = addWithinSafeRange(current.operations, operations);
     const queueBytes = addWithinSafeRange(current.bytes, bytes);
     if (queueOperations === null || queueBytes === null) {
-      return baseReport(date, "queue_aggregate_overflow", { queueID });
+      return failOperations("queue_aggregate_overflow", { queueID });
     }
     current.operations = queueOperations;
     current.bytes = queueBytes;
     if (action !== "write") {
       const consumerBucket = consumerType ?? "unattributed";
       const consumerTotal = addWithinSafeRange(current.billableOperationsByConsumerType[action][consumerBucket], operations);
-      if (consumerTotal === null) return baseReport(date, "consumer_attribution_overflow", { queueID, actionType });
+      if (consumerTotal === null) return failOperations("consumer_attribution_overflow", { queueID, actionType });
       current.billableOperationsByConsumerType[action][consumerBucket] = consumerTotal;
     }
     if (action === "delete") {
       const outcomeBucket = outcome ?? "unattributed";
       const outcomeTotal = addWithinSafeRange(current.deleteBillableOperationsByOutcome[outcomeBucket], operations);
-      if (outcomeTotal === null) return baseReport(date, "delete_outcome_overflow", { queueID });
+      if (outcomeTotal === null) return failOperations("delete_outcome_overflow", { queueID });
       current.deleteBillableOperationsByOutcome[outcomeBucket] = outcomeTotal;
     }
     byQueue.set(queueID, current);
