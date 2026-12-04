@@ -604,3 +604,47 @@ test("MIG-0627 U02a: sitemap captures the bounded index candidate set before det
     if (access) assert.equal(access.options.metrics.reads, 0);
   }
 });
+
+test("MIG-0627 U02a: exact 500-candidate sitemap envelope preserves read counts, canonical aliases and row order", async () => {
+  const detailKey = id => "snapshot/video-detail/" + id + ".json";
+  const ids = Array.from({ length: 500 }, (_, i) => "vid-cap-" + i);
+  const raw = FIXTURE_VIDEO_DETAIL_PAYLOADS["vid-bbb"];
+  for (const mixed of [false, true]) {
+    const fixture = accessWith();
+    const manifest = fixture.access.options.manifest;
+    const expected = ids.filter((_, i) => !mixed || i % 4 < 2);
+    const expectedIds = new Set(expected);
+    const payloads = new Map();
+    const expectedPages = [];
+    for (const [i, id] of ids.entries()) {
+      const key = detailKey(id);
+      const youtubeId = i % 2 === 0 ? "Y" + String(i).padStart(10, "0") : null;
+      if (!mixed || i % 4 !== 3) manifest.allowedKeys.push(key);
+      if (mixed && i % 4 === 2) manifest.blockedKeys.push(key);
+      if (!expectedIds.has(id)) continue;
+      const detail = { ...raw, video: { ...raw.video, id, youtube_video_id: youtubeId } };
+      payloads.set(key, buildEnvelope(detail, { key }));
+      const slug = youtubeId ?? id;
+      expectedPages.push({ videoId: id, canonicalSlug: slug, slug, youtubeId });
+    }
+    fixture.access.source.read = async key => {
+      fixture.reads.push(key);
+      assert.ok(payloads.has(key), "every detail read must correspond to an admitted candidate");
+      return payloads.get(key);
+    };
+    const candidates = new Set(ids);
+    const actual = await loadSitemapCanonicalVideoPages(fixture.access, candidates);
+    assert.deepEqual(actual, expectedPages);
+    assert.deepEqual(fixture.reads, expected.map(detailKey));
+    assert.equal(fixture.metrics.reads, expected.length);
+    assert.equal(fixture.metrics.accepted, expected.length);
+    assert.equal(fixture.metrics.rejected, 0);
+    assert.deepEqual([...candidates], ids);
+    const rows = Object.freeze([...ids].reverse().map((id, i) => Object.freeze({
+      id, youtube_video_id: "AAAAAAAAAAA", scheduled_time: 1760000000 + i,
+    })));
+    const aliases = new Map(expectedPages.map(page => [page.videoId, page.youtubeId]));
+    assert.deepEqual(sitemapRowsForEmittedVideoPages(rows, actual),
+      rows.filter(row => expectedIds.has(row.id)).map(row => ({ ...row, youtube_video_id: aliases.get(row.id) })));
+  }
+});
