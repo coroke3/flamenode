@@ -2326,8 +2326,12 @@ export function authJsSessionResponseMismatch(spec, body, headers, d1, rows) {
     if (d1 !== expectedRows.length || !Array.isArray(rows) ||
         rows.length !== expectedRows.length || !expectedRows.every((value, i) =>
           Object.hasOwn(rows, i) && rows[i] === value)) return true;
-    const mediaType = (headers.get("content-type") ?? "").split(";", 1)[0].trim().toLowerCase();
-    if (mediaType !== "application/json") return true;
+    // Content-Type is a singleton receipt. Validate the whole field, not
+    // just the prefix before a parameter (Headers joins repeated fields).
+    // A quoted parameter may contain commas or semicolons legitimately.
+    const contentType = headers.get("content-type") ?? "";
+    const jsonMediaType = /^[ \t]*application\/json(?:[ \t]*;[ \t]*[!#$%&'*+.^_`|~0-9a-z-]+[ \t]*=[ \t]*(?:[!#$%&'*+.^_`|~0-9a-z-]+|"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"))*[ \t]*$/i;
+    if (!jsonMediaType.test(contentType)) return true;
     const parsed = JSON.parse(Buffer.from(body).toString("utf8"));
     if (user) {
       if (parsed?.user?.id !== (banned ? "bench-authjs-banned" : "bench-admin") ||

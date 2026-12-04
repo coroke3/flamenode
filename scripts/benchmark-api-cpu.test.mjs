@@ -3970,6 +3970,57 @@ test("MIG-0804: opt-in Auth.js fresh session diagnostic has strict receipts and 
   assert.equal(seen.length,2);
 });
 
+test("MIG-0804: Auth.js diagnostic requires one complete JSON media type receipt", () => {
+  const name = "__Secure-authjs.session-token";
+  const valid = [
+    "application/json", "Application/JSON; charset=utf-8",
+    "application/json ; charset=UTF-8", 'application/json; charset="utf-8"',
+    'application/json; note="one,two;three"; charset=utf-8',
+    'application/json; note="escaped\\\"quote,comma"',
+    'application/json; note=""', "application/json; x=token!#$%&'*+.^_`|~-",
+  ];
+  const invalid = [
+    null, "", "text/plain", "application/jsonp", "application/problem+json",
+    "application/json, application/json", "application/json; charset=utf-8, text/html",
+    "application/json; charset=utf-8, application/json; charset=utf-8",
+    'application/json; note="one,two", application/json',
+    'application/json; note="one,two', 'application/json; note="a" trailing',
+    "application/json; charset", "application/json; charset=", "application/json; =utf-8",
+    "application/json; charset=utf 8", "application/json; charset=utf-8;",
+  ];
+  for (const state of ["user", "banned", "none", "anonymous"]) {
+    const banned = state === "banned", user = state === "user" || banned;
+    const anonymous = state === "anonymous", token = anonymous ? null : "fixture-token";
+    const spec = { expectAuthJsSession: { state, token } };
+    const body = Buffer.from(JSON.stringify(user ? {
+      user: { id: banned ? "bench-authjs-banned" : "bench-admin", role: banned ? "user" : "admin",
+        is_banned: banned ? 1 : 0, active_x_user_id: banned ? null : "bench-x" },
+      expires: "2031-01-01T00:00:00.000Z",
+    } : null));
+    const base = new Headers({ "cache-control": "private, no-cache, no-store" });
+    if (!anonymous) base.append("set-cookie", name + "=" + (user ? token : "") + "; " +
+      (user ? "Expires=Wed, 01 Jan 2031 00:00:00 GMT" : "Max-Age=0") + "; Path=/; HttpOnly; Secure; SameSite=Lax");
+    const rows = anonymous ? [] : [user ? 1 : 0];
+    for (const [values, expected] of [[valid, false], [invalid, true]]) {
+      for (const value of values) {
+        const headers = new Headers(base);
+        if (value !== null) headers.set("content-type", value);
+        assert.equal(authJsSessionResponseMismatch(spec, body, headers, rows.length, rows), expected,
+          state + ": " + value);
+      }
+    }
+    for (const first of valid) {
+      for (const second of ["application/json", "text/html", "text/plain; charset=utf-8", "application/problem+json"]) {
+        const headers = new Headers(base);
+        headers.append("content-type", first);
+        headers.append("content-type", second);
+        assert.equal(authJsSessionResponseMismatch(spec, body, headers, rows.length, rows), true,
+          state + ": " + headers.get("content-type"));
+      }
+    }
+  }
+});
+
 test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fresh cold recorder", async () => {
   const plan = { adminToken:"authjs-benchmark", authJsSession:true };
   const defaults = buildScenarios({adminToken:"authjs-benchmark"});
