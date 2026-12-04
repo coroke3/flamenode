@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget, checkQueueTopology } from "./free-tier-worker-configs.mjs";
+import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget, checkQueueTopology, checkStaticAssetsBypassWorker } from "./free-tier-worker-configs.mjs";
 import { WORKER_TARGETS } from "./new-worker-dry-run.mjs";
 
 function withFixture(run) {
@@ -25,6 +25,32 @@ function withFixture(run) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("static asset bypass must be an explicit boolean in the assets table", () => {
+  for (const valid of [
+    "[assets]\nrun_worker_first = false",
+    "  [ assets ] # comment\n  run_worker_first = false # bypass",
+    "[assets]\nrun_worker_first = false\n[vars]\nrun_worker_first = true",
+    "name = \"example\"\n[assets]\nbinding = \"ASSETS\"\nrun_worker_first = false\n[vars]\nrun_worker_first = false",
+  ]) assert.doesNotThrow(() => checkStaticAssetsBypassWorker(valid));
+
+  for (const invalid of [
+    "[assets]\nrun_worker_first = true\n[vars]\nrun_worker_first = false",
+    "[assets]\nbinding = \"ASSETS\"\n[vars]\nrun_worker_first = false",
+    "[assets]\nrun_worker_first = \"false\"",
+    "[assets]\nrun_worker_first = [\"/*\"]\n[vars]\nrun_worker_first = false",
+    "run_worker_first = false\n[assets]\nbinding = \"ASSETS\"",
+    "[vars]\nrun_worker_first = false",
+    "[assets]\n# run_worker_first = false",
+  ]) assert.throws(() => checkStaticAssetsBypassWorker(invalid), /must be explicitly false/);
+
+  assert.throws(() => checkStaticAssetsBypassWorker(
+    "[assets]\nrun_worker_first = true\nrun_worker_first = false",
+  ), /Duplicate Wrangler key/);
+  assert.throws(() => checkStaticAssetsBypassWorker(
+    "[assets]\nrun_worker_first = true\n[assets]\nrun_worker_first = false",
+  ), /Duplicate Wrangler table/);
+});
 
 test("free-tier audit includes CURRENT and all TARGET Worker configs", () => {
   withFixture((root) => {

@@ -118,6 +118,13 @@ function readBudgetTables(configText) {
   return tables;
 }
 
+/** Require an explicit boolean false in the actual [assets] table. */
+export function checkStaticAssetsBypassWorker(configText) {
+  const assets = readBudgetTables(configText).find(({ name }) => name === "assets");
+  assert.equal(assets?.entries.get("run_worker_first")?.raw, "false",
+    "Root Wrangler [assets].run_worker_first must be explicitly false (budget audit)");
+}
+
 export function parseCronExpressions(configText) {
   return readBudgetTables(configText).filter(({ name }) => name === "triggers").flatMap(({ entries }) => {
     const tokens = entries.get("crons")?.arrayTokens;

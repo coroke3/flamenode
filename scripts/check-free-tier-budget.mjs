@@ -8,6 +8,7 @@ import {
   parseCronExpressions,
   checkQueueConsumerBudget,
   checkQueueTopology,
+  checkStaticAssetsBypassWorker,
   readWorkerConfigs,
 } from "./free-tier-worker-configs.mjs";
 import {
@@ -57,7 +58,7 @@ assertOfficialResourceReporterLimits({
 
 const workerConfigs = readWorkerConfigs(REPO_ROOT);
 const rootWrangler = workerConfigs[0].text;
-assert.match(rootWrangler, /^\[assets\][\s\S]*?^run_worker_first\s*=\s*false\s*$/m);
+checkStaticAssetsBypassWorker(rootWrangler);
 for (const config of workerConfigs) {
   assert.doesNotMatch(
     config.text,
