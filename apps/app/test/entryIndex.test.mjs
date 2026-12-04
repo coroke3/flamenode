@@ -509,6 +509,69 @@ test("MIG-0716 U01b: aborted initial entry cycles cannot publish a late result",
   }
 });
 
+test("MIG-0716 U01b: abort between Entry receipt resolution and consumption cannot publish stale outcomes", async () => {
+  const option = (slotted, id) => ({
+    id, title: id, parts_json: null, youtube_description_template: null,
+    required_video_fields_json: null, custom_questions: [],
+    ...(slotted ? { video_form_settings_json: null } : { status_label: "終了済" }),
+  });
+  for (const [method, fixture, query] of [
+    ["getSlottedEntry", slottedRead, "slot_1"],
+    ["getUnslottedEntry", unslottedRead, "合成 %_"],
+  ]) {
+    const slotted = method === "getSlottedEntry";
+    for (const continuation of [false, true]) {
+      for (const status of [200, 401, 403, 404, 503]) {
+        for (const abort of [false, true]) {
+          const controller = new AbortController();
+          const first = fixture(query);
+          const second = fixture(query);
+          if (continuation) {
+            first.eventOptions.push(option(slotted, "first"));
+            first.truncated = true;
+            first.nextOffset = 1;
+            second.eventOptions = [option(slotted, "second")];
+          }
+          let calls = 0;
+          const abortAfterHelper = () => {
+            // The first microtask queues cancellation behind the helper's
+            // await continuation, but ahead of its awaiting caller.
+            void Promise.resolve().then(() => Promise.resolve().then(() => controller.abort()));
+          };
+          const client = createPersonalApi((_target, init) => {
+            assert.equal(init.signal, controller.signal);
+            calls++;
+            const selected = !continuation || calls === 2;
+            const code = selected ? status : 200;
+            const data = code === 404 ? { error: "not_found" } : calls === 1 ? first : second;
+            const res = respond(code, data);
+            if (abort && selected) {
+              if (code === 200 || (slotted && code === 404)) {
+                res.json = () => {
+                  abortAfterHelper();
+                  return Promise.resolve(data);
+                };
+              } else abortAfterHelper();
+            }
+            return Promise.resolve(res);
+          });
+          const result = await client[method](query, controller.signal);
+          const expected = abort ? "unavailable" : status === 200 ? "ok"
+            : status === 401 ? "anonymous" : status === 403 ? "banned"
+            : slotted && status === 404 ? "not_found" : "unavailable";
+          assert.equal(result.status, expected, [method, continuation, status, abort].join("/"));
+          assert.equal(controller.signal.aborted, abort);
+          assert.equal(calls, continuation ? 2 : 1, "no additional read or retry");
+          if (result.status === "ok" && continuation) {
+            assert.deepEqual(result.data.eventOptions.map(row => row.id),
+              slotted ? ["event_1", "first", "second"] : ["first", "second"]);
+          }
+        }
+      }
+    }
+  }
+});
+
 test("MIG-0716 U01b: aborted shared personal GETs cannot return stale success or auth decisions", async () => {
   const cases = [
     { name: "getSession", payload: { user: user() }, call: (api, signal) => api.getSession(signal) },

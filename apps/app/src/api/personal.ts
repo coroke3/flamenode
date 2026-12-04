@@ -378,6 +378,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
     async getSlottedEntry(slot, signal) {
       const first = await readInitialEntry(fetchFn, url("entry/slotted", { slot }), signal,
         SlottedEntryResponseSchema.safeParse, true);
+      if (signal?.aborted) return { status: "unavailable" };
       if (first.status !== "ok" || first.data.kind !== "ready") return first;
       const initial = first.data;
       const options = [...initial.eventOptions];
@@ -418,6 +419,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
           SlottedEntryResponseSchema.safeParse,
           true,
         );
+        if (signal?.aborted) return { status: "unavailable" };
         if (pageResult.status === "not_found") return pageResult;
         if (pageResult.status !== "ok" || pageResult.data.kind !== "ready") return pageResult;
         const page: Extract<SlottedEntryResponse, { kind: "ready" }> = pageResult.data;
@@ -455,6 +457,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
         : urlWithRepeatedQuery("entry/unslotted", "event_q", eventQuery, { event_scope: "current-prefix" });
       const first = await readInitialEntry(fetchFn, target, signal,
         UnslottedEntryResponseSchema.safeParse, false);
+      if (signal?.aborted) return { status: "unavailable" };
       if (first.status !== "ok") {
         return first.status === "not_found" ? { status: "unavailable" } : first;
       }
@@ -491,6 +494,7 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
           UnslottedEntryResponseSchema.safeParse,
           false,
         );
+        if (signal?.aborted) return { status: "unavailable" };
         if (pageResult.status !== "ok") {
           return pageResult.status === "not_found" ? { status: "unavailable" } : pageResult;
         }
