@@ -8,7 +8,7 @@ import { NotFoundView } from "../NotFoundView.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { FnTable } from "../../components/shared/FnTable.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
-import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
+import { XIdAdminTabs } from "../../components/xid/XIdAdminTabs.js";
 
 // CURRENT formatUnix: minute precision, zero-padded date and explicit JST.
 const mergeTimeFormatter = new Intl.DateTimeFormat("ja-JP", {
@@ -100,7 +100,7 @@ export function AdminXIdMergesContent({ data }: { data: AdminXIdMergesResponse }
   return <div>
     <ConsolePageHeader title="X ID統合管理"
       description="統合申請の影響確認、承認、実行と、期限内の差し戻しを扱います。復元JSONは画面へ表示しません。" />
-    <AdminUserManagementTabs active="merges" />
+    <XIdAdminTabs active="merges" />
     <nav aria-label="X ID統合管理ビュー" style={{ marginTop: 12, display: "flex", gap: 6, flexWrap: "wrap" }}>
       <OpsLink href="/admin/x-id-merges" className={"fn-btn fn-btn-sm " + (view === "requests" ? "fn-btn-primary" : "fn-btn-ghost")}>統合申請</OpsLink>
       <OpsLink href="/admin/x-id-merges?view=reverts" className={"fn-btn fn-btn-sm " + (view === "reverts" ? "fn-btn-primary" : "fn-btn-ghost")}>差し戻し申請</OpsLink>

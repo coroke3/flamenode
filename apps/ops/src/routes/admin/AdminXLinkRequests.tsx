@@ -6,7 +6,7 @@ import { NotFoundView } from "../NotFoundView.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { FnTable } from "../../components/shared/FnTable.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
-import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
+import { XIdAdminTabs } from "../../components/xid/XIdAdminTabs.js";
 import { XLinkRequestTable } from "../../components/xid/XLinkRequestTable.js";
 import { formatRelative, formatUnix } from "./adminFormat.js";
 
@@ -38,7 +38,7 @@ export function AdminXLinkRequests(): React.ReactElement {
   return <div>
     <ConsolePageHeader title="X ID 申請"
       description="X ID連携申請を確認します。統合と差し戻しはX ID統合管理で処理します。" />
-    <AdminUserManagementTabs active="link-requests" />
+    <XIdAdminTabs active="link-requests" />
     <nav aria-label="X ID申請管理" style={{ marginTop: 12, display: "flex", gap: 6, flexWrap: "wrap" }}>
       <OpsLink href="/admin/x-id-merges" className="fn-btn fn-btn-sm fn-btn-ghost">統合・差し戻し</OpsLink>
     </nav>
