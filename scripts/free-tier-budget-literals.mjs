@@ -8,8 +8,10 @@ export const OFFICIAL_QUEUE_OPERATIONS_PER_DAY = 10_000;
 // and R2 pricing pages (checked 2026-12-04). These values must not be imported
 // from the reporter modules they are intended to validate.
 // https://developers.cloudflare.com/d1/platform/pricing/
+// https://developers.cloudflare.com/d1/platform/limits/
 // https://developers.cloudflare.com/kv/platform/pricing/
 // https://developers.cloudflare.com/kv/platform/limits/
+// https://developers.cloudflare.com/kv/api/write-key-value-pairs/
 // https://developers.cloudflare.com/r2/pricing/
 export const OFFICIAL_D1_FREE_LIMITS = Object.freeze({
   rowsReadPerDay: 5_000_000,
