@@ -26,10 +26,6 @@ export const QUEUE_ANALYTICS_QUERY = [
   "        avg { messages bytes sampleInterval }",
   "        dimensions { queueId datetime }",
   "      }",
-  "      queueDelayedBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
-  "        avg { messages sampleInterval }",
-  "        dimensions { queueId datetime }",
-  "      }",
   "      queueConsumerMetricsAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
   "        avg { concurrency sampleInterval }",
   "        dimensions { queueId datetime }",
@@ -487,7 +483,6 @@ export async function fetchQueueAnalytics({
       date,
       rows: account?.queueMessageOperationsAdaptiveGroups,
       backlogRows: account?.queueBacklogAdaptiveGroups,
-      delayedBacklogRows: account?.queueDelayedBacklogAdaptiveGroups,
       consumerConcurrencyRows: account?.queueConsumerMetricsAdaptiveGroups,
     });
   } catch {

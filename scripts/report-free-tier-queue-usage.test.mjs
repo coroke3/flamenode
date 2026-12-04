@@ -57,7 +57,7 @@ test("query uses account-wide Queue operations, backlog and concurrency with bou
   assert.match(QUEUE_ANALYTICS_QUERY, /queueMessageOperationsAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueBacklogAdaptiveGroups/);
   assert.doesNotMatch(QUEUE_ANALYTICS_QUERY, /queuesBacklogAdaptiveGroups/);
-  assert.match(QUEUE_ANALYTICS_QUERY, /queueDelayedBacklogAdaptiveGroups/);
+  assert.doesNotMatch(QUEUE_ANALYTICS_QUERY, /queueDelayedBacklogAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueConsumerMetricsAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /datetime_geq: \$startTime, datetime_leq: \$endTime/);
   assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$startDate, date_leq: \$endDate/);
@@ -382,7 +382,6 @@ test("GraphQL request is read-only, redirect-safe and does not leak the token", 
           return { data: { viewer: { accounts: [{
             queueMessageOperationsAdaptiveGroups: rows(),
             queueBacklogAdaptiveGroups: backlogRows(),
-            queueDelayedBacklogAdaptiveGroups: delayedBacklogRows(),
             queueConsumerMetricsAdaptiveGroups: concurrencyRows(),
           }] } }, errors: null };
         },
