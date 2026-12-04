@@ -50,6 +50,22 @@ const CONFLICT_MESSAGES = {
 // A direct 409 already proves conflict. The optional body can improve the
 // message but must not turn conflict into transport failure or hang readback.
 const CONFLICT_BODY_DEADLINE_MS = 250;
+// A complete success body is mandatory, but a stalled body after final
+// HTTP 200 must not keep this event locked forever. Unlike a definite
+// failure, expiry is unverified: the host must read back, never replay.
+// This bounds only receipt decoding after headers, not the mutation itself.
+const SUCCESS_BODY_DEADLINE_MS = 5_000;
+async function readSuccessReceipt(response: Response): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => response.json()),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SUCCESS_BODY_DEADLINE_MS); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 // The staged Hono handlers return complete JSON, never range representations.
 // A success-shaped partial or non-JSON body cannot certify a committed write.
 // Direct HTTP denial/conflict status is still authoritative without a body.
@@ -161,7 +177,7 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
           case 501: return { status: "unsupported" };
         }
         if (status !== 200 || !hasCompleteJsonReceipt(response)) return { status: "unverified" };
-        const raw: unknown = await response.json();
+        const raw = await readSuccessReceipt(response);
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "unverified" };
         const receipt = raw as Record<string, unknown>;
         const ok = receipt.ok;

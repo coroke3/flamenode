@@ -273,3 +273,58 @@ test("MIG-0722 U03c: stalled optional conflict body settles without replay or re
   assert.equal(calls,2);
 });
 
+test("MIG-0722 U03c: stalled success receipt becomes unverified and releases event lock without replay", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [operation,,,,count] of fixtures) {
+    for (const settleLate of ["resolve", "reject"]) {
+      let release, reject, enter, reads = 0, calls = 0;
+      const entered = new Promise(resolve => { enter = resolve; });
+      const body = new Promise((resolve, rejectBody) => { release = resolve; reject = rejectBody; });
+      const port = createManageSlotListActionPort(async () => {
+        calls++;
+        return { status: 200, ok: true, type: "basic", redirected: false,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: () => { reads++; enter(); return body; } };
+      }, "ev1", true);
+      const other = createManageSlotListWriteApi(async () => { calls++; return response(success(count)); }, "ev1", true);
+      const running = port.onAction(operation);
+      await entered;
+      assert.deepEqual(await other.execute(operation), {status:"busy"});
+      t.mock.timers.tick(5_000);
+      const result = await running;
+      assert.equal(result.ok, false);
+      assert.match(result.message, /結果を確認できませんでした/);
+      assert.equal(Object.hasOwn(result, "pendingPublicReflection"), false);
+      assert.equal(calls, 1);
+      assert.equal(reads, 1);
+      if (settleLate === "resolve") release(success(count));
+      else reject(Error("late PRIVATE_PROVIDER"));
+      await Promise.resolve();
+      // A later explicit operation models the host's fresh authorized readback.
+      assert.equal((await other.execute(operation)).status, "ok");
+      assert.equal(calls, 2);
+    }
+  }
+});
+
+test("MIG-0722 U03c: timely complete success bodies retain exact operation receipt and clear deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [operation,,,,count] of fixtures) {
+    let release, enter, calls = 0;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const body = new Promise(resolve => { release = resolve; });
+    const api = createManageSlotListWriteApi(async () => {
+      calls++;
+      return {status:200, ok:true, type:"basic", redirected:false,
+        headers:new Headers({"content-type":"application/json"}),
+        json:()=>{enter(); return body;}};
+    }, "ev1", true);
+    const running = api.execute(operation);
+    await entered;
+    t.mock.timers.tick(4_999);
+    release(success(count));
+    assert.deepEqual(await running, {status:"ok",data:success(count)});
+    t.mock.timers.tick(1);
+    assert.equal(calls,1);
+  }
+});
