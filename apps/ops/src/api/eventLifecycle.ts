@@ -89,8 +89,18 @@ export async function readManageEventEdit(
   const noRedirectFetch: OpsFetch = async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
     if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
-        response.status === 0 || (response.status >= 300 && response.status < 400)) {
+        response.type === "error" || response.status === 0 || (response.status >= 300 && response.status < 400)) {
       throw new Error("unexpected Manage EventEdit redirect or opaque receipt");
+    }
+    // The producer emits a complete JSON representation. A 200 from a
+    // partial/range response or a non-JSON transport cannot admit a private
+    // editable snapshot. Leave direct denial statuses to the shared mapper.
+    if (response.status === 200) {
+      const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (response.ok !== true || mime !== "application/json" ||
+          response.headers.get("content-range") !== null) {
+        throw new Error("Incomplete event form read receipt");
+      }
     }
     return response;
   };
@@ -99,6 +109,9 @@ export async function readManageEventEdit(
     "/api/manage/events/" + encodedId + "/edit",
     signal,
   );
+  // Cancellation can occur between the shared mapper resolving and this
+  // consumer resuming. Never admit a retired result, including a denial.
+  if (signal?.aborted) return { status: "unavailable" };
   if (response.status !== "ok") return response;
   const parsed = ManageEventEditResponseSchema.safeParse(response.data);
   return parsed.success && parsed.data.initial.id === eventId &&

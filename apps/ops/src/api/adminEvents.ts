@@ -103,6 +103,7 @@ export async function readAdminEventNew(
     draftAuthUserId: string;
   };
 }>> {
+  if (signal?.aborted) return { status: "unavailable" };
   const templateId = typeof template === "string" ? template.trim() : "";
   const selection = new URLSearchParams({ template: templateId });
   // URLSearchParams converts malformed UTF-16 to USVString. Match the
@@ -116,11 +117,23 @@ export async function readAdminEventNew(
         response.status === 0 || (response.status >= 300 && response.status < 400)) {
       throw new Error("Unexpected new-event read receipt");
     }
+    // The producer emits a complete JSON representation. A 200 from a
+    // partial/range response or a non-JSON transport cannot admit a private
+    // editable snapshot. Leave direct denial statuses to the shared mapper.
+    if (response.status === 200) {
+      const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (response.ok !== true || mime !== "application/json" ||
+          response.headers.get("content-range") !== null) {
+        throw new Error("Incomplete event form read receipt");
+      }
+    }
     return response;
   };
   const response = await readAdmin<AdminEventNewResponse>(
     "events/new" + query, AdminEventNewResponseSchema, directFetch, signal,
   );
+  // The outer template/form consumer may resume after its read was retired.
+  if (signal?.aborted) return { status: "unavailable" };
   if (response.status !== "ok") return response;
   const data = response.data;
   // Hono echoes the normalized requested ID even for a missing template or

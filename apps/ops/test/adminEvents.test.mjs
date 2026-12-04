@@ -2457,3 +2457,78 @@ test("MIG-0721 U02d: gate synchronously notifies sibling controls and ignores re
   gate.activate()();
   assert.equal(observed.length,3);
 });
+
+test("MIG-0721: only complete direct JSON GET receipts seed edit and creation forms", async () => {
+  for (const [read, body] of [
+    [(fetch, signal) => readManageEventEdit("event-1", fetch, signal), editFixture()],
+    [(fetch, signal) => readAdminEventNew("t1", fetch, signal), eventNew],
+  ]) {
+    const metadata = [
+      [{"content-type":"application/json"}, true],
+      [{"content-type":"Application/JSON; charset=UTF-8"}, true],
+      [{}, false],
+      [{"content-type":"text/plain"}, false],
+      [{"content-type":"application/jsonx"}, false],
+      [{"content-type":"application/json","content-range":""}, false],
+      [{"content-type":"application/json","content-range":"bytes 0-999/1000"}, false],
+      [{"content-type":"application/json","content-range":"bytes */1000"}, false],
+    ];
+    for (const [headers, complete] of metadata) for (const ok of [true,false]) {
+      for (const type of ["basic","error"]) {
+        let calls=0, reads=0;
+        const result=await read(async (_path,init)=>{
+          calls++;
+          assert.equal(init.method,"GET");
+          assert.equal(init.redirect,"error");
+          return {status:200,ok,type,redirected:false,headers:new Headers(headers),
+            json:async()=>{reads++;return body;}};
+        });
+        const admitted=complete&&ok&&type==="basic";
+        assert.equal(result.status,admitted?"ok":"unavailable");
+        assert.equal(calls,1);
+        assert.equal(reads,admitted?1:0);
+      }
+    }
+    for (const [status,expected] of [[401,"anonymous"],[403,"forbidden"],[404,"notFound"],[501,"unsupported"],[503,"unavailable"]]) {
+      let calls=0;
+      const result=await read(async()=>{
+        calls++;return new Response("{",{status,headers:{"content-type":"text/plain"}});
+      });
+      assert.equal(result.status,expected,"denial remains authoritative without usable JSON");
+      assert.equal(calls,1);
+    }
+    const controller=new AbortController();
+    controller.abort();
+    let calls=0;
+    assert.deepEqual(await read(async()=>{calls++;return json(200,body);},controller.signal),{status:"unavailable"});
+    assert.equal(calls,0);
+  }
+});
+
+test("MIG-0721: cancellation after shared GET decoding still retires both event form receipts", async () => {
+  for (const [read,body] of [
+    [(fetch,signal)=>readManageEventEdit("event-1",fetch,signal),editFixture()],
+    [(fetch,signal)=>readAdminEventNew("t1",fetch,signal),eventNew],
+  ]) {
+    for (const cancel of [false,true]) {
+      const controller=new AbortController();
+      let calls=0,reads=0;
+      const result=await read(async(_path,init)=>{
+        calls++;
+        assert.equal(init.signal,controller.signal);
+        return {status:200,ok:true,type:"basic",redirected:false,
+          headers:new Headers({"content-type":"application/json"}),json:()=>{
+            reads++;
+            // The first microtask queues cancellation behind getJson's
+            // post-body check, but before its awaiting adapter consumes it.
+            if(cancel) void Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort()));
+            return Promise.resolve(body);
+          }};
+      },controller.signal);
+      assert.equal(result.status,cancel?"unavailable":"ok");
+      assert.equal(calls,1);
+      assert.equal(reads,1);
+      assert.equal(controller.signal.aborted,cancel);
+    }
+  }
+});
