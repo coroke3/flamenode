@@ -723,6 +723,23 @@ function withWorkerPipelines(snapshot) {
   return { ...snapshot, pipelines, overallLevel, overallMessage };
 }
 
+// These fixtures model the exact producer-derived Cron fields. An active
+// lease is represented by its expiry, not by exposing a private lease token.
+function workerJobWithLevel(job, level, now = 1_700_000_000) {
+  const warnAfter = job.jobName === "content-jobs:cleanup" ? 172800 :
+    job.jobName === "fast-jobs:slot-deadline-reminders" ? 7200 : 7800;
+  const success = level === "unknown" ? null : now - (level === "warn" ? warnAfter + 1 : 60);
+  const failure = level === "critical" ? now - 1 : null;
+  const message = {ok:"想定間隔内に成功しています。",running:"実行中です。",
+    unknown:"成功履歴がありません。初回Cronまたはデプロイ状態を確認してください。",
+    warn:"想定間隔を超えています。次回Cronを確認してください。",
+    critical:"直近の実行が失敗しています。"}[level];
+  return {...job, level, message, lastSucceededAt:success, lastFailedAt:failure,
+    leaseExpiresAt:level==="running"?now+1:null,
+    nextExpectedAt:success===null?null:success+job.cadenceSeconds,
+    lastErrorCode:level==="critical"?"sync_failed":null};
+}
+
 function workerMonitoringFixture() {
   const emptyQueue = { pending: 1, processing: 0, failed: 2, deadLetter: 3, stuck: 0, oldestPendingAt: 1_700_000_000 };
   return withWorkerPipelines({
@@ -734,12 +751,9 @@ function workerMonitoringFixture() {
       ["content-jobs", "静的JSON", "/admin/static-builds", 3600],
       ["fast-jobs:slot-deadline-reminders", "締切", "/admin/notifications", 3600],
       ["content-jobs:cleanup", "整理", "/admin/static-builds", 86400],
-    ].map(([jobName, label, detailHref, cadenceSeconds], i) => ({
-      jobName, label, detailHref, cadenceSeconds, level: i === 0 ? "critical" : "ok",
-      message: i === 0 ? "ジョブ失敗" : "正常", leaseExpiresAt: null, lastStartedAt: null,
-      lastSucceededAt: null, lastFailedAt: null, lastErrorCode: i === 0 ? "sync_failed" : null,
-      nextExpectedAt: null,
-    })),
+    ].map(([jobName, label, detailHref, cadenceSeconds], i) =>
+      workerJobWithLevel({jobName, label, detailHref, cadenceSeconds, lastStartedAt:null},
+        i === 0 ? "critical" : "ok")),
     notifications: emptyQueue, staticRebuilds: { ...emptyQueue, pending: 0, failed: 0, deadLetter: 0 },
     youtube: { eligible: 1, pending: 2, stale: 0, failed: 4, oldestPendingAt: null },
     scores: { eligible: 1, stale: 0, oldestUpdatedAt: null },
@@ -784,7 +798,9 @@ test("U02b Worker dashboard shows CURRENT cron, queue, pipelines, artifacts and 
     data: { status: "ok", data: { snapshot: { ...snapshot, generatedAt: Number.MAX_VALUE }, error: null } },
     onRefresh: () => {},
   }), "/admin/workers");
-  assert.match(invalidDate, /取得: -/);
+  // An impossible snapshot clock cannot certify the displayed job verdicts.
+  assert.match(invalidDate, /監視情報の取得に失敗しました/);
+  assert.doesNotMatch(invalidDate, /Cron実行状態/);
   assert.equal(dom.querySelectorAll("table").length, 3);
   assert.equal(dom.querySelectorAll('button[type="button"]').length, 1);
   assert.ok(dom.querySelector('a[href="/admin/health"]'));
@@ -872,7 +888,7 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
   const baseline = workerMonitoringFixture();
   const clean = withWorkerPipelines({
     ...baseline,
-    jobs: baseline.jobs.map(job => ({ ...job, level: "ok", lastErrorCode: null })),
+    jobs: baseline.jobs.map(job => workerJobWithLevel(job, "ok", baseline.generatedAt)),
     notifications: { ...baseline.notifications, pending: 0, failed: 0, deadLetter: 0, stuck: 0 },
     youtube: { ...baseline.youtube, pending: 0, failed: 0, stale: 0 },
   });
@@ -881,6 +897,8 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     return render(h(AdminWorkersView, { data, onRefresh: () => {} }), "/admin/workers");
   };
   const changeJob = (index, fields) => clean.jobs.map((row, i) => i === index ? { ...row, ...fields } : row);
+  const jobLevel = (index, level) => clean.jobs.map((row,i) => i===index
+    ? workerJobWithLevel(row,level,clean.generatedAt) : row);
   const changePipeline = (index, fields) => clean.pipelines.map((row, i) => i === index ? { ...row, ...fields } : row);
   // The producer emits only these grouped global target types; subsets
   // (including no history) are valid, but duplicate or foreign IDs are not.
@@ -931,11 +949,11 @@ test("MIG-0736 Worker monitoring requires complete identities and a consistent a
     { ...clean, artifacts: [allArtifacts[1], allArtifacts[4]] },
     { ...clean, queueWakeFailures: null },
     { ...clean, queueWakeFailures: { notification_available: null, static_rebuild_available: null, youtube_sync_pending: null, youtube_playlist_sync: null } },
-    { ...clean, jobs: changeJob(0, { level: "running" }) },
-    { ...clean, jobs: changeJob(0, { level: "unknown" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
-    { ...clean, jobs: changeJob(0, { level: "warn" }), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
+    { ...clean, jobs: jobLevel(0, "running") },
+    { ...clean, jobs: jobLevel(0, "unknown"), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
+    { ...clean, jobs: jobLevel(0, "warn"), overallLevel: "warn", overallMessage: "即時停止ではありませんが、遅延または未確認の項目があります。" },
     withWorkerPipelines({ ...clean, youtube: { ...clean.youtube, pending: 1 } }),
-    withWorkerPipelines({ ...clean, jobs: changeJob(0, { level: "critical" }), youtube: { ...clean.youtube, pending: 1 } }),
+    withWorkerPipelines({ ...clean, jobs: jobLevel(0, "critical"), youtube: { ...clean.youtube, pending: 1 } }),
     baseline,
   ]) {
     const html = await show(snapshot);
@@ -3601,6 +3619,44 @@ test("MIG-0736 U02b worker pipeline classification agrees with producer counters
         const html = await show(corrupt);
         assert.match(html, /監視情報の取得に失敗しました/);
         assert.doesNotMatch(html, /処理能力と滞留|Cron実行状態/);
+      }
+    }
+  }
+});
+
+test("MIG-0736 U02b: Cron receipt verdict, interval and next estimate agree with producer timing", async()=>{
+  const baseline=workerMonitoringFixture();
+  const show=async (index,job)=>{
+    const snapshot=withWorkerPipelines({...baseline,jobs:baseline.jobs.map((row,i)=>i===index?job:row)});
+    const data=await getAdminWorkers(async()=>response(200,{snapshot,error:null}));
+    return render(h(AdminWorkersView,{data,onRefresh:()=>{}}),"/admin/workers");
+  };
+  const now=baseline.generatedAt;
+  for(const [index,job] of baseline.jobs.entries()){
+    const warn=job.jobName==="content-jobs:cleanup"?172800:job.jobName==="fast-jobs:slot-deadline-reminders"?7200:7800;
+    const critical=job.jobName==="content-jobs:cleanup"?259200:job.jobName==="fast-jobs:slot-deadline-reminders"?10800:14400;
+    const valid=["ok","unknown","critical","warn","running"].map(level=>workerJobWithLevel(job,level,now));
+    for(const age of [0,warn,warn+1,critical,critical+1]){
+      const level=age>critical?"critical":age>warn?"warn":"ok";
+      valid.push({...workerJobWithLevel(job,level,now),lastSucceededAt:now-age,
+        lastFailedAt:now-age, nextExpectedAt:now-age+job.cadenceSeconds,
+        message:age>critical?"想定間隔を大きく超えて成功していません。":
+          age>warn?"想定間隔を超えています。次回Cronを確認してください。":"想定間隔内に成功しています。"});
+    }
+    // A future lease expiry alone does not prove a lease token exists.
+    valid.push({...workerJobWithLevel(job,"ok",now),leaseExpiresAt:now+100});
+    for(const receipt of valid){
+      assert.match(await show(index,receipt),/Cron実行状態/);
+      for(const patch of [
+        {cadenceSeconds:receipt.cadenceSeconds+1},
+        {nextExpectedAt:receipt.nextExpectedAt===null?0:receipt.nextExpectedAt+1},
+        {message:"正常と誤認させるメッセージ"},
+        {level:receipt.level==="ok"?"critical":"ok"},
+        ...(receipt.level==="running"?[{leaseExpiresAt:null},{leaseExpiresAt:now}]:[]),
+      ]){
+        const html=await show(index,{...receipt,...patch});
+        assert.match(html,/監視情報の取得に失敗しました/);
+        assert.doesNotMatch(html,/Cron実行状態|処理能力と滞留/);
       }
     }
   }

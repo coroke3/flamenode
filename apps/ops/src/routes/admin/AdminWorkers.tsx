@@ -162,6 +162,47 @@ function hasConsistentPipelineMetrics(snapshot: Snapshot): boolean {
   });
 }
 
+// Pinned CURRENT/MIG-0626 Cron schedule and threshold metadata. Unlike
+// pipeline aggregates, the receipt omits the lease token: a future expiry
+// can permit running, but does not prove it. All non-running verdicts are
+// derived from the same generatedAt and success/failure timestamps.
+const MONITOR_JOB_TIMING = new Map<string, readonly [number, number, number]>([
+  ["fast-jobs", [3600, 7800, 14400]],
+  ["content-jobs", [3600, 7800, 14400]],
+  ["sync-jobs", [3600, 7800, 14400]],
+  ["fast-jobs:slot-deadline-reminders", [3600, 7200, 10800]],
+  ["content-jobs:cleanup", [86400, 172800, 259200]],
+]);
+
+function hasConsistentJobTiming(job: WorkerJobStatus, now: number): boolean {
+  const timing = MONITOR_JOB_TIMING.get(job.jobName);
+  if (!timing || !Number.isFinite(now)) return false;
+  const [cadence, warnAfter, criticalAfter] = timing;
+  const success = job.lastSucceededAt;
+  const failure = job.lastFailedAt;
+  if (job.cadenceSeconds !== cadence ||
+      [success, failure, job.leaseExpiresAt].some(value => value !== null && !Number.isFinite(value)) ||
+      job.nextExpectedAt !== (success === null ? null : success + cadence)) return false;
+  if (job.level === "running") {
+    return job.leaseExpiresAt !== null && job.leaseExpiresAt > now &&
+      job.message === "実行中です。";
+  }
+  // A future expiry without a token can still produce a non-running job.
+  if (failure !== null && (success === null || failure > success)) {
+    return job.level === "critical" && job.message === "直近の実行が失敗しています。";
+  }
+  if (success === null) {
+    return job.level === "unknown" && job.message === "成功履歴がありません。初回Cronまたはデプロイ状態を確認してください。";
+  }
+  if (now - success > criticalAfter) {
+    return job.level === "critical" && job.message === "想定間隔を大きく超えて成功していません。";
+  }
+  if (now - success > warnAfter) {
+    return job.level === "warn" && job.message === "想定間隔を超えています。次回Cronを確認してください。";
+  }
+  return job.level === "ok" && job.message === "想定間隔内に成功しています。";
+}
+
 function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   const { jobs, pipelines, artifacts } = snapshot;
   if (artifacts.length > MONITOR_ARTIFACT_TYPES.size) return false;
@@ -187,7 +228,8 @@ function hasCompleteMonitoringSnapshot(snapshot: Snapshot): boolean {
   }
   // The producers never emit running/unknown pipeline states. A running Cron
   // job is normal, while an unknown Cron job contributes to the warning state.
-  if (!hasConsistentPipelineMetrics(snapshot) ||
+  if (!jobs.every(job => hasConsistentJobTiming(job, snapshot.generatedAt)) ||
+      !hasConsistentPipelineMetrics(snapshot) ||
       pipelines.some(({ level }) => level !== "ok" && level !== "warn" && level !== "critical")) {
     return false;
   }
