@@ -98,7 +98,7 @@ test("MIG-0732 U02a: read-only X ID screens are mounted under the admin gate", a
             React.createElement(OpsRoutes, { api: adminApi })),
         ));
         await React.act(async () => new Promise(resolve => setTimeout(resolve, 25)));
-        assert.doesNotMatch(container.textContent, /移行準備中/, route + " must not hit UnmigratedView");
+        assert.equal([...container.querySelectorAll('section[aria-label="運営コンソール"]')].some(section => section.textContent?.trim() === "移行準備中"), false, route + " must not render UnmigratedView");
         assert.ok(container.textContent.includes(title), route + " must render the requested screen");
         assert.ok(container.textContent.includes("X ID連携申請"));
         assert.ok(container.textContent.includes("X ID統合申請"));

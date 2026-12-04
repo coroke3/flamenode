@@ -545,7 +545,7 @@ test("MIG-0732 U01: pending queue retires denial or blocks stale decisions until
       const calls=[];let changed=0,bodyReads=0;
       const api=createXidLinkRequestsApi(async(path,init)=>{
         calls.push([path,init]);
-        return {status,ok:false,type:"basic",redirected:false,json:async()=>{
+        return {status,ok:false,type:"basic",redirected:false,headers:new Headers({"content-type":"application/json"}),json:async()=>{
           bodyReads++;return {ok:false,message:"DECISION_REJECTED"};
         }};
       },true);
