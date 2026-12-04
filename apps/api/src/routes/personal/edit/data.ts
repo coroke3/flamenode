@@ -1,24 +1,29 @@
-import { MAX_JSON_COLUMN_BYTES } from "../context.ts";
+import { isJsonColumnWithinBytes } from "../context.ts";
+import { MAX_ATOMIC_VIDEO_EVENTS } from "@flamenode/domain/video/atomicLimits";
+import { MAX_LINKED_X_USERS } from "../sql.ts";
 import type { ArmRows } from "../entry/rows.ts";
 
 // MIG-0630: ONE data statement per edit request (ZERO_1102 S2: session + context + this = 3 D1 statements, 2 binds; the form scope adds ?3 now and ?4 offset).
 // Shape = MIG-0623 (entry/rows.ts): a UNION ALL of arms, each `(k, j)` with ONE json_object (<= 64 KiB, enforced)
-// per row, every arm bounded by a named LIMIT <= 100 (+1 where a cut must be detected).
+// per row. Raw-row arms have named LIMITs <= 100 (+1 for a cut); staff is a compact four-event receipt whose
+// source cardinality is bounded by MAX_ATOMIC_VIDEO_EVENTS x MAX_LINKED_X_USERS.
 // ?1 = video id, ?2 = JSON array of the viewer's approved X IDs (CURRENT approvedXIdsWhere, always via json_each).
 
 /** Public member rows (CURRENT: unbounded). One extra row is read to detect a cut. */
 export const MAX_EDIT_MEMBERS = 100;
-/** video_events rows (CURRENT: unbounded; the access snapshot itself keeps 4, MAX_ATOMIC_VIDEO_EVENTS). */
+/** video_events rows (CURRENT: unbounded). One extra row detects an incomplete edit-page event list. */
 export const MAX_EDIT_EVENTS = 100;
-/** event_staff rows of the viewer's approved X IDs on the attached events. */
-export const MAX_EDIT_STAFF_ROWS = 100;
+/** Raw staff rows in the primary-first access set: at most four events x 100 approved linked X IDs. */
+export const MAX_EDIT_STAFF_RAW_ROWS = MAX_ATOMIC_VIDEO_EVENTS * MAX_LINKED_X_USERS;
+/** Bound the total custom permission JSON parsed inside SQLite before creating compact per-event receipts. */
+export const MAX_EDIT_STAFF_CUSTOM_JSON_BYTES = 48 * 1024;
 /** video_members rows of the collab permission list (CURRENT: unbounded). One extra row detects a cut. */
 export const MAX_EDIT_COLLAB_SUBJECTS = 100;
-/** video_softwares labels. */
+/** video_softwares labels; the separate overflow receipt never serializes the omitted label. */
 export const MAX_EDIT_SOFTWARE_LABELS = 100;
 /** CURRENT membershipRows .limit(8). */
 export const MAX_MEMBERSHIP_PROBE_ROWS = 8;
-/** Every arm is bounded: members 101 + events 100 + titles 100 + staff 100 + collab 101 + software 100 + ~7 singles. */
+/** Every arm is bounded: members 101 + events 101 + titles 101 + staff 4 + staff header 1 + collab 101 + software 100 + ~8 singles. */
 const MAX_DATA_ROWS = 700;
 
 export const VIDEO_COLUMNS = [
@@ -47,6 +52,18 @@ export const VIDEO_COLUMNS = [
   "closing_comment",
 ] as const;
 
+/** Minimal video projection used by form-options access and continuation decisions. */
+export const FORM_VIDEO_COLUMNS = [
+  "id",
+  "visibility_status",
+  "youtube_video_id",
+  "updated_at",
+  "scheduling_type",
+  "source_type",
+  "primary_event_id",
+  "creator_x_user_id",
+] as const;
+
 export interface VideoRow {
   id: string;
   title: string;
@@ -72,6 +89,8 @@ export interface VideoRow {
   production_story: string | null;
   closing_comment: string | null;
 }
+
+export type VideoAccessRow = Pick<VideoRow, (typeof FORM_VIDEO_COLUMNS)[number]>;
 
 export interface MemberRow {
   x_user_id: string | null;
@@ -108,9 +127,9 @@ export interface XRow {
 
 export interface EditData {
   video: VideoRow | null;
-  /** video_events.event_id ordered by event_id (<= MAX_EDIT_EVENTS) */
+  /** video_events.event_id ordered by event_id (edit scope has MAX_EDIT_EVENTS + 1 sentinel; other scopes stay at MAX_EDIT_EVENTS). */
   videoEventIds: string[];
-  /** titles of the attached events (primary + video_events), by id */
+  /** titles for the primary event and bounded attached-event set, returned in id order. */
   eventTitles: Map<string, string>;
   /** public members ordered like CURRENT (order_index); MAX_EDIT_MEMBERS + 1 rows at most */
   members: MemberRow[];
@@ -123,6 +142,8 @@ export interface EditData {
   collab: CollabRow[];
   creatorX: XRow | null;
   softwareLabels: string[];
+  /** True only for an explicit unique non-overflow receipt; other read scopes do not use this. */
+  softwareLabelsComplete: boolean;
 }
 
 /**
@@ -131,7 +152,7 @@ export interface EditData {
  */
 export type EditScope = "edit" | "permissions" | "form";
 
-const FORM_ACCESS_ARMS = new Set(["video", "vevent", "staff", "mine", "pol_event", "pol_sys"]);
+const FORM_ACCESS_ARMS = new Set(["video", "vevent", "staff", "staff_meta", "mine", "pol_event", "pol_sys"]);
 
 /** Form-only statement parts (see ./formOptions.ts): extra CTEs, appended after `appr`, and extra UNION ALL arms. */
 export interface EditStatementExtra {
@@ -143,21 +164,29 @@ const col = (alias: string, columns: readonly string[]) => columns.map((c) => `'
 
 /** The statement text. `scope` only drops arms the other endpoint never renders (software label, creator X row). */
 export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): string {
+  // A missing video must not make unrelated global policy rows observable before the 404 in any edit read scope.
+  const videoExists = " AND EXISTS (SELECT 1 FROM v)";
+  // Form-options evaluates access only; never serialize unrelated user-authored video fields.
+  const selectedVideoColumns = scope === "form" ? FORM_VIDEO_COLUMNS : VIDEO_COLUMNS;
+  // Only the edit-page DTO needs an attached-event overflow sentinel. Form-options has its own att_probe receipt;
+  // keeping its access projection at 100 preserves the existing continuation readScope contract.
+  const eventRowsLimit = scope === "edit" ? MAX_EDIT_EVENTS + 1 : MAX_EDIT_EVENTS;
+  const eventTitleSelection = scope === "edit"
+    ? "SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev) ORDER BY CASE WHEN id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, id LIMIT " + (MAX_EDIT_EVENTS + 1)
+    : "SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev) ORDER BY id LIMIT " + MAX_EDIT_EVENTS;
   const arms: Array<[string, string]> = [
-    ['video', `SELECT 'video' AS k, json_object(${col("v", VIDEO_COLUMNS)}) AS j FROM v`],
+    ['video', `SELECT 'video' AS k, json_object(${col("v", selectedVideoColumns)}) AS j FROM v`],
     // video_events in storage key order (CURRENT has no ORDER BY; event_id makes the kept rows deterministic).
     ['vevent', `SELECT 'vevent' AS k, json_object('id', q.event_id) AS j FROM (
-       SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${MAX_EDIT_EVENTS}) q`],
-    ['etitle', `SELECT 'etitle' AS k, json_object('id', q.id, 'title', q.title) AS j FROM (
-       SELECT id, title FROM events WHERE id IN (SELECT event_id FROM ev) ORDER BY id LIMIT ${MAX_EDIT_EVENTS}) q`],
+       SELECT event_id FROM video_events WHERE video_id = ?1 ORDER BY event_id LIMIT ${eventRowsLimit}) q`],
+    ['etitle', `SELECT 'etitle' AS k, json_object('id', q.id, 'title', q.title) AS j FROM (${eventTitleSelection}) q`],
     ['member', `SELECT 'member' AS k, json_object(${col("q", ["x_user_id", "name", "role", "comment", "can_edit", "is_public_member"])}) AS j FROM (
        SELECT x_user_id, name, role, comment, can_edit, is_public_member FROM video_members
        WHERE video_id = ?1 AND is_public_member = 1 ORDER BY order_index, rowid LIMIT ${MAX_EDIT_MEMBERS + 1}) q`],
-    ['staff', `SELECT 'staff' AS k, json_object('event_id', q.event_id, 'permission_preset', q.permission_preset,
-         'custom_permission_keys_json', q.custom_permission_keys_json) AS j FROM (
-       SELECT event_id, permission_preset, custom_permission_keys_json FROM event_staff
-       WHERE event_id IN (SELECT event_id FROM ev) AND x_user_id IN (SELECT x FROM appr)
-       ORDER BY event_id, id LIMIT ${MAX_EDIT_STAFF_ROWS}) q`],
+    ['staff_meta', `SELECT 'staff_meta' AS k, json_object('complete', complete) AS j FROM staff_meta`],
+    ['staff', `SELECT 'staff' AS k, json_object('event_id', q.event_id, 'permission_preset', 'custom',
+         'custom_permission_keys_json', q.permission_keys_json) AS j FROM staff_grouped q
+       WHERE (SELECT complete FROM staff_meta) = 1`],
     ['mine', `SELECT 'mine' AS k, json_object(
          'has_edit', EXISTS (SELECT 1 FROM video_members WHERE video_id = ?1 AND can_edit = 1
            AND x_user_id IN (SELECT x FROM appr)),
@@ -170,7 +199,7 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
        WHERE id = (SELECT primary_event_id FROM v) LIMIT 1) q`],
     ['pol_sys', `SELECT 'pol_sys' AS k, json_object('default_editable_fields', q.default_editable_fields,
          'upcoming_editable_fields', q.upcoming_editable_fields) AS j FROM (
-       SELECT default_editable_fields, upcoming_editable_fields FROM system_settings WHERE id = 'default' LIMIT 1) q`],
+       SELECT default_editable_fields, upcoming_editable_fields FROM system_settings WHERE id = 'default'${videoExists} LIMIT 1) q`],
     // CURRENT loadVideoCollabSubjects. BUG-COMPATIBLE: CURRENT writes sql`lower(link.x_user_id) = lower(${videoMembers.x_user_id})`
     // inside a single-table drizzle select, where drizzle renders the column BARE ("x_user_id"). Inside the EXISTS that binds to
     // link.x_user_id, so the predicate is a tautology: has_account_link / has_notifiable_link are "any approved link exists"
@@ -196,16 +225,96 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
          SELECT vs.raw_label AS raw_label FROM video_softwares vs
          INNER JOIN software_catalog sc ON sc.id = vs.software_id WHERE vs.video_id = ?1
          ORDER BY sc.name, vs.raw_label LIMIT ${MAX_EDIT_SOFTWARE_LABELS}) q`],
+      // Detect a 101st joined row without serializing its possibly oversized raw label.
+      ['sw_overflow', `SELECT 'sw_overflow' AS k, json_object('truncated', EXISTS (
+         SELECT 1 FROM video_softwares vs INNER JOIN software_catalog sc ON sc.id = vs.software_id
+         WHERE vs.video_id = ?1 LIMIT 1 OFFSET ${MAX_EDIT_SOFTWARE_LABELS})) AS j`],
     );
   }
   const selected =
     scope === "form"
       ? arms.filter(([k]) => FORM_ACCESS_ARMS.has(k)).map(([, sql]) => sql).concat(extra?.arms ?? [])
       : arms.map(([, sql]) => sql);
-  return `WITH v AS (SELECT ${VIDEO_COLUMNS.join(", ")} FROM videos WHERE id = ?1 LIMIT 1),
+  return `WITH v AS (SELECT ${selectedVideoColumns.join(", ")} FROM videos WHERE id = ?1 LIMIT 1),
       ev AS (SELECT event_id FROM video_events WHERE video_id = ?1
              UNION SELECT primary_event_id FROM v WHERE primary_event_id IS NOT NULL),
-      appr AS (SELECT CAST(value AS TEXT) AS x FROM json_each(?2) WHERE value IS NOT NULL)${extra ? `,
+      staff_attached_ev AS (
+        SELECT event_id FROM video_events WHERE video_id = ?1
+          AND event_id IS NOT (SELECT primary_event_id FROM v)
+        ORDER BY event_id LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}
+      ),
+      staff_ev AS (
+        SELECT event_id FROM (
+          SELECT event_id FROM staff_attached_ev
+          UNION
+          SELECT primary_event_id AS event_id FROM v WHERE primary_event_id IS NOT NULL AND primary_event_id <> ''
+        ) q
+        ORDER BY CASE WHEN event_id = (SELECT primary_event_id FROM v) THEN 0 ELSE 1 END, event_id
+        LIMIT ${MAX_ATOMIC_VIDEO_EVENTS}
+      ),
+      appr AS (SELECT CAST(value AS TEXT) AS x FROM json_each(?2) WHERE value IS NOT NULL),
+      staff_rows AS MATERIALIZED (
+        SELECT event_id, permission_preset, custom_permission_keys_json FROM event_staff
+        WHERE event_id IN (SELECT event_id FROM staff_ev) AND x_user_id IN (SELECT x FROM appr)
+      ),
+      staff_meta AS MATERIALIZED (
+        SELECT count(*) AS row_count,
+          coalesce(sum(CASE WHEN permission_preset = 'custom' AND typeof(custom_permission_keys_json) = 'text'
+            THEN length(CAST(custom_permission_keys_json AS BLOB)) ELSE 0 END), 0) AS custom_bytes,
+          CASE WHEN count(*) <= ${MAX_EDIT_STAFF_RAW_ROWS} AND
+            coalesce(sum(CASE WHEN permission_preset = 'custom' AND typeof(custom_permission_keys_json) = 'text'
+              THEN length(CAST(custom_permission_keys_json AS BLOB)) ELSE 0 END), 0)
+              <= ${MAX_EDIT_STAFF_CUSTOM_JSON_BYTES} THEN 1 ELSE 0 END AS complete
+        FROM staff_rows
+      ),
+      staff_custom_json AS MATERIALIZED (
+        SELECT event_id,
+          CASE WHEN (SELECT complete FROM staff_meta) = 1 THEN
+            CASE WHEN typeof(custom_permission_keys_json) = 'text' THEN
+              CASE WHEN instr(CAST(custom_permission_keys_json AS BLOB), X'00') = 0
+                AND substr(CAST(custom_permission_keys_json AS BLOB), 1, 3) <> X'EFBBBF' THEN
+                CASE WHEN json_valid(custom_permission_keys_json) THEN
+                  CASE WHEN json_type(custom_permission_keys_json) = 'array'
+                    THEN custom_permission_keys_json ELSE '[]' END
+                ELSE '[]' END
+              ELSE '[]' END
+            ELSE '[]' END
+          ELSE '[]' END AS keys_json
+        FROM staff_rows WHERE permission_preset = 'custom'
+      ),
+      staff_custom_keys AS MATERIALIZED (
+        SELECT event_id,
+          CASE j.value
+            WHEN 'videos.title' THEN 'video.basics'
+            WHEN 'videos.review_data' THEN 'video.descriptions'
+            WHEN 'videos.music_credit' THEN 'video.credits'
+            WHEN 'videos.members' THEN 'video.members'
+            WHEN 'video.chapter_admin' THEN 'video.member_chapters'
+            WHEN 'videos.primary_event' THEN 'video.primary_event'
+            WHEN 'videos.youtube_id' THEN 'video.youtube_id'
+            ELSE j.value END AS permission_key
+        FROM staff_custom_json s, json_each(s.keys_json) j
+        WHERE j.type = 'text'
+      ),
+      staff_preset_permissions(preset, permission_key) AS (VALUES ('owner', 'event.basic'), ('owner', 'event.publish'), ('owner', 'event.slots'), ('owner', 'event.members'), ('owner', 'event.questions'), ('owner', 'event.review'), ('owner', 'event.notifications'), ('owner', 'video.basics'), ('owner', 'video.descriptions'), ('owner', 'video.credits'), ('owner', 'video.members'), ('owner', 'video.member_chapters'), ('owner', 'video.status'), ('owner', 'video.permissions'), ('manager', 'event.basic'), ('manager', 'event.publish'), ('manager', 'event.slots'), ('manager', 'event.questions'), ('manager', 'event.review'), ('manager', 'event.notifications'), ('manager', 'video.basics'), ('manager', 'video.descriptions'), ('manager', 'video.credits'), ('manager', 'video.members'), ('manager', 'video.member_chapters'), ('manager', 'video.status'), ('manager', 'video.permissions'), ('reviewer', 'event.review'), ('reviewer', 'video.status'), ('slot_manager', 'event.slots'), ('content_editor', 'video.basics'), ('content_editor', 'video.descriptions'), ('content_editor', 'video.credits'), ('content_editor', 'video.members'), ('content_editor', 'video.member_chapters'), ('xid_reviewer', 'xid.link_requests')),
+      staff_permission_keys AS MATERIALIZED (
+        SELECT event_id, permission_key FROM staff_custom_keys
+        WHERE permission_key IN ('event.basic', 'event.publish', 'event.slots', 'event.members', 'event.questions', 'event.review', 'event.notifications', 'event.public_api', 'event.static_rebuild', 'xid.link_requests', 'video.basics', 'video.descriptions', 'video.credits', 'video.members', 'video.member_chapters', 'video.status', 'video.primary_event', 'video.youtube_id', 'video.identity', 'video.permissions')
+        UNION
+        SELECT s.event_id, p.permission_key FROM staff_rows s
+        INNER JOIN staff_preset_permissions p ON p.preset = s.permission_preset
+      ),
+      staff_events AS MATERIALIZED (SELECT DISTINCT event_id FROM staff_rows),
+      staff_grouped AS MATERIALIZED (
+        SELECT e.event_id,
+          coalesce((
+            SELECT json_group_array(permission_key) FROM (
+              SELECT DISTINCT permission_key FROM staff_permission_keys k
+              WHERE k.event_id = e.event_id ORDER BY permission_key
+            )
+          ), '[]') AS permission_keys_json
+        FROM staff_events e
+      )${extra ? `,
       ${extra.ctes}` : ""}
     ${selected.join("\n    UNION ALL\n    ")}`;
 }
@@ -220,7 +329,7 @@ export function parseDataRows(results: ReadonlyArray<{ k: string; j: string | nu
   if (results.length > maxRows) throw new Error("edit_rows_exceeded");
   const arms: ArmRows = new Map();
   for (const row of results) {
-    if (typeof row.j !== "string" || row.j.length > MAX_JSON_COLUMN_BYTES) throw new Error("json_column_invalid");
+    if (!isJsonColumnWithinBytes(row.j)) throw new Error("json_column_invalid");
     const list = arms.get(row.k) ?? [];
     list.push(JSON.parse(row.j) as Record<string, unknown>);
     arms.set(row.k, list);
@@ -241,15 +350,27 @@ export async function loadEditData(
   return editDataOf(parseDataRows(results, MAX_DATA_ROWS));
 }
 
+// Absence is not proof of completeness. Only the editable response consumes
+// this receipt, so missing receipts in form/permissions do not deny those reads.
+function hasCompleteSoftwareLabels(arms: ArmRows): boolean {
+  const receipts = arms.get("sw_overflow") ?? [];
+  return receipts.length === 1 && receipts[0]?.truncated === 0;
+}
+
 /** The access-decision part of the arms (every arm of the scope that was read; absent arms are empty). */
 export function editDataOf(arms: ArmRows): EditData {
   const of = <T>(key: string) => (arms.get(key) ?? []) as T[];
   const one = <T>(key: string) => (of<T>(key)[0] ?? null) as T | null;
+  const staffMeta = one<{ complete: number }>("staff_meta");
+  if (staffMeta?.complete !== 1) throw new Error("edit_staff_read_limit_exceeded");
   const mine = one<{ has_edit: number; no_edit: number }>("mine");
+  const videoEventRows = of<{ id: string }>("vevent");
   return {
     video: one<VideoRow>("video"),
-    videoEventIds: of<{ id: string }>("vevent").map((r) => r.id),
-    eventTitles: new Map(of<{ id: string; title: string }>("etitle").map((r) => [r.id, r.title] as const)),
+    videoEventIds: videoEventRows.map((r) => r.id),
+    eventTitles: new Map(of<{ id: string; title: string }>("etitle")
+      .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      .map((r) => [r.id, r.title] as const)),
     members: of<MemberRow>("member"),
     staff: of<StaffRow>("staff"),
     hasCollaboratorEdit: mine?.has_edit === 1,
@@ -259,5 +380,6 @@ export function editDataOf(arms: ArmRows): EditData {
     collab: of<CollabRow>("collab"),
     creatorX: one<XRow>("x"),
     softwareLabels: of<{ v: string }>("sw").map((r) => r.v),
+    softwareLabelsComplete: hasCompleteSoftwareLabels(arms),
   };
 }

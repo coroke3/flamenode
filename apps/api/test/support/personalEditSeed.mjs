@@ -27,6 +27,7 @@ export function seedEdit(sqlite) {
   event("ee5", 1, '["youtube_url","event_ids","chapters"]');
   event("ee6", 0, null);
   event("ee7", 0, null);
+  for (const id of ["u0717-a", "u0717-b", "u0717-c", "u0717-d", "u0717-e", "u0717-zprimary"]) event(id, 0, null);
   event("ee-nokey", 1, null);
   ins("events", { id: "ee-open", title: "Edit open", visibility_status: "public", entry_start_time: 1, entry_end_time: 4_000_000_000, allow_user_video_event_links: 1 });
 
@@ -71,6 +72,10 @@ export function seedEdit(sqlite) {
     });
   const staff = (id, eventId, xId, preset, keys = null) =>
     ins("event_staff", { id, event_id: eventId, x_user_id: xId, display_name: `Staff ${id}`, permission_preset: preset, custom_permission_keys_json: keys });
+
+  video("ed-staff-boundary", {
+    creator: "zed", event: "u0717-zprimary", events: ["u0717-a", "u0717-b", "u0717-c", "u0717-d", "u0717-e"], yt: "ytSTAFFBOUNDARY",
+  });
 
   // owners / policies
   video("ed-own1", { creator: "alice_x", event: "ee1", events: ["ee1"], yt: null, part: "A", music: "song", name: "Alice", icon: "https://i.test/a.png", profile: "prof", social: "[]", channel: "https://www.youtube.com/@alice" });

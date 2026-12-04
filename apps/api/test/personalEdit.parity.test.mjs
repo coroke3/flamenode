@@ -55,7 +55,15 @@ if (runUnderRootTsx(import.meta.url)) {
     return { rows: method === "get" ? rows[0] : rows };
   });
 
-  const canon = (value) => JSON.parse(JSON.stringify(value ?? null));
+  const canon = (value) => {
+    const copy = JSON.parse(JSON.stringify(value ?? null));
+    if (copy && typeof copy === "object" && !Array.isArray(copy)) {
+      delete copy.readScope;
+      delete copy.optionsSnapshotAt;
+      delete copy.attachedOptionsTruncated;
+    }
+    return copy;
+  };
   const USERS = ["alice", "frank", "ivy", "bob", "carol", "erin", "many", "hank", "dave", "gina"];
   const stats = {};
   const MATRIX_VIDEOS = [...EDIT_VIDEOS.filter((id) => !BIG_VIDEOS.includes(id)), "no-such-video"];
@@ -543,9 +551,219 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(r.body.access.eventId !== null || r.body.kind !== "edit", true);
   });
 
+  test("U02d edit-page attached-event overflow fails closed for edit and switch-only while retaining the primary title at 100", async () => {
+    const editVideoId = "ed-own1";
+    const editPrimary = "uattedit999-primary";
+    const editIds = Array.from({ length: 101 }, (_, index) => "uattedit" + String(index).padStart(3, "0"));
+    const switchIds = Array.from({ length: 101 }, (_, index) => "uattswitch" + String(index).padStart(3, "0"));
+    const originalEditPrimary = sqlite.prepare("SELECT primary_event_id FROM videos WHERE id = ?").get(editVideoId).primary_event_id;
+    const originalEditLinks = sqlite.prepare("SELECT event_id FROM video_events WHERE video_id = ? ORDER BY event_id").all(editVideoId).map((row) => row.event_id);
+    const switchCandidates = [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]];
+    let switchCase = null;
+    for (const [videoId, token] of switchCandidates) {
+      const baseline = await call(url(videoId, ""), token);
+      if (baseline.status === 200 && baseline.body.kind === "switch_only") {
+        switchCase = { videoId, token };
+        break;
+      }
+    }
+    assert.ok(switchCase, "the fixture must contain a switch-only edit page");
+    const originalSwitchLinks = sqlite.prepare("SELECT event_id FROM video_events WHERE video_id = ? ORDER BY event_id").all(switchCase.videoId).map((row) => row.event_id);
+    const replaceLinks = (videoId, ids) => {
+      sqlite.prepare("DELETE FROM video_events WHERE video_id = ?").run(videoId);
+      for (const id of ids) sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES (?, ?)").run(videoId, id);
+    };
+    try {
+      for (const id of [...editIds, editPrimary, ...switchIds]) {
+        sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links) VALUES (?, ?, 'private', 0)")
+          .run(id, "Attached " + id);
+      }
+
+      // The primary event sorts after all 100 attached IDs. It must still have a title in the bounded page DTO.
+      sqlite.prepare("UPDATE videos SET primary_event_id = ? WHERE id = ?").run(editPrimary, editVideoId);
+      replaceLinks(editVideoId, editIds.slice(0, 100));
+      const exactly100 = await call(url(editVideoId, ""), "tok-alice");
+      assert.equal(exactly100.status, 200);
+      assert.equal(exactly100.body.kind, "edit");
+      assert.equal(exactly100.body.events.length, 101, "100 attached events plus the separate primary event");
+      assert.equal(exactly100.body.events.at(-1).id, editPrimary);
+      assert.equal(exactly100.body.events.at(-1).title, "Attached " + editPrimary);
+      assert.deepEqual({ statements: exactly100.stats.statements, batches: exactly100.stats.batches, writes: exactly100.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+
+      replaceLinks(editVideoId, editIds);
+      const editOverflow = await call(url(editVideoId, ""), "tok-alice");
+      assert.equal(editOverflow.status, 503);
+      assert.deepEqual(editOverflow.body, { error: "unavailable" });
+      assert.equal(editOverflow.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: editOverflow.stats.statements, batches: editOverflow.stats.batches, writes: editOverflow.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+
+      // A user who can only switch privilege mode must not receive a partial switch_only event list either.
+      replaceLinks(switchCase.videoId, [...originalSwitchLinks, ...switchIds]);
+      const switchOverflow = await call(url(switchCase.videoId, ""), switchCase.token);
+      assert.equal(switchOverflow.status, 503);
+      assert.deepEqual(switchOverflow.body, { error: "unavailable" });
+      assert.equal(switchOverflow.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: switchOverflow.stats.statements, batches: switchOverflow.stats.batches, writes: switchOverflow.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+    } finally {
+      sqlite.prepare("UPDATE videos SET primary_event_id = ? WHERE id = ?").run(originalEditPrimary, editVideoId);
+      replaceLinks(editVideoId, originalEditLinks);
+      replaceLinks(switchCase.videoId, originalSwitchLinks);
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'uattedit%' OR id LIKE 'uattswitch%'");
+    }
+  });
+
+  test("U02 edit software labels: complete ordered values at 0/100, fixed unavailable at 101, other read modes preserved", async () => {
+    const editVideoId = "ed-own1";
+    const ids = Array.from({ length: 101 }, (_, i) => "ueditsw" + String(i).padStart(3, "0"));
+    const labels = ids.map((_, i) => ["ASCII", "編集", "🎬"][i % 3] + "-" + String(i).padStart(3, "0"));
+    const switchCandidates = [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]];
+    let switchCase = null;
+    for (const [videoId, token] of switchCandidates) {
+      const baseline = await call(url(videoId, ""), token);
+      if (baseline.status === 200 && baseline.body.kind === "switch_only") {
+        switchCase = { videoId, token, baseline };
+        break;
+      }
+    }
+    assert.ok(switchCase, "fixture must include a switch-only edit page");
+    const deniedVideo = "ed-none";
+    const denied = await call(url(deniedVideo, ""), "tok-bob");
+    assert.equal(denied.body.kind, "no_access");
+    const baselineEdit = await call(url(editVideoId, ""), "tok-alice");
+    assert.equal(baselineEdit.body.kind, "edit");
+    const baselinePermissions = await call(url(editVideoId, "/permissions"), "tok-alice");
+    const saved = new Map([editVideoId, switchCase.videoId, deniedVideo].map((videoId) => [
+      videoId, sqlite.prepare("SELECT software_id, raw_label FROM video_softwares WHERE video_id = ?").all(videoId),
+    ]));
+    const replaceLinks = (videoId, count, blobSentinel = false) => {
+      sqlite.prepare("DELETE FROM video_softwares WHERE video_id = ?").run(videoId);
+      for (let i = count - 1; i >= 0; i--) {
+        sqlite.prepare("INSERT INTO video_softwares (video_id, software_id, raw_label) VALUES (?, ?, ?)")
+          .run(videoId, ids[i], blobSentinel && i === 100 ? Buffer.from([0, 255]) : labels[i]);
+      }
+    };
+    const checkBudget = (r, baseline) => {
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.equal(r.stats.maxBinds, baseline.stats.maxBinds);
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    try {
+      for (const id of ids) {
+        sqlite.prepare("INSERT INTO software_catalog (id, name, normalized_name) VALUES (?, ?, ?)").run(id, id, id);
+      }
+      for (const count of [0, 100]) {
+        replaceLinks(editVideoId, count);
+        const r = await call(url(editVideoId, ""), "tok-alice");
+        assert.equal(r.status, 200);
+        assert.equal(r.body.kind, "edit");
+        assert.equal(r.body.softwareLabel, count === 0 ? null : labels.slice(0, count).join(", "));
+        assert.equal(r.body.softwareLabel, await getVideoSoftwareLabel(refDb, editVideoId));
+        checkBudget(r, baselineEdit);
+      }
+      // A BLOB in the omitted 101st label must not be serialized by the scalar receipt.
+      for (const blobSentinel of [false, true]) {
+        replaceLinks(editVideoId, 101, blobSentinel);
+        const overflow = await call(url(editVideoId, ""), "tok-alice");
+        assert.equal(overflow.status, 503);
+        assert.deepEqual(overflow.body, { error: "unavailable" });
+        checkBudget(overflow, baselineEdit);
+        replaceLinks(switchCase.videoId, 101, blobSentinel);
+        const switched = await call(url(switchCase.videoId, ""), switchCase.token);
+        assert.equal(switched.status, 200);
+        assert.deepEqual(canon(switched.body), canon(switchCase.baseline.body));
+        checkBudget(switched, switchCase.baseline);
+        replaceLinks(deniedVideo, 101, blobSentinel);
+        const rejected = await call(url(deniedVideo, ""), "tok-bob");
+        assert.equal(rejected.status, 200);
+        assert.deepEqual(rejected.body, denied.body);
+        checkBudget(rejected, denied);
+        const permissions = await call(url(editVideoId, "/permissions"), "tok-alice");
+        assert.equal(permissions.status, baselinePermissions.status);
+        assert.deepEqual(canon(permissions.body), canon(baselinePermissions.body));
+        checkBudget(permissions, baselinePermissions);
+      }
+    } finally {
+      for (const [videoId, rows] of saved) {
+        sqlite.prepare("DELETE FROM video_softwares WHERE video_id = ?").run(videoId);
+        for (const row of rows) {
+          sqlite.prepare("INSERT INTO video_softwares (video_id, software_id, raw_label) VALUES (?, ?, ?)")
+            .run(videoId, row.software_id, row.raw_label);
+        }
+      }
+      for (const id of ids) sqlite.prepare("DELETE FROM software_catalog WHERE id = ?").run(id);
+    }
+  });
+
+  test("U02 edit software receipt must be explicit and unique, without changing early access decisions", async () => {
+    const editable = ["ed-own1", "tok-alice", "edit"];
+    const denied = ["ed-none", "tok-bob", "no_access"];
+    let switchOnly;
+    for (const [id, token] of [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]]) {
+      const control = await call(url(id, ""), token);
+      if (control.status === 200 && control.body.kind === "switch_only") {
+        switchOnly = [id, token, "switch_only"];
+        break;
+      }
+    }
+    assert.ok(switchOnly);
+    const faults = [[], [{truncated:0},{truncated:0}], [{truncated:1},{truncated:0}],
+      [null], [{}], [{truncated:null}], [{truncated:false}], [{truncated:"0"}],
+      [{truncated:2}], [{truncated:1}], [0], [[]]];
+    for (const [id, token, kind] of [editable, denied, switchOnly]) {
+      const control = await call(url(id, ""), token);
+      assert.equal(control.status, 200);
+      assert.equal(control.body.kind, kind);
+      for (const injected of faults) {
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        let intercepted = 0;
+        d1.prepare = (sql) => {
+          const stmt = prepare(sql);
+          if (!sql.includes("'sw_overflow' AS k") && !sql.includes("SELECT 'sw_overflow' AS k")) return stmt;
+          // The scalar receipt has a fixed k alias and is emitted even for zero.
+          const bind = stmt.bind;
+          return {...stmt, bind(...values) {
+            const bound = bind(...values);
+            return {...bound, async all() {
+              const result = await bound.all();
+              const original = result.results.filter(row => row.k === "sw_overflow");
+              assert.equal(original.length, 1);
+              assert.deepEqual(JSON.parse(original[0].j), {truncated:0});
+              intercepted++;
+              return {...result, results: [
+                ...result.results.filter(row => row.k !== "sw_overflow"),
+                ...injected.map(value => ({k:"sw_overflow",j:JSON.stringify(value)})),
+              ]};
+            }};
+          }};
+        };
+        const r = await call(url(id, ""), token, {d1});
+        assert.equal(intercepted, 1);
+        if (kind === "edit") {
+          assert.equal(r.status, 503);
+          assert.deepEqual(r.body, {error:"unavailable"});
+        } else {
+          assert.equal(r.status, 200);
+          assert.deepEqual(canon(r.body), canon(control.body));
+        }
+        assert.deepEqual({statements:r.stats.statements,batches:r.stats.batches,writes:r.stats.writes},
+          {statements:3,batches:0,writes:0});
+        assert.equal(r.stats.maxBinds, control.stats.maxBinds);
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+      }
+    }
+  });
+
   // ---------------- U02b: GET /api/personal/edit/:id/form-options ----------------
-  const formUrl = (id, mode, offset) => {
-    const query = [mode === undefined ? null : `privileged=${mode}`, offset === undefined ? null : `offset=${offset}`].filter(Boolean).join("&");
+  const formUrl = (id, mode, offset, readScope, optionsSnapshotAt) => {
+    const query = [
+      mode === undefined ? null : `privileged=${mode}`,
+      offset === undefined ? null : `offset=${offset}`,
+      readScope === undefined ? null : `readScope=${encodeURIComponent(readScope)}`,
+      optionsSnapshotAt === undefined || optionsSnapshotAt === null ? null : `optionsSnapshotAt=${optionsSnapshotAt}`,
+    ].filter(Boolean).join("&");
     return `/api/personal/edit/${encodeURIComponent(id)}/form-options${query ? `?${query}` : ""}`;
   };
 
@@ -677,7 +895,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(first.body.nextOffset, 100);
       assert.equal(first.body.eventOptions[0].id, "ee1");
       assert.equal(first.body.eventOptions.length, 101);
-      const second = await call(formUrl("ed-own1", undefined, 100), "tok-alice");
+      const second = await call(formUrl("ed-own1", undefined, 100, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
       assert.equal(second.body.truncated, false);
       assert.equal(second.body.nextOffset, null);
       assert.equal(second.body.eventOptions.length, 33);
@@ -685,15 +903,136 @@ if (runUnderRootTsx(import.meta.url)) {
       const seen = [...first.body.eventOptions, ...second.body.eventOptions].map((o) => o.id);
       assert.equal(new Set(seen).size, seen.length);
       assert.equal(seen.length, 134);
-      const clamped = await call(formUrl("ed-own1", undefined, 99999), "tok-alice");
+      const clamped = await call(formUrl("ed-own1", undefined, 99999, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
       assert.equal(clamped.status, 200);
       assert.equal(clamped.body.eventOptions.length, 0);
-      const edge = await call(formUrl("ed-own1", undefined, 900), "tok-alice");
+      const edge = await call(formUrl("ed-own1", undefined, 900, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
       assert.equal(edge.status, 200);
       assert.deepEqual([edge.body.eventOptions.length, edge.body.truncated, edge.body.nextOffset], [0, false, null]);
       for (const r of [first, second]) EditFormOptionsResponseSchema.parse(r.body);
     } finally {
       sqlite.exec("DELETE FROM events WHERE id LIKE 'ez%'");
+    }
+  });
+
+  test("U01b2b1a: accepting-event time is pinned across continuation pages", async () => {
+    const originalNow = Date.now;
+    const snapshotAt = Math.floor(originalNow() / 1000);
+    const laterAt = snapshotAt + 60;
+    for (let i = 0; i < 130; i += 1) {
+      const id = "zt" + String(i).padStart(3, "0");
+      sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time) VALUES (?, ?, 'public', 1, ?)")
+        .run(id, "Snapshot " + i, i === 50 ? snapshotAt + 30 : 1);
+    }
+    try {
+      Date.now = () => snapshotAt * 1000;
+      const first = await call(formUrl("ed-own1", undefined, 0), "tok-alice");
+      assert.equal(first.status, 200);
+      assert.equal(first.body.optionsSnapshotAt, snapshotAt);
+      assert.equal(first.body.truncated, true);
+      assert.equal(first.body.nextOffset, 100);
+
+      Date.now = () => laterAt * 1000;
+      const second = await call(formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
+      assert.equal(second.status, 200);
+      assert.equal(second.body.optionsSnapshotAt, snapshotAt);
+      assert.equal(second.body.truncated, false);
+      const ids = [...first.body.eventOptions, ...second.body.eventOptions].map((option) => option.id);
+      assert.equal(new Set(ids).size, ids.length, "a time-window transition must not shift OFFSET membership");
+      assert.equal(ids.includes("zt050"), false, "an event entering after page zero stays outside this traversal");
+      assert.equal(ids.length, 133);
+    } finally {
+      Date.now = originalNow;
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'zt%'");
+    }
+  });
+
+  test("U02b missing video preserves 404 before unrelated global JSON arms are parsed", async () => {
+    const previousSettings = sqlite.prepare("SELECT default_editable_fields, upcoming_editable_fields FROM system_settings WHERE id = 'default'").get();
+    const previousSoftware = sqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw1'").get();
+    assert.ok(previousSettings && previousSoftware);
+    try {
+      // Both global rows would exceed the per-row JSON parser budget if they were emitted.
+      sqlite.prepare("UPDATE system_settings SET default_editable_fields = ? WHERE id = 'default'").run("x".repeat(65_536));
+      sqlite.prepare("UPDATE software_catalog SET name = ? WHERE id = 'sw1'").run("z".repeat(65_536));
+      const responses = [
+        await call(url("no-such-video", ""), "tok-alice"),
+        await call(url("no-such-video", "/permissions"), "tok-alice"),
+        await call(formUrl("no-such-video"), "tok-alice"),
+      ];
+      for (const response of responses) {
+        assert.equal(response.status, 404);
+        assert.deepEqual(response.body, { error: "not_found" });
+      }
+    } finally {
+      sqlite.prepare("UPDATE system_settings SET default_editable_fields = ?, upcoming_editable_fields = ? WHERE id = 'default'")
+        .run(previousSettings.default_editable_fields, previousSettings.upcoming_editable_fields);
+      sqlite.prepare("UPDATE software_catalog SET name = ? WHERE id = 'sw1'").run(previousSoftware.name);
+    }
+  });
+
+  test("SEC-924 / U02e: shared UTF-8 parser preserves compact staff receipts and missing-video gate", async () => {
+    const { editStatementSql, parseDataRows } = await import("../src/routes/personal/edit/data.ts");
+    const old = sqlite.prepare("SELECT upcoming_editable_fields FROM system_settings WHERE id = 'default'").get();
+    assert.ok(old);
+    const set = sqlite.prepare("UPDATE system_settings SET upcoming_editable_fields = ? WHERE id = 'default'");
+    // Use the real edit projection over the migrated schema. The pol_sys arm
+    // is shared by edit/permissions/form; the compact staff receipt must
+    // survive the byte-limit change without changing the SQL or its binds.
+    const select = sqlite.prepare(editStatementSql("edit"));
+    const read = id => select.all({ "?1": id, "?2": JSON.stringify(["x_alice"]) });
+    const policy = rs => rs.find(row => row.k === "pol_sys");
+    try {
+      set.run("");
+      const baseline = read("ed-own1");
+      const base = policy(baseline);
+      assert.ok(base);
+      const overhead = Buffer.byteLength(base.j);
+      for (const delta of [-1, 0, 1]) {
+        const target = 64 * 1024 + delta;
+        const count = Math.floor((target - overhead) / 3);
+        set.run("界".repeat(count) + "x".repeat(target - overhead - count * 3));
+        const result = read("ed-own1");
+        const current = policy(result);
+        assert.equal(Buffer.byteLength(current.j), target);
+        assert.ok(current.j.length <= 64 * 1024, "distinguish bytes from UTF-16 length");
+        assert.deepEqual(result.filter(row => row.k === "staff" || row.k === "staff_meta"),
+          baseline.filter(row => row.k === "staff" || row.k === "staff_meta"));
+        if (delta > 0) assert.throws(() => parseDataRows(result, 700), /json_column_invalid/);
+        else assert.deepEqual(parseDataRows(result, 700).get("pol_sys"), [JSON.parse(current.j)]);
+        assert.equal(policy(read("no-such-video")), undefined, "unrelated settings must not mask the 404");
+      }
+    } finally {
+      set.run(old.upcoming_editable_fields);
+    }
+  });
+
+  test("U02b form-options projects only access-critical video columns", async () => {
+    const baseline = await call(formUrl("ed-own1"), "tok-alice");
+    assert.equal(baseline.status, 200);
+    assert.equal(baseline.body.kind, "ready");
+    const original = sqlite.prepare(
+      "SELECT creator_profile_text, production_story FROM videos WHERE id = ?",
+    ).get("ed-own1");
+    assert.ok(original);
+    try {
+      const cases = [
+        ["oversized unused creator profile", "x".repeat(65_536), original.production_story],
+        ["unused BLOB field", original.creator_profile_text, Buffer.from([0xff, 0x00])],
+      ];
+      for (const [label, profile, story] of cases) {
+        sqlite.prepare("UPDATE videos SET creator_profile_text = ?, production_story = ? WHERE id = ?")
+          .run(profile, story, "ed-own1");
+        const response = await call(formUrl("ed-own1"), "tok-alice");
+        assert.equal(response.status, 200, label);
+        EditFormOptionsResponseSchema.parse(response.body);
+        assert.deepEqual(canon(response.body), canon(baseline.body), label);
+        assert.equal(response.stats.statements, baseline.stats.statements, label);
+        assert.equal(response.stats.maxBinds, baseline.stats.maxBinds, label);
+      }
+    } finally {
+      sqlite.prepare("UPDATE videos SET creator_profile_text = ?, production_story = ? WHERE id = ?")
+        .run(original.creator_profile_text, original.production_story, "ed-own1");
     }
   });
 
@@ -707,7 +1046,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const kept = first.body.eventOptions.filter((o) => o.id.startsWith("zb")).length;
       assert.ok(kept > 0 && kept < 6);
       assert.equal(first.body.nextOffset, first.body.eventOptions.length - 1, "ee1 (attached only) is not counted");
-      const rest = await call(formUrl("ed-own1", undefined, first.body.nextOffset), "tok-alice");
+      const rest = await call(formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
       assert.equal(rest.status, 200);
       const all = [...first.body.eventOptions, ...rest.body.eventOptions].filter((o) => o.id.startsWith("zb")).map((o) => o.id);
       assert.deepEqual([...new Set(all)], ["zb0", "zb1", "zb2", "zb3", "zb4", "zb5"]);
@@ -730,7 +1069,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const pages = [];
       let offset = 0;
       for (let guard = 0; guard < 20; guard += 1) {
-        const r = await call(formUrl("ed-own2", undefined, offset), "tok-alice");
+        const r = await call(formUrl("ed-own2", undefined, offset, pages[0]?.readScope, pages[0]?.optionsSnapshotAt), "tok-alice");
         assert.equal(r.status, 200, `offset ${offset}`);
         assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
         pages.push(r.body);
@@ -762,6 +1101,421 @@ if (runUnderRootTsx(import.meta.url)) {
     const ok = await call(formUrl("ed-own-ee5"), "tok-alice");
     assert.equal(ok.status, 200);
     assert.equal(ok.body.kind, "ready");
+  });
+
+  test("U01b2a read scope: edit and options share a token; continuation requires the same scope", async () => {
+    const page = await call(url("ed-own1", ""), "tok-alice");
+    const first = await call(formUrl("ed-own1"), "tok-alice");
+    assert.equal(page.status, 200);
+    assert.equal(page.body.kind, "edit");
+    assert.match(page.body.readScope, /^[a-f0-9]{64}$/);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.readScope, page.body.readScope);
+    assert.equal(first.body.attachedOptionsTruncated, false);
+    assert.ok(Number.isSafeInteger(first.body.optionsSnapshotAt) && first.body.optionsSnapshotAt >= 0);
+
+    const missing = await call(formUrl("ed-own1", undefined, 100), "tok-alice");
+    assert.equal(missing.status, 409);
+    assert.deepEqual(missing.body, { error: "read_scope_changed" });
+    assert.equal(missing.headers.get("cache-control"), "private, no-store");
+
+    const scope = first.body.readScope;
+    const valid = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt), "tok-alice");
+    assert.equal(valid.status, 200);
+    assert.equal(valid.body.readScope, scope);
+    assert.equal(valid.body.optionsSnapshotAt, first.body.optionsSnapshotAt);
+    assert.equal(valid.body.attachedOptionsTruncated, false);
+    const missingSnapshot = await call(formUrl("ed-own1", undefined, 100, scope), "tok-alice");
+    assert.equal(missingSnapshot.status, 409);
+    assert.deepEqual(missingSnapshot.body, { error: "read_scope_changed" });
+    assert.equal(missingSnapshot.headers.get("cache-control"), "private, no-store");
+
+    const duplicate = await call(`${formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt)}&readScope=${scope}`, "tok-alice");
+    assert.equal(duplicate.status, 409, "duplicate continuation scope is ambiguous and fails closed");
+    const eventPage = await call(url("ed-staff", "", "event"), "tok-frank");
+    const eventOptions = await call(formUrl("ed-staff", "event"), "tok-frank");
+    assert.equal(eventPage.body.kind, "edit");
+    assert.equal(eventOptions.body.kind, "ready");
+    assert.equal(eventOptions.body.readScope, eventPage.body.readScope,
+      "event-title labels are intentionally excluded from the shared access-scope fingerprint");
+  });
+
+  test("U01b2a continuation scope changes fail closed for active X, video version and attached-event identity", async () => {
+    const originalActiveX = sqlite.prepare(`SELECT active_x_user_id FROM "user" WHERE id = 'u_alice'`).get().active_x_user_id;
+    const originalUpdatedAt = sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at;
+    const staleAfter = async (label, mutate, restore) => {
+      const first = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(first.status, 200, label);
+      const scope = first.body.readScope;
+      try {
+        mutate();
+        const next = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt), "tok-alice");
+        assert.equal(next.status, 409, label);
+        assert.deepEqual(next.body, { error: "read_scope_changed" }, label);
+        assert.equal(next.headers.get("cache-control"), "private, no-store", label);
+      } finally {
+        restore();
+      }
+    };
+
+    await staleAfter(
+      "active X identity",
+      () => sqlite.prepare(`UPDATE "user" SET active_x_user_id = 'alice_y' WHERE id = 'u_alice'`).run(),
+      () => sqlite.prepare(`UPDATE "user" SET active_x_user_id = ? WHERE id = 'u_alice'`).run(originalActiveX),
+    );
+    await staleAfter(
+      "video updated_at",
+      () => sqlite.prepare("UPDATE videos SET updated_at = ? WHERE id = 'ed-own1'").run(originalUpdatedAt + 1),
+      () => sqlite.prepare("UPDATE videos SET updated_at = ? WHERE id = 'ed-own1'").run(originalUpdatedAt),
+    );
+    await staleAfter(
+      "attached event identity",
+      () => sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('ed-own1', 'ee2')").run(),
+      () => sqlite.prepare("DELETE FROM video_events WHERE video_id = 'ed-own1' AND event_id = 'ee2'").run(),
+    );
+  });
+
+  test("U01b2a read scope distinguishes effective fields inside one unchanged permission section", async () => {
+    const fixtures = [
+      {
+        videoId: "ed-own1",
+        get: () => sqlite.prepare("SELECT user_video_edit_permission_keys_json AS policy FROM events WHERE id = 'ee1'").get().policy,
+        set: value => sqlite.prepare("UPDATE events SET user_video_edit_permission_keys_json = ? WHERE id = 'ee1'").run(value),
+      },
+      {
+        videoId: "ed-own-ee3",
+        get: () => sqlite.prepare("SELECT default_editable_fields AS policy FROM system_settings WHERE id = 'default'").get().policy,
+        set: value => sqlite.prepare("UPDATE system_settings SET default_editable_fields = ? WHERE id = 'default'").run(value),
+      },
+    ];
+    for (const fixture of fixtures) {
+      const original = fixture.get();
+      const page = () => call(url(fixture.videoId, ""), "tok-alice");
+      const first = () => call(formUrl(fixture.videoId), "tok-alice");
+      const next = snapshot => call(formUrl(fixture.videoId, undefined, 100, snapshot.readScope, snapshot.optionsSnapshotAt), "tok-alice");
+      try {
+        fixture.set("title,music");
+        const before = await page();
+        const beforeOptions = await first();
+        assert.equal(before.status, 200, fixture.videoId);
+        assert.equal(before.body.kind, "edit");
+        assert.equal(beforeOptions.body.kind, "ready");
+        assert.equal(before.body.readScope, beforeOptions.body.readScope);
+
+        // Reordering a policy's equivalent effective field set is not a new scope.
+        fixture.set("music,title");
+        const reordered = await page();
+        assert.equal(reordered.body.readScope, before.body.readScope);
+        assert.equal((await next(beforeOptions.body)).status, 200);
+
+        // The basics permission stays true even when title is removed and part is granted.
+        fixture.set("part,music");
+        const after = await page();
+        const afterOptions = await first();
+        assert.equal(after.status, 200);
+        assert.equal(after.body.kind, "edit");
+        assert.deepEqual(after.body.access, before.body.access);
+        assert.notDeepEqual(after.body.disabledFields, before.body.disabledFields);
+        assert.notEqual(after.body.readScope, before.body.readScope);
+        assert.equal(after.body.readScope, afterOptions.body.readScope);
+        const stale = await next(beforeOptions.body);
+        assert.equal(stale.status, 409);
+        assert.deepEqual(stale.body, { error: "read_scope_changed" });
+        assert.equal(stale.headers.get("cache-control"), "private, no-store");
+        const fresh = await next(afterOptions.body);
+        assert.equal(fresh.status, 200);
+        assert.equal(fresh.body.readScope, after.body.readScope);
+      } finally {
+        fixture.set(original);
+      }
+    }
+  });
+
+  test("U01b2a attached-event sentinel distinguishes exactly 100 from 101 and never returns more than 100", async () => {
+    const originalPrimary = sqlite.prepare("SELECT primary_event_id FROM videos WHERE id = 'ed-own1'").get().primary_event_id;
+    const originalLinks = sqlite.prepare("SELECT event_id FROM video_events WHERE video_id = 'ed-own1' ORDER BY event_id").all().map((row) => row.event_id);
+    const ids = Array.from({ length: 101 }, (_, index) => `uatt${String(index).padStart(3, "0")}`);
+    for (const id of ids) {
+      sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links) VALUES (?, ?, 'private', 0)")
+        .run(id, `Attached ${id}`);
+    }
+    // Force a genuine continuation of the same first-page receipt, even with a small base fixture.
+    for (let i = 0; i < 101; i += 1) {
+      sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time) VALUES (?, ?, 'public', 1, 1)")
+        .run(`uattpage${String(i).padStart(3, "0")}`, "Accepting " + i);
+    }
+    const setAttachedCount = (count) => {
+      sqlite.prepare("DELETE FROM video_events WHERE video_id = 'ed-own1'").run();
+      sqlite.prepare("UPDATE videos SET primary_event_id = NULL WHERE id = 'ed-own1'").run();
+      for (const id of ids.slice(0, count)) {
+        sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('ed-own1', ?)").run(id);
+      }
+    };
+    try {
+      setAttachedCount(100);
+      const exactly100 = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(exactly100.status, 200);
+      assert.equal(exactly100.body.attachedOptionsTruncated, false);
+      assert.equal(exactly100.body.eventOptions.filter((option) => ids.includes(option.id)).length, 100);
+      assert.match(exactly100.body.readScope, /^[a-f0-9]{64}$/);
+      assert.equal(exactly100.body.truncated, true);
+      assert.ok(exactly100.body.nextOffset > 0);
+      const continuation = formUrl("ed-own1", undefined, exactly100.body.nextOffset,
+        exactly100.body.readScope, exactly100.body.optionsSnapshotAt);
+      const later = await call(continuation, "tok-alice");
+      assert.equal(later.status, 200);
+      assert.equal(later.body.attachedOptionsTruncated, false);
+      assert.equal(later.body.readScope, exactly100.body.readScope);
+
+      assert.equal(later.body.eventOptions.some((option) => ids.includes(option.id)), false);
+      // Synthetic legacy boundary: add an attachment sorted past the first 100 loaded IDs.
+      // Do not update the video version; the capped scope alone cannot detect this drift.
+      const version = sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at;
+      sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('ed-own1', ?)").run(ids[100]);
+      assert.equal(sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at, version);
+      const overflowLater = await call(continuation, "tok-alice");
+      assert.equal(overflowLater.status, 200);
+      assert.equal(overflowLater.body.readScope, exactly100.body.readScope);
+      assert.equal(overflowLater.body.attachedOptionsTruncated, true);
+      assert.deepEqual(overflowLater.body.eventOptions, later.body.eventOptions);
+      assert.equal(overflowLater.body.eventOptions.some((option) => ids.includes(option.id)), false);
+      assert.equal(overflowLater.headers.get("cache-control"), "private, no-store");
+      assert.ok(overflowLater.stats.statements <= 3);
+      EditFormOptionsResponseSchema.parse(overflowLater.body);
+      const moreThan100 = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(moreThan100.status, 200);
+      assert.equal(moreThan100.body.attachedOptionsTruncated, true);
+      assert.equal(moreThan100.body.eventOptions.filter((option) => ids.includes(option.id)).length, 100);
+      assert.equal(moreThan100.body.eventOptions.some((option) => option.id === ids[100]), false);
+    } finally {
+      sqlite.prepare("DELETE FROM video_events WHERE video_id = 'ed-own1'").run();
+      sqlite.prepare("UPDATE videos SET primary_event_id = ? WHERE id = 'ed-own1'").run(originalPrimary);
+      for (const eventId of originalLinks) {
+        sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('ed-own1', ?)").run(eventId);
+      }
+      sqlite.prepare("DELETE FROM events WHERE id LIKE 'uatt%'").run();
+    }
+  });
+
+  test("U01b2: stage option overflow fails closed on the affected page, including inactive legacy rows", async () => {
+    const event = "zzstage-overflow";
+    const addEvent = sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time) VALUES (?, ?, 'public', 1, 1)");
+    const addQuestion = sqlite.prepare("INSERT INTO event_custom_questions (id, event_id, question_key, label, sort_order, is_active, required) VALUES (?, ?, ?, 'Stage', ?, ?, ?)");
+    const removeLast = sqlite.prepare("DELETE FROM event_custom_questions WHERE id = 'u-stage-last'");
+    const addLast = () => addQuestion.run("u-stage-last", event, "stage_permission_last", 100, 1, 1);
+    const request = formUrl("ed-own1");
+    const readOnly = (response) => {
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: response.stats.statements, batches: response.stats.batches, writes: response.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(response.stats.maxBinds <= 4);
+      assert.ok(Buffer.byteLength(response.text) <= 64 * 1024);
+    };
+    const denied = (response) => {
+      assert.equal(response.status, 503);
+      assert.deepEqual(response.body, { error: "unavailable" });
+      readOnly(response);
+    };
+    const complete = (response, lastKey = "stage_permission_99") => {
+      assert.equal(response.status, 200);
+      assert.equal(response.body.kind, "ready");
+      const option = response.body.eventOptions.find((row) => row.id === event);
+      assert.ok(option);
+      const stage = JSON.parse(option.video_form_settings_json).stage_permissions;
+      assert.equal(stage.length, 100);
+      assert.equal(stage[99].id, lastKey);
+      assert.equal(stage[99].enabled, true);
+      assert.equal(stage[99].required, true);
+      readOnly(response);
+    };
+    addEvent.run(event, "Legacy stage options");
+    try {
+      for (let i = 0; i < 100; i++) {
+        addQuestion.run("u-stage-" + i, event, i === 0 ? "stage_permission" : "stage_permission_" + i, i, i === 99 ? 1 : 0, 1);
+      }
+      // These are not canonical stage keys. Keep them inactive so they are not general question candidates.
+      for (const [i, key] of ["stageXpermission_0", "STAGE_PERMISSION_0", "stage_permissionX"].entries()) {
+        addQuestion.run("u-stage-impostor-" + i, event, key, i, 0, 0);
+      }
+      for (let i = 0; i < 128; i++) {
+        addQuestion.run("u-stage-noise-" + i, event, "aaa_other_" + i, i, 0, 0);
+      }
+      complete(await call(request, "tok-alice"));
+      addLast();
+      denied(await call(request, "tok-alice"));
+      // Both branches of the indexed probe contribute to the same limit. With no exact key, 100 prefix rows still fit.
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE id = 'u-stage-0'").run();
+      complete(await call(request, "tok-alice"), "stage_permission_last");
+      addQuestion.run("u-stage-0", event, "stage_permission", 0, 0, 1);
+      denied(await call(request, "tok-alice"));
+      const stranger = await call(formUrl("ed-none"), "tok-bob");
+      assert.equal(stranger.status, 200);
+      assert.deepEqual(stranger.body, { kind: "no_access" });
+      assert.equal((await call(formUrl("no-such-video"), "tok-alice")).status, 404);
+
+      // On continuation, only the selected option set is examined. The late event must not poison page zero,
+      // but its required field must never disappear from a successful later page.
+      for (let i = 0; i < 101; i++) addEvent.run("zstagepage" + String(i).padStart(3, "0"), "Page");
+      const first = await call(request, "tok-alice");
+      assert.equal(first.status, 200);
+      assert.equal(first.body.truncated, true);
+      assert.equal(first.body.nextOffset, 100);
+      assert.equal(first.body.eventOptions.some((row) => row.id === event), false);
+      readOnly(first);
+      const next = formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt);
+      denied(await call(next, "tok-alice"));
+      removeLast.run();
+      complete(await call(next, "tok-alice"));
+
+      // A missing, duplicate or invalid scalar receipt cannot be treated as a complete list.
+      for (const fault of ["missing", "duplicate", "string", "invalid", "null"]) {
+        const d1 = createD1(sqlite);
+        const prepare = d1.prepare;
+        let intercepted = 0;
+        d1.prepare = (sql) => {
+          const statement = prepare(sql);
+          if (!sql.includes("'stage_overflow' AS k")) return statement;
+          const bind = statement.bind;
+          return {
+            ...statement,
+            bind(...values) {
+              const bound = bind(...values);
+              return {
+                ...bound,
+                async all() {
+                  const result = await bound.all();
+                  const receipt = result.results.filter(row => row.k === "stage_overflow");
+                  assert.equal(receipt.length, 1);
+                  assert.deepEqual(JSON.parse(receipt[0].j), { truncated: 0 });
+                  intercepted++;
+                  const results = result.results.filter(row => row.k !== "stage_overflow");
+                  if (fault === "duplicate") results.push(receipt[0], receipt[0]);
+                  if (fault === "string") results.push({ k: "stage_overflow", j: '{"truncated":"0"}' });
+                  if (fault === "invalid") results.push({ k: "stage_overflow", j: '{"truncated":2}' });
+                  if (fault === "null") results.push({ k: "stage_overflow", j: "null" });
+                  return { ...result, results };
+                },
+              };
+            },
+          };
+        };
+        denied(await call(next, "tok-alice", { d1 }));
+        assert.equal(intercepted, 1, fault);
+      }
+    } finally {
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE event_id = ?").run(event);
+      sqlite.prepare("DELETE FROM events WHERE id = ? OR id LIKE 'zstagepage%'").run(event);
+    }
+  });
+
+  test("U02e: primary-first four-event compact staff receipt and byte-budget guard", async () => {
+    const linkedCount = sqlite.prepare("SELECT COUNT(*) AS n FROM x_user_account_links WHERE auth_user_id = ?").get("u_many").n;
+    assert.equal(linkedCount, 81);
+    const insertStaff = sqlite.prepare("INSERT INTO event_staff (id, event_id, x_user_id, display_name, permission_preset, custom_permission_keys_json) VALUES (?, ?, ?, ?, ?, ?)");
+    const clearStaff = () => sqlite.prepare("DELETE FROM event_staff WHERE id LIKE ?").run("u0717-%");
+    const getPrimary = sqlite.prepare("SELECT primary_event_id FROM videos WHERE id=?");
+    const setPrimary = sqlite.prepare("UPDATE videos SET primary_event_id=? WHERE id=?");
+    const originalPrimary = getPrimary.get("ed-staff-boundary").primary_event_id;
+    const paths = [
+      url("ed-staff-boundary", "", "event"),
+      url("ed-staff-boundary", "/permissions", "event"),
+      formUrl("ed-staff-boundary", "event"),
+    ];
+    const readOnly = (response, path) => {
+      assert.equal(response.headers.get("cache-control"), "private, no-store", path);
+      assert.equal(response.stats.statements, 3, path);
+      assert.equal(response.stats.batches, 0, path);
+      assert.equal(response.stats.writes, 0, path);
+    };
+    try {
+      // d/e are outside the four-event access set; 100 rows must not crowd out the primary grant.
+      for (let i = 0; i < 100; i += 1) {
+        insertStaff.run(`u0717-excluded-${i}`, i < 81 ? "u0717-d" : "u0717-e", `many_${i % 81}`, `Excluded ${i}`, "public_staff", null);
+      }
+      insertStaff.run("u0717-primary-grant", "u0717-zprimary", "many_0", "Primary grant", "manager", null);
+      const expected = await refEdit("many", "ed-staff-boundary", "event");
+      const actual = await call(paths[0], "tok-many");
+      assert.equal(expected.status, 200);
+      assert.equal(actual.status, expected.status);
+      assert.deepEqual(canon(actual.body), canon(expected.body));
+      assert.equal(actual.body.kind, "edit");
+      assert.equal(actual.body.access.canOfferEventMode, true);
+      readOnly(actual, paths[0]);
+
+      const assertAccessParity = async () => {
+        const expected = [
+          await refEdit("many", "ed-staff-boundary", "event"),
+          await refPermissions("many", "ed-staff-boundary", "event"),
+          await refFormOptions("many", "ed-staff-boundary", "event"),
+        ];
+        for (let index = 0; index < paths.length; index += 1) {
+          const response = await call(paths[index], "tok-many");
+          assert.equal(response.status, expected[index].status ?? 200, paths[index]);
+          assert.deepEqual(canon(response.body), canon(expected[index].body), paths[index]);
+          readOnly(response, paths[index]);
+        }
+      };
+
+      clearStaff();
+      // More than 100 relevant rows remain complete: the one-statement receipt aggregates by event.
+      for (let i = 0; i < 101; i += 1) {
+        insertStaff.run(`u0717-relevant-${i}`, i < 81 ? "u0717-zprimary" : "u0717-a", `many_${i % 81}`, `Relevant ${i}`, "manager", null);
+      }
+      await assertAccessParity();
+
+      clearStaff();
+      // 81 approved X IDs x all four CURRENT primary-first events = 324 raw rows, but at most four compact receipts.
+      // Cycle every preset and include all seven legacy aliases plus canonical/admin-only keys in custom rows.
+      const aggregateEvents = ["u0717-zprimary", "u0717-a", "u0717-b", "u0717-c"];
+      const aggregatePresets = ["owner", "manager", "slot_manager", "content_editor", "reviewer", "xid_reviewer", "public_staff", "custom"];
+      const customKeys = JSON.stringify([
+        "videos.title", "videos.review_data", "videos.music_credit", "videos.members",
+        "video.chapter_admin", "videos.primary_event", "videos.youtube_id",
+        "video.identity", "xid.link_requests", "unknown.permission", 42,
+      ]);
+      for (let eventIndex = 0; eventIndex < aggregateEvents.length; eventIndex += 1) {
+        for (let i = 0; i < 81; i += 1) {
+          const preset = i === 0 ? "manager" : aggregatePresets[i % aggregatePresets.length];
+          insertStaff.run(
+            `u0717-aggregate-${eventIndex}-${i}`,
+            aggregateEvents[eventIndex],
+            `many_${i}`,
+            `Aggregate ${eventIndex}-${i}`,
+            preset,
+            preset === "custom" ? customKeys : null,
+          );
+        }
+      }
+      await assertAccessParity();
+
+      clearStaff();
+      // Large custom JSON is not parsed/returned; the complete-set header fails closed before JSON1 expansion.
+      const oversizedCustom = JSON.stringify(["x".repeat(48 * 1024)]);
+      insertStaff.run("u0717-oversized-custom", "u0717-zprimary", "many_0", "Oversized custom", "custom", oversizedCustom);
+      for (const path of paths) {
+        const response = await call(path, "tok-many");
+        assert.equal(response.status, 503, path);
+        assert.deepEqual(response.body, { error: "unavailable" }, path);
+        readOnly(response, path);
+      }
+      // CURRENT treats both null and empty-string primary IDs as absent.
+      // An empty legacy value must not take a slot away from the fourth attachment.
+      clearStaff();
+      insertStaff.run("u0717-fourth-grant", "u0717-d", "many_0", "Fourth grant", "manager", null);
+      for (const primary of ["", null]) {
+        setPrimary.run(primary, "ed-staff-boundary");
+        const expected = await refEdit("many", "ed-staff-boundary", "event");
+        const actual = await call(paths[0], "tok-many");
+        assert.equal(expected.status, 200);
+        assert.equal(actual.status, expected.status);
+        assert.equal(expected.body.access.canOfferEventMode, true);
+        assert.deepEqual(canon(actual.body), canon(expected.body),
+          `complete CURRENT/Hono response parity for primary_event_id=${String(primary)}`);
+        readOnly(actual, paths[0]);
+      }
+    } finally {
+      setPrimary.run(originalPrimary, "ed-staff-boundary");
+      clearStaff();
+    }
   });
 
   test("read-only: no D1 write and no cookie on any edit endpoint; response summary (informational)", () => {
