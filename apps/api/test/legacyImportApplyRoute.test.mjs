@@ -1963,7 +1963,7 @@ test("MIG-0645 U02 real metered prior queries are charged to the atomic step bud
   } finally { sqlite.close(); }
 });
 
-test("MIG-0645 U02bb: real Auth.js session video create, receipt replay and private replacement each retain four-read budget", async () => {
+test("MIG-0645 U02bb: real Auth.js session meters every import stage, video replay and private replacement", async () => {
   const { bucket } = previewBucket({ failCompleteOnce: true });
   const { request, sqlite, d1Budget } = setup({
     bucket, captureD1Budget: true, realSession: true, applyStep: legacyImportD1ApplyStep,
@@ -2005,10 +2005,12 @@ test("MIG-0645 U02bb: real Auth.js session video create, receipt replay and priv
   });
 
   const { form } = await createApplyCredential(bucket, ADMIN.id, plan);
-  await reachQuestionStage(request, form);
+  await reachQuestionStage(request, form, d1Budget);
+  const questionsMark = d1Budget.mark();
   const questions = await request(form());
   assert.equal(questions.status, 200, JSON.stringify(await questions.clone().json()));
   assert.equal((await questions.json()).progress.stage, "videos");
+  d1Budget.assertSince(questionsMark, "real-session question creation", 4, 1);
 
   // The video D1 batch commits, then the simulated final R2 completion CAS
   // fails. The response must report committed progress, never false rollback.
@@ -2040,10 +2042,12 @@ test("MIG-0645 U02bb: real Auth.js session video create, receipt replay and priv
   const replacement = await createApplyCredential(
     bucket, ADMIN.id, replacementPlan, "replace_imported",
   );
-  await reachQuestionStage(request, replacement.form);
+  await reachQuestionStage(request, replacement.form, d1Budget);
+  const replacementQuestionsMark = d1Budget.mark();
   const replacementQuestions = await request(replacement.form());
   assert.equal(replacementQuestions.status, 200, JSON.stringify(await replacementQuestions.clone().json()));
   assert.equal((await replacementQuestions.json()).progress.stage, "videos");
+  d1Budget.assertSince(replacementQuestionsMark, "real-session question reuse", 4, 1);
   const replacementMark = d1Budget.mark();
   const replaced = await request(replacement.form());
   assert.equal(replaced.status, 200, JSON.stringify(await replaced.clone().json()));
@@ -2790,11 +2794,15 @@ function questionPlan(count) {
   return plan;
 }
 
-async function reachQuestionStage(request, form) {
+async function reachQuestionStage(request, form, d1Budget) {
   for (const expected of ["x_users", "softwares", "events", "custom_questions"]) {
+    const mark = d1Budget?.mark();
     const response = await request(form());
     assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
     assert.equal((await response.json()).progress.stage, expected);
+    // This is a characterization of the current real-cookie route, not
+    // acceptance of S3. Other fixtures can omit the optional meter.
+    if (d1Budget) d1Budget.assertSince(mark, "real-session advance to " + expected, 4, 1);
   }
 }
 
