@@ -320,39 +320,45 @@ test("SA-056/057 U03i: force release permits a submitted solo slot without video
   }
 });
 
-test("SA-056/057 U03m: cross-event group member is not released, but its video reference blocks detach",async()=>{
+test("SA-056/057 U03m: independent outside-group and cross-event references block detach",async()=>{
   for(const kind of ["force-release","keep-reservation"]){
-    const s=setup({kind,mutate:({write})=>{
-      write(slot("outside",{
-        reservation_group_id:"else",sort_order:999,
-      }));
-      // Same raw group and video, but a different event: group membership is
-      // event-scoped while the video's submitted-reference census is global.
-      write(slot("cross-event",{
-        event_id:"ev-2",reservation_group_id:"g  ",sort_order:1000,
-      }));
-    }});
-    try{
-      const res=await s.post();
-      assert.equal(res.status,200,await res.clone().text());
-      for(const id of ["s0","s1"]){
-        assert.equal(s.row("slots",id).status,
-          kind==="force-release"?"available":"reserved");
-        assert.equal(s.row("slots",id).video_id,null);
-      }
-      assert.equal(s.row("videos","vid").scheduling_type,"slotted");
-      assert.equal(s.row("slots","outside").status,"submitted");
-      const crossEvent=s.row("slots","cross-event");
-      assert.equal(crossEvent.event_id,"ev-2");
-      assert.equal(crossEvent.status,"submitted");
-      assert.equal(crossEvent.reservation_group_id,"g  ");
-      assert.equal(crossEvent.video_id,"vid");
-      assert.equal(s.countRows("audit_logs"),2);
-      assert.equal(s.countRows("notification_outbox"),1);
-      assert.equal(s.stats.batches,1);
-      assert.equal(s.submittedReads.length,3,
-        "anchor, event-scoped group and global video-reference reads stay within 3 prereads");
-    }finally{s.sqlite.close();}
+    for(const referenceCase of ["outside-only","cross-event-only","both"]){
+      const s=setup({kind,mutate:({write})=>{
+        if(referenceCase!=="cross-event-only")write(slot("outside",{
+          reservation_group_id:"else",sort_order:999,
+        }));
+        // Group membership is event-scoped while the video-reference census
+        // is global. Isolate each reference so neither can mask the other.
+        if(referenceCase!=="outside-only")write(slot("cross-event",{
+          event_id:"ev-2",reservation_group_id:"g  ",sort_order:1000,
+        }));
+      }});
+      try{
+        const retainedIds=referenceCase==="both"?["outside","cross-event"]:
+          [referenceCase==="outside-only"?"outside":"cross-event"];
+        const retainedBefore=retainedIds.map(id=>s.row("slots",id));
+        const res=await s.post();
+        assert.equal(res.status,200,kind+" "+referenceCase+" "+await res.clone().text());
+        for(const id of ["s0","s1"]){
+          assert.equal(s.row("slots",id).status,
+            kind==="force-release"?"available":"reserved");
+          assert.equal(s.row("slots",id).video_id,null);
+        }
+        assert.equal(s.row("videos","vid").scheduling_type,"slotted");
+        for(let i=0;i<retainedIds.length;i++){
+          const retained=s.row("slots",retainedIds[i]);
+          assert.equal(retained.status,"submitted");
+          assert.equal(retained.video_id,"vid");
+          assert.deepEqual(retained,retainedBefore[i],
+            "non-selected reference must retain every stored field");
+        }
+        assert.equal(s.countRows("audit_logs"),2);
+        assert.equal(s.countRows("notification_outbox"),1);
+        assert.equal(s.stats.batches,1);
+        assert.equal(s.submittedReads.length,3,
+          "anchor, event-scoped group and global video-reference reads stay within 3 prereads");
+      }finally{s.sqlite.close();}
+    }
   }
 });
 test("SA-056/057 U03f: linked approved staff allowed; denied staff cannot inspect event existence",async()=>{
