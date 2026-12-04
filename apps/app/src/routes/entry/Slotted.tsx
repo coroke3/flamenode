@@ -85,7 +85,7 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
           </p>
         </div>
         <div className="fn-page-head-actions">
-          <AppLink href={`/event/${ev.id}`} className="fn-btn fn-btn-ghost">
+          <AppLink href={`/event/${encodeURIComponent(ev.id)}`} className="fn-btn fn-btn-ghost">
             イベントを見る
           </AppLink>
         </div>

@@ -441,7 +441,16 @@ test("MIG-0716 U01a: actual CURRENT page JSX preserves text/order/links/summary/
       initialProfile: { ...baseline.initialProfile, display_name: baseline.user.name },
       slot: { ...baseline.slot, start_time: null, end_time: null, slot_label: null, reserved_at_x_id: null } }));
     for (const [index, data] of cases.entries()) {
-      assert.equal(staticPage(Page, pageProps(data)), staticPage(currentPages[kind], currentPageContext(data)), `${kind} CURRENT case ${index}`);
+      // Preserve the exact CURRENT markup comparison for a conventional ID.
+      // CURRENT interpolates the fixed ID raw in its header; the target
+      // intentionally corrects that one link for reserved URI characters
+      // (separately asserted using the original slash/percent fixture below).
+      const parityData = kind === "slotted" ? {
+        ...data, event: { ...data.event, id: "event-parity" },
+        eventOptions: data.eventOptions.map(option => option.id === data.event.id
+          ? { ...option, id: "event-parity" } : option),
+      } : data;
+      assert.equal(staticPage(Page, pageProps(parityData)), staticPage(currentPages[kind], currentPageContext(parityData)), `${kind} CURRENT case ${index}`);
     }
   }
   assert.deepEqual(portCalls, []);
@@ -601,6 +610,14 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
           key:kind+"-malformed-candidates-"+i,...pageProps(formPageData(kind,override)),
         }));
       }
+      for (const [i, id] of [".", "..", "\ud800", "\udc00", "x\ud800y"].entries()) {
+        const override = { eventOptions: [{ ...option, id }],
+          ...(kind === "slotted" ? { event: { ...original.event, id } } : {}) };
+        guarded.push(React.createElement(Page, {
+          key: kind + "-unaddressable-event-" + i,
+          ...pageProps(formPageData(kind, override)),
+        }));
+      }
       for (const publicOrigin of ["", "/relative", "not a URL", "ftp://public.example", "mailto:operator@example.test"]) {
         guarded.push(React.createElement(Page, { key: `${kind}-${publicOrigin}`, ...pageProps(formPageData(kind)), publicOrigin }));
       }
@@ -615,6 +632,7 @@ test("MIG-0716 U01a: initial incomplete/origin guards never transiently mount fo
       { eventOptions: [fixed, unrelated, unrelated] },
       { eventOptions: [fixed, { ...unrelated, id: "" }] },
       { slot: { ...slotted.slot, id: "" } },
+      { slot: { ...slotted.slot, id: "\ud800" } },
       { event: { ...slotted.event, id: "" }, eventOptions: [{ ...fixed, id: "" }] },
       { event: { ...slotted.event, title: "FOREIGN_TITLE" } },
       { eventOptions: [{ ...fixed, title: "FOREIGN_OPTION" }] },
@@ -699,6 +717,9 @@ test("MIG-0716 U01a: real slotted form receives fixed event/part, profile, input
     assert.equal(payload.get("creator_x_user_id"), "active_x"); assert.equal(payload.get("active_x_snapshot"), "active_x");
     assert.equal(payload.get("display_name"), "投稿者"); assert.equal(payload.get("profile_text"), "紹介文");
     assert.ok([...form.querySelectorAll("textarea")].some(input => input.value === `https://public.example:8443/event/${encodeURIComponent(data.event.id)}`));
+    const eventLink = [...m.container.querySelectorAll("a")].find(a => a.textContent.trim() === "イベントを見る");
+    assert.equal(eventLink?.getAttribute("href"), `/event/${encodeURIComponent(data.event.id)}`,
+      "header and description preview address the same encoded event segment");
     await act(async () => {
       const input = form.elements.namedItem("title");
       Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set.call(input, "作品の新しい題名");

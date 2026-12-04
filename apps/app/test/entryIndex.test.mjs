@@ -590,6 +590,12 @@ test("MIG-0716 U01b: empty event identities never reach a complete or paged entr
       [[start, { ...end, eventOptions: [makeOption("event_2"), makeOption("")],
         truncated: true, nextOffset: 3 }, end], false, 2],
       [[start, { ...end, eventOptions: [makeOption("event/春%")] }], false, 2],
+      // Both initial and continuation options must represent one public
+      // event segment. Do not coerce a malformed ID or accumulate it.
+      ...[".", "..", "\ud800", "\udc00", "x\ud800y"].flatMap(id => [
+        [[{ ...good, eventOptions: [...good.eventOptions, makeOption(id)] }], false, 1],
+        [[start, { ...end, eventOptions: [makeOption(id)] }], false, 2],
+      ]),
       [[{ ...good, eventOptions: prefix }], true, 1],
       [[start, end], true, 2],
       [[good], true, 1],

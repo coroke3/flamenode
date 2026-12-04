@@ -158,8 +158,17 @@ export function validEntryFormCandidates(page: EntryFormContext): boolean {
 // question is not a legitimate empty/missing answer. This is an input
 // integrity check, not client-side authorization or snapshot freshness.
 type EntryQuestionOption = Pick<UnslottedEntryResponse["eventOptions"][number], "id" | "custom_questions">;
+// Event option IDs become exactly one encoded public route segment. A dot
+// segment would normalize to a different route even after encodeURIComponent;
+// malformed UTF-16 would throw during rendering. Never repair the stored ID.
+function encodableEntryId(id: string): boolean {
+  if (!id) return false;
+  try { encodeURIComponent(id); return true; }
+  catch { return false; }
+}
 export function validEntryQuestionOption(option: EntryQuestionOption): boolean {
-  if (option.custom_questions.length > 18) return false;
+  if (!encodableEntryId(option.id) || option.id === "." || option.id === ".." ||
+      option.custom_questions.length > 18) return false;
   const ids = new Set<string>(), keys = new Set<string>();
   for (const question of option.custom_questions) {
     const key = question.question_key;
@@ -194,7 +203,9 @@ export function validUnslottedEntryOption(option: UnslottedEntryResponse["eventO
 type SlottedReady = Extract<SlottedEntryResponse, { kind: "ready" }>;
 export function validSlottedEntrySummary(page: Pick<SlottedReady, "slot" | "event" | "eventOptions">): boolean {
   const { slot, event, eventOptions } = page;
-  if (!slot.id || !event.id || !Number.isSafeInteger(slot.group_size) || slot.group_size < 1 ||
+  // The slot ID is also encoded in the settings return query. Unlike event
+  // path segments, literal dots are valid in a query value.
+  if (!encodableEntryId(slot.id) || !event.id || !Number.isSafeInteger(slot.group_size) || slot.group_size < 1 ||
       (!slot.has_reservation_group && slot.group_size !== 1)) return false;
   const start = slot.start_time, end = slot.end_time;
   if (start === null || end === null) {
