@@ -133,6 +133,25 @@ function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
   };
 }
 
+/** CURRENT and Hono use created_at DESC, id DESC (SQLite BINARY).
+ * Validate the producer order; sorting locally would conceal an invalid receipt.
+ */
+function hasAdminVideoOrder(rows: AdminVideosResponse["videos"]): boolean {
+  const encoder = new TextEncoder();
+  for (let index = 1; index < rows.length; index++) {
+    const previous = rows[index - 1];
+    const current = rows[index];
+    if (previous.created_at < current.created_at) return false;
+    if (previous.created_at !== current.created_at) continue;
+    const a = encoder.encode(previous.id);
+    const b = encoder.encode(current.id);
+    let offset = 0;
+    while (offset < a.length && offset < b.length && a[offset] === b[offset]) offset++;
+    if (offset === Math.min(a.length, b.length) ? a.length <= b.length : a[offset] < b[offset]) return false;
+  }
+  return true;
+}
+
 /** Validates the complete DTO instead of trusting arbitrary JSON from a privileged read. */
 export async function loadAdminVideos(
   fetchFn: OpsFetch,
@@ -183,6 +202,9 @@ export async function loadAdminVideos(
     (value.eventOptionsPaging === undefined || value.degraded ||
       (value.reviewSummaries === (isReview ? "included" : "not_requested") &&
         value.videos.every(video => (video.review !== undefined) === isReview))) &&
+    // Current healthy receipts must preserve the same database order as CURRENT.
+    // Do not apply new admission rules to legacy or explicitly degraded receipts.
+    (value.eventOptionsPaging === undefined || value.degraded || hasAdminVideoOrder(value.videos)) &&
     new Set(value.videos.map(video => video.id)).size === value.videos.length &&
     value.videos.every(video =>
       (!expectedRowStatus || video.status === expectedRowStatus) &&

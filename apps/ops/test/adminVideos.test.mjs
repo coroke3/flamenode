@@ -267,7 +267,7 @@ test("MIG-0729 U01: each video must belong to the echoed visibility filter", asy
   const search = "?status=review";
   const first = { ...fixture, q: "", event: "",
     paging: { page: 1, pageSize: 50, total: 2 },
-    videos: [fixture.videos[0], { ...fixture.videos[0], id: "video-2" }],
+    videos: [{ ...fixture.videos[0], id: "video-2" }, fixture.videos[0]],
     events: Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i })),
     eventOptionsPaging: { offset: 0, hasMore: true } };
   const mixed = [fixture.videos[0], { ...fixture.videos[0], id: "wrong", status: "private" }];
@@ -291,7 +291,7 @@ test("MIG-0729 U01: each video must belong to the echoed visibility filter", asy
 test("MIG-0729 U01: current healthy page receipt must contain all requested rows", async () => {
   const search = "?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
   const rows = n => Array.from({ length: n }, (_, i) => ({
-    ...fixture.videos[0], id: "page-row-" + i,
+    ...fixture.videos[0], id: "page-row-" + i, created_at: fixture.videos[0].created_at - i,
   }));
   for (const [total, length] of [[99,0], [100,0], [101,1], [121,21], [150,50], [151,50],
     [Number.MAX_SAFE_INTEGER,50]]) {
@@ -653,4 +653,46 @@ test("MIG-0729 U01: healthy current list receipts require review metadata for th
   assert.equal(complete.status, "ok");
   assert.equal(complete.data.events.length, 101);
   assert.equal(calls, 2);
+});
+
+
+test("MIG-0729 U01: current healthy video receipts preserve CURRENT descending queue order", async () => {
+  const row = (id, created_at) => ({ ...fixture.videos[0], id, created_at });
+  const search = "?status=review";
+  const current = videos => ({
+    ...fixture, q: "", event: "", paging: { page: 1, pageSize: 50, total: videos.length },
+    videos, events: [], eventOptionsPaging: { offset: 0, hasMore: false },
+  });
+  const ordered = [row("a", 3), row("\u{10000}", 2), row("\uE000", 2),
+    row("aa", 1), row("a-prefix", 1), row("a", 0)];
+  // Unique IDs are a separate existing receipt invariant.
+  ordered[0] = row("newest", 3);
+  const valid = await loadAdminVideos(async () => json(current(ordered)), search);
+  assert.equal(valid.status, "ok");
+  assert.deepEqual(valid.data.videos.map(v => v.id), ordered.map(v => v.id));
+
+  for (const rows of [
+    [row("z", 1), row("a", 2)],
+    [row("a", 1), row("aa", 1)],
+    [row("\uE000", 2), row("\u{10000}", 2)],
+    [row("a-prefix", 1), row("aa", 1)],
+  ]) {
+    let calls = 0;
+    const first = { ...current(rows),
+      events: Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i })),
+      eventOptionsPaging: { offset: 0, hasMore: true } };
+    assert.deepEqual(await loadAdminVideos(async () => { calls++; return json(first); }, search),
+      { status: "unavailable" });
+    assert.equal(calls, 1, "invalid ordering must not start the second options read");
+    const second = { ...first, videos: [...rows].reverse() };
+    const later = { ...first, events: [{ id: "event-100", title: "Event 100" }],
+      eventOptionsPaging: { offset: 100, hasMore: false } };
+    calls = 0;
+    assert.deepEqual(await loadAdminVideos(async () => json(++calls === 1 ? second : later), search),
+      { status: "unavailable" });
+    assert.equal(calls, 2, "both option receipts must agree and preserve ordering");
+    const legacy = { ...current(rows), eventOptionsPaging: undefined };
+    assert.equal((await loadAdminVideos(async () => json(legacy), search)).status, "ok");
+    assert.equal((await loadAdminVideos(async () => json({ ...current(rows), degraded: true }), search)).status, "ok");
+  }
 });
