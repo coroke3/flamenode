@@ -666,6 +666,7 @@ Before writing code, capture one row for every impacted RH/SA (actual current so
 - DONE: MIG-0638・0645 の DONE 後に merge、書き込みと import が独立レビュー済み。
 
 ### MIG-0689 — shared request-local write admission snapshot (2026-11-27 P0 recovery, #893 prerequisite)
+- 状態: NEEDS_REFINEMENT / BLOCKED（S3全経路・lossless actor/whole-row・独立Lead受入未達）。登録案とwork-itemを一致させ、main統合時に最新task行から再集計。
 - 読む: `apps/api/src/middleware/writeOrigin.ts`、`costGuard.ts`、`adminGuards.test.mjs`、[2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain)、`ZERO_1102.md` §3/§5。
 - 変更: Origin + session 後の fresh request-local joined readでToS/actor/active-Xとdefault CostGuard/audit settingsを取得。settings欠損はuser欠損と区別。joined read failure時はToSを先に再読し、identity通過後だけCostGuardを独立再読して既存の503分類を維持。global cacheなし。#714の`auth/session.ts`は変更しない。
 - 試験: adminGuardsの成功read数1、missing settings→maintenance_mode、joined/ToS/CostGuard provider failure分類、identity denial後にCostGuard fallbackを読まない、active-X順序、actor/audit byte parity。実cookie Honoと全routeのread/bind/batchは依存PRで確認。

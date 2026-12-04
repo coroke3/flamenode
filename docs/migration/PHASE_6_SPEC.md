@@ -3408,7 +3408,7 @@ PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・�
 
 ### MIG-0689: shared request-local write admission snapshot (2026-11-27 P0 recovery, #893 prerequisite)
 - **Model:** lead
-- **Readiness:** NEEDS_REFINEMENT — 2026-11-27 P0 direction approved; high-risk Lead implementation/evidence still IN_PROGRESS
+- **Readiness:** NEEDS_REFINEMENT — 2026-11-27 P0 direction approved; high-risk Lead implementation/evidence BLOCKED pending full S3/actor acceptance
 - **Recipe:** R-API
 - **Runtime:** S3
 - **Depends on:** MIG-0602 / **Decisions:** [2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain) (D-19-2 applies only to its separate PR ownership coordination)
@@ -3469,7 +3469,7 @@ npm run check:project-docs
 ```
 
 #### Ledger updates
-- Add MIG-0689 to `STATUS.md` as IN_PROGRESS, dependent only on MIG-0602.
+- Initial registration proposal: add MIG-0689 to `STATUS.md` as IN_PROGRESS, dependent only on MIG-0602. Reconcile its current BLOCKED state with the work-item and task-count summaries; retain MIG-0607 dependency. On actual final integration recompute against latest main; no DONE without all checklist evidence.
 - Add this Work Order and the MIG-0689 task card.
 - Append MIG-0689 evidence only to its shared middleware and reserved/conditionally reconciled test compatibility rows in `FILE_MIGRATION_MATRIX.md`; preserve historical first owners, states and every unrelated row.
 
