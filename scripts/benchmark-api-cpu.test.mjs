@@ -1789,6 +1789,41 @@ test("MIG-0639: exact microsecond noise subtraction preserves strict and inclusi
   assert.equal(judge(8, 7, { noiseMs: NaN }), "NOT_MEASURED");
 });
 
+test("MIG-0639: strict and inclusive CPU limits reconcile exact upper and net boundaries with resolution", () => {
+  const oracle = (max, budget, noise, resolution, kind) =>
+    (kind === "le" ? max + resolution <= budget : max + resolution < budget)
+      ? "PASS"
+      : (kind === "le" ? max - noise > budget : max - noise >= budget)
+        ? "FAIL" : "INCONCLUSIVE";
+  for (const [budgetMs, kind] of [[2, "le"], [4, "lt"], [7, "lt"], [8, "lt"]]) {
+    const budget = budgetMs * 1000;
+    const check = (max, noise, resolution) => {
+      assert.equal(judge(max / 1000, budgetMs, {
+        noiseMs: noise / 1000, resolutionMs: resolution / 1000, kind,
+      }), oracle(max, budget, noise, resolution, kind));
+    };
+    // Every possible integer-microsecond split of the upper boundary,
+    // including adjacent values, and representative noise floors.
+    for (let max = 0; max <= budget + 1; max++) {
+      for (const offset of [-1, 0, 1]) {
+        const resolution = budget - max + offset;
+        if (resolution < 0) continue;
+        for (const noise of [0, 1, 100, 3999, 4000, 8000]) check(max, noise, resolution);
+      }
+    }
+    // Every microsecond baseline through 8 ms, including the range used
+    // by the background benchmark, with nonzero measurement uncertainty.
+    for (let noise = 0; noise <= 8000; noise++) {
+      for (const offset of [-1, 0, 1]) {
+        const max = budget + noise + offset;
+        for (const resolution of [0, 1, 100, 101, 1000, 4000]) {
+          check(max, noise, resolution);
+        }
+      }
+    }
+  }
+});
+
 test("judge: noise floor can excuse an over-budget reading but never a PASS", () => {
   assert.equal(judge(9, 7, { noiseMs: 5 }), "INCONCLUSIVE");
   assert.equal(judge(9, 7, { noiseMs: 1 }), "FAIL");
@@ -7884,6 +7919,33 @@ test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late
     await assert.rejects(fetchWithDeadline("http://127.0.0.1:1/fixture",{}, {fetchImpl:async()=>response}),
       error=>error.cause?.message==="benchmark response has invalid stream receipt");
     assert.equal(reads,2);assert.equal(cancels,1);assert.equal(releases,1);
+  }
+  // A streaming transport can reuse a backing array. Copy each received
+  // view before the next read mutates it, and charge only its visible bytes.
+  for (const limit of [5,6,7]) {
+    const backing = new Uint8Array(8);
+    let reads = 0, cancels = 0, releases = 0;
+    const response = {status:200,headers:new Headers(),body:{getReader(){return {
+      async read(){
+        if (reads === 2) { backing.fill(255); reads++; return {done:true,value:undefined}; }
+        backing.fill(99);
+        const view = backing.subarray(2,5);
+        view.set(reads++ === 0 ? [1,2,3] : [4,5,6]);
+        return {done:false,value:view};
+      },
+      cancel(){cancels++;},releaseLock(){releases++;},
+    };}}};
+    const pending = fetchWithDeadline("http://127.0.0.1:1/fixture",{}, {
+      maxResponseBytes:limit,fetchImpl:async()=>response,
+    });
+    if (limit < 6) {
+      await assert.rejects(pending,e=>e.cause?.message==="benchmark response exceeds byte limit");
+      assert.equal(reads,2);assert.equal(cancels,1);
+    } else {
+      assert.deepEqual([...new Uint8Array(await (await pending).arrayBuffer())],[1,2,3,4,5,6]);
+      assert.equal(reads,3);assert.equal(cancels,0);
+    }
+    assert.equal(releases,1);
   }
   const normal=await request(new Uint8Array([0,255,1]),{headers:{"content-length":"3","content-encoding":"gzip","transfer-encoding":"chunked","x-bench":"receipt"}});
   assert.deepEqual([...new Uint8Array(await normal.arrayBuffer())],[0,255,1]);
