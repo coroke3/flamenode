@@ -53,7 +53,8 @@ function isCanonicalUtcDate(value) {
 }
 
 function dateMatches(value, expected) {
-  return typeof value === "string" && value.slice(0, 10) === expected;
+  // The query requests a GraphQL Date dimension, not a timestamp or prefix.
+  return value === expected;
 }
 
 function baseReport(date, reason, details = {}) {
@@ -69,77 +70,135 @@ function baseReport(date, reason, details = {}) {
   };
 }
 
-export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
-  if (!isCanonicalUtcDate(date)) return baseReport(date, "invalid_utc_date");
+function validateD1AnalyticsRows(date, analyticsRows) {
   if (!Array.isArray(analyticsRows) || analyticsRows.length === 0) {
-    return baseReport(date, "missing_d1_analytics_dataset");
-  }
-  if (!Array.isArray(storageRows) || storageRows.length === 0) {
-    return baseReport(date, "missing_d1_storage_dataset");
+    return { error: baseReport(date, "missing_d1_analytics_dataset") };
   }
   if (analyticsRows.length >= MAX_D1_ANALYTICS_ROWS) {
-    return baseReport(date, "analytics_row_limit_reached", {
-      dataset: "d1AnalyticsAdaptiveGroups",
-      rowLimit: MAX_D1_ANALYTICS_ROWS,
-    });
+    return { error: baseReport(date, "analytics_row_limit_reached", {
+      dataset: "d1AnalyticsAdaptiveGroups", rowLimit: MAX_D1_ANALYTICS_ROWS,
+    }) };
   }
-  if (storageRows.length >= MAX_D1_ANALYTICS_ROWS) {
-    return baseReport(date, "storage_row_limit_reached", {
-      dataset: "d1StorageAdaptiveGroups",
-      rowLimit: MAX_D1_ANALYTICS_ROWS,
-    });
-  }
-
   const analyticsByDatabase = new Map();
-  const storageByDatabase = new Map();
-  const totals = { rowsRead: 0, rowsWritten: 0, storageBytesPeaks: 0 };
-
+  const totals = { rowsRead: 0, rowsWritten: 0 };
   for (const row of analyticsRows) {
-    const databaseId = row?.dimensions?.databaseId;
+    const rawDatabaseId = row?.dimensions?.databaseId;
     const rowDate = row?.dimensions?.date;
     const rowsRead = safeNonNegativeInteger(row?.sum?.rowsRead);
     const rowsWritten = safeNonNegativeInteger(row?.sum?.rowsWritten);
 
-    if (typeof databaseId !== "string" || !D1_DATABASE_ID.test(databaseId)) {
-      return baseReport(date, "malformed_analytics_database_id");
+    if (typeof rawDatabaseId !== "string" || !D1_DATABASE_ID.test(rawDatabaseId)) {
+      return { error: baseReport(date, "malformed_analytics_database_id") };
     }
+    const databaseId = rawDatabaseId.toLowerCase();
     if (!dateMatches(rowDate, date)) {
-      return baseReport(date, "analytics_date_mismatch", { databaseId });
+      return { error: baseReport(date, "analytics_date_mismatch", { databaseId }) };
     }
-    if (rowsRead === null) return baseReport(date, "malformed_rows_read", { databaseId });
-    if (rowsWritten === null) return baseReport(date, "malformed_rows_written", { databaseId });
+    if (rowsRead === null) return { error: baseReport(date, "malformed_rows_read", { databaseId }) };
+    if (rowsWritten === null) return { error: baseReport(date, "malformed_rows_written", { databaseId }) };
     if (analyticsByDatabase.has(databaseId)) {
-      return baseReport(date, "duplicate_analytics_database_group", { databaseId });
+      return { error: baseReport(date, "duplicate_analytics_database_group", { databaseId }) };
     }
     if (!addSafeInteger(totals, "rowsRead", rowsRead) ||
         !addSafeInteger(totals, "rowsWritten", rowsWritten)) {
-      return baseReport(date, "row_count_aggregate_overflow");
+      return { error: baseReport(date, "row_count_aggregate_overflow") };
     }
     analyticsByDatabase.set(databaseId, { rowsRead, rowsWritten });
   }
+  return { byDatabase: analyticsByDatabase, totals };
+}
 
+function validateD1StorageRows(date, storageRows) {
+  if (!Array.isArray(storageRows) || storageRows.length === 0) {
+    return { error: baseReport(date, "missing_d1_storage_dataset") };
+  }
+  if (storageRows.length >= MAX_D1_ANALYTICS_ROWS) {
+    return { error: baseReport(date, "storage_row_limit_reached", {
+      dataset: "d1StorageAdaptiveGroups", rowLimit: MAX_D1_ANALYTICS_ROWS,
+    }) };
+  }
+  const storageByDatabase = new Map();
+  const totals = { storageBytesPeaks: 0 };
   for (const row of storageRows) {
-    const databaseId = row?.dimensions?.databaseId;
+    const rawDatabaseId = row?.dimensions?.databaseId;
     const rowDate = row?.dimensions?.date;
     const databaseSizeBytes = safeNonNegativeInteger(row?.max?.databaseSizeBytes);
 
-    if (typeof databaseId !== "string" || !D1_DATABASE_ID.test(databaseId)) {
-      return baseReport(date, "malformed_storage_database_id");
+    if (typeof rawDatabaseId !== "string" || !D1_DATABASE_ID.test(rawDatabaseId)) {
+      return { error: baseReport(date, "malformed_storage_database_id") };
     }
+    const databaseId = rawDatabaseId.toLowerCase();
     if (!dateMatches(rowDate, date)) {
-      return baseReport(date, "storage_date_mismatch", { databaseId });
+      return { error: baseReport(date, "storage_date_mismatch", { databaseId }) };
     }
     if (databaseSizeBytes === null) {
-      return baseReport(date, "malformed_database_size", { databaseId });
+      return { error: baseReport(date, "malformed_database_size", { databaseId }) };
     }
     if (storageByDatabase.has(databaseId)) {
-      return baseReport(date, "duplicate_storage_database_group", { databaseId });
+      return { error: baseReport(date, "duplicate_storage_database_group", { databaseId }) };
     }
     if (!addSafeInteger(totals, "storageBytesPeaks", databaseSizeBytes)) {
-      return baseReport(date, "storage_aggregate_overflow");
+      return { error: baseReport(date, "storage_aggregate_overflow") };
     }
     storageByDatabase.set(databaseId, databaseSizeBytes);
   }
+  return { byDatabase: storageByDatabase, totals };
+}
+
+// Retain positive screening evidence from an independently valid dataset.
+// A missing or malformed other dataset never permits a below-limit conclusion.
+function partialD1Warning(analytics, storage) {
+  const valid = analytics.error ? storage : analytics;
+  if (valid.error) return null;
+  const isStorage = Boolean(analytics.error);
+  const { totals, byDatabase } = valid;
+  const warning = {};
+  if (!isStorage) {
+    if (totals.rowsRead > D1_FREE_TIER_LIMITS.rowsReadPerDay) {
+      warning.rowsRead = { observedEstimate: totals.rowsRead, dailyLimit: D1_FREE_TIER_LIMITS.rowsReadPerDay };
+    }
+    if (totals.rowsWritten > D1_FREE_TIER_LIMITS.rowsWrittenPerDay) {
+      warning.rowsWritten = { observedEstimate: totals.rowsWritten, dailyLimit: D1_FREE_TIER_LIMITS.rowsWrittenPerDay };
+    }
+  } else if (totals.storageBytesPeaks > D1_FREE_TIER_LIMITS.storageBytesPerAccount) {
+    let largest = 0;
+    for (const size of byDatabase.values()) largest = Math.max(largest, size);
+    warning.storage = {
+      observedSumOfDatabaseDailyPeaksBytes: totals.storageBytesPeaks,
+      largestObservedDatabaseDailyPeakBytes: largest,
+      totalLimitBytes: D1_FREE_TIER_LIMITS.storageBytesPerAccount,
+      interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT",
+    };
+  }
+  if (byDatabase.size > D1_FREE_TIER_LIMITS.databasesPerAccount) {
+    warning.databases = { observedLowerBoundDatabaseCount: byDatabase.size, includedPerAccount: D1_FREE_TIER_LIMITS.databasesPerAccount };
+  }
+  if (!Object.keys(warning).length) return null;
+  return {
+    dataset: isStorage ? "d1StorageAdaptiveGroups" : "d1AnalyticsAdaptiveGroups",
+    status: "NOT_VERIFIED",
+    observedStatus: "POTENTIAL_OVER_LIMIT",
+    ...warning,
+  };
+}
+
+export function buildD1UsageReport({ date, analyticsRows, storageRows }) {
+  if (!isCanonicalUtcDate(date)) return baseReport(date, "invalid_utc_date");
+  const analytics = validateD1AnalyticsRows(date, analyticsRows);
+  const storage = validateD1StorageRows(date, storageRows);
+  if (analytics.error || storage.error) {
+    // Preserve the existing missing-dataset / row-cap / malformed-row priority.
+    const errors = [analytics.error, storage.error].filter(Boolean);
+    const error = [
+      "missing_d1_analytics_dataset", "missing_d1_storage_dataset",
+      "analytics_row_limit_reached", "storage_row_limit_reached",
+    ].map(reason => errors.find(report => report.reason === reason)).find(Boolean) ?? errors[0];
+    const partialWarning = partialD1Warning(analytics, storage);
+    return partialWarning ? { ...error, partialWarning } : error;
+  }
+  const analyticsByDatabase = analytics.byDatabase;
+  const storageByDatabase = storage.byDatabase;
+  const totals = { ...analytics.totals, ...storage.totals };
 
   const databaseIds = [...new Set([
     ...analyticsByDatabase.keys(),

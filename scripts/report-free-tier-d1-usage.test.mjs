@@ -155,6 +155,70 @@ test("duplicate groups and malformed row metrics fail closed", () => {
   }).reason, "row_count_aggregate_overflow");
 });
 
+test("D1 daily group identity is canonical and partial positive warnings survive independent dataset failure", () => {
+  const lower = "abcdef01-2345-4000-8000-abcdef012345";
+  const upper = lower.toUpperCase();
+  const report = (a, s) => buildD1UsageReport({ date: DATE, analyticsRows: a, storageRows: s });
+  const exact = report(analyticsRows([[lower, DATE, 100, 10]]), storageRows([[lower, DATE, 20]]));
+  for (const a of [lower, upper]) for (const s of [lower, upper]) {
+    assert.deepEqual(report(analyticsRows([[a, DATE, 100, 10]]), storageRows([[s, DATE, 20]])), exact);
+  }
+  for (const [a, b] of [[lower, upper], [upper, lower]]) {
+    assert.equal(report(analyticsRows([[a, DATE, 1, 0], [b, DATE, 2, 0]]), storageRows()).reason, "duplicate_analytics_database_group");
+    assert.equal(report(analyticsRows(), storageRows([[a, DATE, 1], [b, DATE, 2]])).reason, "duplicate_storage_database_group");
+  }
+  for (const date of [DATE + "junk", DATE + "T00:00:00Z", DATE + " ", DATE + "\\n", " " + DATE, null, 20261203]) {
+    assert.equal(report(analyticsRows([[DB_A, date, 1, 0]]), storageRows()).reason, "analytics_date_mismatch");
+    assert.equal(report(analyticsRows(), storageRows([[DB_A, date, 1]])).reason, "storage_date_mismatch");
+  }
+
+  const ids = Array.from({ length: 11 }, (_, i) => "00000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"));
+  const highAnalytics = analyticsRows(ids.map((id, i) => [id, DATE, i === 0 ? 5_000_001 : 0, i === 0 ? 100_001 : 0]));
+  const highStorage = storageRows(ids.map((id, i) => [id, DATE, i < 2 ? 2_500_000_001 : 0]));
+  const badAnalytics = [undefined, [], analyticsRows([[DB_A, DATE, -1, 0]]),
+    analyticsRows([[DB_A, DATE, 1, 0], [DB_A, DATE, 1, 0]]),
+    analyticsRows([[DB_A, DATE, Number.MAX_SAFE_INTEGER, 0], [DB_B, DATE, 1, 0]]),
+    Array(MAX_D1_ANALYTICS_ROWS).fill(analyticsRows()[0])];
+  const badStorage = [undefined, [], storageRows([[DB_A, DATE, -1]]),
+    storageRows([[DB_A, DATE, 1], [DB_A, DATE, 1]]),
+    storageRows([[DB_A, DATE, Number.MAX_SAFE_INTEGER], [DB_B, DATE, 1]]),
+    Array(MAX_D1_ANALYTICS_ROWS).fill(storageRows()[0])];
+  for (const s of badStorage) {
+    const r = report(highAnalytics, s);
+    assert.equal(r.status, "NOT_VERIFIED");
+    assert.equal(r.analytics, null);
+    assert.deepEqual(r.partialWarning, {
+      dataset: "d1AnalyticsAdaptiveGroups", status: "NOT_VERIFIED", observedStatus: "POTENTIAL_OVER_LIMIT",
+      rowsRead: { observedEstimate: 5_000_001, dailyLimit: 5_000_000 },
+      rowsWritten: { observedEstimate: 100_001, dailyLimit: 100_000 },
+      databases: { observedLowerBoundDatabaseCount: 11, includedPerAccount: 10 },
+    });
+    assert.equal(report(analyticsRows([[DB_A, DATE, 5_000_000, 100_000]]), s).partialWarning, undefined);
+  }
+  for (const a of badAnalytics) {
+    const r = report(a, highStorage);
+    assert.equal(r.status, "NOT_VERIFIED");
+    assert.equal(r.analytics, null);
+    assert.deepEqual(r.partialWarning, {
+      dataset: "d1StorageAdaptiveGroups", status: "NOT_VERIFIED", observedStatus: "POTENTIAL_OVER_LIMIT",
+      storage: { observedSumOfDatabaseDailyPeaksBytes: 5_000_000_002, largestObservedDatabaseDailyPeakBytes: 2_500_000_001,
+        totalLimitBytes: 5_000_000_000, interpretation: "SUM_OF_PER_DATABASE_DAILY_MAXIMA_NOT_SIMULTANEOUS_ACCOUNT_SNAPSHOT" },
+      databases: { observedLowerBoundDatabaseCount: 11, includedPerAccount: 10 },
+    });
+    assert.equal(report(a, storageRows([[DB_A, DATE, 5_000_000_000]])).partialWarning, undefined);
+  }
+  for (const a of badAnalytics) for (const s of badStorage) {
+    const r = report(a, s);
+    assert.equal(r.status, "NOT_VERIFIED");
+    assert.equal(r.analytics, null);
+    assert.equal(r.partialWarning, undefined);
+  }
+  const full = report(highAnalytics, highStorage);
+  assert.equal(full.status, "NOT_VERIFIED");
+  assert.equal(full.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(full.partialWarning, undefined);
+});
+
 test("GraphQL request is read-only, redirect-safe, date-bounded and does not leak the token", async () => {
   let request;
   const report = await fetchD1Analytics({

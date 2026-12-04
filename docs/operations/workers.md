@@ -243,6 +243,7 @@ Queue wake の失敗テレメトリは best-effort とする。同じ `kind` の
 - 実行: `node scripts/report-free-tier-d1-usage.mjs`（前日UTCを既定対象）または `node scripts/report-free-tier-d1-usage.mjs --date YYYY-MM-DD`（完了済みUTC日を明示。直近31日以内）。
 - 環境変数: `CLOUDFLARE_ACCOUNT_ID` と `CLOUDFLARE_API_TOKEN`。Account Analytics: Read のみを付与し、trusted shell / secret managerから注入する。repository・GitHub Actions secrets・CLI引数・ログへ保存しない。
 - GraphQLの `d1AnalyticsAdaptiveGroups` からDB別 `rowsRead` / `rowsWritten`、`d1StorageAdaptiveGroups` からDB別 `max.databaseSizeBytes` を読み取り、アカウント全体の観測値を集計する。D1 REST API・SQL・データベースへの書き込みは行わない。
+- DB UUIDは小文字に正規化して両データセット間で照合し、同一データセット内の大小文字違いの重複を拒否する。日別 `date` は指定UTC日（YYYY-MM-DD）との完全一致が必要。片方のデータセットが欠落・不正・上限到達の場合、全体の `analytics: null` / `NOT_VERIFIED` と従来のエラー理由は維持する。独立して妥当な側に上限超過の可能性がある場合のみ `partialWarning` を残す（同時点ストレージ使用量、完全なDB数、請求確定値の証拠ではない）。
 - Workers Free D1枠: 5,000,000 rows read/day、100,000 rows written/day、5 GB total storage、10 databases/account。日次read/write枠は00:00 UTCにリセットされる。
 - StorageはDBごとのUTC日内最大サンプルを合計するため、同時刻のアカウント総量ではない。Analyticsの欠損、未知DB、malformed値、10,000行上限到達は `NOT_VERIFIED`。上限以下の観測でもPASSにせず、同じUTC日をDashboard Row Metrics / Storageとbillingで照合する。
 - BuildReportの `d1RowsRead` / `d1RowsWritten` は1ビルドのREST `meta` 合計のみ。アカウント全体の日次使用量として代用しない。
