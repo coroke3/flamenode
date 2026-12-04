@@ -1957,6 +1957,17 @@ test("MIG-0721 U02b: editable question snapshot must match Hono partitions and b
     [{video_form_settings_json:settings(stages(100)),custom_questions:generals(18)},true],
     [{video_form_settings_json:settings([{...stage,id:"stage_permission",enabled:false,label:"",description:"",placeholder:""}])},true],
     [{video_form_settings_json:settings([{...stage,id:"stage_permission_legacy / 日本語"}])},true],
+    // Preserve a single legacy identity, but never admit two rows that
+    // CURRENT would normalize to the same persisted question key.
+    [{video_form_settings_json:settings([{...stage,id:"stage_permission_a/b"},{...stage,id:"stage_permission_a_b"}])},false],
+    [{video_form_settings_json:settings([{...stage,id:"stage_permission_"+"a".repeat(50)+"x"},{...stage,id:"stage_permission_"+"a".repeat(50)+"y"}])},false],
+    [{custom_questions:[{...general,question_key:"  "}]},false],
+    [{custom_questions:[{...general,question_key:" stage_permission "}]},false],
+    [{custom_questions:[{...general,question_key:"stage_permission/legacy"}]},false],
+    [{custom_questions:[{...general,question_key:"general/legacy"}]},true],
+    [{custom_questions:[{...general,question_key:"general/legacy"},{...general,clientId:"other",question_key:"general_legacy"}]},false],
+    [{custom_questions:[{...general,question_key:"general_a"},{...general,clientId:"other",question_key:" general_a "}]},false],
+    [{custom_questions:[{...general,question_key:"q".repeat(64)+"a"},{...general,clientId:"other",question_key:"q".repeat(64)+"b"}]},false],
     [{video_form_settings_json:settings(stages(101))},false],
     [{custom_questions:generals(19)},false],
     [{video_form_settings_json:""},false],
@@ -2112,6 +2123,14 @@ test("MIG-0721 U02c: impossible revision/count/admin receipts retire form and re
     {...base,initial:{...base.initial,updated_at:Number.MAX_SAFE_INTEGER+1}},
     {...base,pendingCount:-1},{...base,pendingCount:0.5},{...base,pendingCount:Number.MAX_SAFE_INTEGER+1},
     {...base,isAdmin:true,manageStaffXUserIds:[],editableSections:{...all,slots:false}},
+    {...base,initial:{...base.initial,custom_questions:[
+      {...base.initial.custom_questions[0],question_key:"question/alias"},
+      {...base.initial.custom_questions[0],clientId:"other",question_key:"question_alias"},
+    ]}},
+    {...base,initial:{...base.initial,video_form_settings_json:JSON.stringify({stage_permissions:[
+      {id:"stage_permission_a/b",enabled:true,required:false,label:"First",description:"",placeholder:""},
+      {id:"stage_permission_a_b",enabled:true,required:false,label:"Second",description:"",placeholder:""},
+    ]})}},
   ];
   for(const receipt of bad){
     const calls=[],writes=[];

@@ -1,6 +1,7 @@
 // MIG-0721 U02a: read-only Manage EventEdit boundary, staged TEST_ONLY until a real consumer mounts.
 import { ManageEventEditResponseSchema, type ManageEventEditResponse } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { normalizeQuestionKey } from "../lib/event/customQuestions.js";
 
 // Match the bounded Hono producer, not the form's permissive legacy
 // draft/template parser. A malformed response is not an empty settings
@@ -14,11 +15,16 @@ function isStageKey(key: string): boolean {
 }
 function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boolean {
   if (initial.custom_questions.length > MAX_GENERAL_QUESTIONS) return false;
+  // CURRENT's general-question planner and stage settings normalize keys
+  // before persistence. Distinct raw DB keys can collapse into the same
+  // question (including after truncation), or cross into the stage namespace.
+  // Refuse an ambiguous inventory rather than opening a destructive form.
   const keys = new Set<string>();
   const ids = new Set<string>();
   for (const question of initial.custom_questions) {
-    if (isStageKey(question.question_key) || keys.has(question.question_key) ||
-        ids.has(question.clientId)) return false;
+    const key = normalizeQuestionKey(question.question_key);
+    if (!key || isStageKey(question.question_key) || isStageKey(key) ||
+        keys.has(key) || ids.has(question.clientId)) return false;
     // Both CURRENT and Hono parseOptionsJson emit distinct, nonempty
     // options within these bounds, including on inactive/text questions.
     // Do not silently clip, deduplicate or trim a received edit snapshot:
@@ -26,7 +32,7 @@ function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boo
     if (question.options.length > MAX_QUESTION_OPTIONS ||
         question.options.some(option => !option || option.length > MAX_OPTION_LENGTH || /[\uD800-\uDBFF]$/.test(option)) ||
         new Set(question.options).size !== question.options.length) return false;
-    keys.add(question.question_key);
+    keys.add(key);
     ids.add(question.clientId);
   }
   const raw = initial.video_form_settings_json;
@@ -38,11 +44,13 @@ function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boo
         settings.stage_permissions.length > MAX_STAGE_QUESTIONS) return false;
     for (const row of settings.stage_permissions) {
       if (!row || typeof row !== "object" || Array.isArray(row) ||
-          typeof row.id !== "string" || !isStageKey(row.id) || keys.has(row.id) ||
+          typeof row.id !== "string" || !isStageKey(row.id) ||
           typeof row.enabled !== "boolean" || typeof row.required !== "boolean" ||
           typeof row.label !== "string" || typeof row.description !== "string" ||
           typeof row.placeholder !== "string") return false;
-      keys.add(row.id);
+      const key = normalizeQuestionKey(row.id);
+      if (!isStageKey(key) || keys.has(key)) return false;
+      keys.add(key);
     }
     return true;
   } catch { return false; }
