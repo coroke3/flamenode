@@ -2166,3 +2166,52 @@ test("MIG-0729 U02: mounted status and case controls serialize pending writes be
     });
   }
 });
+
+test("MIG-0729 U02b: stalled final mutation JSON bodies abort and require readback without replay", async () => {
+  const form = new FormData();
+  form.set("video_id", "video-1");
+  form.set("status", "private");
+  form.set("case_type", "void");
+  const unknown = {
+    ok: false,
+    message: "通信状態を確認し、作品の現在の状態を再取得してください。",
+    retryable: true,
+  };
+
+  for (const kind of ["status", "moderation"]) {
+    let calls = 0;
+    let bodyReads = 0;
+    let signal;
+    const fetchFn = async (_path, init) => {
+      calls++;
+      signal = init.signal;
+      return {
+        status: 200,
+        ok: true,
+        redirected: false,
+        type: "basic",
+        json() {
+          bodyReads++;
+          return new Promise(() => {});
+        },
+      };
+    };
+    const action = kind === "moderation"
+      ? createModerationCaseAction(fetchFn, 5)
+      : createAdminVideoStatusActions(fetchFn, 5).setStatus;
+
+    assert.deepEqual(await action(form), unknown, kind);
+    assert.equal(calls, 1, "an uncertain write is never replayed");
+    assert.equal(bodyReads, 1, "the final response body is read once");
+    assert.ok(signal instanceof AbortSignal);
+    assert.equal(signal.aborted, true, "the body deadline aborts the underlying fetch");
+  }
+
+  let successSignal;
+  const fast = createAdminVideoStatusActions(async (_path, init) => {
+    successSignal = init.signal;
+    return json(200, { ok: true, message: "保存しました。" });
+  }, 50);
+  assert.deepEqual(await fast.setStatus(form), { ok: true, message: "保存しました。" });
+  assert.equal(successSignal.aborted, false, "a timely receipt clears the deadline");
+});

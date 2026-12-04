@@ -18,6 +18,31 @@ const ALLOWED_STATUSES = new Set(["pending", "public", "private", "voided"]);
 const ALLOWED_CASE_TYPES = new Set(["rights", "duplicate", "void", "x_reapply", "operator"]);
 const ALLOWED_CASE_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
 
+/** A final HTTP response can still have a stalled body. Bound only JSON decoding
+ * after headers arrive; timeout is an uncertain write and must trigger readback. */
+export const ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS = 5_000;
+
+async function readMutationResponseJson(
+  response: Response,
+  controller: AbortController,
+  deadlineMs: number,
+): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      response.json(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("admin_video_mutation_body_timeout"));
+        }, deadlineMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function resultFromResponse(data: unknown, submitted: Record<string, string>): AdminVideoMutationResult | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const x = data as Record<string, unknown>;
@@ -75,13 +100,18 @@ export function safeAdminNextHref(url: string, expected?: { videoId: string; eve
   } catch { return false; }
 }
 async function post(
-  fetchFn: OpsFetch, url: string, body: Record<string, string>,
+  fetchFn: OpsFetch,
+  url: string,
+  body: Record<string, string>,
+  responseBodyDeadlineMs = ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS,
 ): Promise<AdminVideoMutationResult> {
   try {
+    const controller = new AbortController();
     const res = await fetchFn(url, {
       method: "POST", credentials: "same-origin", cache: "no-store", redirect: "manual",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(body),
+      signal: controller.signal,
     });
     // A write might already have committed before a redirect was returned.
     // Never follow it (307/308 can replay the POST body) or trust a final
@@ -101,7 +131,7 @@ async function post(
     if (res.status >= 200 && res.status < 300 && res.status !== 200) {
       throw new Error("Unexpected non-final admin video mutation status");
     }
-    const parsed = resultFromResponse(await res.json(), body);
+    const parsed = resultFromResponse(await readMutationResponseJson(res, controller, responseBodyDeadlineMs), body);
     if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true };
     if (res.status < 200 || res.status >= 300) {
       // A 400/422 validation failure is not an uncertain write and must not
@@ -136,7 +166,10 @@ function readExactVideoId(fd: FormData): string | null {
   return id;
 }
 
-export function createAdminVideoStatusActions(fetchFn: OpsFetch): {
+export function createAdminVideoStatusActions(
+  fetchFn: OpsFetch,
+  responseBodyDeadlineMs = ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS,
+): {
   approve: AdminVideoMutation;
   approveAndNext: AdminVideoMutation;
   setStatus: AdminVideoMutation;
@@ -158,7 +191,7 @@ export function createAdminVideoStatusActions(fetchFn: OpsFetch): {
     if (reviewEventId) payload.review_event_id = reviewEventId;
     if (mode === "approveAndNext") payload.and_next = "1";
     if (status === "voided") payload.void_reason_category = value(fd, "void_reason_category") || "operator_decision";
-    return post(fetchFn, `/api/admin/videos/${encodeURIComponent(videoId)}/status`, payload);
+    return post(fetchFn, `/api/admin/videos/${encodeURIComponent(videoId)}/status`, payload, responseBodyDeadlineMs);
   }
   return {
     approve: fd => mutate(fd, "approve"),
@@ -167,7 +200,10 @@ export function createAdminVideoStatusActions(fetchFn: OpsFetch): {
   };
 }
 
-export function createModerationCaseAction(fetchFn: OpsFetch): AdminVideoMutation {
+export function createModerationCaseAction(
+  fetchFn: OpsFetch,
+  responseBodyDeadlineMs = ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS,
+): AdminVideoMutation {
   return async (fd: FormData) => {
     const videoId = readExactVideoId(fd);
     const caseType = value(fd, "case_type");
@@ -184,6 +220,6 @@ export function createModerationCaseAction(fetchFn: OpsFetch): AdminVideoMutatio
     }
     // Pathless SA-043 retains its authoritative video_id body key.
     body.video_id = videoId;
-    return post(fetchFn, "/api/admin/moderation/cases", body);
+    return post(fetchFn, "/api/admin/moderation/cases", body, responseBodyDeadlineMs);
   };
 }
