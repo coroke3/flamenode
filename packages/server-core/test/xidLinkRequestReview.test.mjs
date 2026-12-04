@@ -1704,6 +1704,57 @@ test("U05x-C slot-bind budget preserves the maximal ordered prefix across event 
   }), { chunks: [], deferred: 1 });
 });
 
+test("U05x-C slot-bind budget admits the maximal whole-chunk prefix across 0..30 rows", () => {
+  const distributions = [
+    i => 0, i => i, i => i % 2, i => i % 5, i => Math.floor(i / 4),
+  ];
+  // Independent fixed accounting for the bounded <=30-row page:
+  // one queue UPSERT + one generation UPDATE, each with a changes assertion,
+  // two audit statements per four rows, settings and actor preparation.
+  const queryCount = (chunks, caller, pre, actorX) =>
+    caller + pre + 2 * (chunks.length + 2) +
+    2 * Math.ceil(chunks.reduce((n, c) => n + c.length, 0) / 4) + 2 + actorX;
+  for (const distribution of distributions) {
+    for (let size = 0; size <= 30; size++) {
+      const rows = Object.freeze(Array.from({ length: size }, (_, i) => Object.freeze({
+        event_id: "e" + distribution(i), id: "s" + i,
+      })));
+      const expectedChunks = [];
+      for (const event of [...new Set(rows.map(r => r.event_id))]) {
+        const eventRows = rows.filter(r => r.event_id === event);
+        for (let i = 0; i < eventRows.length; i += 3) expectedChunks.push(eventRows.slice(i, i + 3));
+      }
+      const chunks = groupXIdSlotBindChunks(rows, 3);
+      assert.deepEqual(chunks, expectedChunks);
+      Object.freeze(chunks.map(Object.freeze));
+      for (const actorXValidationQueryCount of [0, 1]) {
+        for (const preMutationAssertionCount of [0, 1, 2, 3]) {
+          for (const callerQueryCount of [0, 1, 3, 18, 45, 50]) {
+            let accepted = 0;
+            for (let i = 1; i <= expectedChunks.length; i++) {
+              if (queryCount(expectedChunks.slice(0, i), callerQueryCount,
+                  preMutationAssertionCount, actorXValidationQueryCount) > 50) break;
+              accepted = i;
+            }
+            const plan = planXIdSlotBindBatchBudget(chunks, {
+              actorXValidationQueryCount, preMutationAssertionCount, callerQueryCount,
+            });
+            const prefix = expectedChunks.slice(0, accepted);
+            assert.deepEqual(plan.chunks, prefix);
+            assert.equal(plan.deferred, size - prefix.flat().length);
+            assert.equal(plan.chunks.flat().length + plan.deferred, size);
+            if (accepted > 0) assert.ok(queryCount(plan.chunks, callerQueryCount,
+              preMutationAssertionCount, actorXValidationQueryCount) <= 50);
+            if (accepted < chunks.length) assert.ok(queryCount(expectedChunks.slice(0, accepted + 1),
+              callerQueryCount, preMutationAssertionCount, actorXValidationQueryCount) > 50);
+          }
+        }
+      }
+      assert.deepEqual(chunks, expectedChunks);
+    }
+  }
+});
+
 test("U05x-C slot-bind budget accounts for the exact 50-query boundary", () => {
   // Four audit rows occupy one INSERT/assertion chunk; the fifth adds a
   // second. Both event targets fit in a single queue UPSERT plus generation.
