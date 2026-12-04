@@ -21,6 +21,7 @@ import {
   WORKERS, JOBS, BUDGET_MS, FIXED_TIME, plan, parseArgs, seedForKind, wrapperSource, backgroundCampaignReceipt,
   MAX_BACKGROUND_PHASE_SAMPLES, decodeBackgroundResponseBody, readBackgroundResponseBytes, validBackgroundReceipt, validBackgroundSeedResponse, waitForBackgroundBuild, readBackgroundBuildResponse, readBackgroundDiagnosticResponse,
   BACKGROUND_D1_COUNT_SEMANTICS, createBackgroundD1Counter,
+  requireBackgroundInspectorBuild, requireBackgroundInspectorUrl, readBackgroundInspectorDiscovery,
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost, readBackgroundWranglerVersion,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
@@ -4633,4 +4634,112 @@ test("MIG-0610: standard campaign captures and validates its host before Worker 
   assert.equal((main.match(/os\.cpus\(\)/g) ?? []).length, 1);
   assert.ok(main.indexOf("if (opts.dryRun)") < capture);
   assert.ok(main.indexOf("if (opts.probe) return;") < report);
+});
+
+test("MIG-0610: inspector discovery is bounded and stays on the intended local port", async () => {
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  let fault = "ok", landing = 0, requests = 0;
+  const server = createServer((req, res) => {
+    requests++;
+    if (req.url === "/landing") { landing++; res.end("[]"); return; }
+    const port = server.address().port;
+    const row = { webSocketDebuggerUrl: "ws://localhost:" + port + "/devtools/worker" };
+    if (fault === "redirect") { res.writeHead(302, { Location: "/landing" }); res.end(); return; }
+    if (fault === "partial") res.writeHead(206, { "Content-Range": "bytes 0-10/20" });
+    if (fault === "range") res.setHeader("Content-Range", "");
+    if (fault === "status") res.statusCode = 503;
+    if (fault === "big") { res.end(" ".repeat(65537)); return; }
+    if (fault === "malformed") { res.end("{"); return; }
+    if (fault === "multiple") { res.end(JSON.stringify([row, row])); return; }
+    if (fault === "foreign") row.webSocketDebuggerUrl = "ws://example.invalid:" + port + "/x";
+    if (fault === "otherPort") row.webSocketDebuggerUrl = "ws://localhost:" + (port === 65535 ? port - 1 : port + 1) + "/x";
+    res.end(JSON.stringify([row]));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+  try {
+    assert.equal(await readBackgroundInspectorDiscovery({ inspectorPort: port }), "ws://127.0.0.1:" + port + "/devtools/worker");
+    for (fault of ["redirect", "partial", "range", "status", "big", "malformed", "multiple", "foreign", "otherPort"])
+      await assert.rejects(() => readBackgroundInspectorDiscovery({ inspectorPort: port }));
+    assert.equal(landing, 0);
+    assert.equal(requests, 10);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+  const local = "http://127.0.0.1:9240/json";
+  for (const fault of ["redirected", "wrong", "empty", "range", "not-ok"]) {
+    let cancelled = 0;
+    const response = new Response(new ReadableStream({ cancel() { cancelled++; return new Promise(() => {}); } }));
+    Object.defineProperty(response, "url", { value: fault === "wrong" ? local + "/other" : fault === "empty" ? "" : local });
+    Object.defineProperty(response, "redirected", { value: fault === "redirected" });
+    if (fault === "range") response.headers.set("content-range", "");
+    if (fault === "not-ok") Object.defineProperty(response, "ok", { value: false });
+    await assert.rejects(() => readBackgroundInspectorDiscovery({ inspectorPort: 9240, fetchImpl: async (url, opts) => {
+      assert.equal(url, local);
+      assert.equal(opts.redirect, "error");
+      assert.ok(opts.signal instanceof AbortSignal);
+      return response;
+    } }), /invalid local inspector discovery receipt/);
+    assert.equal(cancelled, 1);
+  }
+  for (const port of [0, 1023, 65536, NaN, "9240"]) {
+    let calls = 0;
+    await assert.rejects(() => readBackgroundInspectorDiscovery({ inspectorPort: port, fetchImpl: async () => { calls++; } }), /invalid local inspector port/);
+    assert.equal(calls, 0);
+  }
+  for (const host of ["127.0.0.1", "localhost", "[::1]"])
+    assert.equal(requireBackgroundInspectorUrl([{ webSocketDebuggerUrl: "ws://" + host + ":9240/devtools/x?y=1" }], 9240), "ws://127.0.0.1:9240/devtools/x?y=1");
+  for (const url of ["ws://example.invalid:9240/", "ws://127.0.0.2:9240/", "ws://127.0.0.1:9241/", "wss://127.0.0.1:9240/", "http://127.0.0.1:9240/", "ws://user:pass@127.0.0.1:9240/", "ws://127.0.0.1:9240/#fragment", "bad"])
+    assert.throws(() => requireBackgroundInspectorUrl([{ webSocketDebuggerUrl: url }], 9240), /invalid local inspector target/);
+  const row = { webSocketDebuggerUrl: "ws://127.0.0.1:9240/" };
+  for (const rows of [[], [row, row], {}, null, new Array(1), [{}], [null]])
+    assert.throws(() => requireBackgroundInspectorUrl(rows, 9240), /local inspector target/);
+  let getterCalls = 0;
+  const malformed = new Array(1);
+  Object.defineProperty(malformed, "0", { get() { getterCalls++; return row; } });
+  assert.throws(() => requireBackgroundInspectorUrl(malformed, 9240), /invalid local inspector target/);
+  assert.throws(() => requireBackgroundInspectorUrl([Object.defineProperty({}, "webSocketDebuggerUrl", { get() { getterCalls++; return row.webSocketDebuggerUrl; } })], 9240), /invalid local inspector target/);
+  assert.equal(getterCalls, 0);
+});
+
+test("MIG-0610: ordinary profiler build identity is checked outside the sample window", async () => {
+  const tag = "build-current-1";
+  const valid = { id: 1, result: { result: { type: "string", value: tag } } };
+  for (const [reply, accept] of [
+    [valid, true],
+    [{ id: 1, result: { result: { type: "string", value: tag + "-stale" } } }, false],
+    [{ id: 1, result: { result: { type: "undefined" } } }, false],
+    [{ id: 1, result: { result: { type: "object", value: tag } } }, false],
+    [{ id: 1, result: { ...valid.result, exceptionDetails: {} } }, false],
+    [{ id: 1, error: { message: "transport" } }, false],
+    [{ id: 1, result: {} }, false], [null, false],
+  ]) {
+    let calls = 0;
+    const promise = requireBackgroundInspectorBuild(async (method, params, timeout) => {
+      calls++;
+      assert.equal(method, "Runtime.evaluate");
+      assert.deepEqual(params, { expression: "globalThis.__flamenodeBackgroundBuildTag", returnByValue: true, silent: true });
+      assert.equal(timeout, 8000);
+      return reply;
+    }, tag);
+    if (accept) await promise;
+    else await assert.rejects(promise, /inspector/);
+    assert.equal(calls, 1);
+  }
+  assert.ok(wrapperSource("entry.mjs", "/tmp", [], tag).includes("Object.defineProperty(globalThis, '__flamenodeBackgroundBuildTag', { value: " + JSON.stringify(tag)));
+  const source = fs.readFileSync(new URL("./benchmark-background-cpu.mjs", import.meta.url), "utf8");
+  const section = source.slice(source.indexOf("const connect = async (tag)"), source.indexOf("return {run,reload,seed,cleanup"));
+  assert.ok(section.indexOf("if (!diagnostic) await requireBackgroundInspectorBuild(call, tag)") < section.indexOf('call("Profiler.enable"'));
+  assert.ok(section.includes("await connect(buildTag)"));
+  assert.ok(section.includes("await connect(tag)"));
+  assert.ok(section.includes("await readBackgroundInspectorDiscovery({ inspectorPort: opts.inspectorPort })"));
+  const run = section.slice(section.indexOf("const run=async(spec)"), section.indexOf("const reload=async"));
+  const checks = [...run.matchAll(/await requireBackgroundInspectorBuild\(call, expectedTag\)/g)].map(m => m.index);
+  assert.equal(checks.length, 2);
+  assert.ok(checks[0] < run.indexOf('call("Profiler.start"'));
+  assert.ok(checks[1] > run.indexOf('call("Profiler.stop"'));
 });

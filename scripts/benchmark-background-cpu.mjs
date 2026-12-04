@@ -2293,6 +2293,7 @@ export function wrapperSource(entry, rootDir = ROOT, jobs = [], buildTag = "b0",
   const fullPath = path.join(rootDir, entry).replaceAll("\\", "/");
   return [
     "// LOCAL BENCH ONLY - MIG-0609",
+    "Object.defineProperty(globalThis, '__flamenodeBackgroundBuildTag', { value: " + JSON.stringify(buildTag) + ", configurable: true });",
     "let outbound = 0, synthetic = 0, activeJob = null;",
     "const syntheticResponse = " + SYNTHETIC_RESPONDER + ";",
     "globalThis.fetch = async (input, init) => {",
@@ -2435,6 +2436,20 @@ export function requireBackgroundInspectorResult(reply, method) {
   }
   return reply.result;
 }
+// Check the same build identity outside the measured profiling interval.
+export async function requireBackgroundInspectorBuild(call, tag) {
+  const reply = await call("Runtime.evaluate", {
+    expression: "globalThis.__flamenodeBackgroundBuildTag",
+    returnByValue: true,
+    silent: true,
+  }, 8000);
+  const result = requireBackgroundInspectorResult(reply, "Runtime.evaluate");
+  if (result.exceptionDetails !== undefined ||
+      result.result?.type !== "string" || result.result.value !== tag) {
+    throw Error("local inspector build mismatch");
+  }
+}
+
 export function cpuFromProfile(profile, initialResolutionMs = 0.1) {
   const invalid = () => { throw new Error("malformed CPU profile"); };
   if (!Number.isFinite(initialResolutionMs) || initialResolutionMs < 0
@@ -2674,6 +2689,44 @@ export async function profilePageRenderReplay({input,call,request,isAlive}) {
   return {reply,profile:stop.profile};
 }
 
+export function requireBackgroundInspectorUrl(targets, inspectorPort) {
+  if (!Number.isSafeInteger(inspectorPort) || inspectorPort < 1024 || inspectorPort > 65535 ||
+      !Array.isArray(targets) || targets.length !== 1) {
+    throw Error("ambiguous local inspector target");
+  }
+  const row = Object.getOwnPropertyDescriptor(targets, "0");
+  const target = row && Object.hasOwn(row, "value") ? row.value : null;
+  const property = target && typeof target === "object" && !Array.isArray(target)
+    ? Object.getOwnPropertyDescriptor(target, "webSocketDebuggerUrl") : null;
+  if (!property || !Object.hasOwn(property, "value") || typeof property.value !== "string") {
+    throw Error("invalid local inspector target");
+  }
+  let url;
+  try { url = new URL(property.value); } catch { throw Error("invalid local inspector target"); }
+  if (url.protocol !== "ws:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+      url.port !== String(inspectorPort) || url.username || url.password || url.hash) {
+    throw Error("invalid local inspector target");
+  }
+  // Discovery was via the configured IPv4 loopback endpoint. Do not resolve
+  // a returned hostname or connect to an alternate address family/listener.
+  url.hostname = "127.0.0.1";
+  return url.href;
+}
+
+export async function readBackgroundInspectorDiscovery({ inspectorPort, fetchImpl = fetch }) {
+  if (!Number.isSafeInteger(inspectorPort) || inspectorPort < 1024 || inspectorPort > 65535)
+    throw Error("invalid local inspector port");
+  const url = "http://127.0.0.1:" + inspectorPort + "/json";
+  const response = await fetchImpl(url, { signal: AbortSignal.timeout(5000), redirect: "error" });
+  if (response?.status !== 200 || response.ok !== true || response.url !== url ||
+      !completeBackgroundHttpReceipt(response)) {
+    try { void Promise.resolve(response?.body?.cancel()).catch(() => {}); } catch { /* best effort */ }
+    throw Error("invalid local inspector discovery receipt");
+  }
+  const targets = JSON.parse(await readScoreDiagnosticText(response, 64 * 1024));
+  return requireBackgroundInspectorUrl(targets, inspectorPort);
+}
+
 async function localTarget(worker, opts) {
   const require = createRequire(path.join(ROOT,"package.json"));
   const wranglerBin = path.join(path.dirname(require.resolve("wrangler/package.json")), "bin", "wrangler.js");
@@ -2764,19 +2817,19 @@ async function localTarget(worker, opts) {
       pending.set(id,data=>{clearTimeout(timer);resolve(data);});
       socket.send(JSON.stringify({id,method,params}));
     });
-    const connect = async () => {
+    const connect = async (tag) => {
       try {socket?.terminate();} catch { /* ignore */ }
       for(let n=0;n<200;n++) {
         if (!isAlive()) throw Error("local benchmark target exited");
         try {
-          const targets=await (await fetch("http://127.0.0.1:"+opts.inspectorPort+"/json",{signal:AbortSignal.timeout(5000)})).json();
-          if (!targets[0]?.webSocketDebuggerUrl) throw Error("no local inspector");
-          socket = new WebSocket(targets[0].webSocketDebuggerUrl);
+          const inspectorUrl = await readBackgroundInspectorDiscovery({ inspectorPort: opts.inspectorPort });
+          socket = new WebSocket(inspectorUrl, { followRedirects: false, handshakeTimeout: 5000 });
           await new Promise((ok,err)=>{const t=setTimeout(()=>err(Error("inspector ws open timeout")),5000);socket.once("open",()=>{clearTimeout(t);ok();});socket.once("error",e=>{clearTimeout(t);err(e);});});
           socket.on("message", raw => {
             const data=JSON.parse(raw.toString()), cb=pending.get(data.id);
             if(cb) {pending.delete(data.id);cb(data);}
           });
+          if (!diagnostic) await requireBackgroundInspectorBuild(call, tag);
           requireBackgroundInspectorResult(await call("Profiler.enable",{},8000), "Profiler.enable");
           requireBackgroundInspectorResult(await call("Profiler.setSamplingInterval",{interval:100},8000), "Profiler.setSamplingInterval");
           if (!isAlive()) throw Error("local benchmark target exited");
@@ -2786,18 +2839,20 @@ async function localTarget(worker, opts) {
       throw Error("local V8 inspector unavailable");
     };
     progress("worker ready; connecting inspector");
-    await connect();
+    await connect(buildTag);
     progress("inspector connected");
     if(profileReplay)return {...pageRenderPorts,pageRenderProfile:input=>profilePageRenderReplay({
       input,call,request:pageRenderPorts.pageRenderRequest,isAlive})};
     let expectedTag = buildTag;
     const run=async(spec)=>{
       if (!isAlive()) throw Error("local benchmark target exited");
+      await requireBackgroundInspectorBuild(call, expectedTag);
       requireBackgroundInspectorResult(await call("Profiler.start"), "Profiler.start");
       const response = await readBackgroundBuildResponse({
         url: base + spec.path, tag: expectedTag, isAlive, body: spec.body,
       });
       const result=requireBackgroundInspectorResult(await call("Profiler.stop"), "Profiler.stop");
+      await requireBackgroundInspectorBuild(call, expectedTag);
       if (!isAlive()) throw Error("local benchmark target exited");
       return {status:response.status, ...decodeBackgroundResponseBody(response.body),
         ...cpuFromProfile(result.profile)};
@@ -2809,7 +2864,7 @@ async function localTarget(worker, opts) {
       fs.writeFileSync(workerPath, wrapperSource(worker.entry, ROOT, JOBS.filter(j => j.worker === worker.id), tag));
       if (!await waitForBackgroundBuild({ base, tag, isAlive, intervalMs: 100 }))
         throw Error("local Worker reload did not complete");
-      await connect();
+      await connect(tag);
       expectedTag = tag;
     };
     const seed=async(spec)=>{
