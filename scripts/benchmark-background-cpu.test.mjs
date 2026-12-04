@@ -4552,3 +4552,17 @@ test("MIG-0610: persisted scoped CPU campaigns require explicit local host and v
   assert.equal(backgroundCampaignReceipt(historical), "LEGACY");
   assert.equal(emitBackgroundMarkdown(historical, () => {}), 0);
 });
+
+
+test("MIG-0610: standard campaign captures and validates its host before Worker acquisition", () => {
+  const source = fs.readFileSync(new URL("./benchmark-background-cpu.mjs", import.meta.url), "utf8");
+  const main = source.slice(source.indexOf("export async function main(args)"));
+  const capture = main.indexOf("const cpus = opts.probe ? [] : os.cpus()");
+  const validate = main.indexOf("!opts.probe && !validBackgroundHostReceipt(host)");
+  const acquire = main.indexOf("await localTarget(w, opts)");
+  const report = main.indexOf('const report = { label: "LOCAL ONLY - NOT PRODUCTION", host,');
+  assert.ok(capture >= 0 && capture < validate && validate < acquire && acquire < report);
+  assert.equal((main.match(/os\.cpus\(\)/g) ?? []).length, 1);
+  assert.ok(main.indexOf("if (opts.dryRun)") < capture);
+  assert.ok(main.indexOf("if (opts.probe) return;") < report);
+});

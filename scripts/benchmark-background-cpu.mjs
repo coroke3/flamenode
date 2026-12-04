@@ -3473,6 +3473,13 @@ export async function main(args) {
     return;
   }
   const wrangler = opts.probe ? null : wranglerVersion();
+  const cpus = opts.probe ? [] : os.cpus();
+  const host = opts.probe ? null : {
+    node: process.version, os: process.platform, arch: os.arch(), osRelease: os.release(),
+    cpu: cpus[0]?.model ?? "unknown", cpuCount: cpus.length, wrangler,
+  };
+  if (!opts.probe && !validBackgroundHostReceipt(host))
+    throw Error("invalid local background CPU host receipt");
   const results = [], jobResults = [];
   let g18 = null;
   const calibration = [], calibrationReceipts = [], baselineReceipts = [];
@@ -3516,9 +3523,7 @@ export async function main(args) {
     } finally { await target.cleanup(); }
   }
   if (opts.probe) return;
-  const report = { label: "LOCAL ONLY - NOT PRODUCTION", host: {
-    node: process.version, os: process.platform, arch: os.arch(), osRelease: os.release(),
-    cpu: os.cpus()[0]?.model ?? "unknown", cpuCount: os.cpus().length, wrangler },
+  const report = { label: "LOCAL ONLY - NOT PRODUCTION", host,
   note: "triggers[] = idle cron end-to-end (no due work); jobs[] = U02 named per-job fixtures incl. the 3 queue consumers; calibration[] = local D1 simulator cost per trivial read",
   kinds: ["normal", "limit", "invalid", "cold"], minSamples: MIN_SAMPLES, samples: opts.samples, coldSamples: opts.coldSamples,
   d1CountSemantics: BACKGROUND_D1_COUNT_SEMANTICS, warmupDiscarded: opts.warmup,
