@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseTaskRows, expandDependencies, REQUIRED_DECISIONS, hasValidSkipApprovalRecord } from "./check-migration-execution.mjs";
 import { parseFileRows } from "./check-migration-file-progress.mjs";
+import { readWorkItems } from "./check-migration-work-items.mjs";
 import { TASK_CARD_FILES, collectTaskCards, specFileFor, extractWorkOrder, validateWorkOrder } from "./check-migration-task-cards.mjs";
 
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
@@ -201,17 +202,68 @@ export function pickNextTask(statusText,decisionText,owned=new Map(),eligible=()
   const ownedByPr=candidates.filter(id=>owned.has(id));
   return {selected:candidates.find(id=>!owned.has(id))??null,candidates,ownedByPr};
 }
+// A merged implementation can leave a READY task with an active historical
+// checkpoint (e.g. provider/CPU acceptance still outstanding). Such work is
+// recovery, not a new claim. Do not report its historical PR as a live lock.
+// The live PR remains authoritative when one exists.
+export function reconcileCheckpointReservations(next,entries){
+  // Match the work-item checker's canonical filename rule before selecting.
+  // A renamed checkpoint must not silently become an unclaimed task.
+  for(const filename of Object.keys(entries)){
+    if(!/^MIG-\d{4}\.md$/.test(filename))
+      throw new Error("Invalid checkpoint filename: "+filename+"; reconcile before claiming");
+  }
+  const owned=new Set(next.ownedByPr);
+  const reservedByCheckpoint=new Map();
+  for(const id of next.candidates){
+    if(owned.has(id)||!Object.hasOwn(entries,id+".md"))continue;
+    const body=entries[id+".md"];
+    const field=name=>{
+      const matches=[...body.matchAll(new RegExp("^"+name+":[ \\t]*(.*)$","gm"))];
+      if(matches.length!==1||!matches[0][1].trim())
+        throw new Error(id+": expected one checkpoint "+name+"; reconcile before claiming");
+      return matches[0][1].trim();
+    };
+    if(field("Task")!==id)throw new Error(id+": checkpoint Task mismatch; reconcile before claiming");
+    const state=field("State"),pr=field("PR");
+    if(state==="READY"){
+      if(pr!=="none"||field("Owner")!=="none"||field("Branch")!=="none")
+        throw new Error(id+": READY checkpoint is not unclaimed; reconcile before claiming");
+      continue;
+    }
+    if(!["IN_PROGRESS","REVIEW","BLOCKED","DONE"].includes(state)||!/^#[1-9][0-9]*$/.test(pr))
+      throw new Error(id+": invalid checkpoint State/PR; reconcile before claiming");
+    reservedByCheckpoint.set(id,{state,pr});
+  }
+  const selected=next.candidates.find(id=>!owned.has(id)&&!reservedByCheckpoint.has(id))??null;
+  return {...next,selected,reservedByCheckpoint};
+}
+export function readSelectorWorkItems(root){
+  // Reuse the canonical reader's directory/regular-file validation first.
+  const entries=readWorkItems(root);
+  // Its Markdown-only filter omits renamed checkpoint-shaped entries.
+  // Reserve the MIG- filename namespace without rejecting unrelated files.
+  for(const name of fs.readdirSync(path.join(root,"docs","migration","work-items"))){
+    if(/^mig-/i.test(name)&&!/^MIG-\d{4}\.md$/.test(name))
+      throw new Error("Invalid checkpoint filename: "+name+"; reconcile before claiming");
+  }
+  return entries;
+}
 export function getNextTaskContext(root=ROOT,owners=readOpenPrOwners(root),{smallOnly=false}={}){
   if (!owners.live && !owners.offline) throw new Error("Open PRs could not be read with gh. Read the head branch of every open PR with the GitHub MCP (list_pull_requests state=open) and rerun with --open-pr-branches \"<branch>,<branch>\" (\"\" when none), or stop. --offline is for docs/CI checks only");
   const eligible=smallOnly?(id=>getWorkOrder(id,root).smallReady):()=>true;
-  const next=pickNextTask(read(root,"docs/migration/STATUS.md"),read(root,"docs/migration/OPEN_DECISIONS.md"),owners.owned,eligible);
+  const next=reconcileCheckpointReservations(
+    pickNextTask(read(root,"docs/migration/STATUS.md"),read(root,"docs/migration/OPEN_DECISIONS.md"),owners.owned,eligible),
+    readSelectorWorkItems(root));
   const ownedNote=next.ownedByPr.map(id=>id+"=PR#"+owners.owned.get(id)).join(",");
+  const checkpointNote=[...next.reservedByCheckpoint].map(([id,{state,pr}])=>id+"="+state+"/"+pr).join(",");
   if(!next.selected){
+    if(checkpointNote)throw new Error("No unclaimed dependency-ready MIG; reconcile historical checkpoint(s) ("+checkpointNote+")"+(ownedNote?"; owned-by-open-PR="+ownedNote:"")+"; resume only with verified ownership, review, or stop");
     if(ownedNote)throw new Error("Every dependency-ready MIG is owned by an open PR ("+ownedNote+"); resume your own PR, review another agent's REVIEW PR, or stop");
     throw new Error(smallOnly?"No dependency-ready MIG with a READY_FOR_SMALL_MODEL work order; a lead must refine one (AGENT_PROTOCOL.md Wake decision 4) or stop":"No dependency-ready MIG in merged STATUS; check blockers, approvals and active owner PRs");
   }
   const result=getTaskContext(next.selected,root,{smallOnly});
-  return {...result,selected:next.selected,candidates:next.candidates,ownedNote,live:owners.live};
+  return {...result,selected:next.selected,candidates:next.candidates,ownedNote,checkpointNote,live:owners.live};
 }
 
 export function parseContextArgs(args){
@@ -244,8 +296,8 @@ if(invoked){
   const owners=offline?{owned:new Map(),live:false,offline:true}
     :openPrBranches?{owned:parseOwnedTasks(openPrBranches.map(headRefName=>({number:"?("+headRefName+")",headRefName}))),live:true}
     :undefined;
-  const {output,chars,fileRows,selected,candidates,ownedNote,live}=automatic?getNextTaskContext(ROOT,owners,{smallOnly}):getTaskContext(task,ROOT,{smallOnly});
-  if(automatic)process.stderr.write("[migration-context] advisory candidate="+selected+" READY candidates="+candidates.join(",")+(ownedNote?" owned-by-open-PR="+ownedNote:"")+(live?"":" (open PRs not checked)")+"; verify live GitHub PRs and decisions before claiming\n");
+  const {output,chars,fileRows,selected,candidates,ownedNote,checkpointNote,live}=automatic?getNextTaskContext(ROOT,owners,{smallOnly}):getTaskContext(task,ROOT,{smallOnly});
+  if(automatic)process.stderr.write("[migration-context] advisory candidate="+selected+" READY candidates="+candidates.join(",")+(ownedNote?" owned-by-open-PR="+ownedNote:"")+(checkpointNote?" reserved-by-checkpoint="+checkpointNote:"")+(live?"":" (open PRs not checked)")+"; verify live GitHub PRs and decisions before claiming\n");
   process.stdout.write(output);
   process.stderr.write("[migration-context] chars="+chars+" assigned source rows="+fileRows+" (source/test and policy are additional required reads)\n");
   if(chars>24000)process.stderr.write("[migration-context] NOTE: large packet; split by TASK_MICRO_UNITS.md and scoped source rows before passing to a model\n");
