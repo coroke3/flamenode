@@ -100,7 +100,8 @@ export async function loadAdminVideoDetail(
     if (received.redirected || received.type === "opaqueredirect" ||
         received.type === "opaque" || received.status === 0 ||
         (received.status >= 300 && received.status < 400) ||
-        (received.status > 200 && received.status < 300)) {
+        (received.status > 200 && received.status < 300) ||
+        (received.status === 200 && received.headers?.has("content-range"))) {
       invalidReceipt = true;
       throw new Error("Unexpected admin video detail receipt");
     }

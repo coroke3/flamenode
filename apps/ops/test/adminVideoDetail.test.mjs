@@ -1139,7 +1139,7 @@ test("MIG-0729 U02: pending moderation readback blocks both mutation surfaces un
 
 test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 retains CURRENT snapshot read-only", async () => {
   for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect",
-    "redirected-200", "opaque", "status-zero", "partial-206", "empty-204", "503", "network", "403"]) {
+    "redirected-200", "opaque", "status-zero", "partial-206", "range-200", "empty-204", "503", "network", "403"]) {
     await withMutationDom(async ({ dom, root }) => {
       const gets = [], posts = [];
       const initial = {
@@ -1178,6 +1178,9 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 
             json: async () => { throw new Error("PRIVATE_PROVIDER_DETAIL"); },
           };
         }
+        if (failure === "range-200") return new Response(JSON.stringify({
+          ...initial, video: { ...initial.video, title: "INVALID_RECEIPT_TITLE" },
+        }), { status: 200, headers: { "Content-Range": "bytes 0-99/200" } });
         if (failure === "stream") return new Response(new ReadableStream({ start(controller) {
           controller.error(new Error("PRIVATE_PROVIDER_DETAIL"));
         } }), { status: 200 });
@@ -1669,6 +1672,9 @@ test("MIG-0729 U02: opaque and non-200 successful detail receipts invalidate wit
     { status: 200, type: "opaque" },
     { status: 403, type: "opaque" },
     ...Array.from({ length: 99 }, (_, i) => ({ status: i + 201, type: "basic" })),
+    ...["bytes 0-99/200", "bytes 0-99/*", ""].map(range => ({
+      status: 200, type: "basic", headers: new Headers({ "Content-Range": range }),
+    })),
   ];
   for (const receipt of receipts) {
     for (const abort of [false, true]) {

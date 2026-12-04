@@ -356,7 +356,7 @@ test("MIG-0729 U01: revocation/absence and offline never return old video data",
 });
 
 
-test("MIG-0729 U01: both private list receipts refuse redirects and opaque responses before decoding", async () => {
+test("MIG-0729 U01: both private list receipts refuse redirects, opaque and range-marked responses before decoding", async () => {
   const search = "?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
   const first = {
     ...fixture, events: Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i })),
@@ -372,6 +372,10 @@ test("MIG-0729 U01: both private list receipts refuse redirects and opaque respo
     { status: 0, type: "opaque", redirected: false },
     { status: 0, type: "error", redirected: false },
     ...[200, 401, 403, 404, 501].map(status => ({ status, type: "basic", redirected: true })),
+    ...["bytes 0-99/200", "bytes 0-99/*", ""].map(range => ({
+      status: 200, type: "basic", redirected: false,
+      headers: new Headers({ "Content-Range": range }),
+    })),
   ];
   for (const badPage of [1, 2]) {
     for (const receipt of invalidReceipts) {

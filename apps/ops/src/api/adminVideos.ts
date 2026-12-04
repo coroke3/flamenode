@@ -126,8 +126,10 @@ function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
     const response = await fetchFn(path, { ...init, redirect: "manual" });
     if (response.redirected || response.type === "opaqueredirect" ||
         response.type === "opaque" || response.status === 0 ||
-        (response.status >= 300 && response.status < 400)) {
-      throw new Error("Unexpected admin video list redirect or opaque receipt");
+        (response.status >= 300 && response.status < 400) ||
+        // A range-marked 200 is not a complete JSON list receipt.
+        (response.status === 200 && response.headers?.has("content-range"))) {
+      throw new Error("Unexpected admin video list redirect or incomplete receipt");
     }
     return response;
   };
