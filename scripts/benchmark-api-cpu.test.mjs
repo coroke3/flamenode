@@ -13,6 +13,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
+  requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery,
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, benchmarkScenarioHttpStatuses,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
@@ -7889,4 +7890,91 @@ test("MIG-0639: benchmark body admission is byte/chunk bounded and disposes late
     const response=await request(null,{status});
     assert.equal(response.status,status);assert.equal(response.body,null);
   }
+});
+
+
+test("MIG-0639: inspector discovery admits one bounded local target without redirecting", async () => {
+  const { once } = await import("node:events");
+  const target = url => [{ webSocketDebuggerUrl: url }];
+  for (const port of [1, 80, 1024, 9239, 65535]) {
+    for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
+      assert.equal(requireBenchmarkInspectorUrl(target("ws://" + host + ":" + port + "/devtools/worker?x=1"), port),
+        "ws://127.0.0.1" + (port === 80 ? "" : ":" + port) + "/devtools/worker?x=1");
+    }
+    for (const host of ["127.0.0.2", "example.invalid", "0.0.0.0", "[::]"]) {
+      assert.throws(() => requireBenchmarkInspectorUrl(target("ws://" + host + ":" + port + "/x"), port), /invalid local inspector target/);
+    }
+    for (const url of ["wss://localhost:" + port + "/x", "http://localhost:" + port + "/x",
+      "ws://u:p@localhost:" + port + "/x", "ws://localhost:" + port + "/x#other",
+      "ws://localhost:" + (port === 65535 ? 65534 : port + 1) + "/x", "garbage"]) {
+      assert.throws(() => requireBenchmarkInspectorUrl(target(url), port), /invalid local inspector target/);
+    }
+  }
+  const row = target("ws://localhost:9239/x")[0];
+  for (const invalid of [[], [row, row], null, {}, [null], [{}], Array(1), [Object.create(row)]]) {
+    assert.throws(() => requireBenchmarkInspectorUrl(invalid, 9239), /local inspector target/);
+  }
+  let getters = 0;
+  const array = Array(1);
+  Object.defineProperty(array, "0", { get() { getters++; return row; } });
+  assert.throws(() => requireBenchmarkInspectorUrl(array, 9239), /invalid local inspector target/);
+  assert.throws(() => requireBenchmarkInspectorUrl([Object.defineProperty({}, "webSocketDebuggerUrl", {
+    get() { getters++; return row.webSocketDebuggerUrl; },
+  })], 9239), /invalid local inspector target/);
+  assert.equal(getters, 0);
+  for (const port of [0, -1, 65536, NaN, "9239"]) {
+    assert.throws(() => requireBenchmarkInspectorUrl([row], port), /ambiguous local inspector target/);
+    await assert.rejects(() => readBenchmarkInspectorDiscovery(port, 3000), /invalid local inspector port/);
+  }
+  let mode = "good", requests = 0, landing = 0;
+  const server = createServer((req, res) => {
+    requests++;
+    if (req.url === "/landing") { landing++; res.end("[]"); return; }
+    const port = server.address().port;
+    const json = JSON.stringify(target("ws://localhost:" + port + "/devtools/worker"));
+    if (mode === "redirect") { res.writeHead(302, { Location: "/landing" }); res.end(); return; }
+    if (mode === "partial") res.writeHead(206, { "Content-Range": "bytes 0-1/3" });
+    if (mode === "range") res.setHeader("Content-Range", "");
+    if (mode === "error") res.statusCode = 503;
+    if (mode === "oversize") { res.end(json + " ".repeat(65537 - json.length)); return; }
+    if (mode === "exact") { res.end(json + " ".repeat(65536 - json.length)); return; }
+    if (mode === "foreign") { res.end(JSON.stringify(target("ws://example.invalid:" + port + "/x"))); return; }
+    if (mode === "multi") { res.end(JSON.stringify([...JSON.parse(json), ...JSON.parse(json)])); return; }
+    if (mode === "malformed") { res.end("{"); return; }
+    res.end(json);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+  try {
+    for (mode of ["good", "exact"]) {
+      assert.equal(await readBenchmarkInspectorDiscovery(port, 3000), "ws://127.0.0.1:" + port + "/devtools/worker");
+    }
+    for (mode of ["redirect", "partial", "range", "error", "oversize", "foreign", "multi", "malformed"]) {
+      await assert.rejects(() => readBenchmarkInspectorDiscovery(port, 3000), /inspector discovery|local inspector target|JSON/);
+    }
+    assert.equal(landing, 0);
+    assert.equal(requests, 10);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+  for (const maxResponseBytes of [0, -1, NaN, 1.5, 16777217, "64"]) {
+    let calls = 0;
+    await assert.rejects(() => fetchWithDeadline("http://invalid", {}, {
+      maxResponseBytes, fetchImpl: () => { calls++; },
+    }), /invalid response byte limit/);
+    assert.equal(calls, 0);
+  }
+  for (const n of [1, 2, 65536, 65537]) {
+    const bytes = new Uint8Array(n);
+    const opts = { maxResponseBytes: 65536, fetchImpl: async () => new Response(bytes), timeoutMs: 3000 };
+    if (n <= 65536) assert.equal((await (await fetchWithDeadline("http://stub", {}, opts)).arrayBuffer()).byteLength, n);
+    else await assert.rejects(() => fetchWithDeadline("http://stub", {}, opts),
+      error => error.cause?.message === "benchmark response exceeds byte limit");
+  }
+  assert.equal((await (await fetchWithDeadline("http://stub", {}, {
+    fetchImpl: async () => new Response(new Uint8Array(65537)),
+  })).arrayBuffer()).byteLength, 65537);
 });

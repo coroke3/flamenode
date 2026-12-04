@@ -4216,6 +4216,10 @@ function discardBenchmarkBody(response) {
 export async function fetchWithDeadline(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? BENCHMARK_REQUEST_TIMEOUT_MS;
   const label = options.label ?? "benchmark request";
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_BENCHMARK_RESPONSE_BYTES;
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > MAX_BENCHMARK_RESPONSE_BYTES) {
+    throw new Error(label + " invalid response byte limit");
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
   const schedule = options.setTimer ?? setTimeout;
   const cancel = options.clearTimer ?? clearTimeout;
@@ -4262,7 +4266,7 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
           throw new Error("benchmark response exceeds chunk limit");
         }
         if (!(value instanceof Uint8Array)) throw new Error("benchmark response has invalid byte chunk");
-        if (value.byteLength > MAX_BENCHMARK_RESPONSE_BYTES - total) {
+        if (value.byteLength > maxResponseBytes - total) {
           throw new Error("benchmark response exceeds byte limit");
         }
         total += value.byteLength;
@@ -4295,6 +4299,41 @@ export async function fetchWithDeadline(url, init = {}, options = {}) {
       void request.then(discardBenchmarkBody, () => {});
     }
   }
+}
+
+export function requireBenchmarkInspectorUrl(targets, inspectorPort) {
+  if (!Number.isSafeInteger(inspectorPort) || inspectorPort < 1 || inspectorPort > 65535 ||
+      !Array.isArray(targets) || targets.length !== 1) {
+    throw Error("ambiguous local inspector target");
+  }
+  const row = Object.getOwnPropertyDescriptor(targets, "0");
+  const target = row && Object.hasOwn(row, "value") ? row.value : null;
+  const property = target && typeof target === "object" && !Array.isArray(target)
+    ? Object.getOwnPropertyDescriptor(target, "webSocketDebuggerUrl") : null;
+  if (!property || !Object.hasOwn(property, "value") || typeof property.value !== "string") {
+    throw Error("invalid local inspector target");
+  }
+  let url;
+  try { url = new URL(property.value); } catch { throw Error("invalid local inspector target"); }
+  if (url.protocol !== "ws:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+      (url.port || "80") !== String(inspectorPort) || url.username || url.password || url.hash) {
+    throw Error("invalid local inspector target");
+  }
+  // Discovery was via the configured IPv4 loopback endpoint. Do not resolve
+  // a returned hostname or connect to an alternate address family/listener.
+  url.hostname = "127.0.0.1";
+  return url.href;
+}
+
+export async function readBenchmarkInspectorDiscovery(inspectorPort, timeoutMs) {
+  if (!Number.isSafeInteger(inspectorPort) || inspectorPort < 1 || inspectorPort > 65535) {
+    throw Error("invalid local inspector port");
+  }
+  const response = await fetchWithDeadline("http://127.0.0.1:" + inspectorPort + "/json", {}, {
+    timeoutMs, label: "inspector discovery", maxResponseBytes: 64 * 1024,
+  });
+  requireBenchmarkControl(response, "inspector discovery");
+  return requireBenchmarkInspectorUrl(await response.json(), inspectorPort);
 }
 
 export function waitForInspectorOpen(socket, options = {}) {
@@ -4746,20 +4785,13 @@ async function createWranglerTarget(plan, opts) {
       let sock = null;
       try {
         const remaining = deadline - Date.now();
-        const response = await fetchWithDeadline(
-          "http://127.0.0.1:" + opts.inspectorPort + "/json",
-          {},
-          { timeoutMs: Math.max(1, Math.min(INSPECTOR_DISCOVERY_TIMEOUT_MS, remaining)), label: "inspector discovery" },
+        const url = await readBenchmarkInspectorDiscovery(
+          opts.inspectorPort, Math.max(1, Math.min(INSPECTOR_DISCOVERY_TIMEOUT_MS, remaining)),
         );
-        if (!response.ok) throw new Error("inspector discovery returned HTTP " + response.status);
-        const list = await response.json();
-        const url = Array.isArray(list) ? list[0]?.webSocketDebuggerUrl : null;
-        if (!url) {
-          lastError = new Error("inspector target is not ready");
-          await sleep(Math.min(150, Math.max(1, deadline - Date.now())));
-          continue;
-        }
-        sock = new WebSocket(url);
+        sock = new WebSocket(url, {
+          followRedirects: false,
+          handshakeTimeout: Math.max(1, Math.min(INSPECTOR_COMMAND_TIMEOUT_MS, deadline - Date.now())),
+        });
         sock.on("error", () => {});
         await waitForInspectorOpen(sock, {
           timeoutMs: Math.max(1, Math.min(INSPECTOR_COMMAND_TIMEOUT_MS, deadline - Date.now())),
