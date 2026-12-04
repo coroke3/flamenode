@@ -31,7 +31,7 @@ test("参加者管理ページはhidden editorを除外しmanaged chapterを初�
 test("managed chapterのmember ID prefixはLIKE wildcardでなく完全prefix判定する", async () => {
   for (const path of [
     "app/(admin)/admin/videos/[id]/members/page.tsx",
-    "src/lib/video/memberSubmissionBaseline.ts",
+    "packages/server-core/src/video/memberSubmissionBaseline.ts",
     "src/lib/video/replaceVideoMembers.ts",
   ]) {
     const source = await read(path);
@@ -39,10 +39,18 @@ test("managed chapterのmember ID prefixはLIKE wildcardでなく完全prefix判
     assert.match(source, /instr\([\s\S]*':member:'[\s\S]*\) = 1/);
     assert.doesNotMatch(source, /LIKE[\s\S]*':(?:legacy|member):%'/);
   }
+  const compatibilityBridge = await read("src/lib/video/memberSubmissionBaseline.ts");
+  assert.match(
+    compatibilityBridge,
+    /export \{ loadMemberSubmissionBaseline \} from "@flamenode\/server-core\/video\/memberSubmissionBaseline"/,
+  );
 });
 
 test("member X IDはServer write境界でもcanonical形式と重複を検証する", async () => {
-  const source = await read("src/lib/video/memberInputs.ts");
+  const legacy = await read("src/lib/video/memberInputs.ts");
+  const source = await read("packages/domain/src/video/memberInputs.ts");
+  assert.match(legacy, /from "@flamenode\/domain\/video"/);
+  assert.match(legacy, /parseVideoMemberInputs/);
   assert.match(source, /isCanonicalXId/);
   assert.match(source, /英数字とアンダースコア20文字以内/);
   assert.match(source, /const seenXIds = new Set/);
