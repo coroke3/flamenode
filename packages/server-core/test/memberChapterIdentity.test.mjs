@@ -94,3 +94,35 @@ test("MIG-0651 SA-089: member reorder, removal and new rows preserve chapter ide
     }
   }
 });
+
+test("MIG-0651 SA-089: compact identity indexes retain zero, blank and ambiguous-name semantics", () => {
+  const member = (name, x_user_id = "") => Object.freeze({
+    name, x_user_id, role: "", comment: "", chapters: Object.freeze([]),
+  });
+  const a = Object.freeze([Object.freeze({time_seconds: 10, label: "A", note: "", order_index: 0})]);
+  const b = Object.freeze([Object.freeze({time_seconds: 20, label: "B", note: "", order_index: 0})]);
+  const make = (members, entries = []) => Object.freeze({
+    members: Object.freeze(members), chaptersByIndex: new Map(entries),
+  });
+  const stored = make([member("Ａｌｐｈａ", "a"), member(" alpha ", "b")], [[0, a], [1, b]]);
+  for (const [i, id, chapters] of [[0, " @A ", a], [1, "B", b]]) {
+    const result = remapMemberChaptersByIdentity(stored, make([member("ALPHA", id)]));
+    assert.equal(result.ok, true);
+    assert.strictEqual(result.bySubmittedIndex.get(0), chapters);
+    assert.deepEqual([...result.byBaselineIndex.keys()], [i, 1 - i]);
+    assert.equal(result.unmatchedSubmittedWithChapters, false);
+  }
+  assert.deepEqual(remapMemberChaptersByIdentity(stored, make([member("alpha")])),
+    { ok: false, reason: "ambiguous_member_name" });
+  const unique = make([member("Unique", "u")], [[0, a]]);
+  const byName = remapMemberChaptersByIdentity(unique, make([member(" UNIQUE ")]));
+  assert.equal(byName.ok, true);
+  assert.strictEqual(byName.bySubmittedIndex.get(0), a);
+  const blank = remapMemberChaptersByIdentity(make([member("", "")], [[0, a]]),
+    make([member(" ", "")], [[0, b]]));
+  assert.equal(blank.ok, true);
+  assert.deepEqual([...blank.bySubmittedIndex], []);
+  assert.deepEqual([...blank.byBaselineIndex], [[0, a]]);
+  assert.equal(blank.unmatchedSubmittedWithChapters, true);
+  assert.deepEqual([...stored.chaptersByIndex], [[0, a], [1, b]]);
+});

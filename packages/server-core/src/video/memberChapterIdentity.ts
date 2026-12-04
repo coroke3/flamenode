@@ -31,23 +31,15 @@ function normalizedMemberXId(value: string | null | undefined): string {
   return normalizeXId(value ?? "");
 }
 
+// Only uniqueness and the sole index are needed. Null records ambiguity;
+// an absent key is undefined, and index zero remains a valid unique match.
 function addIndex(
-  index: Map<string, number[]>,
+  index: Map<string, number | null>,
   key: string,
   value: number,
 ): void {
   if (!key) return;
-  const values = index.get(key) ?? [];
-  values.push(value);
-  index.set(key, values);
-}
-
-function uniqueIndexValue(
-  index: Map<string, number[]>,
-  key: string,
-): number | null {
-  const values = index.get(key) ?? [];
-  return values.length === 1 ? values[0]! : null;
+  index.set(key, index.get(key) === undefined ? value : null);
 }
 
 /**
@@ -61,8 +53,8 @@ export function remapMemberChaptersByIdentity(
   baseline: MemberSubmissionBaseline,
   submitted: MemberSubmissionBaseline,
 ): MemberChapterIdentityRemap {
-  const baselineByX = new Map<string, number[]>();
-  const baselineByName = new Map<string, number[]>();
+  const baselineByX = new Map<string, number | null>();
+  const baselineByName = new Map<string, number | null>();
   const submittedXIds: string[] = [];
   const seenSubmittedX = new Set<string>();
   let duplicateSubmittedX = false;
@@ -80,8 +72,8 @@ export function remapMemberChaptersByIdentity(
   }
   // Keep CURRENT's error precedence: baseline duplicate before submitted
   // duplicate, and finish identity indexing before the remap.
-  for (const values of baselineByX.values()) {
-    if (values.length > 1) {
+  for (const value of baselineByX.values()) {
+    if (value === null) {
       return { ok: false, reason: "duplicate_baseline_x_user_id" };
     }
   }
@@ -95,15 +87,11 @@ export function remapMemberChaptersByIdentity(
   for (const [submittedIndex, member] of submitted.members.entries()) {
     const xId = submittedXIds[submittedIndex]!;
     const name = normalizedMemberName(member.name);
-    const xMatch = xId ? uniqueIndexValue(baselineByX, xId) : null;
-    const nameValues = baselineByName.get(name) ?? [];
-    const nameMatch = name
-      ? nameValues.length === 1
-        ? nameValues[0]!
-        : null
-      : null;
+    const xMatch = xId ? (baselineByX.get(xId) ?? null) : null;
+    const nameIndex = name ? baselineByName.get(name) : undefined;
+    const nameMatch = nameIndex ?? null;
 
-    if (nameValues.length > 1 && xMatch === null) {
+    if (nameIndex === null && xMatch === null) {
       return { ok: false, reason: "ambiguous_member_name" };
     }
     if (xMatch !== null && nameMatch !== null && xMatch !== nameMatch) {
