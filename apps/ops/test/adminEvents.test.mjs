@@ -2386,7 +2386,7 @@ test("MIG-0721 U02d: one edit snapshot serializes all three mutation families", 
   for (const first of ["update","rename","archive"]) for (const second of ["update","rename","archive"]) {
     for (const receipt of [{ok:false},{ok:false,pendingPublicReflection:false},{ok:true,eventId:"event-1"},
       {ok:true,eventId:"new-event"},{ok:true},{ok:false,pendingPublicReflection:true},
-      {ok:false,eventId:7},{ok:false,message:{}},{ok:"false"},null,[],"throw"]) for(const rotate of [false,true]){
+      {ok:false,eventId:7},{ok:false,eventId:"event-1"},{ok:false,eventId:""},{ok:false,message:{}},{ok:"false"},null,[],"throw"]) for(const rotate of [false,true]){
       const phases=[],calls=[],data={};
       const gate=createEventEditMutationGate(p=>phases.push(p));
       const dispatch=family=>gate.run(async form=>{calls.push([family,form]);return {ok:false}},data);

@@ -117,7 +117,9 @@ export function validEventSaveReceipt(
       (receipt.message !== undefined && typeof receipt.message !== "string") ||
       (receipt.pendingPublicReflection !== undefined && typeof receipt.pendingPublicReflection !== "boolean") ||
       (receipt.eventId !== undefined && typeof receipt.eventId !== "string")) return false;
-  if (!receipt.ok) return true;
+  // CURRENT create/update return the committed ID and pending reflection
+  // only on success. Contradictory denials must not permit another write.
+  if (!receipt.ok) return receipt.eventId === undefined && receipt.pendingPublicReflection !== true;
   if (!receipt.eventId) return false;
   if (mode === "edit") return !!submittedId && receipt.eventId === submittedId;
   // Mirrors CURRENT EVENT_ID_PATTERN without changing shared domain ownership.

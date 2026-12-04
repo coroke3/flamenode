@@ -475,7 +475,8 @@ test("MIG-0721 U01/U05: invalid save receipts retain the draft and prohibit resu
     {ok:true,eventId:null}, {ok:true,eventId:""}, {ok:true,eventId:"another"},
     {ok:true,eventId:"event-1",pendingPublicReflection:"true"},
     {ok:true,eventId:"event-1",message:1}, {ok:false,message:[]},
-    {ok:false,eventId:123}, {ok:false,pendingPublicReflection:1}];
+    {ok:false,eventId:123}, {ok:false,pendingPublicReflection:1},
+    {ok:false,eventId:"event-1"}, {ok:false,eventId:""}, {ok:false,pendingPublicReflection:true}];
   for (const result of invalid) {
     await withEventForm({}, async ({document,change,flush,saved,submit,setOutcome,submissions,refreshes,pushes,guarded})=>{
       await change('[name="title"]',"Retain this draft");
@@ -501,7 +502,7 @@ test("MIG-0721 U01/U05: invalid save receipts retain the draft and prohibit resu
     await change('[name="title"]',"Retain definite denial");
     await flush();
     const before=read();
-    setOutcome({ok:false,message:"server rejected"});
+    setOutcome({ok:false,message:"server rejected",pendingPublicReflection:false});
     await submit();
     assert.equal(document.querySelector(".fn-error").textContent,"server rejected");
     assert.equal(document.querySelector('button[type="submit"]').disabled,false);
@@ -618,6 +619,9 @@ test("MIG-0721 U01/U05: explicit create and server-generated IDs bind the submit
     ["",{ok:true,eventId:"a".repeat(65)},false],
     ["",{ok:true,eventId:"ev_ok\n"},false],
     ["",{ok:true,eventId:"ev_ok",pendingPublicReflection:null},false],
+    ["",{ok:false,eventId:"ev_generated-1"},false],
+    ["new-id",{ok:false,eventId:"new-id"},false],
+    ["",{ok:false,pendingPublicReflection:true},false],
   ]){
     const calls=[],pushes=[];let refreshes=0;
     await withForm({
