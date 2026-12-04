@@ -20,7 +20,7 @@ export const QUEUE_ANALYTICS_QUERY = [
   "    accounts(filter: { accountTag: $accountTag }) {",
   "      queueMessageOperationsAdaptiveGroups(filter: { date_geq: $startDate, date_leq: $endDate }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
   "        sum { billableOperations bytes }",
-  "        dimensions { queueId actionType }",
+  "        dimensions { queueId actionType consumerType outcome }",
   "      }",
   "      queueBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
   "        avg { messages bytes sampleInterval }",
@@ -322,6 +322,8 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
   };
   const byQueue = new Map();
   const seen = new Set();
+  let consumerAttributionComplete = true;
+  let consumerAttributionGroups = 0;
 
   for (const row of rows) {
     const queueID = row?.dimensions?.queueId;
@@ -331,12 +333,30 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
       return baseReport(date, "malformed_queue_dimension");
     }
     if (!action) return baseReport(date, "unknown_action_type", { actionType });
+    const rawConsumerType = row?.dimensions?.consumerType ?? null;
+    const rawOutcome = row?.dimensions?.outcome ?? null;
+    const consumerType = rawConsumerType === "worker" || rawConsumerType === "http"
+      ? rawConsumerType
+      : null;
+    const outcome = rawOutcome === "success" || rawOutcome === "dlq" || rawOutcome === "fail"
+      ? rawOutcome
+      : null;
+    if (action === "write") {
+      if (rawConsumerType !== null || rawOutcome !== null) consumerAttributionComplete = false;
+    } else {
+      consumerAttributionGroups += 1;
+      if (consumerType === null ||
+          (action === "read" && rawOutcome !== null) ||
+          (action === "delete" && outcome === null)) {
+        consumerAttributionComplete = false;
+      }
+    }
     const operations = finiteNonNegative(row?.sum?.billableOperations);
     const bytes = finiteNonNegative(row?.sum?.bytes);
     if (operations === null) return baseReport(date, "malformed_operation_count", { queueID, actionType });
     if (bytes === null) return baseReport(date, "malformed_operation_bytes", { queueID, actionType });
 
-    const key = queueID + "\u0000" + actionType;
+    const key = JSON.stringify([queueID, actionType, rawConsumerType, rawOutcome]);
     if (seen.has(key)) return baseReport(date, "duplicate_operation_group", { queueID, actionType });
     seen.add(key);
 
@@ -350,7 +370,16 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
     totals[action] = nextAction;
     totals.bytes = nextBytes;
 
-    const current = byQueue.get(queueID) ?? { queueID, operations: 0, bytes: 0 };
+    const current = byQueue.get(queueID) ?? {
+      queueID,
+      operations: 0,
+      bytes: 0,
+      billableOperationsByConsumerType: {
+        read: { worker: 0, http: 0, unattributed: 0 },
+        delete: { worker: 0, http: 0, unattributed: 0 },
+      },
+      deleteBillableOperationsByOutcome: { success: 0, dlq: 0, fail: 0, unattributed: 0 },
+    };
     const queueOperations = addWithinSafeRange(current.operations, operations);
     const queueBytes = addWithinSafeRange(current.bytes, bytes);
     if (queueOperations === null || queueBytes === null) {
@@ -358,6 +387,18 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
     }
     current.operations = queueOperations;
     current.bytes = queueBytes;
+    if (action !== "write") {
+      const consumerBucket = consumerType ?? "unattributed";
+      const consumerTotal = addWithinSafeRange(current.billableOperationsByConsumerType[action][consumerBucket], operations);
+      if (consumerTotal === null) return baseReport(date, "consumer_attribution_overflow", { queueID, actionType });
+      current.billableOperationsByConsumerType[action][consumerBucket] = consumerTotal;
+    }
+    if (action === "delete") {
+      const outcomeBucket = outcome ?? "unattributed";
+      const outcomeTotal = addWithinSafeRange(current.deleteBillableOperationsByOutcome[outcomeBucket], operations);
+      if (outcomeTotal === null) return baseReport(date, "delete_outcome_overflow", { queueID });
+      current.deleteBillableOperationsByOutcome[outcomeBucket] = outcomeTotal;
+    }
     byQueue.set(queueID, current);
   }
 
@@ -399,12 +440,29 @@ export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogR
         read: { observedEstimate: totals.read },
         delete: { observedEstimate: totals.delete },
         bytes: { observedEstimate: totals.bytes },
+        consumerAttribution: {
+          status: "NOT_VERIFIED",
+          observedStatus: consumerAttributionGroups > 0 && consumerAttributionComplete
+            ? "DIMENSIONS_PRESENT"
+            : "NOT_VERIFIED",
+          observedGroups: consumerAttributionGroups,
+          byQueue: [...byQueue.values()]
+            .sort((a, b) => a.queueID.localeCompare(b.queueID))
+            .map(({ queueID, billableOperationsByConsumerType, deleteBillableOperationsByOutcome }) => ({
+              queueID,
+              billableOperationsByConsumerType,
+              deleteBillableOperationsByOutcome,
+            })),
+          note: "Values are sums of billableOperations, not message counts. Read/Delete groups are classified by consumerType (worker/http); Delete groups are classified by outcome (success/dlq/fail). Missing or unknown dimensions remain unattributed. Adaptive estimates are not billing-authoritative.",
+        },
       },
       queues: {
         observedLowerBound: observedQueueIds.size,
         includedPerAccount: QUEUE_FREE_TIER_LIMITS.queuesPerAccount,
         status: queueCountStatus,
-        byQueue: [...byQueue.values()].sort((a, b) => a.queueID.localeCompare(b.queueID)),
+        byQueue: [...byQueue.values()]
+          .sort((a, b) => a.queueID.localeCompare(b.queueID))
+          .map(({ queueID, operations, bytes }) => ({ queueID, operations, bytes })),
         note: "Observed Queue IDs are a lower bound; inactive or unobserved queues may be omitted from all analytics datasets.",
       },
       backlog,
