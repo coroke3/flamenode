@@ -101,6 +101,38 @@ export function getCurrentUtcMonthWindow(now = new Date()) {
   };
 }
 
+function isValidMonthWindow(window) {
+  if (!window || typeof window !== "object" ||
+      typeof window.month !== "string" ||
+      !/^\\d{4}-(?:0[1-9]|1[0-2])$/.test(window.month) ||
+      typeof window.start !== "string" ||
+      typeof window.end !== "string" ||
+      typeof window.startDate !== "string" ||
+      typeof window.endDate !== "string" ||
+      !Number.isInteger(window.daysInMonth)) {
+    return false;
+  }
+
+  const monthStartMs = Date.parse(`${window.month}-01T00:00:00.000Z`);
+  if (!Number.isFinite(monthStartMs)) return false;
+  const monthStart = new Date(monthStartMs);
+  if (monthStart.toISOString().slice(0, 7) !== window.month) return false;
+
+  const nextMonthStart = new Date(monthStartMs);
+  nextMonthStart.setUTCMonth(nextMonthStart.getUTCMonth() + 1);
+  const nextMonthStartMs = nextMonthStart.getTime();
+  const daysInMonth = Math.round((nextMonthStartMs - monthStartMs) / DAY_MS);
+  const end = new Date(window.end);
+  if (!Number.isFinite(end.getTime()) || end.toISOString() !== window.end) return false;
+
+  return window.start === monthStart.toISOString() &&
+    window.startDate === `${window.month}-01` &&
+    window.daysInMonth === daysInMonth &&
+    end.getTime() >= monthStartMs &&
+    end.getTime() < nextMonthStartMs &&
+    window.endDate === end.toISOString().slice(0, 10);
+}
+
 function parseUtcInstant(value) {
   if (typeof value !== "string" ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
@@ -168,11 +200,9 @@ function summarizeStorage(rows, window) {
   if (!Array.isArray(rows) || rows.length === 0) return { error: "missing_storage_dataset" };
   if (rows.length >= MAX_R2_ANALYTICS_ROWS) return { error: "analytics_row_limit_reached", details: { dataset: "storage", rowLimit: MAX_R2_ANALYTICS_ROWS } };
 
+  if (!isValidMonthWindow(window)) return { error: "invalid_month_window" };
   const startMs = Date.parse(window.start);
   const endMs = Date.parse(window.end);
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
-    return { error: "invalid_month_window" };
-  }
 
   // R2 billing uses the account's daily peak. Sum buckets only at the same
   // observed datetime, then take the maximum account total for that UTC day.
@@ -271,10 +301,8 @@ function summarizeStorage(rows, window) {
 }
 
 export function buildR2UsageReport({ window, operationsRows, storageRows }) {
-  if (!window || typeof window.month !== "string" || !Number.isInteger(window.daysInMonth) || window.daysInMonth < 28 || window.daysInMonth > 31 ||
-      typeof window.startDate !== "string" || typeof window.endDate !== "string" ||
-      typeof window.start !== "string" || typeof window.end !== "string") {
-    return baseReport(null, "invalid_month_window");
+  if (!isValidMonthWindow(window)) {
+    return baseReport(window?.month ?? null, "invalid_month_window");
   }
   const operations = summarizeOperations(operationsRows);
   if (operations.error) return baseReport(window.month, operations.error, operations.details ?? {});
@@ -317,7 +345,7 @@ export function buildR2UsageReport({ window, operationsRows, storageRows }) {
 }
 
 export async function fetchR2Analytics({ accountId, apiToken, window, fetchImpl = globalThis.fetch, timeoutMs = R2_ANALYTICS_TIMEOUT_MS }) {
-  if (!window || typeof window.month !== "string" || typeof window.start !== "string" || typeof window.end !== "string") {
+  if (!isValidMonthWindow(window)) {
     return baseReport(window?.month ?? null, "invalid_month_window");
   }
   if (typeof accountId !== "string" || accountId.trim() === "" ||

@@ -59,6 +59,45 @@ test("UTC month window uses an inclusive month start and exclusive current insta
   assert.throws(() => getCurrentUtcMonthWindow(new Date("invalid")), /valid Date/);
 });
 
+test("incoherent month windows fail closed before analytics parsing or network access", async () => {
+  const invalidWindows = [
+    { ...window, month: "2026-13" },
+    { ...window, month: "2026-11" },
+    { ...window, start: "2026-11-01T00:00:00.000Z" },
+    { ...window, startDate: "2026-11-01" },
+    { ...window, daysInMonth: 30 },
+    { ...window, end: "2027-01-01T00:00:00.000Z", endDate: "2027-01-01" },
+    { ...window, end: "2026-11-30T23:59:59.999Z", endDate: "2026-11-30" },
+    { ...window, endDate: "2026-12-02" },
+    { ...window, end: "2026-12-03T12:00:00Z" },
+  ];
+
+  for (const invalidWindow of invalidWindows) {
+    const report = buildR2UsageReport({
+      window: invalidWindow,
+      operationsRows: operations(),
+      storageRows: storage(),
+    });
+    assert.equal(report.status, "NOT_VERIFIED");
+    assert.equal(report.reason, "invalid_month_window");
+    assert.equal(report.analytics, null);
+  }
+
+  let networkCalls = 0;
+  const report = await fetchR2Analytics({
+    accountId: "account-id",
+    apiToken: "secret-token",
+    window: { ...window, month: "2026-11" },
+    fetchImpl: async () => {
+      networkCalls += 1;
+      throw new Error("invalid window must not reach Cloudflare");
+    },
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.reason, "invalid_month_window");
+  assert.equal(networkCalls, 0);
+});
+
 test("aggregates Class A, Class B, free and authentication failures without PASS", () => {
   const report = buildR2UsageReport({ window, operationsRows: operations(), storageRows: storage() });
   assert.equal(report.status, "NOT_VERIFIED");
