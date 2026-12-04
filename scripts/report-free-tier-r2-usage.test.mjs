@@ -178,6 +178,7 @@ test("storage rejects noncanonical R2 bucket names and preserves valid boundarie
   const invalidNames = [
     "", " ", "\tbucket-a", "bucket-a ", "Bucket-A", "bucket_name",
     "bucket.name", "-bucket-a", "bucket-a-", "ab", "a".repeat(64),
+    "xx_bucket-a", "eu_bucket_name", "eu_ab", "fedramp-high_bucket-a-", "eu_bucket-a ",
   ];
   for (const bucketName of invalidNames) {
     const report = buildR2UsageReport({
@@ -199,6 +200,27 @@ test("storage rejects noncanonical R2 bucket names and preserves valid boundarie
     assert.ok(report.analytics, JSON.stringify(bucketName));
     assert.equal(report.analytics.storage.observedBuckets, 1, JSON.stringify(bucketName));
   }
+});
+
+test("storage accepts jurisdiction-prefixed R2 Analytics bucket dimensions", () => {
+  const bucketNames = [
+    "default_bucket-a",
+    "eu_bucket-a",
+    "us_bucket-a",
+    "fedramp_bucket-a",
+    "fedramp-high_bucket-a",
+    "eu_" + "a".repeat(63),
+  ];
+  const report = buildR2UsageReport({
+    window,
+    operationsRows: operations(),
+    storageRows: storage(bucketNames.map(bucketName => [
+      bucketName, "2026-12-01T00:00:00Z", 1, 0, 1, 0,
+    ])),
+  });
+  assert.ok(report.analytics);
+  assert.equal(report.analytics.storage.observedBuckets, bucketNames.length);
+  assert.deepEqual(report.analytics.storage.daily[0].observedBucketNames, [...bucketNames].sort());
 });
 
 test("missing datasets never become zero", () => {

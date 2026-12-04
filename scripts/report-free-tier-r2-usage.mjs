@@ -33,7 +33,9 @@ export const R2_ANALYTICS_QUERY = [
 ].join("\n");
 
 const GRAPHQL_ENDPOINT = "https://api.cloudflare.com/client/v4/graphql";
-const R2_BUCKET_NAME = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+// Analytics prefixes the underlying bucket name with its jurisdiction for restricted buckets.
+// Validate the known jurisdiction prefix separately from the unchanged 3-63 character bucket grammar.
+const R2_BUCKET_NAME = /^(?:(?:default|eu|us|fedramp|fedramp-high)_)?[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const DAY_MS = 86_400_000;
 const CLASS_A_ACTIONS = new Set([
   "ListBuckets",
