@@ -260,3 +260,56 @@ test("MIG-0651 custom-answer plan: real SQLite fails closed on concurrent questi
     sqlite.close();
   }
 });
+
+test("MIG-0651 custom-answer plan: full 18-question policy snapshot retains label, order and overflow sentinel", () => {
+  const sqlite = createSqlite();
+  const { db, recorded } = fixture();
+  try {
+    insert(sqlite, "events", { id: "ev-a", title: "Event A" });
+    insert(sqlite, "events", { id: "ev-b", title: "Event B" });
+    const qs = sorted(...Array.from({ length: 18 }, (_, i) =>
+      question("q-" + String(i).padStart(2, "0"), { sort_order: Math.floor(i / 3) })));
+    // Physical insertion order differs from the stable SQL order.
+    for (const q of [...qs].reverse()) {
+      insert(sqlite, "event_custom_questions", { ...q.source, is_active: 1 });
+    }
+    const plan = buildFreeVideoCustomAnswerInsertPlan(db, {
+      ...args, questions: qs, drafts: [],
+    });
+    assert.deepEqual(plan.expectedChanges, [null]);
+    assert.equal(plan.statements.length, 1);
+    assert.equal(plan.audits.length, 0);
+    assert.equal(recorded.run.length, 1);
+    assert.equal(recorded.inserted, null);
+    const query = new SQLiteSyncDialect().sqlToQuery(recorded.run[0]);
+    const check = () => sqlite.prepare(query.sql).get(...query.params);
+    assert.doesNotThrow(check);
+    for (const q of qs) {
+      for (const [column, value] of [["label", "Changed label"], ["sort_order", -1]]) {
+        sqlite.prepare("UPDATE event_custom_questions SET " + column + "=? WHERE id=?").run(value, q.id);
+        assert.throws(check, /malformed JSON/, q.id + "/" + column);
+        sqlite.prepare("UPDATE event_custom_questions SET " + column + "=? WHERE id=?").run(q.source[column], q.id);
+        assert.doesNotThrow(check);
+      }
+    }
+    for (const [event_id, question_key, is_active, accepted] of [
+      ["ev-a", "stage_permission_19", 1, true],
+      ["ev-b", "ordinary", 1, true],
+      ["ev-a", "inactive", 0, true],
+      ["ev-a", "ordinary", 1, false],
+    ]) {
+      insert(sqlite, "event_custom_questions", {
+        id: "extra", event_id, question_key, is_active,
+        label: "Extra", type: "text", sort_order: 999,
+      });
+      if (accepted) assert.doesNotThrow(check);
+      else assert.throws(check, /malformed JSON/, "19th general question must invalidate snapshot");
+      sqlite.prepare("DELETE FROM event_custom_questions WHERE id='extra'").run();
+      assert.doesNotThrow(check);
+    }
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM video_custom_answers").get().n, 0);
+    assert.equal(recorded.execution, 0);
+  } finally {
+    sqlite.close();
+  }
+});

@@ -126,3 +126,48 @@ test("MIG-0651 SA-089: compact identity indexes retain zero, blank and ambiguous
   assert.equal(blank.unmatchedSubmittedWithChapters, true);
   assert.deepEqual([...stored.chaptersByIndex], [[0, a], [1, b]]);
 });
+
+test("MIG-0651 SA-089: ambiguous or conflicting member identities cannot reassign stored chapters", () => {
+  const member = (name, x_user_id = "") => Object.freeze({
+    name, x_user_id, role: "", comment: "", chapters: Object.freeze([]),
+  });
+  const chapter = n => Object.freeze([Object.freeze({
+    time_seconds: n, label: String(n), note: "", order_index: 0,
+  })]);
+  const a = chapter(1), b = chapter(2), c = chapter(3);
+  const make = (members, entries) => Object.freeze({
+    members: Object.freeze(members), chaptersByIndex: new Map(entries),
+  });
+  const duplicateNames = make([member("Ａｌｐｈａ", "one"), member("alpha", "two")], [[0, a], [1, b]]);
+  const uniqueNames = make([member("Alpha", "one"), member("Beta", "two")], [[0, a], [1, b]]);
+  const duplicateX = make([member("Alpha", "one"), member("Beta", " @ONE ")], [[0, a], [1, b]]);
+  const cases = [
+    [duplicateNames, [member("alpha")], "ambiguous_member_name"],
+    [duplicateNames, [member("alpha", "other")], "ambiguous_member_name"],
+    [uniqueNames, [member("Beta", "one")], "conflicting_member_identity"],
+    [uniqueNames, [member("Alpha", "one"), member("ＡＬＰＨＡ")], "conflicting_member_identity"],
+    [uniqueNames, [member("ＡＬＰＨＡ"), member("Alpha", "one")], "conflicting_member_identity"],
+    [duplicateNames, [member("alpha"), member("Other", "two"), member("Third", "@TWO")], "duplicate_submitted_x_user_id"],
+    [duplicateX, [member("Other", "two"), member("Third", "@TWO")], "duplicate_baseline_x_user_id"],
+  ];
+  for (const [stored, members, reason] of cases) {
+    const entries = members.map((_, i) => [i, c]);
+    const submitted = make(members, entries);
+    const storedEntries = [...stored.chaptersByIndex];
+    assert.deepEqual(remapMemberChaptersByIdentity(stored, submitted), { ok: false, reason });
+    assert.deepEqual([...stored.chaptersByIndex], storedEntries);
+    assert.deepEqual([...submitted.chaptersByIndex], entries);
+  }
+  // An exact X ID resolves a duplicate normalized display name, in either order.
+  for (const reverse of [false, true]) {
+    const members = [member("alpha", "@ONE"), member("ＡＬＰＨＡ", " TWO ")];
+    if (reverse) members.reverse();
+    const submitted = make(members, [[0, []], [1, []]]);
+    const result = remapMemberChaptersByIdentity(duplicateNames, submitted);
+    assert.equal(result.ok, true);
+    assert.deepEqual([...result.bySubmittedIndex], reverse ? [[0, b], [1, a]] : [[0, a], [1, b]]);
+    assert.deepEqual([...result.byBaselineIndex], reverse ? [[1, b], [0, a]] : [[0, a], [1, b]]);
+    assert.equal(result.unmatchedSubmittedWithChapters, false);
+    assert.deepEqual([...duplicateNames.chaptersByIndex], [[0, a], [1, b]]);
+  }
+});

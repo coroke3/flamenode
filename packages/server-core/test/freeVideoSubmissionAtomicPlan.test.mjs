@@ -456,6 +456,93 @@ test("MIG-0651 atomic composer: independent D1 50-query and S3 3-pre-read gates"
   }, 0), /budget_arguments_invalid/);
 });
 
+test("MIG-0651 SA-086: exact audit chunk and independent D1/S3 budget boundaries", () => {
+  // Count-only plan fixtures: no SQL is prepared or executed here. Derive
+  // expected costs independently from the 21-bind audit row / 100-bind cap.
+  for (const auditCount of [1, 3, 4, 5, 7, 8, 9, 12, 13]) {
+    for (const actorCount of [1, 2, 3].filter(n => n <= auditCount)) {
+      for (const actorX of [undefined, null, "   ", "alice"]) {
+        const audits = Object.freeze(Array.from({ length: auditCount }, (_, i) =>
+          Object.freeze({ strict: true, actor_user_id: "actor-" + (i % actorCount),
+            actor_x_user_id: i === auditCount - 1 ? actorX : undefined })));
+        const chunks = Math.ceil(auditCount / 4);
+        const preparation = 1 + actorCount + (actorX === "alice" ? 1 : 0);
+        for (const statementCount of [1, 3, 10, 20, 40, 48, 50]) {
+          for (const assertionCount of new Set([0, 1, statementCount])) {
+            const plan = Object.freeze({
+              statements: Object.freeze(Array.from({ length: statementCount }, () => Object.freeze({}))),
+              expectedChanges: Object.freeze(Array.from({ length: statementCount }, (_, i) =>
+                i < assertionCount ? 1 : null)),
+              audits,
+            });
+            const batch = statementCount + assertionCount + 2 * chunks;
+            const d1Edge = 50 - preparation - batch;
+            const s3Edge = 3 - preparation;
+            const callerCounts = new Set([0, 1, 2, 3, 4, 50,
+              d1Edge - 1, d1Edge, d1Edge + 1, s3Edge - 1, s3Edge, s3Edge + 1]);
+            for (const reads of [...callerCounts].filter(n => n >= 0)) {
+              const actual = inspectFreeVideoSubmissionAtomicPlanBudget(plan, reads);
+              const total = preparation + batch + reads;
+              assert.equal(actual.mutationStatementCount, statementCount);
+              assert.equal(actual.mutationAssertionCount, assertionCount);
+              assert.equal(actual.auditChunkCount, chunks);
+              assert.equal(actual.auditQueryCount, 2 * chunks);
+              assert.equal(actual.actorXValidationQueryCount, actorX === "alice" ? 1 : 0);
+              assert.equal(actual.preparationQueryCount, preparation);
+              assert.equal(actual.callerQueryCount, reads);
+              assert.equal(actual.batchQueryCount, batch);
+              assert.equal(actual.totalQueryCount, total);
+              assert.equal(actual.limit, 50);
+              assert.equal(actual.d1WithinLimit, total <= 50);
+              assert.equal(actual.s3PreBatchReadCount, reads + preparation);
+              assert.equal(actual.s3PreBatchReadLimit, 3);
+              assert.equal(actual.s3WithinLimit, reads + preparation <= 3);
+              assert.equal(actual.withinLimit, total <= 50 && reads + preparation <= 3);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("MIG-0651 U02: malformed plan vectors never receive a green D1/S3 budget", () => {
+  const { db } = fixture();
+  const valid = buildFreeVideoSubmissionAtomicPlan(db, {
+    videoAfter: video(null), actorUserId: "user-1", trustedActiveXId: "alice",
+    eventId: null, questions: [], customAnswerDrafts: [], now: NOW,
+  });
+  const omit = (array, index) => { const copy = array.slice(); delete copy[index]; return copy; };
+  const accessor = (array, index) => {
+    const copy = array.slice();
+    Object.defineProperty(copy,index,{get(){throw Error("must not invoke vector accessor");}});
+    return copy;
+  };
+  for(const vector of ["statements","expectedChanges","audits"]) {
+    for(const index of new Set([0,valid[vector].length-1])) {
+      for(const change of [omit(valid[vector],index),accessor(valid[vector],index)]) {
+        assert.throws(()=>inspectFreeVideoSubmissionAtomicPlanBudget({...valid,[vector]:change},0),
+          /free_video_submission_budget_arguments_invalid/);
+      }
+    }
+  }
+  for(const value of [undefined, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER+1, "1", false]) {
+    const expectedChanges=valid.expectedChanges.slice();
+    expectedChanges[1]=value;
+    assert.throws(()=>inspectFreeVideoSubmissionAtomicPlanBudget({...valid,expectedChanges},0),
+      /free_video_submission_budget_arguments_invalid/);
+  }
+  for(const change of [{strict:1},{actor_user_id:7},{actor_user_id:""},{actor_x_user_id:1}]) {
+    const audits=valid.audits.map((a,i)=>i===0?{...a,...change}:a);
+    assert.throws(()=>inspectFreeVideoSubmissionAtomicPlanBudget({...valid,audits},0),
+      /free_video_submission_budget_arguments_invalid/);
+  }
+  const zero=valid.expectedChanges.slice();
+  zero[1]=0;
+  assert.deepEqual(inspectFreeVideoSubmissionAtomicPlanBudget({...valid,expectedChanges:zero},0),
+    inspectFreeVideoSubmissionAtomicPlanBudget(valid,0));
+});
+
 test("MIG-0651 atomic composer: concurrent public YouTube duplicate is denied by same-batch guard", () => {
   const sqlite = createSqlite();
   seedApprovedActiveX(sqlite);

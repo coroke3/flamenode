@@ -312,21 +312,47 @@ export function inspectFreeVideoSubmissionAtomicPlanBudget(
   plan: UnslottedVideoAtomicPlan,
   callerQueryCount: number,
 ): FreeVideoSubmissionAtomicPlanBudget {
+  const invalid = () => new Error("free_video_submission_budget_arguments_invalid");
   if (!Number.isSafeInteger(callerQueryCount) || callerQueryCount < 0 ||
-      plan.statements.length === 0 ||
+      !Array.isArray(plan.statements) || !Array.isArray(plan.expectedChanges) ||
+      !Array.isArray(plan.audits) || plan.statements.length === 0 ||
       plan.statements.length !== plan.expectedChanges.length ||
-      plan.audits.length === 0 ||
-      plan.audits.some((audit) => !audit.strict || !audit.actor_user_id)) {
-    throw new Error("free_video_submission_budget_arguments_invalid");
+      plan.audits.length === 0) {
+    throw invalid();
+  }
+  // A sparse or malformed receipt is not a cheaper executable plan.
+  // Array.filter/some silently skip holes; count only validated dense slots.
+  let mutationAssertionCount = 0;
+  for (let i = 0; i < plan.statements.length; i++) {
+    const statement = Object.getOwnPropertyDescriptor(plan.statements, i);
+    const expected = Object.getOwnPropertyDescriptor(plan.expectedChanges, i);
+    if (!statement || !Object.hasOwn(statement, "value") || statement.value == null ||
+        !expected || !Object.hasOwn(expected, "value")) throw invalid();
+    const changes = expected.value;
+    if (changes === null) continue;
+    if (typeof changes !== "number" || !Number.isSafeInteger(changes) || changes < 0) {
+      throw invalid();
+    }
+    mutationAssertionCount++;
+  }
+  const actors = new Set<string>();
+  let actorXValidationQueryCount = 0;
+  for (let i = 0; i < plan.audits.length; i++) {
+    const slot = Object.getOwnPropertyDescriptor(plan.audits, i);
+    if (!slot || !Object.hasOwn(slot, "value")) throw invalid();
+    const audit = slot.value;
+    if (!audit || audit.strict !== true || typeof audit.actor_user_id !== "string" ||
+        !audit.actor_user_id || (audit.actor_x_user_id != null &&
+          typeof audit.actor_x_user_id !== "string")) throw invalid();
+    actors.add(audit.actor_user_id);
+    if (audit.actor_x_user_id?.trim()) actorXValidationQueryCount = 1;
   }
   const budget = planD1AuditMutationBudget({
     mutationStatementCount: plan.statements.length,
-    mutationAssertionCount: plan.expectedChanges.filter((value) => value !== null).length,
+    mutationAssertionCount,
     auditEntryCount: plan.audits.length,
-    distinctActorCount: new Set(plan.audits.map((audit) => audit.actor_user_id)).size,
-    actorXValidationQueryCount: plan.audits.some(
-      (audit) => Boolean(audit.actor_x_user_id?.trim()),
-    ) ? 1 : 0,
+    distinctActorCount: actors.size,
+    actorXValidationQueryCount,
     // No claims about authentication/audit-setting preloading in unmounted U02.
     preloadedSettings: false,
     preloadedActorCount: 0,
