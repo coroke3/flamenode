@@ -7837,6 +7837,31 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
       localBudgetConsistency: true, commit: sha, scenarioCount: 161,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
+    // Report evidence must also be unambiguous at every object depth, not
+    // only after JSON.parse silently chooses the last member value.
+    for (const ambiguous of [
+      '{"meta":null,' + reportJson.slice(1),
+      '{"m\\u0065ta":null,' + reportJson.slice(1),
+      '{"results":[],' + reportJson.slice(1),
+      reportJson.replace('"meta":{', '"meta":{"resolutionMs":999,'),
+      reportJson.replace('"meta":{', '"meta":{"resolutionMs":0.1,'),
+      reportJson.replace('"meta":{', '"meta":{"resolution\\u004ds":999,'),
+      reportJson.replace('"results":[{', '"results":[{"id":"wrong",'),
+    ]) {
+      assert.notEqual(ambiguous, reportJson);
+      fs.writeFileSync(reportPath, ambiguous);
+      assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark report JSON contains a duplicate object member/);
+      assert.equal(fs.readFileSync(reportPath, "utf8"), ambiguous);
+    }
+    const equivalentReport = reportJson.replace('"meta":', '"m\\u0065ta":');
+    assert.notEqual(equivalentReport, reportJson);
+    fs.writeFileSync(reportPath, equivalentReport);
+    assert.deepEqual(verifyBenchmarkReportFiles(args), {
+      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
+    });
+    assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentReport);
+    fs.writeFileSync(reportPath, reportJson);
     for (const invalid of [[], args.slice(0, 3), [...args, "--dry-run"],
       [...args, "--out", "unused.json"], ["--verify-report", "", "--approved-plan", approvedPath],
       ["--verify-report", reportPath, "--out", approvedPath],

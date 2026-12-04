@@ -5799,6 +5799,46 @@ export function reconcileBenchmarkCampaignSelection(meta, results) {
   }
 }
 
+// JSON.parse validates syntax, but last-wins member collapse is not an
+// unambiguous evidence receipt. Walk the original valid JSON iteratively;
+// keys in separate objects are independent, including within arrays.
+// Decode escaped property names so "meta" and "m\u0065ta" cannot coexist.
+function parseUniqueBenchmarkJson(source, duplicateMessage) {
+  const value = JSON.parse(source);
+  const stack = [];
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "{") {
+      stack.push(new Set());
+    } else if (ch === "[") {
+      stack.push(null);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === '"') {
+      const start = i;
+      let escaped = false;
+      while (++i < source.length) {
+        if (source[i] === "\\") {
+          escaped = true;
+          i++;
+        } else if (source[i] === '"') {
+          break;
+        }
+      }
+      // A string followed by a colon in already validated JSON is a key.
+      let next = i + 1;
+      while (next < source.length && " \t\r\n".includes(source[next])) next++;
+      if (source[next] === ":") {
+        const keys = stack[stack.length - 1];
+        const key = escaped ? JSON.parse(source.slice(start, i + 1)) : source.slice(start + 1, i);
+        if (keys.has(key)) throw new Error(duplicateMessage);
+        keys.add(key);
+      }
+    }
+  }
+  return value;
+}
+
 // Read-only verification uses a separately approved source/plan, never the
 // report's own metadata as its acceptance authority. Consistency is not
 // attestation, authorization, or an observation of actual CPU/provider use.
@@ -5808,23 +5848,15 @@ export function verifyBenchmarkReportFiles(argv) {
       typeof value !== "string" || !value || value.startsWith("--") || value.includes("\0"))) {
     throw new Error("usage: --verify-report REPORT.json --approved-plan APPROVED.json (standalone read-only mode)");
   }
-  const approvedSource = fs.readFileSync(argv[3], "utf8");
-  const approved = JSON.parse(approvedSource);
-  // JSON.parse validates syntax but silently collapses duplicate member
-  // names. Require exactly two raw top-level members as well as two
-  // parsed keys. Ignore colons and brackets within complete string tokens.
-  let depth = 0, memberCount = 0;
-  for (const [token] of approvedSource.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:]/g)) {
-    if (token === "{" || token === "[") depth++;
-    else if (token === "}" || token === "]") depth--;
-    else if (token === ":" && depth === 1) memberCount++;
-  }
+  const approved = parseUniqueBenchmarkJson(fs.readFileSync(argv[3], "utf8"),
+    "benchmark verification requires a separate approved source/plan JSON");
   if (!approved || typeof approved !== "object" || Array.isArray(approved)
-    || memberCount !== 2 || Object.keys(approved).length !== 2
+    || Object.keys(approved).length !== 2
     || !Object.hasOwn(approved, "expectedCommit") || !Object.hasOwn(approved, "expectedScenarioIds")) {
     throw new Error("benchmark verification requires a separate approved source/plan JSON");
   }
-  const report = JSON.parse(fs.readFileSync(argv[1], "utf8"));
+  const report = parseUniqueBenchmarkJson(fs.readFileSync(argv[1], "utf8"),
+    "benchmark report JSON contains a duplicate object member");
   return {
     ...verifyBenchmarkAcceptanceReport(report, approved),
     measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
