@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { QUEUE_FREE_TIER_LIMITS } from "./report-free-tier-queue-usage.mjs";
+import { QUEUE_FREE_TIER_LIMITS, QUEUE_PLATFORM_LIMITS } from "./report-free-tier-queue-usage.mjs";
 import { D1_FREE_TIER_LIMITS } from "./report-free-tier-d1-usage.mjs";
 import { KV_FREE_TIER_LIMITS } from "./report-free-tier-kv-usage.mjs";
 import { R2_FREE_TIER_LIMITS } from "./report-free-tier-r2-usage.mjs";
 import {
   OFFICIAL_WORKERS_FREE_LIMITS,
+  OFFICIAL_WORKERS_PLATFORM_LIMITS,
+  OFFICIAL_ZONE_FREE_LIMITS,
+  OFFICIAL_QUEUE_FREE_LIMITS,
+  OFFICIAL_QUEUE_PLATFORM_LIMITS,
   OFFICIAL_D1_FREE_LIMITS,
   OFFICIAL_KV_FREE_LIMITS,
   OFFICIAL_R2_FREE_LIMITS,
@@ -23,7 +27,7 @@ const CHECK_FREE_TIER_BUDGET_SOURCE = fs.readFileSync(
 test("Queue operations cap is independently pinned and reporter drift fails the guard", () => {
   assert.equal(OFFICIAL_QUEUE_OPERATIONS_PER_DAY, 10_000);
   assert.equal(QUEUE_FREE_TIER_LIMITS.operationsPerDay, OFFICIAL_QUEUE_OPERATIONS_PER_DAY);
-  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueOperationsPerDay:\s*OFFICIAL_QUEUE_OPERATIONS_PER_DAY/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueOperationsPerDay:\s*OFFICIAL_QUEUE_FREE_LIMITS\.operationsPerDay/);
   assert.match(
     CHECK_FREE_TIER_BUDGET_SOURCE,
     /assert\.equal\(\s*QUEUE_FREE_TIER_LIMITS\.operationsPerDay,\s*OFFICIAL_FREE_LIMITS\.queueOperationsPerDay/,
@@ -33,7 +37,8 @@ test("Queue operations cap is independently pinned and reporter drift fails the 
 test("Workers Free request, CPU, subrequest, Cron and asset limits are independently pinned", () => {
   assert.deepEqual(OFFICIAL_WORKERS_FREE_LIMITS, {
     requestsPerDay: 100_000,
-    cpuMsPerInvocation: 10,
+    cpuMsPerHttpRequest: 10,
+    cpuMsPerCronTrigger: 10,
     externalSubrequestsPerInvocation: 50,
     internalServiceSubrequestsPerInvocation: 1_000,
     simultaneousOutgoingConnectionsPerRequest: 6,
@@ -48,7 +53,47 @@ test("Workers Free request, CPU, subrequest, Cron and asset limits are independe
     staticAssetFileBytes: 25 * 1024 * 1024,
     versionRetentionDays: 30,
   });
-  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersCpuUsage[\s\S]*?NOT_VERIFIED/);
+  assert.deepEqual(OFFICIAL_WORKERS_PLATFORM_LIMITS, {
+    versionsAlwaysKept: 100,
+    versionsAvailableToDeployOrRollback: 100,
+    routesPerZone: 1_000,
+    routesPerZoneRemoteDev: 50,
+    customDomainsPerZone: 100,
+    routedZonesPerWorker: 1_000,
+    cacheApiMaxObjectBytes: 512 * 1024 * 1024,
+    cacheApiCallsPerRequest: 50,
+    logBytesPerRequest: 256 * 1024,
+  });
+  assert.deepEqual(OFFICIAL_ZONE_FREE_LIMITS, {
+    maxHttpRequestBodyBytes: 100 * 1024 * 1024,
+    cdnCacheMaxObjectBytes: 512 * 1024 * 1024,
+  });
+  assert.deepEqual(OFFICIAL_QUEUE_FREE_LIMITS, {
+    operationsPerDay: 10_000,
+    queuesPerAccount: 10_000,
+    operationChunkBytes: 64_000,
+    maxMessageSizeBytes: 128_000,
+    freeRetentionHours: 24,
+  });
+  assert.deepEqual(OFFICIAL_QUEUE_PLATFORM_LIMITS, {
+    messageRetries: 100,
+    maxConsumerBatchSize: 100,
+    maxMessagesPerSendBatch: 100,
+    maxSendBatchBytes: 256_000,
+    maxBatchWaitSeconds: 60,
+    messagesPerSecondPerQueue: 5_000,
+    maxMessageRetentionDays: 14,
+    backlogBytesPerQueue: 25_000_000_000,
+    pushConsumerConcurrency: 250,
+    consumerWallTimeSeconds: 900,
+    consumerCpuDefaultMs: 30_000,
+    consumerCpuMaxMs: 300_000,
+    visibilityTimeoutSeconds: 43_200,
+    delaySeconds: 86_400,
+  });
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersHttpCpuUsage[\s\S]*?NOT_VERIFIED/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersCronCpuUsage[\s\S]*?NOT_VERIFIED/);
+  assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /queueConsumerCpuUsage[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersRequestsPerDay[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /workersInvocationLimits[\s\S]*?NOT_VERIFIED/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /externalSubrequestsPerInvocation/);
@@ -98,6 +143,8 @@ test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
     d1: D1_FREE_TIER_LIMITS,
     kv: KV_FREE_TIER_LIMITS,
     r2: R2_FREE_TIER_LIMITS,
+    queueFree: QUEUE_FREE_TIER_LIMITS,
+    queuePlatform: QUEUE_PLATFORM_LIMITS,
   };
   assert.equal(assertOfficialResourceReporterLimits(reporters), true);
   assert.throws(() => assertOfficialResourceReporterLimits({
@@ -109,6 +156,12 @@ test("D1, KV and R2 reporter limits match independent Cloudflare pins", () => {
   assert.throws(() => assertOfficialResourceReporterLimits({
     ...reporters, r2: { ...reporters.r2, classAOperationsPerMonth: 2 },
   }), /R2 reporter limit drift: classAOperationsPerMonth/);
+  assert.throws(() => assertOfficialResourceReporterLimits({
+    ...reporters, queueFree: { ...reporters.queueFree, freeRetentionHours: 48 },
+  }), /Queue Free reporter limit drift: freeRetentionHours/);
+  assert.throws(() => assertOfficialResourceReporterLimits({
+    ...reporters, queuePlatform: { ...reporters.queuePlatform, consumerCpuDefaultMs: 10 },
+  }), /Queue platform reporter limit drift: consumerCpuDefaultMs/);
   assert.match(CHECK_FREE_TIER_BUDGET_SOURCE, /assertOfficialResourceReporterLimits\(/);
 });
 

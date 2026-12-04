@@ -13,6 +13,8 @@ export const OFFICIAL_QUEUE_OPERATIONS_PER_DAY = 10_000;
 // https://developers.cloudflare.com/kv/platform/limits/
 // https://developers.cloudflare.com/kv/api/write-key-value-pairs/
 // https://developers.cloudflare.com/r2/pricing/
+// https://developers.cloudflare.com/queues/platform/pricing/
+// https://developers.cloudflare.com/queues/platform/limits/
 export const OFFICIAL_D1_FREE_LIMITS = Object.freeze({
   rowsReadPerDay: 5_000_000,
   rowsWrittenPerDay: 100_000,
@@ -45,7 +47,8 @@ export const OFFICIAL_KV_FREE_LIMITS = Object.freeze({
 // https://developers.cloudflare.com/workers/platform/limits/
 export const OFFICIAL_WORKERS_FREE_LIMITS = Object.freeze({
   requestsPerDay: 100_000,
-  cpuMsPerInvocation: 10,
+  cpuMsPerHttpRequest: 10,
+  cpuMsPerCronTrigger: 10,
   externalSubrequestsPerInvocation: 50,
   internalServiceSubrequestsPerInvocation: 1_000,
   simultaneousOutgoingConnectionsPerRequest: 6,
@@ -59,6 +62,48 @@ export const OFFICIAL_WORKERS_FREE_LIMITS = Object.freeze({
   staticAssetFilesPerVersion: 20_000,
   staticAssetFileBytes: 25 * 1024 * 1024,
   versionRetentionDays: 30,
+});
+
+export const OFFICIAL_WORKERS_PLATFORM_LIMITS = Object.freeze({
+  versionsAlwaysKept: 100,
+  versionsAvailableToDeployOrRollback: 100,
+  routesPerZone: 1_000,
+  routesPerZoneRemoteDev: 50,
+  customDomainsPerZone: 100,
+  routedZonesPerWorker: 1_000,
+  cacheApiMaxObjectBytes: 512 * 1024 * 1024,
+  cacheApiCallsPerRequest: 50,
+  logBytesPerRequest: 256 * 1024,
+});
+
+export const OFFICIAL_ZONE_FREE_LIMITS = Object.freeze({
+  maxHttpRequestBodyBytes: 100 * 1024 * 1024,
+  cdnCacheMaxObjectBytes: 512 * 1024 * 1024,
+});
+
+export const OFFICIAL_QUEUE_FREE_LIMITS = Object.freeze({
+  operationsPerDay: 10_000,
+  queuesPerAccount: 10_000,
+  operationChunkBytes: 64_000,
+  maxMessageSizeBytes: 128_000,
+  freeRetentionHours: 24,
+});
+
+export const OFFICIAL_QUEUE_PLATFORM_LIMITS = Object.freeze({
+  messageRetries: 100,
+  maxConsumerBatchSize: 100,
+  maxMessagesPerSendBatch: 100,
+  maxSendBatchBytes: 256_000,
+  maxBatchWaitSeconds: 60,
+  messagesPerSecondPerQueue: 5_000,
+  maxMessageRetentionDays: 14,
+  backlogBytesPerQueue: 25_000_000_000,
+  pushConsumerConcurrency: 250,
+  consumerWallTimeSeconds: 900,
+  consumerCpuDefaultMs: 30_000,
+  consumerCpuMaxMs: 300_000,
+  visibilityTimeoutSeconds: 43_200,
+  delaySeconds: 86_400,
 });
 
 export const OFFICIAL_R2_FREE_LIMITS = Object.freeze({
@@ -82,10 +127,12 @@ function assertPinnedFields(actual, expected, service) {
   }
 }
 
-export function assertOfficialResourceReporterLimits({ d1, kv, r2 } = {}) {
+export function assertOfficialResourceReporterLimits({ d1, kv, r2, queueFree, queuePlatform } = {}) {
   assertPinnedFields(d1, OFFICIAL_D1_FREE_LIMITS, "D1");
   assertPinnedFields(kv, OFFICIAL_KV_FREE_LIMITS, "KV");
   assertPinnedFields(r2, OFFICIAL_R2_FREE_LIMITS, "R2");
+  assertPinnedFields(queueFree, OFFICIAL_QUEUE_FREE_LIMITS, "Queue Free");
+  assertPinnedFields(queuePlatform, OFFICIAL_QUEUE_PLATFORM_LIMITS, "Queue platform");
   return true;
 }
 

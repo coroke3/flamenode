@@ -10,8 +10,20 @@ export const QUEUE_FREE_TIER_LIMITS = Object.freeze({
   freeRetentionHours: 24,
 });
 export const QUEUE_PLATFORM_LIMITS = Object.freeze({
+  messageRetries: 100,
+  maxConsumerBatchSize: 100,
+  maxMessagesPerSendBatch: 100,
+  maxSendBatchBytes: 256_000,
+  maxBatchWaitSeconds: 60,
+  messagesPerSecondPerQueue: 5_000,
+  maxMessageRetentionDays: 14,
   backlogBytesPerQueue: 25_000_000_000,
   pushConsumerConcurrency: 250,
+  consumerWallTimeSeconds: 900,
+  consumerCpuDefaultMs: 30_000,
+  consumerCpuMaxMs: 300_000,
+  visibilityTimeoutSeconds: 43_200,
+  delaySeconds: 86_400,
 });
 export const MAX_QUEUE_ANALYTICS_ROWS = 10_000;
 export const QUEUE_ANALYTICS_TIMEOUT_MS = 15_000;
