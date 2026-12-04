@@ -385,7 +385,9 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
       },
     },
     publicCacheKeys: {
-      staticObjectKeys: STATIC_CACHE_KEYS,
+      // Give each provisional host its own array. A caller retaining or
+      // modifying its key receipt must not affect later restores.
+      staticObjectKeys: [...STATIC_CACHE_KEYS],
       userMaxPages: USER_MAX_PAGES,
       eventObjectKeys: (eventId) => [
         eventComposedObjectKey(eventId),

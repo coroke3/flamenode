@@ -1470,3 +1470,67 @@ test("U01 CAS raw reads use native byte slots, not prototype or own length recei
     }
   }
 });
+
+test("MIG-0662 U01: retained cache key receipts cannot alter another restore host", () => {
+  const expected = [
+    RANDOM_VIDEO_POOL_OBJECT_KEY,
+    YOUTUBE_RELATED_BLOCKLIST_OBJECT_KEY,
+    "top/sections/recommended.v1.json",
+    "top/sections/latest.v1.json",
+    "top/sections/nostalgic.v1.json",
+    "top/sections/stats.v1.json",
+  ];
+  for (const modify of [
+    keys => keys.splice(0, keys.length),
+    keys => keys.reverse(),
+    keys => { keys[0] = "unexpected"; },
+    keys => keys.push("unexpected"),
+    keys => keys.sort(),
+  ]) {
+    const first = host().publicCacheKeys;
+    const alreadyCreated = host().publicCacheKeys;
+    const saved = [...first.staticObjectKeys];
+    try {
+      modify(first.staticObjectKeys);
+      const next = host().publicCacheKeys;
+      assert.deepEqual(alreadyCreated.staticObjectKeys, expected);
+      assert.deepEqual(next.staticObjectKeys, expected);
+      assert.notStrictEqual(first.staticObjectKeys, alreadyCreated.staticObjectKeys);
+      assert.notStrictEqual(first.staticObjectKeys, next.staticObjectKeys);
+      assert.equal(next.userMaxPages, 5);
+    } finally {
+      // Restore the historical shared array even when running the regression
+      // against an unfixed predecessor; do not poison subsequent tests.
+      first.staticObjectKeys.splice(0, first.staticObjectKeys.length, ...saved);
+    }
+  }
+});
+
+test("MIG-0662 U01: event export cache keys preserve Unicode and continue after each delete failure", async () => {
+  const prior = globalThis.caches;
+  const previousWarn = console.warn;
+  try {
+    console.warn = () => {};
+    for (const eventId of ["sample", "a/b", "a:b", "日本語😀", "a%2Fb", "e\u0301", "é", " a "]) {
+      const expected = ["v5", "legacy"].flatMap(format =>
+        [15, 60, 360, 1440].map(minutes =>
+          "https://flamenode.internal/public-json/" + encodeURIComponent(
+            "public-event-export:9:" + encodeURIComponent(eventId) + ":" + format + ":" + minutes)));
+      for (const failAt of [-1, 0, 1, 2, 3, 4, 5, 6, 7]) {
+        const deleted = [];
+        globalThis.caches = { default: { delete: async url => {
+          deleted.push(url);
+          if (deleted.length - 1 === failAt) throw new Error("synthetic delete failure");
+          return true;
+        } } };
+        await host().invalidateEventExportCache(eventId);
+        assert.deepEqual(deleted, expected);
+        assert.equal(new Set(deleted).size, 8);
+      }
+    }
+  } finally {
+    console.warn = previousWarn;
+    if (prior === undefined) delete globalThis.caches;
+    else globalThis.caches = prior;
+  }
+});
