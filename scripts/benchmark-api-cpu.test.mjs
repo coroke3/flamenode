@@ -7485,7 +7485,17 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     () => ({ status: 0, signal: null, stdout: "4.118.0" }), true);
   const host = enforceCpuCampaignHostContract(results, env, { arch: "x64", nodeVersion: "v22.23.5",
     wranglerVersion: provenance.wrangler, samplingUs: 100 });
-  const meta = { ...evidence, ...provenance, label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",
+  // Synthetic calibration only: mirrors the actual acquisition receipt schema.
+  const clockCalibration = [
+    { route: "burn", iters: 0, clientWallMs: 1, profilerBusyMs: 0.001 },
+    { route: "burn", iters: 2_000_000, clientWallMs: 2, profilerBusyMs: 1 },
+    { route: "burn", iters: 20_000_000, clientWallMs: 12, profilerBusyMs: 10.002 },
+    { route: "cache-api-deletes", n: 1, profilerBusyMsMin: 0, profilerBusyMsMax: 0.01 },
+    { route: "cache-api-deletes", n: 8, profilerBusyMsMin: 0.01, profilerBusyMsMax: 0.12 },
+    { route: "d1-trivial-reads", n: 1, profilerBusyMsMin: 0.01, profilerBusyMsMax: 0.02 },
+    { route: "d1-trivial-reads", n: 17, profilerBusyMsMin: 0.02, profilerBusyMsMax: 0.5 },
+  ];
+  const meta = { ...evidence, ...provenance, clockCalibration, label: "LOCAL MEASUREMENT - NOT A PRODUCTION VALUE",
     scenarioExecutionOrder: baselineFirstExecutionOrder(plan).map(s => s.id),
     samplesPerKind: MIN_SAMPLES, warmupDiscarded: 10, resolutionMs: 0.1, baselineGateStopReason: null,
     baselineGateStoppedEarly: false, mode: "wrangler (--d1 replay)", node: "v22.23.5", platform: "linux/x64",
@@ -7497,6 +7507,29 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
     { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+  // Missing or malformed acquisition evidence must not be reconstructed
+  // into acceptance just because the route observations still agree.
+  const calibrationFaults = [
+    undefined, null, [], {}, clockCalibration.slice(0, 3),
+    [...clockCalibration, clockCalibration[0]],
+    [clockCalibration[1], clockCalibration[0], ...clockCalibration.slice(2)],
+    ...[
+      [0, { iters: 1 }], [0, { clientWallMs: -1 }], [0, { clientWallMs: 0.5 }],
+      [0, { profilerBusyMs: 0.0001 }], [1, { profilerBusyMs: 0.999 }],
+      [1, { profilerBusyMs: 0.9999 }], [1, { profilerBusyMs: "1" }],
+      [2, { profilerBusyMs: 10 }], [2, { profilerBusyMs: 0 }],
+      [2, { profilerBusyMs: 10.001 }],
+      [3, { route: "d1-trivial-reads" }], [4, { n: 1 }],
+      [4, { profilerBusyMsMin: 0.13 }], [4, { profilerBusyMsMax: 0.121 }],
+      [5, { profilerBusyMsMin: -1 }], [5, { profilerBusyMsMax: null }],
+      [6, { n: 8 }], [6, { profilerBusyMsMax: 1e100 }],
+    ].map(([index, patch]) => clockCalibration.map((row, i) => i === index ? { ...row, ...patch } : row)),
+  ];
+  for (const bad of calibrationFaults) {
+    assert.throws(() => verifyBenchmarkAcceptanceReport({
+      ...report, meta: { ...report.meta, clockCalibration: bad },
+    }, approved), /benchmark acceptance receipt: invalid profiler calibration/);
+  }
   // Rebuild the entire consistent report after changing a BASELINE observation:
   // these faults must fail the source contract, not just stale aggregate checks.
   const baseline = results.find(row => row.id === "BASELINE");

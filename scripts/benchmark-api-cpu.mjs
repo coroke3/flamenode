@@ -933,6 +933,32 @@ export function benchmarkScenarioHttpStatuses(scenario, kind, index, runTag) {
   }
 }
 
+// A full offline receipt must retain the same calibration that guarded
+// target acquisition. These observations do not attest that a Worker ran.
+function verifyBenchmarkCalibrationReceipt(rows) {
+  const invalid = () => { throw new Error("benchmark acceptance receipt: invalid profiler calibration"); };
+  if (!Array.isArray(rows) || rows.length !== 7) invalid();
+  const burnIters = [0, 2_000_000, 20_000_000];
+  for (let i = 0; i < burnIters.length; i++) {
+    const row = rows[i];
+    if (row?.route !== "burn" || row.iters !== burnIters[i]
+      || !Number.isSafeInteger(row.clientWallMs) || row.clientWallMs < 0
+      || calibrationMicroseconds(row.profilerBusyMs) === null
+      || calibrationMicroseconds(row.profilerBusyMs) / 1000 !== row.profilerBusyMs) invalid();
+  }
+  const diagnostics = [["cache-api-deletes", 1], ["cache-api-deletes", 8],
+    ["d1-trivial-reads", 1], ["d1-trivial-reads", 17]];
+  for (let i = 0; i < diagnostics.length; i++) {
+    const row = rows[i + burnIters.length];
+    const [route, n] = diagnostics[i];
+    if (row?.route !== route || row.n !== n
+      || ![row.profilerBusyMsMin, row.profilerBusyMsMax].every(ms =>
+        calibrationMicroseconds(ms) !== null && Number(ms.toFixed(2)) === ms)
+      || row.profilerBusyMsMin > row.profilerBusyMsMax) invalid();
+  }
+  try { validateCpuProfilerCalibration(rows); } catch { invalid(); }
+}
+
 /**
  * Offline consistency checker for an externally approved full default campaign.
  * It accepts parsed v1 JSON, not live sample objects. This is NOT attestation:
@@ -980,6 +1006,7 @@ export function verifyBenchmarkAcceptanceReport(report, { expectedCommit, expect
     || !Number.isFinite(meta.resolutionMs) || meta.resolutionMs < meta.samplingUs / 1000) {
     fail("missing or ineligible full-campaign metadata");
   }
+  verifyBenchmarkCalibrationReceipt(meta.clockCalibration);
   const plan = buildBenchmarkCampaignScenarios({ adminToken: "report-verification-only" }, inputs);
   if (!same(expectedScenarioIds, plan.map(row => row.id))
     || exported.length !== plan.length) fail("external approved plan differs from source inventory");
