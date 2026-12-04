@@ -853,6 +853,8 @@ test("KV incomplete report retains only independently valid positive warnings", 
   const badStorage=[
     [undefined,"missing_storage_dataset"],[[],"missing_storage_dataset"],
     [storage([{namespaceId:"",byteCount:1,keyCount:0}]),"malformed_namespace_storage_row"],
+    [storage([{namespaceId:" ",byteCount:1,keyCount:0}]),"malformed_namespace_storage_row"],
+    [storage([{namespaceId:" ns-a ",byteCount:1,keyCount:0}]),"malformed_namespace_storage_row"],
     [storage([{namespaceId:"ns-a",byteCount:-1,keyCount:0}]),"malformed_namespace_storage_value"],
     [[...storage(),storage()[0]],"duplicate_namespace_storage_row"],
     [storage([{namespaceId:"ns-a",byteCount:Number.MAX_SAFE_INTEGER,keyCount:0},

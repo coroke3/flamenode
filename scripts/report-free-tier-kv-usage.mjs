@@ -176,7 +176,7 @@ function validateStorage(date, storageRows) {
   for (const row of storageRows) {
     const namespaceId = row?.dimensions?.namespaceId;
     const rowDate = row?.dimensions?.date;
-    if (typeof namespaceId !== "string" || namespaceId.length === 0 || rowDate !== date) {
+    if (typeof namespaceId !== "string" || namespaceId.trim() === "" || namespaceId !== namespaceId.trim() || rowDate !== date) {
       return { error: baseReport(date, "malformed_namespace_storage_row") };
     }
     if (seenNamespaces.has(namespaceId)) {

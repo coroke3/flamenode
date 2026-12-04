@@ -174,6 +174,19 @@ test("storage rejects timestamps outside the exact UTC query window even on an i
   assert.equal(report.reason, "malformed_storage_dimension");
 });
 
+test("storage rejects blank and padded bucket identities", () => {
+  for (const bucketName of ["", " ", "\tbucket-a", "bucket-a "]) {
+    const report = buildR2UsageReport({
+      window,
+      operationsRows: operations(),
+      storageRows: storage([[bucketName, "2026-12-01T00:00:00Z", 1, 0, 1, 0]]),
+    });
+    assert.equal(report.status, "NOT_VERIFIED", JSON.stringify(bucketName));
+    assert.equal(report.reason, "malformed_storage_dimension", JSON.stringify(bucketName));
+    assert.equal(report.analytics, null, JSON.stringify(bucketName));
+  }
+});
+
 test("missing datasets never become zero", () => {
   const noOps = buildR2UsageReport({ window, operationsRows: [], storageRows: storage() });
   assert.equal(noOps.status, "NOT_VERIFIED");

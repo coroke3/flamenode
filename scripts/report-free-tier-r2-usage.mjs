@@ -215,7 +215,7 @@ function summarizeStorage(rows, window) {
     const bucket = row?.dimensions?.bucketName;
     const datetime = row?.dimensions?.datetime;
     const instant = parseUtcInstant(datetime);
-    if (typeof bucket !== "string" || bucket.length === 0 || !instant ||
+    if (typeof bucket !== "string" || bucket.trim() === "" || bucket !== bucket.trim() || !instant ||
         instant.timestamp < startMs || instant.timestamp > endMs) {
       return { error: "malformed_storage_dimension" };
     }
