@@ -25,7 +25,9 @@ export function parseSpreadsheetCellInput(
 ): string | null {
   const source = String(raw ?? "");
   const trimmed = source.trim();
-  if (trimmed === "" || trimmed.toUpperCase() === "NULL") return null;
+  // Default Unicode uppercase does not shorten UTF-16 strings. A value
+  // longer than the sentinel cannot match it; avoid uppercasing large cells.
+  if (trimmed === "" || (trimmed.length <= 4 && trimmed.toUpperCase() === "NULL")) return null;
   return opts?.preserveWhitespace ? source : trimmed;
 }
 

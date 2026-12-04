@@ -1049,6 +1049,32 @@ test("U02 paste mapping retains CURRENT first-match and positional semantics", a
   assert.deepEqual(full.rows[499], { id: "499", nullable: null, text: "x" });
 });
 
+
+test("U02 cell NULL recognition preserves CURRENT whitespace and Unicode behavior", async () => {
+  const { parseSpreadsheetCellInput: target } = await import("../src/routes/admin/spreadsheet/cellFormat.ts");
+  const { parseSpreadsheetCellInput: current } = await import("../../../src/lib/admin/spreadsheet/cellFormat.ts");
+  const forms = [undefined, null, "", " ", "\u00a0\ufeff", "ＮＵＬＬ", "NULL\u0000",
+    "nu\u0131l", "NUL\u0301L", "nul", "nulls", "\ud800", "\udfff", "😀",
+    "ﬀ", "ﬃ", "ß", "K", "NuLl😀", "n".repeat(2_000_000), "日😀".repeat(500_000),
+    " ".repeat(100_000) + "NULL" + "\u00a0".repeat(100_000)];
+  for (let mask = 0; mask < 16; mask++) {
+    const literal = [..."null"].map((ch, i) => mask & (1 << i) ? ch.toUpperCase() : ch).join("");
+    forms.push(literal, "\t " + literal + " \r\n", literal + "x", "x" + literal);
+  }
+  for (const ch of ["\u0000", "\u200b", "\u2028", "ß", "ﬃ", "ı", "ſ", "😀", "\ud800"]) {
+    for (let i = 0; i <= 4; i++) forms.push("NULL".slice(0, i) + ch + "NULL".slice(i));
+  }
+  for (const raw of forms) {
+    for (const options of [undefined, {}, { preserveWhitespace: false }, { preserveWhitespace: true }]) {
+      assert.equal(target(raw, options), current(raw, options));
+    }
+  }
+  const raw = "  " + "é日😀".repeat(20000) + "\t";
+  assert.equal(target(raw), raw.trim());
+  assert.equal(target(raw, { preserveWhitespace: true }), raw);
+  assert.equal(target(" \tNuLl\r\n", { preserveWhitespace: true }), null);
+});
+
 test("U02 CURRENT import applies 500-row preview ceiling and 2M-char payload limit", async () => {
   const { prepareSpreadsheetImportRows } = await import("../src/routes/admin/spreadsheet/importPrepCore.ts");
   const base = { columnNames: ["id"], hasHeader: true, delimiter: "csv" };
