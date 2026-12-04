@@ -296,11 +296,22 @@ async function readVerifiedPayload(
   if (blockedKeys.includes(key) || !allowedKeys.includes(key)) {
     return reject(metrics, "NOT_PUBLIC", "Snapshot denied by visibility manifest");
   }
-  if (!bytes) return reject(metrics, "SNAPSHOT_MISSING", "Public snapshot missing");
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength > maxBytes || bytes.byteLength === 0) {
+  // Only the explicit null source sentinel denotes an optional missing object.
+  // Do not turn malformed adapter receipts into a silent sitemap omission.
+  if (bytes === null) return reject(metrics, "SNAPSHOT_MISSING", "Public snapshot missing");
+  const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  const tag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+  const byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+  if (tag.call(bytes) !== "Uint8Array") {
     return reject(metrics, "INVALID_SIZE", "Snapshot exceeds build size limit or is invalid");
   }
-  metrics.bytes += bytes.byteLength;
+  // The decoder consumes the intrinsic byte view, not an instance's
+  // shadowable byteLength. Bind both the cap and metrics to that same view.
+  const size = byteLength.call(bytes) as number;
+  if (size > maxBytes || size === 0) {
+    return reject(metrics, "INVALID_SIZE", "Snapshot exceeds build size limit or is invalid");
+  }
+  metrics.bytes += size;
   const start = performance.now();
   let parsed: unknown;
   try {

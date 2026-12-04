@@ -274,3 +274,50 @@ test("MIG-0627: each snapshot read retains its admitted generation, policy and b
     assert.deepEqual([metrics.reads,metrics.bytes,metrics.accepted,metrics.rejected],[1,0,0,1]);
   }
 });
+
+test("MIG-0627: snapshot source distinguishes missing from invalid and measures intrinsic bytes", async()=>{
+  const k=LIST_FIRST_PAGE_KEY,payload={items:[{label:"日本語😀"}]};
+  const raw=pack(payload,{key:k});
+  const run=async(bytes,cap,code,expectedBytes)=>{
+    const metrics=newSnapshotBuildMetrics();
+    let calls=0;
+    const read=()=>loadListingPayload({read:async(requested)=>{
+      calls++;assert.equal(requested,k);return bytes;
+    }},k,{generation,manifest:manifest({allowedKeys:[k]}),maxBytes:cap,metrics});
+    if(code)await assert.rejects(read,e=>e instanceof SnapshotBuildError&&e.code===code);
+    else assert.deepEqual(await read(),payload);
+    assert.equal(calls,1);
+    assert.deepEqual([metrics.reads,metrics.bytes,metrics.accepted,metrics.rejected],
+      [1,expectedBytes,code?0:1,code?1:0]);
+    if(code==="INVALID_SIZE"||code==="SNAPSHOT_MISSING")assert.equal(metrics.parseMs,0);
+  };
+  await run(null,raw.length,"SNAPSHOT_MISSING",0);
+  for(const invalid of [undefined,false,0,"",NaN,{},[],new Uint16Array(2),
+    new DataView(new ArrayBuffer(2)),Object.create(Uint8Array.prototype),
+    Object.assign(Object.create(null),{[Symbol.toStringTag]:"Uint8Array",byteLength:1}),
+    new Uint8Array(0)]){
+    await run(invalid,raw.length,"INVALID_SIZE",0);
+  }
+  const detached=new Uint8Array(raw);
+  structuredClone(detached.buffer,{transfer:[detached.buffer]});
+  await run(detached,raw.length,"INVALID_SIZE",0);
+  for(const make of [
+    ()=>new Uint8Array(raw),()=>Buffer.from(raw),
+    ()=>new Uint8Array([0,...raw,0]).subarray(1,raw.length+1),
+    ()=>new (class extends Uint8Array {})(raw),
+  ]){
+    for(const shadow of [0,1,raw.length-1,raw.length+1,NaN,-1,"1",Infinity]){
+      const bytes=make();
+      Object.defineProperty(bytes,"byteLength",{value:shadow});
+      await run(bytes,raw.length-1,"INVALID_SIZE",0);
+      await run(bytes,raw.length,null,raw.length);
+    }
+    const bytes=make();
+    Object.defineProperty(bytes,"byteLength",{get(){throw Error("shadow size");}});
+    await run(bytes,raw.length,null,raw.length);
+    const bad=make();
+    bad[0]=0xff;
+    Object.defineProperty(bad,"byteLength",{value:1});
+    await run(bad,raw.length,"INVALID_JSON",raw.length);
+  }
+});
