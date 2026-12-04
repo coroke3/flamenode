@@ -20,15 +20,19 @@ export const QUEUE_ANALYTICS_QUERY = [
   "    accounts(filter: { accountTag: $accountTag }) {",
   "      queueMessageOperationsAdaptiveGroups(filter: { date_geq: $startDate, date_leq: $endDate }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
   "        sum { billableOperations bytes }",
-  "        dimensions { queueID actionType }",
+  "        dimensions { queueId actionType }",
   "      }",
-  "      queuesBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
-  "        avg { messages bytes }",
-  "        dimensions { queueID datetime }",
+  "      queueBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
+  "        avg { messages bytes sampleInterval }",
+  "        dimensions { queueId datetime }",
+  "      }",
+  "      queueDelayedBacklogAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
+  "        avg { messages sampleInterval }",
+  "        dimensions { queueId datetime }",
   "      }",
   "      queueConsumerMetricsAdaptiveGroups(filter: { datetime_geq: $startTime, datetime_leq: $endTime }, limit: " + MAX_QUEUE_ANALYTICS_ROWS + ") {",
-  "        avg { concurrency }",
-  "        dimensions { queueID datetime }",
+  "        avg { concurrency sampleInterval }",
+  "        dimensions { queueId datetime }",
   "      }",
   "    }",
   "  }",
@@ -115,17 +119,18 @@ function metricDatasetFailure(rows, source) {
 }
 
 function summarizeBacklogDataset(rows, date) {
-  const source = "queuesBacklogAdaptiveGroups";
+  const source = "queueBacklogAdaptiveGroups";
   const failure = metricDatasetFailure(rows, source);
   if (failure) return failure;
 
   const byQueue = new Map();
   const seen = new Set();
   for (const row of rows) {
-    const queueID = row?.dimensions?.queueID;
+    const queueID = row?.dimensions?.queueId;
     const datetime = row?.dimensions?.datetime;
     const messages = finiteNonNegativeMetric(row?.avg?.messages);
     const bytes = finiteNonNegativeMetric(row?.avg?.bytes);
+    const sampleInterval = finiteNonNegativeMetric(row?.avg?.sampleInterval);
     if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_backlog_queue_dimension");
     }
@@ -138,6 +143,9 @@ function summarizeBacklogDataset(rows, date) {
     if (bytes === null) {
       return unavailableMetricDataset(source, "malformed_backlog_bytes", { queueID });
     }
+    if (sampleInterval === null || sampleInterval <= 0) {
+      return unavailableMetricDataset(source, "malformed_backlog_sample_interval", { queueID });
+    }
     const key = queueID + "\u0000" + datetime;
     if (seen.has(key)) return unavailableMetricDataset(source, "duplicate_backlog_group", { queueID, datetime });
     seen.add(key);
@@ -147,10 +155,16 @@ function summarizeBacklogDataset(rows, date) {
       sampleCount: 0,
       maxObservedSampleAverageMessages: 0,
       maxObservedSampleAverageBytes: 0,
+      minObservedSampleInterval: null,
+      maxObservedSampleInterval: 0,
     };
     current.sampleCount += 1;
     current.maxObservedSampleAverageMessages = Math.max(current.maxObservedSampleAverageMessages, messages);
     current.maxObservedSampleAverageBytes = Math.max(current.maxObservedSampleAverageBytes, bytes);
+    current.minObservedSampleInterval = current.minObservedSampleInterval === null
+      ? sampleInterval
+      : Math.min(current.minObservedSampleInterval, sampleInterval);
+    current.maxObservedSampleInterval = Math.max(current.maxObservedSampleInterval, sampleInterval);
     byQueue.set(queueID, current);
   }
 
@@ -180,9 +194,10 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
   const byQueue = new Map();
   const seen = new Set();
   for (const row of rows) {
-    const queueID = row?.dimensions?.queueID;
+    const queueID = row?.dimensions?.queueId;
     const datetime = row?.dimensions?.datetime;
     const concurrency = finiteNonNegativeMetric(row?.avg?.concurrency);
+    const sampleInterval = finiteNonNegativeMetric(row?.avg?.sampleInterval);
     if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
       return unavailableMetricDataset(source, "malformed_consumer_queue_dimension");
     }
@@ -192,6 +207,9 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
     if (concurrency === null) {
       return unavailableMetricDataset(source, "malformed_consumer_concurrency", { queueID });
     }
+    if (sampleInterval === null || sampleInterval <= 0) {
+      return unavailableMetricDataset(source, "malformed_consumer_sample_interval", { queueID });
+    }
     const key = queueID + "\u0000" + datetime;
     if (seen.has(key)) return unavailableMetricDataset(source, "duplicate_consumer_concurrency_group", { queueID, datetime });
     seen.add(key);
@@ -200,12 +218,81 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
       queueID,
       sampleCount: 0,
       maxObservedSampleAverageConcurrency: 0,
+      minObservedSampleInterval: null,
+      maxObservedSampleInterval: 0,
     };
     current.sampleCount += 1;
     current.maxObservedSampleAverageConcurrency = Math.max(
       current.maxObservedSampleAverageConcurrency,
       concurrency,
     );
+    current.minObservedSampleInterval = current.minObservedSampleInterval === null
+      ? sampleInterval
+      : Math.min(current.minObservedSampleInterval, sampleInterval);
+    current.maxObservedSampleInterval = Math.max(current.maxObservedSampleInterval, sampleInterval);
+    byQueue.set(queueID, current);
+  }
+
+  const queueRows = [...byQueue.values()].sort((a, b) => a.queueID.localeCompare(b.queueID));
+  const maxObservedSampleAverageConcurrency = Math.max(
+    ...queueRows.map(item => item.maxObservedSampleAverageConcurrency),
+  );
+  return {
+    status: "NOT_VERIFIED",
+    source,
+    reason: "adaptive_average_is_not_peak_evidence_and_consumer_type_is_not_attributed",
+    observedLowerBound: queueRows.length,
+    maxObservedSampleAverageConcurrency,
+    pushConsumerConcurrencyLimit: QUEUE_PLATFORM_LIMITS.pushConsumerConcurrency,
+    observedStatus: maxObservedSampleAverageConcurrency > QUEUE_PLATFORM_LIMITS.pushConsumerConcurrency
+      ? "POTENTIAL_OVER_LIMIT"
+      : "NOT_VERIFIED",
+    warningBasis: "The 250 invocation limit is push-based only; this dataset has no consumer-type dimension.",
+    byQueue: queueRows,
+  };
+}
+
+function summarizeDelayedBacklogDataset(rows, date) {
+  const source = "queueDelayedBacklogAdaptiveGroups";
+  const failure = metricDatasetFailure(rows, source);
+  if (failure) return failure;
+
+  const byQueue = new Map();
+  const seen = new Set();
+  for (const row of rows) {
+    const queueID = row?.dimensions?.queueId;
+    const datetime = row?.dimensions?.datetime;
+    const messages = finiteNonNegativeMetric(row?.avg?.messages);
+    const sampleInterval = finiteNonNegativeMetric(row?.avg?.sampleInterval);
+    if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
+      return unavailableMetricDataset(source, "malformed_delayed_backlog_queue_dimension");
+    }
+    if (!isUtcTimestampWithinDate(datetime, date)) {
+      return unavailableMetricDataset(source, "malformed_delayed_backlog_timestamp", { queueID });
+    }
+    if (messages === null) {
+      return unavailableMetricDataset(source, "malformed_delayed_backlog_messages", { queueID });
+    }
+    if (sampleInterval === null || sampleInterval <= 0) {
+      return unavailableMetricDataset(source, "malformed_delayed_backlog_sample_interval", { queueID });
+    }
+    const key = queueID + "\u0000" + datetime;
+    if (seen.has(key)) return unavailableMetricDataset(source, "duplicate_delayed_backlog_group", { queueID, datetime });
+    seen.add(key);
+
+    const current = byQueue.get(queueID) ?? {
+      queueID,
+      sampleCount: 0,
+      maxObservedSampleAverageMessages: 0,
+      minObservedSampleInterval: null,
+      maxObservedSampleInterval: 0,
+    };
+    current.sampleCount += 1;
+    current.maxObservedSampleAverageMessages = Math.max(current.maxObservedSampleAverageMessages, messages);
+    current.minObservedSampleInterval = current.minObservedSampleInterval === null
+      ? sampleInterval
+      : Math.min(current.minObservedSampleInterval, sampleInterval);
+    current.maxObservedSampleInterval = Math.max(current.maxObservedSampleInterval, sampleInterval);
     byQueue.set(queueID, current);
   }
 
@@ -213,17 +300,17 @@ function summarizeConsumerConcurrencyDataset(rows, date) {
   return {
     status: "NOT_VERIFIED",
     source,
-    reason: "adaptive_average_is_not_peak_evidence_and_push_pull_mode_is_not_attributed",
+    reason: "adaptive_average_is_not_realtime_or_peak_evidence",
     observedLowerBound: queueRows.length,
-    maxObservedSampleAverageConcurrency: Math.max(
-      ...queueRows.map(item => item.maxObservedSampleAverageConcurrency),
+    maxObservedSampleAverageMessages: Math.max(
+      ...queueRows.map(item => item.maxObservedSampleAverageMessages),
     ),
-    pushConsumerConcurrencyLimit: QUEUE_PLATFORM_LIMITS.pushConsumerConcurrency,
+    byteLimitAssessment: "NOT_AVAILABLE_DATASET_EXPOSES_MESSAGES_ONLY",
     byQueue: queueRows,
   };
 }
 
-export function buildQueueUsageReport({ date, rows, backlogRows, consumerConcurrencyRows }) {
+export function buildQueueUsageReport({ date, rows, backlogRows, delayedBacklogRows, consumerConcurrencyRows }) {
   if (!isCanonicalUtcDate(date)) return baseReport(date, "invalid_utc_date");
   if (!Array.isArray(rows) || rows.length === 0) return baseReport(date, "missing_operations_dataset");
   if (rows.length >= MAX_QUEUE_ANALYTICS_ROWS) {
@@ -241,7 +328,7 @@ export function buildQueueUsageReport({ date, rows, backlogRows, consumerConcurr
   const seen = new Set();
 
   for (const row of rows) {
-    const queueID = row?.dimensions?.queueID;
+    const queueID = row?.dimensions?.queueId;
     const actionType = row?.dimensions?.actionType;
     const action = ACTION_TYPES[actionType];
     if (typeof queueID !== "string" || queueID.trim() === "" || queueID !== queueID.trim()) {
@@ -279,9 +366,11 @@ export function buildQueueUsageReport({ date, rows, backlogRows, consumerConcurr
   }
 
   const backlog = summarizeBacklogDataset(backlogRows, date);
+  const delayedBacklog = summarizeDelayedBacklogDataset(delayedBacklogRows, date);
   const consumerConcurrency = summarizeConsumerConcurrencyDataset(consumerConcurrencyRows, date);
   const observedQueueIds = new Set(byQueue.keys());
   for (const item of backlog.byQueue ?? []) observedQueueIds.add(item.queueID);
+  for (const item of delayedBacklog.byQueue ?? []) observedQueueIds.add(item.queueID);
   for (const item of consumerConcurrency.byQueue ?? []) observedQueueIds.add(item.queueID);
 
   const operationsStatus = totals.total > QUEUE_FREE_TIER_LIMITS.operationsPerDay
@@ -292,9 +381,10 @@ export function buildQueueUsageReport({ date, rows, backlogRows, consumerConcurr
     : "NOT_VERIFIED";
   const observedStatus = operationsStatus === "POTENTIAL_OVER_LIMIT" ||
     queueCountStatus === "POTENTIAL_OVER_LIMIT" ||
-    backlog.observedStatus === "POTENTIAL_OVER_LIMIT"
+    backlog.observedStatus === "POTENTIAL_OVER_LIMIT" ||
+    consumerConcurrency.observedStatus === "POTENTIAL_OVER_LIMIT"
     ? "POTENTIAL_OVER_LIMIT"
-    : "OBSERVED_AT_OR_BELOW_DOCUMENTED_LIMITS";
+    : "NOT_VERIFIED";
 
   return {
     status: "NOT_VERIFIED",
@@ -322,10 +412,12 @@ export function buildQueueUsageReport({ date, rows, backlogRows, consumerConcurr
         note: "Observed Queue IDs are a lower bound; inactive or unobserved queues may be omitted from all analytics datasets.",
       },
       backlog,
+      delayedBacklog,
       consumerConcurrency,
       unverified: {
         realtimeBacklog: "NOT_QUERIED",
         peakBacklog: "NOT_VERIFIED_ADAPTIVE_AVERAGE_NOT_PEAK",
+        delayedBacklogBytes: "NOT_AVAILABLE",
         peakConsumerConcurrency: "NOT_VERIFIED_ADAPTIVE_AVERAGE_NOT_PEAK",
         pushVsPullConsumerAttribution: "NOT_VERIFIED",
         billingAuthoritativeUsage: "NOT_VERIFIED",
@@ -394,7 +486,8 @@ export async function fetchQueueAnalytics({
     return buildQueueUsageReport({
       date,
       rows: account?.queueMessageOperationsAdaptiveGroups,
-      backlogRows: account?.queuesBacklogAdaptiveGroups,
+      backlogRows: account?.queueBacklogAdaptiveGroups,
+      delayedBacklogRows: account?.queueDelayedBacklogAdaptiveGroups,
       consumerConcurrencyRows: account?.queueConsumerMetricsAdaptiveGroups,
     });
   } catch {

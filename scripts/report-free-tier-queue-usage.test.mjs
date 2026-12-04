@@ -22,7 +22,7 @@ const rows = (items = [
   ["queue-b", "ReadMessage", 2, 128_000],
   ["queue-b", "DeleteMessage", 2, 128_000],
 ]) => items.map(([queueID, actionType, billableOperations, bytes]) => ({
-  dimensions: { queueID, actionType },
+  dimensions: { queueId: queueID, actionType },
   sum: { billableOperations, bytes },
 }));
 
@@ -30,29 +30,41 @@ const backlogRows = (items = [
   ["queue-a", DATE + "T00:00:00.000Z", 4.5, 640_000],
   ["queue-a", DATE + "T01:00:00.000Z", 6, 512_000],
   ["queue-b", DATE + "T00:00:00.000Z", 0, 0],
-]) => items.map(([queueID, datetime, messages, bytes]) => ({
-  dimensions: { queueID, datetime },
-  avg: { messages, bytes },
+]) => items.map(([queueID, datetime, messages, bytes, sampleInterval = 60]) => ({
+  dimensions: { queueId: queueID, datetime },
+  avg: { messages, bytes, sampleInterval },
 }));
 
 const concurrencyRows = (items = [
   ["queue-a", DATE + "T00:00:00.000Z", 1.5],
   ["queue-a", DATE + "T01:00:00.000Z", 2.5],
   ["queue-b", DATE + "T00:00:00.000Z", 0],
-]) => items.map(([queueID, datetime, concurrency]) => ({
-  dimensions: { queueID, datetime },
-  avg: { concurrency },
+]) => items.map(([queueID, datetime, concurrency, sampleInterval = 60]) => ({
+  dimensions: { queueId: queueID, datetime },
+  avg: { concurrency, sampleInterval },
+}));
+
+const delayedBacklogRows = (items = [
+  ["queue-a", DATE + "T00:00:00.000Z", 3],
+  ["queue-b", DATE + "T00:00:00.000Z", 0],
+]) => items.map(([queueID, datetime, messages, sampleInterval = 60]) => ({
+  dimensions: { queueId: queueID, datetime },
+  avg: { messages, sampleInterval },
 }));
 
 test("query uses account-wide Queue operations, backlog and concurrency with bounded row counts", () => {
   assert.match(QUEUE_ANALYTICS_QUERY, /\$accountTag: string!, \$startDate: Date!, \$endDate: Date!, \$startTime: Time!, \$endTime: Time!/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueMessageOperationsAdaptiveGroups/);
-  assert.match(QUEUE_ANALYTICS_QUERY, /queuesBacklogAdaptiveGroups/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queueBacklogAdaptiveGroups/);
+  assert.doesNotMatch(QUEUE_ANALYTICS_QUERY, /queuesBacklogAdaptiveGroups/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queueDelayedBacklogAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /queueConsumerMetricsAdaptiveGroups/);
   assert.match(QUEUE_ANALYTICS_QUERY, /datetime_geq: \$startTime, datetime_leq: \$endTime/);
   assert.match(QUEUE_ANALYTICS_QUERY, /date_geq: \$startDate, date_leq: \$endDate/);
   assert.match(QUEUE_ANALYTICS_QUERY, /billableOperations/);
-  assert.match(QUEUE_ANALYTICS_QUERY, /queueID actionType/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /queueId actionType/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /dimensions \{ queueId datetime \}/);
+  assert.match(QUEUE_ANALYTICS_QUERY, /sampleInterval/);
   assert.match(QUEUE_ANALYTICS_QUERY, new RegExp("limit: " + MAX_QUEUE_ANALYTICS_ROWS));
   assert.equal(QUEUE_ANALYTICS_TIMEOUT_MS, 15_000);
   assert.equal(QUEUE_FREE_TIER_LIMITS.operationsPerDay, 10_000);
@@ -65,7 +77,13 @@ test("query uses account-wide Queue operations, backlog and concurrency with bou
 });
 
 test("aggregates write/read/delete billable operations and queue lower bounds without PASS", () => {
-  const report = buildQueueUsageReport({ date: DATE, rows: rows(), backlogRows: backlogRows(), consumerConcurrencyRows: concurrencyRows() });
+  const report = buildQueueUsageReport({
+    date: DATE,
+    rows: rows(),
+    backlogRows: backlogRows(),
+    delayedBacklogRows: delayedBacklogRows(),
+    consumerConcurrencyRows: concurrencyRows(),
+  });
   assert.equal(report.status, "NOT_VERIFIED");
   assert.equal(report.reason, "dashboard_billing_reconciliation_required");
   assert.equal(report.analytics.operations.total.observedEstimate, 32);
@@ -81,6 +99,10 @@ test("aggregates write/read/delete billable operations and queue lower bounds wi
   assert.equal(report.analytics.backlog.maxObservedSampleAverageBytes, 640_000);
   assert.equal(report.analytics.consumerConcurrency.status, "NOT_VERIFIED");
   assert.equal(report.analytics.consumerConcurrency.maxObservedSampleAverageConcurrency, 2.5);
+  assert.equal(report.analytics.delayedBacklog.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.delayedBacklog.maxObservedSampleAverageMessages, 3);
+  assert.equal(report.analytics.delayedBacklog.byteLimitAssessment, "NOT_AVAILABLE_DATASET_EXPOSES_MESSAGES_ONLY");
+  assert.equal(report.observedStatus, "NOT_VERIFIED");
 });
 
 test("operation observations above the Free daily allowance are warnings, never PASS", () => {
@@ -159,7 +181,7 @@ test("malformed queue dimensions, operation counts and byte totals fail closed",
 
 test("analytics row-cap saturation is discarded instead of treated as complete", () => {
   const saturated = Array.from({ length: MAX_QUEUE_ANALYTICS_ROWS }, (_, index) => ({
-    dimensions: { queueID: "queue-" + index, actionType: "WriteMessage" },
+    dimensions: { queueId: "queue-" + index, actionType: "WriteMessage" },
     sum: { billableOperations: 1, bytes: 64_000 },
   }));
   const report = buildQueueUsageReport({ date: DATE, rows: saturated });
@@ -177,6 +199,8 @@ test("missing or inactive backlog and concurrency datasets remain NOT_VERIFIED, 
   assert.equal(report.analytics.consumerConcurrency.status, "NOT_VERIFIED");
   assert.equal(report.analytics.consumerConcurrency.reason, "missing_dataset");
   assert.equal(report.analytics.consumerConcurrency.maxObservedSampleAverageConcurrency, undefined);
+  assert.equal(report.analytics.delayedBacklog.status, "NOT_VERIFIED");
+  assert.equal(report.analytics.delayedBacklog.reason, "missing_dataset");
 });
 
 test("null, boolean and object metric values fail closed instead of coercing to zero or one", () => {
@@ -259,17 +283,60 @@ test("backlog and concurrency malformed or duplicate observations fail closed", 
 
 test("backlog and concurrency row-cap saturation are NOT_VERIFIED", () => {
   const backlogCap = Array.from({ length: MAX_QUEUE_ANALYTICS_ROWS }, (_, index) => ({
-    dimensions: { queueID: "queue-" + index, datetime: DATE + "T00:00:00.000Z" },
+    dimensions: { queueId: "queue-" + index, datetime: DATE + "T00:00:00.000Z" },
     avg: { messages: 1, bytes: 64_000 },
   }));
   const concurrencyCap = Array.from({ length: MAX_QUEUE_ANALYTICS_ROWS }, (_, index) => ({
-    dimensions: { queueID: "queue-" + index, datetime: DATE + "T00:00:00.000Z" },
+    dimensions: { queueId: "queue-" + index, datetime: DATE + "T00:00:00.000Z" },
     avg: { concurrency: 1 },
   }));
   const backlogReport = buildQueueUsageReport({ date: DATE, rows: rows(), backlogRows: backlogCap });
   const concurrencyReport = buildQueueUsageReport({ date: DATE, rows: rows(), consumerConcurrencyRows: concurrencyCap });
   assert.equal(backlogReport.analytics.backlog.reason, "analytics_row_limit_reached");
   assert.equal(concurrencyReport.analytics.consumerConcurrency.reason, "analytics_row_limit_reached");
+});
+
+test("observed average consumer concurrency above 250 is a potential warning, never PASS", () => {
+  const report = buildQueueUsageReport({
+    date: DATE,
+    rows: rows(),
+    backlogRows: backlogRows(),
+    delayedBacklogRows: delayedBacklogRows(),
+    consumerConcurrencyRows: concurrencyRows([
+      ["queue-a", DATE + "T00:00:00.000Z", QUEUE_PLATFORM_LIMITS.pushConsumerConcurrency + 1],
+    ]),
+  });
+  assert.equal(report.status, "NOT_VERIFIED");
+  assert.equal(report.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.equal(report.analytics.consumerConcurrency.maxObservedSampleAverageConcurrency, 251);
+  assert.equal(report.analytics.consumerConcurrency.observedStatus, "POTENTIAL_OVER_LIMIT");
+  assert.match(report.analytics.consumerConcurrency.warningBasis, /push-based only/);
+});
+
+test("delayed backlog malformed, duplicate and capped datasets fail closed", () => {
+  const malformed = buildQueueUsageReport({
+    date: DATE,
+    rows: rows(),
+    delayedBacklogRows: delayedBacklogRows([["queue-a", DATE + "T00:00:00.000Z", "NaN"]]),
+  });
+  assert.equal(malformed.analytics.delayedBacklog.reason, "malformed_delayed_backlog_messages");
+
+  const duplicate = buildQueueUsageReport({
+    date: DATE,
+    rows: rows(),
+    delayedBacklogRows: delayedBacklogRows([
+      ["queue-a", DATE + "T00:00:00.000Z", 1],
+      ["queue-a", DATE + "T00:00:00.000Z", 2],
+    ]),
+  });
+  assert.equal(duplicate.analytics.delayedBacklog.reason, "duplicate_delayed_backlog_group");
+
+  const capped = Array.from({ length: MAX_QUEUE_ANALYTICS_ROWS }, (_, index) => ({
+    dimensions: { queueId: "queue-" + index, datetime: DATE + "T00:00:00.000Z" },
+    avg: { messages: 1, sampleInterval: 60 },
+  }));
+  const cappedReport = buildQueueUsageReport({ date: DATE, rows: rows(), delayedBacklogRows: capped });
+  assert.equal(cappedReport.analytics.delayedBacklog.reason, "analytics_row_limit_reached");
 });
 
 test("observed average backlog above the per-queue platform cap is a warning, never PASS", () => {
@@ -314,7 +381,8 @@ test("GraphQL request is read-only, redirect-safe and does not leak the token", 
         async json() {
           return { data: { viewer: { accounts: [{
             queueMessageOperationsAdaptiveGroups: rows(),
-            queuesBacklogAdaptiveGroups: backlogRows(),
+            queueBacklogAdaptiveGroups: backlogRows(),
+            queueDelayedBacklogAdaptiveGroups: delayedBacklogRows(),
             queueConsumerMetricsAdaptiveGroups: concurrencyRows(),
           }] } }, errors: null };
         },
