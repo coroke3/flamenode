@@ -627,6 +627,10 @@ test("MIG-0406 T02/T03: R2 HTML is served for the same kind/id/key, typed and no
     noMetadata: html({ customMetadata: undefined }),
     untyped: html({ httpMetadata: {} }),
     notHtml: html({ httpMetadata: { contentType: "application/json" } }),
+    encodedGzip: html({ httpMetadata: { contentType: "text/html", contentEncoding: "gzip" } }),
+    encodedEmpty: html({ httpMetadata: { contentType: "text/html", contentEncoding: "" } }),
+    encodedMultiple: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity, gzip" } }),
+    encodedMalformed: html({ httpMetadata: { contentType: "text/html", contentEncoding: 7 } }),
     empty: html({ size: 0 }),
     unknownSize: html({ size: undefined }),
     throws: async () => { throw new Error("r2 down"); },
@@ -635,6 +639,8 @@ test("MIG-0406 T02/T03: R2 HTML is served for the same kind/id/key, typed and no
     assert.equal((await get("/event/spring-fest-2026", createEnv({ r2 }).env)).status, 503, name);
   }
   // An older generation is the same page: served (200), not a 503; generation is diagnostic.
+  const identity = createEnv({ r2: html({ httpMetadata: { contentType: "text/html", contentEncoding: " IDENTITY " } }) });
+  assert.equal((await get("/event/spring-fest-2026", identity.env)).status, 200, "identity encoding is served");
   const old = createEnv({ r2: html({ customMetadata: { ...EVENT_META, generation: "gen-old" } }) });
   assert.equal((await get("/event/spring-fest-2026", old.env)).status, 200, "stale generation is served");
   // The route data says the page is public, so a missing page is a build gap (503), not a 404.
@@ -1066,7 +1072,7 @@ test("MIG-0507: deny:video:<internal id> revokes both the YouTube-id URL and the
   }
 });
 
-test("MIG-0406 regression: corrupt R2 HTML cancels the open body before returning 503", async () => {
+test("MIG-0406 regression: corrupt R2 HTML cancels the open body without waiting before returning 503", { timeout: 10000 }, async () => {
   const decision = {
     action: "serve", kind: "event", id: "spring-fest-2026",
     key: "event/spring-fest-2026", generation: GENERATION,
@@ -1080,9 +1086,15 @@ test("MIG-0406 regression: corrupt R2 HTML cancels the open body before returnin
     ["wrong-MIME", { httpMetadata: { contentType: "application/json" } }],
     ["unknown-size", { size: undefined }],
     ["empty-body", { size: 0 }],
+    ["gzip-encoded", { httpMetadata: { contentType: "text/html", contentEncoding: "gzip" } }],
+    ["empty-encoding", { httpMetadata: { contentType: "text/html", contentEncoding: "" } }],
+    ["multiple-encoding", { httpMetadata: { contentType: "text/html", contentEncoding: "identity, gzip" } }],
+    ["malformed-encoding", { httpMetadata: { contentType: "text/html", contentEncoding: 7 } }],
   ]) {
     let cancels = 0;
-    const body = new ReadableStream({ cancel() { cancels++; } });
+    const body = new ReadableStream({
+      cancel() { cancels++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
     const object = {
       body, size: 18, httpMetadata: { contentType: "text/html" },
       customMetadata: metadata, ...override,
@@ -1094,7 +1106,7 @@ test("MIG-0406 regression: corrupt R2 HTML cancels the open body before returnin
   }
 });
 
-test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD remain unchanged", async () => {
+test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD remain unchanged", { timeout: 10000 }, async () => {
   const decision = {
     action: "serve", kind: "event", id: "spring-fest-2026",
     key: "event/spring-fest-2026", generation: GENERATION,
@@ -1125,7 +1137,9 @@ test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD 
   assert.equal(getCancels, 0, "normal GET body must be consumed, not canceled");
 
   let headCancels = 0;
-  const headBody = new ReadableStream({ cancel() { headCancels++; } });
+  const headBody = new ReadableStream({
+    cancel() { headCancels++; return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
   const head = await loadR2PrebuiltHtml({ get: async () => ({
     body: headBody, size: 18, httpMetadata: { contentType: "text/html" },
     customMetadata: metadata,
