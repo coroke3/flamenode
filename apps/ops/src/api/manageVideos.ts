@@ -56,7 +56,8 @@ function validQueueRows(page: ManageVideosResponse, eventId: string, filter: str
   if (label === undefined || page.filterLabel !== label ||
     page.event.id !== eventId || page.statusFilter !== filter ||
     page.offset !== offset || page.pageSize !== PAGE_SIZE || page.rows.length > limit ||
-    page.pendingCount < 0 || !Number.isSafeInteger(page.pendingCount)) return false;
+    page.pendingCount < 0 || !Number.isSafeInteger(page.pendingCount) ||
+    (page.isAdmin && !page.canApproveVideoStatus)) return false;
   // Match CURRENT/Hono group aliases; the all filter also admits legacy statuses.
   const expectedStatus = filter === "review" ? "pending" : filter === "closed" ? "voided" : filter;
   if (page.isReviewFilter !== (expectedStatus === "pending")) return false;

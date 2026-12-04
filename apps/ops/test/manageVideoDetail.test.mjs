@@ -173,6 +173,37 @@ test("MIG-0724 U03: exact event-scoped detail receipt, count and answer/member c
       { ...answer, answer: "first\nsecond" }] }) }), true],
     [fixture({ video: video({ members: [{ ...member, x_user_id: "member", chapters: "00:10 intro" }] }) }), true],
     [fixture({ video: video({ members: [{ ...member, x_user_id: "", chapters: null }] }) }), true],
+    [fixture({ isAdmin: true, canReview: true }), true],
+    [fixture({ isAdmin: true, canReview: false }), false],
+    [fixture({ video: video({ members: [
+      { ...member, x_user_id: "member", chapters: "00:10 intro" },
+      { ...member, role: "撮影", x_user_id: "member", chapters: "00:10 intro" },
+    ] }) }), true],
+    [fixture({ video: video({ members: [
+      { ...member, x_user_id: "member", chapters: null },
+      { ...member, x_user_id: "member", chapters: null },
+    ] }) }), true],
+    [fixture({ video: video({ members: [
+      { ...member, x_user_id: "Member", chapters: "00:10 intro" },
+      { ...member, x_user_id: "member", chapters: "00:20 outro" },
+      { ...member, x_user_id: " member ", chapters: null },
+    ] }) }), true],
+    [fixture({ video: video({ members: [
+      { ...member, x_user_id: "member", chapters: "00:10 intro" },
+      { ...member, x_user_id: "member", chapters: "00:20 outro" },
+    ] }) }), false],
+    [fixture({ truncated: true, video: video({ members: [
+      { ...member, x_user_id: "member", chapters: null },
+      { ...member, x_user_id: "member", chapters: "00:10 intro" },
+    ] }) }), false],
+    [fixture({ video: video({ members: [
+      { ...member, x_user_id: "__proto__", chapters: null },
+      { ...member, x_user_id: "__proto__", chapters: "00:10 intro" },
+    ] }) }), false],
+    [fixture({ video: video({ members: [
+      { ...member, x_user_id: "constructor", chapters: "00:10 intro" },
+      { ...member, x_user_id: "constructor", chapters: "00:10 intro" },
+    ] }) }), true],
     [fixture({ video: video({ event_ids: [eventId, "other"] }) }), false],
     [fixture({ video: video({ event_ids: ["other", eventId] }) }), false],
     [fixture({ video: video({ event_ids: [eventId, eventId] }) }), false],

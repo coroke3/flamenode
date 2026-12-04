@@ -445,3 +445,39 @@ test("MIG-0724 U02: injected combined queue and real traversal share descending 
     assert.equal(calls,2);
   }
 });
+
+test("MIG-0724 U02: admin and approval capability must agree in every page and combined receipt", async () => {
+  const eventId="event/1";
+  for (const isAdmin of [true,false]) for (const canApproveVideoStatus of [true,false]) {
+    const options={isAdmin,canApproveVideoStatus,pendingCount:1};
+    const data=page(0,[orderedRow(0)],options);
+    const valid=!isAdmin||canApproveVideoStatus;
+    let calls=0;
+    const result=await create(async()=>{calls++;return response(200,data)}).getList(eventId,"review");
+    assert.equal(result.status,valid?"ok":"unavailable");
+    assert.equal(validManageVideosReceipt(data,eventId,"review"),valid);
+    assert.equal(calls,1);
+    const markup=renderToStaticMarkup(h(MemoryRouter,null,h(EventVideosContent,{
+      eventId,statusFilter:"review",result:{status:"ok",data},refresh(){},
+      quickApproveAction:async()=>assert.fail("render must not write"),
+    })));
+    const document=new JSDOM(markup).window.document;
+    assert.equal(Boolean(document.querySelector(".manage-event-page-shell")),valid);
+    if(!valid){
+      assert.equal(document.querySelector("table,form,a"),null);
+      assert.deepEqual([...document.querySelectorAll("button")].map(b=>b.textContent),["再取得"]);
+    }
+  }
+  for(const invalidPage of [0,100]){
+    const first=page(0,Array.from({length:100},(_,i)=>orderedRow(i)),{
+      pendingCount:101,isAdmin:true,canApproveVideoStatus:invalidPage!==0,
+    });
+    const second=page(100,[orderedRow(100)],{
+      pendingCount:101,isAdmin:true,canApproveVideoStatus:invalidPage!==100,
+    });
+    let calls=0;
+    const result=await create(async()=>response(200,calls++===0?first:second)).getList(eventId,"review");
+    assert.deepEqual(result,{status:"unavailable"});
+    assert.equal(calls,invalidPage===0?1:2);
+  }
+});

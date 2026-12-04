@@ -16,6 +16,7 @@ export function validManageVideoDetailReceipt(
       video.event_ids.length !== 1 || video.event_ids[0] !== eventId ||
       !Number.isSafeInteger(video.created_at) ||
       !Number.isSafeInteger(data.pendingCount) || data.pendingCount < 0 ||
+      (data.isAdmin && !data.canReview) ||
       (video.visibility_status === "pending" && data.pendingCount === 0) ||
       video.customAnswers.length > 100 || video.members.length > 100) return false;
   // The producer derives answers with trim() || "（未回答）" and joins
@@ -24,6 +25,17 @@ export function validManageVideoDetailReceipt(
   if (video.customAnswers.some(answer => !answer.answer.trim() ||
       answer.answer !== answer.answer.trim()) ||
       video.members.some(member => !member.x_user_id && member.chapters !== null)) return false;
+  // CURRENT and Hono build one chaptersByXUserId map per video, including
+  // the capped prefix in TARGET. Repeated members with the exact same raw
+  // X ID must receive the same projection. Do not normalize IDs or merge
+  // members: distinct legacy spellings and repeated member roles are valid.
+  const chaptersByXId = new Map<string, string | null>();
+  for (const member of video.members) {
+    const id = member.x_user_id;
+    if (!id) continue;
+    if (chaptersByXId.has(id) && chaptersByXId.get(id) !== member.chapters) return false;
+    chaptersByXId.set(id, member.chapters);
+  }
   return true;
 }
 
