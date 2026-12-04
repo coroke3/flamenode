@@ -4861,6 +4861,18 @@ if (runUnderRootTsx(import.meta.url)) {
       [[[null, null, 0, 1]], true],
       [[row()], true],
       [[row("a", "b", "2"), row("a", "c", "2")], true],
+      // Shared endpoints, colliding display strings, and distinct Unicode
+      // spellings are legitimate; only pair identity must be unique.
+      [[row("a / b", "c", 2), row("a", "b / c", 2)], true],
+      [[row("", "a", 2), row("", "b", 2)], true],
+      [[row("\u00e9", "x", 2), row("e\u0301", "x", 2)], true],
+      [[row("\ue000", "\u{10000}")], true],
+      [[row("a", "a")], false],
+      [[row("", "")], false],
+      [[row("a", "b", 2), row("a", "b", 2)], false],
+      [[row("a", "b", 2), row("b", "a", 2)], false],
+      [[row("a", "b", 120), row("a", "c", 120), row("b", "c", 120),
+        row("a", "d", 120), row("b", "a", 120)], false],
       [Array.from({ length: 5 }, (_, i) => row("a", "b" + i, Number.MAX_SAFE_INTEGER)), true],
       [[row("あ".repeat(1666) + "a", "あ".repeat(1666) + "b")], true],
       [[], false],

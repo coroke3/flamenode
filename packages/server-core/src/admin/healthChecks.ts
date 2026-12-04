@@ -527,6 +527,7 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
   let remainingBytes = SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLE_BYTES;
   const encoder = new TextEncoder();
   const samples: string[] = [];
+  const seenPairs = new Set<string>();
   for (const row of rows) {
     if (diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 2, "total_count")) !== count ||
         diagnosticNonNegativeSafeInteger(readDiagnosticRowField(row, 3, "sample_ok")) !== 1) {
@@ -545,6 +546,14 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
       remainingBytes -= encoder.encode(id).byteLength;
       if (remainingBytes < 0) throw new Error("oversized slot-pair diagnostic identifier");
     }
+    // The SQL self-join yields distinct unordered pairs of distinct primary
+    // keys. Canonicalize only the identity key, not the SQL sample order.
+    if (typeof left !== "string" || typeof right !== "string" || left === right) {
+      throw new Error("invalid slot-pair diagnostic identity");
+    }
+    const pairKey = JSON.stringify([left, right].sort());
+    if (seenPairs.has(pairKey)) throw new Error("duplicate slot-pair diagnostic identity");
+    seenPairs.add(pairKey);
     samples.push(`${left} / ${right}`);
   }
   return {
