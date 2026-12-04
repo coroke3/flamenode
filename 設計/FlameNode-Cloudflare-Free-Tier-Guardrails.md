@@ -143,7 +143,7 @@ GraphQLの欠損・未知DB・malformed値・10,000行上限到達は `NOT_VERIF
 
 `node scripts/report-free-tier-queue-usage.mjs` は前日UTCを既定対象とし、完了済みUTC日を `--date YYYY-MM-DD` で指定できる。Cloudflare GraphQLの `queueMessageOperationsAdaptiveGroups` を1回だけ照会し、account全体のbillable operations / bytesをQueue ID・Write / Read / Delete別に集計する。tokenはAccount Analytics: Readのみとし、Queue REST API・binding・message・consumer・DLQの変更は行わない。
 
-Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、retention 24時間。64KBごとにwrite/read/deleteが各operationとなり、retry readとDLQ writeも消費する。Analyticsはadaptive estimateで請求正本ではないため、欠損・未知データ・10,000行上限は `NOT_VERIFIED`。Queue ID数は操作が観測されたQueueだけの下限で、backlog / concurrencyは未計測。ownerが同じUTC日をDashboard / billingと照合するまでPASSにせず、CostGuardや `operation_mode` は変更しない。
+Workers FreeのQueue枠は10,000 operations/day、10,000 queues/account、retention 24時間。64KBごとにwrite/read/deleteが各operationとなり、retry readとDLQ writeも消費する。Analyticsはadaptive estimateで請求正本ではないため、欠損・未知データ・10,000行上限は `NOT_VERIFIED`。Queue ID数は操作が観測されたQueueだけの下限で、backlog / concurrencyは未計測。ownerが同じUTC日をDashboard / billingと照合するまでPASSにせず、CostGuardや `operation_mode` は変更しない。 R2/KV/D1/Queueの受信証跡は共通のローカル本文サイズ・断片・待機期限・JSON精度検証を通す。D1とQueueの整数課金指標を対象とし、Queueのadaptive平均値は小数のまま保持。照会入力hash/UTC期間はproviderの証明ではない。上限以下・不完全証跡は受入PASSとしない。
 
 ## 7. 管理画面
 
