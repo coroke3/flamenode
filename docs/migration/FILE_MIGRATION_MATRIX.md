@@ -1871,7 +1871,6 @@
 | `scripts/benchmark-background-cpu.test.mjs` | MIG-0609 | DONE | dry-run, offline fetch trap, canonical-wake validity, fixture/cap drift guard against the worker sources, seed route, synthetic responder allow-list, verdict and markdown renderer tests (33 pass); PR#455 builder-complete 2026-11-01 (MIG-0609 DONE; exact-head CI and independent review recorded on the PR)|
 | `docs/migration/cloudflare/BACKGROUND_CPU.md` | MIG-0609 | DONE | LOCAL measurement table (host, sample counts, noise, per-kind p50/p95/max, verdict, cap), fixture definitions, calibration and the G18 hash; every number labelled LOCAL and simulator-inclusive; PR#455 builder-complete 2026-11-01 (MIG-0609 DONE; exact-head CI and independent review recorded on the PR)|
 | `docs/migration/cloudflare/API_CPU_BENCHMARK.md` | MIG-0606 | IN_PROGRESS | method, conditions, noise floor and per-method table (31 methods plus SA-004..008); unmeasured methods say "not yet measured" |
-| `docs/migration/work-items/MIG-0632.md` | CONFIG | MIG-0632 RH-013イベント出力基準/別PR#636キャッシュ失効安全性の検証条件 | MIG-0632 | SAME (merged baseline plus Draft security follow-up) | IN_PROGRESS | PR#636 SHA=5247d62b9d20045ad55c46f019a959509b0b1653 TEST=apps/api/test/eventExport.parity.test.mjs src/lib/api/eventExportAuthorization.contract.test.mjs CI=https://github.com/coroke3/flamenode/actions/runs/43122358799 (old HEAD green, reconciled HEAD pending; workerd CPU independent acceptance open) |
 
 ## Source families (MIG-0622 completeness)
 
@@ -1952,6 +1951,7 @@ Excluded on purpose: test files (`*.test.*`, `*.spec.*`, `__tests__/`), test fix
 | `workers/sync-jobs/**` | WORKER_ENTRY | MIG-0901 | sync jobs | NOT_STARTED |
 | `workers/youtube-playlist-sync/**` | WORKER_ENTRY | MIG-0901 | playlist sync | NOT_STARTED |
 | `workers/youtube-sync/**` | WORKER_ENTRY | MIG-0610 | youtube sync quota/scheduling | NOT_STARTED |
+| `docs/migration/work-items/MIG-0632.md` | CONFIG | MIG-0632 RH-013イベント出力基準/別PR#636キャッシュ失効安全性の検証条件 | MIG-0632 | SAME (merged baseline plus Draft security follow-up) | IN_PROGRESS | PR#636 SHA=5247d62b9d20045ad55c46f019a959509b0b1653 TEST=apps/api/test/eventExport.parity.test.mjs src/lib/api/eventExportAuthorization.contract.test.mjs CI=https://github.com/coroke3/flamenode/actions/runs/43122358799 (old HEAD green, reconciled HEAD pending; workerd CPU independent acceptance open) |
 
 
 **Update rule:** Every file created, moved, removed, or modified as part of a migration MIG must either have an updated row above or an added one in this matrix, with exact new path, owner, state, and evidence. The one-MIG PR must show a per-file before/after list. Never mark `PARITY_VERIFIED` on the basis of only TypeScript compile or an AI assertion.
