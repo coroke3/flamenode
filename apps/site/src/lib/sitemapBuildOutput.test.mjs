@@ -23,8 +23,9 @@ function decodeMarkup(value) {
 
 function canonicalHref(html, label) {
   const tags = html.match(/<link\b[^>]*>/gi) ?? [];
-  const tag = tags.find((item) => /\brel\s*=\s*(["'])canonical\1/i.test(item));
-  assert.ok(tag, label + " has no canonical link");
+  const canonicalTags = tags.filter((item) => /\brel\s*=\s*(["'])canonical\1/i.test(item));
+  assert.equal(canonicalTags.length, 1, label + " must have exactly one canonical link");
+  const [tag] = canonicalTags;
   const attribute = tag.match(/\bhref\s*=\s*(["'])(.*?)\1/i);
   assert.ok(attribute, label + " canonical link has no href");
   return decodeMarkup(attribute[2]);
@@ -32,7 +33,9 @@ function canonicalHref(html, label) {
 
 function openGraphType(html) {
   const tags = html.match(/<meta\b[^>]*>/gi) ?? [];
-  const tag = tags.find((item) => /\bproperty\s*=\s*(["'])og:type\1/i.test(item));
+  const typeTags = tags.filter((item) => /\bproperty\s*=\s*(["'])og:type\1/i.test(item));
+  assert.ok(typeTags.length <= 1, "page must not repeat og:type");
+  const [tag] = typeTags;
   if (!tag) return null;
   return decodeMarkup(tag.match(/\bcontent\s*=\s*(["'])(.*?)\1/i)?.[2] ?? "");
 }
@@ -96,4 +99,17 @@ test("MIG-0627 U02a: built sitemap video canonicals equal physically emitted Ast
     assert.ok(emittedVideoCanonicals.has(canonical),
       "every sitemap video canonical must match a physically emitted video page: " + canonical);
   }
+});
+
+// Keep the metadata extraction guard independent of the built fixtures.
+test("MIG-0627 U02a: built sitemap metadata helpers reject duplicate canonical and OG type tags", () => {
+  const canonical = '<link rel="canonical" href="https://example.test/v1">';
+  const type = '<meta property="og:type" content="video.other">';
+  assert.equal(canonicalHref(canonical, "fixture"), "https://example.test/v1");
+  assert.equal(openGraphType(type), "video.other");
+  assert.equal(openGraphType('<meta name="description" content="fixture">'), null);
+  assert.throws(() => canonicalHref(canonical + canonical, "fixture"), /exactly one canonical/);
+  assert.throws(() => canonicalHref(canonical + canonical.replace("/v1", "/v2"), "fixture"), /exactly one canonical/);
+  assert.throws(() => openGraphType(type + type), /must not repeat og:type/);
+  assert.throws(() => openGraphType(type + type.replace("video.other", "website")), /must not repeat og:type/);
 });
