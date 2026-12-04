@@ -499,32 +499,52 @@ export function overlayDb(remote: D1Like, local: D1Like): D1Like {
   };
 }
 
+interface OwnedScratchDb extends D1Like {
+  close(): void;
+}
+
+/** Try every owned close, even if an earlier close fails. Preserve the
+ * original build failure instead of replacing it with a cleanup failure. */
+function closeOwnedScratch(databases: readonly { close(): void }[], buildFailed: boolean): void {
+  const errors: unknown[] = [];
+  for (let i = databases.length - 1; i >= 0; i--) {
+    try { databases[i].close(); } catch (error) { errors.push(error); }
+  }
+  if (!buildFailed && errors.length) throw new AggregateError(errors, "snapshot scratch cleanup failed");
+}
+
 /** A fresh in-memory database with every migration applied (schema only), for the tracking statements. */
-export async function openMigratedScratch(migrationsDir: string = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../migrations")): Promise<D1Like> {
+export async function openMigratedScratch(migrationsDir: string = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../migrations")): Promise<OwnedScratchDb> {
   const { DatabaseSync } = await import("node:sqlite");
   const sqlite = new DatabaseSync(":memory:");
-  for (const name of fs.readdirSync(migrationsDir).filter((n) => n.endsWith(".sql")).sort((a, b) => a.localeCompare(b))) {
-    const sql = fs.readFileSync(path.join(migrationsDir, name), "utf8");
-    if (name !== "0043_db_canonical_migration.sql") {
-      sqlite.exec(sql);
-    } else {
-      sqlite.exec("BEGIN IMMEDIATE");
-      sqlite.exec(sql);
-      sqlite.exec("COMMIT");
+  try {
+    for (const name of fs.readdirSync(migrationsDir).filter((n) => n.endsWith(".sql")).sort((a, b) => a.localeCompare(b))) {
+      const sql = fs.readFileSync(path.join(migrationsDir, name), "utf8");
+      if (name !== "0043_db_canonical_migration.sql") {
+        sqlite.exec(sql);
+      } else {
+        sqlite.exec("BEGIN IMMEDIATE");
+        sqlite.exec(sql);
+        sqlite.exec("COMMIT");
+      }
     }
+    return {
+      close() { sqlite.close(); },
+      prepare(sql: string) {
+        let params: unknown[] = [];
+        const statement = {
+          bind(...values: unknown[]) { params = values; return statement; },
+          async first() { return sqlite.prepare(sql).get(...(params as never[])) ?? null; },
+          async all() { return { results: sqlite.prepare(sql).all(...(params as never[])) }; },
+          async run() { const r = sqlite.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
+        };
+        return statement as never;
+      },
+    };
+  } catch (error) {
+    closeOwnedScratch([sqlite], true);
+    throw error;
   }
-  return {
-    prepare(sql: string) {
-      let params: unknown[] = [];
-      const statement = {
-        bind(...values: unknown[]) { params = values; return statement; },
-        async first() { return sqlite.prepare(sql).get(...(params as never[])) ?? null; },
-        async all() { return { results: sqlite.prepare(sql).all(...(params as never[])) }; },
-        async run() { const r = sqlite.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
-      };
-      return statement as never;
-    },
-  };
 }
 
 export function captureEnv(db: D1Like) {
@@ -675,14 +695,21 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
   }
   const rebuild = (targetEnv: unknown, target: string, id: string) =>
     withD1ReadScope(`generator:${target}`, () => rebuildTarget(targetEnv as never, target, id));
-  const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openMigratedScratch())) : remote;
-  const { env, objects } = captureEnv(generatorDb);
+  const owned: OwnedScratchDb[] = [];
+  const openOwned = async () => {
+    const db = await openMigratedScratch();
+    owned.push(db);
+    return db;
+  };
   const realNow = Date.now;
-  if (input.nowSec !== undefined) Date.now = () => input.nowSec! * 1000;
-  const skippedCreators: string[] = [];
-  let mirrorRows = 0;
-  let mirrorTableStats: Record<string, MirrorTableReport> = {};
+  let buildFailed = false;
   try {
+    const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openOwned())) : remote;
+    const { env, objects } = captureEnv(generatorDb);
+    if (input.nowSec !== undefined) Date.now = () => input.nowSec! * 1000;
+    const skippedCreators: string[] = [];
+    let mirrorRows = 0;
+    let mirrorTableStats: Record<string, MirrorTableReport> = {};
     // The direct oracle writes to a local scratch DB that may already contain
     // CURRENT tracking rows. Never overwrite a legacy global index key owned
     // by a different target, even if that detail is no longer public/listed.
@@ -730,7 +757,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     let evEnv = env;
     let evObjects = objects;
     if (batched) {
-      evDb = await openMigratedScratch();
+      evDb = await openOwned();
       const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize, { requireEmpty: true, setD1ReadScope: input.setD1ReadScope });
       mirrorRows = mirrored.rows;
       mirrorTableStats = mirrored.tables;
@@ -753,7 +780,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     const isolateEventIndex = batched && eventIds.includes("index");
     let eventIndexEnv = evEnv;
     if (isolateEventIndex) {
-      const indexTracking = await openMigratedScratch();
+      const indexTracking = await openOwned();
       eventIndexEnv = {
         ...evEnv,
         DB: {
@@ -905,8 +932,12 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         elapsedMs: Math.round(performance.now() - started),
       },
     };
+  } catch (error) {
+    buildFailed = true;
+    throw error;
   } finally {
     if (input.nowSec !== undefined) Date.now = realNow;
+    closeOwnedScratch(owned, buildFailed);
   }
 }
 
@@ -1015,46 +1046,59 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
   return env;
 }
 
-async function openScratchDb(args: { sqlite?: string; sqlDump?: string }): Promise<D1Like> {
+async function openScratchDb(args: { sqlite?: string; sqlDump?: string }): Promise<OwnedScratchDb> {
   const { DatabaseSync } = await import("node:sqlite");
   const scratch = new DatabaseSync(":memory:");
-  // Copy SQLite tables in schema order before enabling FK checks; SQLite's sqlite_master order
-  // is not a topological dependency order. The source snapshot is read-only throughout.
-  scratch.exec("PRAGMA foreign_keys = OFF");
-  if (args.sqlite) {
-    // Copy through the backup-free route: attach read-only and copy tables is overkill; load the file bytes.
-    const source = new DatabaseSync(args.sqlite, { readOnly: true });
-    const rows = source.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid").all() as { sql: string }[];
-    for (const row of rows) scratch.exec(row.sql);
-    const tables = source.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[];
-    for (const { name } of tables) {
-      const data = source.prepare(`SELECT * FROM "${name}"`).all() as Record<string, unknown>[];
-      for (const row of data) {
-        const cols = Object.keys(row);
-        scratch.prepare(`INSERT INTO "${name}" (${cols.map((c) => `"${c}"`).join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...(Object.values(row) as never[]));
+  try {
+    // Copy SQLite tables in schema order before enabling FK checks; SQLite's sqlite_master order
+    // is not a topological dependency order. The source snapshot is read-only throughout.
+    scratch.exec("PRAGMA foreign_keys = OFF");
+    if (args.sqlite) {
+      // Copy through the backup-free route: attach read-only and copy tables is overkill; load the file bytes.
+      const source = new DatabaseSync(args.sqlite, { readOnly: true });
+      let copyFailed = false;
+      try {
+        const rows = source.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid").all() as { sql: string }[];
+        for (const row of rows) scratch.exec(row.sql);
+        const tables = source.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[];
+        for (const { name } of tables) {
+          const data = source.prepare(`SELECT * FROM "${name}"`).all() as Record<string, unknown>[];
+          for (const row of data) {
+            const cols = Object.keys(row);
+            scratch.prepare(`INSERT INTO "${name}" (${cols.map((c) => `"${c}"`).join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...(Object.values(row) as never[]));
+          }
+        }
+      } catch (error) {
+        copyFailed = true;
+        throw error;
+      } finally {
+        closeOwnedScratch([source], copyFailed);
       }
+    } else if (args.sqlDump) {
+      scratch.exec(fs.readFileSync(args.sqlDump, "utf-8"));
+    } else {
+      throw new Error("--sqlite FILE or --sql-dump FILE is required (no Cloudflare access from this producer)");
     }
-    source.close();
-  } else if (args.sqlDump) {
-    scratch.exec(fs.readFileSync(args.sqlDump, "utf-8"));
-  } else {
-    throw new Error("--sqlite FILE or --sql-dump FILE is required (no Cloudflare access from this producer)");
+    const broken = scratch.prepare("PRAGMA foreign_key_check").all();
+    if (broken.length) throw new Error("Local SQLite snapshot has broken foreign keys");
+    scratch.exec("PRAGMA foreign_keys = ON");
+    return {
+      close() { scratch.close(); },
+      prepare(sql: string) {
+        let params: unknown[] = [];
+        const statement = {
+          bind(...values: unknown[]) { params = values; return statement; },
+          async first() { return scratch.prepare(sql).get(...(params as never[])) ?? null; },
+          async all() { return { results: scratch.prepare(sql).all(...(params as never[])) }; },
+          async run() { const r = scratch.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
+        };
+        return statement;
+      },
+    };
+  } catch (error) {
+    closeOwnedScratch([scratch], true);
+    throw error;
   }
-  const broken = scratch.prepare("PRAGMA foreign_key_check").all();
-  if (broken.length) throw new Error("Local SQLite snapshot has broken foreign keys");
-  scratch.exec("PRAGMA foreign_keys = ON");
-  return {
-    prepare(sql: string) {
-      let params: unknown[] = [];
-      const statement = {
-        bind(...values: unknown[]) { params = values; return statement; },
-        async first() { return scratch.prepare(sql).get(...(params as never[])) ?? null; },
-        async all() { return { results: scratch.prepare(sql).all(...(params as never[])) }; },
-        async run() { const r = scratch.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
-      };
-      return statement;
-    },
-  };
 }
 
 export interface SnapshotCliOptions {
@@ -1157,25 +1201,35 @@ export async function main(argv: string[], options: SnapshotCliOptions = {}): Pr
         maxStatements: DEFAULT_MAX_REMOTE_STATEMENTS,
       })
     : null;
-  const db = d1Reader?.db ?? await openScratchDb({sqlite: args.sqlite,sqlDump: args.sqlDump});
-  const trending = args.trendingR2
-    ? await readR2Json({accountId:env.CLOUDFLARE_ACCOUNT_ID?.trim()??"",
-      bucket:env.FLAMENODE_R2_BUCKET?.trim()||DEFAULT_R2_BUILD_BUCKET,
-      key:"analytics/trending.json",token:env.FLAMENODE_R2_READ_TOKEN?.trim()??"",
-      fetchFn:options.fetchFn})
-    : args.trendingFile ? JSON.parse(fs.readFileSync(args.trendingFile,"utf8")) : undefined;
-  const result = await produceSnapshots({
-    db,
-    mode:args.batched ? "batched" : "oracle",
-    maxRemoteStatements:DEFAULT_MAX_REMOTE_STATEMENTS,
-    generation:args.generation,
-    nowSec:args.now,
-    trending:trending===null?undefined:trending,
-    setD1ReadScope: d1Reader?.setScope,
-    getD1ReadReceipts: d1Reader?.readReceipts,
-    getD1ResponseBytes: d1Reader?.responseBytes,
-  });
-  if (d1Reader) assertD1ReadReceiptConsistency(result.report, d1Reader);
+  const ownedDb = d1Reader ? null : await openScratchDb({sqlite: args.sqlite,sqlDump: args.sqlDump});
+  const db = d1Reader?.db ?? ownedDb!;
+  let result: ProduceResult;
+  let buildFailed = false;
+  try {
+    const trending = args.trendingR2
+      ? await readR2Json({accountId:env.CLOUDFLARE_ACCOUNT_ID?.trim()??"",
+        bucket:env.FLAMENODE_R2_BUCKET?.trim()||DEFAULT_R2_BUILD_BUCKET,
+        key:"analytics/trending.json",token:env.FLAMENODE_R2_READ_TOKEN?.trim()??"",
+        fetchFn:options.fetchFn})
+      : args.trendingFile ? JSON.parse(fs.readFileSync(args.trendingFile,"utf8")) : undefined;
+    result = await produceSnapshots({
+      db,
+      mode:args.batched ? "batched" : "oracle",
+      maxRemoteStatements:DEFAULT_MAX_REMOTE_STATEMENTS,
+      generation:args.generation,
+      nowSec:args.now,
+      trending:trending===null?undefined:trending,
+      setD1ReadScope: d1Reader?.setScope,
+      getD1ReadReceipts: d1Reader?.readReceipts,
+      getD1ResponseBytes: d1Reader?.responseBytes,
+    });
+    if (d1Reader) assertD1ReadReceiptConsistency(result.report, d1Reader);
+  } catch (error) {
+    buildFailed = true;
+    throw error;
+  } finally {
+    if (ownedDb) closeOwnedScratch([ownedDb], buildFailed);
+  }
   const buildEnv = writeSnapshotDir(args.out, result);
   if (!options.quiet) {
     console.log(JSON.stringify({ report: result.report, env: buildEnv }, null, 2));

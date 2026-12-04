@@ -12,7 +12,7 @@ import { rebuildTarget } from "../workers/json-generator/rebuild.ts";
 import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "../workers/shared/publicVisibilityManifest.ts";
 import { reconcileStaticArtifacts } from "../workers/json-generator/staticArtifactTracking.ts";
 import { buildPublicSite, runBuildCommand, safeBuildEnv } from "../apps/site/scripts/buildPublicSite.ts";
-import { captureEnv, assertD1ReadReceiptConsistency, parsePublicBuildGenerationReceipt, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
+import { captureEnv, openMigratedScratch, assertD1ReadReceiptConsistency, parsePublicBuildGenerationReceipt, produceSnapshots, main as snapshotMain, parseSnapshotCliArgs, writeSnapshotDir, wrapSnapshot, sitemapVideoMatchesDetail, readPublicVideoIds, limitedDb, overlayDb, LIST_FIRST_PAGE_SIZE, MAX_SNAPSHOT_BYTES } from "../apps/site/scripts/produceSnapshots.ts";
 import {
   loadAboutStatsSnapshot,
   loadListingPayload,
@@ -4291,6 +4291,104 @@ test("batched snapshot report carries scoped D1 receipts and per-table mirror pa
   assert.ok(scopes.some((scope) => scope.startsWith("mirror:videos:page:")));
   assert.ok(scopes.includes("unscoped"));
   sqlite.close();
+});
+
+
+test("MIG-0509: owned SQLite scratch connections close on success and failed capture", async () => {
+  const sqlite=migrated(),tracking=migrated();
+  seed(sqlite);
+  const originalClose=DatabaseSync.prototype.close;
+  const closed=[];
+  let borrowedClose=0, failNextClose=false;
+  const closeFailure=new Error("injected scratch cleanup failure");
+  const borrowed={...d1(tracking,[]),close(){borrowedClose++;}};
+  const options={db:d1(sqlite,[]),mode:"batched",generation:"owned-scratch",nowSec:NOW,trending:TRENDING};
+  DatabaseSync.prototype.close=function(...args){
+    closed.push(this);
+    const value=Reflect.apply(originalClose,this,args);
+    if(failNextClose){failNextClose=false;throw closeFailure;}
+    return value;
+  };
+  const checkClosed=(expected)=>{
+    assert.equal(closed.length,expected);
+    assert.equal(new Set(closed).size,expected);
+    for(const connection of closed)assert.throws(()=>connection.prepare("SELECT 1"),/database is not open/i);
+    assert.equal(borrowedClose,0);
+    assert.equal(sqlite.prepare("SELECT 1 AS n").get().n,1);
+    assert.equal(tracking.prepare("SELECT 1 AS n").get().n,1);
+    closed.length=0;
+  };
+  try {
+    await produceSnapshots(options);
+    checkClosed(2);
+    await produceSnapshots({...options,scratch:borrowed});
+    checkClosed(1);
+    const failure=new Error("injected hidden inventory failure");
+    await assert.rejects(produceSnapshots({...options,setD1ReadScope(scope){
+      if(scope==="inventory:hidden-videos")throw failure;
+    }}),error=>error===failure);
+    checkClosed(2);
+    // A successful build with a cleanup failure must not become a
+    // receipt; all other closes still run. The injected failure happens
+    // after actual close to avoid deliberately leaking a test connection.
+    failNextClose=true;
+    await assert.rejects(produceSnapshots(options),error=>
+      error instanceof AggregateError && error.errors.length===1 && error.errors[0]===closeFailure);
+    checkClosed(2);
+    failNextClose=true;
+    await assert.rejects(produceSnapshots({...options,setD1ReadScope(scope){
+      if(scope==="inventory:hidden-videos")throw failure;
+    }}),error=>error===failure);
+    checkClosed(2);
+    await produceSnapshots(options);
+    checkClosed(2);
+  } finally {
+    DatabaseSync.prototype.close=originalClose;
+    tracking.close();
+    sqlite.close();
+  }
+});
+
+test("MIG-0509: scratch migration and CLI copy failures release locally owned databases", async () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"snapshot-owned-db-"));
+  const originalClose=DatabaseSync.prototype.close;
+  const closed=[];
+  const sourceFile=path.join(dir,"input.sqlite"),dump=path.join(dir,"bad.sql"),trending=path.join(dir,"bad.json");
+  const out=path.join(dir,"out"),migrations=path.join(dir,"migrations");
+  try {
+    fs.mkdirSync(migrations);
+    fs.writeFileSync(path.join(migrations,"0001.sql"),"CREATE TABLE fixture(id INTEGER PRIMARY KEY);");
+    const source=new DatabaseSync(sourceFile);
+    try{source.exec("CREATE TABLE fixture(id INTEGER PRIMARY KEY);INSERT INTO fixture VALUES(1)");}
+    finally{source.close();}
+    fs.writeFileSync(dump,"not valid SQL");
+    fs.writeFileSync(trending,"not valid JSON");
+    DatabaseSync.prototype.close=function(...args){closed.push(this);return Reflect.apply(originalClose,this,args);};
+    const checkClosed=(expected)=>{
+      assert.equal(closed.length,expected);
+      assert.equal(new Set(closed).size,expected);
+      for(const connection of closed)assert.throws(()=>connection.prepare("SELECT 1"),/database is not open/i);
+      closed.length=0;
+      assert.equal(fs.existsSync(out),false);
+    };
+    const scratch=await openMigratedScratch(migrations);
+    assert.equal((await scratch.prepare("SELECT COUNT(*) AS n FROM fixture").bind().all()).results[0].n,0);
+    scratch.close();checkClosed(1);
+    fs.writeFileSync(path.join(migrations,"0002.sql"),"not valid SQL");
+    await assert.rejects(openMigratedScratch(migrations));
+    checkClosed(1);
+    const args=["--out",out,"--generation","close-test"];
+    await assert.rejects(snapshotMain([...args,"--sql-dump",dump],{quiet:true}));
+    checkClosed(1);
+    await assert.rejects(snapshotMain([...args,"--sqlite",sourceFile,"--trending-file",trending],{quiet:true}),SyntaxError);
+    checkClosed(2);
+    const verify=new DatabaseSync(sourceFile,{readOnly:true});
+    try{assert.equal(verify.prepare("SELECT COUNT(*) AS n FROM fixture").get().n,1);}
+    finally{verify.close();}
+  } finally {
+    DatabaseSync.prototype.close=originalClose;
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
 });
 
 
