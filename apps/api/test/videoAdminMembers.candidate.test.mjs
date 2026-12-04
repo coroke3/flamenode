@@ -164,7 +164,7 @@ import { MAX_ADMIN_JSON_BODY_BYTES } from "../src/routes/admin/body.ts";
 function realGuardFixture({
   as = "u_admin", mode = "normal", observeBinding,
   enableCanonicalDryRun = false, afterCanonicalDryRun,
-  enableAtomicCandidateWrite = false, beforeAtomicBatch,
+  enableAtomicCandidateWrite = false, beforeAtomicBatch, beforeCanonicalCommit,
   tamperSelectedTarget = false, mutateSelectedTarget = false, readDbBinding,
 } = {}) {
   const sqlite = createSqlite();
@@ -218,6 +218,14 @@ function realGuardFixture({
     host.previewCanonicalPlan = async (c, input) => {
       await originalPreview(c, input);
       await afterCanonicalDryRun();
+    };
+  }
+  if (beforeCanonicalCommit) {
+    const originalCommit = host.commitCanonicalPlan;
+    assert.ok(originalCommit, "hook requires explicit atomic writer opt-in");
+    host.commitCanonicalPlan = async (c, input) => {
+      await beforeCanonicalCommit();
+      return originalCommit(c, input);
     };
   }
   app.route("/api/videos", createVideoAdminMembersPreflightRoutes(host));
@@ -2319,6 +2327,43 @@ test("MIG-0650 U03cr opt-in Hono writer seals the read meter then atomically sav
     ).get().x_user_id, "x_owner");
     assert.ok(s.d1.stats.reads <= 50, "metered guard and planning stay inside D1 query ceiling");
   } finally { s.sqlite.close(); }
+});
+
+test("MIG-0650 SA-085 maps actual atomic budget identifiers to CURRENT response without writing", async () => {
+  const budgetMessage = "参加者設定が一度に処理できる上限を超えています。入力内容を確認してください。";
+  const genericMessage = "参加者設定の保存に失敗しました。最新状態を確認して再試行してください。";
+  const cases = [
+    [new RangeError("video_admin_member_atomic_budget_exceeded"), 400, budgetMessage],
+    [new RangeError("video_admin_member_atomic_execution_budget_exceeded"), 400, budgetMessage],
+    [new RangeError("video_admin_member_atomic_assembly_budget_exceeded"), 503, genericMessage],
+    [new Error("video_admin_member_atomic_budget_exceeded"), 503, genericMessage],
+    [new RangeError("video_admin_member_atomic_execution_invalid"), 503, genericMessage],
+    [new Error("provider unavailable"), 503, genericMessage],
+  ];
+  // Inject the producer error at the existing guarded commit port. The
+  // server-core assembly/execution tests independently cover actual budget
+  // enforcement; this regression covers HTTP classification, not S3.
+  for (const [error, status, message] of cases) {
+    let invoked = 0;
+    const s = realGuardFixture({
+      enableAtomicCandidateWrite: true,
+      beforeCanonicalCommit: () => { invoked++; throw error; },
+    });
+    try {
+      const tables = ["videos", "video_members", "video_chapters", "x_users",
+        "audit_logs", "static_rebuild_queue", "notification_outbox"];
+      const snapshot = () => tables.map(table =>
+        s.sqlite.prepare('SELECT * FROM "' + table + '" ORDER BY rowid').all());
+      const before = snapshot();
+      const response = await s.send(valid(), SITE, "/api/videos/v_two/members");
+      assert.equal(invoked, 1, "guarded commit port must be reached");
+      assert.equal(response.status, status, error.message);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(await response.json(), { ok: false, message });
+      assert.equal(s.d1.stats.batches, 0);
+      assert.deepEqual(snapshot(), before);
+    } finally { s.sqlite.close(); }
+  }
 });
 
 test("MIG-0650 U03cr opt-in Hono SA-085 stale member CAS rolls back all mutation, audit and Queue", async () => {

@@ -353,7 +353,7 @@ function isBudgetExceededError(cause: unknown): boolean {
   try {
     return cause instanceof RangeError && (
       cause.message === "video_admin_member_atomic_execution_budget_exceeded" ||
-      cause.message === "video_admin_member_atomic_assembly_budget_exceeded"
+      cause.message === "video_admin_member_atomic_budget_exceeded"
     );
   } catch {
     return false;
