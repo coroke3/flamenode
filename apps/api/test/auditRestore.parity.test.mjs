@@ -2770,3 +2770,88 @@ test("MIG-0662 budget receipt rejects impossible accumulated phases and batch co
     }
   }
 });
+
+test("T00 audit POST exact byte ceiling preserves valid settings, preview and restore", async () => {
+  const cap = 65536;
+  const encoder = new TextEncoder();
+  const scenarios = [
+    { size: cap - 1, declared: null, accepted: true },
+    { size: cap, declared: null, accepted: true },
+    { size: cap, declared: cap, accepted: true },
+    { size: cap, declared: cap - 1, accepted: true },
+    { size: cap + 1, declared: cap - 1, accepted: false },
+    { size: cap - 1, declared: cap + 1, accepted: false },
+  ];
+  for (const [path, input, kind] of [
+    ["/api/admin/audit/settings", { normal_retention_days: 45 }, "settings"],
+    ["/api/admin/audit/dry-run", body({ reason: "監査復元 😀" }), "preview"],
+    [RESTORE, body({ reason: "監査復元 😀" }), "restore"],
+  ]) {
+    for (const { size, declared, accepted } of scenarios) {
+      const ctx = setup({ useRealSessionMiddleware: true });
+      try {
+        seedRestorableAnnouncement(ctx.sqlite);
+        const initial = changes(ctx.sqlite);
+        const retention = () => ctx.sqlite.prepare(
+          "SELECT audit_normal_retention_days FROM system_settings WHERE id='default'",
+        ).get().audit_normal_retention_days;
+        const previousRetention = retention();
+        const json = JSON.stringify(input);
+        const raw = encoder.encode(json + " ".repeat(size - encoder.encode(json).length));
+        assert.equal(raw.length, size);
+        const astral = raw.indexOf(0xf0);
+        const first = astral < 0 ? 3 : astral + 1;
+        let offset = 0, pulls = 0, cancels = 0, empty = true;
+        const stream = new ReadableStream({
+          pull(controller) {
+            pulls++;
+            if (offset === raw.length) { controller.close(); return; }
+            if (empty) { empty = false; controller.enqueue(new Uint8Array()); return; }
+            const end = offset === 0 ? first : Math.min(raw.length, offset + 4096);
+            controller.enqueue(raw.subarray(offset, end));
+            offset = end;
+            empty = true;
+          },
+          cancel() { cancels++; },
+        }, { highWaterMark: 0 });
+        const request = new Request(SITE + path, {
+          method: "POST", body: stream, duplex: "half",
+          headers: {
+            Origin: SITE, Cookie: `__Secure-authjs.session-token=${SQLITE_AUTH_SESSION_TOKEN}`,
+            "content-type": "application/json",
+            ...(declared === null ? {} : { "content-length": String(declared) }),
+          },
+        });
+        const label = `${kind}/${size}/${declared}`;
+        const response = await ctx.app.fetch(request, { DB: ctx.db, NEXT_PUBLIC_SITE_URL: SITE });
+        assert.equal(response.status, accepted ? 200 : 413, label);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store", label);
+        const result = await response.json();
+        assert.equal(request.body.locked, false, label);
+        assert.equal(cancels, accepted ? 0 : 1, label);
+        if (declared > cap) assert.equal(pulls, 0, label);
+        if (!accepted) {
+          assert.deepEqual(result, { ok: false, message: "リクエストが大きすぎます。" }, label);
+          assert.equal(ctx.stats.batches, 0, label);
+          assert.deepEqual(changes(ctx.sqlite), initial, label);
+          assert.equal(retention(), previousRetention, label);
+        } else {
+          assert.equal(result.ok, true, label);
+          assert.equal(ctx.stats.batches, kind === "preview" ? 0 : 1, label);
+          if (kind === "restore") {
+            assert.equal(changes(ctx.sqlite).row.title, "Old Title", label);
+            assert.equal(changes(ctx.sqlite).restored, "restored", label);
+            assert.deepEqual(changes(ctx.sqlite).runs, [{ status: "success", reason: input.reason }], label);
+            assert.equal(retention(), previousRetention, label);
+          } else if (kind === "settings") {
+            assert.equal(retention(), 45, label);
+            assert.deepEqual(changes(ctx.sqlite), { ...initial, auditCount: initial.auditCount + 1 }, label);
+          } else {
+            assert.deepEqual(changes(ctx.sqlite), initial, label);
+            assert.equal(retention(), previousRetention, label);
+          }
+        }
+      } finally { ctx.sqlite.close(); }
+    }
+  }
+});
