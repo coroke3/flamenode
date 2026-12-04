@@ -249,6 +249,7 @@ function removeComment(line) {
     if(escape) {escape=false;continue;}
     if(quote==='"' && c==="\\") {escape=true;continue;}
     if(quote) {if(c===quote) quote="";continue;}
+    if(/\s/u.test(c) && c!==" " && c!=="\t") throw Error("invalid TOML whitespace (value redacted)");
     if(c==='"'||c==="'") quote=c;
     else if(c==="#") return line.slice(0,i).trim();
   }

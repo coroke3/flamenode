@@ -922,6 +922,31 @@ test("T77: gateway Worker-first and static-only SPA fallback settings are pinned
     'not_found_handling = "404-page"');
   assert.throws(()=>extractConfigRows(personalFallback,appPath),
     /unexpected assets.not_found_handling/);
+
+  // TOML permits only ASCII space and horizontal tab as grammar whitespace.
+  for(const [path,source] of [[appPath,app],[opsPath,ops]]) {
+    const baseline=extractConfigRows(source,path);
+    for(const changed of [
+      source.replace("workers_dev = false","workers_dev\u00a0=\u00a0false"),
+      source.replace('", "global_fetch_strictly_public"','",\u00a0"global_fetch_strictly_public"'),
+      source.replace("workers_dev = false","\u000bworkers_dev = false"),
+      source.replace("[assets]","[assets]\u00a0")
+    ]) {
+      assert.notEqual(changed,source,path);
+      assert.throws(()=>extractConfigRows(changed,path),/invalid TOML whitespace \(value redacted\)/,path);
+    }
+    for(const changed of [
+      source.replace("workers_dev = false","workers_dev\t=\tfalse"),
+      source.replace('", "global_fetch_strictly_public"','",\t"global_fetch_strictly_public"'),
+      source.replaceAll("\n","\r\n"),
+      source+'\n[vars]\nINERT_TEXT = "inside\u00a0string"\n',
+      source+'\n# comment\u00a0text\n',
+      source.replace("[assets]","[assets]\t# comment\u00a0text")
+    ]) {
+      assert.notEqual(changed,source,path);
+      assert.deepEqual(extractConfigRows(changed,path),baseline,path);
+    }
+  }
 });
 
 test("T78: app template Worker exposure, migration paths and static-only shape fail closed",()=>{
