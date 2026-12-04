@@ -2016,6 +2016,37 @@ test("U05x-C2j staged page rejects sparse or accessor chunk vectors before SQL p
   assert.deepEqual(plan.expectedMutationChanges, [2]);
   assert.deepEqual(plan.audits.map(audit => audit.before), [first, second]);
   assert.deepEqual(plan.eventIds, ["event-a"]);
+
+  // Both vector layers expose only their own data descriptors. Ordinary
+  // property reads (including repeated length reads) must not participate.
+  const reads = [];
+  const descriptorOnly = (values) => new Proxy(values, {
+    get(_target, key) { throw Error("unexpected vector property: " + String(key)); },
+    getOwnPropertyDescriptor(target, key) {
+      reads.push(String(key));
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  for (let count = 1; count <= 30; count++) {
+    for (const chunkSize of [1, 2, 3]) {
+      const rows = Array.from({ length: count }, (_, n) => ({ ...first, id: "row-" + n }));
+      const chunks = [];
+      for (let offset = 0; offset < rows.length; offset += chunkSize) {
+        chunks.push(rows.slice(offset, offset + chunkSize));
+      }
+      const expected = planXIdSlotBindSnapshotPage(db, { ...input, chunks });
+      reads.length = 0;
+      const actual = planXIdSlotBindSnapshotPage(db, {
+        ...input, chunks: descriptorOnly(chunks.map(descriptorOnly)),
+      });
+      assert.equal(reads.filter(key => key === "length").length, chunks.length + 1);
+      assert.equal(reads.length, chunks.length * 2 + count + 1);
+      assert.deepEqual(actual.expectedMutationChanges, expected.expectedMutationChanges);
+      assert.deepEqual(actual.audits, expected.audits);
+      assert.deepEqual(actual.eventIds, expected.eventIds);
+      assert.deepEqual(actual.audits.map(audit => audit.before), rows);
+    }
+  }
 });
 
 test("U05x-C2i staged page marker assertion aborts stale marker or target before slot and audit writes", async () => {

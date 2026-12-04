@@ -3136,9 +3136,13 @@ export function planXIdSlotBindSnapshotPage(
       typeof input.requestedAuthUserId !== "string" || !input.requestedAuthUserId ||
       typeof input.actorUserId !== "string" || !input.actorUserId ||
       (input.actorXUserId !== null && typeof input.actorXUserId !== "string") ||
-      !Number.isSafeInteger(input.now) || input.now < 0 ||
-      !Array.isArray(input.chunks) || input.chunks.length === 0 ||
-      input.chunks.length > XID_SLOT_BIND_PAGE_SIZE) {
+      !Number.isSafeInteger(input.now) || input.now < 0) {
+    throw new Error("Invalid X ID slot-bind snapshot page");
+  }
+  const capturedChunks = captureXIdSlotBindReceiptRows<readonly (typeof slots.$inferSelect)[]>(
+    input.chunks, XID_SLOT_BIND_PAGE_SIZE,
+  );
+  if (!capturedChunks || capturedChunks === "overflow" || capturedChunks.length === 0) {
     throw new Error("Invalid X ID slot-bind snapshot page");
   }
   // No silent truncation or partial audit if the caller supplies an invalid
@@ -3151,24 +3155,15 @@ export function planXIdSlotBindSnapshotPage(
   // chunks after admission or invoke their map/flat/iterator methods.
   const rawRows: (typeof slots.$inferSelect)[] = [];
   const chunkSizes: number[] = [];
-  const chunkCount = input.chunks.length;
-  for (let index = 0; index < chunkCount; index++) {
-    const entry = Object.getOwnPropertyDescriptor(input.chunks, index);
-    const chunk = entry && "value" in entry ? entry.value : null;
-    if (!Array.isArray(chunk) || chunk.length < 1 || chunk.length > 3 ||
-        chunk.length * columnCount + 2 > D1_MAX_BIND_PARAMETERS ||
-        rawRows.length + chunk.length > XID_SLOT_BIND_PAGE_SIZE) {
+  for (const chunk of capturedChunks) {
+    const capturedRows = captureXIdSlotBindReceiptRows<(typeof slots.$inferSelect)>(chunk, 3);
+    if (!capturedRows || capturedRows === "overflow" || capturedRows.length === 0 ||
+        capturedRows.length * columnCount + 2 > D1_MAX_BIND_PARAMETERS ||
+        rawRows.length + capturedRows.length > XID_SLOT_BIND_PAGE_SIZE) {
       throw new Error("Invalid X ID slot-bind snapshot page");
     }
-    const size = chunk.length;
-    for (let rowIndex = 0; rowIndex < size; rowIndex++) {
-      const row = Object.getOwnPropertyDescriptor(chunk, rowIndex);
-      if (!row || !("value" in row)) {
-        throw new Error("Invalid X ID slot-bind snapshot page");
-      }
-      rawRows.push(row.value);
-    }
-    chunkSizes.push(size);
+    for (const row of capturedRows) rawRows.push(row);
+    chunkSizes.push(capturedRows.length);
   }
   const rows = snapshotXIdSlotBindRows(rawRows, input.requestedAuthUserId, authority);
   if (!rows) throw new Error("Invalid X ID slot-bind snapshot page");
