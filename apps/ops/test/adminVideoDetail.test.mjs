@@ -2207,11 +2207,32 @@ test("MIG-0729 U02b: stalled final mutation JSON bodies abort and require readba
     assert.equal(signal.aborted, true, "the body deadline aborts the underlying fetch");
   }
 
-  let successSignal;
-  const fast = createAdminVideoStatusActions(async (_path, init) => {
-    successSignal = init.signal;
-    return json(200, { ok: true, message: "保存しました。" });
-  }, 50);
-  assert.deepEqual(await fast.setStatus(form), { ok: true, message: "保存しました。" });
-  assert.equal(successSignal.aborted, false, "a timely receipt clears the deadline");
+  // Verify cleanup after the deadline, not just immediately after settlement:
+  // a leaked timer would otherwise abort an already completed request later.
+  const settledSignals = [];
+  for (const kind of ["status", "moderation"]) {
+    for (const outcome of ["success", "malformed"]) {
+      let calls = 0;
+      const fetchFn = async (_path, init) => {
+        calls++;
+        settledSignals.push(init.signal);
+        return outcome === "success"
+          ? json(200, { ok: true, message: "保存しました。" })
+          : new Response('{"ok":', { status: 200, headers: { "content-type": "application/json" } });
+      };
+      const action = kind === "moderation"
+        ? createModerationCaseAction(fetchFn, 50)
+        : createAdminVideoStatusActions(fetchFn, 50).setStatus;
+      assert.deepEqual(await action(form),
+        outcome === "success" ? { ok: true, message: "保存しました。" } : unknown,
+        kind + ":" + outcome);
+      assert.equal(calls, 1, "a settled response is never replayed");
+      assert.equal(settledSignals.at(-1).aborted, false, "settlement did not time out");
+    }
+  }
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(settledSignals.length, 4);
+  for (const signal of settledSignals) {
+    assert.equal(signal.aborted, false, "the deadline is cleared after JSON resolution or rejection");
+  }
 });
