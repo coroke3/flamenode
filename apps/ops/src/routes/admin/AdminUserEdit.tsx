@@ -20,6 +20,13 @@ export function canConfirmUserBan(reason: string, confirmedReason: string | null
   return !busy && !alreadyBanned && Boolean(confirmedReason) && reason.trim() === confirmedReason;
 }
 
+/** Opening the confirmation locks the editor; only an actual write makes the dialog busy. */
+export function adminUserConfirmationState(
+  writeLocked: boolean, confirmationOpen: boolean, writePending: boolean,
+): { controlsLocked: boolean; dialogBusy: boolean } {
+  return { controlsLocked: writeLocked || confirmationOpen, dialogBusy: writePending };
+}
+
 /** Prevent multiple in-flight role/BAN/notification writes before React commits state. */
 export function acquireAdminUserWriteLock(lock: { current: boolean }): boolean {
   if (lock.current) return false;
@@ -58,7 +65,8 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
   const locked = !addressable || busy || unverified || refreshFailed;
   const [banReason, setBanReason] = React.useState("");
   const [banConfirmReason, setBanConfirmReason] = React.useState<string | null>(null);
-  const controlsLocked = locked || banConfirmReason !== null;
+  const confirmationState = adminUserConfirmationState(locked, banConfirmReason !== null, busy);
+  const controlsLocked = confirmationState.controlsLocked;
   React.useEffect(() => { setBanConfirmReason(null); }, [user.id, user.is_banned]);
   const [error, setError] = React.useState("");
   const [success, setSuccess] = React.useState<{ message: string; pendingPublicReflection?: boolean } | null>(null);
@@ -244,7 +252,7 @@ function ScopedAdminUserEditContent({ data, onSaved, onAccessRevoked }: EditorPr
         confirmLabel="BAN する"
         cancelLabel="キャンセル"
         tone="danger"
-        busy={busy}
+        busy={confirmationState.dialogBusy}
         onConfirm={() => {
           if (!canConfirmUserBan(banReason, banConfirmReason, locked, user.is_banned === 1)) return;
           const reason = banConfirmReason!;

@@ -236,49 +236,27 @@ export function adminAuditHref(key: "actor" | "record", id: string): string | un
 /** MIG-0731 private reads accept only a direct receipt from the requested API.
  * Keep the shared MIG-0707 result/authorization mapping unchanged.
  */
-const ADMIN_READ_RECEIPT_DEADLINE_MS = 5_000;
 export async function getAdminReadJson(
   fetchFn: OpsFetch, path: string, signal?: AbortSignal,
 ): Promise<OpsResult<unknown>> {
   if (signal?.aborted) return { status: "unavailable" };
-  const controller = new AbortController();
-  let resolveAbort: ((result: OpsResult<unknown>) => void) | undefined;
-  const aborted = new Promise<OpsResult<unknown>>(resolve => { resolveAbort = resolve; });
-  const abortRead = () => {
-    controller.abort();
-    resolveAbort?.({ status: "unavailable" });
-  };
-  const timer = setTimeout(abortRead, ADMIN_READ_RECEIPT_DEADLINE_MS);
-  const onAbort = () => abortRead();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) abortRead();
-  try {
-    return await Promise.race([
-      getJson<unknown>(async (url, init) => {
-        const response = await fetchFn(url, {
-          ...init, redirect: "error", signal: controller.signal,
-        });
-        if (response.redirected || response.type === "opaqueredirect" ||
-            response.type === "opaque" || response.type === "error" ||
-            !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
-            // Every mapped status is part of the same final HTTP receipt. Native
-            // Fetch guarantees this relation; injected responses must prove it too.
-            response.ok !== (response.status >= 200 && response.status < 300) ||
-            (response.status >= 300 && response.status < 400) ||
-            // A successful private read must also be a complete JSON representation.
-            (response.status === 200 &&
-              (response.headers?.get("content-range") != null ||
-               response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"))) {
-          throw new Error("unexpected_admin_read_receipt");
-        }
-        return response;
-      }, path, controller.signal),
-      aborted,
-    ]);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
+  return getJson<unknown>(async (url, init) => {
+    const response = await fetchFn(url, { ...init, redirect: "error" });
+    if (response.redirected || response.type === "opaqueredirect" ||
+        response.type === "opaque" || response.type === "error" ||
+        !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+        // Every mapped status is part of the same final HTTP receipt. Native
+        // Fetch guarantees this relation; injected responses must prove it too.
+        response.ok !== (response.status >= 200 && response.status < 300) ||
+        (response.status >= 300 && response.status < 400) ||
+        // A successful private read must also be a complete JSON representation.
+        (response.status === 200 &&
+          (response.headers?.get("content-range") != null ||
+           response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"))) {
+      throw new Error("unexpected_admin_read_receipt");
+    }
+    return response;
+  }, path, signal);
 }
 
 /** A malformed or misplaced 200 response must never be rendered as a privileged user list. */

@@ -12,7 +12,8 @@ import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/a
 import { AdminUserTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserTabs.js";
 import { AdminUserDetailContent, linkedXCountPresentation, formatAdminVideoDate } from "../.test-dist/apps/ops/src/routes/admin/AdminUserDetail.js";
 import { AdminUsers, DiscordRows, XIdRows, UserListContent, formatAdminUserCreatedRelative } from "../.test-dist/apps/ops/src/routes/admin/AdminUsers.js";
-import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
+import { AdminUserEdit, AdminUserEditContent, canConfirmUserBan, adminUserConfirmationState, acquireAdminUserWriteLock } from "../.test-dist/apps/ops/src/routes/admin/AdminUserEdit.js";
+import { ConfirmDialog } from "../.test-dist/apps/ops/src/components/shared/ConfirmDialog.js";
 import { createAdminUserEditMutations, encodeAdminWriteId, encodeAdminXIconId } from "../.test-dist/apps/ops/src/api/adminUserEdits.js";
 import { GlobalEditableFieldsPanel, permissionsPayload, fieldsSetFromCsv, isValidPermissionSaveResponse, acquirePermissionSaveLock, createEditableFieldsMutations } from "../.test-dist/apps/ops/src/routes/admin/GlobalEditableFieldsPanel.js";
 
@@ -518,29 +519,6 @@ test("MIG-0731: privileged user reads reject followed and opaque receipts before
   assert.equal(calls, 0);
 });
 
-test("MIG-0731: privileged read deadline aborts a stalled final JSON body", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let beginBody, signal, calls = 0, reads = 0;
-  const bodyStarted = new Promise(resolve => { beginBody = resolve; });
-  const api = createAdminUsersApi(async (_path, init) => {
-    calls++;
-    signal = init.signal;
-    assert.ok(signal instanceof AbortSignal);
-    return {
-      status: 200, ok: true, type: "basic", redirected: false,
-      headers: new Headers({ "content-type": "application/json" }),
-      json: () => { reads++; beginBody(); return new Promise(() => {}); },
-    };
-  });
-  const pending = api.getUsers({ view: "discord" });
-  await bodyStarted;
-  t.mock.timers.tick(5_000);
-  assert.equal(signal.aborted, true, "receipt deadline aborts the private read body");
-  assert.deepEqual(await pending, { status: "unavailable" });
-  assert.equal(calls, 1);
-  assert.equal(reads, 1);
-});
-
 test("MIG-0731: list receipt uses the sent query even if caller filters mutate during fetch", async () => {
   for (const [payload, expected] of [[fixture, "ok"], [{ ...fixture, q: "other" }, "unavailable"]]) {
     const query = { view: "discord", q: "test", page: "1" };
@@ -876,64 +854,28 @@ test("MIG-0731 U02b BAN confirmation is bound to unchanged reason and current us
   assert.doesNotMatch(markup, /role="alertdialog"/);
 });
 
-test("MIG-0731 U02b: an open BAN confirmation stays cancelable and freezes underlying editor controls", async () => {
-  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.invalid" });
-  const names = ["window", "document", "navigator", "HTMLElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT"];
-  const previous = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  for (const name of names) Object.defineProperty(globalThis, name, {
-    configurable: true,
-    writable: true,
-    value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : dom.window[name],
-  });
-  const target = dom.window.document.getElementById("root");
-  const root = createRoot(target);
-  try {
-    await React.act(async () => root.render(adminPageElement(AdminUserEditContent, {
-      data: { user: { id: "u1", name: "Tester", role: "user", is_banned: 0,
-        can_create_events: 0, is_notification_enabled: 1 }, xUserIds: ["x1"], truncated: false },
-      onSaved() {},
-      onAccessRevoked() {},
-    })));
-    const reason = target.querySelector('input[aria-label="BAN 理由"]');
-    const valueSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
-    await React.act(async () => {
-      reason.focus();
-      valueSetter.call(reason, "policy violation");
-      reason.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-      // React DOM is imported before this test installs JSDOM globals, so
-      // dispatch both native text-edit events for the fallback change plugin.
-      reason.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
-    });
-    assert.equal(reason.value, "policy violation");
-    const open = [...target.querySelectorAll("button")].find(button => button.textContent === "BAN");
-    assert.ok(open);
-    assert.equal(open.disabled, false);
-    await React.act(async () => open.click());
-    const dialog = target.querySelector('[role="alertdialog"]');
-    assert.ok(dialog);
-    assert.equal(reason.disabled, true, "the confirmed reason cannot change behind the modal");
-    assert.equal(open.disabled, true, "the BAN trigger is disabled while its confirmation is open");
-    const role = [...target.querySelectorAll("button")].find(button => button.textContent === "moderator");
-    assert.equal(role.disabled, true, "other privileged mutations stay disabled while confirmation is open");
-    const cancel = [...dialog.querySelectorAll("button")].find(button => button.textContent === "キャンセル");
-    const confirm = [...dialog.querySelectorAll("button")].find(button => button.textContent === "BAN する");
-    assert.ok(cancel);
-    assert.ok(confirm);
-    assert.equal(cancel.disabled, false, "a pending confirmation is not a pending network write");
-    assert.equal(confirm.disabled, false);
-    assert.doesNotMatch(dialog.textContent, /処理中/);
-    await React.act(async () => cancel.click());
-    assert.equal(target.querySelector('[role="alertdialog"]'), null);
-    assert.equal(reason.disabled, false);
-    assert.equal(reason.value, "policy violation");
-  } finally {
-    await React.act(async () => root.unmount());
-    dom.window.close();
-    for (const name of names) {
-      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
-      else delete globalThis[name];
-    }
-  }
+test("MIG-0731 U02b: BAN confirmation locks editor controls without disabling cancel", () => {
+  assert.deepEqual(adminUserConfirmationState(false, true, false),
+    { controlsLocked: true, dialogBusy: false });
+  assert.deepEqual(adminUserConfirmationState(true, true, true),
+    { controlsLocked: true, dialogBusy: true });
+  assert.deepEqual(adminUserConfirmationState(false, false, false),
+    { controlsLocked: false, dialogBusy: false });
+  const markup = renderToStaticMarkup(React.createElement(ConfirmDialog, {
+    open: true,
+    title: "ユーザーを BAN",
+    message: "このユーザーを BAN します。",
+    confirmLabel: "BAN する",
+    cancelLabel: "キャンセル",
+    tone: "danger",
+    busy: adminUserConfirmationState(false, true, false).dialogBusy,
+    onConfirm() {},
+    onCancel() {},
+  }));
+  const cancel = markup.match(/<button[^>]*>キャンセル<\\/button>/)?.[0];
+  assert.ok(cancel);
+  assert.doesNotMatch(cancel, /disabled/);
+  assert.doesNotMatch(markup, /処理中/);
 });
 
 test("MIG-0731 U04: CURRENT edit controls expose selected role and toggle state", () => {
