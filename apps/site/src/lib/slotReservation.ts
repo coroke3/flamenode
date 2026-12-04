@@ -4,6 +4,7 @@
  */
 
 import { getGuardRedirectPath } from "./guardRedirect.ts";
+import { MAX_SLOTS_PER_VIDEO } from "../../../../src/lib/slots/limits.ts";
 import { countContiguousAvailableForward } from "../../../../src/lib/slots/contiguousAvailable.ts";
 import {
   areSlotsInSamePart,
@@ -184,12 +185,35 @@ function encodeSlotMutationResourceSegment(id: string): string {
 const slotPath = (eventId: string, slotId: string) =>
   `/api/events/${encodeSlotMutationResourceSegment(eventId)}/slots/${encodeSlotMutationResourceSegment(slotId)}`;
 
+// SA-065/067/068 CURRENT and staged MIG-0657 accept trimmed names
+// and 1..20 consecutive slots. These ports expose typed JSON inputs,
+// not the wider legacy FormData/string coercion contract. Do not silently
+// coerce a malformed runtime value into a different mutation. Server CAS
+// and authorization remain authoritative.
+function requireSlotDisplayName(value: unknown): void {
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 80) {
+    throw new TypeError("Invalid slot reservation display name");
+  }
+}
+
+function requireSlotOperatorOverride(value: unknown): void {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new TypeError("Invalid slot reservation operator override");
+  }
+}
+
 export async function reserveSlot(
   eventId: string,
   slotId: string,
   input: ReserveSlotInput,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
+  requireSlotDisplayName(input.display_name);
+  requireSlotOperatorOverride(input.operator_override);
+  if (!Number.isSafeInteger(input.consecutive_count) ||
+      input.consecutive_count < 1 || input.consecutive_count > MAX_SLOTS_PER_VIDEO) {
+    throw new TypeError("Invalid slot reservation count");
+  }
   return post(`${slotPath(eventId, slotId)}/reserve`, {
     display_name: input.display_name,
     consecutive_count: input.consecutive_count,
@@ -211,6 +235,10 @@ export async function extendSlot(
   input: ExtendSlotInput,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
+  requireSlotOperatorOverride(input.operator_override);
+  if (input.direction !== "forward" && input.direction !== "backward") {
+    throw new TypeError("Invalid slot reservation direction");
+  }
   return post(`${slotPath(eventId, slotId)}/extend`, {
     direction: input.direction,
     ...(input.operator_override === undefined ? {} : { operator_override: input.operator_override }),
@@ -222,6 +250,8 @@ export async function mergeSlotGroup(
   input: MergeSlotGroupInput,
   fetcher: typeof fetch = fetch,
 ): Promise<SlotReservationResponse> {
+  requireSlotDisplayName(input.display_name);
+  requireSlotOperatorOverride(input.operator_override);
   const gapSlotId = exactSlotMutationId(input.gap_slot_id);
   return post(`/api/events/${encodeSlotMutationResourceSegment(eventId)}/slot-groups/merge`, {
     gap_slot_id: gapSlotId,

@@ -112,6 +112,49 @@ test("U02 409 race loser and 403 guard denial preserve error payload for CURRENT
   });
 });
 
+test("U03 SA-065/067/068 typed mutation inputs enforce canonical bounds before POST", async () => {
+  const srv=server(200,{ok:true});
+  const reserve={display_name:"名義",consecutive_count:1};
+  const merge={gap_slot_id:"gap",display_name:"名義"};
+  for(const display_name of [""," ","あ".repeat(81),"😀".repeat(41),null,123,undefined]){
+    await assert.rejects(reserveSlot("e","s",{...reserve,display_name},srv.fetcher),TypeError);
+    await assert.rejects(mergeSlotGroup("e",{...merge,display_name},srv.fetcher),TypeError);
+  }
+  for(const consecutive_count of [0,-1,21,1.5,NaN,Infinity,"1",true,null,undefined]){
+    await assert.rejects(reserveSlot("e","s",{...reserve,consecutive_count},srv.fetcher),TypeError);
+  }
+  for(const operator_override of ["true","1","false",1,0,null,{}]){
+    await assert.rejects(reserveSlot("e","s",{...reserve,operator_override},srv.fetcher),TypeError);
+    await assert.rejects(extendSlot("e","s",{direction:"forward",operator_override},srv.fetcher),TypeError);
+    await assert.rejects(mergeSlotGroup("e",{...merge,operator_override},srv.fetcher),TypeError);
+  }
+  for(const direction of ["","sideways","Forward",null,1,undefined]){
+    await assert.rejects(extendSlot("e","s",{direction},srv.fetcher),TypeError);
+  }
+  assert.equal(srv.calls.length,0,"invalid typed inputs must never dispatch");
+  for(const display_name of [" A ","あ".repeat(80),"😀".repeat(40)]){
+    for(const consecutive_count of [1,20]){
+      for(const operator_override of [undefined,false,true]){
+        const flags=operator_override===undefined?{}:{operator_override};
+        const body={display_name,consecutive_count,...flags};
+        await reserveSlot("e","s",body,srv.fetcher);
+        assertPost(srv.calls.at(-1),"/api/events/e/slots/s/reserve",body);
+        const merged={gap_slot_id:"gap",display_name,...flags};
+        await mergeSlotGroup("e",merged,srv.fetcher);
+        assertPost(srv.calls.at(-1),"/api/events/e/slot-groups/merge",merged);
+      }
+    }
+  }
+  for(const direction of ["forward","backward"]){
+    for(const operator_override of [undefined,false,true]){
+      const body={direction,...(operator_override===undefined?{}:{operator_override})};
+      await extendSlot("e","s",body,srv.fetcher);
+      assertPost(srv.calls.at(-1),"/api/events/e/slots/s/extend",body);
+    }
+  }
+  assert.equal(srv.calls.length,42);
+});
+
 test("U02 malformed JSON, missing boolean ok and inconsistent HTTP status fail closed", async () => {
   const input = { display_name: "a", consecutive_count: 1 };
   for (const invalid of [null, [], {}, { ok: "true" }, { ok: 1 }]) {
@@ -259,6 +302,49 @@ test("MIG-0514: only complete JSON HTTP 200 receipts can acknowledge reservation
       const denial = { ok: false, message: "denied" };
       assert.deepEqual(await mutate(async () => Response.json(denial, { status })),
         { status, result: denial });
+    }
+  }
+});
+
+test("MIG-0514: integrated typed preflight and receipt admission retain one-shot POST semantics", async () => {
+  const ops = [
+    ["reserve", (invalid, fetcher) => reserveSlot("e", "s", {
+      display_name: "名義", consecutive_count: invalid ? 21 : 1,
+    }, fetcher), "s"],
+    ["release", (invalid, fetcher) => releaseSlot("e", invalid ? "." : "s", fetcher), "s"],
+    ["extend", (invalid, fetcher) => extendSlot("e", "s", {
+      direction: invalid ? "sideways" : "forward",
+    }, fetcher), "neighbor"],
+    ["merge", (invalid, fetcher) => mergeSlotGroup("e", {
+      gap_slot_id: "s", display_name: invalid ? " " : "名義",
+    }, fetcher), "s"],
+  ];
+  for (const [name, call, slotId] of ops) {
+    for (const invalid of [false, true]) {
+      for (const [status, mime, range, payload, accepted] of [
+        [200, "application/json", null, { ok: true, slotId, groupSize: 1, slotCount: 1 }, true],
+        [200, "application/json; charset=UTF-8", null, { ok: true, slotId }, true],
+        [200, "text/html", null, { ok: true, slotId }, false],
+        [200, "application/json", "bytes 0-9/10", { ok: true, slotId }, false],
+        [200, "application/json", null, { ok: false, reason: "tos_required" }, false],
+        [409, "application/json", null, { ok: false, message: "競合" }, true],
+        [403, "application/json", null, { ok: false, reason: "tos_required" }, true],
+      ]) {
+        let requests = 0, reads = 0;
+        const fetcher = async (_path, init) => {
+          requests++;
+          assert.equal(init.method, "POST");
+          assert.equal(init.redirect, "error");
+          assert.equal(init.cache, "no-store");
+          return { status, ok: status === 200, type: "basic", redirected: false,
+            headers: new Headers({ "content-type": mime, ...(range === null ? {} : { "content-range": range }) }),
+            json: async () => { reads++; return payload; } };
+        };
+        if (invalid || !accepted) await assert.rejects(call(invalid, fetcher), TypeError, name);
+        else assert.deepEqual(await call(false, fetcher), { status, result: payload }, name);
+        assert.equal(requests, invalid ? 0 : 1, name);
+        assert.equal(reads, invalid || (status === 200 && (mime === "text/html" || range !== null)) ? 0 : 1, name);
+      }
     }
   }
 });
