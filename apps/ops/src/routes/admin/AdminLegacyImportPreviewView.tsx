@@ -329,11 +329,20 @@ export function AdminLegacyImportPreviewView({
   const controller = React.useRef<AbortController | null>(null);
   const generation = React.useRef(0);
   const active = React.useRef(false);
+  const confirming = React.useRef(false);
   const activeFetch = React.useRef(fetchFn);
-  activeFetch.current = fetchFn;
-  // Confirmation may synchronously change the host's current write opt-in.
+  // Only committed opt-in grants this view local write admission. An
+  // A -> B -> A transition must not revive an earlier confirmation.
   const activeAllowApply = React.useRef(allowApply);
-  activeAllowApply.current = allowApply;
+  const writeEpoch = React.useRef(0);
+  React.useLayoutEffect(() => {
+    activeAllowApply.current = allowApply;
+    writeEpoch.current += 1;
+    return () => {
+      activeAllowApply.current = false;
+      writeEpoch.current += 1;
+    };
+  }, [allowApply]);
   const [source, setSource] = React.useState<OpsFetch>(() => fetchFn);
 
   // Do not render a preview or apply control from a prior transport / session,
@@ -388,7 +397,10 @@ export function AdminLegacyImportPreviewView({
     return "ok";
   }
 
-  React.useEffect(() => {
+  // Retire the committed transport lifetime before a host confirmation
+  // callback can return, including synchronous A -> B -> A or unmount.
+  React.useLayoutEffect(() => {
+    activeFetch.current = fetchFn;
     reset();
     clearMappings();
     setFiles([]);
@@ -403,6 +415,7 @@ export function AdminLegacyImportPreviewView({
       generation.current += 1;
       estimateEpoch.current += 1;
       controller.current?.abort();
+      controller.current = null;
     };
   }, [fetchFn]);
 
@@ -517,7 +530,7 @@ export function AdminLegacyImportPreviewView({
   }
 
   async function runPreview(): Promise<void> {
-    if (active.current || fileEnvelopeError !== null || !trusted || recoveryPending || invalidRange ||
+    if (active.current || confirming.current || fileEnvelopeError !== null || !trusted || recoveryPending || invalidRange ||
         invalidMapping || !liveForm()) return;
     active.current = true;
     const id = ++generation.current;
@@ -574,10 +587,24 @@ export function AdminLegacyImportPreviewView({
   }
 
   async function runApply(): Promise<void> {
-    if (!canApply || !activeAllowApply.current || active.current || !credential || !liveForm()) return;
-    if (!confirmApply("プレビュー済みの旧形式データをDB正本へ反映します。続行しますか？")) return;
-    // Confirmation is a callback boundary; never use a retired form receipt.
-    if (!liveForm() || !activeAllowApply.current || active.current) return;
+    if (!canApply || !activeAllowApply.current || active.current || confirming.current || !credential || !liveForm()) return;
+    const approvalEpoch = writeEpoch.current;
+    confirming.current = true;
+    let approved = false;
+    try {
+      approved = confirmApply("プレビュー済みの旧形式データをDB正本へ反映します。続行しますか？");
+    } catch {
+      if (liveForm() && activeAllowApply.current && writeEpoch.current === approvalEpoch) {
+        setMessage("確認操作を完了できませんでした。再度確認してください。");
+      }
+      return;
+    } finally {
+      confirming.current = false;
+    }
+    // The callback may synchronously reenter, edit the form, retire the
+    // transport or revoke and regrant write opt-in. Never reuse its approval.
+    if (approved !== true || !liveForm() || !activeAllowApply.current ||
+        writeEpoch.current !== approvalEpoch || active.current) return;
     const issued = credential;
     if (issued.expiresAt <= Math.floor(Date.now() / 1000)) {
       setCredential(null);

@@ -1191,3 +1191,86 @@ test("MIG-0737 U02: mismatched file ranges cannot grant apply; explicit preview 
     assert.doesNotMatch(ui.host.innerHTML,/private-token|private-hash/);
   }finally{await ui.cleanup()}
 });
+
+test("MIG-0737 U02: legacy confirmation is non-reentrant; cancellation or throw preserves the reviewed preview", async()=>{
+  for(const continuation of [false,true])for(const outcome of ["cancel","throw","approve"]){
+    let ui, confirmations=0, scenario=false;
+    const requests=[];
+    const fn=async(_,init)=>{
+      const mode=init.body.get("mode");
+      requests.push(mode);
+      return reply(200,mode==="preview"?preview():step);
+    };
+    const confirmApply=()=>{
+      confirmations++;
+      if(!scenario)return true;
+      if(confirmations===(continuation?2:1)){
+        // dispatchEvent bypasses HTMLButtonElement.click's own recursion guard.
+        ui.host.querySelector("[data-legacy-apply]").dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true}));
+        const previewButton=[...ui.host.querySelectorAll("button")].find(b=>b.textContent.trim()==="サーバーでプレビュー");
+        previewButton.dispatchEvent(new dom.window.MouseEvent("click",{bubbles:true,cancelable:true}));
+        if(outcome==="throw")throw Error("PRIVATE_CONFIRM_ERROR");
+        return outcome==="approve";
+      }
+      return true; // nested affirmative must not override outer cancellation
+    };
+    ui=await mount({fetchFn:fn,allowApply:true,confirmApply});
+    try{
+      await chooseFiles(ui,[file]);
+      await click(ui,"サーバーでプレビュー");
+      if(continuation)await click(ui,"確認して1ステップ反映");
+      const before=[...requests];
+      scenario=true;
+      await click(ui,continuation?"続きの1ステップを承認して実行":"確認して1ステップ反映");
+      assert.equal(confirmations,continuation?2:1);
+      assert.deepEqual(requests,outcome==="approve"?[...before,"apply"]:before);
+      assert.doesNotMatch(ui.host.innerHTML,/PRIVATE_CONFIRM_ERROR|private-token|private-hash/);
+      if(outcome==="throw")assert.match(ui.host.textContent,/確認操作を完了できませんでした/);
+      if(outcome!=="approve"){
+        assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+        scenario=false;
+        await click(ui,continuation?"続きの1ステップを承認して実行":"確認して1ステップ反映");
+        assert.deepEqual(requests,[...before,"apply"]);
+      }
+    }finally{await ui.cleanup();}
+  }
+});
+
+test("MIG-0737 U02: synchronous opt-in or transport A-B-A retires the confirmation, even when final props match",async()=>{
+  for(const continuation of [false,true])for(const change of ["opt-in","transport"]){
+    let ui,rotate=false,confirmations=0;
+    const requests=[];
+    const fn=async(_,init)=>{const mode=init.body.get("mode");requests.push(mode);return reply(200,mode==="preview"?preview():step);};
+    const alternate=async()=>{throw Error("retired provider must not receive request");};
+    const confirmApply=()=>{
+      confirmations++;
+      if(rotate){
+        ui.renderSync({fetchFn:change==="transport"?alternate:fn,allowApply:change!=="opt-in",confirmApply});
+        ui.renderSync({fetchFn:fn,allowApply:true,confirmApply});
+      }
+      return true;
+    };
+    ui=await mount({fetchFn:fn,allowApply:true,confirmApply});
+    try{
+      await chooseFiles(ui,[file]);
+      await click(ui,"サーバーでプレビュー");
+      if(continuation)await click(ui,"確認して1ステップ反映");
+      const before=[...requests];
+      rotate=true;
+      await click(ui,continuation?"続きの1ステップを承認して実行":"確認して1ステップ反映");
+      assert.deepEqual(requests,before);
+      assert.equal(confirmations,continuation?2:1);
+      assert.doesNotMatch(ui.host.innerHTML,/private-token|private-hash/);
+      rotate=false;
+      if(change==="transport"){
+        assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);
+        await chooseFiles(ui,[file]);await click(ui,"サーバーでプレビュー");
+        await click(ui,"確認して1ステップ反映");
+        assert.deepEqual(requests,[...before,"preview","apply"]);
+      }else{
+        await click(ui,continuation?"続きの1ステップを承認して実行":"確認して1ステップ反映");
+        assert.deepEqual(requests,[...before,"apply"]);
+      }
+    }finally{await ui.cleanup();}
+  }
+});
