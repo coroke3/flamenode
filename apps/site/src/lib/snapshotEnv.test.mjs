@@ -3,7 +3,8 @@ import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { snapshotAccessFromEnv } from "./snapshotEnv.ts";
+import { MAX_OBJECT_BYTES } from "./publicDataLoader.ts";
+import { MAX_MANIFEST_BYTES, snapshotAccessFromEnv } from "./snapshotEnv.ts";
 
 function fixture(run) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "flamenode-snapshot-root-"));
@@ -68,3 +69,201 @@ test("snapshot adapter rejects symlinked files/directories that point outside ro
     const bytes = await access.source.read("snapshot/video/alias.json");
     assert.equal(new TextDecoder().decode(bytes), '{"ok":true}');
   }));
+
+test("snapshot adapter bounds actual file reads and never admits a truncated oversize object", async t => {
+  await fixture(async ({ root, access }) => {
+    const key = "snapshot/video/bounded.json";
+    const file = path.join(root, key);
+    const limit = MAX_OBJECT_BYTES;
+    const read = fs.readSync;
+    let consumed = 0;
+    const spy = t.mock.method(fs, "readSync", (...args) => {
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      for (const size of [0, 1, limit - 1, limit, limit + 1, limit + 65536]) {
+        fs.writeFileSync(file, Buffer.from([42]));
+        fs.truncateSync(file, size);
+        consumed = 0;
+        const bytes = await access.source.read(key);
+        assert.equal(bytes.byteLength, Math.min(size, limit + 1));
+        assert.equal(consumed, bytes.byteLength);
+        if (size) assert.equal(bytes[0], 42);
+        if (size > 1) assert.equal(bytes.at(-1), 0);
+      }
+    } finally {
+      spy.mock.restore();
+    }
+    // Growth after fstat must not turn an over-limit file into a valid
+    // short receipt, and the adapter must not read the entire grown file.
+    fs.writeFileSync(file, Buffer.from([42]));
+    let grown = false;
+    consumed = 0;
+    const grow = t.mock.method(fs, "readSync", (...args) => {
+      if (!grown) {
+        grown = true;
+        fs.truncateSync(file, limit + 65536);
+      }
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      const bytes = await access.source.read(key);
+      assert.equal(bytes.byteLength, limit + 1);
+      assert.equal(consumed, limit + 1);
+      assert.equal(bytes[0], 42);
+      assert.equal(bytes.at(-1), 0);
+    } finally {
+      grow.mock.restore();
+    }
+  });
+});
+
+test("snapshot manifest rejects invalid UTF-8, nonregular input and oversize receipts", async t => {
+  await fixture(async ({ temp, root, access }) => {
+    const manifestFile = path.join(temp, "manifest.json");
+    const env = {
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    };
+    const expected = { ...access.options.manifest, allowedKeys: ["snapshot/video/public.json"] };
+    const json = Buffer.from(JSON.stringify(expected));
+    const writePadded = size => {
+      fs.writeFileSync(manifestFile, json);
+      fs.appendFileSync(manifestFile, Buffer.alloc(size - json.length, 0x20));
+    };
+    // The manifest has a separate limit from one envelope, with an inclusive boundary.
+    for (const size of [json.length, MAX_OBJECT_BYTES + 1, MAX_MANIFEST_BYTES]) {
+      writePadded(size);
+      assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, expected);
+    }
+    fs.appendFileSync(manifestFile, " ");
+    const read = fs.readSync;
+    let consumed = 0;
+    const spy = t.mock.method(fs, "readSync", (...args) => {
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      assert.throws(() => snapshotAccessFromEnv(env), /manifest exceeds build size limit/);
+      assert.equal(consumed, 0, "known oversized files are not read");
+    } finally { spy.mock.restore(); }
+    for (const bad of [
+      Buffer.concat([Buffer.from('{"generation":"'), Buffer.from([0xff]), Buffer.from('"}')]),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), json]),
+      Buffer.from('{"private":"DO-NOT-LOG"'),
+      Buffer.alloc(0),
+    ]) {
+      fs.writeFileSync(manifestFile, bad);
+      assert.throws(() => snapshotAccessFromEnv(env), {
+        message: "Snapshot manifest is not valid JSON/UTF-8",
+      });
+    }
+    assert.throws(() => snapshotAccessFromEnv({ ...env, FLAMENODE_SNAPSHOT_MANIFEST_FILE: root }),
+      /manifest is not a regular file/);
+    // Grow a small file after descriptor fstat, before the first read. The
+    // size hint cannot authorize a truncated JSON prefix or unbounded read.
+    fs.writeFileSync(manifestFile, json);
+    consumed = 0;
+    let grown = false;
+    const grow = t.mock.method(fs, "readSync", (...args) => {
+      if (!grown) {
+        grown = true;
+        fs.truncateSync(manifestFile, MAX_MANIFEST_BYTES + 65536);
+      }
+      const count = read(...args);
+      consumed += count;
+      return count;
+    });
+    try {
+      assert.throws(() => snapshotAccessFromEnv(env), /manifest exceeds build size limit/);
+      assert.equal(consumed, MAX_MANIFEST_BYTES + 1);
+    } finally { grow.mock.restore(); }
+    fs.writeFileSync(manifestFile, json);
+    assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, expected);
+    // The separate configured manifest can still be outside the object root.
+    assert.equal(new TextDecoder().decode(await snapshotAccessFromEnv(env).source.read("snapshot/video/public.json")), '{"ok":true}');
+  });
+});
+
+
+test("snapshot object and manifest reject a FIFO substituted after the regular-file check", { skip: process.platform !== "linux" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  await fixture(async ({ temp, root, access }) => {
+    const key = "snapshot/video/public.json";
+    const manifestFile = path.join(temp, "manifest.json");
+    const env = {
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    };
+    const cases = [
+      { file: fs.realpathSync(path.join(root, key)), read: async () => assert.equal(await access.source.read(key), null) },
+      { file: manifestFile, read: async () => assert.throws(() => snapshotAccessFromEnv(env), /manifest is not a regular file/) },
+    ];
+    for (const [i, entry] of cases.entries()) {
+      const fifo = path.join(temp, "replacement-" + i);
+      const saved = fs.readFileSync(entry.file);
+      const made = spawnSync("mkfifo", [fifo], { encoding: "utf8", timeout: 5000 });
+      assert.equal(made.status, 0, "create a real local FIFO");
+      const open = fs.openSync;
+      let swapped = false;
+      const spy = t.mock.method(fs, "openSync", (file, flags, ...args) => {
+        if (file === entry.file && !swapped) {
+          // Avoid hanging the test on a regressed blocking open. Swap only
+          // after the actual adapter has performed its regular-file check.
+          assert.equal(typeof flags, "number");
+          assert.equal(flags & fs.constants.O_NONBLOCK, fs.constants.O_NONBLOCK);
+          fs.renameSync(fifo, entry.file);
+          swapped = true;
+        }
+        return open(file, flags, ...args);
+      });
+      try {
+        await entry.read();
+        assert.equal(swapped, true);
+      } finally {
+        spy.mock.restore();
+        fs.rmSync(entry.file, { force: true });
+        fs.writeFileSync(entry.file, saved);
+      }
+    }
+    assert.equal(new TextDecoder().decode(await access.source.read(key)), '{"ok":true}');
+    assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, access.options.manifest);
+  });
+});
+
+
+test("snapshot manifest rejects duplicate policy members before any snapshot access", async () => {
+  await fixture(async ({ temp, root, access }) => {
+    const manifestFile = path.join(temp, "manifest.json");
+    const env = {
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    };
+    const canonical = '{"schemaVersion":1,"generation":"generation-1","allowedKeys":["snapshot/video/public.json"],"blockedKeys":[]}';
+    for (const raw of [
+      canonical.replace('"schemaVersion":1', '"schemaVersion":2,"schemaVersion":1'),
+      canonical.replace('"generation":', '"generation":"stale","generation":'),
+      canonical.replace('"allowedKeys":', '"allowedKeys":[],"allowedKeys":'),
+      canonical.replace('"blockedKeys":[]', '"blockedKeys":["snapshot/video/public.json"],"blockedKeys":[]'),
+      canonical.replace('"blockedKeys":[]', '"blockedKeys":["DO-NOT-LOG"],"blocke\\u0064Keys":[]'),
+      canonical.slice(0, -1) + ',"extra":{"x":1,"x":1}}',
+    ]) {
+      fs.writeFileSync(manifestFile, raw);
+      assert.throws(() => snapshotAccessFromEnv(env), { message: "Snapshot manifest is not valid JSON/UTF-8" });
+    }
+    for (const raw of [canonical, canonical.replace('"blockedKeys"', '"blocke\\u0064Keys"'),
+      canonical.slice(0, -1) + ',"extra":[{"x":1},{"x":2}]}']) {
+      fs.writeFileSync(manifestFile, raw);
+      assert.deepEqual(snapshotAccessFromEnv(env).options.manifest, JSON.parse(raw));
+    }
+    assert.deepEqual(access.options.manifest.allowedKeys, []);
+  });
+});
