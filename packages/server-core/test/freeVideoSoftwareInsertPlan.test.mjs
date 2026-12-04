@@ -334,3 +334,71 @@ test("MIG-0651 software: bounded lookup receipt cannot silently replace alias or
   }
   assert.equal(hooks,0);
 });
+
+test("MIG-0651 software: alias collapse keeps first raw label, complete selection guard and ordered CREATE audits", async () => {
+  const videoId = "video:投稿";
+  const actorUserId = "actor-1";
+  const inputs = [
+    { label: "Studio Alpha", key: "studioalpha", name: "studio alpha", id: "catalog:α" },
+    { label: "A-1", key: "a-1", name: "a-1", id: "catalog:α" },
+    { label: "A-2", key: "a-2", name: "a-2", id: "catalog:α" },
+    { label: "Café", key: "café", name: "café", id: "catalog:β" },
+  ];
+  const receipt = [
+    { softwareId: "catalog:α", normalizedName: "studio alpha", normalizedAlias: "a-1" },
+    { softwareId: "catalog:α", normalizedName: "studio alpha", normalizedAlias: "a-2" },
+    { softwareId: "shadow", normalizedName: "a-1", normalizedAlias: null },
+    { softwareId: "catalog:β", normalizedName: "café", normalizedAlias: null },
+  ].map(Object.freeze);
+  function permutations(rows) {
+    if (!rows.length) return [[]];
+    return rows.flatMap((row, i) =>
+      permutations(rows.filter((_, j) => i !== j)).map(rest => [row, ...rest]));
+  }
+  for (const ordered of permutations(inputs)) {
+    const expectedLinks = [];
+    for (const input of ordered) {
+      if (!expectedLinks.some(row => row.software_id === input.id)) {
+        expectedLinks.push({ video_id: videoId, software_id: input.id, raw_label: input.label });
+      }
+    }
+    const expectedGuard = ordered.map(({ key, name, id }) => ({ aliasKey: key, name, targetId: id }));
+    for (const returned of [receipt, [...receipt].reverse(), [...receipt.slice(1), receipt[0]]]) {
+      const stats = { reads: 0, selects: 0, prepared: [] };
+      const db = {
+        select() {
+          const outer = ++stats.selects === 1;
+          const q = { from: () => q, leftJoin: () => q, where: () => {
+            if (!outer) return { subquery: true };
+            stats.reads++;
+            return Object.freeze([...returned]);
+          } };
+          return q;
+        },
+        run(sqlExpr) { const stmt = { sqlExpr }; stats.prepared.push(stmt); return stmt; },
+        insert(table) { return { values(values) {
+          const stmt = { table, values }; stats.prepared.push(stmt); return stmt;
+        } }; },
+      };
+      const plan = await buildFreeVideoSoftwareInsertPlan(db, {
+        videoId, actorUserId, raw: ordered.map(row => row.label).join(","), now: NOW,
+      });
+      assert.equal(stats.reads, 1);
+      assert.deepEqual(plan.expectedChanges, [null, 2]);
+      assert.deepEqual(plan.statements, stats.prepared);
+      assert.equal(stats.prepared.length, 2);
+      assert.equal(stats.prepared[1].table, schema.videoSoftwares);
+      assert.deepEqual(stats.prepared[1].values, expectedLinks);
+      const guard = compiled(plan.statements[0]);
+      assert.equal(guard.params.length, 1);
+      assert.deepEqual(JSON.parse(guard.params[0]), expectedGuard,
+        "every distinct submitted key participates in transaction-time validation, including collapsed links");
+      assert.deepEqual(plan.audits, expectedLinks.map(row => ({
+        table_name: "video_softwares",
+        target_id: [row.video_id, row.software_id].map(encodeURIComponent).join(":"),
+        operation: "CREATE", before: null, after: { ...row }, actor_user_id: actorUserId,
+        context: "video-save:software", retention_class: "normal", strict: true,
+      })));
+    }
+  }
+});
