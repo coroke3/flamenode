@@ -103,6 +103,17 @@ test("T03 lost D1 commit acknowledgement never claims rollback or replays a comm
     assert.equal(committed.row.title, "Old Title", "restore did commit");
     assert.equal(committed.restored, "restored");
     assert.equal(committed.runs.filter(row => row.status === "success").length, 1);
+    // Record the first request before the second request accumulates counters.
+    // An ambiguous acknowledgement is neither a successful receipt nor proof
+    // of rollback. The fixture counts the separate failed-run persistence.
+    const budget = recordRestoreD1Budget(
+      "announcements_authjs_sqlite_session_lost_commit_ack",
+      ctx.stats, ctx.readTrace, "authjs_middleware_sqlite_fixture",
+    );
+    assert.equal(budget.d1_batches, 1);
+    assert.ok(budget.d1_standalone_runs >= 1,
+      "failed-run persistence after an ambiguous acknowledgement must be accounted for");
+    assert.equal(budget.over_s3_budget, true);
     // An explicit subsequent authorized request must be rejected as already
     // restored by durable history, never create another mutation batch.
     const again = await ctx.request(body());
@@ -2652,6 +2663,13 @@ test("T04 double failure: R2 precommit survives D1 rollback and unavailable comp
       && typeof entry.fence_token === "string"
       && entry.fence_token.length > 0,
     ), "failed compensation leaves the original R2 block in place");
+    const budget = recordRestoreD1Budget(
+      `${scenario.table}_failed_batch_compensation_unavailable`, ctx.stats, ctx.readTrace,
+    );
+    assert.equal(budget.d1_batches, 1);
+    assert.ok(budget.d1_standalone_runs >= 1,
+      "separate failed-run execution must be accounted for even when compensation fails");
+    assert.equal(budget.over_s3_budget, true);
   }
 });
 
