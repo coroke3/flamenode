@@ -235,7 +235,11 @@ if (runUnderRootTsx(import.meta.url)) {
       userRows = userRows.map((row) => {
         const activeId = normalizeXId(row.active_x_user_id);
         const active = activeId ? (byUser.get(row.id) ?? []).find((link) => normalizeXId(link.x_user_id) === activeId) : undefined;
-        return { ...row, active_x_name: active?.x_name ?? null };
+        return {
+          ...row,
+          active_x_name: active?.x_name ?? null,
+          linked_x_user_ids: (byUser.get(row.id) ?? []).map((link) => link.x_user_id),
+        };
       });
     }
     return { view: activeView, page: Math.floor(offset / pageSize) + 1, pageSize, total: activeView === "xid" ? totalXUsers : totalUsers, users: userRows, xUsers: xRows, permissionSettings };
