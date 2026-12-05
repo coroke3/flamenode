@@ -13,6 +13,10 @@ import type {
   AdminYoutubeSyncResponse,
 } from "@flamenode/contracts";
 import { derivePlaylistSyncHealth } from "./playlistHealth.ts";
+import { INTEGRITY_CHECK_IDS, runIntegrityCheckById } from "@flamenode/server-core/admin/integrityChecks";
+import { IntegrityCheckUnavailableError } from "@flamenode/server-core/admin/permissionIntegrityChecks";
+import { HEALTH_CHECK_IDS, runHealthCheckById } from "@flamenode/server-core/admin/healthChecks";
+import { dbMiddleware } from "../../middleware/db.ts";
 import { loadWorkerMonitoring } from "./workerMonitoring.ts";
 import {
   STATIC_BACKFILL_KINDS,
@@ -39,10 +43,90 @@ const MAX_YOUTUBE_SYNC_ROWS = 100;
 const YOUTUBE_SYNC_STALE_SECONDS = 14 * 24 * 60 * 60;
 /** ZERO_1102 S2: keep each list response under 64 KiB (payloads / errors are the large columns). */
 const MAX_OPS_LIST_BYTES = 48 * 1024;
+/** S2 bounds the entire serialized HTTP body, not just queue rows. */
+const MAX_OPS_HTTP_BYTES = 64 * 1024;
+/** Limit UTF-16 input lengths before JSON.stringify of untrusted D1/KV payloads (ZERO_1102 §4). */
+// Match the canonical backfill mutation reader's 64 KiB pre-parse KV limit.
+const MAX_OPS_KV_STATE_BYTES = 64 * 1024;
+// Mutation cursor validation is 128 UTF-16 code units, also for persisted KV.
+const MAX_OPS_BACKFILL_CURSOR_CODE_UNITS = 128;
+const MAX_OPS_ROW_TEXT_CODE_UNITS = 8192;
+/** Draft pre-transfer cap across the four displayed operational-health sample groups. */
+const MAX_OPERATIONAL_HEALTH_SAMPLE_BYTES = 10_000;
+const MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS = 1024;
+const OMITTED_BACKFILL_ERROR = "長いエラー詳細は応答サイズ上限のため省略しました。";
 const utf8Encoder = new TextEncoder();
 /** Serialized size in UTF-8 bytes (not UTF-16 units). Lists apply it to every row, the first included. */
 function utf8Size(value: unknown): number {
   return utf8Encoder.encode(JSON.stringify(value)).length;
+}
+
+/** Exact UTF-8 JSON envelope budget for fixed-shape diagnostic DTOs.
+ * The shell contains the original metadata/structure, with the measured
+ * string values replaced by empty strings. Do not stringify large bodies
+ * merely to reject them, and never truncate a persisted identifier.
+ */
+function boundedDiagnosticStringsFit(shell: unknown, strings: readonly string[], maxBytes = MAX_OPS_HTTP_BYTES): boolean {
+  let textUnits = 0;
+  for (const value of strings) {
+    textUnits += value.length;
+    if (textUnits > maxBytes) return false;
+  }
+  let remaining = maxBytes - utf8Size(shell);
+  if (remaining < textUnits) return false;
+  // Each UTF-16 unit occupies at most six escaped JSON bytes.
+  if (textUnits * 6 <= remaining) return true;
+  for (const value of strings) {
+    // Ordinary printable ASCII (except JSON quote/backslash) is already
+    // exact on the wire. Avoid temporary serialization and UTF-8 allocation.
+    if (!/[^\x20-\x21\x23-\x5b\x5d-\x7e]/.test(value)) {
+      remaining -= value.length;
+      if (remaining < 0) return false;
+      continue;
+    }
+    for (let offset = 0; offset < value.length;) {
+      let end = Math.min(offset + 4096, value.length);
+      // Keep surrogate pairs together; JSON.stringify escapes lone surrogates.
+      if (end < value.length) {
+        const high = value.charCodeAt(end - 1), low = value.charCodeAt(end);
+        if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) end--;
+      }
+      // Empty-string quotes are already in the shell. Each temporary
+      // serialized slice is at most 24 KiB plus its two quotes.
+      remaining -= utf8Size(value.slice(offset, end)) - 2;
+      if (remaining < 0) return false;
+      offset = end;
+    }
+  }
+  return true;
+}
+
+function diagnosticResponseFits(body: { results: readonly { samples: readonly string[] }[] }): boolean {
+  return boundedDiagnosticStringsFit({
+    ...body,
+    results: body.results.map((result) => ({ ...result, samples: result.samples.map(() => "") })),
+  }, body.results.flatMap((result) => result.samples));
+}
+
+/** Integrity result and issue records contain scalar DTO fields only.
+ * Replace every string (including optional links/SQL previews) in the
+ * shell; undefined properties retain JSON.stringify's omission semantics.
+ */
+function integrityResponseFits(body: AdminIntegrityResponse): boolean {
+  const strings: string[] = [];
+  const blank = (record: object) => Object.fromEntries(Object.entries(record).map(([key, value]) => {
+    if (typeof value !== "string") return [key, value];
+    strings.push(value);
+    return [key, ""];
+  }));
+  const shell = {
+    ...body,
+    results: body.results.map(({ issues, ...result }) => ({
+      ...blank(result),
+      issues: issues.map(blank),
+    })),
+  };
+  return boundedDiagnosticStringsFit(shell, strings);
 }
 
 const TERMINAL_FAILURE_STATUSES = ["failed", "dead_letter"];
@@ -84,7 +168,22 @@ function categoryCondition(category: string): string | null {
   }
 }
 
+// A lower bound across every forwarded TEXT field; exact JS DTO sizing remains authoritative.
+// For TEXT containing NUL, count only the bytes before the first NUL: a decoder
+// may truncate there. Allow for removal of one leading UTF-8 BOM as well.
+// BLOB/non-TEXT and invalid UTF-8 replacement expansion remain outside the guarantee.
+const NOTIFICATION_ROW_LOWER_BYTES = [
+  "id", "type", "status", "payload_json", "event_id", "recipient_user_id",
+  "last_error", "dedupe_key", "r_id", "r_discord_id", "r_name",
+].map((column) => `CASE
+  WHEN typeof(${column}) = 'text'
+  THEN COALESCE(NULLIF(instr(CAST(${column} AS BLOB), X'00'), 0) - 1,
+    length(CAST(${column} AS BLOB))) -
+    CASE WHEN substr(CAST(${column} AS BLOB), 1, 3) = X'EFBBBF' THEN 3 ELSE 0 END
+  ELSE 0 END`).join(" + ");
+const NOTIFICATION_LIST_COLUMNS = ["id","type","status","payload_json","event_id","recipient_user_id","attempt_count","next_attempt_at","created_at","last_error","dedupe_key","r_id","r_discord_id","r_name","r_notifications_enabled"] as const;
 interface NotificationJoinRow {
+  __payload_admitted: number;
   id: string;
   type: string;
   status: string | null;
@@ -102,18 +201,114 @@ interface NotificationJoinRow {
   r_notifications_enabled: number | null;
 }
 
+/** Project only SQL-owned columns. An unexpected provider property (including
+ * toJSON) must never become an admin DTO field or execute a getter. Keep
+ * existing legacy scalar/BLOB sizing semantics; do not coerce field values.
+ */
+function projectNotificationListReceipt(row: unknown): NotificationJoinRow {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error("invalid notification list receipt");
+  }
+  const own = (key: string) => {
+    const field = Object.getOwnPropertyDescriptor(row, key);
+    if (!field || !Object.hasOwn(field, "value")) {
+      throw new Error("invalid notification list receipt");
+    }
+    return field.value;
+  };
+  const admitted = own("__payload_admitted");
+  if (admitted === 0) return { __payload_admitted: 0 } as NotificationJoinRow;
+  if (admitted !== 1) throw new Error("invalid notification payload admission receipt");
+  return {
+    ...Object.fromEntries(NOTIFICATION_LIST_COLUMNS.map(key => [key, own(key)])),
+    __payload_admitted: 1,
+  } as NotificationJoinRow;
+}
+
+/** The SQL returns at most MAX_NOTIFICATIONS dense rows and at most one
+ * final exclusion marker. Read only own data properties, not provider
+ * iterators/accessors; an incomplete receipt must not look like an empty list.
+ */
+function decodeNotificationListReceipt(receipt: unknown): NotificationJoinRow[] {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new Error("invalid notification list receipt");
+  }
+  const result = Object.getOwnPropertyDescriptor(receipt, "results");
+  if (!result || !Object.hasOwn(result, "value") || !Array.isArray(result.value)) {
+    throw new Error("invalid notification list receipt");
+  }
+  const raw = result.value;
+  const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+  if (typeof length !== "number" || !Number.isSafeInteger(length) ||
+      length < 0 || length > MAX_NOTIFICATIONS) {
+    throw new Error("invalid notification list receipt");
+  }
+  const rows: NotificationJoinRow[] = [];
+  for (let index = 0; index < length; index++) {
+    const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+    if (!slot || !Object.hasOwn(slot, "value")) {
+      throw new Error("invalid notification list receipt");
+    }
+    const row = projectNotificationListReceipt(slot.value);
+    if (row.__payload_admitted === 0 && index !== length - 1) {
+      throw new Error("invalid notification payload admission receipt");
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** The aggregate SELECT always returns one row. Only four NULL sums
+ * plus COUNT = 0 establish an empty operational set. Missing or coercible
+ * provider fields cannot establish healthy notification counts.
+ */
+function decodeNotificationOperationalCounts(receipt: unknown): AdminNotificationsResponse["counts"] {
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new Error("invalid notification aggregate receipt");
+  }
+  const own = (key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(receipt, key);
+    if (!field || !Object.hasOwn(field, "value")) {
+      throw new Error("invalid notification aggregate receipt");
+    }
+    return field.value;
+  };
+  const values = [own("pending"), own("processing"), own("failed"), own("dead_letter")];
+  const unhealthy = own("unhealthy");
+  const count = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (unhealthy === 0 && values.every(value => value === null)) {
+    return { pending: 0, processing: 0, failed: 0, deadLetter: 0, unhealthyLease: 0 };
+  }
+  if (!count(unhealthy) || !values.every(count) || !values.some(value => value > 0) ||
+      unhealthy > values[1]!) {
+    throw new Error("invalid notification aggregate receipt");
+  }
+  return {
+    pending: values[0]!, processing: values[1]!, failed: values[2]!,
+    deadLetter: values[3]!, unhealthyLease: unhealthy,
+  };
+}
+
 export const adminOpsRoutes = new Hono<AppEnv>();
 
 // ---- /ops/notifications (notifications/page.tsx) ----
 // D1: session + list (recipient lookup joined in) + operational counts (incl. unhealthy leases) = 3 statements.
+// CURRENT lookupNotificationRecipients filters out empty recipient IDs; never join them.
 // CURRENT shows String(cause) when a query fails; this returns the fixed code "query_failed" instead.
 adminOpsRoutes.get("/notifications", async (c) => {
-  const statusQ = c.req.query("status") ?? "";
+  // CURRENT ignores ambiguous array-valued searchParams, even repeated equal keys.
+  const scalar = (name: string): string => {
+    const values = c.req.queries(name);
+    return values?.length === 1 ? values[0]! : "";
+  };
+  const statusQ = scalar("status");
   const status = (NOTIFICATION_STATUSES.includes(statusQ) ? statusQ : "all") as AdminNotificationsResponse["status"];
-  const typeFilter = (c.req.query("type") ?? "").trim();
-  const eventFilter = (c.req.query("event") ?? "").trim();
-  const qFilter = (c.req.query("q") ?? "").trim().slice(0, MAX_NOTIFICATION_QUERY_CHARS);
-  const catQ = (c.req.query("cat") ?? "").trim();
+  const typeFilter = scalar("type").trim();
+  const eventFilter = scalar("event").trim();
+  const qRaw = scalar("q").trim().slice(0, MAX_NOTIFICATION_QUERY_CHARS);
+  const qFilter = /[\uD800-\uDBFF]$/.test(qRaw) ? qRaw.slice(0, -1) : qRaw;
+  const catQ = scalar("cat").trim();
   const category = NOTIFICATION_CATEGORIES.includes(catQ) ? catQ : "all";
 
   const conditions: string[] = [];
@@ -155,25 +350,48 @@ adminOpsRoutes.get("/notifications", async (c) => {
   try {
     const [list, operational] = await Promise.all([
       c.env.DB.prepare(
-        "SELECT n.id AS id, n.type AS type, n.status AS status, n.payload_json AS payload_json, n.event_id AS event_id, " +
-          "n.recipient_user_id AS recipient_user_id, n.attempt_count AS attempt_count, n.next_attempt_at AS next_attempt_at, " +
-          "n.created_at AS created_at, n.last_error AS last_error, n.dedupe_key AS dedupe_key, " +
-          "u.id AS r_id, u.discord_id AS r_discord_id, u.name AS r_name, u.is_notification_enabled AS r_notifications_enabled " +
-          'FROM notification_outbox n LEFT JOIN "user" u ON u.id = n.recipient_user_id' +
-          where +
-          " ORDER BY n.created_at DESC LIMIT ?",
+        `WITH selected AS MATERIALIZED (
+          SELECT n.id AS id, n.type AS type, n.status AS status, n.payload_json AS payload_json, n.event_id AS event_id,
+            n.recipient_user_id AS recipient_user_id, n.attempt_count AS attempt_count, n.next_attempt_at AS next_attempt_at,
+            n.created_at AS created_at, n.last_error AS last_error, n.dedupe_key AS dedupe_key,
+            u.id AS r_id, u.discord_id AS r_discord_id, u.name AS r_name, u.is_notification_enabled AS r_notifications_enabled
+          FROM notification_outbox n LEFT JOIN "user" u ON u.id = n.recipient_user_id AND n.recipient_user_id <> ''
+          ${where} ORDER BY n.created_at DESC LIMIT ?
+        ), measured AS MATERIALIZED (
+          SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC) AS seq,
+            ${NOTIFICATION_ROW_LOWER_BYTES} AS lower_bytes FROM selected
+        ), prefix AS (
+          SELECT *, SUM(lower_bytes) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) AS prefix_bytes FROM measured
+        )
+        SELECT ${NOTIFICATION_LIST_COLUMNS.map(column =>
+          `CASE WHEN prefix_bytes <= ${MAX_OPS_LIST_BYTES} THEN ${column} END AS ${column}`).join(", ")},
+          CASE WHEN prefix_bytes <= ${MAX_OPS_LIST_BYTES} THEN 1 ELSE 0 END AS __payload_admitted
+        FROM prefix WHERE prefix_bytes - lower_bytes <= ${MAX_OPS_LIST_BYTES}
+        ORDER BY seq`,
       )
         .bind(...params, MAX_NOTIFICATIONS)
         .all<NotificationJoinRow>(),
       c.env.DB.prepare(
-        "SELECT " +
-          "SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending, " +
-          "SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing, " +
-          "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, " +
-          "SUM(CASE WHEN status = 'dead_letter' THEN 1 ELSE 0 END) AS dead_letter, " +
-          "(SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing' " +
-          "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) AS unhealthy " +
-          "FROM notification_outbox WHERE status IN ('pending', 'processing', 'failed', 'dead_letter')",
+        // Each status is disjoint and has a covering-index prefix. Count its
+        // range without evaluating four CASE expressions for every row.
+        // Preserve the predecessor's four NULL sums on an empty operational
+        // set; this exact receipt is required by the aggregate decoder.
+        `WITH counts AS MATERIALIZED (
+          SELECT
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'pending') AS pending,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing') AS processing,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'failed') AS failed,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'dead_letter') AS dead_letter,
+            (SELECT COUNT(*) FROM notification_outbox WHERE status = 'processing'
+              AND (lease_expires_at IS NULL OR lease_expires_at <= ?)) AS unhealthy
+        ), total AS (
+          SELECT *, pending + processing + failed + dead_letter AS operational_total FROM counts
+        )
+        SELECT CASE WHEN operational_total = 0 THEN NULL ELSE pending END AS pending,
+          CASE WHEN operational_total = 0 THEN NULL ELSE processing END AS processing,
+          CASE WHEN operational_total = 0 THEN NULL ELSE failed END AS failed,
+          CASE WHEN operational_total = 0 THEN NULL ELSE dead_letter END AS dead_letter,
+          unhealthy FROM total`,
       )
         .bind(now)
         .first<{
@@ -184,16 +402,16 @@ adminOpsRoutes.get("/notifications", async (c) => {
           unhealthy: number | null;
         }>(),
     ]);
-    counts = {
-      pending: Number(operational?.pending ?? 0),
-      processing: Number(operational?.processing ?? 0),
-      failed: Number(operational?.failed ?? 0),
-      deadLetter: Number(operational?.dead_letter ?? 0),
-      unhealthyLease: Number(operational?.unhealthy ?? 0),
-    };
+    counts = decodeNotificationOperationalCounts(operational);
     let used = 0;
-    for (const row of list.results) {
-      const { r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
+    for (const row of decodeNotificationListReceipt(list)) {
+      const { __payload_admitted, r_id, r_discord_id, r_name, r_notifications_enabled, ...rest } = row;
+      if (__payload_admitted === 0) {
+        // Exactly the first proven excluded row; no raw fields cross the D1 boundary.
+        truncated = true;
+        break;
+      }
+      if (__payload_admitted !== 1) throw new Error("invalid notification payload admission receipt");
       const entry = {
         ...rest,
         recipient:
@@ -206,8 +424,20 @@ adminOpsRoutes.get("/notifications", async (c) => {
               }
             : null,
       };
+      const remaining = MAX_OPS_LIST_BYTES - used;
+      // A JSON object's serialized size is at least its braces plus the escaped
+      // content of its string fields. Reject that lower bound before serializing
+      // a potentially huge joined row (including decoded legacy TEXT).
+      // Non-string provider values still use the exact existing DTO sizing.
+      const strings = [...Object.values(rest), ...Object.values(entry.recipient ?? {})]
+        .filter((value): value is string => typeof value === "string");
+      const textUnits = strings.reduce((sum, value) => sum + value.length, 0);
+      if (textUnits * 6 > remaining && !boundedDiagnosticStringsFit({}, strings, remaining)) {
+        truncated = true;
+        break;
+      }
       const size = utf8Size(entry);
-      if (used + size > MAX_OPS_LIST_BYTES) {
+      if (size > remaining) {
         truncated = true;
         break;
       }
@@ -215,10 +445,15 @@ adminOpsRoutes.get("/notifications", async (c) => {
       rows.push(entry);
     }
   } catch {
-    console.error("[adminRead] notifications query failed");
     rows = [];
     truncated = false;
     error = "query_failed";
+    // A diagnostic sink must not replace the fixed degraded response.
+    try {
+      console.error("[adminRead] notifications query failed");
+    } catch {
+      // Best effort; never surface a provider or diagnostic exception.
+    }
   }
 
   const body: AdminNotificationsResponse = { status, category, truncated, error, counts, rows };
@@ -226,48 +461,223 @@ adminOpsRoutes.get("/notifications", async (c) => {
 });
 
 // ---- /ops/health (health/page.tsx; src/lib/admin/healthChecks.ts runOperationalHealthChecks) ----
+// Preserve each existing ordered LIMIT 10 prefix and full window count, but return
+// only its first five displayed samples to Worker. Displayed rows still need byte admission.
 // Default view = the 5 operational checks, as ONE UNION ALL statement (session + 1; CURRENT 9 queries). A failure
 // is CURRENT's page error (Promise.all rejects): error "query_failed", no results.
 //
-// STOP (recorded, not implemented): ?deep=1 / ?run=1 runs the 22-check runHealthChecks(), which scans whole tables
-// (like_count drift loads every video with stored likes into JS, orphan joins, slot pairs). That cannot meet S2
-// (<= 3 statements, bounded LIMIT, 7 ms) and is a background-job (B) / build-time report, not an API read.
-// The API answers 501 for deep runs; the SPA must not link to it until that job exists.
+// Deep requests only return the allowlisted check catalog, without running unbounded checks.
+// Each selected diagnostic is requested separately by /ops/health/checks/:checkId.
+const OPERATIONAL_HEALTH_CHECK_IDS = [
+  "system_settings_single_row",
+  "notification_processing_stuck",
+  "notification_failed_volume",
+  "open_moderation_cases_overdue",
+  "x_id_merge_pending_stale",
+] as const;
+
+type OperationalHealthRow = {
+  check_id: string;
+  total_count: number;
+  a: string | null;
+  b: string | number | null;
+  c: string | null;
+  sample_admitted: 1;
+};
+
+/** Every group now has an explicit receipt, including zero matches.
+ * A missing/truncated/malformed result must not be rendered as healthy.
+ * Copy only own scalar data properties before formatting the diagnostic.
+ */
+function validateOperationalHealthRows(raw: unknown): OperationalHealthRow[] | null {
+  try {
+    if (!Array.isArray(raw)) return null;
+    const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+    if (!Number.isSafeInteger(length) || length < 5 || length > 21) return null;
+    const groups = new Map<string, OperationalHealthRow[]>();
+    const rows: OperationalHealthRow[] = [];
+    for (let index = 0; index < length; index++) {
+      const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!slot || !("value" in slot)) return null;
+      const row = slot.value;
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const read = (key: string): unknown => {
+        const field = Object.getOwnPropertyDescriptor(row, key);
+        if (!field || !("value" in field)) throw new Error("invalid_health_receipt");
+        return field.value;
+      };
+      const id = read("check_id");
+      const count = read("total_count");
+      const a = read("a"), b = read("b"), c = read("c");
+      const admitted = read("sample_admitted");
+      if (typeof id !== "string" || !OPERATIONAL_HEALTH_CHECK_IDS.some(key => key === id) ||
+          typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || admitted !== 1) return null;
+      if (id === "system_settings_single_row" || count === 0) {
+        if (a !== null || b !== null || c !== null) return null;
+      } else {
+        if (typeof a !== "string") return null;
+        if (id === "notification_processing_stuck") {
+          if (typeof b !== "number" || !Number.isSafeInteger(b) || c !== null) return null;
+        } else {
+          if ((b !== null && typeof b !== "string") ||
+              (id === "x_id_merge_pending_stale" ? c !== null && typeof c !== "string" : c !== null)) return null;
+        }
+      }
+      const snapshot = { check_id: id, total_count: count, a, b, c, sample_admitted: 1 } as OperationalHealthRow;
+      const group = groups.get(id) ?? [];
+      group.push(snapshot);
+      groups.set(id, group);
+      rows.push(snapshot);
+    }
+    for (const id of OPERATIONAL_HEALTH_CHECK_IDS) {
+      const group = groups.get(id);
+      if (!group) return null;
+      const count = group[0].total_count;
+      const expected = id === "system_settings_single_row" ? 1 : Math.max(1, Math.min(count, 5));
+      if (group.length !== expected || group.some(row => row.total_count !== count)) return null;
+      if (id !== "system_settings_single_row" && count > 0 &&
+          new Set(group.map(row => row.a)).size !== group.length) return null;
+    }
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
 adminOpsRoutes.get("/health", async (c) => {
-  const statusQ = c.req.query("status");
+  // CURRENT Next searchParams supplies arrays for repeated keys. Only a
+  // single scalar value selects a filter or explicitly opts in to a deep run.
+  const statuses = c.req.queries("status");
+  const statusQ = statuses?.length === 1 ? statuses[0] : undefined;
   const status = statusQ === "warn" || statusQ === "info" || statusQ === "ok" ? statusQ : "all";
-  if (c.req.query("deep") === "1" || c.req.query("run") === "1") {
-    return c.json({ error: "deep_unsupported" }, 501);
+  const deep = c.req.queries("deep");
+  const run = c.req.queries("run");
+  if ((deep?.length === 1 && deep[0] === "1") || (run?.length === 1 && run[0] === "1")) {
+    return c.json({ status, results: [], error: null, checkIds: [...HEALTH_CHECK_IDS] } satisfies AdminHealthResponse);
   }
   const now = Math.floor(Date.now() / 1000);
   let results: AdminHealthResponse["results"] = [];
   let error: AdminHealthResponse["error"] = null;
   try {
-    const { results: rows } = await c.env.DB.prepare(
-      `SELECT 'system_settings_single_row' AS check_id, COUNT(*) AS total_count, NULL AS a, NULL AS b, NULL AS c FROM system_settings
-       UNION ALL
-       SELECT 'notification_processing_stuck', total_count, id, processing_started_at, NULL FROM (
-         SELECT id, processing_started_at, COUNT(*) OVER() AS total_count FROM notification_outbox
-          WHERE status = 'processing' AND processing_started_at IS NOT NULL AND processing_started_at < ?1
-          ORDER BY processing_started_at LIMIT 10)
-       UNION ALL
-       SELECT 'notification_failed_volume', total_count, id, type, NULL FROM (
-         SELECT id, type, COUNT(*) OVER() AS total_count FROM notification_outbox
-          WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10)
-       UNION ALL
-       SELECT 'open_moderation_cases_overdue', total_count, id, video_id, NULL FROM (
-         SELECT id, video_id, COUNT(*) OVER() AS total_count FROM video_moderation_cases
-          WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2 ORDER BY due_at LIMIT 10)
-       UNION ALL
-       SELECT 'x_id_merge_pending_stale', total_count, id, source_x_user_id, target_x_user_id FROM (
-         SELECT id, source_x_user_id, target_x_user_id, COUNT(*) OVER() AS total_count FROM x_identity_requests
-          WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3 ORDER BY requested_at LIMIT 10)`,
+    const { results: rawRows } = await c.env.DB.prepare(
+      `WITH diagnostic_rows AS MATERIALIZED (
+         SELECT 0 AS group_order, 0 AS sample_order,
+                'system_settings_single_row' AS check_id, COUNT(*) AS total_count,
+                NULL AS a, NULL AS b, NULL AS c, 0 AS sample_bytes, 1 AS sample_types_ok
+           FROM system_settings
+         UNION ALL
+         SELECT 1, sample_order, 'notification_processing_stuck', total_count, id, processing_started_at, NULL,
+                length(CAST(id AS BLOB)) + length(CAST(processing_started_at AS BLOB)),
+                CASE WHEN typeof(id) = 'text' AND typeof(processing_started_at) = 'integer' THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, processing_started_at, total_count,
+                  ROW_NUMBER() OVER (ORDER BY processing_started_at) AS sample_order
+           FROM (
+             SELECT id, processing_started_at, COUNT(*) OVER() AS total_count
+               FROM notification_outbox
+              WHERE status = 'processing' AND processing_started_at IS NOT NULL AND processing_started_at < ?1
+              ORDER BY processing_started_at LIMIT 10
+           )
+           ORDER BY sample_order
+           LIMIT 5
+         )
+         UNION ALL
+         SELECT 2, sample_order, 'notification_failed_volume', total_count, id, type, NULL,
+                length(CAST(id AS BLOB)) + COALESCE(length(CAST(type AS BLOB)), 0),
+                CASE WHEN typeof(id) = 'text' AND (type IS NULL OR typeof(type) = 'text') THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, type, total_count,
+                  ROW_NUMBER() OVER (ORDER BY created_at DESC) AS sample_order
+           FROM (
+             SELECT id, type, created_at, COUNT(*) OVER() AS total_count
+               FROM notification_outbox
+              WHERE status = 'failed'
+              ORDER BY created_at DESC LIMIT 10
+           )
+           ORDER BY sample_order
+           LIMIT 5
+         )
+         UNION ALL
+         SELECT 3, sample_order, 'open_moderation_cases_overdue', total_count, id, video_id, NULL,
+                length(CAST(id AS BLOB)) + COALESCE(length(CAST(video_id AS BLOB)), 0),
+                CASE WHEN typeof(id) = 'text' AND (video_id IS NULL OR typeof(video_id) = 'text') THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, video_id, total_count,
+                  ROW_NUMBER() OVER (ORDER BY due_at) AS sample_order
+           FROM (
+             SELECT id, video_id, due_at, COUNT(*) OVER() AS total_count
+               FROM video_moderation_cases
+              WHERE status = 'open' AND due_at IS NOT NULL AND due_at < ?2
+              ORDER BY due_at LIMIT 10
+           )
+           ORDER BY sample_order
+           LIMIT 5
+         )
+         UNION ALL
+         SELECT 4, sample_order, 'x_id_merge_pending_stale', total_count, id, source_x_user_id, target_x_user_id,
+                length(CAST(id AS BLOB)) +
+                  COALESCE(length(CAST(source_x_user_id AS BLOB)), 0) +
+                  COALESCE(length(CAST(target_x_user_id AS BLOB)), 0),
+                CASE WHEN typeof(id) = 'text'
+                       AND (source_x_user_id IS NULL OR typeof(source_x_user_id) = 'text')
+                       AND (target_x_user_id IS NULL OR typeof(target_x_user_id) = 'text')
+                     THEN 1 ELSE 0 END
+         FROM (
+           SELECT id, source_x_user_id, target_x_user_id, total_count,
+                  ROW_NUMBER() OVER (ORDER BY requested_at) AS sample_order
+           FROM (
+             SELECT id, source_x_user_id, target_x_user_id, requested_at,
+                    COUNT(*) OVER() AS total_count
+               FROM x_identity_requests
+              WHERE request_type = 'merge' AND status = 'pending' AND requested_at < ?3
+              ORDER BY requested_at LIMIT 10
+           )
+           ORDER BY sample_order
+           LIMIT 5
+         )
+       ), sample_summary AS MATERIALIZED (
+         SELECT COALESCE(SUM(sample_bytes), 0) AS total_sample_bytes,
+                COALESCE(MIN(sample_types_ok), 1) AS all_sample_types_ok
+           FROM diagnostic_rows
+       ), check_catalog(group_order, check_id) AS (
+         VALUES (0, 'system_settings_single_row'),
+                (1, 'notification_processing_stuck'),
+                (2, 'notification_failed_volume'),
+                (3, 'open_moderation_cases_overdue'),
+                (4, 'x_id_merge_pending_stale')
+       )
+       SELECT check_catalog.check_id, COALESCE(diagnostic_rows.total_count, 0) AS total_count,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN diagnostic_rows.a END AS a,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN diagnostic_rows.b END AS b,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN diagnostic_rows.c END AS c,
+              CASE WHEN sample_summary.total_sample_bytes <= ?4 AND sample_summary.all_sample_types_ok = 1
+                   THEN 1 ELSE 0 END AS sample_admitted
+         FROM check_catalog CROSS JOIN sample_summary
+         LEFT JOIN diagnostic_rows ON diagnostic_rows.group_order = check_catalog.group_order
+        ORDER BY check_catalog.group_order, diagnostic_rows.sample_order`,
     )
-      .bind(now - 15 * 60, now, now - 7 * 86400)
-      .all<{ check_id: string; total_count: number | null; a: string | null; b: string | number | null; c: string | null }>();
+      .bind(now - 15 * 60, now, now - 7 * 86400, MAX_OPERATIONAL_HEALTH_SAMPLE_BYTES)
+      .all<{
+        check_id: string;
+        total_count: number | null;
+        a: string | null;
+        b: string | number | null;
+        c: string | null;
+        sample_admitted: number | null;
+      }>();
+    const rows = validateOperationalHealthRows(rawRows);
+    if (!rows) {
+      // Never certify a missing group or a partial sample as healthy.
+      return c.json({ error: "unavailable" }, 503);
+    }
     const of = (id: string) => rows.filter((row) => row.check_id === id);
-    const count = (id: string) => Number(of(id)[0]?.total_count ?? 0);
-    const samples = (id: string, fn: (r: (typeof rows)[number]) => string) => of(id).slice(0, 5).map(fn);
+    // The validator proved a nonempty receipt for each fixed check.
+    const count = (id: string) => of(id)[0].total_count;
+    const samples = (id: string, fn: (r: NonNullable<typeof rows>[number]) => string) =>
+      of(id).filter(row => row.total_count > 0).map(fn);
     const stuck = count("notification_processing_stuck");
     const failed = count("notification_failed_volume");
     const overdue = count("open_moderation_cases_overdue");
@@ -314,20 +724,56 @@ adminOpsRoutes.get("/health", async (c) => {
     results = [];
   }
   const body: AdminHealthResponse = { status, results, error };
+  if (!diagnosticResponseFits(body)) {
+    return c.json({ error: "unavailable" }, 503);
+  }
+  return c.json(body);
+});
+
+// MIG-0626 U06: One existing CURRENT health check per admin-only request; unknown IDs fail closed.
+adminOpsRoutes.get("/health/checks/:checkId", dbMiddleware, async (c) => {
+  const id = c.req.param("checkId");
+  if (!id || !HEALTH_CHECK_IDS.some((checkId) => checkId === id)) {
+    return c.json({ error: "not_found" }, 404);
+  }
+  // Invoke the selected CURRENT check unchanged. Only the serialized HTTP
+  // envelope is bounded here; SQL receipt alternatives remain staged pending
+  // their Work Order decision / CPU gate. This does not perform D-03 cutover.
+  const result = await runHealthCheckById(c.get("db"), id);
+  const body: AdminHealthResponse = { status: "all", results: result ? [result] : [], error: null };
+  if (!diagnosticResponseFits(body)) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   return c.json(body);
 });
 
 // ---- /ops/integrity (health/integrity/page.tsx; src/lib/admin/integrityChecks.ts) ----
-// CURRENT renders only the "run" prompt without ?run=1 (no query), and with ?run=1 runs 28 table-scanning checks
-// (runIntegrityChecks, ~910 lines of check definitions) in one page load.
-//
-// STOP (recorded, not implemented): 28 scans cannot fit one S2 request (<= 3 D1 statements). The run=1 view is answered
-// 501. Follow-up design (not built here): GET /ops/integrity/:checkId, one window-count statement per check
-// (session + 1, LIMIT 10 sample), called one by one by the SPA; this needs the 28 makeCheck definitions ported from
-// drizzle sql`` fragments to plain SQL with a per-check parity test.
+// MIG-0626 U05: CURRENT exposes the full read-only result set. To fit the S2 request
+// budget, return an allowlisted check ID catalog and execute only the requested check.
+// The enclosing adminReadRoutes guard enforces session -> non-banned -> admin.
 adminOpsRoutes.get("/integrity", (c) => {
-  if (c.req.query("run") === "1") return c.json({ error: "integrity_run_unsupported" }, 501);
-  const body: AdminIntegrityResponse = { ran: false, results: [] };
+  const body: AdminIntegrityResponse = { ran: false, results: [], checkIds: [...INTEGRITY_CHECK_IDS] };
+  return c.json(body);
+});
+
+adminOpsRoutes.get("/integrity/:checkId", dbMiddleware, async (c) => {
+  const id = c.req.param("checkId");
+  if (!id || !INTEGRITY_CHECK_IDS.some((checkId) => checkId === id)) {
+    return c.json({ error: "not_found" }, 404);
+  }
+  let result;
+  try {
+    result = await runIntegrityCheckById(c.get("db"), id);
+  } catch (error) {
+    if (error instanceof IntegrityCheckUnavailableError) return c.json({ error: "unavailable" }, 503);
+    throw error;
+  }
+  const body: AdminIntegrityResponse = { ran: true, results: result ? [result] : [] };
+  // Bound the exact escaped UTF-8 envelope before serializing it as a whole.
+  // Do not truncate identifiers, action links or integrity counts.
+  if (!integrityResponseFits(body)) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   return c.json(body);
 });
 
@@ -341,6 +787,8 @@ adminOpsRoutes.get("/integrity", (c) => {
 // the object state (head) is returned and the SPA shows the rest as "not evaluated" until MIG-0627.
 const MAX_STATIC_QUEUE_ROWS = 80;
 const MAX_BACKFILL_FAILURE_ROWS = 20;
+/** 3 recognized kinds × 4 actionable queue states; aggregate result has at most 12 rows. */
+const MAX_BACKFILL_COUNT_ROWS = 12;
 /** CURRENT src/lib/operationMode/policy.ts STATIC_REBUILD_ITEMS_PER_RUN (json-generator runs 1 target per run). */
 const STATIC_REBUILD_ITEMS_PER_RUN = 1;
 const SHARED_INPUT_OBJECTS = [
@@ -358,32 +806,68 @@ function backfillKindFromReason(reason: string): StaticBackfillKind | null {
 }
 
 adminOpsRoutes.get("/static-builds", async (c) => {
+  let oversizedKvState = false;
   const [queue, aggregates, backfillState, sharedInputs] = await Promise.all([
     c.env.DB.prepare(
-      "SELECT id, status, target_type, target_id, reason, priority, attempt_count, updated_at, error " +
-        "FROM static_rebuild_queue ORDER BY updated_at DESC LIMIT ?",
+      "SELECT id, status, target_type, target_id, reason, priority, attempt_count, updated_at, " +
+        "substr(error, 1, ?) AS error FROM static_rebuild_queue ORDER BY updated_at DESC LIMIT ?",
     )
-      .bind(MAX_STATIC_QUEUE_ROWS)
+      .bind(MAX_OPS_ROW_TEXT_CODE_UNITS + 1, MAX_STATIC_QUEUE_ROWS)
       .all<AdminStaticBuildsResponse["rows"][number]>(),
     c.env.DB.prepare(
-      `SELECT 'bf_count' AS kind, reason AS a, status AS b, COUNT(*) AS n
-         FROM static_rebuild_queue WHERE reason LIKE 'backfill_%' GROUP BY reason, status
+      `SELECT 'bf_count' AS kind, a, b, n FROM (
+         SELECT CASE
+           WHEN reason = 'backfill_video_v2' OR reason GLOB 'backfill_video_v2_*' THEN 'backfill_video_v2'
+           WHEN reason = 'backfill_user_profile' OR reason GLOB 'backfill_user_profile_*' THEN 'backfill_user_profile'
+           WHEN reason = 'backfill_event_crew' OR reason GLOB 'backfill_event_crew_*' THEN 'backfill_event_crew'
+         END AS a, status AS b, COUNT(*) AS n
+         FROM static_rebuild_queue
+         WHERE status IN ('pending', 'processing', 'failed', 'dead_letter')
+           AND (
+             reason = 'backfill_video_v2' OR reason GLOB 'backfill_video_v2_*'
+             OR reason = 'backfill_user_profile' OR reason GLOB 'backfill_user_profile_*'
+             OR reason = 'backfill_event_crew' OR reason GLOB 'backfill_event_crew_*'
+           )
+         GROUP BY a, b
+         LIMIT ?)
        UNION ALL
        SELECT 'bf_fail' AS kind, reason AS a, error AS b, NULL AS n FROM (
-         SELECT reason, error FROM static_rebuild_queue
-          WHERE reason LIKE 'backfill_%' AND status IN ('failed', 'dead_letter')
+         SELECT reason, substr(error, 1, ?) AS error FROM static_rebuild_queue
+          WHERE status IN ('failed', 'dead_letter')
+            AND (
+              reason = 'backfill_video_v2' OR reason GLOB 'backfill_video_v2_*'
+              OR reason = 'backfill_user_profile' OR reason GLOB 'backfill_user_profile_*'
+              OR reason = 'backfill_event_crew' OR reason GLOB 'backfill_event_crew_*'
+            )
           ORDER BY updated_at DESC LIMIT ?)
        UNION ALL
        SELECT 'count' AS kind, status AS a, NULL AS b, COUNT(*) AS n FROM static_rebuild_queue GROUP BY status
        UNION ALL
        SELECT 'mode' AS kind, operation_mode AS a, NULL AS b, NULL AS n FROM (SELECT operation_mode FROM system_settings LIMIT 1)`,
     )
-      .bind(MAX_BACKFILL_FAILURE_ROWS)
+      .bind(MAX_BACKFILL_COUNT_ROWS, MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS + 1, MAX_BACKFILL_FAILURE_ROWS)
       .all<{ kind: string; a: string | null; b: string | null; n: number | null }>(),
     (async () => {
       try {
         const raw = await c.env.KV?.get(STATIC_BACKFILL_KV_KEY);
-        return raw ? parseStaticBackfillState(JSON.parse(raw)) : createEmptyStaticBackfillState();
+        if (raw && (
+          raw.length > MAX_OPS_KV_STATE_BYTES ||
+          utf8Encoder.encode(raw).byteLength > MAX_OPS_KV_STATE_BYTES
+        )) {
+          // Reject oversize stored state BEFORE JSON.parse, as the S3 writer does.
+          oversizedKvState = true;
+          return createEmptyStaticBackfillState();
+        }
+        const state = raw ? parseStaticBackfillState(JSON.parse(raw)) : createEmptyStaticBackfillState();
+        if (STATIC_BACKFILL_KINDS.some(
+          (kind) => (state.runs[kind].cursor?.length ?? 0) > MAX_OPS_BACKFILL_CURSOR_CODE_UNITS,
+        )) {
+          // A resume token rejected by POST must never be offered as a working
+          // continuation token by GET. Do not shorten or silently replace it.
+          oversizedKvState = true;
+          return createEmptyStaticBackfillState();
+        }
+        return state;
       } catch {
         return createEmptyStaticBackfillState();
       }
@@ -400,6 +884,10 @@ adminOpsRoutes.get("/static-builds", async (c) => {
       }),
     ),
   ]);
+
+  if (oversizedKvState) {
+    return c.json({ error: "unavailable" }, 503);
+  }
 
   const counts = { pending: 0, processing: 0, failed: 0, dead_letter: 0, done: 0 };
   let operationMode = resolveOperationMode(null);
@@ -423,36 +911,62 @@ adminOpsRoutes.get("/static-builds", async (c) => {
       if (row.b === "failed" || row.b === "dead_letter") backfillQueue[kind].failed += count;
     }
   }
+  let truncated = false;
   for (const row of aggregates.results) {
     if (row.kind !== "bf_fail") continue;
     const kind = backfillKindFromReason(String(row.a ?? ""));
     if (!kind || backfillQueue[kind].lastError || !row.b) continue;
-    backfillQueue[kind].lastError = row.b;
+    // Prevent a giant provider diagnostic from being stringified or sent in
+    // the admin response. Keep ordinary error messages intact.
+    if (row.b.length > MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS) {
+      backfillQueue[kind].lastError = OMITTED_BACKFILL_ERROR;
+      truncated = true;
+    } else {
+      backfillQueue[kind].lastError = row.b;
+    }
   }
 
-  // ZERO_1102 S2: response <= 64 KiB (the queue rows carry error text).
-  const rows: AdminStaticBuildsResponse["rows"] = [];
-  let used = 0;
-  let truncated = false;
-  for (const row of queue.results) {
-    const size = utf8Size(row);
-    if (used + size > MAX_OPS_LIST_BYTES) {
-      truncated = true;
-      break;
-    }
-    used += size;
-    rows.push(row);
-  }
+  // Budget the complete JSON envelope FIRST, before adding the row list.
+  // This avoids O(rows²) serialization and never serializes an oversized
+  // persisted KV cursor or provider error to check whether it was oversized.
   const body: AdminStaticBuildsResponse = {
     operationMode,
-    maxItemsPerRun: STATIC_REBUILD_ITEMS_PER_RUN,
+    // CURRENT getStaticRebuildPolicy stops the generator in maintenance.
+    // Keep the read-only advertised limit consistent with that policy.
+    maxItemsPerRun: operationMode === "maintenance" ? 0 : STATIC_REBUILD_ITEMS_PER_RUN,
     counts,
     backfillState,
     backfillQueue,
     sharedInputs,
     truncated,
-    rows,
+    rows: [],
   };
+  const headerBytes = utf8Size(body);
+  if (headerBytes > MAX_OPS_HTTP_BYTES) {
+    // A continuation cursor is actionable; never shorten it to fit an HTTP body.
+    return c.json({ error: "unavailable" }, 503);
+  }
+  const availableRowBytes = Math.min(MAX_OPS_LIST_BYTES, MAX_OPS_HTTP_BYTES - headerBytes);
+  let used = 0;
+  for (const row of queue.results) {
+    // A single D1 string can exceed the entire S2 JSON serialization limit.
+    // Count input code units before JSON.stringify (control chars may expand
+    // to 6 escaped ASCII bytes per UTF-16 unit).
+    const textUnits = Object.values(row).reduce<number>(
+      (sum, value) => sum + (typeof value === "string" ? value.length : 0), 0,
+    );
+    if (textUnits > MAX_OPS_ROW_TEXT_CODE_UNITS) {
+      body.truncated = true;
+      break;
+    }
+    const size = utf8Size(row) + (body.rows.length === 0 ? 0 : 1);
+    if (used + size > availableRowBytes) {
+      body.truncated = true;
+      break;
+    }
+    used += size;
+    body.rows.push(row);
+  }
   return c.json(body);
 });
 
@@ -525,10 +1039,75 @@ const SECURITY_SELECTS: Record<Exclude<SecurityCheckId, "custom_page_dangerous_h
     "AND NOT EXISTS (SELECT 1 FROM x_user_account_links link WHERE link.x_user_id = x_users.id) LIMIT 10)",
 };
 
-function securityResult(id: SecurityCheckId, rows: Array<{ total_count: number | null; a: string | null; b: string | null }>): SecurityResult {
-  const count = Number(rows[0]?.total_count ?? 0);
+type DynamicSecurityCheckId = keyof typeof SECURITY_SELECTS;
+type SecurityReceiptRow = { check_id: DynamicSecurityCheckId; total_count: number; a: string | null; b: string | null };
+
+/** The bounded sample SELECTs keep their existing predicates and LIMITs.
+ * Materialize them once and add a zero-count sentinel only for a missing
+ * group, so an empty provider receipt cannot masquerade as healthy.
+ * The token aggregate already returns exactly one row on valid execution.
+ */
+function securityGroupQuery(group: readonly DynamicSecurityCheckId[]): string {
+  const catalog = group.map(id => "('" + id + "')").join(", ");
+  return "WITH selected AS MATERIALIZED (" + group.map(id => SECURITY_SELECTS[id]).join(" UNION ALL ") +
+    "), checks(check_id) AS (VALUES " + catalog + ") " +
+    "SELECT check_id, total_count, a, b FROM selected UNION ALL " +
+    "SELECT checks.check_id, 0, NULL, NULL FROM checks " +
+    "WHERE NOT EXISTS (SELECT 1 FROM selected WHERE selected.check_id = checks.check_id)";
+}
+
+function validateSecurityGroup(raw: unknown, group: readonly DynamicSecurityCheckId[]): Map<string, SecurityReceiptRow[]> | null {
+  try {
+    if (!Array.isArray(raw)) return null;
+    const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+    const cap = group.reduce((n, id) => n + (id === "access_token_not_null" ? 1 : 10), 0);
+    if (!Number.isSafeInteger(length) || length < group.length || length > cap) return null;
+    const result = new Map<string, SecurityReceiptRow[]>();
+    for (let index = 0; index < length; index++) {
+      const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!slot || !("value" in slot)) return null;
+      const row = slot.value;
+      if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+      const read = (key: string): unknown => {
+        const field = Object.getOwnPropertyDescriptor(row, key);
+        if (!field || !("value" in field)) throw new Error("invalid_security_receipt");
+        return field.value;
+      };
+      const id = read("check_id");
+      const count = read("total_count");
+      const a = read("a"), b = read("b");
+      if (typeof id !== "string" || !group.some(key => key === id) ||
+          typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return null;
+      if (id === "access_token_not_null" || count === 0) {
+        if (a !== null || b !== null) return null;
+      } else if (typeof a !== "string" ||
+                 (id === "orphan_approved_xid" ? b !== null : typeof b !== "string")) {
+        return null;
+      }
+      const rows = result.get(id) ?? [];
+      rows.push({ check_id: id, total_count: count, a, b } as SecurityReceiptRow);
+      result.set(id, rows);
+    }
+    for (const id of group) {
+      const rows = result.get(id);
+      if (!rows) return null;
+      const count = rows[0].total_count;
+      const expected = id === "access_token_not_null" ? 1 : Math.max(1, Math.min(10, count));
+      if (rows.length !== expected || rows.some(row => row.total_count !== count)) return null;
+      if (id !== "access_token_not_null" && count > 0 &&
+          new Set(rows.map(row => row.a)).size !== rows.length) return null;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+function securityResult(id: SecurityCheckId, rows: SecurityReceiptRow[]): SecurityResult {
+  const count = rows[0].total_count;
   const label = SECURITY_LABELS[id];
-  const sample = (fn: (r: { a: string | null; b: string | null }) => string) => rows.slice(0, 5).map(fn);
+  const sample = (fn: (r: { a: string | null; b: string | null }) => string) =>
+    count === 0 ? [] : rows.slice(0, 5).map(fn);
   switch (id) {
     case "access_token_not_null":
       return {
@@ -571,9 +1150,12 @@ function securityResult(id: SecurityCheckId, rows: Array<{ total_count: number |
 }
 
 adminOpsRoutes.get("/security", async (c) => {
-  const statusQ = c.req.query("status");
+  // CURRENT Next searchParams rejects array-valued opt-ins and status filters.
+  const statuses = c.req.queries("status");
+  const statusQ = statuses?.length === 1 ? statuses[0] : undefined;
   const status = statusQ === "warn" || statusQ === "info" || statusQ === "ok" ? statusQ : "all";
-  const shouldRun = c.req.query("run") === "1";
+  const run = c.req.queries("run");
+  const shouldRun = run?.length === 1 && run[0] === "1";
   if (!shouldRun) {
     const idle: AdminSecurityResponse = { status, ran: false, results: [], error: null };
     return c.json(idle);
@@ -586,10 +1168,11 @@ adminOpsRoutes.get("/security", async (c) => {
   const byId = new Map<string, SecurityResult>();
   for (const group of groups) {
     try {
-      const { results } = await c.env.DB.prepare(group.map((id) => SECURITY_SELECTS[id]).join(" UNION ALL "))
-        .all<{ check_id: string; total_count: number | null; a: string | null; b: string | null }>();
+      const { results } = await c.env.DB.prepare(securityGroupQuery(group)).all();
+      const receipt = validateSecurityGroup(results, group);
+      if (!receipt) throw new Error("invalid_security_group_receipt");
       for (const id of group) {
-        byId.set(id, securityResult(id, results.filter((row) => row.check_id === id)));
+        byId.set(id, securityResult(id, receipt.get(id)!));
       }
     } catch {
       console.error("[adminRead] security check group failed");
@@ -630,18 +1213,190 @@ adminOpsRoutes.get("/security", async (c) => {
     },
   ];
   const body: AdminSecurityResponse = { status, ran: true, results, error: null };
+  if (!diagnosticResponseFits(body)) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   return c.json(body);
 });
 
 // ---- /ops/youtube-playlists (youtube-sync/playlists/page.tsx) ----
-// D1: session + configured events (LIMIT 101) + per-event counts for the visible <= 100 events (one statement,
-// ids passed as one json_each bind; CURRENT chunks the same ids by 80). Rows are ordered by derived health priority.
+// D1: session + ONE configured-prefix/count read (LIMIT 101, aggregate <=100).
+// Both configuration and counts use the same SQLite statement snapshot.
+// Playlist items are not unique by YouTube video ID. The indexed EXISTS
+// avoids multiplying linked/eligible rows by duplicate playlist entries.
+// video_events PRIMARY KEY(video_id,event_id) and videos PRIMARY KEY(id)
+// ensure at most one matched video row per event. With the EXISTS semijoin,
+// COUNT(CASE ... THEN v.id END) equals CURRENT COUNT(DISTINCT ...) without
+// three temporary DISTINCT trees. Keep NULL/orphan and empty-YouTube-ID
+// semantics: linked, eligible and synced use their original predicates.
 const MAX_PLAYLIST_SYNC_ROWS = 100;
+
+/** Preserve the CURRENT selected prefix/order, but do not transfer the
+ * 101st sentinel's payload or an over-budget visible set. Charge actual
+ * SQLite TEXT/BLOB bytes even in legacy numeric-affinity fields. The later
+ * exact JSON envelope guard includes counts, health, escaping and filters.
+ * The raw cap is not a claim about the complete hosted D1 wire envelope.
+ */
+function buildYoutubePlaylistConfigSql(where: string): string {
+  return `WITH selected AS MATERIALIZED (
+      SELECT s.event_id AS event_id, e.title AS event_title, s.playlist_id AS playlist_id, s.enabled AS enabled,
+      s.sync_mode AS sync_mode, s.sync_interval_minutes AS sync_interval_minutes, s.sync_status AS sync_status,
+      s.next_sync_at AS next_sync_at, s.last_synced_at AS last_synced_at, s.last_full_scan_at AS last_full_scan_at,
+      s.last_error AS last_error FROM event_youtube_playlist_sync s INNER JOIN events e ON e.id = s.event_id${where} ORDER BY CASE s.sync_status WHEN 'failed' THEN 4 WHEN 'deferred' THEN 3 WHEN 'scanning' THEN 2 ELSE 1 END DESC, s.next_sync_at ASC, e.title ASC LIMIT ?
+    ), numbered AS MATERIALIZED (
+      SELECT selected.*, ROW_NUMBER() OVER (
+        ORDER BY CASE sync_status WHEN 'failed' THEN 4 WHEN 'deferred' THEN 3 WHEN 'scanning' THEN 2 ELSE 1 END DESC,
+          next_sync_at ASC, event_title ASC
+      ) AS ordinal FROM selected
+    ), admission AS (
+      SELECT COALESCE(SUM(CASE WHEN typeof(event_id) IN ('text','blob') THEN length(CAST(event_id AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(event_title) IN ('text','blob') THEN length(CAST(event_title AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(playlist_id) IN ('text','blob') THEN length(CAST(playlist_id AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(enabled) IN ('text','blob') THEN length(CAST(enabled AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(sync_mode) IN ('text','blob') THEN length(CAST(sync_mode AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(sync_interval_minutes) IN ('text','blob') THEN length(CAST(sync_interval_minutes AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(sync_status) IN ('text','blob') THEN length(CAST(sync_status AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(next_sync_at) IN ('text','blob') THEN length(CAST(next_sync_at AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(last_synced_at) IN ('text','blob') THEN length(CAST(last_synced_at AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(last_full_scan_at) IN ('text','blob') THEN length(CAST(last_full_scan_at AS BLOB)) ELSE 0 END +
+        CASE WHEN typeof(last_error) IN ('text','blob') THEN length(CAST(last_error AS BLOB)) ELSE 0 END), 0) AS raw_text_bytes,
+        ? AS max_raw_text_bytes,
+        COALESCE(MIN(CASE WHEN
+          typeof(event_id) = 'text' AND typeof(event_title) = 'text'
+          AND typeof(sync_mode) = 'text' AND typeof(sync_status) = 'text'
+          AND typeof(playlist_id) IN ('text','null') AND typeof(last_error) IN ('text','null')
+          AND typeof(enabled) IN ('integer','real') AND typeof(sync_interval_minutes) IN ('integer','real')
+          AND typeof(next_sync_at) IN ('integer','real','null')
+          AND typeof(last_synced_at) IN ('integer','real','null')
+          AND typeof(last_full_scan_at) IN ('integer','real','null')
+        THEN 1 ELSE 0 END), 1) AS storage_valid
+      FROM numbered WHERE ordinal <= ${MAX_PLAYLIST_SYNC_ROWS}
+    ), admitted_ids AS MATERIALIZED (
+      SELECT numbered.event_id FROM numbered CROSS JOIN admission
+      WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS}
+        AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1
+        AND numbered.event_id <> ''
+    ), counts AS MATERIALIZED (
+      SELECT ve.event_id,
+        COUNT(CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
+        COUNT(CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
+          AND v.youtube_video_id <> '' THEN v.id END) AS eligible_count,
+        COUNT(CASE WHEN v.visibility_status = 'public' AND EXISTS (
+          SELECT 1 FROM event_youtube_playlist_items i
+          WHERE i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
+            AND i.playlist_item_id IS NOT NULL
+        ) THEN v.id END) AS synced_count
+      FROM video_events ve
+      LEFT JOIN videos v ON v.id = ve.video_id
+      WHERE ve.event_id IN (SELECT event_id FROM admitted_ids)
+      GROUP BY ve.event_id
+    )
+    SELECT NULL AS event_id, NULL AS event_title, NULL AS playlist_id, NULL AS enabled, NULL AS sync_mode, NULL AS sync_interval_minutes, NULL AS sync_status, NULL AS next_sync_at, NULL AS last_synced_at, NULL AS last_full_scan_at, NULL AS last_error, NULL AS linked_count, NULL AS eligible_count, NULL AS synced_count,
+      CASE WHEN admission.raw_text_bytes > admission.max_raw_text_bytes OR admission.storage_valid <> 1 THEN 1 ELSE 0 END AS __raw_text_overflow,
+      0 AS __ordinal, (SELECT COUNT(*) FROM numbered) AS __selected_count
+    FROM admission
+    UNION ALL
+    SELECT
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.event_id ELSE NULL END AS event_id,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.event_title ELSE NULL END AS event_title,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.playlist_id ELSE NULL END AS playlist_id,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.enabled ELSE NULL END AS enabled,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.sync_mode ELSE NULL END AS sync_mode,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.sync_interval_minutes ELSE NULL END AS sync_interval_minutes,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.sync_status ELSE NULL END AS sync_status,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.next_sync_at ELSE NULL END AS next_sync_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.last_synced_at ELSE NULL END AS last_synced_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.last_full_scan_at ELSE NULL END AS last_full_scan_at,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN numbered.last_error ELSE NULL END AS last_error,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN COALESCE(counts.linked_count, 0) ELSE NULL END AS linked_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN COALESCE(counts.eligible_count, 0) ELSE NULL END AS eligible_count,
+      CASE WHEN numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1 THEN COALESCE(counts.synced_count, 0) ELSE NULL END AS synced_count,
+      0 AS __raw_text_overflow, numbered.ordinal AS __ordinal, NULL AS __selected_count
+    FROM numbered CROSS JOIN admission LEFT JOIN counts ON counts.event_id = numbered.event_id
+    WHERE numbered.ordinal <= ${MAX_PLAYLIST_SYNC_ROWS} AND admission.raw_text_bytes <= admission.max_raw_text_bytes AND admission.storage_valid = 1
+    ORDER BY __ordinal`;
+}
+
+type PlaylistConfigRow = Omit<AdminYoutubePlaylistsResponse["rows"][number], "health">;
+const PLAYLIST_RECEIPT_FIELDS = [
+  "event_id", "event_title", "playlist_id", "enabled", "sync_mode",
+  "sync_interval_minutes", "sync_status", "next_sync_at", "last_synced_at",
+  "last_full_scan_at", "last_error", "linked_count", "eligible_count", "synced_count",
+] as const;
+
+/** The single SELECT always emits a count header, even for a genuine empty list.
+ * Never interpret a missing/truncated receipt as a successful empty/partial list.
+ * Return only the explicitly projected fields; no provider extras enter the DTO.
+ */
+function decodePlaylistConfigReceipt(raw: unknown): { rows: PlaylistConfigRow[]; hasMore: boolean } | null {
+  try {
+    if (!Array.isArray(raw)) return null;
+    const length = Object.getOwnPropertyDescriptor(raw, "length")?.value;
+    if (!Number.isSafeInteger(length) || length < 1 || length > MAX_PLAYLIST_SYNC_ROWS + 1) return null;
+    const own = (record: unknown, key: string) => {
+      if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("invalid receipt");
+      const property = Object.getOwnPropertyDescriptor(record, key);
+      if (!property || !("value" in property)) throw new Error("invalid receipt");
+      return property.value;
+    };
+    const ownRow = (index: number): unknown => {
+      const slot = Object.getOwnPropertyDescriptor(raw, String(index));
+      if (!slot || !("value" in slot)) throw new Error("invalid receipt row");
+      return slot.value;
+    };
+    const header = ownRow(0);
+    const count = own(header, "__selected_count");
+    if (!Number.isSafeInteger(count) || count < 0 || count > MAX_PLAYLIST_SYNC_ROWS + 1 ||
+        own(header, "__ordinal") !== 0 || own(header, "__raw_text_overflow") !== 0 ||
+        PLAYLIST_RECEIPT_FIELDS.some(key => own(header, key) !== null) ||
+        length !== Math.min(count, MAX_PLAYLIST_SYNC_ROWS) + 1) return null;
+    const rows: PlaylistConfigRow[] = [];
+    const ids = new Set<string>();
+    for (let i = 1; i < length; i++) {
+      const record = ownRow(i);
+      if (own(record, "__ordinal") !== i || own(record, "__selected_count") !== null ||
+          own(record, "__raw_text_overflow") !== 0) return null;
+      const row = Object.fromEntries(PLAYLIST_RECEIPT_FIELDS.map(key => [key, own(record, key)]));
+      if (typeof row.event_id !== "string" || typeof row.event_title !== "string" ||
+          typeof row.sync_mode !== "string" || typeof row.sync_status !== "string" ||
+          (row.playlist_id !== null && typeof row.playlist_id !== "string") ||
+          (row.last_error !== null && typeof row.last_error !== "string") ||
+          !Number.isFinite(row.enabled) || !Number.isFinite(row.sync_interval_minutes) ||
+          [row.next_sync_at, row.last_synced_at, row.last_full_scan_at].some(v => v !== null && !Number.isFinite(v)) ||
+          [row.linked_count, row.eligible_count, row.synced_count].some(v => !Number.isSafeInteger(v) || v < 0) ||
+          ids.has(row.event_id)) return null;
+      ids.add(row.event_id);
+      rows.push(row as PlaylistConfigRow);
+    }
+    return { rows, hasMore: count > MAX_PLAYLIST_SYNC_ROWS };
+  } catch {
+    return null;
+  }
+}
+
+function playlistResponseFits(body: AdminYoutubePlaylistsResponse): boolean {
+  const strings: string[] = [];
+  const blank = (record: object) => Object.fromEntries(Object.entries(record).map(([key, value]) => {
+    if (typeof value !== "string") return [key, value];
+    strings.push(value);
+    return [key, ""];
+  }));
+  const shell = {
+    ...body,
+    filters: blank(body.filters),
+    rows: body.rows.map(({ health, ...row }) => ({ ...blank(row), health: blank(health) })),
+  };
+  return boundedDiagnosticStringsFit(shell, strings);
+}
 
 adminOpsRoutes.get("/youtube-playlists", async (c) => {
   const first = (name: string) => (c.req.query(name) ?? "").trim();
   const enabledFilter = first("enabled");
   const statusFilter = first("status");
+  // An over-budget echoed filter cannot yield a complete in-budget result.
+  if (!playlistResponseFits({ filters: { enabled: enabledFilter, status: statusFilter }, hasMore: false, rows: [] })) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   const now = Math.floor(Date.now() / 1000);
 
   const conds: string[] = [];
@@ -655,53 +1410,18 @@ adminOpsRoutes.get("/youtube-playlists", async (c) => {
     params.push(statusFilter);
   }
   const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
-  const config = await c.env.DB.prepare(
-    "SELECT s.event_id AS event_id, e.title AS event_title, s.playlist_id AS playlist_id, s.enabled AS enabled, " +
-      "s.sync_mode AS sync_mode, s.sync_interval_minutes AS sync_interval_minutes, s.sync_status AS sync_status, " +
-      "s.next_sync_at AS next_sync_at, s.last_synced_at AS last_synced_at, s.last_full_scan_at AS last_full_scan_at, " +
-      "s.last_error AS last_error FROM event_youtube_playlist_sync s INNER JOIN events e ON e.id = s.event_id" +
-      where +
-      " ORDER BY CASE s.sync_status WHEN 'failed' THEN 4 WHEN 'deferred' THEN 3 WHEN 'scanning' THEN 2 ELSE 1 END DESC, " +
-      "s.next_sync_at ASC, e.title ASC LIMIT ?",
-  )
-    .bind(...params, MAX_PLAYLIST_SYNC_ROWS + 1)
-    .all<Omit<AdminYoutubePlaylistsResponse["rows"][number], "linked_count" | "eligible_count" | "synced_count" | "health">>();
-  const visible = config.results.slice(0, MAX_PLAYLIST_SYNC_ROWS);
-  const hasMore = config.results.length > MAX_PLAYLIST_SYNC_ROWS;
+  const config = await c.env.DB.prepare(buildYoutubePlaylistConfigSql(where))
+    .bind(...params, MAX_PLAYLIST_SYNC_ROWS + 1, MAX_OPS_HTTP_BYTES)
+    .all<Record<string, unknown>>();
+  const decoded = config.success === true ? decodePlaylistConfigReceipt(config.results) : null;
+  if (!decoded) return c.json({ error: "unavailable" }, 503);
+  const { rows: visible, hasMore } = decoded;
 
   let rows: AdminYoutubePlaylistsResponse["rows"] = [];
   if (visible.length > 0) {
-    const eventIds = Array.from(new Set(visible.map((row) => row.event_id).filter(Boolean)));
-    const aggregate = await c.env.DB.prepare(
-      `SELECT ve.event_id AS event_id,
-         COUNT(DISTINCT CASE WHEN v.id IS NOT NULL AND v.visibility_status <> 'voided' THEN v.id END) AS linked_count,
-         COUNT(DISTINCT CASE WHEN v.visibility_status = 'public' AND v.youtube_video_id IS NOT NULL
-           AND v.youtube_video_id <> '' THEN v.id END) AS eligible_count,
-         COUNT(DISTINCT CASE WHEN i.playlist_item_id IS NOT NULL AND v.visibility_status = 'public' THEN v.id END) AS synced_count
-       FROM video_events ve
-       LEFT JOIN videos v ON v.id = ve.video_id
-       LEFT JOIN event_youtube_playlist_items i ON i.event_id = ve.event_id AND i.youtube_video_id = v.youtube_video_id
-       WHERE ve.event_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-       GROUP BY ve.event_id`,
-    )
-      .bind(JSON.stringify(eventIds))
-      .all<{ event_id: string; linked_count: number | null; eligible_count: number | null; synced_count: number | null }>();
-    const counts = new Map(
-      aggregate.results.map((row) => [
-        row.event_id,
-        {
-          linked_count: Number(row.linked_count ?? 0),
-          eligible_count: Number(row.eligible_count ?? 0),
-          synced_count: Number(row.synced_count ?? 0),
-        },
-      ]),
-    );
     rows = visible
       .map((row, originalIndex) => {
-        const withCounts = {
-          ...row,
-          ...(counts.get(row.event_id) ?? { linked_count: 0, eligible_count: 0, synced_count: 0 }),
-        };
+        const withCounts = row;
         return {
           row: withCounts,
           originalIndex,
@@ -727,6 +1447,8 @@ adminOpsRoutes.get("/youtube-playlists", async (c) => {
     hasMore,
     rows,
   };
+  // No partial list or truncation DTO has been approved for this endpoint.
+  if (!playlistResponseFits(body)) return c.json({ error: "unavailable" }, 503);
   return c.json(body);
 });
 
@@ -879,7 +1601,8 @@ adminOpsRoutes.get("/top", async (c) => {
 
 // ---- /ops/cost-guard (cost-guard/page.tsx) ----
 // D1: session + system_settings row + the 20 newest system_settings UPDATE audit rows = 3 statements.
-// CURRENT swallows a failure of either read (console.error) and renders the defaults (mode normal, no history).
+// CURRENT keeps successfully loaded settings if the history read fails;
+// only a failed/missing settings read leaves the default mode.
 adminOpsRoutes.get("/cost-guard", async (c) => {
   let body: AdminCostGuardResponse = {
     mode: "normal",
@@ -919,19 +1642,43 @@ adminOpsRoutes.get("/cost-guard", async (c) => {
         disabledFeaturesJson: settings.disabled_features_json,
       };
     }
+    // Reject oversized configuration rather than reporting false normal
+    // defaults or truncating the actionable settings fields.
+    const headerTextUnits = [found.reason, found.exceptionFeaturesJson, found.disabledFeaturesJson]
+      .reduce<number>((sum, value) => sum + (value?.length ?? 0), 0);
+    if (headerTextUnits > MAX_OPS_HTTP_BYTES) {
+      return c.json({ error: "unavailable" }, 503);
+    }
+    const headerBytes = utf8Size(found);
+    if (headerBytes > MAX_OPS_HTTP_BYTES) {
+      return c.json({ error: "unavailable" }, 503);
+    }
+    // CURRENT assigns the settings before awaiting history. Preserve the
+    // admitted mode/exception window on any history-read failure instead of
+    // falsely reporting normal operation while the system is restricted.
+    body = found;
     const { results } = await c.env.DB.prepare(
       "SELECT id, created_at, actor_user_id, target_id, before_json, after_json FROM audit_logs " +
         "WHERE table_name = 'system_settings' AND operation = 'UPDATE' ORDER BY created_at DESC LIMIT ?",
     )
       .bind(MAX_COST_GUARD_HISTORY)
       .all<AdminCostGuardResponse["history"][number]>();
-    // ZERO_1102 S2: response <= 64 KiB (before/after snapshots are the large columns).
+    // Retain the 48 KiB history budget and bound the complete envelope.
+    // headerBytes includes the empty array; each preceding row adds a comma.
+    // truncated:true is one byte shorter than the measured false header.
     const history: AdminCostGuardResponse["history"] = [];
     let used = 0;
     let truncated = false;
     for (const row of results) {
+      const remaining = Math.min(MAX_OPS_LIST_BYTES - used, MAX_OPS_HTTP_BYTES - headerBytes - used - history.length);
+      const textUnits = Object.values(row).reduce<number>((sum, value) =>
+        sum + (typeof value === "string" ? value.length : 0), 0);
+      if (textUnits > remaining) {
+        truncated = true;
+        break;
+      }
       const size = utf8Size(row);
-      if (used + size > MAX_OPS_LIST_BYTES) {
+      if (size > remaining) {
         truncated = true;
         break;
       }
@@ -1005,33 +1752,87 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
   if (missingOnly) conds.push("(v.youtube_video_id IS NULL OR v.youtube_video_id = '')");
   const where = conds.length > 0 ? " WHERE " + conds.join(" AND ") : "";
 
+  type AdminYoutubeSyncDbRow = AdminYoutubeSyncResponse["rows"][number] & {
+    __raw_text_overflow: number;
+  };
+  // SQLite affinity does not enforce storage class in non-STRICT tables.
+  // A TEXT/BLOB in a numeric column, or a BLOB in a TEXT column, cannot
+  // be a scalar DTO receipt. Charge it an overflowing weight and mask
+  // every projected field in that row and the suffix before D1 transfer.
+  // Valid INTEGER/REAL/NULL values, including missing left-join metadata,
+  // retain their existing representation and ordering.
   const { results } = await c.env.DB.prepare(
-    "SELECT v.id AS video_id, v.title AS title, v.creator_display_name AS creator_name, " +
-      "v.youtube_video_id AS youtube_video_id, v.visibility_status AS visibility_status, " +
-      "m.youtube_privacy_status AS youtube_privacy_status, m.youtube_availability_status AS youtube_availability_status, " +
-      "m.duration_seconds AS duration_seconds, m.view_count AS view_count, m.sync_status AS sync_status, " +
-      "m.sync_error AS sync_error, m.synced_at AS synced_at, m.updated_at AS updated_at " +
-      "FROM videos v LEFT JOIN video_youtube_metadata m ON m.video_id = v.id" +
-      where +
-      " ORDER BY COALESCE(m.updated_at, v.updated_at, v.created_at) DESC LIMIT ?",
+    `WITH limits(max_raw_text_bytes) AS (VALUES (?)),
+     top AS MATERIALIZED (
+       SELECT v.id AS video_id, v.title AS title, v.creator_display_name AS creator_name,
+         v.youtube_video_id AS youtube_video_id, v.visibility_status AS visibility_status,
+         m.youtube_privacy_status AS youtube_privacy_status,
+         m.youtube_availability_status AS youtube_availability_status,
+         m.duration_seconds AS duration_seconds, m.view_count AS view_count,
+         m.sync_status AS sync_status, m.sync_error AS sync_error,
+         m.synced_at AS synced_at, m.updated_at AS updated_at,
+         CASE WHEN
+           typeof(v.id) <> 'text' OR typeof(v.title) <> 'text' OR
+           typeof(v.visibility_status) <> 'text' OR
+           typeof(v.creator_display_name) NOT IN ('text', 'null') OR
+           typeof(v.youtube_video_id) NOT IN ('text', 'null') OR
+           typeof(m.youtube_privacy_status) NOT IN ('text', 'null') OR
+           typeof(m.youtube_availability_status) NOT IN ('text', 'null') OR
+           typeof(m.sync_status) NOT IN ('text', 'null') OR
+           typeof(m.sync_error) NOT IN ('text', 'null') OR
+           typeof(m.duration_seconds) NOT IN ('integer', 'real', 'null') OR
+           typeof(m.view_count) NOT IN ('integer', 'real', 'null') OR
+           typeof(m.synced_at) NOT IN ('integer', 'real', 'null') OR
+           typeof(m.updated_at) NOT IN ('integer', 'real', 'null')
+         THEN (SELECT max_raw_text_bytes + 1 FROM limits)
+         ELSE
+         COALESCE(length(CAST(v.id AS BLOB)), 0) +
+         COALESCE(length(CAST(v.title AS BLOB)), 0) +
+         COALESCE(length(CAST(v.creator_display_name AS BLOB)), 0) +
+         COALESCE(length(CAST(v.youtube_video_id AS BLOB)), 0) +
+         COALESCE(length(CAST(v.visibility_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.youtube_privacy_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.youtube_availability_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.sync_status AS BLOB)), 0) +
+         COALESCE(length(CAST(m.sync_error AS BLOB)), 0)
+         END AS raw_text_bytes,
+         COALESCE(m.updated_at, v.updated_at, v.created_at) AS sort_at
+       FROM videos v LEFT JOIN video_youtube_metadata m ON m.video_id = v.id
+       ${where}
+       ORDER BY COALESCE(m.updated_at, v.updated_at, v.created_at) DESC
+       LIMIT ?
+     ),
+     bounded AS (
+       SELECT top.*,
+         SUM(raw_text_bytes) OVER (
+           ORDER BY sort_at DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+         ) AS cumulative_raw_text_bytes,
+         ROW_NUMBER() OVER (ORDER BY sort_at DESC) AS ordinal
+       FROM top
+     )
+     SELECT
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.video_id ELSE '' END AS video_id,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.title ELSE '' END AS title,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.creator_name ELSE '' END AS creator_name,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_video_id ELSE '' END AS youtube_video_id,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.visibility_status ELSE '' END AS visibility_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_privacy_status ELSE '' END AS youtube_privacy_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.youtube_availability_status ELSE '' END AS youtube_availability_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.duration_seconds ELSE NULL END AS duration_seconds,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.view_count ELSE NULL END AS view_count,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.sync_status ELSE '' END AS sync_status,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.sync_error ELSE '' END AS sync_error,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.synced_at ELSE NULL END AS synced_at,
+       CASE WHEN bounded.cumulative_raw_text_bytes <= limits.max_raw_text_bytes THEN bounded.updated_at ELSE NULL END AS updated_at,
+       CASE WHEN bounded.cumulative_raw_text_bytes > limits.max_raw_text_bytes THEN 1 ELSE 0 END AS __raw_text_overflow
+     FROM bounded CROSS JOIN limits
+     ORDER BY bounded.ordinal`,
   )
-    .bind(...params, MAX_YOUTUBE_SYNC_ROWS + 1)
-    .all<AdminYoutubeSyncResponse["rows"][number]>();
+    .bind(MAX_OPS_LIST_BYTES, ...params, MAX_YOUTUBE_SYNC_ROWS + 1)
+    .all<AdminYoutubeSyncDbRow>();
 
   const hasMore = results.length > MAX_YOUTUBE_SYNC_ROWS;
   const all = results.slice(0, MAX_YOUTUBE_SYNC_ROWS);
-  const rows: AdminYoutubeSyncResponse["rows"] = [];
-  let used = 0;
-  let truncated = false;
-  for (const row of all) {
-    const size = utf8Size(row);
-    if (used + size > MAX_OPS_LIST_BYTES) {
-      truncated = true;
-      break;
-    }
-    used += size;
-    rows.push(row);
-  }
   const body: AdminYoutubeSyncResponse = {
     filters: {
       sync_status: syncStatus,
@@ -1043,8 +1844,47 @@ adminOpsRoutes.get("/youtube-sync", async (c) => {
       missing: missingOnly,
     },
     hasMore,
-    truncated,
-    rows,
+    truncated: all.length > 0,
+    rows: [],
   };
+  // Start with the truncated shell when any rows remain. Its true flag
+  // occupies one byte less than false; charge that byte on the final row.
+  // Prove the shell fits before materializing its serialized string.
+  if (!boundedDiagnosticStringsFit({
+    ...body,
+    filters: { ...body.filters, sync_status: "", privacy: "", availability: "" },
+  }, [syncStatus, privacy, availability])) {
+    return c.json({ error: "unavailable" }, 503);
+  }
+  let wireBytes = utf8Size(body);
+  let used = 0;
+  for (const [index, dbRow] of all.entries()) {
+    const { __raw_text_overflow: rawTextOverflow, ...row } = dbRow;
+    // Stop at the first row whose cumulative raw TEXT would exceed the
+    // transfer budget. SQL has already replaced that row and every later
+    // row's string columns with empty strings before D1 returns to the Worker.
+    if (rawTextOverflow !== 0) break;
+    const commaBytes = body.rows.length === 0 ? 0 : 1;
+    const completesList = index + 1 === all.length;
+    const finalFlagBytes = completesList ? 1 : 0;
+    const remaining = Math.min(MAX_OPS_LIST_BYTES - used,
+      MAX_OPS_HTTP_BYTES - wireBytes - commaBytes - finalFlagBytes);
+    // The D1 projection is a fixed scalar row. Reject over-budget text
+    // before stringifying the complete row, including JSON escape expansion.
+    // Do not truncate any field or skip over a non-fitting newest-first row.
+    const strings: string[] = [];
+    const shell = Object.fromEntries(Object.entries(row).map(([key, value]) => {
+      if (typeof value !== "string") return [key, value];
+      strings.push(value);
+      return [key, ""];
+    }));
+    if (!boundedDiagnosticStringsFit(shell, strings, remaining)) break;
+    const size = utf8Size(row);
+    if (size > remaining) break;
+    used += size;
+    wireBytes += size + commaBytes;
+    body.rows.push(row);
+    body.truncated = !completesList;
+  }
   return c.json(body);
 });
