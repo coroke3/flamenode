@@ -2031,7 +2031,6 @@ test("SEC-558: overlay preserves independent remote bindings and counts terminal
   assert.equal(counter.n, 4);
 });
 
-
 test("SEC-558: overlay rebinds preserve an unresolved or failed sibling read and unbound identity", async () => {
   const counter={n:0}, issued=[], pending=[];
   const db={prepare(sql){return {bind(...params){return {all(){
@@ -2061,7 +2060,6 @@ test("SEC-558: overlay rebinds preserve an unresolved or failed sibling read and
   await assert.rejects(a.all(),/request budget of 5 statements exceeded/);
   assert.equal(issued.length,5);
 });
-
 test("SEC-558: terminal budget accounts failed reads and leaves local tracking available", async () => {
   const { openD1HttpReader } = await import("../apps/site/scripts/readPublicData.ts");
   const scratch = new DatabaseSync(":memory:");
