@@ -630,6 +630,28 @@ test("MIG-0406 T02/T03: R2 HTML is served for the same kind/id/key, typed and no
     noMetadata: html({ customMetadata: undefined }),
     untyped: html({ httpMetadata: {} }),
     notHtml: html({ httpMetadata: { contentType: "application/json" } }),
+    encodedGzip: html({ httpMetadata: { contentType: "text/html", contentEncoding: "gzip" } }),
+    encodedEmpty: html({ httpMetadata: { contentType: "text/html", contentEncoding: "" } }),
+    encodedMultiple: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity, gzip" } }),
+    encodedMalformed: html({ httpMetadata: { contentType: "text/html", contentEncoding: 7 } }),
+    encodedLeadingLF: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\nidentity" } }),
+    encodedTrailingLF: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\n" } }),
+    encodedLeadingCR: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\ridentity" } }),
+    encodedTrailingCR: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\r" } }),
+    encodedLeadingVT: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\videntity" } }),
+    encodedTrailingVT: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\v" } }),
+    encodedLeadingFF: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\fidentity" } }),
+    encodedTrailingFF: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\f" } }),
+    encodedLeadingNBSP: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\u00a0identity" } }),
+    encodedTrailingNBSP: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\u00a0" } }),
+    encodedLeadingEmSpace: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\u2003identity" } }),
+    encodedTrailingEmSpace: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\u2003" } }),
+    encodedLeadingBOM: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\ufeffidentity" } }),
+    encodedTrailingBOM: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\ufeff" } }),
+    encodedLeadingLineSeparator: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\u2028identity" } }),
+    encodedTrailingLineSeparator: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\u2028" } }),
+    encodedLeadingParagraphSeparator: html({ httpMetadata: { contentType: "text/html", contentEncoding: "\u2029identity" } }),
+    encodedTrailingParagraphSeparator: html({ httpMetadata: { contentType: "text/html", contentEncoding: "identity\u2029" } }),
     empty: html({ size: 0 }),
     unknownSize: html({ size: undefined }),
     throws: async () => { throw new Error("r2 down"); },
@@ -638,6 +660,15 @@ test("MIG-0406 T02/T03: R2 HTML is served for the same kind/id/key, typed and no
     assert.equal((await get("/event/spring-fest-2026", createEnv({ r2 }).env)).status, 503, name);
   }
   // An older generation is the same page: served (200), not a 503; generation is diagnostic.
+  for (const [label, encoding] of [
+    ["space", " IDENTITY "],
+    ["tab", "\tidentity\t"],
+    ["null", null],
+  ]) {
+    const identity = createEnv({ r2: html({ httpMetadata: { contentType: "text/html", contentEncoding: encoding } }) });
+    assert.equal((await get("/event/spring-fest-2026", identity.env)).status, 200,
+      `identity encoding with ${label} OWS is served`);
+  }
   const old = createEnv({ r2: html({ customMetadata: { ...EVENT_META, generation: "gen-old" } }) });
   assert.equal((await get("/event/spring-fest-2026", old.env)).status, 200, "stale generation is served");
   // The route data says the page is public, so a missing page is a build gap (503), not a 404.
@@ -1069,7 +1100,7 @@ test("MIG-0507: deny:video:<internal id> revokes both the YouTube-id URL and the
   }
 });
 
-test("MIG-0406 regression: corrupt R2 HTML cancels the open body before returning 503", async () => {
+test("MIG-0406 regression: corrupt R2 HTML cancels the open body without waiting before returning 503", { timeout: 10000 }, async () => {
   const decision = {
     action: "serve", kind: "event", id: "spring-fest-2026",
     key: "event/spring-fest-2026", generation: GENERATION,
@@ -1083,9 +1114,33 @@ test("MIG-0406 regression: corrupt R2 HTML cancels the open body before returnin
     ["wrong-MIME", { httpMetadata: { contentType: "application/json" } }],
     ["unknown-size", { size: undefined }],
     ["empty-body", { size: 0 }],
+    ["gzip-encoded", { httpMetadata: { contentType: "text/html", contentEncoding: "gzip" } }],
+    ["empty-encoding", { httpMetadata: { contentType: "text/html", contentEncoding: "" } }],
+    ["multiple-encoding", { httpMetadata: { contentType: "text/html", contentEncoding: "identity, gzip" } }],
+    ["malformed-encoding", { httpMetadata: { contentType: "text/html", contentEncoding: 7 } }],
+    ["leading-lf", { httpMetadata: { contentType: "text/html", contentEncoding: "\nidentity" } }],
+    ["trailing-lf", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\n" } }],
+    ["leading-cr", { httpMetadata: { contentType: "text/html", contentEncoding: "\ridentity" } }],
+    ["trailing-cr", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\r" } }],
+    ["leading-vt", { httpMetadata: { contentType: "text/html", contentEncoding: "\videntity" } }],
+    ["trailing-vt", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\v" } }],
+    ["leading-ff", { httpMetadata: { contentType: "text/html", contentEncoding: "\fidentity" } }],
+    ["trailing-ff", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\f" } }],
+    ["leading-nbsp", { httpMetadata: { contentType: "text/html", contentEncoding: "\u00a0identity" } }],
+    ["trailing-nbsp", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\u00a0" } }],
+    ["leading-em-space", { httpMetadata: { contentType: "text/html", contentEncoding: "\u2003identity" } }],
+    ["trailing-em-space", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\u2003" } }],
+    ["leading-bom", { httpMetadata: { contentType: "text/html", contentEncoding: "\ufeffidentity" } }],
+    ["trailing-bom", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\ufeff" } }],
+    ["leading-line-separator", { httpMetadata: { contentType: "text/html", contentEncoding: "\u2028identity" } }],
+    ["trailing-line-separator", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\u2028" } }],
+    ["leading-paragraph-separator", { httpMetadata: { contentType: "text/html", contentEncoding: "\u2029identity" } }],
+    ["trailing-paragraph-separator", { httpMetadata: { contentType: "text/html", contentEncoding: "identity\u2029" } }],
   ]) {
     let cancels = 0;
-    const body = new ReadableStream({ cancel() { cancels++; } });
+    const body = new ReadableStream({
+      cancel() { cancels++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
     const object = {
       body, size: 18, httpMetadata: { contentType: "text/html" },
       customMetadata: metadata, ...override,
@@ -1095,9 +1150,35 @@ test("MIG-0406 regression: corrupt R2 HTML cancels the open body before returnin
     assert.equal(result.reason, "corrupt_data", name);
     assert.equal(cancels, 1, `${name}: unread R2 body must be canceled`);
   }
+
+  // A malformed representation still uses the existing single-key rebuild
+  // dedupe; repeated corrupt reads must not enqueue duplicate work.
+  resetRebuildMemory();
+  const queueSends = [];
+  const queue = { send: async (message) => { queueSends.push(message); } };
+  const invalidEncodingObject = () => ({
+    body: new ReadableStream({ cancel() { return new Promise(() => {}); } }, { highWaterMark: 0 }),
+    size: 18,
+    httpMetadata: { contentType: "text/html", contentEncoding: "identity\n" },
+    customMetadata: metadata,
+  });
+  const first = await loadR2PrebuiltHtml(
+    { get: async () => invalidEncodingObject() }, decision, "GET", queue, 1000,
+  );
+  assert.equal(first.action, "unavailable");
+  assert.equal(first.reason, "corrupt_data");
+  await first.rebuild;
+  const repeated = await loadR2PrebuiltHtml(
+    { get: async () => invalidEncodingObject() }, decision, "GET", queue, 1000,
+  );
+  assert.equal(repeated.reason, "corrupt_data");
+  assert.equal(repeated.rebuild, undefined);
+  assert.equal(queueSends.length, 1);
+  assert.equal(queueSends[0].reason, "corrupt_data");
+  resetRebuildMemory();
 });
 
-test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD remain unchanged", async () => {
+test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD remain unchanged", { timeout: 10000 }, async () => {
   const decision = {
     action: "serve", kind: "event", id: "spring-fest-2026",
     key: "event/spring-fest-2026", generation: GENERATION,
@@ -1128,7 +1209,9 @@ test("MIG-0406 regression: stream cancel failure is best-effort; valid GET/HEAD 
   assert.equal(getCancels, 0, "normal GET body must be consumed, not canceled");
 
   let headCancels = 0;
-  const headBody = new ReadableStream({ cancel() { headCancels++; } });
+  const headBody = new ReadableStream({
+    cancel() { headCancels++; return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
   const head = await loadR2PrebuiltHtml({ get: async () => ({
     body: headBody, size: 18, httpMetadata: { contentType: "text/html" },
     customMetadata: metadata,

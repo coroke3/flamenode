@@ -12,7 +12,7 @@ export type ServeDecision = Extract<GatewayDecision, { action: "serve" }>;
 export type R2HtmlBucket = {
   get: (key: string) => Promise<{
     body: ReadableStream;
-    httpMetadata?: { contentType?: string };
+    httpMetadata?: { contentType?: string; contentEncoding?: unknown };
     customMetadata?: { kind?: string; id?: string; key?: string; generation?: string };
     size?: number;
   } | null>;
@@ -39,6 +39,24 @@ export type R2HtmlResult =
 
 export function r2HtmlKey(key: string): string {
   return `${key}/index.html`;
+}
+
+/** This gateway rebuilds Content-Type and does not decode/forward encoded R2 bytes. */
+function isIdentityContentEncoding(value: unknown): boolean {
+  // HTTP optional whitespace is SP / HTAB only. String.trim() would also
+  // admit control characters and Unicode whitespace as valid metadata.
+  return value == null ||
+    (typeof value === "string" &&
+      value.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase() === "identity");
+}
+
+/** Request cleanup without allowing a stalled provider cancellation to withhold the response. */
+function cancelR2HtmlBodyWithoutWaiting(body: ReadableStream | null | undefined): void {
+  try {
+    void Promise.resolve(body?.cancel?.()).catch(() => undefined);
+  } catch {
+    // Best-effort cleanup; the original fail-closed response takes precedence.
+  }
 }
 
 // A missing page is requested by every visitor until it is rebuilt; ask once per
@@ -118,15 +136,8 @@ export async function loadR2PrebuiltHtml(
   // identity/size/MIME validation rejects the object (or a 503 is returned).
   // Start cancellation immediately, but do not put the response or rebuild
   // notification behind an arbitrarily slow provider cleanup promise.
-  const cancelUnusedBody = (): void => {
-    try {
-      void Promise.resolve(body?.cancel?.()).catch(() => undefined);
-    } catch {
-      // Synchronous adapter errors and asynchronous rejections are best effort.
-    }
-  };
   const rejectCorruptObject = (): R2HtmlResult => {
-    cancelUnusedBody();
+    cancelR2HtmlBodyWithoutWaiting(body);
     return fail("corrupt_data");
   };
   // Identity, not generation: the object must be this entity's page at this route key.
@@ -141,6 +152,9 @@ export async function loadR2PrebuiltHtml(
       return rejectCorruptObject();
     }
     const contentType = object?.httpMetadata?.contentType;
+    if (!isIdentityContentEncoding(object?.httpMetadata?.contentEncoding)) {
+      return rejectCorruptObject();
+    }
     const size = object?.size;
     // BodyInit also accepts strings, buffers and other coercible values. R2
     // GET must instead supply an actual unlocked stream, even for HEAD.
@@ -172,6 +186,6 @@ export async function loadR2PrebuiltHtml(
     ? requestRebuild(queue, decision, "stale_generation", now ?? Date.now())
     : undefined;
   // HEAD sends no body; release the R2 stream instead of leaving it open.
-  if (method === "HEAD") cancelUnusedBody();
+  if (method === "HEAD") cancelR2HtmlBodyWithoutWaiting(body);
   return { action: "serve", rebuild, response };
 }
