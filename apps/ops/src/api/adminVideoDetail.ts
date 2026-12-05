@@ -98,7 +98,9 @@ export async function loadAdminVideoDetail(
   const response = await getJson<unknown>(async (path, init) => {
     const received = await fetchFn(path, { ...init, redirect: "manual" });
     if (received.redirected || received.type === "opaqueredirect" ||
-        received.type === "opaque" || received.status === 0 ||
+        received.type === "opaque" || received.type === "error" ||
+        !Number.isInteger(received.status) || received.status < 200 || received.status > 599 ||
+        received.ok !== (received.status >= 200 && received.status < 300) ||
         (received.status >= 300 && received.status < 400) ||
         (received.status > 200 && received.status < 300) ||
         (received.status === 200 && received.headers?.has("content-range"))) {

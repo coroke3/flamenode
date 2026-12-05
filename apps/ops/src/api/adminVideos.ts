@@ -128,7 +128,9 @@ function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
     if (init?.signal?.aborted) throw new Error("Aborted admin video list read");
     const response = await fetchFn(path, { ...init, redirect: "manual" });
     if (response.redirected || response.type === "opaqueredirect" ||
-        response.type === "opaque" || response.status === 0 ||
+        response.type === "opaque" || response.type === "error" ||
+        !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+        response.ok !== (response.status >= 200 && response.status < 300) ||
         (response.status >= 300 && response.status < 400) ||
         // A range-marked 200 is not a complete JSON list receipt.
         (response.status === 200 && response.headers?.has("content-range"))) {

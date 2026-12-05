@@ -1139,7 +1139,8 @@ test("MIG-0729 U02: pending moderation readback blocks both mutation surfaces un
 
 test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 retains CURRENT snapshot read-only", async () => {
   for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect",
-    "redirected-200", "opaque", "status-zero", "partial-206", "range-200", "mime-html", "mime-missing", "mime-combined", "empty-204", "503", "network", "403"]) {
+    "redirected-200", "opaque", "status-zero", "partial-206", "range-200", "mime-html", "mime-missing", "mime-combined", "empty-204",
+    "ok-contradiction", "denial-contradiction", "503-contradiction", "503", "network", "403"]) {
     await withMutationDom(async ({ dom, root }) => {
       const gets = [], posts = [];
       const initial = {
@@ -1164,6 +1165,7 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 
           assert.equal(init.redirect, "manual");
           return {
             status: failure === "redirect" ? 307 : failure === "opaque-redirect" ? 0 : 200,
+            ok: failure === "redirected-200",
             type: failure === "opaque-redirect" ? "opaqueredirect" : "basic",
             redirected: failure === "redirected-200",
             json: async () => { throw new Error("PRIVATE_PROVIDER_DETAIL"); },
@@ -1173,10 +1175,17 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 
           assert.equal(init.redirect, "manual");
           return {
             status: failure === "partial-206" ? 206 : failure === "empty-204" ? 204 : 0,
+            ok: failure === "partial-206" || failure === "empty-204",
             type: failure === "opaque" ? "opaque" : "basic",
             redirected: false,
             json: async () => { throw new Error("PRIVATE_PROVIDER_DETAIL"); },
           };
+        }
+        if (["ok-contradiction", "denial-contradiction", "503-contradiction"].includes(failure)) {
+          const status = failure === "ok-contradiction" ? 200 : failure === "denial-contradiction" ? 403 : 503;
+          return { status, ok: status !== 200, type: "basic", redirected: false,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => { throw new Error("PRIVATE_PROVIDER_DETAIL"); } };
         }
         if (failure === "range-200") return new Response(JSON.stringify({
           ...initial, video: { ...initial.video, title: "INVALID_RECEIPT_TITLE" },
@@ -1676,6 +1685,17 @@ test("MIG-0729 U01: review presentation distinguishes missing summary from zero"
 test("MIG-0729 U02: incomplete or non-JSON successful detail receipts invalidate without reading or replay", async () => {
   const payload = { ...detail, event: null };
   const receipts = [
+    ...[200, 401, 403, 404, 501, 503].map(status => ({
+      status, ok: status !== 200, type: "basic", redirected: false,
+      headers: new Headers({ "Content-Type": "application/json" }),
+    })),
+    ...[199, 200.5, 600, NaN].map(status => ({
+      status, type: "basic", redirected: false,
+      headers: new Headers({ "Content-Type": "application/json" }),
+    })),
+    { status: 200, type: "error", redirected: false,
+      headers: new Headers({ "Content-Type": "application/json" }) },
+    { status: 403, type: "error", redirected: false },
     { status: 0, type: "opaque" },
     { status: 0, type: "error" },
     { status: 200, type: "opaque" },
@@ -1704,7 +1724,8 @@ test("MIG-0729 U02: incomplete or non-JSON successful detail receipts invalidate
         assert.equal(init.credentials, "same-origin");
         assert.equal(init.signal, controller.signal);
         if (abort) controller.abort();
-        return { ...receipt, redirected: false, json: async () => { bodyReads++; return payload; } };
+        return { ok: receipt.status >= 200 && receipt.status < 300, ...receipt, redirected: false,
+          json: async () => { bodyReads++; return payload; } };
       }, "video-1", null, controller.signal);
       assert.deepEqual(result, { status: abort ? "unavailable" : "invalid" });
       assert.equal(calls, 1);
@@ -1759,7 +1780,8 @@ test("MIG-0729 U02: direct detail ID admission and non-following redirect receip
     const result = await loadAdminVideoDetail(async (path, init) => {
       calls++;
       assert.equal(init.redirect, "manual");
-      return { ...response, json: async () => { reads++; return payload; } };
+      return { ok: response.status >= 200 && response.status < 300, ...response,
+        json: async () => { reads++; return payload; } };
     }, "video-1", null);
     assert.deepEqual(result, { status: "invalid" });
     assert.equal(reads, 0, "redirect body must not be read");

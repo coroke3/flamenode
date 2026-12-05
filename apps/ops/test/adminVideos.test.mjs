@@ -423,6 +423,17 @@ test("MIG-0729 U01: both private list receipts require direct complete Hono JSON
     eventOptionsPaging: { offset: 100, hasMore: false },
   };
   const invalidReceipts = [
+    ...[200, 401, 403, 404, 501, 503].map(status => ({
+      status, ok: status !== 200, type: "basic", redirected: false,
+      headers: new Headers({ "Content-Type": "application/json" }),
+    })),
+    ...[199, 200.5, 600, NaN].map(status => ({
+      status, type: "basic", redirected: false,
+      headers: new Headers({ "Content-Type": "application/json" }),
+    })),
+    { status: 200, type: "error", redirected: false,
+      headers: new Headers({ "Content-Type": "application/json" }) },
+    { status: 403, type: "error", redirected: false },
     ...[300, 301, 302, 303, 304, 307, 308, 399].map(status => ({ status, type: "basic", redirected: false })),
     { status: 0, type: "opaqueredirect", redirected: false },
     { status: 0, type: "opaque", redirected: false },
@@ -452,7 +463,8 @@ test("MIG-0729 U01: both private list receipts require direct complete Hono JSON
         assert.equal(init.signal, signal);
         assert.equal(path, "/api/admin-read/videos" + search + (calls === 2 ? "&offset=100" : ""));
         if (calls !== badPage) return json(first);
-        return { ...receipt, json: async () => { decoded++; return calls === 1 ? first : second; } };
+        return { ok: receipt.status >= 200 && receipt.status < 300, ...receipt,
+          json: async () => { decoded++; return calls === 1 ? first : second; } };
       }, search, signal);
       assert.deepEqual(result, { status: "unavailable" });
       assert.equal(calls, badPage);
