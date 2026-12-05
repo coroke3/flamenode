@@ -92,6 +92,18 @@ function resultFromResponse(data: unknown, submitted: Record<string, string>): A
       (x.pendingPublicReflection !== undefined && typeof x.pendingPublicReflection !== "boolean")) {
     return null;
   }
+  // MIG-0603 uses status_unverified with retryable:false to forbid
+  // replaying a write whose outcome cannot be established. This adapter's
+  // retryable flag means an authorized GET, not permission to repeat POST.
+  // Keep all four local mutation ports behind the existing readback gate.
+  if (x.errorCode === "status_unverified") {
+    if (x.ok) return null;
+    return {
+      ok: false,
+      message: typeof x.message === "string" ? x.message : "状態を再取得してから操作してください。",
+      retryable: true,
+    };
+  }
   // Only CURRENT's public approve-and-next operation can return a queue
   // navigation receipt. Ordinary approve/status/case mutations only refresh.
   const nextHref = x.ok === true && submitted.and_next === "1" &&

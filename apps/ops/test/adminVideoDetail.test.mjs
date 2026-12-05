@@ -2175,7 +2175,7 @@ test("MIG-0729 U02: one admitted detail gate serializes all four mutation ports 
 });
 
 test("MIG-0729 U02: mounted status and case controls serialize pending writes before readback", async()=>{
-  for(const first of ["approve","case"])for(const unknown of [false,true]){
+  for(const first of ["approve","case"])for(const outcome of ["success","transport-reject","status-unverified","contradictory-success"]){
     await withMutationDom(async({dom,root})=>{
       const mutation=deferredReceipt(), fresh=deferredReceipt(), posts=[],gets=[];
       const fetchFn=async(path,init)=>{
@@ -2200,7 +2200,14 @@ test("MIG-0729 U02: mounted status and case controls serialize pending writes be
       assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,true);
       assert.match(dom.window.document.body.textContent,/作品操作を処理中/);
       await React.act(async()=>{
-        if(unknown)mutation.reject(new Error("lost receipt"));
+        if(outcome==="transport-reject")mutation.reject(new Error("lost receipt"));
+        else if(outcome==="status-unverified")mutation.resolve(json(200,{
+          ok:false,errorCode:"status_unverified",retryable:false,message:"READBACK_REQUIRED",
+        }));
+        else if(outcome==="contradictory-success")mutation.resolve(json(200,{
+          ok:true,errorCode:"status_unverified",nextHref:"/admin/videos/other?event=event%2F1",
+          pendingPublicReflection:true,message:"UNVERIFIED_SUCCESS",
+        }));
         else mutation.resolve(json(200,{ok:true,message:"SAVED"}));
       });
       assert.equal(gets.length,2);
@@ -2374,4 +2381,66 @@ test("MIG-0729 U02b: stalled mutation headers settle all four ports as uncertain
   }
   await new Promise(ok => setTimeout(ok, 120));
   assert.ok(settled.every(signal => !signal.aborted));
+});
+
+test("MIG-0729 U02: status_unverified means GET reconciliation, not replay of any admin mutation", async () => {
+  const form=new FormData();
+  form.set("video_id","video-1");
+  form.set("status","public");
+  form.set("case_type","void");
+  form.set("review_event_id","e1");
+  const message="状態の確認に失敗しました。状態を再取得してから操作してください。";
+  const nextHref="/admin/videos/next?event=e1";
+  const fallback="状態を再取得してから操作してください。";
+  const modes=["approve","approveAndNext","setStatus","moderation"];
+  const make=(mode,fetchFn)=>mode==="moderation"?createModerationCaseAction(fetchFn):
+    createAdminVideoStatusActions(fetchFn)[mode];
+  for(const mode of modes){
+    for(const status of [200,400,409,422,503])for(const retryable of [false,true,undefined])
+      for(const text of [message,undefined])for(const success of [false,true]){
+        let posts=0;
+        const action=make(mode,async(path,init)=>{
+          posts++;
+          assert.equal(path,mode==="moderation"?"/api/admin/moderation/cases":"/api/admin/videos/video-1/status");
+          assert.equal(init.method,"POST");
+          assert.equal(init.redirect,"manual");
+          assert.equal(JSON.parse(init.body).video_id,"video-1");
+          return json(status,{ok:success,errorCode:"status_unverified",retryable,
+            message:text,nextHref,pendingPublicReflection:true,traceId:"fixture"});
+        });
+        const gate=createAdminVideoMutationGate();
+        const retire=gate.activate();
+        try{
+          gate.observeReadback(4,4);
+          assert.deepEqual(await gate.run(action,form),{ok:false,
+            message:success?"管理者APIの応答が不正です。":text??fallback,retryable:true});
+          assert.equal(gate.getPhase(),"readback");
+          assert.equal(posts,1);
+          for(const other of modes){
+            assert.equal((await gate.run(make(other,async()=>{posts++;return json(200,{ok:true});}),form)).ok,false);
+          }
+          gate.observeReadback(4,4);
+          gate.observeReadback(5,4);
+          assert.equal(gate.getPhase(),"readback");
+          assert.equal(posts,1);
+          gate.observeReadback(5,5);
+          assert.equal(gate.getPhase(),"idle");
+          assert.equal(posts,1,"readback does not itself dispatch another mutation");
+        }finally{retire();}
+      }
+    for(const [status,body,expected] of [
+      [200,{ok:false,errorCode:"visibility_precommit_failed",message:"fence failed",retryable:false},{ok:false,message:"fence failed"}],
+      [400,{ok:false,message:"validation"},{ok:false,message:"validation"}],
+      [409,{ok:false,errorCode:"concurrent_update",message:"conflict",retryable:true},{ok:false,message:"conflict",retryable:true}],
+      [200,{ok:true,message:"saved",pendingPublicReflection:true},{ok:true,message:"saved",pendingPublicReflection:true}],
+      [401,{ok:false,errorCode:"status_unverified"},{ok:false,message:"ログイン状態を再確認してください。",retryable:true}],
+      [403,{ok:false,errorCode:"status_unverified"},{ok:false,message:"管理者権限がありません。",retryable:true}],
+      [404,{ok:false,errorCode:"status_unverified"},{ok:false,message:"管理者APIを利用できません。"}],
+      [501,{ok:false,errorCode:"status_unverified"},{ok:false,message:"管理者APIを利用できません。"}],
+    ]){
+      let posts=0;
+      assert.deepEqual(await make(mode,async()=>{posts++;return json(status,body);})(form),expected);
+      assert.equal(posts,1);
+    }
+  }
 });
