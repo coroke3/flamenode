@@ -14,7 +14,7 @@ export type SpreadsheetMutationResult = OpsResult<{ ok: true; pendingPublicRefle
 const mutationResponseSchema = z.object({
   ok: z.literal(true),
   pendingPublicReflection: z.boolean().optional(),
-});
+}).strict();
 
 type SpreadsheetPrimaryKey = Record<string, string>;
 type SpreadsheetInsertRow = Record<string, string | null>;
@@ -47,7 +47,37 @@ function validInsertRow(value: unknown): value is SpreadsheetInsertRow {
 
 function isDisabled(body: unknown): boolean {
   return body !== null && typeof body === "object" && !Array.isArray(body) &&
+    Object.keys(body).length === 1 && Object.hasOwn(body, "error") &&
     "error" in body && body.error === "spreadsheet_disabled";
+}
+
+// A direct 404 is already a rejection; its optional feature-disabled
+// diagnostic must not leave the grid busy indefinitely. Use the same
+// short diagnostic budget as RH-008's preview_required classifier.
+async function readMutation404Body(
+  readBody: () => Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (signal?.aborted) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const stopped = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), 250);
+    if (signal) {
+      onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) resolve(null);
+    }
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => signal?.aborted ? null : readBody()).catch(() => null),
+      stopped,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 // The CRUD producer returns complete JSON, not a ranged representation
@@ -109,7 +139,7 @@ async function mutateSpreadsheet(
         if (response.status === 404) {
           // Only a complete JSON marker distinguishes disabled from notFound.
           if (!completeMutationJson(response)) return { status: "notFound" };
-          const body: unknown = await readBody().catch(() => null);
+          const body: unknown = await readMutation404Body(readBody, signal);
           if (signal?.aborted) return unavailable;
           return isDisabled(body) ? { status: "disabled" } : { status: "notFound" };
         }

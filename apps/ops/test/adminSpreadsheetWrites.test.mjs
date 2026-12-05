@@ -100,6 +100,8 @@ test("MIG-0737 RH-004/005/006 distinguish feature-disabled from unknown-table an
     [401, { error: "unauthorized" }, "anonymous"],
     [403, { error: "admin_required" }, "forbidden"],
     [404, { error: "spreadsheet_disabled" }, "disabled"],
+    [404, { error: "spreadsheet_disabled", ok: true }, "notFound"],
+    [404, { error: "spreadsheet_disabled", reason: "forbidden" }, "notFound"],
     [404, { error: "unknown_table" }, "notFound"],
     [404, "<html>404</html>", "notFound"],
     [409, { error: "optimistic_lock_failed" }, "unavailable"],
@@ -127,6 +129,9 @@ test("MIG-0737 RH-004/005/006 fail closed on malformed success body and partial 
     { ok: false },
     { ok: true, pendingPublicReflection: "false" },
     { ok: true, pendingPublicReflection: 1 },
+    { ok: true, error: "row_not_found" },
+    { ok: true, error: "spreadsheet_disabled", pendingPublicReflection: true },
+    { ok: true, reason: "forbidden" },
   ]) {
     for (const [method, payload] of [
       [patchSpreadsheetCell, patch],
@@ -308,5 +313,41 @@ test("MIG-0737 RH-004/005/006 retired mutation settles even with ignored abort a
       assert.equal(calls,1);assert.equal(reads,1);assert.equal(cancels,0);
       await receipt.body.cancel();
     }
+  }
+});
+
+test("MIG-0737 RH-004/005/006: optional 404 diagnostic is bounded and cannot settle twice", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    for (const [fn, payload] of [[patchSpreadsheetCell,patch],[insertSpreadsheetRow,insert],[deleteSpreadsheetRow,remove]]) {
+      for (const outcome of ["timely", "late", "abort", "reject"]) {
+        const ac = new AbortController();
+        let calls = 0, reads = 0, release, fail, entered;
+        const reading = new Promise(resolve => { entered = resolve; });
+        const receipt = json(404, { error: "spreadsheet_disabled" });
+        receipt.json = () => {
+          reads++; entered();
+          return new Promise((resolve, reject) => { release = resolve; fail = reject; });
+        };
+        const pending = fn(async () => { calls++; return receipt; }, payload, ac.signal);
+        await reading;
+        if (outcome === "timely") release({ error: "spreadsheet_disabled" });
+        else if (outcome === "abort") ac.abort();
+        else if (outcome === "reject") fail(new Error("body failed"));
+        else t.mock.timers.tick(250);
+        const result = await pending;
+        assert.deepEqual(result, { status: outcome === "timely" ? "disabled" :
+          outcome === "abort" ? "unavailable" : "notFound" });
+        if (outcome === "abort" || outcome === "late") release({ error: "spreadsheet_disabled" });
+        await Promise.resolve();
+        assert.equal(calls, 1);
+        assert.equal(reads, 1);
+        assert.equal(result.status, outcome === "timely" ? "disabled" :
+          outcome === "abort" ? "unavailable" : "notFound");
+        await receipt.body.cancel();
+      }
+    }
+  } finally {
+    t.mock.timers.reset();
   }
 });
