@@ -3,7 +3,8 @@ import {
   type AdminVideoDetailResponse,
   type AdminVideoModerationCase,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import type { OpsFetch, OpsResult } from "./read.js";
+import { readAdminVideoJson } from "./adminVideos.js";
 
 /** CURRENT extractYoutubeId parity for the two unmounted admin consumers.
  * Reconcile with the MIG-0724 shared video-review owner (D-17-6) before mount.
@@ -95,8 +96,7 @@ export async function loadAdminVideoDetail(
   // private receipts. Evict same-key cached details and controls instead of
   // preserving them as for ordinary transient failures. Never read their bodies.
   let invalidReceipt = false;
-  const response = await getJson<unknown>(async (path, init) => {
-    const received = await fetchFn(path, { ...init, redirect: "manual" });
+  const response = await readAdminVideoJson(fetchFn, url, signal, received => {
     if (received.redirected || received.type === "opaqueredirect" ||
         received.type === "opaque" || received.type === "error" ||
         !Number.isInteger(received.status) || received.status < 200 || received.status > 599 ||
@@ -113,9 +113,9 @@ export async function loadAdminVideoDetail(
     if (invalidReceipt && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(received.headers?.get("content-type") ?? "")) {
       throw new Error("Unexpected admin video detail media type");
     }
-    return received;
-  }, url, signal);
-  if (response.status === "unavailable" && invalidReceipt && !signal?.aborted) {
+  });
+  if (signal?.aborted) return { status: "unavailable" };
+  if (response.status === "unavailable" && invalidReceipt) {
     return { status: "invalid" };
   }
   if (response.status !== "ok") return response;

@@ -119,30 +119,86 @@ export function adminVideoListRecovery(data: Pick<AdminVideosResponse, "degraded
   return data.paging.page > lastPage ? { kind: "outOfRange", lastPage } : null;
 }
 
-/** Both pages of the private list must be direct receipts from the requested
- * endpoint. The shared getJson adapter still owns direct HTTP/error mapping.
- * Do not follow a redirect, decode its body, or start an already-aborted read.
- */
-function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
-  return async (path, init) => {
-    if (init?.signal?.aborted) throw new Error("Aborted admin video list read");
-    const response = await fetchFn(path, { ...init, redirect: "manual" });
-    if (response.redirected || response.type === "opaqueredirect" ||
-        response.type === "opaque" || response.type === "error" ||
-        !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
-        response.ok !== (response.status >= 200 && response.status < 300) ||
-        (response.status >= 300 && response.status < 400) ||
-        // A range-marked 200 is not a complete JSON list receipt.
-        (response.status === 200 && response.headers?.has("content-range"))) {
-      throw new Error("Unexpected admin video list redirect or incomplete receipt");
-    }
-    // Hono c.json is the canonical successful private representation.
-    // Reject a parseable but contradictory media type before getJson decodes it.
-    if (response.status === 200 && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(response.headers?.get("content-type") ?? "")) {
-      throw new Error("Unexpected admin video list media type");
-    }
-    return response;
-  };
+// One budget per private GET, spanning headers and JSON. Keep the shared
+// status mapper and the existing list/detail receipt classifications.
+const ADMIN_VIDEO_READ_DEADLINE_MS = 5_000;
+
+function discardUnreadAdminVideoReceipt(response: Response): void {
+  try {
+    void Promise.resolve(response.body?.cancel()).catch(() => {});
+  } catch { /* Never delay the read outcome on stream disposal. */ }
+}
+
+export async function readAdminVideoJson(
+  fetchFn: OpsFetch, path: string, signal: AbortSignal | undefined,
+  admit: (response: Response) => void,
+): Promise<OpsResult<unknown>> {
+  const unavailable = { status: "unavailable" } as const;
+  if (signal?.aborted) return unavailable;
+  const controller = new AbortController();
+  const requestSignal = controller.signal;
+  let finish!: (result: typeof unavailable) => void;
+  const retired = new Promise<typeof unavailable>(resolve => { finish = resolve; });
+  const retire = () => { finish(unavailable); controller.abort(); };
+  let unread: Response | null = null;
+  let timedOut = false;
+  let directForbidden = false;
+  signal?.addEventListener("abort", retire, { once: true });
+  if (signal?.aborted) retire();
+  const timer = setTimeout(() => { timedOut = true; retire(); }, ADMIN_VIDEO_READ_DEADLINE_MS);
+  try {
+    if (requestSignal.aborted) return unavailable;
+    const pending = getJson<unknown>(async (input, init) => {
+      const received = await fetchFn(input, { ...init, redirect: "manual" });
+      if (requestSignal.aborted) {
+        discardUnreadAdminVideoReceipt(received);
+        throw new Error("Retired admin video receipt");
+      }
+      unread = received;
+      admit(received);
+      directForbidden = received.status === 403;
+      return new Proxy(received, {
+        get(target, property) {
+          if (property === "json") return () => {
+            if (requestSignal.aborted) throw new Error("Retired admin video body");
+            const decoding = target.json();
+            unread = null;
+            return decoding;
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }, path, requestSignal);
+    const result = await Promise.race([pending, retired]);
+    if (signal?.aborted) return unavailable;
+    // The optional diagnostic must not turn a validated denial into a
+    // transient failure that could retain cached private detail.
+    if (timedOut) return directForbidden ? { status: "forbidden" } : unavailable;
+    return result;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", retire);
+    if (unread !== null) discardUnreadAdminVideoReceipt(unread);
+  }
+}
+
+/** Both pages must be direct, complete receipts from the requested endpoint. */
+function admitAdminVideoListReceipt(response: Response): void {
+  if (response.redirected || response.type === "opaqueredirect" ||
+      response.type === "opaque" || response.type === "error" ||
+      !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
+      response.ok !== (response.status >= 200 && response.status < 300) ||
+      (response.status >= 300 && response.status < 400) ||
+      // A range-marked 200 is not a complete JSON list receipt.
+      (response.status === 200 && response.headers?.has("content-range"))) {
+    throw new Error("Unexpected admin video list redirect or incomplete receipt");
+  }
+  // Hono c.json is the canonical successful private representation.
+  // Reject a parseable but contradictory media type before getJson decodes it.
+  if (response.status === 200 && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(response.headers?.get("content-type") ?? "")) {
+    throw new Error("Unexpected admin video list media type");
+  }
 }
 
 /** CURRENT and Hono use created_at DESC, id DESC (SQLite BINARY).
@@ -172,12 +228,12 @@ export async function loadAdminVideos(
 ): Promise<OpsResult<AdminVideosResponse>> {
   const filters = parseAdminVideoFilters(search);
   const href = buildAdminVideoHref(filters, filters.page);
-  const readFetch = adminVideoListFetch(fetchFn);
-  const result = await getJson<unknown>(
-    readFetch,
+  const result = await readAdminVideoJson(
+    fetchFn,
     `/api/admin-read/videos${href.slice("/admin/videos".length)}`,
-    signal,
+    signal, admitAdminVideoListReceipt,
   );
+  if (signal?.aborted) return { status: "unavailable" };
   if (result.status !== "ok") return result;
   const parsed = AdminVideosResponseSchema.safeParse(result.data);
   if (!parsed.success) return { status: "unavailable" };
@@ -236,11 +292,12 @@ export async function loadAdminVideos(
   // bounded count fallback for legacy receipts without paging metadata.
   // At most two calls; exactly 100 options with hasMore=false need only one.
   if (!data.degraded && (firstPaging?.hasMore ?? (data.events.length === 100))) {
-    const next = await getJson<unknown>(
-      readFetch,
+    const next = await readAdminVideoJson(
+      fetchFn,
       `/api/admin-read/videos${href.slice("/admin/videos".length) || "?"}${href.includes("?") ? "&" : ""}offset=100`,
-      signal,
+      signal, admitAdminVideoListReceipt,
     );
+    if (signal?.aborted) return { status: "unavailable" };
     if (next.status !== "ok") return next;
     const second = AdminVideosResponseSchema.safeParse(next.data);
     if (!second.success) return { status: "unavailable" };

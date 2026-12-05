@@ -216,7 +216,8 @@ test("MIG-0729 U01: GET uses same-origin/no-store, exact page filters and abort 
   assert.equal(request.init.method, "GET");
   assert.equal(request.init.credentials, "same-origin");
   assert.equal(request.init.cache, "no-store");
-  assert.equal(request.init.signal, controller.signal);
+  assert.notEqual(request.init.signal, controller.signal);
+  assert.equal(request.init.signal.aborted, false);
 });
 
 test("MIG-0729 U01: private list must match exact request scope and bounded paging", async () => {
@@ -460,7 +461,8 @@ test("MIG-0729 U01: both private list receipts require direct complete Hono JSON
         assert.equal(init.method, "GET");
         assert.equal(init.credentials, "same-origin");
         assert.equal(init.cache, "no-store");
-        assert.equal(init.signal, signal);
+        assert.notEqual(init.signal, signal);
+        assert.equal(init.signal.aborted, false);
         assert.equal(path, "/api/admin-read/videos" + search + (calls === 2 ? "&offset=100" : ""));
         if (calls !== badPage) return json(first);
         return { ok: receipt.status >= 200 && receipt.status < 300, ...receipt,
@@ -586,7 +588,8 @@ test("FIX-507: current event-option paging metadata avoids a redundant exact-100
     const controller = new AbortController();
     const result = await loadAdminVideos(async (path, init) => {
       requests.push(path);
-      assert.equal(init.signal, controller.signal);
+      assert.notEqual(init.signal, controller.signal);
+      assert.equal(init.signal.aborted, false);
       const second = new URL(path, "https://flamenode.invalid").searchParams.get("offset") === "100";
       return json({
         ...fixture,
@@ -780,4 +783,53 @@ test("MIG-0729 U01: current healthy video receipts preserve CURRENT descending q
     assert.equal((await loadAdminVideos(async () => json(legacy), search)).status, "ok");
     assert.equal((await loadAdminVideos(async () => json({ ...current(rows), degraded: true }), search)).status, "ok");
   }
+});
+
+
+test("MIG-0729 U01: each list receipt has one deadline and never publishes a partial event inventory", async t => {
+  const {getEventListeners}=await import("node:events");
+  t.mock.timers.enable({apis:["setTimeout"]});
+  try {
+    const search="?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
+    const first={...fixture,events:Array.from({length:100},(_,i)=>({id:"event-"+i,title:"Event "+i})),
+      eventOptionsPaging:{offset:0,hasMore:true}};
+    const second={...fixture,events:[{id:"event-100",title:"Event 100"}],eventOptionsPaging:{offset:100,hasMore:false}};
+    for(const page of [1,2])for(const mode of ["headers","body","forbidden","timely","caller-abort"]){
+      const caller=new AbortController();
+      let calls=0,reads=0,cancels=0,requestSignal,releaseHeaders,releaseBody,enterFetch,enterBody;
+      const blockedHeaders=new Promise(r=>releaseHeaders=r),blockedBody=new Promise(r=>releaseBody=r);
+      const fetchEntered=new Promise(r=>enterFetch=r),bodyEntered=new Promise(r=>enterBody=r);
+      const payload=page===1?fixture:second,code=mode==="forbidden"?403:200;
+      const receipt={status:code,ok:code===200,type:"basic",
+        headers:new Headers({"content-type":"application/json"}),
+        json(){reads++;enterBody();return blockedBody},
+        body:{cancel(){cancels++;return Promise.resolve()}}};
+      const pending=loadAdminVideos(async(_path,init)=>{
+        calls++;
+        if(page===2&&calls===1)return json(first);
+        requestSignal=init.signal;enterFetch();return blockedHeaders;
+      },search,caller.signal);
+      await fetchEntered;
+      t.mock.timers.tick(mode==="forbidden"?4900:3000);
+      if(mode!=="headers"){releaseHeaders(receipt);await bodyEntered;}
+      if(mode==="timely"){
+        t.mock.timers.tick(1999);releaseBody(payload);
+        const got=await pending;assert.equal(got.status,"ok");
+        assert.equal(got.data.events.length,page===1?1:101);
+        t.mock.timers.tick(5000);assert.equal(requestSignal.aborted,false);
+      }else{
+        if(mode==="caller-abort")caller.abort();else t.mock.timers.tick(mode==="forbidden"?100:2000);
+        const expected=mode==="forbidden"?{status:"forbidden"}:{status:"unavailable"};
+        assert.deepEqual(await pending,expected);
+        assert.equal(requestSignal.aborted,true);
+        if(mode==="headers")releaseHeaders(receipt);else releaseBody(payload);
+        await new Promise(r=>setImmediate(r));
+        assert.deepEqual(await pending,expected);
+      }
+      assert.equal(caller.signal.aborted,mode==="caller-abort");
+      assert.equal(getEventListeners(caller.signal,"abort").length,0);
+      assert.equal(calls,page);assert.equal(reads,mode==="headers"?0:1);
+      assert.equal(cancels,mode==="headers"?1:0);
+    }
+  }finally{t.mock.timers.reset();}
 });

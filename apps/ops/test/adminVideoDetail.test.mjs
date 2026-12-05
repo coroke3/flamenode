@@ -327,7 +327,8 @@ test("MIG-0729 U02: admin read retains event context, no-store and exact video i
   assert.equal(request.path, "/api/admin-read/videos/video-1?event=event%2F1");
   assert.equal(request.init.credentials, "same-origin");
   assert.equal(request.init.cache, "no-store");
-  assert.equal(request.init.signal, ctrl.signal);
+  assert.notEqual(request.init.signal, ctrl.signal);
+  assert.equal(request.init.signal.aborted, false);
   assert.equal(adminVideoDetailPath("video/1", "event/1"), "/admin/videos/video%2F1?event=event%2F1");
   assert.equal(adminVideoBackHref("event/1"), "/admin/videos?status=review&event=event%2F1");
   assert.equal(adminVideoBackHref(null), "/admin/videos");
@@ -1722,7 +1723,8 @@ test("MIG-0729 U02: incomplete or non-JSON successful detail receipts invalidate
         assert.equal(init.redirect, "manual");
         assert.equal(init.cache, "no-store");
         assert.equal(init.credentials, "same-origin");
-        assert.equal(init.signal, controller.signal);
+        assert.notEqual(init.signal, controller.signal);
+        assert.equal(init.signal.aborted, false);
         if (abort) controller.abort();
         return { ok: receipt.status >= 200 && receipt.status < 300, ...receipt, redirected: false,
           json: async () => { bodyReads++; return payload; } };
@@ -2443,4 +2445,40 @@ test("MIG-0729 U02: status_unverified means GET reconciliation, not replay of an
       assert.equal(posts,1);
     }
   }
+});
+
+
+test("MIG-0729 U02: stalled detail GET distinguishes missing headers, invalid 200, and direct denial",async t=>{
+  const {getEventListeners}=await import("node:events");
+  t.mock.timers.enable({apis:["setTimeout"]});
+  try{
+    for(const mode of ["headers","body","forbidden","timely","caller-abort"]){
+      const caller=new AbortController();
+      let calls=0,reads=0,cancels=0,requestSignal,releaseHeaders,releaseBody,enterBody;
+      const headers=new Promise(r=>releaseHeaders=r),body=new Promise(r=>releaseBody=r),entered=new Promise(r=>enterBody=r);
+      const code=mode==="forbidden"?403:200;
+      const receipt={status:code,ok:code===200,type:"basic",headers:new Headers({"content-type":"application/json"}),
+        json(){reads++;enterBody();return body},body:{cancel(){cancels++;return Promise.resolve()}}};
+      const pending=loadAdminVideoDetail(async(_path,init)=>{calls++;requestSignal=init.signal;return headers},
+        "video-1","event/1",caller.signal);
+      assert.equal(calls,1);
+      t.mock.timers.tick(mode==="forbidden"?4900:3000);
+      if(mode!=="headers"){releaseHeaders(receipt);await entered;}
+      if(mode==="timely"){
+        t.mock.timers.tick(1999);releaseBody(detail);
+        assert.deepEqual(await pending,{status:"ok",data:detail});
+        t.mock.timers.tick(5000);assert.equal(requestSignal.aborted,false);
+      }else{
+        if(mode==="caller-abort")caller.abort();else t.mock.timers.tick(mode==="forbidden"?100:2000);
+        const expected={status:mode==="body"?"invalid":mode==="forbidden"?"forbidden":"unavailable"};
+        assert.deepEqual(await pending,expected);assert.equal(requestSignal.aborted,true);
+        if(mode==="headers")releaseHeaders(receipt);else releaseBody(detail);
+        await new Promise(r=>setImmediate(r));assert.deepEqual(await pending,expected);
+      }
+      assert.equal(caller.signal.aborted,mode==="caller-abort");
+      assert.equal(getEventListeners(caller.signal,"abort").length,0);
+      assert.equal(calls,1);assert.equal(reads,mode==="headers"?0:1);
+      assert.equal(cancels,mode==="headers"?1:0);
+    }
+  }finally{t.mock.timers.reset();}
 });
