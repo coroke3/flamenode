@@ -343,10 +343,10 @@ test("MIG-0729 U02: 404, 403, invalid DTO and mismatched private detail are fail
   assert.deepEqual(await loadAdminVideoDetail(async () => json(200, { ...detail, event: null, moderationCases: "invalid" }), "video-1", null),
     { status: "invalid" });
   for (const fn of [
-    async () => new Response("{", { status: 200 }),
+    async () => new Response("{", { status: 200, headers: { "Content-Type": "application/json" } }),
     async () => new Response(new ReadableStream({ start(controller) {
       controller.error(new Error("private-provider-detail"));
-    } }), { status: 200 }),
+    } }), { status: 200, headers: { "Content-Type": "application/json" } }),
   ]) assert.deepEqual(await loadAdminVideoDetail(fn, "video-1", null), { status: "invalid" });
   assert.deepEqual(await loadAdminVideoDetail(async () => json(503, {}), "video-1", null),
     { status: "unavailable" });
@@ -1139,7 +1139,7 @@ test("MIG-0729 U02: pending moderation readback blocks both mutation surfaces un
 
 test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 retains CURRENT snapshot read-only", async () => {
   for (const failure of ["event", "video", "schema", "json", "stream", "redirect", "opaque-redirect",
-    "redirected-200", "opaque", "status-zero", "partial-206", "range-200", "empty-204", "503", "network", "403"]) {
+    "redirected-200", "opaque", "status-zero", "partial-206", "range-200", "mime-html", "mime-missing", "mime-combined", "empty-204", "503", "network", "403"]) {
     await withMutationDom(async ({ dom, root }) => {
       const gets = [], posts = [];
       const initial = {
@@ -1159,7 +1159,7 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 
         if (failure === "503") return json(503, {});
         if (failure === "network") throw new Error("offline");
         if (failure === "403") return new Response("{", { status: 403 });
-        if (failure === "json") return new Response("{", { status: 200 });
+        if (failure === "json") return new Response("{", { status: 200, headers: { "Content-Type": "application/json" } });
         if (failure === "redirect" || failure === "opaque-redirect" || failure === "redirected-200") {
           assert.equal(init.redirect, "manual");
           return {
@@ -1180,10 +1180,19 @@ test("MIG-0729 U02: same-key invalid detail refresh evicts private content; 503 
         }
         if (failure === "range-200") return new Response(JSON.stringify({
           ...initial, video: { ...initial.video, title: "INVALID_RECEIPT_TITLE" },
-        }), { status: 200, headers: { "Content-Range": "bytes 0-99/200" } });
+        }), { status: 200, headers: { "Content-Range": "bytes 0-99/200", "Content-Type": "application/json" } });
+        if (["mime-html", "mime-missing", "mime-combined"].includes(failure)) {
+          const headers = failure === "mime-missing" ? {} : {
+            "Content-Type": failure === "mime-html" ? "text/html" : "application/json; charset=UTF-8, text/html",
+          };
+          // Use a byte body: a string body with no explicit type is automatically text/plain.
+          return new Response(new TextEncoder().encode(JSON.stringify({
+            ...initial, video: { ...initial.video, title: "INVALID_RECEIPT_TITLE" },
+          })), { status: 200, headers });
+        }
         if (failure === "stream") return new Response(new ReadableStream({ start(controller) {
           controller.error(new Error("PRIVATE_PROVIDER_DETAIL"));
-        } }), { status: 200 });
+        } }), { status: 200, headers: { "Content-Type": "application/json" } });
         return json(200, {
           ...initial,
           event: failure === "event" ? "other-event" : initial.event,
@@ -1664,7 +1673,7 @@ test("MIG-0729 U01: review presentation distinguishes missing summary from zero"
   }
 });
 
-test("MIG-0729 U02: opaque and non-200 successful detail receipts invalidate without reading or replay", async () => {
+test("MIG-0729 U02: incomplete or non-JSON successful detail receipts invalidate without reading or replay", async () => {
   const payload = { ...detail, event: null };
   const receipts = [
     { status: 0, type: "opaque" },
@@ -1673,7 +1682,13 @@ test("MIG-0729 U02: opaque and non-200 successful detail receipts invalidate wit
     { status: 403, type: "opaque" },
     ...Array.from({ length: 99 }, (_, i) => ({ status: i + 201, type: "basic" })),
     ...["bytes 0-99/200", "bytes 0-99/*", ""].map(range => ({
-      status: 200, type: "basic", headers: new Headers({ "Content-Range": range }),
+      status: 200, type: "basic", headers: new Headers({ "Content-Range": range, "Content-Type": "application/json" }),
+    })),
+    ...[null, "", "text/html", "text/plain", "application/problem+json",
+      "application/jsonp", "application/json, text/html", "application/json; charset=iso-8859-1",
+      "application/json; charset=utf-8, text/html", "application/json; charset=utf-8; charset=utf-8"].map(mime => ({
+      status: 200, type: "basic", redirected: false,
+      headers: new Headers(mime === null ? {} : { "Content-Type": mime }),
     })),
   ];
   for (const receipt of receipts) {
@@ -1696,12 +1711,16 @@ test("MIG-0729 U02: opaque and non-200 successful detail receipts invalidate wit
       assert.equal(bodyReads, 0);
     }
   }
-  assert.deepEqual(await loadAdminVideoDetail(async () => json(200, payload), "video-1", null),
-    { status: "ok", data: payload });
+  for (const mime of ["application/json", "application/json; charset=UTF-8", 'Application/JSON ; Charset="utf-8"']) {
+    assert.deepEqual(await loadAdminVideoDetail(async () => new Response(JSON.stringify(payload), {
+      status: 200, headers: { "Content-Type": mime },
+    }), "video-1", null), { status: "ok", data: payload });
+  }
   for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"],
     [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
     assert.deepEqual(await loadAdminVideoDetail(async () => json(status, {}), "video-1", null),
       { status: expected });
+    assert.deepEqual(await loadAdminVideoDetail(async () => new Response("", { status, headers: { "Content-Type": "text/html" } }), "video-1", null), { status: expected });
   }
 });
 

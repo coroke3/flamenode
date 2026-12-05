@@ -134,6 +134,11 @@ function adminVideoListFetch(fetchFn: OpsFetch): OpsFetch {
         (response.status === 200 && response.headers?.has("content-range"))) {
       throw new Error("Unexpected admin video list redirect or incomplete receipt");
     }
+    // Hono c.json is the canonical successful private representation.
+    // Reject a parseable but contradictory media type before getJson decodes it.
+    if (response.status === 200 && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(response.headers?.get("content-type") ?? "")) {
+      throw new Error("Unexpected admin video list media type");
+    }
     return response;
   };
 }

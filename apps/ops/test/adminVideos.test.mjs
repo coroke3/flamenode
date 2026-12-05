@@ -412,7 +412,7 @@ test("MIG-0729 U01: revocation/absence and offline never return old video data",
 });
 
 
-test("MIG-0729 U01: both private list receipts refuse redirects, opaque and range-marked responses before decoding", async () => {
+test("MIG-0729 U01: both private list receipts require direct complete Hono JSON before decoding", async () => {
   const search = "?q=%E4%BD%9C%E8%80%85&status=review&event=event-1&page=3";
   const first = {
     ...fixture, events: Array.from({ length: 100 }, (_, i) => ({ id: "event-" + i, title: "Event " + i })),
@@ -430,7 +430,13 @@ test("MIG-0729 U01: both private list receipts refuse redirects, opaque and rang
     ...[200, 401, 403, 404, 501].map(status => ({ status, type: "basic", redirected: true })),
     ...["bytes 0-99/200", "bytes 0-99/*", ""].map(range => ({
       status: 200, type: "basic", redirected: false,
-      headers: new Headers({ "Content-Range": range }),
+      headers: new Headers({ "Content-Range": range, "Content-Type": "application/json" }),
+    })),
+    ...[null, "", "text/html", "text/plain", "application/problem+json",
+      "application/jsonp", "application/json, text/html", "application/json; charset=iso-8859-1",
+      "application/json; charset=utf-8, text/html", "application/json; charset=utf-8; charset=utf-8"].map(mime => ({
+      status: 200, type: "basic", redirected: false,
+      headers: new Headers(mime === null ? {} : { "Content-Type": mime }),
     })),
   ];
   for (const badPage of [1, 2]) {
@@ -461,14 +467,21 @@ test("MIG-0729 U01: both private list receipts refuse redirects, opaque and rang
   }, search, controller.signal), { status: "unavailable" });
   assert.equal(calls, 0);
 
-  calls = 0;
-  const valid = await loadAdminVideos(async (_path, init) => {
-    assert.equal(init.redirect, "manual");
-    return json(++calls === 1 ? first : second);
-  }, search);
-  assert.equal(valid.status, "ok");
-  assert.equal(valid.data.events.length, 101);
-  assert.equal(calls, 2);
+  for (const mime of ["application/json", "application/json; charset=UTF-8", 'Application/JSON ; Charset="utf-8"']) {
+    calls = 0;
+    const valid = await loadAdminVideos(async (_path, init) => {
+      assert.equal(init.redirect, "manual");
+      return new Response(JSON.stringify(++calls === 1 ? first : second), {
+        status: 200, headers: { "Content-Type": mime },
+      });
+    }, search);
+    assert.equal(valid.status, "ok");
+    assert.equal(valid.data.events.length, 101);
+    assert.equal(calls, 2);
+  }
+  for (const [status, expected] of [[401, "anonymous"], [403, "forbidden"], [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
+    assert.deepEqual(await loadAdminVideos(async () => new Response("", { status, headers: { "Content-Type": "text/html" } }), search), { status: expected });
+  }
 });
 
 test("FIX-507: 200 event options use at most two bounded requests (0/99/100/101/200/201)", async () => {

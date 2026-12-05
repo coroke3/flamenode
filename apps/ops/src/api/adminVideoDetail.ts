@@ -106,6 +106,11 @@ export async function loadAdminVideoDetail(
       throw new Error("Unexpected admin video detail receipt");
     }
     invalidReceipt = received.status === 200;
+    // A wrong/missing successful media type is an invalid private receipt,
+    // not a transient refresh failure that could retain prior controls.
+    if (invalidReceipt && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(received.headers?.get("content-type") ?? "")) {
+      throw new Error("Unexpected admin video detail media type");
+    }
     return received;
   }, url, signal);
   if (response.status === "unavailable" && invalidReceipt && !signal?.aborted) {
