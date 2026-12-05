@@ -13,7 +13,7 @@ import { materializeD1CompatibleMigrations } from "./d1-migration-compat.mjs";
 import {
   operationModeMirrorFixtureCases, buildOperationModeMirrorFixture, operationModeBannerReceiptMismatch, createOperationModeKvProbe, operationModeKvEvidenceMismatch, benchmarkControlProvenance, createBenchmarkRequestTracker, operationModeScannerBlobSha, assertOperationModeScannerSource, EXPECTED_OPERATION_MODE_SCANNER_BLOB_SHA, collectOperationModeKvSamples, operationModeKvBaseline, summarizeOperationModeKvDiagnostic, runOperationModeKvDiagnostic, readOperationModeKvCommit, operationModeKvReportProvenance, readBenchmarkSourceReceipt, readBenchmarkCheckout, benchmarkReportProvenance, finalizeBenchmarkCleanup, closeBenchmarkResources, prepareWranglerWorkspace, observeWorkerChild, appendWorkerLogTail,
   baselineFirstExecutionOrder, evaluateBaselinePreflight, createUnmeasuredScenarioResult, runWarmCampaign,
-  requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery, requireBenchmarkInspectorIdentity,
+  requireBenchmarkInspectorUrl, readBenchmarkInspectorDiscovery, readBenchmarkInspectorDiscoveryDetail, attachBenchmarkInspector, requireBenchmarkInspectorIdentity,
   assertBenchmarkCampaignCapacity, assertBenchmarkReportCapacity, createBenchmarkJsonReport, verifyBenchmarkAcceptanceReport, verifyBenchmarkReportFiles, benchmarkScenarioHttpStatuses, assertNewBenchmarkReportPath, writeBenchmarkReportExclusive,
   buildBenchmarkCampaignScenarios, reconcileBenchmarkCampaignSelection, reconcileBenchmarkCampaignVerdicts,
   buildAuthJsSessionScenario, buildAuthJsSessionAccessScenario, dispatchAuthJsSession, authJsSessionResponseMismatch, authJsSessionTransportReceiptMismatch,
@@ -8829,4 +8829,151 @@ test("MIG-0639: native Inspector identity evaluation is outside CPU profile", as
     if(previous===undefined) delete globalThis.__flamenodeBenchIdentity;
     else globalThis.__flamenodeBenchIdentity=previous;
   }
+});
+
+test("MIG-0639: inspector attach separates discovery and handshake deadlines, runs warmup fetch, and records diagnostics", async () => {
+  // 1) Discovery consuming almost all of its 5s budget must not starve handshake deadline.
+  let clockMs = 1000;
+  const order = [];
+  const discoveryTimeouts = [];
+  const handshakeTimeouts = [];
+  const waitOpenTimeouts = [];
+  const fakeSocket = { on() {}, terminate() {}, readyState: 1 };
+  const fakeSession = { close() {}, call: async () => ({ result: {} }) };
+
+  const attached = await attachBenchmarkInspector({
+    inspectorPort: 9239,
+    discoveryTimeoutMs: 5_000,
+    discoveryDeadlineMs: 5_000,
+    handshakeTimeoutMs: 10_000,
+    handshakeDeadlineMs: 15_000,
+    now: () => clockMs,
+    sleepFn: async (ms) => { clockMs += ms; },
+    warmupFetch: async () => {
+      order.push("warmup");
+      clockMs += 200;
+    },
+    discover: async (_port, timeoutMs) => {
+      order.push("discover");
+      discoveryTimeouts.push(timeoutMs);
+      clockMs += 4_800; // Nearly exhausts 5s discovery deadline
+      return {
+        url: "ws://127.0.0.1:9239/devtools/worker",
+        discoveryJson: '[{"webSocketDebuggerUrl":"ws://127.0.0.1:9239/devtools/worker"}]',
+        status: 200,
+      };
+    },
+    createSocket: (url, timeoutMs) => {
+      order.push("socket:" + url);
+      handshakeTimeouts.push(timeoutMs);
+      return fakeSocket;
+    },
+    waitOpen: async (_sock, timeoutMs) => {
+      order.push("open");
+      waitOpenTimeouts.push(timeoutMs);
+      clockMs += 300;
+    },
+    createSession: () => fakeSession,
+    initSession: async () => { order.push("init"); },
+  });
+
+  assert.deepEqual(order, [
+    "warmup",
+    "discover",
+    "socket:ws://127.0.0.1:9239/devtools/worker",
+    "open",
+    "init",
+  ]);
+  assert.deepEqual(discoveryTimeouts, [5_000]);
+  // Handshake gets its full independent 10_000ms timeout despite 4_800ms discovery.
+  assert.deepEqual(handshakeTimeouts, [10_000]);
+  assert.deepEqual(waitOpenTimeouts, [10_000]);
+  assert.equal(attached.diagnostics.warmup.status, "ok");
+  assert.equal(attached.diagnostics.warmup.elapsedMs, 200);
+  assert.equal(attached.diagnostics.discoveryElapsedMs, 4_800);
+  assert.equal(attached.diagnostics.handshakeElapsedMs, 300);
+  assert.equal(attached.diagnostics.totalElapsedMs, 5_300);
+  assert.match(attached.diagnostics.discoveryJson, /devtools\/worker/);
+
+  // 2) Cold attach omits warmupFetch and records warmup as skipped.
+  let coldClock = 0;
+  const coldAttached = await attachBenchmarkInspector({
+    inspectorPort: 9239,
+    warmupFetch: null,
+    now: () => coldClock,
+    sleepFn: async (ms) => { coldClock += ms; },
+    discover: async () => ({ url: "ws://127.0.0.1:9239/devtools/cold", discoveryJson: "[]", status: 200 }),
+    createSocket: () => fakeSocket,
+    waitOpen: async () => {},
+    createSession: () => fakeSession,
+  });
+  assert.equal(coldAttached.diagnostics.warmup.status, "skipped");
+
+  // 3) Handshake failure includes elapsed times, /json payload, and wrangler stderr tail.
+  let failClock = 0;
+  await assert.rejects(
+    () => attachBenchmarkInspector({
+      inspectorPort: 9239,
+      discoveryTimeoutMs: 5_000,
+      discoveryDeadlineMs: 5_000,
+      handshakeTimeoutMs: 400,
+      handshakeDeadlineMs: 500,
+      retryDelayMs: 100,
+      now: () => failClock,
+      sleepFn: async (ms) => { failClock += ms; },
+      warmupFetch: async () => { failClock += 50; },
+      discover: async () => {
+        failClock += 100;
+        return {
+          url: "ws://127.0.0.1:9239/devtools/worker",
+          discoveryJson: '[{"id":"w1","webSocketDebuggerUrl":"ws://127.0.0.1:9239/devtools/worker"}]',
+          status: 200,
+        };
+      },
+      createSocket: () => fakeSocket,
+      waitOpen: async () => {
+        failClock += 400;
+        throw new Error("inspector WebSocket open timed out");
+      },
+      getStderrTail: () => "wrangler stderr: inspector proxy stalled",
+      getLogTail: () => "wrangler stdout: ready on 8788",
+    }),
+    (err) => {
+      assert.match(err.message, /could not attach to the workerd inspector \(handshake\): inspector WebSocket open timed out/);
+      assert.match(err.message, /totalElapsedMs=\d+/);
+      assert.match(err.message, /warmup=ok \(50ms\)/);
+      assert.match(err.message, /discoveryElapsedMs=100/);
+      assert.match(err.message, /handshakeElapsedMs=\d+/);
+      assert.match(err.message, /\/json: \[\{"id":"w1"/);
+      assert.match(err.message, /wrangler stderr tail:\nwrangler stderr: inspector proxy stalled/);
+      return true;
+    },
+  );
+
+  // 4) Discovery failure preserves last /json payload and stderr diagnostics.
+  let discFailClock = 0;
+  await assert.rejects(
+    () => attachBenchmarkInspector({
+      inspectorPort: 9239,
+      discoveryTimeoutMs: 200,
+      discoveryDeadlineMs: 250,
+      retryDelayMs: 50,
+      now: () => discFailClock,
+      sleepFn: async (ms) => { discFailClock += ms; },
+      discover: async () => {
+        discFailClock += 200;
+        const err = new Error("ambiguous local inspector target");
+        err.discoveryJson = "[]";
+        throw err;
+      },
+      createSocket: () => fakeSocket,
+      getStderrTail: () => "wrangler stderr: no isolate yet",
+    }),
+    (err) => {
+      assert.match(err.message, /could not attach to the workerd inspector \(discovery\): ambiguous local inspector target/);
+      assert.match(err.message, /\/json: \[\]/);
+      assert.match(err.message, /wrangler stderr tail:\nwrangler stderr: no isolate yet/);
+      return true;
+    },
+  );
 });

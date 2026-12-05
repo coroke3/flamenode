@@ -4294,6 +4294,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const INSPECTOR_COMMAND_TIMEOUT_MS = 10_000;
 const INSPECTOR_DISCOVERY_TIMEOUT_MS = 5_000;
+const INSPECTOR_DISCOVERY_DEADLINE_MS = 30_000;
+const INSPECTOR_HANDSHAKE_TIMEOUT_MS = 10_000;
+const INSPECTOR_HANDSHAKE_DEADLINE_MS = 30_000;
 const BENCHMARK_REQUEST_TIMEOUT_MS = 30_000;
 const WORKER_EXIT_TIMEOUT_MS = 10_000;
 // Report provenance commands run outside measured requests; a failed child cannot erase the receipts.
@@ -4438,15 +4441,192 @@ export function requireBenchmarkInspectorUrl(targets, inspectorPort) {
   return url.href;
 }
 
-export async function readBenchmarkInspectorDiscovery(inspectorPort, timeoutMs) {
+export async function readBenchmarkInspectorDiscoveryDetail(inspectorPort, timeoutMs) {
   if (!Number.isSafeInteger(inspectorPort) || inspectorPort < 1 || inspectorPort > 65535) {
     throw Error("invalid local inspector port");
   }
   const response = await fetchWithDeadline("http://127.0.0.1:" + inspectorPort + "/json", {}, {
     timeoutMs, label: "inspector discovery", maxResponseBytes: 64 * 1024,
   });
-  requireBenchmarkControl(response, "inspector discovery");
-  return requireBenchmarkInspectorUrl(await response.json(), inspectorPort);
+  const rawBody = await response.text();
+  const discoveryJson = rawBody.length > 1024 ? rawBody.slice(0, 1024) + "...(truncated)" : rawBody;
+  try {
+    requireBenchmarkControl(response, "inspector discovery");
+    const parsed = JSON.parse(rawBody);
+    const url = requireBenchmarkInspectorUrl(parsed, inspectorPort);
+    return { url, discoveryJson, status: response.status };
+  } catch (error) {
+    if (error && typeof error === "object") {
+      error.discoveryJson = discoveryJson;
+      error.discoveryStatus = response.status;
+    }
+    throw error;
+  }
+}
+
+export async function readBenchmarkInspectorDiscovery(inspectorPort, timeoutMs) {
+  const { url } = await readBenchmarkInspectorDiscoveryDetail(inspectorPort, timeoutMs);
+  return url;
+}
+
+export async function attachBenchmarkInspector(options) {
+  const {
+    inspectorPort,
+    warmupFetch = null,
+    discover = readBenchmarkInspectorDiscoveryDetail,
+    createSocket,
+    waitOpen = (sock, timeoutMs) => waitForInspectorOpen(sock, { timeoutMs }),
+    createSession = (sock) => createInspectorSession(sock, { timeoutMs: commandTimeoutMs }),
+    initSession = async () => {},
+    assertWorkerRunning = () => {},
+    getStderrTail = () => "",
+    getLogTail = () => "",
+    discoveryTimeoutMs = INSPECTOR_DISCOVERY_TIMEOUT_MS,
+    discoveryDeadlineMs = INSPECTOR_DISCOVERY_DEADLINE_MS,
+    handshakeTimeoutMs = INSPECTOR_HANDSHAKE_TIMEOUT_MS,
+    handshakeDeadlineMs = INSPECTOR_HANDSHAKE_DEADLINE_MS,
+    commandTimeoutMs = INSPECTOR_COMMAND_TIMEOUT_MS,
+    retryDelayMs = 150,
+    now = Date.now,
+    sleepFn = sleep,
+  } = options ?? {};
+
+  const startedAt = now();
+  let warmup = { status: "skipped", elapsedMs: 0 };
+  let discoveryAttempts = 0;
+  let discoveryElapsedMs = 0;
+  let lastDiscoveryJson = null;
+  let lastDiscoveryError = null;
+  let handshakeAttempts = 0;
+  let handshakeElapsedMs = 0;
+  let lastHandshakeError = null;
+
+  const formatFailure = (phase, error) => {
+    const totalElapsedMs = Math.max(0, now() - startedAt);
+    const warmupSummary = warmup.status === "skipped"
+      ? "skipped"
+      : warmup.status === "ok"
+        ? `ok (${warmup.elapsedMs}ms)`
+        : `error (${warmup.elapsedMs}ms: ${warmup.error})`;
+    const jsonSummary = lastDiscoveryJson === null ? "(none)" : lastDiscoveryJson;
+    const stderrTail = String(getStderrTail() ?? "").trim() || "(empty)";
+    const logTail = String(getLogTail() ?? "").trim() || "(empty)";
+    return [
+      `could not attach to the workerd inspector (${phase}): ${error?.message ?? "no target"}`,
+      `Diagnostics: totalElapsedMs=${totalElapsedMs} warmup=${warmupSummary} discoveryElapsedMs=${discoveryElapsedMs} discoveryAttempts=${discoveryAttempts} handshakeElapsedMs=${handshakeElapsedMs} handshakeAttempts=${handshakeAttempts}`,
+      `/json: ${jsonSummary}`,
+      `wrangler stderr tail:\n${stderrTail}`,
+      `Log tail:\n${logTail}`,
+    ].join("\n");
+  };
+
+  if (typeof warmupFetch === "function") {
+    assertWorkerRunning();
+    const warmupStart = now();
+    try {
+      await warmupFetch();
+      warmup = { status: "ok", elapsedMs: Math.max(0, now() - warmupStart) };
+    } catch (error) {
+      warmup = { status: "error", elapsedMs: Math.max(0, now() - warmupStart), error: error?.message ?? String(error) };
+    }
+    assertWorkerRunning();
+  }
+
+  // Phase 1: Discovery has its own bounded deadline and 5s per-request timeout,
+  // completely independent of the WebSocket handshake deadline.
+  const discoveryStart = now();
+  const discoveryDeadline = discoveryStart + discoveryDeadlineMs;
+  let url = null;
+  while (now() < discoveryDeadline) {
+    assertWorkerRunning();
+    discoveryAttempts += 1;
+    const remaining = discoveryDeadline - now();
+    const requestTimeout = Math.max(1, Math.min(discoveryTimeoutMs, remaining));
+    try {
+      const result = await discover(inspectorPort, requestTimeout);
+      if (typeof result === "string") {
+        url = result;
+      } else {
+        url = result.url;
+        if (result.discoveryJson !== undefined) lastDiscoveryJson = result.discoveryJson;
+      }
+      break;
+    } catch (error) {
+      lastDiscoveryError = error;
+      if (error && typeof error === "object" && error.discoveryJson !== undefined) {
+        lastDiscoveryJson = error.discoveryJson;
+      }
+      const rem = discoveryDeadline - now();
+      if (rem > 0) await sleepFn(Math.min(retryDelayMs, rem));
+    }
+  }
+  discoveryElapsedMs = Math.max(0, now() - discoveryStart);
+  if (!url) {
+    throw new Error(formatFailure("discovery", lastDiscoveryError));
+  }
+
+  // Phase 2: WebSocket handshake and profiler init get their own separate deadline
+  // starting after discovery completes, so slow discovery never starves handshake.
+  const handshakeStart = now();
+  const handshakeDeadline = handshakeStart + handshakeDeadlineMs;
+  while (now() < handshakeDeadline) {
+    assertWorkerRunning();
+    handshakeAttempts += 1;
+    let sock = null;
+    let session = null;
+    try {
+      if (handshakeAttempts > 1) {
+        try {
+          const refreshed = await discover(inspectorPort, discoveryTimeoutMs);
+          if (typeof refreshed === "string") {
+            url = refreshed;
+          } else {
+            url = refreshed.url;
+            if (refreshed.discoveryJson !== undefined) lastDiscoveryJson = refreshed.discoveryJson;
+          }
+        } catch (refreshError) {
+          if (refreshError && typeof refreshError === "object" && refreshError.discoveryJson !== undefined) {
+            lastDiscoveryJson = refreshError.discoveryJson;
+          }
+        }
+      }
+      const remaining = handshakeDeadline - now();
+      if (remaining <= 0) break;
+      const attemptTimeout = Math.max(1, Math.min(handshakeTimeoutMs, remaining));
+      sock = createSocket(url, attemptTimeout);
+      if (typeof sock?.on === "function") sock.on("error", () => {});
+      await waitOpen(sock, attemptTimeout);
+      session = createSession(sock);
+      await initSession(session);
+      assertWorkerRunning();
+      handshakeElapsedMs = Math.max(0, now() - handshakeStart);
+      return {
+        socket: sock,
+        session,
+        diagnostics: {
+          totalElapsedMs: Math.max(0, now() - startedAt),
+          warmup,
+          discoveryElapsedMs,
+          discoveryAttempts,
+          discoveryJson: lastDiscoveryJson,
+          handshakeElapsedMs,
+          handshakeAttempts,
+          url,
+        },
+      };
+    } catch (error) {
+      lastHandshakeError = error;
+      if (session) {
+        try { session.close(new Error("inspector connection attempt failed")); } catch {}
+      }
+      try { sock?.terminate?.(); } catch {}
+      assertWorkerRunning();
+      const rem = handshakeDeadline - now();
+      if (rem > 0) await sleepFn(Math.min(retryDelayMs, rem));
+    }
+  }
+  handshakeElapsedMs = Math.max(0, now() - handshakeStart);
+  throw new Error(formatFailure("handshake", lastHandshakeError));
 }
 
 export function waitForInspectorOpen(socket, options = {}) {
@@ -4785,12 +4965,16 @@ async function createWranglerTarget(plan, opts) {
   const base = `http://127.0.0.1:${opts.port}`;
   let child, workerObservation, ws = null, inspectorSession = null;
   let log = "";
+  let stderrLog = "";
   const assertWorkerRunning = () => workerObservation.assertRunning();
   const startWorker = async () => {
     child = spawn(process.execPath, [wranglerBin, "dev", "--local", "--config", toml, "--persist-to", state, "--port", String(opts.port), "--ip", "127.0.0.1", "--inspector-port", String(opts.inspectorPort)], { cwd: workDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
     workerObservation = observeWorkerChild(child);
     child.stdout?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
-    child.stderr?.on("data", (d) => { log = appendWorkerLogTail(log, d); });
+    child.stderr?.on("data", (d) => {
+      log = appendWorkerLogTail(log, d);
+      stderrLog = appendWorkerLogTail(stderrLog, d);
+    });
     await workerObservation.started;
     assertWorkerRunning();
   };
@@ -4884,56 +5068,36 @@ async function createWranglerTarget(plan, opts) {
     if (!inspectorSession) return Promise.reject(new Error("inspector is not connected"));
     return inspectorSession.call(method, params);
   };
-  const connect = async () => {
+  const connect = async ({ warmup = true } = {}) => {
     if (inspectorSession) {
       inspectorSession.close(new Error("inspector reconnect"));
       inspectorSession = null;
     }
     try { ws?.terminate(); } catch { /* already closed */ }
     ws = null;
-    const deadline = Date.now() + 60_000;
-    let lastError = null;
-    while (Date.now() < deadline) {
-      assertWorkerRunning();
-      let sock = null;
-      try {
-        const remaining = deadline - Date.now();
-        const url = await readBenchmarkInspectorDiscovery(
-          opts.inspectorPort, Math.max(1, Math.min(INSPECTOR_DISCOVERY_TIMEOUT_MS, remaining)),
-        );
-        sock = new WebSocket(url, {
-          followRedirects: false,
-          handshakeTimeout: Math.max(1, Math.min(INSPECTOR_COMMAND_TIMEOUT_MS, deadline - Date.now())),
-        });
-        sock.on("error", () => {});
-        await waitForInspectorOpen(sock, {
-          timeoutMs: Math.max(1, Math.min(INSPECTOR_COMMAND_TIMEOUT_MS, deadline - Date.now())),
-        });
-        ws = sock;
-        inspectorSession = createInspectorSession(sock, { timeoutMs: INSPECTOR_COMMAND_TIMEOUT_MS });
-        requireInspectorResult(await call("Profiler.enable"), "Profiler.enable");
+    const attached = await attachBenchmarkInspector({
+      inspectorPort: opts.inspectorPort,
+      warmupFetch: warmup ? () => ping(`b${build}`) : null,
+      createSocket: (url, handshakeTimeout) => new WebSocket(url, {
+        followRedirects: false,
+        handshakeTimeout,
+      }),
+      initSession: async (session) => {
+        requireInspectorResult(await session.call("Profiler.enable"), "Profiler.enable");
         requireInspectorResult(
-          await call("Profiler.setSamplingInterval", { interval: SAMPLING_US }),
+          await session.call("Profiler.setSamplingInterval", { interval: SAMPLING_US }),
           "Profiler.setSamplingInterval",
         );
-        assertWorkerRunning();
-        return;
-      } catch (error) {
-        lastError = error;
-        if (inspectorSession) {
-          inspectorSession.close(new Error("inspector connection attempt failed"));
-          inspectorSession = null;
-        }
-        try { sock?.terminate(); } catch {}
-        if (ws === sock) ws = null;
-        const remaining = deadline - Date.now();
-        if (remaining > 0) await sleep(Math.min(150, remaining));
-      }
-    }
-    throw new Error("could not attach to the workerd inspector: " +
-      (lastError?.message ?? "no target") + ". Log tail:\\n" + log.slice(-1000));
+      },
+      assertWorkerRunning,
+      getStderrTail: () => stderrLog.slice(-1000),
+      getLogTail: () => log.slice(-1000),
+    });
+    ws = attached.socket;
+    inspectorSession = attached.session;
+    return attached.diagnostics;
   };
-  await connect();
+  await connect({ warmup: true });
 
   // The sampler on this host does not tick every SAMPLING_US. Retain the
   // largest per-profile sampling uncertainty (requested interval or largest
@@ -5086,7 +5250,7 @@ async function createWranglerTarget(plan, opts) {
         await startWorker(); // Await process creation, not an application request.
         // The first fetch creates workerd's execution context. Inspector attach
         // must not warm it with a ping, script upload or Runtime.evaluate probe.
-        await connect();
+        await connect({ warmup: false });
         return { ...await run(spec, rec, generation), coldProcessId: child.pid };
       } catch (error) {
         try { await cleanup(); } catch {}
@@ -5098,7 +5262,7 @@ async function createWranglerTarget(plan, opts) {
         build += 1;
         fs.writeFileSync(workerPath, workerSource("b" + build, null, { operationModeKv: opts.operationModeKv === true, authJsSession: plan.authJsSession === true }));
         await waitBuild("b" + build);
-        await connect();
+        await connect({ warmup: true });
       } catch (error) {
         try { await cleanup(); } catch {}
         throw error;
