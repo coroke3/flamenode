@@ -6293,6 +6293,9 @@ test("MIG-0639: inspector commands are connection-scoped and fail closed on tran
   const start = session.call("Profiler.start"), stop = session.call("Profiler.stop");
   assert.deepEqual(socket.sent.map((item) => item.id), [1, 2]);
   socket.reply({ method: "Debugger.paused", params: {} });
+  // Wrangler InspectorProxyWorker internal replies (id > 100_000_000) must be ignored.
+  socket.reply({ id: 100_000_001, result: {} });
+  socket.reply({ id: 100_000_002, result: { id: "isolate-1" } });
   socket.reply({ id: 2, result: { profile: "second" } });
   assert.deepEqual(await stop, { id: 2, result: { profile: "second" } });
   socket.reply({ id: 1, result: { started: true } });

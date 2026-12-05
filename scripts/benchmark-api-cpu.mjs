@@ -4713,6 +4713,11 @@ export function createInspectorSession(socket, options = {}) {
     }
     const entry = pending.get(message.id);
     if (!entry) {
+      // Wrangler's InspectorProxyWorker sends internal CDP commands using
+      // #runtimeMessageCounter = 1e8 (nextCounter() => 100_000_001+) and
+      // forwards their replies to attached DevTools clients. Ignore those
+      // proxy-range replies while still failing closed on client-range IDs.
+      if (message.id > 100_000_000 && nextId < 100_000_000) return;
       invalidate(new Error("inspector returned an unexpected response id"), true);
       return;
     }
