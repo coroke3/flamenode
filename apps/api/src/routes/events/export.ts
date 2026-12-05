@@ -4,7 +4,7 @@ import { dbMiddleware } from "../../middleware/db.ts";
 import { checkPublicApiRateLimit, publicJsonBodyResponse, publicJsonResponse } from "@flamenode/server-core/publicData/publicApi";
 import { assertNoForbiddenKeys } from "@flamenode/server-core/publicData/publicDto";
 import { loadEventExportEvent, loadEventExportSnapshot, type EventExportEventRow } from "@flamenode/server-core/eventExport/data";
-import { buildEventExportPayloadForFormat, type EventExportFormat, type EventExportUpdateMode } from "@flamenode/server-core/eventExport/payload";
+import { buildEventExportPayloadForFormat, eventExportBodyMatchesFresh, type EventExportFormat, type EventExportUpdateMode } from "@flamenode/server-core/eventExport/payload";
 import { EVENT_EXPORT_REFRESH_MINUTES, eventExportPayloadCacheKey, isEventExportRefreshMinutes, type EventExportRefreshMinutes } from "@flamenode/server-core/publicCache/eventExportKeys";
 import {
   readPublicJsonCache, writePublicJsonCacheBestEffort, deletePublicJsonCacheBestEffort,
@@ -98,7 +98,7 @@ async function exportResponse(
 /** Cache entry validation is a defense, not an authorization decision. */
 async function readCachedPayload(
   cacheKey: string, eventId: string, format: EventExportFormat, ttlSeconds: number,
-  host: PublicJsonCacheHost | null,
+  host: PublicJsonCacheHost | null, freshBody: string,
 ): Promise<string | null> {
   if (!host) return null;
   const value = await readPublicJsonCache<unknown>(cacheKey, host);
@@ -109,6 +109,12 @@ async function readCachedPayload(
   if (ageSeconds < 0 || ageSeconds >= ttlSeconds) return null;
   const { body, metadata } = envelope.payload;
   if (!body) return null;
+  // Reject stale content before parsing/walking it. The already validated
+  // fresh D1 representation is the authority, not cached metadata.
+  if (!eventExportBodyMatchesFresh(body, freshBody, format, envelope.stored_at)) {
+    await deletePublicJsonCacheBestEffort(cacheKey, host);
+    return null;
+  }
   try {
     // Metadata is only a cache hint. Never trust it in place of body validation.
     // Legacy entries without metadata remain readable after full DTO validation.
@@ -126,7 +132,11 @@ async function readCachedPayload(
     return body;
   } catch {
     // No sensitive body or cache key in logs.
-    console.warn("[event-export-api] invalid cached payload evicted", { eventId, format });
+    try {
+      console.warn("[event-export-api] invalid cached payload evicted", { eventId, format });
+    } catch {
+      // Diagnostics must not prevent eviction and fresh-response fallback.
+    }
     await deletePublicJsonCacheBestEffort(cacheKey, host);
     return null;
   }
@@ -164,18 +174,9 @@ eventExportRoutes.get("/:id", async (c) => {
     return publicJsonResponse(req, { error: "database_unavailable" }, "no-store", 503);
   }
   if (!isPublicExportEvent(prefetchedEvent)) return notFound(req);
-  if (usePayloadCache) {
-    const cached = await readCachedPayload(key, eventId, format, refreshMinutes * 60, host);
-    if (cached !== null) return exportResponse(req, cached, format, updateMode, refreshMinutes, "HIT");
-  }
-
+  // No cached body may bypass a fresh visibility-checked relation snapshot.
   const microCacheKey = updateMode === "realtime"
     ? `export:${eventId}:${format}:${prefetchedEvent?.updated_at ?? ""}` : null;
-  if (microCacheKey) {
-    const coalesced = isolateMicroCacheGet(microCacheKey);
-    if (coalesced !== null) return exportResponse(req, coalesced, format, updateMode, refreshMinutes, "BYPASS");
-  }
-
   const generatedAt = Math.floor(Date.now() / 1000);
   let snapshot: Awaited<ReturnType<typeof loadEventExportSnapshot>>;
   try { snapshot = await loadEventExportSnapshot(db, eventId, prefetchedEvent); }
@@ -183,10 +184,24 @@ eventExportRoutes.get("/:id", async (c) => {
     return publicJsonResponse(req, { error: "database_unavailable" }, "no-store", 503);
   }
   if (!snapshot) return notFound(req);
-  const payload = buildEventExportPayloadForFormat(snapshot, format, generatedAt, updateMode);
-  try { assertNoForbiddenKeys(payload); }
-  catch { return publicJsonResponse(req, { error: "public_payload_unavailable" }, "no-store", 503); }
-  const body = JSON.stringify(payload);
+  // Projection, leak validation and serialization form one fail-closed
+  // boundary. None may fall through to an older cached representation.
+  let body: string;
+  try {
+    const payload = buildEventExportPayloadForFormat(snapshot, format, generatedAt, updateMode);
+    assertNoForbiddenKeys(payload);
+    body = JSON.stringify(payload);
+  } catch {
+    return publicJsonResponse(req, { error: "public_payload_unavailable" }, "no-store", 503);
+  }
+  if (usePayloadCache) {
+    const cached = await readCachedPayload(key, eventId, format, refreshMinutes * 60, host, body);
+    if (cached !== null) return exportResponse(req, cached, format, updateMode, refreshMinutes, "HIT");
+  }
+  if (microCacheKey) {
+    const coalesced = isolateMicroCacheGet(microCacheKey);
+    if (coalesced !== null && eventExportBodyMatchesFresh(coalesced, body, format)) return exportResponse(req, coalesced, format, updateMode, refreshMinutes, "BYPASS");
+  }
   if (usePayloadCache && host) {
     writePublicJsonCacheBestEffort(key, {
       payload: { body, metadata: cacheMetadataForFormat(format) }, stored_at: generatedAt,
