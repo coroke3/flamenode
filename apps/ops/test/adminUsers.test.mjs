@@ -855,27 +855,41 @@ test("MIG-0731 U02b BAN confirmation is bound to unchanged reason and current us
 });
 
 test("MIG-0731 U02b: BAN confirmation locks editor controls without disabling cancel", () => {
-  assert.deepEqual(adminUserConfirmationState(false, true, false),
-    { controlsLocked: true, dialogBusy: false });
-  assert.deepEqual(adminUserConfirmationState(true, true, true),
-    { controlsLocked: true, dialogBusy: true });
-  assert.deepEqual(adminUserConfirmationState(false, false, false),
-    { controlsLocked: false, dialogBusy: false });
-  const markup = renderToStaticMarkup(React.createElement(ConfirmDialog, {
-    open: true,
-    title: "ユーザーを BAN",
-    message: "このユーザーを BAN します。",
-    confirmLabel: "BAN する",
-    cancelLabel: "キャンセル",
-    tone: "danger",
-    busy: adminUserConfirmationState(false, true, false).dialogBusy,
-    onConfirm() {},
-    onCancel() {},
-  }));
-  const cancel = markup.match(/<button[^>]*>キャンセル<\/button>/)?.[0];
-  assert.ok(cancel);
-  assert.doesNotMatch(cancel, /disabled/);
-  assert.doesNotMatch(markup, /処理中/);
+  // Separate editor lock from the dialog's network-pending state for all inputs.
+  const cases = [
+    [false, false, false, false, false],
+    [false, false, true,  false, true],
+    [false, true,  false, true,  false],
+    [false, true,  true,  true,  true],
+    [true,  false, false, true,  false],
+    [true,  false, true,  true,  true],
+    [true,  true,  false, true,  false],
+    [true,  true,  true,  true,  true],
+  ];
+  for (const [writeLocked, confirmationOpen, writePending, controlsLocked, dialogBusy] of cases) {
+    assert.deepEqual(adminUserConfirmationState(writeLocked, confirmationOpen, writePending),
+      { controlsLocked, dialogBusy });
+  }
+  for (const busy of [false, true]) {
+    const markup = renderToStaticMarkup(React.createElement(ConfirmDialog, {
+      open: true,
+      title: "ユーザーを BAN",
+      message: "このユーザーを BAN します。",
+      confirmLabel: "BAN する",
+      cancelLabel: "キャンセル",
+      tone: "danger",
+      busy: adminUserConfirmationState(busy, true, busy).dialogBusy,
+      onConfirm() {},
+      onCancel() {},
+    }));
+    const cancel = markup.match(/<button[^>]*>キャンセル<\/button>/)?.[0];
+    const confirm = markup.match(/<button[^>]*>(?:BAN する|処理中…)<\/button>/)?.[0];
+    assert.ok(cancel);
+    assert.ok(confirm);
+    assert.equal(/\sdisabled(?:=|[\s>])/.test(cancel), busy);
+    assert.equal(/\sdisabled(?:=|[\s>])/.test(confirm), busy);
+    assert.equal(confirm.includes("処理中…"), busy);
+  }
 });
 
 test("MIG-0731 U04: CURRENT edit controls expose selected role and toggle state", () => {
@@ -1797,7 +1811,7 @@ test("MIG-0731 U04: permission editor preserves selected scope payload and CURRE
       default_editable_fields: "title,members", upcoming_editable_fields: "title,chapters",
     } }, success: "保存しました" },
     { status: 400, body: { ok: false, message: "<img src=x onerror=alert(1)>" }, error: "<img src=x onerror=alert(1)>" },
-    { status: 409, body: { ok: false, message: "競合しました" }, error: "競合しました" },
+    { status: 409, body: { ok: false, message: "競合しました" }, error: "競合しました 最新状態を確認するため、ページを再読み込みしてください。" },
     { status: 401, body: { ok: true }, redirect: "/entry" },
     { status: 403, body: { ok: true }, redirect: "/dashboard" },
   ];
@@ -1892,6 +1906,20 @@ test("MIG-0731 U04: permission editor preserves selected scope payload and CURRE
       if (reply.redirect) {
         assert.equal(target.querySelector("form"), null);
         assert.equal(target.textContent, reply.redirect);
+        if (i + 1 < replies.length) await mountPanel();
+      } else if (reply.status === 409) {
+        assert.equal(form.querySelector('button[type="submit"]').disabled, true);
+        assert.equal(form.querySelectorAll("fieldset:disabled").length, 6);
+        const count = requests.length;
+        const after = Object.fromEntries(Object.keys(payload).map(scope => [
+          scope, [...form.querySelectorAll('input[name="' + scope + '"]:checked')].map(node => node.value).sort(),
+        ]));
+        assert.deepEqual(after, payload, "a stale conflict retains the draft");
+        await React.act(async () => {
+          form.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+          form.querySelector('button[type="submit"]').click();
+        });
+        assert.equal(requests.length, count, "no PUT using the old settings after CAS conflict");
         if (i + 1 < replies.length) await mountPanel();
       } else {
         assert.equal(form.querySelector('button[type="submit"]').disabled, false);
@@ -2341,7 +2369,15 @@ test("MIG-0731 U04: SA-049 success receipt must equal both submitted canonical s
   }
   for (const [http, receipt, wanted] of [
     [400, { ok: false, message: "invalid" }, "ok"],
-    [409, { ok: false, message: "conflict" }, "ok"],
+    [400, { ok: false }, "unverified"],
+    [400, { ok: false, message: "invalid", settings: expected }, "unverified"],
+    [404, { ok: false, message: 1 }, "unverified"],
+    [413, { ok: false, message: "invalid", settings: null }, "unverified"],
+    [409, { ok: false, message: "conflict" }, "conflict"],
+    [409, { ok: false, message: "" }, "conflict"],
+    [409, { ok: false }, "unverified"],
+    [409, { ok: false, message: 1 }, "unverified"],
+    [409, { ok: false, message: "conflict", settings: expected }, "unverified"],
     [401, { ok: true }, "anonymous"],
     [403, { ok: true }, "forbidden"],
     [503, { ok: false, message: "unavailable" }, "unverified"],
@@ -2351,6 +2387,7 @@ test("MIG-0731 U04: SA-049 success receipt must equal both submitted canonical s
     assert.equal(result.status, wanted);
     assert.equal(calls, 1);
     if (wanted === "ok") assert.deepEqual(result.data, receipt);
+    if (wanted === "conflict") assert.deepEqual(result, { status:"conflict", message:receipt.message || "更新が競合しました。" });
   }
 });
 
@@ -2459,6 +2496,7 @@ test("MIG-0731 U04: global permission write fence survives query-tab retirement 
     ["retired-forbidden", true, () => response(403,{})],
     ["retired-unverified", true, () => response(200,{ok:true,message:"RETIRED_UNKNOWN"})],
     ["active-unverified", false, () => response(200,{ok:true,message:"ACTIVE_UNKNOWN"})],
+    ["active-conflict", false, () => response(409,{ok:false,message:"設定が競合しました"})],
   ];
   for(const [label,retire,receipt] of controls){
     const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:"https://flamenode.invalid/admin/users?view=permissions"});
@@ -2496,7 +2534,10 @@ test("MIG-0731 U04: global permission write fence survives query-tab retirement 
       }
       await React.act(async()=>settle());
       if(!retire){
-        locked();assert.match(target.textContent,/保存結果を確認できません/);
+        locked();assert.match(target.textContent,label==="active-conflict"?/設定が競合しました/:/保存結果を確認できません/);
+        const count=calls.length;
+        await React.act(async()=>{submit();submit()});
+        assert.equal(calls.length,count,label);
         await go("discord");await go("permissions");
       }
       locked();
@@ -2671,7 +2712,7 @@ test("MIG-0731 U04: user and policy writes require coherent complete HTTP receip
         const coherent=ok===(status===200)&&range===null;
         for(const [kind,invoke] of [["user",()=>user.setRole("u1","moderator")],["policy",()=>policy.save(payload)]]){
           const result=await invoke();
-          const conflict=coherent&&kind==="user"&&status===409;
+          const conflict=coherent&&status===409;
           assert.equal(result.status,coherent?(conflict?"conflict":"ok"):"unverified");
           if(conflict)assert.deepEqual(result,{status:"conflict",message:"VALIDATION"});
           else if(coherent)assert.equal(result.data.ok,status===200);
@@ -2743,7 +2784,7 @@ test("MIG-0731: complete JSON media type is required before privileged read or w
         ["policy", () => policy.save(payload)]]) {
         const got = await invoke();
         assert.equal(got.status, status === 401 ? "anonymous" : status === 403 ? "forbidden" :
-          admitted ? kind === "user" && status === 409 ? "conflict" : "ok" : "unverified");
+          admitted ? status === 409 ? "conflict" : "ok" : "unverified");
         if (got.status === "conflict") assert.equal(got.message, "VALIDATION");
         if (got.status === "ok") assert.equal(got.data.ok, status === 200);
       }

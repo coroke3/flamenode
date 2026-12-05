@@ -38,7 +38,7 @@ export function isValidPermissionSaveResponse(value: unknown): value is SaveResp
   const row = value as Record<string, unknown>;
   if (row.ok === false) return typeof row.message === "string" && row.settings === undefined;
   // Both no-op and committed Hono successes return message + normalized settings.
-  // A malformed HTTP 200 may follow a committed write: callers must latch unverified.
+  // A malformed HTTP 200 may follow a committed write: callers must latch readbackRequired.
   return row.ok === true &&
     typeof row.message === "string" &&
     AdminPermissionSettingsSchema.safeParse(row.settings).success;
@@ -58,9 +58,18 @@ export function createEditableFieldsMutations(fetchFn: OpsFetch = (path, init) =
         default_editable_fields: serializeGeneralEditableFields(normalizeGeneralEditableFields(body.default_editable_fields)),
         upcoming_editable_fields: serializeGeneralEditableFields(normalizeGeneralEditableFields(body.upcoming_editable_fields)),
       };
+      let conflict = false;
       const result = await sendAdminGuardedWrite<SaveResponse>(
         fetchFn, "PUT", "/api/admin/permissions/editable-fields", body,
+        status => { conflict = status === 409; },
       );
+      // SA-049's atomic CAS rejection proves the old setting snapshot is
+      // no longer a safe basis for another full-array write. Preserve a
+      // distinct conflict only for a complete, schema-valid denial receipt.
+      if (result.status === "ok" && !result.data.ok) {
+        if (!isValidPermissionSaveResponse(result.data)) return { status: "unverified" } as const;
+        if (conflict) return { status: "conflict" as const, message: result.data.message || "更新が競合しました。" };
+      }
       if (result.status === "ok" && result.data.ok &&
           (!isValidPermissionSaveResponse(result.data) ||
             result.data.settings.default_editable_fields !== expected.default_editable_fields ||
@@ -94,8 +103,8 @@ export function GlobalEditableFieldsPanel({
   const [upcomingFields, setUpcomingFields] = React.useState(() => fieldsSetFromCsv(settings.upcoming_editable_fields));
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
-  const [unverified, setUnverified] = React.useState(false);
-  const unverifiedRef = React.useRef(false);
+  const [readbackRequired, setReadbackRequired] = React.useState(false);
+  const readbackRequiredRef = React.useRef(false);
   const lifetimeRef = React.useRef<object | null>(null);
   React.useLayoutEffect(() => {
     const lifetime = {};
@@ -103,21 +112,21 @@ export function GlobalEditableFieldsPanel({
     return () => { if (lifetimeRef.current === lifetime) lifetimeRef.current = null; };
   }, []);
   const activityBlocked = activity !== undefined && activity.state !== "idle";
-  const locked = busy || unverified || activityBlocked;
+  const locked = busy || readbackRequired || activityBlocked;
   const [message, setMessage] = React.useState(initialMessage ?? "");
   const [error, setError] = React.useState("");
   const skipSync = React.useRef(false);
   React.useEffect(() => {
-    if (busy || unverified) return;
+    if (busy || readbackRequired) return;
     if (skipSync.current) { skipSync.current = false; return; }
     setDefaultFields(fieldsSetFromCsv(settings.default_editable_fields));
     setUpcomingFields(fieldsSetFromCsv(settings.upcoming_editable_fields));
-  }, [settings.default_editable_fields, settings.upcoming_editable_fields, busy, unverified]);
+  }, [settings.default_editable_fields, settings.upcoming_editable_fields, busy, readbackRequired]);
 
   async function save(event: React.FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     const lifetime = lifetimeRef.current;
-    if (!lifetime || unverifiedRef.current || !acquirePermissionSaveLock(busyRef)) return;
+    if (!lifetime || readbackRequiredRef.current || !acquirePermissionSaveLock(busyRef)) return;
     // The parent survives query-tab navigation. Acquire its synchronous lock
     // before dispatch, not merely the disabled state of this component.
     if (activity && !activity.begin()) {
@@ -138,16 +147,24 @@ export function GlobalEditableFieldsPanel({
         onAccessRevoked("/dashboard");
         return;
       }
+      if (result.status === "conflict") {
+        // The existing parent reload fence survives query-tab retirement.
+        // Keep the draft and require a fresh page before another PUT.
+        readbackRequiredRef.current = true;
+        setReadbackRequired(true);
+        setError(result.message + " 最新状態を確認するため、ページを再読み込みしてください。");
+        return;
+      }
       if (result.status === "unverified") {
-        unverifiedRef.current = true;
-        setUnverified(true);
+        readbackRequiredRef.current = true;
+        setReadbackRequired(true);
         setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
         return;
       }
       if (result.status === "ok" && result.data.ok && !isValidPermissionSaveResponse(result.data)) {
         // The server may have committed even though its success receipt violates the contract.
-        unverifiedRef.current = true;
-        setUnverified(true);
+        readbackRequiredRef.current = true;
+        setReadbackRequired(true);
         setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
         return;
       }
@@ -166,8 +183,8 @@ export function GlobalEditableFieldsPanel({
       onSaved?.(result.data.message);
     } catch {
       if (lifetimeRef.current === lifetime) {
-        unverifiedRef.current = true;
-        setUnverified(true);
+        readbackRequiredRef.current = true;
+        setReadbackRequired(true);
         setError("保存結果を確認できません。再送信せず、ページを再読み込みして現在の設定を確認してください。");
       }
     } finally {
@@ -175,7 +192,7 @@ export function GlobalEditableFieldsPanel({
       const retired = lifetimeRef.current !== lifetime;
       // A newly mounted tab may have read before the old PUT committed.
       // Even a known retired result cannot certify that new snapshot.
-      activity?.finish(retired || unverifiedRef.current);
+      activity?.finish(retired || readbackRequiredRef.current);
       if (!retired) setBusy(false);
     }
   }
@@ -202,7 +219,7 @@ export function GlobalEditableFieldsPanel({
       {error ? <p role="alert" style={{ color: "var(--accent-danger)", fontSize: 12, marginBottom: 12 }}>
         <Icon name="warning" size={12} aria-hidden /> {error}
       </p> : null}
-      {!busy && !unverified && activityBlocked ? <p role="alert">
+      {!busy && !readbackRequired && activityBlocked ? <p role="alert">
         {activity?.state === "pending"
           ? "別の権限設定画面から送信した保存処理が完了するまで、変更操作を停止しています。"
           : activity?.state === "readback"
@@ -258,7 +275,7 @@ export function GlobalEditableFieldsPanel({
                           onChange={(event) => {
                             // The fieldset disables after React commits. The lock also
                             // fences a same-tick change after submission has started.
-                            if (!lifetimeRef.current || busyRef.current || unverifiedRef.current || activityBlocked) return;
+                            if (!lifetimeRef.current || busyRef.current || readbackRequiredRef.current || activityBlocked) return;
                             const checked = event.currentTarget.checked;
                             scope.setter((previous) => {
                               const next = new Set(previous);
@@ -281,7 +298,7 @@ export function GlobalEditableFieldsPanel({
         </p>
         <button type="submit" className="fn-btn fn-btn-primary" disabled={locked}>
           <Icon name="check" size={12} aria-hidden />
-          {busy ? "保存中..." : unverified || activityBlocked ? "結果確認が必要" : "保存"}
+          {busy ? "保存中..." : readbackRequired || activityBlocked ? "結果確認が必要" : "保存"}
         </button>
       </form>
     </section>
