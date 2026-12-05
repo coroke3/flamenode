@@ -5697,6 +5697,9 @@ export function assertNewBenchmarkReportPath(outputPath) {
   if (fs.lstatSync(outputPath, { throwIfNoEntry: false }) !== undefined) {
     throw new Error("benchmark report output already exists; choose a new --out path");
   }
+  if (outputPath.endsWith("/") || (process.platform === "win32" && outputPath.endsWith("\\"))) {
+    throw new Error("benchmark report output must name a file, not end with a directory separator");
+  }
   if (!fs.statSync(path.dirname(outputPath), { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error("benchmark report output parent must be an existing directory");
   }

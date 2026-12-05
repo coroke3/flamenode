@@ -3185,6 +3185,22 @@ test("MIG-0639: CPU and native KV reports never overwrite existing evidence", ()
     assert.throws(() => assertNewBenchmarkReportPath(null), /nonempty --out path/);
     assert.throws(() => assertNewBenchmarkReportPath(path.join(dir, "missing", "r.json")), /parent must be an existing directory/);
     assert.throws(() => assertNewBenchmarkReportPath(dir), /output already exists/);
+    // The raw CLI path is not normalized before acquisition. An absent
+    // name with a terminal directory separator cannot be exclusively written.
+    const absentOutput = path.join(dir, "unused.json");
+    for (const separator of process.platform === "win32" ? ["/", "\\"] : ["/"]) {
+      for (const suffix of [separator, separator.repeat(2)]) {
+        assert.throws(() => assertNewBenchmarkReportPath(absentOutput + suffix), /must name a file/);
+        assert.equal(fs.existsSync(absentOutput), false);
+      }
+    }
+    if (process.platform !== "win32") {
+      // A literal backslash is a legal filename on POSIX, not a separator.
+      const literal = path.join(dir, "literal\\");
+      assert.doesNotThrow(() => assertNewBenchmarkReportPath(literal));
+      writeBenchmarkReportExclusive(literal, replacement);
+      assert.equal(fs.readFileSync(literal, "utf8"), replacement);
+    }
 
     const hard = path.join(dir, "hard.json");
     fs.linkSync(old, hard);
@@ -3240,6 +3256,15 @@ test("MIG-0639: occupied output stops either CLI before acquisition; dry-run doe
       assert.equal(rejected.stdout, "");
       assert.match(rejected.stderr, /output already exists/);
       assert.equal(fs.readFileSync(output, "utf8"), prior);
+      const unused = path.join(dir, "unused.json");
+      const invalidPath = spawnSync(process.execPath, [...common.slice(0, -1), unused + path.sep], {
+        encoding: "utf8", timeout: 15000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
+      });
+      assert.equal(invalidPath.error, undefined);
+      assert.equal(invalidPath.status, 1);
+      assert.equal(invalidPath.stdout, "");
+      assert.match(invalidPath.stderr, /must name a file/);
+      assert.equal(fs.existsSync(unused), false);
       const dry = run(true);
       assert.equal(dry.error, undefined);
       assert.equal(dry.status, 0, dry.stderr);
