@@ -31,7 +31,7 @@ export function buildPublicSiteArgs(argv:readonly string[], env:Record<string,st
   return generationIndex<0?[...argv,"--generation",generation!]:[...argv];
 }
 export function safeBuildEnv(original:NodeJS.ProcessEnv,snapshotDir:string,generation:string):NodeJS.ProcessEnv {
-  const env={...original,
+  const env: NodeJS.ProcessEnv={...original,
     FLAMENODE_SNAPSHOT_DIR:snapshotDir,
     FLAMENODE_SNAPSHOT_MANIFEST_FILE:path.join(snapshotDir,"manifest.json"),
     FLAMENODE_SNAPSHOT_GENERATION:generation,

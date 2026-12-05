@@ -625,6 +625,7 @@ test("SEC-713: corrupt Active X causes private 503, not anonymous 401 or an auth
   };
   await sessionMiddleware({ now: () => BASELINE_NOW_MS })(context, async () => {});
   assert.equal(values.get("sessionState"), "unavailable");
+  assert.equal(values.get("sessionInvalidActiveXId"), true);
   assert.equal(values.get("user"), null);
   assert.equal(values.get("session"), null);
   assert.equal(d1.getQueryCount(), 1, "middleware must use the existing single session read");
@@ -644,7 +645,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
   let state;
   app.use("*", sessionMiddleware({ now: () => BASELINE_NOW_MS }));
   app.use("*", async (c, next) => {
-    state = { sessionState: c.get("sessionState"), user: c.get("user"), session: c.get("session") };
+    state = { sessionState: c.get("sessionState"), invalidActiveXId: c.get("sessionInvalidActiveXId"), user: c.get("user"), session: c.get("session") };
     await next();
   });
   app.get("/api/me", requireAuth(), (c) => {
@@ -708,7 +709,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
       assert.equal(response.status, 503, label);
       assert.equal(response.headers.get("cache-control"), "private, no-store", label);
       assert.deepEqual(await response.json(), { error: "database_unavailable" }, label);
-      assert.deepEqual(state, { sessionState: "unavailable", user: null, session: null }, label);
+      assert.deepEqual(state, { sessionState: "unavailable", invalidActiveXId: code === "INVALID_ACTIVE_X_ID_VALUE", user: null, session: null }, label);
       assert.equal(grants, 0, label);
       assert.equal(d1.getQueryCount(), expectedReads, label);
       assert.deepEqual(logs, [[`[auth:session] ${code}`]], label);
@@ -723,6 +724,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
     assert.equal(valid.status, 200);
     assert.deepEqual(await valid.json(), { id: USERS.valid.id });
     assert.equal(state.sessionState, "user");
+    assert.equal(state.invalidActiveXId, false);
     assert.equal(grants, 1);
     assert.equal(d1.getQueryCount(), 1);
 
@@ -731,6 +733,7 @@ test("SEC-713: throwing diagnostics cannot replace mounted private authenticatio
     assert.equal(expired.status, 401);
     assert.equal(expired.headers.get("cache-control"), "private, no-store");
     assert.equal(state.sessionState, "none");
+    assert.equal(state.invalidActiveXId, false);
     assert.equal(grants, 1);
     assert.equal(d1.getQueryCount(), 1);
     assert.deepEqual(logs, []);

@@ -14,7 +14,7 @@ import { ManageSidebarNav, classifyManageEvent, filterManageEvents, isManageHref
 import { manageReviewTarget } from "../.test-dist/apps/ops/src/routes/manage/ManageReviewRedirect.js";
 import { manageKpiClasses, ManageDashboardContent } from "../.test-dist/apps/ops/src/routes/manage/ManageDashboard.js";
 import { NotificationOutboxSummary } from "../.test-dist/apps/ops/src/components/notifications/NotificationOutboxSummary.js";
-import { summarizeNotificationPayload } from "../.test-dist/apps/ops/src/components/notifications/notificationDisplay.js";
+import { getNotificationSeverity, getNotificationTypeLabel, getNotificationStatusLabel, summarizeNotificationPayload } from "../.test-dist/apps/ops/src/components/notifications/notificationDisplay.js";
 import { formatUnix, formatRelative } from "../.test-dist/apps/ops/src/routes/manage/manageFormat.js";
 
 const access = { isAdmin: false, canAccessAdmin: false, canAccessManage: true, canManageXIdLinkRequests: false };
@@ -250,4 +250,38 @@ test("MIG-0719 U03 parity: dashboard dated cells carry relative text and CURRENT
   assert.match(html, /2026\/11\/01 00:30/);
   assert.match(html, /fn-td-muted/);
   assert.match(html, /`npm.cmd run db:local-apply`/);
+});
+
+
+test("SEC regression #959: shared notification display never returns inherited object members as labels", () => {
+  const inherited = Object.getOwnPropertyNames(Object.prototype);
+  for (const key of inherited) {
+    assert.equal(getNotificationSeverity(key), "info", key);
+    assert.equal(getNotificationTypeLabel(key), key.replace(/_/g, " "), key);
+    assert.equal(getNotificationTypeLabel(" " + key + " "), key.replace(/_/g, " "), key);
+    assert.equal(getNotificationStatusLabel(key), key, key);
+    const row = {
+      type: key, status: key, payload_json: JSON.stringify({ content: "通知本文" }),
+      attempt_count: 0, last_error: null, dedupe_key: null, recipient_user_id: null,
+    };
+    for (const showTechnicalType of [false, true]) {
+      const html = renderToStaticMarkup(React.createElement(NotificationOutboxSummary, { row, showTechnicalType }));
+      const doc = new JSDOM(html).window.document;
+      assert.equal(doc.querySelector("span.fn-badge")?.textContent, key, key);
+      assert.equal(doc.querySelector("strong")?.textContent, key.replace(/_/g, " "), key);
+      assert.match(doc.body.textContent, /通知本文/);
+      assert.doesNotMatch(doc.body.textContent, /\[object Object\]|function Object/);
+      doc.defaultView.close();
+    }
+  }
+  assert.equal(getNotificationTypeLabel(" video_voided "), "作品について確認があります");
+  assert.equal(getNotificationSeverity("video_voided"), "critical");
+  assert.equal(getNotificationSeverity(" video_voided "), "info");
+  assert.equal(getNotificationSeverity("slot_deadline_reminder"), "warning");
+  assert.equal(getNotificationSeverity("video_pending"), "silent");
+  assert.equal(getNotificationTypeLabel("future_new_type"), "future new type");
+  assert.equal(getNotificationTypeLabel(""), "");
+  assert.equal(getNotificationStatusLabel("dead_letter"), "最終失敗");
+  assert.equal(getNotificationStatusLabel("future_status"), "future_status");
+  for (const status of ["", null, undefined]) assert.equal(getNotificationStatusLabel(status), "不明");
 });

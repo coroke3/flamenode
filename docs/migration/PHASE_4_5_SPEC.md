@@ -353,51 +353,71 @@ PR #323 を revert。本番には影響しない。
 
 ### MIG-0410: deploy hook を呼ぶ build 要求の確認（Cron、D-09）
 - **Model:** lead
-- **Readiness:** NEEDS_REFINEMENT — コードは #325 で merge 済み。残りは owner の本番手順（0065 の確認、Deploy Hook、secret、fast-jobs deploy）と証跡の記録だけ。agent の実装 unit は無い
-- **Recipe:** R-JOB
-- **Runtime:** B
+- **Readiness:** NEEDS_REFINEMENT — U05a evidence transfer is complete; U05b is owner-only and overall MIG-0410 remains BLOCKED until the production steps and T08 are evidenced.
+- **Recipe:** R-EVIDENCE
+- **Runtime:** N
 - **Depends on:** MIG-0409 / **Decisions:** D-09 DECIDED
-- **Verified against:** `7a19a42` (2026-10-25)
+- **Verified against:** `a3d4faf96c8da6a97e1cb2edf3fc896833d95a5c` (2026-12-03)
+
 #### Source snapshot
-- merge 済み: PR #325（merge `64781657`）。`workers/fast-jobs/publicBuildTrigger.ts`（`decidePublicBuild`、`checkAndTriggerPublicBuild`、SELECT :138、CAS UPDATE :160、失敗時の戻し :186）、`workers/fast-jobs/index.ts:197-216`（`public-build-trigger` 段）、`migrations/0065_public_build_state.sql`。test 14/14。
-- 非本番 Cron CPU は記録済み: `work-items/MIG-0410.md` の 2026-10-23 checkpoint の表（`flamenode-fast-jobs-nonprod`、warm C1–C5 p95 11–16 ms、max 14–17 ms、cold C6 max 30 ms、outbox C7 max 33 ms）。B-add（段の増分 C1→C3 max 15→17 = +2 ms ≤ 2 ms）で PASS。`ZERO_1102.md` と `PERF_HOTPATH_MATRIX.md` には未記載。
-- 本番 D1: migration 0066 は 2026-10-23 に `npm run db:remote-apply`（`scripts/apply-d1-migrations.mjs` = `wrangler d1 migrations apply --remote`、未適用を番号順に全部適用）で適用済み（`PHASE_4_GATE.md` §5）。0065 の適用は文書に記録が無いが、同じ実行で先に適用されたはず。owner が read-only の一覧で確かめる。
-- `public_build_state.requested_at` を書く経路はまだ無い（`rg public_build_state` は reader と schema だけ）。書くのは MIG-0509 U05。それまで本番の段は毎時 `skip`（T01 と同じ）で無害。
+- Code is already merged by PR #325 (merge `64781657`): `workers/fast-jobs/publicBuildTrigger.ts`, `workers/fast-jobs/index.ts`, and `migrations/0065_public_build_state.sql`. Existing code tests T01–T07 remain the source evidence; this follow-up does not change runtime code.
+- The complete 2026-10-23 non-production measurement receipt is in `docs/migration/work-items/MIG-0410.md:75-85`: Worker `flamenode-fast-jobs-nonprod`, wrapper invocation of the real `scheduled` handler, D1 `aa995111`, non-prod KV, synthetic hook sink, and C1–C7 results.
+- U05a copied the C1–C7 receipt into the dedicated `MIG-0410 — public-build-trigger Cron (B-add)` section of `PERF_HOTPATH_MATRIX.md`. It remains separate from the static rebuild Queue consumer row.
+- Historical stage-only B-add disposition: C1→C3 observed max CPU is 15→17 ms (+2 ms), at the numerical increment limit. This transcription does not newly establish formal B-add acceptance under `ZERO_1102.md` §3: captured n differs (50 vs 49), and no matched production-baseline comparison is supplied. The whole fast-jobs Worker warm maxima are 14–33 ms and cold max is 30 ms; this is **not** a B-new <8 ms pass. Whole-worker decomposition remains MIG-0609/MIG-0610.
+- The scheduled handler ran inside a fetch wrapper. Scheduled-event overhead and Cron cold start were not measured. `wrangler tail` CPU values are integer milliseconds; do not imply finer precision.
+- The historical 2026-11-12 owner read-only receipt in `work-items/MIG-0410.md` records 0065 applied and singleton id=1. No fresh production read, current Deploy Hook/secret/deploy receipt, or T08 production Cron receipt is included in U05a; do not infer production readiness or authorize reapplication.
+
 #### Owned paths
-- 新規（merge 済み）: `workers/fast-jobs/publicBuildTrigger.ts`, `workers/fast-jobs/publicBuildTrigger.test.mjs`, `migrations/0065_public_build_state.sql`
-- 変更: `docs/migration/work-items/MIG-0410.md`（証跡の記録だけ）, `docs/migration/PERF_HOTPATH_MATRIX.md`（非本番 Cron CPU 表の転記）
-- 触らない: `workers/fast-jobs/wrangler.toml` の `crons`、本番の secret、本番の D1
+- U05a: `docs/migration/PERF_HOTPATH_MATRIX.md`; `docs/migration/work-items/MIG-0410.md`; this Work Order and its task card.
+- U05b: `docs/migration/work-items/MIG-0410.md` only after the owner supplies the production evidence.
+- Do not edit runtime source, `workers/fast-jobs/wrangler.toml`, `STATUS.md`, migrations, secrets, Worker Routes, or production resources.
+
 #### Micro-units
-- **U01–U04**: DONE（#325）。
-- **U05 evidence**（owner 手順の後、agent が記録）: owner が STOP の手順 1–4 を終えたら、`work-items/MIG-0410.md` に (a) `wrangler d1 migrations list flamenode_db --remote` で 0065 が applied の出力、(b) hook 作成日時（URL は書かない）、(c) secret 登録の事実、(d) deploy 後最初の Cron の `public-build-trigger` counter（`skipped: 1` が期待）を書く。非本番 Cron CPU の表を `PERF_HOTPATH_MATRIX.md` に転記する。
+- **U01–U04:** DONE (PR #325).
+- **U05a — non-production evidence transcription:** DONE. C1–C7 were copied exactly from `work-items/MIG-0410.md:75-85` into `PERF_HOTPATH_MATRIX.md`, preserving sample counts, CPU p50/p95/max, D1 statement counts, max rows read/written, the C3 49/50 captured sample count, and the C7 lease-skipped sample. B-add arithmetic is 17 − 15 = +2 ms; the historical stage-only PASS is transcribed, not a fresh complete B-add acceptance. Whole-worker B-new <8 ms remains NOT PASS / not established. Scheduled-event overhead and Cron cold start remain NOT MEASURED.
+- **U05b — owner-only production readiness (NOT agent-executable):**
+  - The owner retains the historical 0065 applied receipt; if current confirmation is required, only the owner checks `npx wrangler d1 migrations list flamenode_db --remote` read-only. Separate explicit approval is required to create the production Workers Builds Deploy Hook, register `PUBLIC_BUILD_DEPLOY_HOOK_URL`, or deploy `flamenode-fast-jobs`.
+  - The owner then supplies the first production Cron receipt for T08: `public-build-trigger skipped: 1`, no exception, and zero hook calls. Never record the hook URL or secret value.
+  - No agent may perform these production actions under this Work Order.
+
 #### Test cases
-| ID | 入力/操作 | 期待 |
+| ID | Input / operation | Expected |
 | --- | --- | --- |
-| T01–T07 | `publicBuildTrigger.test.mjs` | PASS（merge 済み、14/14） |
-| T08 | 本番 deploy 後の最初の Cron | `public-build-trigger` が `skipped: 1`、例外なし、hook 0 回（requested_at = 0） |
+| T01–T07 | Existing `publicBuildTrigger.test.mjs` and `index.test.mjs` | Already passed on merged PR #325; no runtime changes in U05a |
+| T09 | Compare the PERF matrix C1–C7 table with `work-items/MIG-0410.md:75-85` | All seven rows, sample counts, CPU values, D1 statements and row counts match exactly |
+| T10 | Recalculate historical B-add increment from C1 and C3 max | 17 − 15 = +2 ms; preserve the historical stage-only verdict; matched n and production baseline not newly established |
+| T08 | First Cron after owner-approved production setup | `skipped: 1`, no exception, hook call count 0 |
+
 #### Commands
 ```bash
-node --test --experimental-strip-types workers/fast-jobs/publicBuildTrigger.test.mjs
-node --test --experimental-strip-types workers/fast-jobs/index.test.mjs
 npm run check:project-docs
+node scripts/check-migration-task-cards.mjs
 ```
-#### Ledger updates
-`PERF_HOTPATH_MATRIX.md` に非本番 Cron CPU（C1–C7）を条件付きで記録。STATUS の MIG-0410 は U05 の後に DONE。
-#### DONE checklist
-- [x] T01〜T07 が PASS
-- [x] B-add: public-build-trigger の段の増分 ≤ 2 ms（非本番、+2 ms）。fast-jobs 全体は MIG-0609 / MIG-0610
-- [ ] 本番で 0065 が applied、Deploy Hook と secret が登録済み、fast-jobs が deploy 済み（owner、各明示承認）
-- [ ] T08 の証跡が work item にある
-#### STOP
-- 以下は owner の本番手順。agent は実行しない。各手順の直前に明示承認を得る。
-  1. read-only 確認: `npx wrangler d1 migrations list flamenode_db --remote`。0065 が未適用なら `npm run db:remote-apply`（D1 Time Travel bookmark を先に記録）。
-  2. 公開 site の Workers Builds project（MIG-0509 の owner 手順 4 で作る）→ Settings → Build → Deploy Hooks で production branch の hook を作る。
-  3. `npx wrangler secret put PUBLIC_BUILD_DEPLOY_HOOK_URL --config workers/fast-jobs/wrangler.toml`（URL を commit・log しない）。
-  4. `flamenode-fast-jobs` を通常の本番経路で deploy。
-- 新しい cron 式が必要に見えたら止める（Free の上限 5個）。
-#### Rollback
-PR #325 を revert。`public_build_state` は未使用のまま残っても害はない。secret を消すと段は no-op（T07）。
 
+#### Expected result
+- 期待: the task-card and project-doc checkers complete successfully; C1–C7 in the performance matrix exactly match the source receipt; 17 − 15 = +2 ms.
+- This documentation-only unit does not run a Cloudflare measurement and cannot establish production readiness.
+
+#### Ledger updates
+- U05a evidence is recorded in `PERF_HOTPATH_MATRIX.md`; the source receipt remains in `work-items/MIG-0410.md:75-85`.
+- The task-specific work-item checkpoint is updated on PR #976; superseded PR #975 was closed unmerged.
+- No `FILE_MIGRATION_MATRIX.md` source row change and no `STATUS.md` change for this documentation-only evidence unit.
+
+#### DONE checklist
+- [x] U01–U04 code and regression work from PR #325.
+- [x] U05a C1–C7 evidence is transcribed and limitations are explicit.
+- [x] Historical B-add stage increment +2 ms and its stage-only disposition are transcribed; formal matched-n/production-baseline acceptance is not newly established.
+- [ ] U05b owner production steps and T08 receipt are supplied.
+- Overall MIG-0410 remains BLOCKED until U05b is evidenced. This follow-up does not change the historical MIG-0407 Phase 4 Gate DONE recorded in `STATUS.md`.
+
+#### STOP
+- Do not access or mutate production D1, Workers Builds, secrets, Workers, Queue, Cron schedules, R2, KV, Worker Routes, or Custom Domains.
+- Do not deploy, create the production Deploy Hook, or set `PUBLIC_BUILD_DEPLOY_HOOK_URL`.
+- Do not infer production readiness from local tests, the non-production receipt, or CI.
+- Do not add a Cron expression; Cloudflare Free Tier account limit remains five Cron Triggers.
+
+#### Rollback
+Revert the documentation-only evidence change. No runtime, production, D1, Queue, R2, KV, secret, or routing state is changed.
 ### MIG-0411: 個別ページを1件ずつ Queue で R2 HTML に作り直す（ISR 相当、D-09）
 - **Model:** lead
 - **Readiness:** NEEDS_REFINEMENT — MIG-0405 / MIG-0409 DONE で着手可。描画経路の削除（D-11 follow-up A）は test の書き換えに判断が要るため lead。Queue 作成・binding・stylesheet 設定は owner 手順

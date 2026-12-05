@@ -425,7 +425,7 @@ export async function resolveSessionUser(
   }
 
   logSessionDiagnostic("INVALID_ACTIVE_X_ID_VALUE");
-  throw new SessionUnavailableError();
+  throw new InvalidActiveXSessionError();
 }
 
 /** Reason code CURRENT CurrentUserUnavailableError uses for D1 failures. */
@@ -439,6 +439,10 @@ export class SessionUnavailableError extends Error {
     this.name = "SessionUnavailableError";
   }
 }
+
+// Internal classification only; provider failures are sanitized before this
+// type can be produced. Keep the public error code/name and tri-state unchanged.
+class InvalidActiveXSessionError extends SessionUnavailableError {}
 
 export type SessionState = "none" | "unavailable" | "user";
 
@@ -469,6 +473,7 @@ type SessionContext = {
  */
 export function sessionMiddleware(options?: SessionMiddlewareOptions) {
   return async (c: SessionContext, next: () => Promise<void>): Promise<void> => {
+    c.set("sessionInvalidActiveXId", false);
     const cookieHeader = c.req.header("cookie");
     const secure = new URL(c.req.url).protocol === "https:";
     const token = extractSessionToken(cookieHeader, { secure });
@@ -506,6 +511,7 @@ export function sessionMiddleware(options?: SessionMiddlewareOptions) {
       });
     } catch (error) {
       if (!(error instanceof SessionUnavailableError)) throw error;
+      c.set("sessionInvalidActiveXId", error instanceof InvalidActiveXSessionError);
       c.set("user", null);
       c.set("session", null);
       c.set("sessionState", "unavailable" satisfies SessionState);

@@ -2792,6 +2792,12 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
             "sql": "update \"announcements\" set \"title\" = ?, \"body\" = ?, \"severity\" = ?, \"is_published\" = ?, \"publish_at\" = ?, \"expire_at\" = ?, \"target_audience\" = ?, \"created_by_user_id\" = ?, \"updated_at\" = ? where (\"announcements\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"body\" = ? AND \"severity\" = ? AND \"is_published\" = ? AND \"publish_at\" IS NULL AND \"expire_at\" IS NULL AND \"target_audience\" = ? AND \"created_by_user_id\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "Old title",
@@ -2889,6 +2895,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -3106,6 +3113,12 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
             "sql": "insert into \"announcements\" (\"id\", \"title\", \"body\", \"severity\", \"is_published\", \"publish_at\", \"expire_at\", \"target_audience\", \"created_by_user_id\", \"created_at\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             "params": [
               "ann-1",
@@ -3196,6 +3209,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -3413,7 +3427,13 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "delete from \"event_staff\" where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        ? = 1\n        OR ? = 'owner'\n        OR (\n          SELECT COUNT(*) FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n        ) > 1\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
+            "sql": "delete from \"event_staff\" where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        (? = 1 AND event_staff.permission_preset <> 'owner')\n        OR ? = 'owner'\n        OR EXISTS (\n          SELECT 1 FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n          LIMIT 1 OFFSET 1\n        )\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "es-1",
               "evt-1",
@@ -3506,6 +3526,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -3710,6 +3731,12 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
             "sql": "\n    SELECT CASE\n      WHEN (\n        SELECT COALESCE(json_group_array(json(row_json)), json('[]'))\n        FROM (\n          SELECT json_object(\n            'id', id,\n            'video_id', video_id,\n            'x_user_id', x_user_id,\n            'name', name,\n            'role', role,\n            'comment', comment,\n            'order_index', order_index,\n            'can_edit', can_edit,\n            'is_public_member', is_public_member,\n            'edit_granted_by_auth_user_id', edit_granted_by_auth_user_id,\n            'edit_granted_at', edit_granted_at,\n            'edit_updated_at', edit_updated_at\n          ) AS row_json\n          FROM video_members\n          WHERE video_id = ?\n            AND is_public_member = 1\n          ORDER BY order_index ASC, id ASC\n        )\n      ) = json(?)\n      THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
               "vid-1",
@@ -3810,6 +3837,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           0,
           2,
           0,
@@ -4078,6 +4106,12 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
             "sql": "update \"announcements\" set \"title\" = ?, \"body\" = ?, \"severity\" = ?, \"is_published\" = ?, \"publish_at\" = ?, \"expire_at\" = ?, \"target_audience\" = ?, \"created_by_user_id\" = ?, \"updated_at\" = ? where (\"announcements\".\"id\" = ? and 1 = 1)",
             "params": [
               "Old title",
@@ -4167,6 +4201,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -4531,7 +4566,7 @@
     "outcome": {
       "returned": {
         "ok": false,
-        "message": "復元を確定できませんでした。変更はロールバックされました: malformed JSON",
+        "message": "復元を確定できませんでした。変更はロールバックされました。",
         "reason_code": "mutation_failed",
         "restore_status": "restorable",
         "restore_run_id": "rst_00000000-0000-4000-8000-000000000003"
@@ -4586,7 +4621,13 @@
         "op": "batch",
         "statements": [
           {
-            "sql": "update \"event_staff\" set \"event_id\" = ?, \"x_user_id\" = ?, \"display_name\" = ?, \"permission_preset\" = ?, \"custom_permission_keys_json\" = ?, \"is_public\" = ?, \"public_role_label\" = ?, \"approved_by_auth_user_id\" = ?, \"approved_at\" = ?, \"updated_at\" = ? where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        ? = 1\n        OR ? = 'owner'\n        OR (\n          SELECT COUNT(*) FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n        ) > 1\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
+            "sql": "update \"event_staff\" set \"event_id\" = ?, \"x_user_id\" = ?, \"display_name\" = ?, \"permission_preset\" = ?, \"custom_permission_keys_json\" = ?, \"is_public\" = ?, \"public_role_label\" = ?, \"approved_by_auth_user_id\" = ?, \"approved_at\" = ?, \"updated_at\" = ? where (\"event_staff\".\"id\" = ? and \"event_staff\".\"event_id\" = ? and \n      ? = 1 AND (\n        (? = 1 AND event_staff.permission_preset <> 'owner')\n        OR ? = 'owner'\n        OR EXISTS (\n          SELECT 1 FROM event_staff\n          WHERE event_id = ? AND permission_preset = 'owner'\n          LIMIT 1 OFFSET 1\n        )\n      )\n     and \"id\" = ? AND \"event_id\" = ? AND \"x_user_id\" = ? AND \"display_name\" = ? AND \"permission_preset\" = ? AND \"custom_permission_keys_json\" IS NULL AND \"is_public\" = ? AND \"public_role_label\" IS NULL AND \"approved_by_auth_user_id\" IS NULL AND \"approved_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
               "evt-1",
               "x_actor",
@@ -4699,7 +4740,7 @@
           "u-actor",
           "restore because",
           "failed",
-          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
           1760000000
         ]
       }
@@ -4737,7 +4778,7 @@
         "executed_by_user_id": "u-actor",
         "reason": "restore because",
         "status": "failed",
-        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
         "executed_at": 1760000000
       }
     ],
@@ -4871,6 +4912,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "event",
+          "evt-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -4913,6 +4963,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -4970,18 +5026,10 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"requirements_json\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "event",
               "evt-1",
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
-              null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
               "vf_00000000-0000-4000-8000-000000000002",
               "blocked",
               "audit_restore_visibility",
@@ -5093,6 +5141,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -5466,6 +5515,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "event",
+          "evt-private",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -5508,6 +5566,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -5565,18 +5629,10 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"requirements_json\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "event",
               "evt-private",
-              "vf_00000000-0000-4000-8000-000000000002",
-              "release_pending",
-              "audit_restore_visibility",
-              null,
-              null,
-              1760000000,
-              "u-actor",
-              1760000000,
               "vf_00000000-0000-4000-8000-000000000002",
               "release_pending",
               "audit_restore_visibility",
@@ -5688,6 +5744,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -6078,6 +6135,12 @@
         "op": "batch",
         "statements": [
           {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
+          {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
               "Event One (old)",
@@ -6228,6 +6291,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           9,
@@ -6581,6 +6645,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "video",
+          "vid-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -6623,6 +6696,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -6679,7 +6758,7 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "video",
               "vid-1",
@@ -6687,13 +6766,6 @@
               "blocked",
               "audit_restore_visibility",
               null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
               1760000000,
               null,
               "u-actor",
@@ -6711,13 +6783,13 @@
             "params": [
               1760000000,
               1760000000,
-              "[{\"id\":\"srb_00000000-0000-4000-8000-000000000003\",\"target_type\":\"video\",\"target_id\":\"vid-1\",\"reason\":\"video_visibility_update\",\"priority\":\"high\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000004\",\"target_type\":\"youtube_related_blocklist\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000005\",\"target_type\":\"random_video_pool\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000006\",\"target_type\":\"list_recent\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000007\",\"target_type\":\"list_popular\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000008\",\"target_type\":\"search_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000009\",\"target_type\":\"user\",\"target_id\":\"x_creator\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000010\",\"target_type\":\"users_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000011\",\"target_type\":\"top_recommended\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000012\",\"target_type\":\"top_latest\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000013\",\"target_type\":\"top_nostalgic\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000014\",\"target_type\":\"top_stats\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000015\",\"target_type\":\"recommend_core\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000016\",\"target_type\":\"event_base\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000017\",\"target_type\":\"event_release\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000018\",\"target_type\":\"event_base\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000019\",\"target_type\":\"event_release\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"}]"
+              "[{\"id\":\"srb_00000000-0000-4000-8000-000000000003\",\"target_type\":\"video\",\"target_id\":\"vid-1\",\"reason\":\"video_visibility_update\",\"priority\":\"high\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000004\",\"target_type\":\"youtube_related_blocklist\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000005\",\"target_type\":\"random_video_pool\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000006\",\"target_type\":\"list_recent\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000007\",\"target_type\":\"list_popular\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000008\",\"target_type\":\"search_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000009\",\"target_type\":\"user\",\"target_id\":\"x_creator\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000010\",\"target_type\":\"users_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000011\",\"target_type\":\"top_recommended\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000012\",\"target_type\":\"top_latest\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000013\",\"target_type\":\"top_nostalgic\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000014\",\"target_type\":\"top_stats\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000015\",\"target_type\":\"recommend_core\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000016\",\"target_type\":\"event_base\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000017\",\"target_type\":\"event_release\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000018\",\"target_type\":\"event_base\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000019\",\"target_type\":\"event_release\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000020\",\"target_type\":\"user\",\"target_id\":\"x_actor\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null}]"
             ]
           },
           {
             "sql": "\n    SELECT CASE\n      WHEN changes() = ? THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              17
+              18
             ]
           },
           {
@@ -6735,7 +6807,7 @@
           {
             "sql": "\n    INSERT INTO audit_logs (\n  id, table_name, target_id, operation, before_json, after_json,\n  changed_keys_json, inverse_patch_json, actor_user_id, actor_x_user_id, actor_snapshot_json,\n  reason, context, retention_class, restore_strategy, restore_status,\n  payload_size_bytes, expires_at, created_at,\n  restore_unavailable_reason_code, restore_unavailable_message\n)\n    \n    SELECT\n      ?, ?, ?, ?,\n      ?, ?, ?,\n      ?, ?, ?, ?,\n      ?, ?, ?,\n      ?, ?, ?,\n      ?, ?,\n      ?, ?\n    WHERE (1 = 1)\n  \n  ",
             "params": [
-              "audit_00000000-0000-4000-8000-000000000020",
+              "audit_00000000-0000-4000-8000-000000000021",
               "videos",
               "vid-1",
               "RESTORE",
@@ -6761,7 +6833,7 @@
           {
             "sql": "\n    SELECT CASE\n      WHEN (SELECT COUNT(*) FROM audit_logs WHERE id IN (?)) = ?\n      THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "audit_00000000-0000-4000-8000-000000000020",
+              "audit_00000000-0000-4000-8000-000000000021",
               1
             ]
           },
@@ -6801,11 +6873,12 @@
       {
         "op": "batch.commit",
         "changes": [
-          1,
           0,
           1,
           0,
-          17,
+          1,
+          0,
+          18,
           0,
           1,
           0,
@@ -6828,8 +6901,72 @@
           "kind": "static_rebuild_available",
           "source": "admin",
           "requested_at": 1760000000,
-          "trace_id": "00000000-0000-4000-8000-000000000021"
+          "trace_id": "00000000-0000-4000-8000-000000000022"
         }
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A1440"
       },
       {
         "op": "cache.delete",
@@ -7039,7 +7176,7 @@
         "actor_x_user_id": null
       },
       {
-        "id": "audit_00000000-0000-4000-8000-000000000020",
+        "id": "audit_00000000-0000-4000-8000-000000000021",
         "table_name": "videos",
         "target_id": "vid-1",
         "operation": "RESTORE",
@@ -7299,6 +7436,14 @@
       },
       {
         "target_type": "user",
+        "target_id": "x_actor",
+        "reason": "video_update",
+        "priority": "normal",
+        "status": "pending",
+        "requested_by_user_id": null
+      },
+      {
+        "target_type": "user",
         "target_id": "x_creator",
         "reason": "video_update",
         "priority": "normal",
@@ -7379,6 +7524,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "video",
+          "vid-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -7421,6 +7575,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -7477,7 +7637,7 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "video",
               "vid-1",
@@ -7485,13 +7645,6 @@
               "release_pending",
               "audit_restore_visibility",
               null,
-              null,
-              1760000000,
-              "u-actor",
-              1760000000,
-              "vf_00000000-0000-4000-8000-000000000002",
-              "release_pending",
-              "audit_restore_visibility",
               null,
               1760000000,
               "u-actor",
@@ -7599,6 +7752,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -7628,6 +7782,70 @@
           "requested_at": 1760000000,
           "trace_id": "00000000-0000-4000-8000-000000000021"
         }
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A1440"
       },
       {
         "op": "cache.delete",
@@ -8141,6 +8359,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "video",
+          "vid-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -8183,6 +8410,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -8235,7 +8468,7 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "video",
               "vid-1",
@@ -8243,13 +8476,6 @@
               "release_pending",
               "audit_restore_visibility",
               null,
-              null,
-              1760000000,
-              "u-actor",
-              1760000000,
-              "vf_00000000-0000-4000-8000-000000000002",
-              "release_pending",
-              "audit_restore_visibility",
               null,
               1760000000,
               "u-actor",
@@ -8357,6 +8583,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -8386,6 +8613,70 @@
           "requested_at": 1760000000,
           "trace_id": "00000000-0000-4000-8000-000000000021"
         }
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A1440"
       },
       {
         "op": "cache.delete",
@@ -8895,6 +9186,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "video",
+          "vid-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -8937,6 +9237,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -8993,7 +9299,7 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "video",
               "vid-1",
@@ -9001,13 +9307,6 @@
               "release_pending",
               "audit_restore_visibility",
               null,
-              null,
-              1760000000,
-              "u-actor",
-              1760000000,
-              "vf_00000000-0000-4000-8000-000000000002",
-              "release_pending",
-              "audit_restore_visibility",
               null,
               1760000000,
               "u-actor",
@@ -9115,6 +9414,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -9144,6 +9444,70 @@
           "requested_at": 1760000000,
           "trace_id": "00000000-0000-4000-8000-000000000021"
         }
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-1%3Alegacy%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Av5%3A1440"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A15"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A60"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A360"
+      },
+      {
+        "op": "cache.delete",
+        "key": "https://flamenode.internal/public-json/public-event-export%3A9%3Aevt-private%3Alegacy%3A1440"
       },
       {
         "op": "cache.delete",
@@ -10114,7 +10478,7 @@
     "outcome": {
       "returned": {
         "ok": false,
-        "message": "復元を確定できませんでした。変更はロールバックされました: malformed JSON",
+        "message": "復元を確定できませんでした。変更はロールバックされました。",
         "reason_code": "mutation_failed",
         "restore_status": "restorable",
         "restore_run_id": "rst_00000000-0000-4000-8000-000000000013"
@@ -10149,6 +10513,15 @@
         "sql": "select \"id\", \"title\", \"event_type\", \"explanation\", \"youtube_description_template\", \"required_video_fields_json\", \"icon_url\", \"img_url\", \"accent_color\", \"visibility_status\", \"allow_user_video_event_links\", \"allow_unslotted_posts\", \"allow_user_video_edits\", \"user_video_edit_permission_keys_json\", \"slot_type\", \"slot_visibility_mode\", \"start_time\", \"end_time\", \"entry_start_time\", \"entry_end_time\", \"created_at\", \"updated_at\", \"max_slots_per_video\", \"max_slot_reservation_groups_per_xid\", \"slot_interval_minutes\", \"review_settings\", \"editable_fields\", \"repeat_rules\", \"slot_part_gap_minutes\", \"parts_json\", \"public_api_enabled\" from \"events\" where \"events\".\"id\" = ?",
         "params": [
           "evt-1"
+        ]
+      },
+      {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "event",
+          "evt-1",
+          1
         ]
       },
       {
@@ -10194,6 +10567,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -10251,18 +10630,10 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"requirements_json\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "event",
               "evt-1",
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
-              null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
               "vf_00000000-0000-4000-8000-000000000002",
               "blocked",
               "audit_restore_visibility",
@@ -10418,7 +10789,7 @@
           "u-actor",
           "restore because",
           "failed",
-          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
           1760000000
         ]
       }
@@ -10461,7 +10832,7 @@
         "executed_by_user_id": "u-actor",
         "reason": "restore because",
         "status": "failed",
-        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
         "executed_at": 1760000000
       }
     ],
@@ -10544,10 +10915,10 @@
     "outcome": {
       "returned": {
         "ok": false,
-        "message": "復元を確定できませんでした。変更はロールバックされました: malformed JSON",
+        "message": "復元を確定できませんでした。変更はロールバックされました。",
         "reason_code": "mutation_failed",
         "restore_status": "restorable",
-        "restore_run_id": "rst_00000000-0000-4000-8000-000000000021"
+        "restore_run_id": "rst_00000000-0000-4000-8000-000000000022"
       }
     },
     "log": [
@@ -10587,6 +10958,15 @@
         "params": [
           "vid-1",
           9
+        ]
+      },
+      {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "video",
+          "vid-1",
+          1
         ]
       },
       {
@@ -10632,6 +11012,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"videos\" set \"primary_event_id\" = ?, \"creator_x_user_id\" = ?, \"submitted_by_user_id\" = ?, \"collaboration_type\" = ?, \"part\" = ?, \"source_type\" = ?, \"creator_display_name\" = ?, \"creator_display_name_yomi\" = ?, \"creator_icon_url\" = ?, \"creator_youtube_channel_url\" = ?, \"creator_profile_text\" = ?, \"creator_other_social_links\" = ?, \"title\" = ?, \"music\" = ?, \"credit\" = ?, \"music_reference_url\" = ?, \"closing_comment\" = ?, \"youtube_video_id\" = ?, \"intro_comment\" = ?, \"highlights\" = ?, \"production_story\" = ?, \"visibility_status\" = ?, \"scheduling_type\" = ?, \"scheduled_time\" = ?, \"app_like_count\" = ?, \"score\" = ?, \"score_updated_at\" = ?, \"updated_at\" = ? where (\"videos\".\"id\" = ? and \"id\" = ? AND \"primary_event_id\" = ? AND \"creator_x_user_id\" = ? AND \"submitted_by_user_id\" = ? AND \"collaboration_type\" = ? AND \"part\" IS NULL AND \"source_type\" = ? AND \"creator_display_name\" = ? AND \"creator_display_name_yomi\" IS NULL AND \"creator_icon_url\" IS NULL AND \"creator_youtube_channel_url\" IS NULL AND \"creator_profile_text\" IS NULL AND \"creator_other_social_links\" IS NULL AND \"title\" = ? AND \"music\" IS NULL AND \"credit\" IS NULL AND \"music_reference_url\" IS NULL AND \"closing_comment\" IS NULL AND \"youtube_video_id\" = ? AND \"intro_comment\" IS NULL AND \"highlights\" IS NULL AND \"production_story\" IS NULL AND \"visibility_status\" = ? AND \"scheduling_type\" = ? AND \"scheduled_time\" IS NULL AND \"app_like_count\" = ? AND \"score\" = ? AND \"score_updated_at\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -10688,7 +11074,7 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "video",
               "vid-1",
@@ -10696,13 +11082,6 @@
               "blocked",
               "audit_restore_visibility",
               null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
               1760000000,
               null,
               "u-actor",
@@ -10720,13 +11099,13 @@
             "params": [
               1760000000,
               1760000000,
-              "[{\"id\":\"srb_00000000-0000-4000-8000-000000000003\",\"target_type\":\"video\",\"target_id\":\"vid-1\",\"reason\":\"video_visibility_update\",\"priority\":\"high\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000004\",\"target_type\":\"youtube_related_blocklist\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000005\",\"target_type\":\"random_video_pool\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000006\",\"target_type\":\"list_recent\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000007\",\"target_type\":\"list_popular\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000008\",\"target_type\":\"search_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000009\",\"target_type\":\"user\",\"target_id\":\"x_creator\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000010\",\"target_type\":\"users_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000011\",\"target_type\":\"top_recommended\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000012\",\"target_type\":\"top_latest\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000013\",\"target_type\":\"top_nostalgic\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000014\",\"target_type\":\"top_stats\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000015\",\"target_type\":\"recommend_core\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000016\",\"target_type\":\"event_base\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000017\",\"target_type\":\"event_release\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000018\",\"target_type\":\"event_base\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000019\",\"target_type\":\"event_release\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"}]"
+              "[{\"id\":\"srb_00000000-0000-4000-8000-000000000003\",\"target_type\":\"video\",\"target_id\":\"vid-1\",\"reason\":\"video_visibility_update\",\"priority\":\"high\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000004\",\"target_type\":\"youtube_related_blocklist\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000005\",\"target_type\":\"random_video_pool\",\"target_id\":\"global\",\"reason\":\"video_visibility_changed\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000006\",\"target_type\":\"list_recent\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000007\",\"target_type\":\"list_popular\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000008\",\"target_type\":\"search_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000009\",\"target_type\":\"user\",\"target_id\":\"x_creator\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000010\",\"target_type\":\"users_index\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null},{\"id\":\"srb_00000000-0000-4000-8000-000000000011\",\"target_type\":\"top_recommended\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000012\",\"target_type\":\"top_latest\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000013\",\"target_type\":\"top_nostalgic\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000014\",\"target_type\":\"top_stats\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000015\",\"target_type\":\"recommend_core\",\"target_id\":\"global\",\"reason\":\"video_update\",\"priority\":\"low\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000016\",\"target_type\":\"event_base\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000017\",\"target_type\":\"event_release\",\"target_id\":\"evt-1\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000018\",\"target_type\":\"event_base\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000019\",\"target_type\":\"event_release\",\"target_id\":\"evt-private\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":\"u-actor\"},{\"id\":\"srb_00000000-0000-4000-8000-000000000020\",\"target_type\":\"user\",\"target_id\":\"x_actor\",\"reason\":\"video_update\",\"priority\":\"normal\",\"requested_by_user_id\":null}]"
             ]
           },
           {
             "sql": "\n    SELECT CASE\n      WHEN changes() = ? THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              17
+              18
             ]
           },
           {
@@ -10744,7 +11123,7 @@
           {
             "sql": "\n    INSERT INTO audit_logs (\n  id, table_name, target_id, operation, before_json, after_json,\n  changed_keys_json, inverse_patch_json, actor_user_id, actor_x_user_id, actor_snapshot_json,\n  reason, context, retention_class, restore_strategy, restore_status,\n  payload_size_bytes, expires_at, created_at,\n  restore_unavailable_reason_code, restore_unavailable_message\n)\n    \n    SELECT\n      ?, ?, ?, ?,\n      ?, ?, ?,\n      ?, ?, ?, ?,\n      ?, ?, ?,\n      ?, ?, ?,\n      ?, ?,\n      ?, ?\n    WHERE (1 = 1)\n  \n  ",
             "params": [
-              "audit_00000000-0000-4000-8000-000000000020",
+              "audit_00000000-0000-4000-8000-000000000021",
               "videos",
               "vid-1",
               "RESTORE",
@@ -10770,7 +11149,7 @@
           {
             "sql": "\n    SELECT CASE\n      WHEN (SELECT COUNT(*) FROM audit_logs WHERE id IN (?)) = ?\n      THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
             "params": [
-              "audit_00000000-0000-4000-8000-000000000020",
+              "audit_00000000-0000-4000-8000-000000000021",
               1
             ]
           },
@@ -10855,12 +11234,12 @@
         "op": "d1",
         "sql": "insert into \"audit_restore_runs\" (\"id\", \"audit_log_id\", \"executed_by_user_id\", \"reason\", \"status\", \"error_message\", \"executed_at\") values (?, ?, ?, ?, ?, ?, ?)",
         "params": [
-          "rst_00000000-0000-4000-8000-000000000021",
+          "rst_00000000-0000-4000-8000-000000000022",
           "aud-1",
           "u-actor",
           "restore because",
           "failed",
-          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
           1760000000
         ]
       }
@@ -10898,12 +11277,12 @@
     ],
     "audit_restore_runs": [
       {
-        "id": "rst_00000000-0000-4000-8000-000000000021",
+        "id": "rst_00000000-0000-4000-8000-000000000022",
         "audit_log_id": "aud-1",
         "executed_by_user_id": "u-actor",
         "reason": "restore because",
         "status": "failed",
-        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
         "executed_at": 1760000000
       }
     ],
@@ -11019,7 +11398,7 @@
     "outcome": {
       "returned": {
         "ok": false,
-        "message": "復元を確定できませんでした。変更はロールバックされました: malformed JSON",
+        "message": "復元を確定できませんでした。変更はロールバックされました。",
         "reason_code": "mutation_failed",
         "restore_status": "restorable",
         "restore_run_id": "rst_00000000-0000-4000-8000-000000000013"
@@ -11054,6 +11433,15 @@
         "sql": "select \"id\", \"title\", \"event_type\", \"explanation\", \"youtube_description_template\", \"required_video_fields_json\", \"icon_url\", \"img_url\", \"accent_color\", \"visibility_status\", \"allow_user_video_event_links\", \"allow_unslotted_posts\", \"allow_user_video_edits\", \"user_video_edit_permission_keys_json\", \"slot_type\", \"slot_visibility_mode\", \"start_time\", \"end_time\", \"entry_start_time\", \"entry_end_time\", \"created_at\", \"updated_at\", \"max_slots_per_video\", \"max_slot_reservation_groups_per_xid\", \"slot_interval_minutes\", \"review_settings\", \"editable_fields\", \"repeat_rules\", \"slot_part_gap_minutes\", \"parts_json\", \"public_api_enabled\" from \"events\" where \"events\".\"id\" = ?",
         "params": [
           "evt-1"
+        ]
+      },
+      {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "event",
+          "evt-1",
+          1
         ]
       },
       {
@@ -11099,6 +11487,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -11156,18 +11550,10 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"requirements_json\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "event",
               "evt-1",
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
-              null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
               "vf_00000000-0000-4000-8000-000000000002",
               "blocked",
               "audit_restore_visibility",
@@ -11305,10 +11691,7 @@
         "op": "console.warn",
         "args": [
           "[audit-restore] visibility compensation failed",
-          {
-            "error": "r2 get failed",
-            "name": "Error"
-          }
+          "provider_error"
         ]
       },
       {
@@ -11320,7 +11703,7 @@
           "u-actor",
           "restore because",
           "failed",
-          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
           1760000000
         ]
       }
@@ -11371,7 +11754,7 @@
         "executed_by_user_id": "u-actor",
         "reason": "restore because",
         "status": "failed",
-        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+        "error_message": "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
         "executed_at": 1760000000
       }
     ],
@@ -11454,7 +11837,7 @@
     "outcome": {
       "returned": {
         "ok": false,
-        "message": "復元を確定できませんでした。変更はロールバックされました: malformed JSON",
+        "message": "復元を確定できませんでした。変更はロールバックされました。",
         "reason_code": "mutation_failed",
         "restore_status": "restorable"
       }
@@ -11507,6 +11890,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"announcements\" set \"title\" = ?, \"body\" = ?, \"severity\" = ?, \"is_published\" = ?, \"publish_at\" = ?, \"expire_at\" = ?, \"target_audience\" = ?, \"created_by_user_id\" = ?, \"updated_at\" = ? where (\"announcements\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"body\" = ? AND \"severity\" = ? AND \"is_published\" = ? AND \"publish_at\" IS NULL AND \"expire_at\" IS NULL AND \"target_audience\" = ? AND \"created_by_user_id\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ?)",
             "params": [
@@ -11615,14 +12004,14 @@
           "u-actor",
           "restore because",
           "failed",
-          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\"}",
+          "{\"code\":\"mutation_failed\",\"message\":\"復元を確定できませんでした。変更はロールバックされました。\"}",
           1760000000
         ]
       },
       {
         "op": "console.error",
         "args": [
-          "{\"event\":\"restore_failure_record_failed\",\"auditId\":\"aud-1\",\"error\":\"Failed query: insert into \\\"audit_restore_runs\\\" (\\\"id\\\", \\\"audit_log_id\\\", \\\"executed_by_user_id\\\", \\\"reason\\\", \\\"status\\\", \\\"error_message\\\", \\\"executed_at\\\") values (?, ?, ?, ?, ?, ?, ?)\\nparams: rst_00000000-0000-4000-8000-000000000003,aud-1,u-actor,restore because,failed,{\\\"code\\\":\\\"mutation_failed\\\",\\\"message\\\":\\\"復元を確定できませんでした。変更はロールバックされました: malformed JSON\\\"},1760000000\",\"originalError\":\"malformed JSON\"}"
+          "{\"event\":\"restore_failure_record_failed\",\"code\":\"d1_write_failed\"}"
         ]
       }
     ],
@@ -11782,6 +12171,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "event",
+          "evt-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -11824,6 +12222,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -11881,18 +12285,10 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"requirements_json\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "event",
               "evt-1",
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
-              null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
               "vf_00000000-0000-4000-8000-000000000002",
               "blocked",
               "audit_restore_visibility",
@@ -12004,6 +12400,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
@@ -12479,6 +12876,15 @@
         ]
       },
       {
+        "op": "d1",
+        "sql": "select \"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\" from \"public_visibility_fences\" where (\"public_visibility_fences\".\"entity_type\" = ? and \"public_visibility_fences\".\"entity_id\" = ?) limit ?",
+        "params": [
+          "event",
+          "evt-1",
+          1
+        ]
+      },
+      {
         "op": "r2.get",
         "key": "visibility/blocked-entities.v1.json"
       },
@@ -12521,6 +12927,12 @@
       {
         "op": "batch",
         "statements": [
+          {
+            "sql": "\n    SELECT CASE\n      WHEN (\n          EXISTS (\n            SELECT 1 FROM \"user\"\n            WHERE \"user\".\"id\" = ?\n              AND typeof(\"user\".\"role\") = 'text'\n              AND \"user\".\"role\" COLLATE BINARY = 'admin'\n          )\n        ) THEN 1\n      ELSE json_extract('not-valid-json', '$')\n    END\n  ",
+            "params": [
+              "u-actor"
+            ]
+          },
           {
             "sql": "update \"events\" set \"title\" = ?, \"event_type\" = ?, \"explanation\" = ?, \"youtube_description_template\" = ?, \"required_video_fields_json\" = ?, \"icon_url\" = ?, \"img_url\" = ?, \"accent_color\" = ?, \"visibility_status\" = ?, \"allow_user_video_event_links\" = ?, \"allow_unslotted_posts\" = ?, \"allow_user_video_edits\" = ?, \"user_video_edit_permission_keys_json\" = ?, \"slot_type\" = ?, \"slot_visibility_mode\" = ?, \"start_time\" = ?, \"end_time\" = ?, \"entry_start_time\" = ?, \"entry_end_time\" = ?, \"updated_at\" = ?, \"max_slots_per_video\" = ?, \"max_slot_reservation_groups_per_xid\" = ?, \"slot_interval_minutes\" = ?, \"review_settings\" = ?, \"editable_fields\" = ?, \"repeat_rules\" = ?, \"slot_part_gap_minutes\" = ?, \"parts_json\" = ?, \"public_api_enabled\" = ? where (\"events\".\"id\" = ? and \"id\" = ? AND \"title\" = ? AND \"event_type\" = ? AND \"explanation\" IS NULL AND \"youtube_description_template\" IS NULL AND \"required_video_fields_json\" IS NULL AND \"icon_url\" IS NULL AND \"img_url\" IS NULL AND \"accent_color\" IS NULL AND \"visibility_status\" = ? AND \"allow_user_video_event_links\" = ? AND \"allow_unslotted_posts\" = ? AND \"allow_user_video_edits\" = ? AND \"user_video_edit_permission_keys_json\" IS NULL AND \"slot_type\" = ? AND \"slot_visibility_mode\" = ? AND \"start_time\" IS NULL AND \"end_time\" IS NULL AND \"entry_start_time\" IS NULL AND \"entry_end_time\" IS NULL AND \"created_at\" = ? AND \"updated_at\" = ? AND \"max_slots_per_video\" = ? AND \"max_slot_reservation_groups_per_xid\" = ? AND \"slot_interval_minutes\" IS NULL AND \"review_settings\" IS NULL AND \"editable_fields\" IS NULL AND \"repeat_rules\" IS NULL AND \"slot_part_gap_minutes\" = ? AND \"parts_json\" IS NULL AND \"public_api_enabled\" = ?)",
             "params": [
@@ -12578,18 +12990,10 @@
             ]
           },
           {
-            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"public_visibility_fences\".\"entity_type\", \"public_visibility_fences\".\"entity_id\") do update set \"fence_token\" = ?, \"state\" = ?, \"reason\" = ?, \"requirements_json\" = ?, \"blocked_at\" = ?, \"release_requested_at\" = ?, \"requested_by_auth_user_id\" = ?, \"updated_at\" = ?",
+            "sql": "insert into \"public_visibility_fences\" (\"entity_type\", \"entity_id\", \"fence_token\", \"state\", \"reason\", \"requirements_json\", \"blocked_at\", \"release_requested_at\", \"requested_by_auth_user_id\", \"updated_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing",
             "params": [
               "event",
               "evt-1",
-              "vf_00000000-0000-4000-8000-000000000002",
-              "blocked",
-              "audit_restore_visibility",
-              null,
-              1760000000,
-              null,
-              "u-actor",
-              1760000000,
               "vf_00000000-0000-4000-8000-000000000002",
               "blocked",
               "audit_restore_visibility",
@@ -12701,6 +13105,7 @@
       {
         "op": "batch.commit",
         "changes": [
+          0,
           1,
           0,
           1,
