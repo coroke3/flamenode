@@ -2871,6 +2871,11 @@ test("MIG-0731 U02/U04: unread denied and invalid admin-write response bodies ar
     { status: 503, headers: { "content-type": "application/json" }, expected: "unverified" },
     { status: 200, headers: { "content-type": "application/json", "content-range": "bytes 0-9/10" }, expected: "unverified" },
     { status: 200, headers: { "content-type": "text/plain" }, expected: "unverified" },
+    { status: 200, headers: {}, expected: "unverified" },
+    { status: 200, ok: false, headers: { "content-type": "application/json" }, expected: "unverified" },
+    { status: 400, headers: { "content-type": "application/json", "content-range": "" }, expected: "unverified" },
+    { status: 409, headers: { "content-type": "text/plain" }, expected: "unverified" },
+    { status: 413, ok: true, headers: { "content-type": "application/json" }, expected: "unverified" },
   ];
   for (const scenario of cases) {
     let cancelCalls = 0;
@@ -2886,9 +2891,15 @@ test("MIG-0731 U02/U04: unread denied and invalid admin-write response bodies ar
       },
     });
     const response = new Response(body, { status: scenario.status, headers: scenario.headers });
-    const result = await createAdminUserEditMutations(async () => response)
+    if (scenario.ok !== undefined) Object.defineProperty(response, "ok", { value: scenario.ok });
+    let requests = 0, bodyReads = 0;
+    const originalJson = response.json.bind(response);
+    response.json = () => { bodyReads++; return originalJson(); };
+    const result = await createAdminUserEditMutations(async () => { requests++; return response; })
       .setRole("u1", "moderator");
     assert.deepEqual(result, { status: scenario.expected }, "status=" + scenario.status);
+    assert.equal(requests, 1, "never replay the write");
+    assert.equal(bodyReads, 0, "rejected receipt must not decode the original body");
     await Promise.race([cancelled, new Promise(resolve => setTimeout(resolve, 25))]);
     assert.equal(cancelCalls, 1, "unread body must be cancelled exactly once; status=" + scenario.status);
   }

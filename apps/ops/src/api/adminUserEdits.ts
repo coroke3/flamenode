@@ -91,6 +91,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     if (status !== 401 && (response.ok !== (status === 200) ||
         response.headers?.get("content-range") != null ||
         response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+      cancelUnreadAdminResponseBody(response);
       unverified = true;
       throw new Error("incomplete_admin_write_receipt");
     }
