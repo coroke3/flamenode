@@ -287,7 +287,7 @@ for (const [label, load] of read404Adapters) {
       const pending = load(async (_, init) => {
         calls++;
         assert.equal(init.signal, controller.signal);
-        return { status: 404, headers: new Headers({ "content-type": "application/json" }), json() { reads++; started(); return body; } };
+        return { status: 404, ok: false, headers: new Headers({ "content-type": "application/json" }), json() { reads++; started(); return body; } };
       }, controller.signal);
       try {
         await bodyStarted;
@@ -315,7 +315,7 @@ for (const [label, load] of read404Adapters) {
       [() => new Response("<html>missing</html>", { status: 404 }), "notFound"],
       [() => json(404, null), "notFound"],
       [() => json(404, [{ error: "spreadsheet_disabled" }]), "notFound"],
-      [() => ({ status: 404, headers: new Headers({ "content-type": "application/json" }), json() { throw Error("sync body failure"); } }), "unavailable"],
+      [() => ({ status: 404, ok: false, headers: new Headers({ "content-type": "application/json" }), json() { throw Error("sync body failure"); } }), "unavailable"],
     ];
     for (const [makeResponse, status] of cases) {
       const controller = new AbortController();
@@ -327,6 +327,7 @@ for (const [label, load] of read404Adapters) {
     let reads = 0;
     const result = await load(async () => ({
       status: 404,
+      ok: false,
       headers: new Headers({ "content-type": "application/json" }),
       json() { reads++; controller.abort(); return new Promise(() => {}); },
     }), controller.signal);
