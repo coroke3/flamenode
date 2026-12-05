@@ -259,7 +259,7 @@ for (const denial of [
       assert.equal(ui.host.querySelector("table") === null, true);
       if (denial.status === 403) assert.match(ui.host.textContent, /管理者権限が必要です/);
       await React.act(async () => resolveExport(new Response("old export", {
-        headers: { "content-type": "text/csv" },
+        headers: { "content-type": "text/csv", "X-Spreadsheet-Truncated": "0" },
       })));
       await flush();
       assert.deepEqual(delivered, []);
@@ -304,7 +304,7 @@ test("MIG-0737 U01 export denial headers: post-mutation 403 fences delivery befo
     const response = json(403, {});
     response.json = () => {
       abortedAtBodyStart = signal.aborted;
-      resolveExport(new Response("old export", { headers: { "content-type": "text/csv" } }));
+      resolveExport(new Response("old export", { headers: { "content-type": "text/csv", "X-Spreadsheet-Truncated": "0" } }));
       return pendingMetadata;
     };
     return response;
@@ -436,7 +436,7 @@ for (const completion of ["metadata", "deadline"]) {
       assert.equal(ui.host.querySelector("table"), null, "the post-write header denial unmounts the grid before metadata");
       assert.match(ui.host.textContent, /管理者権限が必要/);
       assert.doesNotMatch(ui.host.textContent, /データを取得できませんでした/);
-      await React.act(async () => resolveExport(new Response("old export", { headers: { "content-type": "text/csv" } })));
+      await React.act(async () => resolveExport(new Response("old export", { headers: { "content-type": "text/csv", "X-Spreadsheet-Truncated": "0" } })));
       await flush();
       assert.deepEqual(created, []);
       assert.deepEqual(delivered, []);
@@ -455,7 +455,7 @@ for (const completion of ["metadata", "deadline"]) {
       assert.equal(signals[1].aborted, false, "the same refresh cannot revoke the replacement a second time");
       const download = [...ui.host.querySelectorAll("button")].find(button => button.textContent === "CSV ダウンロード");
       assert.equal(download.disabled, true);
-      await React.act(async () => resolveReplacement(new Response("replacement export", { headers: { "content-type": "text/csv" } })));
+      await React.act(async () => resolveReplacement(new Response("replacement export", { headers: { "content-type": "text/csv", "X-Spreadsheet-Truncated": "0" } })));
       await flush();
       assert.deepEqual(delivered, ["videos.csv"]);
       assert.equal(await created[0].text(), "replacement export");
@@ -470,8 +470,8 @@ for (const completion of ["metadata", "deadline"]) {
       assert.ok(requests.every(request => request.method === "GET" || request.method === "PATCH"));
     } finally {
       await ui.cleanup();
-      resolveExport(new Response("unused", { headers: { "content-type": "text/csv" } }));
-      resolveReplacement(new Response("unused", { headers: { "content-type": "text/csv" } }));
+      resolveExport(new Response("unused", { headers: { "content-type": "text/csv", "X-Spreadsheet-Truncated": "0" } }));
+      resolveReplacement(new Response("unused", { headers: { "content-type": "text/csv", "X-Spreadsheet-Truncated": "0" } }));
       resolveMetadata({ reason: "admin_required" });
       URL.createObjectURL = oldCreate;
       URL.revokeObjectURL = oldRevoke;

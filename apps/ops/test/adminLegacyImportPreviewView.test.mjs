@@ -701,7 +701,9 @@ test("MIG-0737 U02: unbound, incomplete and ambiguous receipts cannot mark a chu
     { fileRanges: [receipt], response: { ...done, progress: { stage: "complete", index: 0, completed: 1, total: 2 } } },
     { fileRanges: [receipt], response: { ...done, continuation_required: true } },
     { fileRanges: undefined, response: done },
-    { fileRanges: [{ ...receipt, sourceRows: 252 }], response: done },
+    // A first parser count may differ from the local estimate. Reject an
+    // impossible range instead; the later verified-count conflict is covered below.
+    { fileRanges: [{ ...receipt, sourceRows: 249 }], response: done, previewDenied: true },
     { fileRanges: [{ ...receipt, selectedRows: 249 }], response: done, previewDenied: true },
     { fileRanges: [{ ...receipt, startRow: 2, selectedRows: 249 }], response: done, previewDenied: true },
     { fileRanges: [{ ...receipt, fileName: "other.csv" }], response: done, previewDenied: true },
