@@ -3822,6 +3822,17 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         visibility_status: toArrayBuffer(row.visibility_status),
       }));
       assert.deepEqual(decodeApiEndpointsReceipt(arrayBufferReceipt), decodedUnicode);
+      // The staged receipt's declared raw-byte total must match across both
+      // lists, regardless of the supported BLOB representation.
+      for (const receipt of [rawUnicode, arrayBufferReceipt]) {
+        const total = receipt[0].total_raw_bytes;
+        for (const delta of [-1, 0, 1]) {
+          const adjusted = receipt.map((row, index) =>
+            index === 0 ? { ...row, total_raw_bytes: total + delta } : row);
+          assert.deepEqual(decodeApiEndpointsReceipt(adjusted),
+            delta === 0 ? decodedUnicode : null);
+        }
+      }
     } finally { fixture.close(); }
   });
 

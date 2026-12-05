@@ -257,6 +257,7 @@ const MAX_API_ENDPOINT_ROWS = 100;
 function decodeApiEndpointTextReceipt(
   value: unknown,
   requireBlob: boolean,
+  remainingRawBytes: number,
 ): { value: string | null; byteLength: number } | null {
   if (value === null) return { value: null, byteLength: 0 };
   if (!requireBlob) {
@@ -267,6 +268,7 @@ function decodeApiEndpointTextReceipt(
   else if (value instanceof Uint8Array) bytes = value;
   else return null;
   try {
+    if (bytes.byteLength > remainingRawBytes) return null;
     return {
       value: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
       byteLength: bytes.byteLength,
@@ -317,14 +319,21 @@ export function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsRe
     const body: AdminApiEndpointsResponse = { rows: [], eventOptions: [] };
     const seenEnabled = new Set<string>();
     const seenOptions = new Set<string>();
-    let observedRawBytes = 0;
+    let remainingRawBytes = expectedRawBytes ?? 0;
+    const decodeText = (row: unknown, key: string) => {
+      const receipt = decodeApiEndpointTextReceipt(own(row, key), requireBlob, remainingRawBytes);
+      if (receipt) remainingRawBytes -= receipt.byteLength;
+      return receipt;
+    };
     for (let index = 1; index < length; index++) {
       const row = rowAt(index);
       const kind = own(row, "kind");
-      const idReceipt = decodeApiEndpointTextReceipt(own(row, "id"), requireBlob);
-      const titleReceipt = decodeApiEndpointTextReceipt(own(row, "title"), requireBlob);
-      const visibilityReceipt = decodeApiEndpointTextReceipt(own(row, "visibility_status"), requireBlob);
-      if (!idReceipt || !titleReceipt || !visibilityReceipt) return null;
+      const idReceipt = decodeText(row, "id");
+      if (!idReceipt) return null;
+      const titleReceipt = decodeText(row, "title");
+      if (!titleReceipt) return null;
+      const visibilityReceipt = decodeText(row, "visibility_status");
+      if (!visibilityReceipt) return null;
       const id = idReceipt.value;
       const title = titleReceipt.value;
       const visibility = visibilityReceipt.value;
@@ -334,9 +343,6 @@ export function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsRe
       if (typeof id !== "string" || typeof title !== "string" ||
           (enabled !== null && (typeof enabled !== "number" || !Number.isFinite(enabled))) ||
           typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
-      if (requireBlob) {
-        observedRawBytes += idReceipt.byteLength + titleReceipt.byteLength + visibilityReceipt.byteLength;
-      }
       if (index <= enabledCount) {
         if (kind !== 0 || enabled !== 1 || seenEnabled.has(id) ||
             typeof updatedAt !== "number" || !Number.isFinite(updatedAt) ||
@@ -353,7 +359,7 @@ export function decodeApiEndpointsReceipt(results: unknown): AdminApiEndpointsRe
         body.eventOptions.push({ id, title, enabled });
       }
     }
-    if (requireBlob && observedRawBytes !== expectedRawBytes) return null;
+    if (requireBlob && remainingRawBytes !== 0) return null;
     return body;
   } catch {
     return null;
