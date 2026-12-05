@@ -2860,3 +2860,36 @@ test("MIG-0731 U02: every privileged read status must agree with the native HTTP
     }
   }
 });
+
+
+test("MIG-0731 U02/U04: unread denied and invalid admin-write response bodies are cancelled", async () => {
+  const cases = [
+    { status: 401, headers: { "content-type": "application/json" }, expected: "anonymous" },
+    { status: 403, headers: { "content-type": "application/json" }, expected: "forbidden" },
+    { status: 202, headers: { "content-type": "application/json" }, expected: "unverified" },
+    { status: 302, headers: { "content-type": "application/json", location: "/other" }, expected: "unverified" },
+    { status: 503, headers: { "content-type": "application/json" }, expected: "unverified" },
+    { status: 200, headers: { "content-type": "application/json", "content-range": "bytes 0-9/10" }, expected: "unverified" },
+    { status: 200, headers: { "content-type": "text/plain" }, expected: "unverified" },
+  ];
+  for (const scenario of cases) {
+    let cancelCalls = 0;
+    let cancelledResolve;
+    const cancelled = new Promise(resolve => { cancelledResolve = resolve; });
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ ok: false, message: "denied" })));
+      },
+      cancel() {
+        cancelCalls++;
+        cancelledResolve();
+      },
+    });
+    const response = new Response(body, { status: scenario.status, headers: scenario.headers });
+    const result = await createAdminUserEditMutations(async () => response)
+      .setRole("u1", "moderator");
+    assert.deepEqual(result, { status: scenario.expected }, "status=" + scenario.status);
+    await Promise.race([cancelled, new Promise(resolve => setTimeout(resolve, 25))]);
+    assert.equal(cancelCalls, 1, "unread body must be cancelled exactly once; status=" + scenario.status);
+  }
+});

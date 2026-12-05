@@ -20,6 +20,18 @@ export type UserEditResult = AdminGuardedWriteResult<AdminOpsResult> |
 // Bound receipt decoding, not the server mutation or time to final headers.
 // Expiry is unverified: preserve the existing reload/readback fence, never replay.
 const ADMIN_WRITE_RECEIPT_DEADLINE_MS = 5_000;
+/** Best-effort cancellation for responses whose body is intentionally not read.
+ * A denied/partial receipt must not leave an unread stream holding a connection.
+ */
+function cancelUnreadAdminResponseBody(response: Response): void {
+  try {
+    const cancellation = response.body?.cancel();
+    if (cancellation) void cancellation.catch(() => undefined);
+  } catch {
+    // A locked or already-retired body is still not an authorization receipt.
+  }
+}
+
 export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   fetchFn: OpsFetch,
   method: "POST" | "PUT",
@@ -48,17 +60,26 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     observeStatus?.(status);
     if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
         response.type === "error" || status === 0 || (status >= 300 && status < 400)) {
+      cancelUnreadAdminResponseBody(response);
       unverified = true;
       throw new Error("unexpected_admin_write_receipt");
     }
     if (status === 403) {
+      cancelUnreadAdminResponseBody(response);
       forbidden = true;
       // The status alone revokes access; do not await or interpret the denied body.
       return new Response(null, { status: 403 });
     }
+    if (status === 401) {
+      cancelUnreadAdminResponseBody(response);
+      // Preserve send()'s canonical anonymous mapping without leaving the
+      // original, unread denial stream attached to the request.
+      return new Response(null, { status: 401 });
+    }
     // Hono returns 200 on success and 400/404/409/413 for known application
     // rejections. Any other status (including 202 and 5xx) is not a commit receipt.
     if (status !== 401 && status !== 200 && ![400, 404, 409, 413].includes(status)) {
+      cancelUnreadAdminResponseBody(response);
       unverified = true;
       return new Response(null, { status: 503 });
     }
