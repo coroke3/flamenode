@@ -698,13 +698,11 @@ export function planManageVideoStatusCommitAssertion(
       AND ${sessions.userId} = ${user.id}
       AND ${sessions.expires} > unixepoch('now') * 1000
   )`;
-  // Mirrors the active Hono loadTosState guard: every once-published major
-  // with a non-NULL published_at (including 0) requires consent. CURRENT's
-  // termsReacceptRequiredCondition uses a falsy check and differs at epoch 0;
-  // keep the commit guard fail-closed and record this parity discrepancy for
-  // the cross-owner #692 decision. A mirror or historical consent, or a later
-  // published version,
-  // satisfies the requirement. No major publication means no reaccept gate.
+  // Mirrors CURRENT termsReacceptRequiredCondition and Hono loadTosState
+  // (aligned in #901): the latest published major requires consent when
+  // published_at <> 0 (epoch 0 is treated as falsy/not requiring reacceptance).
+  // A mirror or historical consent, or a later published version, satisfies
+  // the requirement. No major publication means no reaccept gate.
   // This is part of the SAME commit-time assertion, not a fourth pre-read.
   const majorTermsStillAccepted = sql`NOT EXISTS (
     SELECT 1 FROM "terms_versions" required
@@ -713,6 +711,7 @@ export function planManageVideoStatusCommitAssertion(
       WHERE "severity" = 'major' AND "published_at" IS NOT NULL
       ORDER BY "published_at" DESC, "updated_at" DESC LIMIT 1
     )
+    AND required."published_at" <> 0
     AND NOT EXISTS (
       SELECT 1 FROM "terms_versions" accepted_terms
       WHERE accepted_terms."id" = ${users.accepted_terms_version_id}

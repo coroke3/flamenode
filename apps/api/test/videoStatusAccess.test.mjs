@@ -1291,11 +1291,10 @@ test("MIG-0603: atomic status grant matches Hono latest-major reacceptance fail-
     }
 
     await check(true, "no published major requires no reacceptance");
-    // GitHub Actions #44648501552 proved Hono loadTosState REQUIRES consent
-    // when published_at=0. CURRENT's termsReacceptRequiredCondition uses a
-    // falsy check and differs; reject at commit to avoid bypassing Hono auth.
+    // #901 aligned Hono loadTosState with CURRENT termsReacceptRequiredCondition:
+    // published_at = 0 is treated as falsy and does not require reacceptance.
     published("major-epoch-zero", "major", 0);
-    await check(false, "Hono requires reacceptance for non-NULL epoch-zero major publication");
+    await check(true, "Hono and CURRENT do not require reacceptance for epoch-zero major publication");
     published("major-1", "major", 100);
     await check(false, "new major publication after previously granted preflight");
     sqlite.prepare("UPDATE user SET accepted_terms_version_id='major-1' WHERE id='u_mgr'").run();

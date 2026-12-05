@@ -198,9 +198,9 @@ test("MIG-0603 S3 D1 pre-read budget characterization: unmounted status candidat
     const cases = [
       ["site-admin", createUnboundAdminVideoStatusCandidate(), JSON.stringify({
         video_id: "v1", status: "private",
-      }), 3, "admin"],
-      ["manage-site-admin", createUnboundManageVideoStatusCandidate(), BODY, 4, "admin"],
-      ["manage-event-staff", createUnboundManageVideoStatusCandidate(), BODY, 5, "mgr"],
+      }), 2, "admin"],
+      ["manage-site-admin", createUnboundManageVideoStatusCandidate(), BODY, 3, "admin"],
+      ["manage-event-staff", createUnboundManageVideoStatusCandidate(), BODY, 4, "mgr"],
     ];
     for (const [name, candidate, body, expectedReads, user] of cases) {
       const start = d1.stats.statements;
@@ -217,12 +217,12 @@ test("MIG-0603 S3 D1 pre-read budget characterization: unmounted status candidat
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       assert.equal(reads, expectedReads,
         "this is a characterization of the CURRENT unmounted implementation, NOT S3 acceptance");
-      if (name === "site-admin") {
-        assert.equal(reads, S3_PRE_READ_LIMIT,
-          "admin-only preflight uses the full S3 read budget before any mutation");
-      } else {
+      if (name === "manage-event-staff") {
         assert.ok(reads > S3_PRE_READ_LIMIT,
-          "the manage authorization preflight exceeds S3 and MUST NOT be mounted");
+          "the manage-event-staff authorization preflight still exceeds S3 and MUST NOT be mounted");
+      } else {
+        assert.ok(reads <= S3_PRE_READ_LIMIT,
+          "after #901 shared write admission, admin preflight stays within the S3 pre-read budget (still unmounted)");
       }
       assert.equal(d1.stats.batches, 0);
       assert.equal(d1.stats.writes, 0);
@@ -366,14 +366,14 @@ test("MIG-0603 unmounted manage candidate rejects approved-staff overflow at the
     assert.deepEqual(await request(), {
       status: 503,
       body: { ok: false, reason: "status_candidate_unmounted" },
-      reads: 5,
+      reads: 4,
     }, "256 rows may authorize preflight, but never activate the candidate write");
 
     addStaff(255);
     assert.deepEqual(await request(), {
       status: 503,
       body: { ok: false, reason: "database_unavailable" },
-      reads: 4,
+      reads: 3,
     }, "257 rows fail closed after the bounded staff read, before video association lookup");
     assert.equal(sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
       "pending", "the target video remains unchanged");
@@ -401,7 +401,7 @@ test("MIG-0603 unmounted manage candidate denies dangling event references over 
     const body = JSON.stringify({
       event_id: "ev-deleted", video_id: "v1", status: "private",
     });
-    for (const [name, expectedReads] of [["admin", 4], ["mgr", 5]]) {
+    for (const [name, expectedReads] of [["admin", 3], ["mgr", 4]]) {
       const before = d1.stats.statements;
       const response = await candidate.request(ORIGIN + "/", {
         method: "POST",
