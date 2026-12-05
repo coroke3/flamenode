@@ -114,7 +114,12 @@ test("MIG-0603 notification host preserves CURRENT production loopback rejection
             }) }) };
           },
           insert() {
-            return { values(row) { inserted.push(row); return statement; } };
+            return {
+              values(row) {
+                inserted.push(row);
+                return { onConflictDoNothing() { return statement; } };
+              },
+            };
           },
         };
         const host = createVideoVisibilityTransitionHost({
@@ -137,7 +142,7 @@ test("MIG-0603 notification host preserves CURRENT production loopback rejection
         assert.deepEqual(reads, [0, 1], label);
         assert.equal(inserted.length, 1, label);
         assert.deepEqual(plan.statements, [statement], label);
-        assert.deepEqual(plan.expectedChanges, [1], label);
+        assert.deepEqual(plan.expectedChanges, [null], label);
         const row = inserted[0];
         const payload = JSON.parse(row.payload_json);
         assert.equal(row.type, nextStatus === "public" ? "video_approved" : "video_voided", label);
