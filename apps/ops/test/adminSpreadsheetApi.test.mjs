@@ -365,3 +365,59 @@ test("MIG-0737 RH-003: page windows match the staged limit+1 probe and byte trun
     assert.equal(calls,1);
   }
 });
+
+
+test("MIG-0737 RH-007: complete CSV/TSV receipts require exact truncation metadata before decoding", async () => {
+  for (const format of ["csv", "tsv"]) {
+    const mime = format === "csv" ? "text/csv" : "text/tab-separated-values";
+    for (const media of [mime, mime.toUpperCase()+"; Charset=UTF-8", mime+'; charset="utf-8"',
+      null, "application/json", mime+"; charset=iso-8859-1", mime+"; charset=utf-8; charset=utf-8",
+      mime+"; charset=utf-8, text/html", mime+"; other=value"])
+      for (const range of [null, "", "bytes 0-9/100"])
+        for (const marker of [null, "", "0", "1", "2", "false", "0, 1"]) {
+          const valid = [mime,mime.toUpperCase()+"; Charset=UTF-8",mime+'; charset="utf-8"'].includes(media) &&
+            range===null && (marker==="0"||marker==="1");
+          const headers=new Headers();
+          if(media!==null)headers.set("content-type",media);
+          if(range!==null)headers.set("content-range",range);
+          if(marker!==null)headers.set("x-spreadsheet-truncated",marker);
+          const blob=new Blob(["id\nv-1"],{type:mime});
+          let calls=0,reads=0,cancels=0;
+          const result=await loadSpreadsheetExport(async(path,init)=>{
+            calls++;assert.equal(path,"/api/admin/spreadsheet/export?table=videos&format="+format+"&header=1");
+            assert.equal(init.method,"GET");assert.equal(init.redirect,"error");
+            assert.equal(init.credentials,"same-origin");assert.equal(init.cache,"no-store");
+            return {status:200,ok:true,type:"basic",headers,
+              blob:async()=>{reads++;return blob;},
+              body:{cancel(){cancels++;return Promise.resolve();}}};
+          },"videos",format);
+          assert.deepEqual(result,valid?{status:"ok",data:{blob,truncated:marker==="1"}}:{status:"unavailable"});
+          assert.equal(calls,1);assert.equal(reads,valid?1:0);assert.equal(cancels,valid?0:1);
+        }
+    // Contradictory success or a retired response cannot grant export.
+    for(const kind of ["ok-false","ok-absent","retired","status-206","status-403","status-503"])
+      for(const cleanup of ["resolve","reject","throw","pending"]){
+        const controller=new AbortController();
+        let reads=0,cancels=0;
+        const result=await loadSpreadsheetExport(async()=>{
+          if(kind==="retired")controller.abort();
+          const status=kind==="status-206"?206:kind==="status-403"?403:kind==="status-503"?503:200;
+          return {status,ok:kind==="ok-absent"?undefined:kind==="ok-false"?false:status<300,
+            headers:new Headers({"content-type":mime,"x-spreadsheet-truncated":"0"}),
+            blob:async()=>{reads++;return new Blob(["private"]);},
+            body:{cancel(){cancels++;if(cleanup==="reject")return Promise.reject(Error("cleanup"));
+              if(cleanup==="throw")throw Error("cleanup");if(cleanup==="pending")return new Promise(()=>{});
+              return Promise.resolve();}}};
+        },"videos",format,controller.signal);
+        assert.deepEqual(result,{status:kind==="status-403"?"forbidden":"unavailable"});
+        assert.equal(reads,0);assert.equal(cancels,1);
+      }
+    // Metadata belongs to the admitted response, not a mutable injected
+    // adapter's post-body header value.
+    const headers=new Headers({"content-type":mime,"x-spreadsheet-truncated":"1"});
+    const blob=new Blob(["id\nv-1"]);
+    assert.deepEqual(await loadSpreadsheetExport(async()=>({status:200,ok:true,headers,
+      blob:async()=>{headers.set("x-spreadsheet-truncated","0");return blob;}}),"videos",format),
+      {status:"ok",data:{blob,truncated:true}});
+  }
+});

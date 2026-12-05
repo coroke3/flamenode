@@ -41,6 +41,7 @@ function deferred() {
 function exportResponse(format = "csv", body = "id,name\n1,private export") {
   return new Response(body, { headers: {
     "content-type": format === "tsv" ? "text/tab-separated-values" : "text/csv",
+    "X-Spreadsheet-Truncated": "0",
   } });
 }
 function fetchWithExport(exportFn) {
@@ -1603,4 +1604,44 @@ test("MIG-0737 RH-003: contradictory byte window cannot show grid until explicit
     assert.equal(reads,2);
     assert.ok(calls.every(call=>call.method==="GET"));
   }finally{await ui.cleanup()}
+});
+
+
+test("MIG-0737 U01 RH-007: incomplete export receipts cannot download or copy and explicit retry recovers", async () => {
+  for (const [label,format] of [["CSV ダウンロード","csv"],["TSV ダウンロード","tsv"],["コピー (CSV)","csv"]]) {
+    const observed=observeExports();
+    let exports=0,reads=0;
+    const mime=format==="tsv"?"text/tab-separated-values":"text/csv";
+    const ui=await mount(fetchWithExport(()=>{
+      exports++;
+      const headers=new Headers({"content-type":mime});
+      if(exports===2)headers.set("x-spreadsheet-truncated","0, 1");
+      if(exports===3){headers.set("x-spreadsheet-truncated","0");headers.set("content-range","bytes 0-9/100");}
+      if(exports===4){headers.set("x-spreadsheet-truncated","0");headers.set("content-type",mime+"; charset=iso-8859-1");}
+      if(exports===5)headers.set("x-spreadsheet-truncated","1");
+      const response=new Response("id\nPRIVATE_EXPORT",{status:200,headers});
+      const read=response.blob.bind(response);
+      response.blob=()=>{reads++;return read();};
+      return response;
+    }),"videos");
+    try {
+      for(let i=0;i<4;i++){
+        await React.act(async()=>exportButton(ui.host,label).click());await flush();
+        assert.deepEqual(observed.effects,{created:[],downloaded:[],revoked:[],copied:[],fallback:[]});
+        assert.equal(reads,0);
+        assert.match(ui.host.textContent,/データを取得できませんでした/);
+        assert.equal(exportButton(ui.host,label).disabled,false);
+      }
+      await React.act(async()=>exportButton(ui.host,label).click());await flush();
+      assert.equal(exports,5);assert.equal(reads,1);
+      if(label==="コピー (CSV)"){
+        assert.deepEqual(observed.effects.copied,["id\nPRIVATE_EXPORT"]);
+        assert.match(ui.host.textContent,/一部のみ/);
+      } else {
+        assert.deepEqual(observed.effects.downloaded,["videos-partial."+format]);
+        assert.equal(observed.effects.revoked.length,1);
+        assert.match(ui.host.textContent,/一部のデータのみ保存しました/);
+      }
+    } finally { await ui.cleanup(); observed.restore(); }
+  }
 });

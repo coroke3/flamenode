@@ -183,6 +183,7 @@ export async function loadSpreadsheetExport(
 ): Promise<SpreadsheetExportResult> {
   const encoded = encodeSpreadsheetTable(table);
   if (encoded === null || signal?.aborted || (format !== "csv" && format !== "tsv")) return { status: "unavailable" };
+  let unread: Response | null = null;
   try {
     const response = await fetchFn(
       `/api/admin/spreadsheet/export?table=${encoded}&format=${format}&header=1`,
@@ -195,25 +196,44 @@ export async function loadSpreadsheetExport(
         signal,
       },
     );
-    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) return { status: "unavailable" };
+    unread = response;
+    if (signal?.aborted || !isDirectSpreadsheetResponse(response) ||
+        response.ok !== (response.status >= 200 && response.status < 300)) return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
-    if (response.status === 404) return await classifySpreadsheet404(response, signal);
+    if (response.status === 404) {
+      // Keep the existing shared optional-404 classification contract.
+      unread = null;
+      return await classifySpreadsheet404(response, signal);
+    }
     if (response.status === 501) return { status: "unsupported" };
     if (response.status !== 200) return { status: "unavailable" };
-    const mime = response.headers.get("content-type")?.toLowerCase() ?? "";
-    const expected = format === "csv" ? "text/csv" : "text/tab-separated-values";
-    if (mime.split(";")[0]?.trim() !== expected) {
+    // Both producers always send a complete delimited response, even when
+    // the server intentionally limits its rows/bytes. A range-marked HTTP
+    // response or absent/ambiguous truncation marker is not that contract.
+    const mime = response.headers.get("content-type") ?? "";
+    const validMime = format === "csv"
+      ? /^[ \t]*text\/csv(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*(?![\s\S])/i.test(mime)
+      : /^[ \t]*text\/tab-separated-values(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*(?![\s\S])/i.test(mime);
+    const truncated = response.headers.get("x-spreadsheet-truncated");
+    if (!validMime || response.headers.get("content-range") !== null ||
+        (truncated !== "0" && truncated !== "1")) {
       return { status: "unavailable" };
     }
-    const blob = await response.blob();
+    const pendingBlob = response.blob();
+    // Once decoding starts, the body reader/native signal owns the stream.
+    unread = null;
+    const blob = await pendingBlob;
     if (signal?.aborted) return { status: "unavailable" };
-    // Hono's RH-007 caps the bytes/rows and reports partial files via this header.
-    return {
-      status: "ok",
-      data: { blob, truncated: response.headers.get("x-spreadsheet-truncated") === "1" },
-    };
+    // Snapshot the admitted marker before async body reading. Never infer
+    // complete export from a missing header or trust a remote filename.
+    return { status: "ok", data: { blob, truncated: truncated === "1" } };
   } catch {
     return { status: "unavailable" };
+  } finally {
+    if (unread !== null) {
+      try { void Promise.resolve(unread.body?.cancel()).catch(() => {}); }
+      catch { /* Unread cleanup must not delay or change the result. */ }
+    }
   }
 }
