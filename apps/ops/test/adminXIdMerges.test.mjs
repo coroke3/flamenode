@@ -552,6 +552,34 @@ test("MIG-0732 U02a: explicit authorization loss clears mounted X merge data on 
     assert.ok(refreshCalls.every(call => call.path === "/api/admin-read/x-id-merges?impact=mg1"
       && call.method === "GET" && call.cache === "no-store"));
 
+    // Mutation readback uses a new receipt generation. A failed GET must
+    // not restore a previous receipt after a mutation's uncertain outcome.
+    function MutationReadbackHarness({ generation }) {
+      const result = useApiResult(read, JSON.stringify([xMergeReadPath("requests", "mg1"), generation]));
+      return result.status === "ok"
+        ? React.createElement(AdminXIdMergesContent, { data: result.data })
+        : React.createElement("p", { role: "status" }, result.status);
+    }
+    const renderGeneration = generation => actWithDiagnostics(async () => {
+      root.render(React.createElement(MemoryRouter, { key: "mutation-readback" },
+        React.createElement(MutationReadbackHarness, { generation })));
+    });
+    response = () => json(200, privateSnapshot);
+    await renderGeneration(0);
+    assert.match(target.textContent, /PRIVATE_MERGE_PREVIEW_VIDEO/);
+    let settleReadback;
+    response = () => new Promise(resolve => { settleReadback = resolve; });
+    await renderGeneration(1);
+    assert.equal(target.textContent, "loading");
+    assert.doesNotMatch(target.textContent, /PRIVATE_MERGE_PREVIEW|@alice/);
+    await actWithDiagnostics(async () => { settleReadback(json(503, {})); });
+    assert.equal(target.textContent, "unavailable");
+    assert.doesNotMatch(target.textContent, /PRIVATE_MERGE_PREVIEW|@alice/);
+    response = () => json(200, { ...requests, requests: [] });
+    await renderGeneration(2);
+    assert.match(target.textContent, /統合申請/);
+    assert.doesNotMatch(target.textContent, /PRIVATE_MERGE_PREVIEW|@alice/);
+
     // Mount the actual route and follow its actual view link. A new query
     // key must hide the old authorized snapshot before the new GET settles.
     const routeCalls = [];

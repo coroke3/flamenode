@@ -90,7 +90,10 @@ export function AdminXIdMerges(): React.ReactElement {
     : api.get(view, impact, signal), [api, view, impact, ambiguousImpact]);
   const readKey = ambiguousImpact ? "ambiguous-x-merge-impact" :
     xMergeReadPath(view, impact) ?? "invalid-x-merge-impact";
-  const result = useApiResult(read, readKey, refreshKey);
+  // Mutation readback must retire the previous receipt, even if the new GET fails.
+  // This page's explicit retry also starts a new receipt; other Ops readers keep
+  // their existing same-key refresh policy.
+  const result = useApiResult(read, JSON.stringify([readKey, refreshKey]));
   const runMutation = React.useCallback(async (
     operation: () => Promise<XIdMergeMutationOutcome>,
   ): Promise<void> => {
