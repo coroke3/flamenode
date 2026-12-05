@@ -3713,3 +3713,109 @@ test("MIG-0736 U02b: Cron receipt verdict, interval and next estimate agree with
     }
   }
 });
+
+test("MIG-0736 U01/U02: retired diagnostic reads release unread receipts without changing denial or failure semantics",async()=>{
+  const {getEventListeners}=await import("node:events");
+  const cases=[
+    [(fn,s)=>getAdminHealth(fn,false,s),{status:"all",results:operationalResults,error:null}],
+    [(fn,s)=>getAdminHealth(fn,true,s),{status:"all",results:deepResults,error:null}],
+    [(fn,s)=>getAdminSecurity(fn,true,s),{status:"all",ran:true,results:securityResults,error:null}],
+    [(fn,s)=>getAdminWorkers(fn,s),{snapshot:workerMonitoringFixture(),error:null}],
+    [(fn,s)=>getAdminIntegrity(fn,true,s),{ran:false,results:[]}],
+  ];
+  const within=async task=>{
+    let timer;
+    try{return await Promise.race([task,new Promise((_,fail)=>{
+      timer=setTimeout(()=>fail(Error("retired diagnostic still pending")),1000);
+    })]);}finally{clearTimeout(timer);}
+  };
+  for(const [read,dto] of cases)for(const mode of ["resolve","reject","throw","pending"]){
+    const body=inc=>({cancel(){inc();if(mode==="reject")return Promise.reject(Error("cancel"));
+      if(mode==="throw")throw Error("cancel");if(mode==="pending")return new Promise(()=>{});
+      return Promise.resolve();}});
+    for(const [status,mime,range,expected] of [[200,"application/json",null,"ok"],
+      [200,"text/html",null,"invalid"],[200,"application/json","","invalid"],[206,"application/json",null,"invalid"],
+      [401,null,null,"anonymous"],[403,null,null,"forbidden"],[404,null,null,"notFound"],
+      [501,null,null,"unsupported"],[503,null,null,"unavailable"]]){
+      let reads=0,cancels=0,calls=0;
+      const controller=new AbortController();
+      const result=await within(read(async(_url,init)=>{
+        calls++;assert.equal(init.signal,controller.signal);assert.equal(init.redirect,"manual");
+        return {status,ok:status>=200&&status<300,type:"basic",
+          headers:{get:n=>n==="content-type"?mime:n==="content-range"?range:null},
+          json:async()=>{reads++;return status===403?{redirect:"/dashboard"}:dto;},body:body(()=>cancels++)};
+      },controller.signal));
+      if(expected==="invalid")assert.deepEqual(result,{status:"ok",data:{diagnosticError:"invalid_receipt"}});
+      else {assert.equal(result.status,expected);if(expected==="ok")assert.equal(result.data.diagnosticError,undefined);
+        if(expected==="forbidden")assert.equal(result.redirect,"/dashboard");}
+      const decoded=expected==="ok"||expected==="forbidden";
+      assert.equal(reads,decoded?1:0);assert.equal(cancels,decoded?0:1);assert.equal(calls,1);
+      assert.equal(getEventListeners(controller.signal,"abort").length,0);
+    }
+    for(const phase of ["headers","body200","body403"])for(const timing of ["late","resolved-before-abort"]){
+      const controller=new AbortController();let calls=0,reads=0,cancels=0,release,enter;
+      const blocked=new Promise(ok=>release=ok),started=new Promise(ok=>enter=ok);
+      const status=phase==="body403"?403:200;
+      const receipt={status,ok:status===200,type:"basic",headers:new Headers({"content-type":"application/json"}),
+        json(){reads++;enter();return phase==="headers"?Promise.resolve(dto):blocked;},body:body(()=>cancels++)};
+      const task=read((_url,init)=>{
+        calls++;assert.equal(init.signal,controller.signal);
+        if(phase==="headers"){enter();return blocked;}return Promise.resolve(receipt);
+      },controller.signal);
+      try{
+        await within(started);
+        if(timing==="resolved-before-abort")release(phase==="headers"?receipt:dto);
+        controller.abort();
+        assert.deepEqual(await within(task),{status:"unavailable"});
+        if(timing==="late")release(phase==="headers"?receipt:dto);
+        await new Promise(ok=>setImmediate(ok));
+        assert.equal(calls,1);assert.equal(reads,phase==="headers"?0:1);
+        assert.equal(cancels,phase==="headers"?1:0);
+        assert.equal(getEventListeners(controller.signal,"abort").length,0);
+      }finally{controller.abort();release(phase==="headers"?receipt:dto);}
+    }
+  }
+});
+test("MIG-0736 U03: aborted serial diagnostics discard partial results and never start another selected check",async()=>{
+  const {getEventListeners}=await import("node:events");
+  const ids=Object.values(integrityFixtureAreas).flat();
+  const schema={safeParse:data=>({success:true,data})};
+  const cases=[
+    {read:(fn,s)=>getAdminDeepHealthCandidate(fn,s),count:deepIds.length,
+      payload:(path,i)=>i===0?{status:"all",error:null,results:[],checkIds:deepIds}:
+        {status:"all",error:null,results:[deepResults.find(row=>row.id===path.split("/").at(-1))]}},
+    {read:(fn,s)=>getAdminIntegrityCandidate(fn,schema,s),count:ids.length,
+      payload:(path,i)=>{const id=path.split("/").at(-1);return i===0?{ran:false,results:[],checkIds:ids}:
+        {ran:true,results:id.startsWith("staff_")?[]:[{id,...expectedIntegrityMetadata(id),count:0,issues:[],moreCount:0}]};}},
+  ];
+  const within=async task=>{let timer;try{return await Promise.race([task,new Promise((_,fail)=>{
+    timer=setTimeout(()=>fail(Error("serial retirement pending")),1000);
+  })]);}finally{clearTimeout(timer);}};
+  for(const {read,count,payload} of cases)for(const stall of [0,1,Math.floor(count/2),count])
+    for(const phase of ["headers","body"])for(const late of ["success","reject","never"]){
+      const controller=new AbortController();const called=[];
+      let release,fail,enter,reads=0,cancels=0;
+      const blocked=new Promise((ok,reject)=>{release=ok;fail=reject;});
+      const started=new Promise(ok=>enter=ok);let receipt,dto;
+      const pending=read(async(path,init)=>{
+        const index=called.length;called.push(path);assert.equal(init.signal,controller.signal);
+        const data=payload(path,index);
+        if(index!==stall)return response(200,data);
+        dto=data;
+        receipt={status:200,ok:true,type:"basic",headers:new Headers({"content-type":"application/json"}),
+          json(){reads++;if(phase==="body"){enter();return blocked;}return Promise.resolve(data);},
+          body:{cancel(){cancels++;return new Promise(()=>{});}}};
+        if(phase==="headers"){enter();return blocked;}return receipt;
+      },controller.signal);
+      try{
+        await within(started);controller.abort();
+        assert.deepEqual(await within(pending),{status:"unavailable"});
+        if(late==="success")release(phase==="headers"?receipt:dto);
+        if(late==="reject")fail(Error("late transport"));
+        await new Promise(ok=>setImmediate(ok));
+        assert.equal(called.length,stall+1);assert.equal(reads,phase==="body"?1:0);
+        assert.equal(cancels,phase==="headers"&&late==="success"?1:0);
+        assert.equal(getEventListeners(controller.signal,"abort").length,0);
+      }finally{controller.abort();}
+    }
+});

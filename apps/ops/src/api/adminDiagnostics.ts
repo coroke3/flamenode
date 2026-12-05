@@ -26,6 +26,14 @@ export function isInvalidDiagnosticReceipt(data: object): data is InvalidDiagnos
 // Keep the strict receipt grammar aligned with the existing MIG-0804 benchmark.
 const DIAGNOSTIC_JSON_MEDIA_TYPE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*[!#$%&'*+.^_`|~0-9a-z-]+[ \t]*=[ \t]*(?:[!#$%&'*+.^_`|~0-9a-z-]+|"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"))*[ \t]*$/i;
 
+// A retired or rejected receipt has no consumer. Cancellation is best
+// effort and must not change the invalid-vs-transient result distinction.
+function discardUnreadDiagnosticReceipt(response: Response): void {
+  try {
+    void Promise.resolve(response.body?.cancel()).catch(() => {});
+  } catch { /* A locked or noncooperative stream must not delay retirement. */ }
+}
+
 async function validatedDiagnosticRead<T>(
   fetchFn: OpsFetch,
   path: string,
@@ -35,12 +43,25 @@ async function validatedDiagnosticRead<T>(
   if (signal?.aborted) return { status: "unavailable" };
   let received200 = false;
   let untrustedReceipt = false;
-  const result = await getJson<unknown>(async (input, init) => {
+  let unread: Response | null = null;
+  let retire: (() => void) | undefined;
+  const unavailable = { status: "unavailable" } as const;
+  const cancelled = signal ? new Promise<OpsResult<unknown>>(resolve => {
+    retire = () => resolve(unavailable);
+    signal.addEventListener("abort", retire, { once: true });
+    if (signal.aborted) retire();
+  }) : null;
+  const readFetch: OpsFetch = async (input, init) => {
     // Do not follow a redirected diagnosis (including browser opaque manual
     // redirects). No result or authorization hint from that target is trusted.
     // Only 200 is a complete diagnostic receipt: other 2xx responses must
     // invalidate the previous receipt, not be retained as transport failures.
     const response = await fetchFn(input, { ...init, redirect: "manual" });
+    if (signal?.aborted) {
+      discardUnreadDiagnosticReceipt(response);
+      throw new Error("retired diagnostic receipt");
+    }
+    unread = response;
     const status = response.status;
     received200 = status === 200;
     // Only direct final HTTP responses can establish a verdict or denial.
@@ -59,22 +80,43 @@ async function validatedDiagnosticRead<T>(
       untrustedReceipt = true;
       throw new Error("untrusted diagnostic receipt");
     }
-    return response;
-  }, path, signal);
-  const invalidReceipt = (): OpsResult<DiagnosticReceipt<T>> =>
-    ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
+    // Preserve native method binding and optional bounded 403 hints.
+    // Once decoding begins the reader owns the stream, not this scope.
+    return new Proxy(response, {
+      get(target, property) {
+        if (property === "json") return () => {
+          if (signal?.aborted) throw new Error("retired diagnostic body");
+          const pendingBody = target.json();
+          unread = null;
+          return pendingBody;
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  try {
+    if (signal?.aborted) return unavailable;
+    const pending = getJson<unknown>(readFetch, path, signal);
+    const result = cancelled ? await Promise.race([pending, cancelled]) : await pending;
+    const invalidReceipt = (): OpsResult<DiagnosticReceipt<T>> =>
+      ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
 
-  // A 200 with an unreadable/incomplete body is not a fresh diagnosis.
-  // A real pre-header network error or non-200 transient failure remains
-  // unavailable. Do not turn cancellation into a diagnostic error.
-  if (signal?.aborted) return { status: "unavailable" };
-  if (untrustedReceipt || (result.status === "unavailable" && received200)) {
-    return invalidReceipt();
+    // A 200 with an unreadable/incomplete body is not a fresh diagnosis.
+    // A real pre-header network error or non-200 transient failure remains
+    // unavailable. Do not turn cancellation into a diagnostic error.
+    if (signal?.aborted) return { status: "unavailable" };
+    if (untrustedReceipt || (result.status === "unavailable" && received200)) {
+      return invalidReceipt();
+    }
+    if (result.status !== "ok") return result;
+    const parsed = schema.safeParse(result.data);
+    if (signal?.aborted) return { status: "unavailable" };
+    return parsed.success ? { status: "ok", data: parsed.data } : invalidReceipt();
+  } finally {
+    if (retire) signal?.removeEventListener("abort", retire);
+    if (unread !== null) discardUnreadDiagnosticReceipt(unread);
   }
-  if (result.status !== "ok") return result;
-  const parsed = schema.safeParse(result.data);
-  if (signal?.aborted) return { status: "unavailable" };
-  return parsed.success ? { status: "ok", data: parsed.data } : invalidReceipt();
 }
 
 // Both public diagnostic adapters request the unfiltered representation.
