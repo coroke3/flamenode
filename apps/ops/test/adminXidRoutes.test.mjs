@@ -105,7 +105,24 @@ test("MIG-0732 U02a: read-only X ID screens are mounted under the admin gate", a
         assert.ok(calls.some(call => call.url.startsWith(endpoint)), route + " must fetch its real admin-read contract");
         assert.ok(calls.every(call => call.method === "GET"), "read-only screens must never issue writes");
         assert.equal(calls.some(call => call.method === "POST"), false);
-        assert.equal(container.querySelectorAll("form").length, 0);
+        const forms = [...container.querySelectorAll("form")];
+        if (route === "/admin/x-id-merges") {
+          assert.equal(forms.length, 1, "CURRENT create affordance is visible but inactive");
+          const [form] = forms;
+          assert.deepEqual([...form.querySelectorAll("input")].map(input => input.name),
+            ["from_x_user_id", "to_x_user_id"]);
+          const buttons = [...form.querySelectorAll("button")];
+          assert.equal(buttons.length, 1);
+          assert.equal(buttons[0].textContent.trim(), "申請作成");
+          assert.ok([...form.elements].every(control => control.disabled));
+          await React.act(async () => {
+            buttons[0].click();
+            form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+          });
+          assert.ok(calls.every(call => call.method === "GET"), "disabled controls and submit handler must not issue writes");
+        } else {
+          assert.equal(forms.length, 0, "link-review forms remain unavailable");
+        }
       });
     }
   } finally {

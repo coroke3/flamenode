@@ -289,7 +289,7 @@ test("U02a: SSR tables show bounded impact preview but never expose restore JSON
   assert.match(html, />vid\/1<\/div>/);
   assert.match(html, /統合元: 無効化/);
   assert.match(html, /統合先: 継続利用/);
-  assert.match(html, /管理API移行完了後に有効化/);
+  assert.match(html, /管理API移行と安全性確認の完了後に有効化/);
   assert.doesNotMatch(html, /name="confirm"/);
   assert.doesNotMatch(html, /restore_snapshot_json/);
 
@@ -1000,36 +1000,41 @@ test("MIG-0732 U02b: CURRENT merge/revert actions are present but disabled until
     create() {}, approve() {}, reject() {}, execute() {},
     approveRevert() {}, rejectRevert() {},
   };
-  const pendingHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
-    data: requests, mutations, mutationsEnabled: false,
-  }));
+  const renderDisabled = data => renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(AdminXIdMergesContent, { data, mutations, mutationsEnabled: false })));
+  function assertDisabledControls(html, inputs, buttons) {
+    const dom = new JSDOM(html);
+    try {
+      const doc = dom.window.document;
+      assert.deepEqual([...doc.querySelectorAll("input")].map(input => input.name), inputs);
+      const actionButtons = [...doc.querySelectorAll("button")];
+      assert.deepEqual(actionButtons.map(button => button.textContent.trim()), buttons);
+      assert.ok([...doc.querySelectorAll("input, button")].every(control => control.disabled));
+    } finally { dom.window.close(); }
+  }
+  const pendingHtml = renderDisabled(requests);
   assert.match(pendingHtml, /name="from_x_user_id"/);
   assert.match(pendingHtml, /name="to_x_user_id"/);
   assert.match(pendingHtml, /管理者が統合申請を作成/);
   assert.match(pendingHtml, /承認/);
   assert.match(pendingHtml, /却下/);
   assert.match(pendingHtml, /MIG-0644/);
-  assert.match(pendingHtml, /disabled/);
+  assertDisabledControls(pendingHtml, ["from_x_user_id", "to_x_user_id"], ["申請作成", "承認", "却下"]);
   assert.doesNotMatch(pendingHtml, /placeholder="MERGE"/);
 
   const approved = { ...requests, requests: [{ ...merge, status: "approved" }] };
-  const approvedHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
-    data: approved, mutations, mutationsEnabled: false,
-  }));
+  const approvedHtml = renderDisabled(approved);
   assert.match(approvedHtml, /placeholder="MERGE"/);
-  assert.match(approvedHtml, /disabled/);
+  assertDisabledControls(approvedHtml, ["from_x_user_id", "to_x_user_id", "confirm"], ["申請作成", "実行"]);
 
   const activeRevert = { ...reverts, now: 1500000000, reverts: [{ ...revert, revert_deadline_at: 1600000000 }] };
-  const revertHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
-    data: activeRevert, mutations, mutationsEnabled: false,
-  }));
+  const revertHtml = renderDisabled(activeRevert);
   assert.match(revertHtml, /placeholder="REVERT"/);
   assert.match(revertHtml, /差し戻す/);
-  assert.match(revertHtml, /disabled/);
+  assertDisabledControls(revertHtml, ["confirm"], ["差し戻す", "却下"]);
 
   const expiredRevert = { ...activeRevert, now: 1700000000 };
-  const expiredHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
-    data: expiredRevert, mutations, mutationsEnabled: false,
-  }));
+  const expiredHtml = renderDisabled(expiredRevert);
+  assertDisabledControls(expiredHtml, [], ["却下"]);
   assert.doesNotMatch(expiredHtml, /placeholder="REVERT"/);
 });
