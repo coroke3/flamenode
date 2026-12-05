@@ -1714,7 +1714,7 @@ test("MIG-0721 U02c: current grant requires fresh valid owner/resource/section r
 
 
 test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error and replace/refresh", async () => {
-  let nextResult = { ok: false, message: "rename rejected" };
+  let nextResult = { ok: false, message: "rename rejected", pendingPublicReflection: false };
   const submitted = [];
   const replacements = [];
   const refreshes = [];
@@ -1753,6 +1753,7 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
       ["old_event_id", "event-1"], ["new_event_id", "new-event"], ["confirm", "event-1"],
     ]);
     assert.match(container.querySelector('[role="alert"]').textContent, /rename rejected/);
+    assert.equal(button.disabled, false, "definite denial retains explicit retry");
     assert.deepEqual(replacements, []);
     // SA-021 returns the exact submitted new ID, not a different valid ID
     // or an arbitrary encoded path. Malformed success means unknown outcome.
@@ -1762,6 +1763,10 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
       { ok: true, eventId: "event-1" }, { ok: true, eventId: "other-event" },
       { ok: true, eventId: "new-event", pendingPublicReflection: "true" },
       { ok: false, message: {} },
+      { ok: false, eventId: "new-event" }, { ok: false, eventId: "event-1" },
+      { ok: false, eventId: "" }, { ok: false, eventId: null },
+      { ok: false, pendingPublicReflection: true },
+      { ok: false, eventId: "new-event", pendingPublicReflection: true },
     ]) {
       await mount();
       form = container.querySelector("form");
@@ -1810,7 +1815,7 @@ test("MIG-0721 U02d: rename form preserves CURRENT confirmation, FormData, error
 });
 
 test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigates only after success", async () => {
-  let nextResult = { ok: false, message: "delete rejected" };
+  let nextResult = { ok: false, message: "delete rejected", pendingPublicReflection: false };
   const submitted = [];
   const navigations = [];
   await withDom("https://flamenode.test/manage/events/event-1/edit", async ({ dom, container, root }) => {
@@ -1849,11 +1854,16 @@ test("MIG-0721 U02d: delete form rejects a nonmatching confirmation and navigate
       ["event_id", "event-1"], ["confirm", "event-1"],
     ]);
     assert.match(container.querySelector('[role="alert"]').textContent, /delete rejected/);
+    assert.equal(button.disabled, false, "definite denial retains explicit retry");
     assert.deepEqual(navigations, []);
     for (const receipt of [
       null, [], {}, { ok: 1 }, { ok: "false" },
       { ok: true, eventId: "another-event" }, { ok: true, eventId: null },
       { ok: true, pendingPublicReflection: 1 }, { ok: false, message: {} },
+      { ok: false, eventId: "event-1" }, { ok: false, eventId: "other-event" },
+      { ok: false, eventId: "" }, { ok: false, eventId: null },
+      { ok: false, pendingPublicReflection: true },
+      { ok: false, eventId: "event-1", pendingPublicReflection: true },
     ]) {
       await mount();
       form = container.querySelector("form");

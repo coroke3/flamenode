@@ -78,6 +78,12 @@ export function DeleteEventForm({
           throw new Error("invalid event mutation receipt");
         }
         if (!result.ok) {
+          // Like the save receipt and the parent mutation gate, a denial
+          // cannot carry committed identity or pending public reflection.
+          // Treat that contradiction as unknown, never as retryable failure.
+          if (result.eventId !== undefined || result.pendingPublicReflection === true) {
+            throw new Error("contradictory event mutation denial");
+          }
           setError(result.message ?? "非公開化に失敗しました。");
           return;
         }
