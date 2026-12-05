@@ -227,3 +227,86 @@ test("MIG-0737 RH-004/005/006 never normalize grid table or column identifiers i
   assert.deepEqual(bodies, controls.map(([, payload]) => payload));
   assert.equal(calls, 3);
 });
+
+test("MIG-0737 RH-004/005/006 require complete direct JSON mutation receipts and release unread bodies", async () => {
+  for (const [fn, payload] of [[patchSpreadsheetCell,patch],[insertSpreadsheetRow,insert],[deleteSpreadsheetRow,remove]]) {
+    for (const status of [200,401,403,404,409,501,503,206]) {
+      for (const [mime, valid] of [
+        ["application/json",true], ["Application/JSON; charset=UTF-8",true],
+        ['application/json ; charset = "utf-8"',true],
+        [null,false],["text/plain",false],["application/json, text/html",false],
+        ["application/json; charset=iso-8859-1",false],
+        ["application/json; charset=utf-8; charset=utf-8",false],
+        ["application/json; charset=utf-8, text/html",false],
+        ["application/json; profile=x",false],
+      ]) for (const range of [null,"","bytes 0-9/10"]) {
+        const complete=valid&&range===null;
+        const decode=complete&&(status===200||status===404);
+        const expected=status===200?(complete?"ok":"unavailable"):status===404?(complete?"disabled":"notFound"):
+          ({401:"anonymous",403:"forbidden",501:"unsupported"}[status]??"unavailable");
+        let calls=0,reads=0,cancels=0;
+        const headers=new Headers();
+        if(mime!==null)headers.set("content-type",mime);
+        if(range!==null)headers.set("content-range",range);
+        const receipt=new Response(new ReadableStream({cancel(){cancels++;}}),{status,headers});
+        receipt.json=async()=>{reads++;return status===404?{error:"spreadsheet_disabled"}:{ok:true};};
+        const result=await fn(async()=>{calls++;return receipt;},payload);
+        assert.equal(result.status,expected);
+        assert.equal(calls,1);
+        assert.equal(reads,decode?1:0);
+        assert.equal(cancels,decode?0:1);
+        if(decode)await receipt.body.cancel();
+      }
+      // Injected inconsistent native HTTP metadata cannot grant success or
+      // publish a denial. No decoding or waiting for cancellation.
+      for(const retirement of ["resolve","reject","throw","pending"]){
+        let calls=0,reads=0,cancels=0;
+        const receipt={status,ok:!(status>=200&&status<300),type:"basic",
+          headers:new Headers({"content-type":"application/json"}),
+          json:async()=>{reads++;return {ok:true,error:"spreadsheet_disabled"};},
+          body:{cancel(){cancels++;if(retirement==="throw")throw Error("cancel");
+            if(retirement==="reject")return Promise.reject(Error("cancel"));
+            if(retirement==="pending")return new Promise(()=>{});
+            return Promise.resolve();}}};
+        assert.deepEqual(await fn(async()=>{calls++;return receipt;},payload),{status:"unavailable"});
+        assert.equal(calls,1);assert.equal(reads,0);assert.equal(cancels,1);
+      }
+    }
+  }
+});
+test("MIG-0737 RH-004/005/006 retired mutation settles even with ignored abort at headers or JSON", async () => {
+  for(const [fn,payload] of [[patchSpreadsheetCell,patch],[insertSpreadsheetRow,insert],[deleteSpreadsheetRow,remove]]) {
+    for(const status of [200,401,403,404,501]){
+      const ac=new AbortController();
+      let release,calls=0,reads=0,cancels=0;
+      const pending=fn((_path,init)=>{
+        calls++;assert.equal(init.signal,ac.signal);return new Promise(r=>{release=r;});
+      },payload,ac.signal);
+      ac.abort();
+      assert.deepEqual(await pending,{status:"unavailable"});
+      const late=new Response(new ReadableStream({cancel(){cancels++;return new Promise(()=>{});}}),
+        {status,headers:{"content-type":"application/json"}});
+      late.json=async()=>{reads++;return {ok:true,error:"spreadsheet_disabled"};};
+      release(late);
+      for(let i=0;i<8;i++)await Promise.resolve();
+      assert.equal(calls,1);assert.equal(reads,0);assert.equal(cancels,1);
+    }
+    for(const status of [200,404])for(const late of ["resolve","reject"]){
+      const ac=new AbortController();
+      let release,fail,entered,calls=0,reads=0,cancels=0;
+      const reading=new Promise(r=>{entered=r;});
+      const receipt=new Response(new ReadableStream({cancel(){cancels++;}}),
+        {status,headers:{"content-type":"application/json"}});
+      receipt.json=()=>{reads++;entered();return new Promise((r,j)=>{release=r;fail=j;});};
+      const pending=fn(async()=>{calls++;return receipt;},payload,ac.signal);
+      await reading;
+      ac.abort();
+      assert.deepEqual(await pending,{status:"unavailable"});
+      if(late==="reject")fail(Error("late decode"));
+      else release(status===200?{ok:true}:{error:"spreadsheet_disabled"});
+      for(let i=0;i<8;i++)await Promise.resolve();
+      assert.equal(calls,1);assert.equal(reads,1);assert.equal(cancels,0);
+      await receipt.body.cancel();
+    }
+  }
+});

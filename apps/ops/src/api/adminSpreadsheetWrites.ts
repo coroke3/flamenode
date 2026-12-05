@@ -50,40 +50,86 @@ function isDisabled(body: unknown): boolean {
     "error" in body && body.error === "spreadsheet_disabled";
 }
 
+// The CRUD producer returns complete JSON, not a ranged representation
+// or a proxy's text body. Keep this write boundary local: the shared read,
+// export and import adapters have their own result/retirement policies.
+function completeMutationJson(response: Response): boolean {
+  const mime = response.headers?.get("content-type");
+  return typeof mime === "string" &&
+    /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(mime) &&
+    response.headers.get("content-range") === null;
+}
+
+function discardUnreadMutationReceipt(response: Response): void {
+  try {
+    void Promise.resolve(response.body?.cancel()).catch(() => {});
+  } catch { /* Cleanup must not delay or change the result. */ }
+}
+
 async function mutateSpreadsheet(
   fetchFn: OpsFetch,
   method: "PATCH" | "POST" | "DELETE",
   payload: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<SpreadsheetMutationResult> {
-  if (signal?.aborted) return { status: "unavailable" };
+  const unavailable = { status: "unavailable" } as const;
+  if (signal?.aborted) return unavailable;
+  let onAbort: (() => void) | undefined;
+  const retired = signal ? new Promise<typeof unavailable>(resolve => {
+    onAbort = () => resolve(unavailable);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) resolve(unavailable);
+  }) : null;
   try {
-    const response = await fetchFn("/api/admin/spreadsheet/data", {
-      method,
-      credentials: "same-origin",
-      cache: "no-store",
-      redirect: "error",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(payload),
-      signal,
-    });
-    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) return { status: "unavailable" };
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "forbidden" };
-    if (response.status === 501) return { status: "unsupported" };
-    if (response.status === 404) {
-      const body: unknown = await response.json().catch(() => null);
-      if (signal?.aborted) return { status: "unavailable" };
-      return isDisabled(body) ? { status: "disabled" } : { status: "notFound" };
-    }
-    // The CURRENT RH-004..006 responses are HTTP 200 with { ok: true }.
-    if (response.status !== 200) return { status: "unavailable" };
-    const raw: unknown = await response.json();
-    if (signal?.aborted) return { status: "unavailable" };
-    const parsed = mutationResponseSchema.safeParse(raw);
-    return parsed.success ? { status: "ok", data: parsed.data } : { status: "unavailable" };
+    if (signal?.aborted) return unavailable;
+    const pending = (async (): Promise<SpreadsheetMutationResult> => {
+      const response = await fetchFn("/api/admin/spreadsheet/data", {
+        method,
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(payload),
+        signal,
+      });
+      let unread = true;
+      const readBody = () => {
+        const body = response.json();
+        unread = false;
+        return body;
+      };
+      try {
+        // A noncooperative fetch can deliver headers after the caller retired.
+        // Never classify a late denial or decode a late success.
+        if (signal?.aborted || !isDirectSpreadsheetResponse(response) ||
+            response.ok !== (response.status >= 200 && response.status < 300)) return unavailable;
+        if (response.status === 401) return { status: "anonymous" };
+        if (response.status === 403) return { status: "forbidden" };
+        if (response.status === 501) return { status: "unsupported" };
+        if (response.status === 404) {
+          // Only a complete JSON marker distinguishes disabled from notFound.
+          if (!completeMutationJson(response)) return { status: "notFound" };
+          const body: unknown = await readBody().catch(() => null);
+          if (signal?.aborted) return unavailable;
+          return isDisabled(body) ? { status: "disabled" } : { status: "notFound" };
+        }
+        if (response.status !== 200 || !completeMutationJson(response)) return unavailable;
+        const raw: unknown = await readBody();
+        if (signal?.aborted) return unavailable;
+        const parsed = mutationResponseSchema.safeParse(raw);
+        return parsed.success ? { status: "ok", data: parsed.data } : unavailable;
+      } finally {
+        // A started decoder owns the body; native Fetch handles its abort.
+        // Retire only receipts deliberately left unread, including late headers.
+        if (unread) discardUnreadMutationReceipt(response);
+      }
+    })();
+    const result = retired ? await Promise.race([pending, retired]) : await pending;
+    return signal?.aborted ? unavailable : result;
   } catch {
-    return { status: "unavailable" };
+    return unavailable;
+  } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 
