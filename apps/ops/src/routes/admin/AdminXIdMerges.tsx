@@ -2,13 +2,27 @@
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminXIdMergesResponse, AdminXMergeRequestRow } from "@flamenode/contracts";
-import { createXIdMergesApi, xMergeReadPath, xMergeQueryFromSearchParams, type XMergeView } from "../../api/xidMerges.js";
+import { createXIdMergesApi, xMergeReadPath, xMergeQueryFromSearchParams, type XIdMergeMutationOutcome, type XMergeView } from "../../api/xidMerges.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { FnTable } from "../../components/shared/FnTable.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { XIdAdminTabs } from "../../components/xid/XIdAdminTabs.js";
+
+// MIG-0644 is merged on main, but its S3/Workerd/provider and independent acceptance
+// gates are still IN_PROGRESS. Keep destructive Ops controls inert until the task is DONE.
+const X_ID_MERGE_WRITES_ENABLED = false;
+
+type XIdMergeMutationNotice = { kind: "success" | "error"; message: string };
+type XIdMergeMutations = {
+  create: (source: string, target: string) => void;
+  approve: (id: string) => void;
+  reject: (id: string) => void;
+  execute: (id: string, confirm: string) => void;
+  approveRevert: (id: string, confirm: string) => void;
+  rejectRevert: (id: string) => void;
+};
 
 // CURRENT formatUnix: minute precision, zero-padded date and explicit JST.
 const mergeTimeFormatter = new Intl.DateTimeFormat("ja-JP", {
@@ -64,15 +78,70 @@ export function AdminXIdMerges(): React.ReactElement {
   const [params] = useSearchParams();
   const { view, impact, ambiguousImpact } = xMergeQueryFromSearchParams(params);
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const api = React.useMemo(() => createXIdMergesApi((input, init) => fetch(input, init)), []);
-  // A distinct invalid key retires any previously admitted private preview.
-  // The hook still runs unconditionally, but the ambiguous input makes no GET.
+  const [mutationPending, setMutationPending] = React.useState(false);
+  const [mutationNotice, setMutationNotice] = React.useState<XIdMergeMutationNotice | null>(null);
+  const mutationInFlight = React.useRef(false);
+  const api = React.useMemo(
+    () => createXIdMergesApi((input, init) => fetch(input, init), X_ID_MERGE_WRITES_ENABLED),
+    [],
+  );
   const read = React.useCallback((signal: AbortSignal) => ambiguousImpact
     ? Promise.resolve({ status: "unavailable" as const })
     : api.get(view, impact, signal), [api, view, impact, ambiguousImpact]);
   const readKey = ambiguousImpact ? "ambiguous-x-merge-impact" :
     xMergeReadPath(view, impact) ?? "invalid-x-merge-impact";
   const result = useApiResult(read, readKey, refreshKey);
+  const runMutation = React.useCallback(async (
+    operation: () => Promise<XIdMergeMutationOutcome>,
+  ): Promise<void> => {
+    if (!X_ID_MERGE_WRITES_ENABLED || mutationInFlight.current) return;
+    mutationInFlight.current = true;
+    setMutationPending(true);
+    setMutationNotice(null);
+    let refresh = false;
+    try {
+      const outcome = await operation();
+      if (outcome.status === "anonymous") {
+        window.location.assign("/entry");
+        return;
+      }
+      if (outcome.status === "forbidden") {
+        window.location.assign("/dashboard");
+        return;
+      }
+      if (outcome.status === "ok") {
+        setMutationNotice({ kind: "success", message: outcome.data.message ?? "更新しました。" });
+        refresh = true;
+      } else if (outcome.status === "rejected") {
+        setMutationNotice({ kind: "error", message: outcome.message ?? "入力を確認してください。" });
+      } else if (outcome.status === "stale") {
+        setMutationNotice({ kind: "error", message: outcome.message ?? "申請状態が変わっています。最新状態を再取得します。" });
+        refresh = true;
+      } else {
+        setMutationNotice({
+          kind: "error",
+          message: "操作結果を確定できません。最新状態を再取得します。" +
+            (outcome.status === "unavailable" && outcome.message ? " " + outcome.message : ""),
+        });
+        refresh = true;
+      }
+    } catch {
+      setMutationNotice({ kind: "error", message: "操作結果を確定できません。最新状態を再取得します。" });
+      refresh = true;
+    } finally {
+      mutationInFlight.current = false;
+      setMutationPending(false);
+      if (refresh) setRefreshKey(value => value + 1);
+    }
+  }, []);
+  const mutations = React.useMemo<XIdMergeMutations>(() => ({
+    create: (source, target) => { void runMutation(() => api.createRequest(source, target)); },
+    approve: id => { void runMutation(() => api.approveRequest(id)); },
+    reject: id => { void runMutation(() => api.rejectRequest(id)); },
+    execute: (id, confirm) => { void runMutation(() => api.executeRequest(id, confirm)); },
+    approveRevert: (id, confirm) => { void runMutation(() => api.approveRevert(id, confirm)); },
+    rejectRevert: id => { void runMutation(() => api.rejectRevert(id)); },
+  }), [api, runMutation]);
   React.useEffect(() => {
     if (result.status === "anonymous") window.location.assign("/entry");
     if (result.status === "forbidden") window.location.assign("/dashboard");
@@ -83,20 +152,39 @@ export function AdminXIdMerges(): React.ReactElement {
       className="fn-btn" prefetch={false}>影響確認の条件を解除</OpsLink>
   </div>;
   if (result.status === "loading" || result.status === "anonymous" || result.status === "forbidden") {
-    return <p role="status" aria-busy="true">読み込み中...</p>;
+    return <p role="status" aria-busy="true">{mutationPending ? "操作を処理中..." : "読み込み中..."}</p>;
   }
   if (result.status === "notFound") return <NotFoundView />;
   if (result.status !== "ok") return <div role="alert"><p>データを取得できませんでした。</p>
-    <button type="button" className="fn-btn" onClick={() => setRefreshKey(v => v + 1)}>再読み込み</button>
+    {mutationNotice ? <p>{mutationNotice.message}</p> : null}
+    <button type="button" className="fn-btn" onClick={() => setRefreshKey(value => value + 1)}>再読み込み</button>
   </div>;
-  return <AdminXIdMergesContent data={result.data} />;
+  return <AdminXIdMergesContent
+    data={result.data}
+    mutations={mutations}
+    mutationsEnabled={X_ID_MERGE_WRITES_ENABLED}
+    mutationPending={mutationPending}
+    mutationNotice={mutationNotice}
+  />;
 }
 
-export function AdminXIdMergesContent({ data }: { data: AdminXIdMergesResponse }): React.ReactElement {
+export function AdminXIdMergesContent({
+  data,
+  mutations,
+  mutationsEnabled = false,
+  mutationPending = false,
+  mutationNotice = null,
+}: {
+  data: AdminXIdMergesResponse;
+  mutations?: XIdMergeMutations;
+  mutationsEnabled?: boolean;
+  mutationPending?: boolean;
+  mutationNotice?: XIdMergeMutationNotice | null;
+}): React.ReactElement {
   const view = data.view;
-  // The server does not calculate impact without a source identity.
   const selected = data.requests.find(row => row.id === data.selectedImpactId && !!row.source_x_user_id &&
     (row.status === "pending" || row.status === "approved")) ?? null;
+  const writesDisabled = !mutationsEnabled || mutationPending;
   return <div>
     <ConsolePageHeader title="X ID統合管理"
       description="統合申請の影響確認、承認、実行と、期限内の差し戻しを扱います。復元JSONは画面へ表示しません。" />
@@ -105,13 +193,24 @@ export function AdminXIdMergesContent({ data }: { data: AdminXIdMergesResponse }
       <OpsLink href="/admin/x-id-merges" className={"fn-btn fn-btn-sm " + (view === "requests" ? "fn-btn-primary" : "fn-btn-ghost")}>統合申請</OpsLink>
       <OpsLink href="/admin/x-id-merges?view=reverts" className={"fn-btn fn-btn-sm " + (view === "reverts" ? "fn-btn-primary" : "fn-btn-ghost")}>差し戻し申請</OpsLink>
     </nav>
-    <p role="status" className="fn-muted fn-text-sm" style={{ marginTop: 12 }}>
-      この移行版は閲覧・影響確認のみです。申請作成・承認・却下・実行は管理API移行完了後に有効化します。
-    </p>
+    {mutationNotice ? <p role={mutationNotice.kind === "success" ? "status" : "alert"}
+      style={{ marginTop: 12 }}>{mutationNotice.message}</p> : null}
+    {mutations ? (
+      <p role="status" className="fn-muted fn-text-sm" style={{ marginTop: 12 }}>
+        {mutationsEnabled
+          ? "操作は管理APIで権限・競合・監査・公開境界を再検証し、完了後に最新状態を再取得します。"
+          : "管理APIはmainに実装済みです。MIG-0644のS3/Workerd/provider計測と独立受入れが完了するまで、統合・差し戻しの書き込み操作は停止しています。"}
+      </p>
+    ) : (
+      <p role="status" className="fn-muted fn-text-sm" style={{ marginTop: 12 }}>
+        この移行版は閲覧・影響確認のみです。書き込み操作は管理API移行と安全性確認の完了後に有効化します。
+      </p>
+    )}
     {view === "requests" ? <>
+      {mutations ? <CreateMergeRequestForm onCreate={mutations.create} disabled={writesDisabled} /> : null}
       {selected ? <MergeImpactPreview row={selected} /> : null}
-      <MergeRequestList data={data} />
-    </> : <MergeRevertList data={data} />}
+      <MergeRequestList data={data} mutations={mutations} disabled={writesDisabled} />
+    </> : <MergeRevertList data={data} mutations={mutations} disabled={writesDisabled} />}
   </div>;
 }
 
@@ -174,9 +273,34 @@ function MergeImpactPreview({ row }: { row: AdminXMergeRequestRow }): React.Reac
   </section>;
 }
 
-function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.ReactElement {
+function CreateMergeRequestForm({ onCreate, disabled }: {
+  onCreate: XIdMergeMutations["create"];
+  disabled: boolean;
+}): React.ReactElement {
+  return <section className="fn-card" style={{ marginTop: 18 }} aria-label="統合申請の作成">
+    <div className="fn-card-body">
+      <h2 style={{ margin: 0, fontSize: 14 }}>管理者が統合申請を作成</h2>
+      <form onSubmit={event => {
+        event.preventDefault();
+        if (disabled) return;
+        const form = new FormData(event.currentTarget);
+        onCreate(String(form.get("from_x_user_id") ?? ""), String(form.get("to_x_user_id") ?? ""));
+      }} style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+        <input name="from_x_user_id" className="fn-input fn-input-sm" placeholder="統合元 X ID" required disabled={disabled} />
+        <input name="to_x_user_id" className="fn-input fn-input-sm" placeholder="統合先 X ID" required disabled={disabled} />
+        <button type="submit" className="fn-btn fn-btn-primary fn-btn-sm" disabled={disabled}>申請作成</button>
+      </form>
+    </div>
+  </section>;
+}
+
+function MergeRequestList({ data, mutations, disabled }: {
+  data: AdminXIdMergesResponse;
+  mutations?: XIdMergeMutations;
+  disabled: boolean;
+}): React.ReactElement {
   return <section style={{ marginTop: 22 }} aria-label="統合申請一覧">
-    <FnTable><thead><tr><th>状態</th><th>統合元 → 統合先</th><th>影響範囲</th><th>更新</th><th>監査</th></tr></thead>
+    <FnTable><thead><tr><th>状態</th><th>統合元 → 統合先</th><th>影響範囲</th><th>更新</th><th>監査・操作</th></tr></thead>
       <tbody>{data.requests.map(row => {
         const canPreview = !!row.source_x_user_id && (row.status === "pending" || row.status === "approved");
         const changedImpact = row.impact.filter(item => item.count > 0);
@@ -189,7 +313,7 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
             (previewHref ? <OpsLink href={previewHref} className="fn-btn fn-btn-ghost fn-btn-sm">影響範囲を確認</OpsLink> :
               <span className="fn-muted fn-text-sm">影響範囲リンクを表示できません</span>) :
             row.impact.length ? <details>
-              <summary>{row.impact.reduce((sum, item) => sum + item.count, 0).toLocaleString()} 行 / {changedImpact.length ? changedImpact.map(item => `${item.label}: ${item.count}`).join(" / ") : "影響行はありません。"}</summary>
+              <summary>{row.impact.reduce((sum, item) => sum + item.count, 0).toLocaleString()} 行 / {changedImpact.length ? changedImpact.map(item => item.label + ": " + item.count).join(" / ") : "影響行はありません。"}</summary>
               <ul style={{ margin: "6px 0 0", paddingLeft: 16, fontSize: 12 }}>
                 {row.impact.map(item => <li key={item.key}><code>{item.key}</code>: {item.count}</li>)}
               </ul>
@@ -199,7 +323,27 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
             {row.status === "done" && row.revert_deadline_at ? <div className="fn-muted fn-text-sm">差し戻し期限: {formatMergeTime(row.revert_deadline_at)}</div> : null}
           </td>
           <td>{formatMergeTime(row.updated_at)}</td>
-          <td><MergeAuditLink id={row.id} /></td>
+          <td><div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {mutations && row.status === "pending" ? <>
+              <button type="button" className="fn-btn fn-btn-primary fn-btn-sm" disabled={disabled}
+                onClick={() => mutations.approve(row.id)}>承認</button>
+              <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={disabled}
+                onClick={() => mutations.reject(row.id)}>却下</button>
+            </> : null}
+            {mutations && row.status === "approved" ? (
+              <form onSubmit={event => {
+                event.preventDefault();
+                if (disabled) return;
+                const form = new FormData(event.currentTarget);
+                mutations.execute(row.id, String(form.get("confirm") ?? ""));
+              }} style={{ display: "flex", gap: 4 }}>
+                <input name="confirm" className="fn-input fn-input-sm" placeholder="MERGE" required
+                  style={{ width: 92 }} disabled={disabled} />
+                <button type="submit" className="fn-btn fn-btn-danger fn-btn-sm" disabled={disabled}>実行</button>
+              </form>
+            ) : null}
+            <MergeAuditLink id={row.id} />
+          </div></td>
         </tr>;
       })}
       {!data.requests.length ? <tr><td colSpan={5}>統合申請はありません。</td></tr> : null}
@@ -208,18 +352,41 @@ function MergeRequestList({ data }: { data: AdminXIdMergesResponse }): React.Rea
   </section>;
 }
 
-function MergeRevertList({ data }: { data: AdminXIdMergesResponse }): React.ReactElement {
+function MergeRevertList({ data, mutations, disabled }: {
+  data: AdminXIdMergesResponse;
+  mutations?: XIdMergeMutations;
+  disabled: boolean;
+}): React.ReactElement {
   return <section style={{ marginTop: 22 }} aria-label="差し戻し申請一覧">
-    <FnTable><thead><tr><th>状態</th><th>親統合申請</th><th>期限</th><th>復元情報</th><th>監査</th></tr></thead>
-      <tbody>{data.reverts.map(row =>
-        <tr key={row.id}>
+    <FnTable><thead><tr><th>状態</th><th>親統合申請</th><th>期限</th><th>復元情報</th><th>監査・操作</th></tr></thead>
+      <tbody>{data.reverts.map(row => {
+        const expired = isMergeRevertExpired(row.revert_deadline_at, data.now);
+        return <tr key={row.id}>
           <td><span className={"fn-badge " + mergeStatusTone(row.status, "reverts")}>{row.status}</span></td>
           <td className="fn-mono">{row.parent_request_id ?? "—"}</td>
-          <td>{row.revert_deadline_at ? formatMergeTime(row.revert_deadline_at) : "—"}{isMergeRevertExpired(row.revert_deadline_at, data.now) ? "（期限切れ）" : ""}</td>
+          <td>{row.revert_deadline_at ? formatMergeTime(row.revert_deadline_at) : "—"}{expired ? "（期限切れ）" : ""}</td>
           <td>{row.has_restore_snapshot ? "復元情報あり" : "復元情報なし"}</td>
-          <td><MergeAuditLink id={row.id} /></td>
-        </tr>
-      )}
+          <td><div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {mutations && row.status === "pending" ? <>
+              {!expired && row.has_restore_snapshot ? (
+                <form onSubmit={event => {
+                  event.preventDefault();
+                  if (disabled) return;
+                  const form = new FormData(event.currentTarget);
+                  mutations.approveRevert(row.id, String(form.get("confirm") ?? ""));
+                }} style={{ display: "flex", gap: 4 }}>
+                  <input name="confirm" className="fn-input fn-input-sm" placeholder="REVERT" required
+                    style={{ width: 92 }} disabled={disabled} />
+                  <button type="submit" className="fn-btn fn-btn-danger fn-btn-sm" disabled={disabled}>差し戻す</button>
+                </form>
+              ) : null}
+              <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" disabled={disabled}
+                onClick={() => mutations.rejectRevert(row.id)}>却下</button>
+            </> : null}
+            <MergeAuditLink id={row.id} />
+          </div></td>
+        </tr>;
+      })}
       {!data.reverts.length ? <tr><td colSpan={5}>差し戻し申請はありません。</td></tr> : null}
       </tbody>
     </FnTable>

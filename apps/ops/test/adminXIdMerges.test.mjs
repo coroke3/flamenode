@@ -860,3 +860,148 @@ test("MIG-0732 U02a: complete JSON is required for both impact and revert receip
     }
   }
 });
+
+
+test("MIG-0732 U02b: typed SA-092..097 write paths preserve CURRENT bodies and exact request IDs", async () => {
+  const calls = [];
+  const api = createXIdMergesApi(async (path, init) => {
+    calls.push({ path, init });
+    const id = path === "/api/admin/x-id-merges" ? "mg-created"
+      : path.includes("/reverts/") ? "rv1" : "mg1";
+    return json(200, { ok: true, id, message: "保存しました。" });
+  }, true);
+  assert.deepEqual(await api.createRequest(" @alice ", "@bob"),
+    { status: "ok", data: { ok: true, id: "mg-created", message: "保存しました。" } });
+  assert.deepEqual(await api.approveRequest("mg1"),
+    { status: "ok", data: { ok: true, id: "mg1", message: "保存しました。" } });
+  assert.deepEqual(await api.rejectRequest("mg1"),
+    { status: "ok", data: { ok: true, id: "mg1", message: "保存しました。" } });
+  assert.deepEqual(await api.executeRequest("mg1", "MERGE"),
+    { status: "ok", data: { ok: true, id: "mg1", message: "保存しました。" } });
+  assert.deepEqual(await api.approveRevert("rv1", "REVERT"),
+    { status: "ok", data: { ok: true, id: "rv1", message: "保存しました。" } });
+  assert.deepEqual(await api.rejectRevert("rv1"),
+    { status: "ok", data: { ok: true, id: "rv1", message: "保存しました。" } });
+  assert.deepEqual(calls.map(call => [call.path, call.init.method, JSON.parse(call.init.body)]), [
+    ["/api/admin/x-id-merges", "POST", { from_x_user_id: " @alice ", to_x_user_id: "@bob" }],
+    ["/api/admin/x-id-merges/mg1/approve", "POST", {}],
+    ["/api/admin/x-id-merges/mg1/reject", "POST", {}],
+    ["/api/admin/x-id-merges/mg1/execute", "POST", { confirm: "MERGE" }],
+    ["/api/admin/x-id-merges/reverts/rv1/approve", "POST", { confirm: "REVERT" }],
+    ["/api/admin/x-id-merges/reverts/rv1/reject", "POST", {}],
+  ]);
+  for (const call of calls) {
+    assert.equal(call.init.credentials, "same-origin");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.redirect, "error");
+    assert.equal(call.init.headers.accept, "application/json");
+    assert.equal(call.init.headers["content-type"], "application/json");
+    assert.ok(call.init.signal instanceof AbortSignal);
+  }
+  let blockedCalls = 0;
+  const gated = createXIdMergesApi(async () => { blockedCalls++; throw new Error("must stay disabled"); });
+  assert.deepEqual(await gated.createRequest("alice", "bob"), { status: "blocked" });
+  assert.deepEqual(await gated.executeRequest("mg1", "MERGE"), { status: "blocked" });
+  assert.equal(blockedCalls, 0, "the MIG-0644 acceptance gate must prevent every write before fetch");
+});
+
+test("MIG-0732 U02b: malformed IDs and non-final mutation receipts fail closed without replay", async () => {
+  let calls = 0;
+  const api = createXIdMergesApi(async () => { calls++; return json(200, { ok: true, id: "mg1" }); }, true);
+  for (const id of ["", " mg1 ", ".", "..", "a/b", "a\\\\b", "a%2Fb", "a\\u0000b", "a".repeat(129), "\\ud800"]) {
+    assert.equal((await api.approveRequest(id)).status, "rejected", JSON.stringify(id));
+  }
+  assert.equal(calls, 0);
+  for (const [status, expected] of [[400, "rejected"], [404, "stale"], [409, "stale"], [413, "rejected"], [503, "unavailable"]]) {
+    let attempts = 0;
+    const responseApi = createXIdMergesApi(async (_path, init) => {
+      attempts++;
+      assert.equal(init.method, "POST");
+      return json(status, { ok: false, id: "mg1", message: "server receipt" });
+    }, true);
+    const outcome = await responseApi.executeRequest("mg1", "MERGE");
+    assert.equal(outcome.status, expected);
+    if (expected !== "unavailable") assert.equal(outcome.message, "server receipt");
+    assert.equal(attempts, 1, "mutations are never automatically retried");
+  }
+  let bodyReads = 0;
+  for (const status of [401, 403]) {
+    const denied = createXIdMergesApi(async () => ({
+      status, ok: false, redirected: false, type: "basic", headers: new Headers(),
+      json() { bodyReads++; throw new Error("denial body must not be read"); },
+    }), true);
+    assert.deepEqual(await denied.approveRequest("mg1"),
+      { status: status === 401 ? "anonymous" : "forbidden" });
+  }
+  assert.equal(bodyReads, 0);
+  for (const invalid of [
+    { status: 200, ok: false, headers: new Headers({ "content-type": "application/json" }) },
+    { status: 409, ok: true, headers: new Headers({ "content-type": "application/json" }) },
+    { status: 200, ok: true, headers: new Headers({ "content-type": "application/json", "content-range": "bytes 0-9/10" }) },
+    { status: 200, ok: true, headers: new Headers({ "content-type": "text/plain" }) },
+  ]) {
+    let reads = 0;
+    const malformed = createXIdMergesApi(async () => ({
+      ...invalid, redirected: false, type: "basic",
+      json() { reads++; return { ok: true, id: "mg1" }; },
+    }), true);
+    assert.deepEqual(await malformed.approveRequest("mg1"), { status: "unavailable" });
+    assert.equal(reads, 0);
+  }
+});
+
+test("MIG-0732 U02b: stalled final JSON bodies abort and become unknown outcomes without replay", async () => {
+  let calls = 0;
+  let signal;
+  const api = createXIdMergesApi(async (_path, init) => {
+    calls++;
+    signal = init.signal;
+    return {
+      status: 200, ok: true, redirected: false, type: "basic",
+      headers: new Headers({ "content-type": "application/json" }),
+      json: () => new Promise(() => {}),
+    };
+  }, true, 5);
+  assert.deepEqual(await api.executeRequest("mg1", "MERGE"), { status: "unavailable" });
+  assert.equal(calls, 1);
+  assert.equal(signal.aborted, true);
+});
+
+test("MIG-0732 U02b: CURRENT merge/revert actions are present but disabled until the independent backend gate is DONE", () => {
+  const mutations = {
+    create() {}, approve() {}, reject() {}, execute() {},
+    approveRevert() {}, rejectRevert() {},
+  };
+  const pendingHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
+    data: requests, mutations, mutationsEnabled: false,
+  }));
+  assert.match(pendingHtml, /name="from_x_user_id"/);
+  assert.match(pendingHtml, /name="to_x_user_id"/);
+  assert.match(pendingHtml, /管理者が統合申請を作成/);
+  assert.match(pendingHtml, /承認/);
+  assert.match(pendingHtml, /却下/);
+  assert.match(pendingHtml, /MIG-0644/);
+  assert.match(pendingHtml, /disabled/);
+  assert.doesNotMatch(pendingHtml, /placeholder="MERGE"/);
+
+  const approved = { ...requests, requests: [{ ...merge, status: "approved" }] };
+  const approvedHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
+    data: approved, mutations, mutationsEnabled: false,
+  }));
+  assert.match(approvedHtml, /placeholder="MERGE"/);
+  assert.match(approvedHtml, /disabled/);
+
+  const activeRevert = { ...reverts, now: 1500000000, reverts: [{ ...revert, revert_deadline_at: 1600000000 }] };
+  const revertHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
+    data: activeRevert, mutations, mutationsEnabled: false,
+  }));
+  assert.match(revertHtml, /placeholder="REVERT"/);
+  assert.match(revertHtml, /差し戻す/);
+  assert.match(revertHtml, /disabled/);
+
+  const expiredRevert = { ...activeRevert, now: 1700000000 };
+  const expiredHtml = renderToStaticMarkup(React.createElement(AdminXIdMergesContent, {
+    data: expiredRevert, mutations, mutationsEnabled: false,
+  }));
+  assert.doesNotMatch(expiredHtml, /placeholder="REVERT"/);
+});

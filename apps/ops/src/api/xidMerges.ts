@@ -1,5 +1,5 @@
 // MIG-0732 U02a: authorized read-only X ID merge/revert views; mutations wait for MIG-0644.
-import { AdminXIdMergesResponseSchema, type AdminXIdMergesResponse } from "@flamenode/contracts";
+import { AdminXIdMergeResultSchema, AdminXIdMergesResponseSchema, type AdminXIdMergeResult, type AdminXIdMergesResponse } from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 
 export type XMergeView = "requests" | "reverts";
@@ -151,7 +151,114 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
   return data.reverts.every(row => !!row.id);
 }
 
-export function createXIdMergesApi(fetchFn: OpsFetch) {
+export type XIdMergeMutationOutcome =
+  | { status: "ok"; data: AdminXIdMergeResult }
+  | { status: "anonymous" }
+  | { status: "forbidden" }
+  | { status: "blocked" }
+  | { status: "rejected"; message?: string }
+  | { status: "stale"; message?: string }
+  | { status: "unavailable"; message?: string };
+
+const X_ID_MERGE_MUTATION_BODY_DEADLINE_MS = 5_000;
+const X_ID_MERGE_MUTATION_STATUSES = new Set([200, 400, 401, 403, 404, 409, 413, 503]);
+
+/** Generated request IDs are path identities. Never let URL decoding or
+ * browser path normalization silently address a different merge row.
+ */
+export function xMergeMutationSegment(id: string): string | null {
+  if (!id || id !== id.trim() || id.length > 128 || id === "." || id === ".." ||
+      /[\/\\\u0000-\u001f\u007f]/.test(id) || /%[0-9a-f]{2}/i.test(id)) return null;
+  try { return encodeURIComponent(id); }
+  catch { return null; }
+}
+
+async function readXIdMergeMutationJson(
+  response: Response,
+  controller: AbortController,
+  deadlineMs: number,
+): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      response.json(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("admin_xid_merge_body_timeout"));
+        }, deadlineMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** One POST only. A lost/partial receipt is an unknown outcome and requires
+ * a fresh authorized GET; never replay a merge or restore mutation.
+ */
+async function postXIdMergeMutation(
+  fetchFn: OpsFetch,
+  path: string,
+  body: Record<string, string>,
+  expectedId: string | null,
+  responseBodyDeadlineMs: number,
+): Promise<XIdMergeMutationOutcome> {
+  const controller = new AbortController();
+  try {
+    const response = await fetchFn(path, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers: { accept: "application/json", "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const status = response.status;
+    if (response.redirected || response.type === "opaque" ||
+        response.type === "opaqueredirect" || response.type === "error" ||
+        !Number.isInteger(status) || !X_ID_MERGE_MUTATION_STATUSES.has(status) ||
+        response.ok !== (status === 200)) {
+      return { status: "unavailable" };
+    }
+    // Parent admin middleware owns authentication/authorization. A direct
+    // denial status is authoritative; never wait for or parse its body.
+    if (status === 401) return { status: "anonymous" };
+    if (status === 403) return { status: "forbidden" };
+    if (response.headers?.get("content-range") != null ||
+        response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+      return { status: "unavailable" };
+    }
+    const parsed = AdminXIdMergeResultSchema.safeParse(
+      await readXIdMergeMutationJson(response, controller, responseBodyDeadlineMs),
+    );
+    if (controller.signal.aborted || !parsed.success || parsed.data.ok !== (status === 200)) {
+      return { status: "unavailable" };
+    }
+    const data = parsed.data;
+    if (expectedId && data.id !== undefined && data.id !== expectedId) {
+      return { status: "unavailable" };
+    }
+    if (status === 200) {
+      if (!data.id || data.id.trim() !== data.id) return { status: "unavailable" };
+      return { status: "ok", data };
+    }
+    if (status === 400 || status === 413) return { status: "rejected", message: data.message };
+    if (status === 404 || status === 409) return { status: "stale", message: data.message };
+    // 503 may follow a failed R2 visibility fence or an ambiguous provider
+    // outcome. Preserve the message but require readback before another action.
+    return { status: "unavailable", message: data.message };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
+export function createXIdMergesApi(
+  fetchFn: OpsFetch,
+  enableMutations = false,
+  responseBodyDeadlineMs = X_ID_MERGE_MUTATION_BODY_DEADLINE_MS,
+) {
   return {
     async get(view: XMergeView, impact = "", signal?: AbortSignal): Promise<OpsResult<AdminXIdMergesResponse>> {
       const path = xMergeReadPath(view, impact);
@@ -183,6 +290,55 @@ export function createXIdMergesApi(fetchFn: OpsFetch) {
         return { status: "unavailable" };
       }
       return { status: "ok", data: parsed.data };
+    },
+    createRequest(fromXUserId: string, toXUserId: string): Promise<XIdMergeMutationOutcome> {
+      if (!enableMutations) return Promise.resolve({ status: "blocked" });
+      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
+        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges", {
+        from_x_user_id: fromXUserId,
+        to_x_user_id: toXUserId,
+      }, null, deadline);
+    },
+    approveRequest(id: string): Promise<XIdMergeMutationOutcome> {
+      if (!enableMutations) return Promise.resolve({ status: "blocked" });
+      const segment = xMergeMutationSegment(id);
+      if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
+      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
+        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/approve", {}, id, deadline);
+    },
+    rejectRequest(id: string): Promise<XIdMergeMutationOutcome> {
+      if (!enableMutations) return Promise.resolve({ status: "blocked" });
+      const segment = xMergeMutationSegment(id);
+      if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
+      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
+        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/reject", {}, id, deadline);
+    },
+    executeRequest(id: string, confirm: string): Promise<XIdMergeMutationOutcome> {
+      if (!enableMutations) return Promise.resolve({ status: "blocked" });
+      const segment = xMergeMutationSegment(id);
+      if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
+      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
+        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/execute", { confirm }, id, deadline);
+    },
+    approveRevert(id: string, confirm: string): Promise<XIdMergeMutationOutcome> {
+      if (!enableMutations) return Promise.resolve({ status: "blocked" });
+      const segment = xMergeMutationSegment(id);
+      if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
+      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
+        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/reverts/" + segment + "/approve", { confirm }, id, deadline);
+    },
+    rejectRevert(id: string): Promise<XIdMergeMutationOutcome> {
+      if (!enableMutations) return Promise.resolve({ status: "blocked" });
+      const segment = xMergeMutationSegment(id);
+      if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
+      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
+        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/reverts/" + segment + "/reject", {}, id, deadline);
     },
   };
 }
