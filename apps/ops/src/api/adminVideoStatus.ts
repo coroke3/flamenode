@@ -18,9 +18,48 @@ const ALLOWED_STATUSES = new Set(["pending", "public", "private", "voided"]);
 const ALLOWED_CASE_TYPES = new Set(["rights", "duplicate", "void", "x_reapply", "operator"]);
 const ALLOWED_CASE_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
 
-/** A final HTTP response can still have a stalled body. Bound only JSON decoding
- * after headers arrive; timeout is an uncertain write and must trigger readback. */
+/** Bound each receipt phase independently: headers and then JSON decoding.
+ * Keep the existing injectable body window; either timeout is uncertain and
+ * requires readback, never automatic replay. */
 export const ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS = 5_000;
+
+function discardLateMutationResponse(response: Response): void {
+  try {
+    // A noncooperative fetch may resolve after its caller has retired.
+    // Best effort only: never wait for an unread stream's cancellation.
+    void Promise.resolve(response.body?.cancel()).catch(() => {});
+  } catch {
+    // Cancellation itself must not replace the uncertain result.
+  }
+}
+
+async function readMutationResponseHeaders(
+  fetchFn: OpsFetch,
+  url: string,
+  init: RequestInit,
+  controller: AbortController,
+  deadlineMs: number,
+): Promise<Response> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("admin_video_mutation_header_timeout"));
+    }, deadlineMs);
+  });
+  try {
+    const pending = Promise.resolve().then(() => fetchFn(url, init)).then(response => {
+      if (controller.signal.aborted) {
+        discardLateMutationResponse(response);
+        throw new Error("admin_video_mutation_header_retired");
+      }
+      return response;
+    });
+    return await Promise.race([pending, deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 async function readMutationResponseJson(
   response: Response,
@@ -107,12 +146,12 @@ async function post(
 ): Promise<AdminVideoMutationResult> {
   try {
     const controller = new AbortController();
-    const res = await fetchFn(url, {
+    const res = await readMutationResponseHeaders(fetchFn, url, {
       method: "POST", credentials: "same-origin", cache: "no-store", redirect: "manual",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(body),
       signal: controller.signal,
-    });
+    }, controller, responseBodyDeadlineMs);
     // A write might already have committed before a redirect was returned.
     // Never follow it (307/308 can replay the POST body) or trust a final
     // redirected response as the selected mutation receipt. Refetch state,

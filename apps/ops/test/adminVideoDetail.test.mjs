@@ -2287,3 +2287,91 @@ test("MIG-0729 U02b: stalled final mutation JSON bodies abort and require readba
     assert.equal(signal.aborted, false, "the deadline is cleared after JSON resolution or rejection");
   }
 });
+
+test("MIG-0729 U02b: stalled mutation headers settle all four ports as uncertain without replay", async () => {
+  const form = new FormData();
+  form.set("video_id", "video-1");
+  form.set("status", "private");
+  form.set("case_type", "void");
+  const unknown = {
+    ok: false,
+    message: "通信状態を確認し、作品の現在の状態を再取得してください。",
+    retryable: true,
+  };
+  const make = (mode, fn, ms) => mode === "moderation"
+    ? createModerationCaseAction(fn, ms)
+    : createAdminVideoStatusActions(fn, ms)[mode];
+  for (const mode of ["approve", "approveAndNext", "setStatus", "moderation"]) {
+    const expectedPath = mode === "moderation"
+      ? "/api/admin/moderation/cases" : "/api/admin/videos/video-1/status";
+    for (const late of ["resolve", "reject", "cancel-reject", "cancel-pending", "cancel-throw", "never"]) {
+      let calls = 0, bodyReads = 0, cancels = 0, signal, release, reject;
+      const transport = (path, init) => {
+        calls++;
+        assert.equal(path, expectedPath);
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "manual");
+        assert.equal(JSON.parse(init.body).video_id, "video-1");
+        signal = init.signal;
+        return new Promise((ok, fail) => { release = ok; reject = fail; });
+      };
+      let watchdog;
+      try {
+        const actual = await Promise.race([
+          make(mode, transport, 5)(form),
+          new Promise((_, fail) => { watchdog = setTimeout(() => fail(Error("header wait did not settle")), 1000); }),
+        ]);
+        assert.deepEqual(actual, unknown, mode + "/" + late);
+        assert.equal(calls, 1);
+        assert.equal(signal.aborted, true);
+        if (late === "reject") reject(Error("late transport failure"));
+        else if (late !== "never") release({
+          status: 200, ok: true, redirected: false, type: "basic",
+          json: async () => { bodyReads++; return { ok: true, nextHref: "/admin/videos?status=review" }; },
+          body: { cancel() {
+            cancels++;
+            if (late === "cancel-reject") return Promise.reject(Error("cancel failed"));
+            if (late === "cancel-pending") return new Promise(() => {});
+            if (late === "cancel-throw") throw Error("cancel threw");
+            return Promise.resolve();
+          } },
+        });
+        await new Promise(ok => setTimeout(ok, 0));
+        assert.equal(bodyReads, 0);
+        assert.equal(cancels, late === "reject" || late === "never" ? 0 : 1);
+        assert.equal(calls, 1);
+      } finally { clearTimeout(watchdog); }
+    }
+  }
+  // Immediate direct statuses and valid body receipts still settle normally;
+  // neither the header nor the JSON timer may abort a settled request later.
+  const settled = [];
+  for (const mode of ["approve", "approveAndNext", "setStatus", "moderation"]) {
+    for (const [code, payload, expected] of [
+      [200, { ok: true }, { ok: true }],
+      [400, { ok: false, message: "validation" }, { ok: false, message: "validation" }],
+      [409, { ok: false, message: "conflict" }, { ok: false, message: "conflict", retryable: true }],
+      [401, {}, { ok: false, message: "ログイン状態を再確認してください。", retryable: true }],
+      [403, {}, { ok: false, message: "管理者権限がありません。", retryable: true }],
+    ]) {
+      let calls = 0;
+      const result = await make(mode, async (_path, init) => {
+        calls++;
+        settled.push(init.signal);
+        return json(code, payload);
+      }, 100)(form);
+      assert.deepEqual(result, expected);
+      assert.equal(calls, 1);
+      assert.equal(settled.at(-1).aborted, false);
+    }
+    let signal, calls = 0;
+    const result = await make(mode, (_path, init) => {
+      calls++; signal = init.signal; throw Error("sync transport");
+    }, 100)(form);
+    assert.deepEqual(result, unknown);
+    assert.equal(calls, 1);
+    settled.push(signal);
+  }
+  await new Promise(ok => setTimeout(ok, 120));
+  assert.ok(settled.every(signal => !signal.aborted));
+});
