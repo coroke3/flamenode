@@ -37,6 +37,7 @@ test("MIG-0807 T04: BAN, role and user removal take effect on the next request",
                 user_role: user.role,
                 user_is_banned: user.is_banned,
                 user_active_x_user_id: null,
+                user_active_x_id_invalid: 0,
               };
             },
           };
