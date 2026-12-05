@@ -106,10 +106,13 @@ export function validateNotificationPayload(
     return { ok: false, reason: "payload はオブジェクトである必要があります" };
   }
 
-  let serialized: string;
+  let serialized: string | undefined;
   try {
     serialized = JSON.stringify(payload);
   } catch {
+    return { ok: false, reason: "payload は JSON シリアライズできません" };
+  }
+  if (typeof serialized !== "string") {
     return { ok: false, reason: "payload は JSON シリアライズできません" };
   }
   if (new TextEncoder().encode(serialized).byteLength > MAX_PAYLOAD_BYTES) {

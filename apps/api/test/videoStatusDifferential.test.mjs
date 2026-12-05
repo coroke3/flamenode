@@ -1004,4 +1004,121 @@ if (runUnderRootTsx(import.meta.url)) {
       }
     });
   }
+
+  test("notification_outbox active dedupe conflict under forceNotify or concurrent race never rolls back video status", async () => {
+    for (const scenario of [
+      { name: "forceNotify on previously notified voided video", initialStatus: "public", nextStatus: "voided", dedupeKey: "video_voided:vid-1", forceNotify: true, preSeed: true, raceAfterPlan: false },
+      { name: "forceNotify on previously approved video", initialStatus: "pending", nextStatus: "public", dedupeKey: "video_approved:vid-1", forceNotify: true, preSeed: true, raceAfterPlan: false },
+      { name: "concurrent duplicate race on voided depublicize", initialStatus: "public", nextStatus: "voided", dedupeKey: "video_voided:vid-1", forceNotify: false, preSeed: false, raceAfterPlan: true },
+      { name: "concurrent duplicate race on public approval", initialStatus: "pending", nextStatus: "public", dedupeKey: "video_approved:vid-1", forceNotify: false, preSeed: false, raceAfterPlan: true },
+    ]) {
+      for (const useCurrent of [true, false]) {
+        const sqlite = createSqlite();
+        seed(sqlite);
+        if (scenario.initialStatus !== "public") {
+          sqlite.prepare("UPDATE videos SET visibility_status = ? WHERE id = ?")
+            .run(scenario.initialStatus, "vid-1");
+        }
+        const insertExistingOutbox = (id, status) => {
+          sqlite.prepare(`INSERT INTO notification_outbox (
+            id, recipient_user_id, type, payload_json, status, attempt_count,
+            event_id, dedupe_key, created_at
+          ) VALUES (?, 'u-recipient', ?, '{"content":"existing"}', ?, 0, 'evt-1', ?, 1759999000)`)
+            .run(id, scenario.nextStatus === "voided" ? "video_voided" : "video_approved", status, scenario.dedupeKey);
+        };
+        if (scenario.preSeed) insertExistingOutbox("existing-sent-1", "sent");
+
+        const d1 = createVideoStatusD1(sqlite);
+        const db = drizzle(d1, { schema });
+        const objects = new Map();
+        const events = [];
+        let etagVersion = 0;
+        const bucket = {
+          async delete(key) { events.push(["r2.delete", key]); return objects.delete(key); },
+          async get(key) {
+            events.push(["r2.get", key]);
+            const row = objects.get(key);
+            return row ? { etag: row.etag, size: new TextEncoder().encode(row.text).byteLength, text: async () => row.text } : null;
+          },
+          async put(key, value) {
+            events.push(["r2.put", key]);
+            const writtenEtag = `etag-${++etagVersion}`;
+            objects.set(key, { text: value, etag: writtenEtag });
+            return { key, etag: writtenEtag };
+          },
+        };
+        globalThis.__visibilityGoldenContext = {
+          env: {
+            DB: d1, BUCKET: bucket,
+            KV: { async get() { return null; }, async put() {}, async delete() {} },
+            NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,
+            QUEUE_DISPATCH_ENABLED: "0",
+          },
+          ctx: { waitUntil() {} },
+        };
+        try {
+          const video = (await db.select().from(schema.videos)
+            .where(eq(schema.videos.id, "vid-1")).limit(1))[0];
+          const transitionHost = createVideoVisibilityTransitionHost({
+            env: { BUCKET: bucket, NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL },
+          });
+          const planInput = {
+            video, nextStatus: scenario.nextStatus, actorUserId: "u-actor",
+            context: "admin_video_status", reason: scenario.name,
+            eventIds: ["evt-1"], notificationEventId: "evt-1",
+            forceNotify: scenario.forceNotify,
+            now: 1_760_000_000,
+          };
+          const transition = useCurrent
+            ? await planCurrent(db, planInput)
+            : await planShared(db, planInput, transitionHost);
+          assert.equal(transition.notificationBatch.statements.length, 1, scenario.name);
+          assert.deepEqual(transition.notificationBatch.expectedChanges, [null], scenario.name);
+
+          if (scenario.raceAfterPlan) {
+            insertExistingOutbox("competing-pending-1", "pending");
+          }
+
+          const auditedHost = createVideoVisibilityStatusMutationHost({
+            env: { BUCKET: bucket, NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL },
+            get(key) {
+              if (key === "auditSettings") return undefined;
+              if (key === "actorSnapshotJsonById") return {};
+              throw new Error(`unexpected audit preload: ${key}`);
+            },
+          });
+          const mutationInput = {
+            db, videoId: "vid-1", requestedStatus: scenario.nextStatus, transition,
+            reason: scenario.name, logTag: "status-dedupe-regression",
+          };
+          const result = useCurrent
+            ? await executeCurrentStatusMutation(mutationInput)
+            : await executeHonoVideoVisibilityStatusMutation(mutationInput, auditedHost);
+          assert.equal(result.ok, true, `${scenario.name} (useCurrent=${useCurrent})`);
+          assert.equal(
+            sqlite.prepare("SELECT visibility_status FROM videos WHERE id = ?").get("vid-1").visibility_status,
+            scenario.nextStatus,
+          );
+          const outboxRows = sqlite.prepare(
+            "SELECT id, status, dedupe_key FROM notification_outbox ORDER BY created_at, id",
+          ).all();
+          if (scenario.forceNotify) {
+            assert.equal(outboxRows.length, 2, "forced resend inserts a second outbox row without colliding");
+            assert.equal(outboxRows.filter((row) => row.dedupe_key === scenario.dedupeKey).length, 1);
+            assert.equal(outboxRows.filter((row) => row.dedupe_key === null && row.status === "pending").length, 1);
+          } else {
+            assert.equal(outboxRows.length, 1, "concurrent duplicate insert is ignored via ON CONFLICT DO NOTHING");
+            assert.equal(outboxRows[0].id, "competing-pending-1");
+          }
+          if (scenario.initialStatus === "public" && scenario.nextStatus === "voided") {
+            const manifest = JSON.parse(objects.get(MANIFEST_KEY).text);
+            assert.equal(manifest.entities.length, 1, "depublicize R2 fence must remain intact without compensation");
+          }
+        } finally {
+          delete globalThis.__visibilityGoldenContext;
+          sqlite.close();
+        }
+      }
+    }
+  });
 }
