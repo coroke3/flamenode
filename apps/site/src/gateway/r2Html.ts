@@ -43,8 +43,11 @@ export function r2HtmlKey(key: string): string {
 
 /** This gateway rebuilds Content-Type and does not decode/forward encoded R2 bytes. */
 function isIdentityContentEncoding(value: unknown): boolean {
+  // HTTP optional whitespace is SP / HTAB only. String.trim() would also
+  // admit control characters and Unicode whitespace as valid metadata.
   return value == null ||
-    (typeof value === "string" && value.trim().toLowerCase() === "identity");
+    (typeof value === "string" &&
+      value.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase() === "identity");
 }
 
 /** Request cleanup without allowing a stalled provider cancellation to withhold the response. */
