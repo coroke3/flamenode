@@ -3,7 +3,7 @@ import { test } from "node:test";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { JSDOM } from "jsdom";
-import { AdminLegacyImportPreviewView, compatibleLegacyImportProgress } from "../.test-dist/apps/ops/src/routes/admin/AdminLegacyImportPreviewView.js";
+import { AdminLegacyImportPreviewView, compatibleLegacyImportProgress, verifiedLegacySourceRows } from "../.test-dist/apps/ops/src/routes/admin/AdminLegacyImportPreviewView.js";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "https://flamenode.test/admin/import",
@@ -1271,6 +1271,76 @@ test("MIG-0737 U02: synchronous opt-in or transport A-B-A retires the confirmati
         await click(ui,continuation?"続きの1ステップを承認して実行":"確認して1ステップ反映");
         assert.deepEqual(requests,[...before,"apply"]);
       }
+    }finally{await ui.cleanup();}
+  }
+});
+
+test("MIG-0737 U02: parser-confirmed counts are immutable for a retained selection", () => {
+  const receipt = counts => counts.map(sourceRows => ({sourceRows}));
+  const before = new Map([[0,251],[2,502]]);
+  assert.deepEqual(verifiedLegacySourceRows(before,undefined),before);
+  assert.deepEqual(verifiedLegacySourceRows(before,receipt([251,1,502])),new Map([[0,251],[1,1],[2,502]]));
+  assert.equal(verifiedLegacySourceRows(before,receipt([252,1,502])),null);
+  assert.equal(verifiedLegacySourceRows(before,receipt([251,1,501])),null);
+  assert.deepEqual(before,new Map([[0,251],[2,502]]));
+});
+
+
+test("MIG-0737 U02: parsed CSV counts replace estimates for chunk selection, completion and retained files", async () => {
+  for(const delayed of [false,true]){
+    // CURRENT/staged parser: 251 logical rows, 502 nonempty physical lines
+    // after header. File.text() is only a UI estimate, not parse authority.
+    const csv="id,title\n"+Array.from({length:251},(_,i)=>i+',"line\nline"').join("\n");
+    const multiline=new File([csv],"multiline.csv");
+    let release,reads=0,conflict=false;
+    Object.defineProperty(multiline,"text",{value:()=>{reads++;return delayed&&reads===1?
+      new Promise(resolve=>{release=resolve;}):Promise.resolve(csv);}});
+    const requests=[];
+    const ui=await mount({allowApply:true,confirmApply:()=>true,fetchFn:async(_,init)=>{
+      const body=init.body;requests.push(body.get("mode"));
+      if(body.get("mode")==="preview"){
+        const startRow=Number(body.get("range_start_0")),endRow=Number(body.get("range_end_0"));
+        return reply(200,{...preview(),file_ranges:[{fileName:multiline.name,
+          sourceRows:conflict?252:251,startRow,endRow,selectedRows:endRow-startRow+1}]});
+      }
+      return reply(200,{ok:true,mode:"apply",plan_hash:"private-hash",expires_at:expires(),continuation_required:false,
+        result:{complete:true},progress:{stage:"complete",index:0,completed:6,total:6}});
+    }});
+    const getRange=()=>["range_start_0","range_end_0"].map(name=>ui.host.querySelector('input[name="'+name+'"]').value);
+    const count=()=>ui.host.querySelector("[data-legacy-completed-chunks]").textContent;
+    try{
+      await chooseFiles(ui,[multiline]);
+      if(delayed){
+        assert.match(ui.host.textContent,/行数を推定中/);
+        await changeRange(ui,"range_start_0","1");await changeRange(ui,"range_end_0","250");
+      }else{
+        assert.match(ui.host.textContent,/推定 502 行/);
+        await click(ui,"先頭250行を入力");
+      }
+      await click(ui,"サーバーでプレビュー");
+      assert.match(ui.host.textContent,/解析済み 251 行/);assert.match(count(),/0\/2/);
+      if(delayed){await React.act(async()=>release(csv));await flush();}
+      assert.doesNotMatch(ui.host.textContent,/推定 502 行/);
+      await click(ui,"確認して1ステップ反映");
+      assert.match(count(),/1\/2/);
+      await click(ui,"完了後の次の範囲を入力");
+      assert.deepEqual(getRange(),["251","251"]);assert.deepEqual(requests,["preview","apply"]);
+      assert.match(ui.host.textContent,/解析済み 251 行/);
+      conflict=true;
+      await click(ui,"サーバーでプレビュー");
+      assert.match(ui.host.textContent,/ファイルを選択し直してください/);
+      assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,true);assert.match(count(),/1\/2/);
+      conflict=false;
+      await click(ui,"サーバーでプレビュー");
+      assert.equal(ui.host.querySelector("[data-legacy-apply]").disabled,false);
+      await appendFiles(ui,[new File(["id\n1"],"small.csv")]);
+      assert.match(ui.host.textContent,/解析済み 251 行/);assert.equal(reads,1);
+      await removeFile(ui,1);
+      assert.match(count(),/1\/2/);assert.equal(reads,1);
+      await chooseFiles(ui,[multiline]);
+      assert.match(ui.host.textContent,/推定 502 行/);assert.match(count(),/0\/3/);
+      assert.deepEqual(requests,["preview","apply","preview","preview"]);
+      assert.doesNotMatch(ui.host.innerHTML,/private-hash|private-token/);
     }finally{await ui.cleanup();}
   }
 });

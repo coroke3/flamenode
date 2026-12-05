@@ -223,6 +223,37 @@ function appendFileEntries(files: ReadonlyArray<File>, incoming: ReadonlyArray<F
   return entries;
 }
 
+// A successful range receipt is already bound by previewLegacyImport to
+// the exact ordered multipart selection. Its parser count, not File.text()
+// line estimates, drives subsequent chunk suggestions. A conflicting count
+// for a retained immutable File requires reselection; do not revive marks
+// from a different parsed source.
+export function verifiedLegacySourceRows(
+  previous: ReadonlyMap<number, number>,
+  ranges: LegacyImportPreview["file_ranges"],
+): Map<number, number> | null {
+  const next = new Map(previous);
+  if (ranges === undefined) return next;
+  for (const [index, range] of ranges.entries()) {
+    const known = previous.get(index);
+    if (known !== undefined && known !== range.sourceRows) return null;
+    next.set(index, range.sourceRows);
+  }
+  return next;
+}
+
+function remapVerifiedLegacyRows(
+  entries: ReadonlyArray<FileSelectionEntry>, rows: ReadonlyMap<number, number>,
+): Map<number, number> {
+  const next = new Map<number, number>();
+  for (const [index, entry] of entries.entries()) {
+    if (entry.previousIndex === null) continue;
+    const count = rows.get(entry.previousIndex);
+    if (count !== undefined) next.set(index, count);
+  }
+  return next;
+}
+
 function remapFileSelection(entries: ReadonlyArray<FileSelectionEntry>, ranges: ReadonlyArray<FileRange>,
   completed: CompletedChunkStarts, pages: ReadonlyMap<number, number>) {
   const nextCompleted = new Map<number, Set<number>>();
@@ -311,6 +342,8 @@ export function AdminLegacyImportPreviewView({
   const [files, setFiles] = React.useState<File[]>([]);
   const [ranges, setRanges] = React.useState<FileRange[]>([]);
   const [estimatedRows, setEstimatedRows] = React.useState<Array<number | null | undefined>>([]);
+  const [verifiedRows, setVerifiedRows] = React.useState<Map<number, number>>(() => new Map());
+  const rowCounts = files.map((_, index) => verifiedRows.get(index) ?? estimatedRows[index]);
   const [chunkSize, setChunkSize] = React.useState(250);
   const [completedChunks, setCompletedChunks] = React.useState<CompletedChunkStarts>(() => new Map());
   const [chunkPages, setChunkPages] = React.useState<Map<number, number>>(() => new Map());
@@ -406,6 +439,7 @@ export function AdminLegacyImportPreviewView({
     setFiles([]);
     setRanges([]);
     setEstimatedRows([]);
+    setVerifiedRows(new Map());
     setCompletedChunks(new Map());
     setChunkPages(new Map());
     estimateEpoch.current += 1;
@@ -427,6 +461,8 @@ export function AdminLegacyImportPreviewView({
     const next = remapFileSelection(entries, ranges, completedChunks, chunkPages);
     setCompletedChunks(next.completed);
     setChunkPages(next.pages);
+    const nextVerified = remapVerifiedLegacyRows(entries, verifiedRows);
+    setVerifiedRows(nextVerified);
     const selected = entries.map(entry => entry.file);
     setFiles(selected);
     setRanges(next.ranges);
@@ -439,6 +475,7 @@ export function AdminLegacyImportPreviewView({
     void (async () => {
       for (const [index, file] of selected.entries()) {
         if (!live()) return;
+        if (nextVerified.has(index)) continue;
         let rows: number | null = null;
         try {
           const text = await file.text();
@@ -479,7 +516,7 @@ export function AdminLegacyImportPreviewView({
 
   function chooseChunkPage(index: number, requestedPage: number): void {
     if (!trusted || !liveForm() || busy || active.current || recoveryPending) return;
-    const count = estimatedRows[index];
+    const count = rowCounts[index];
     if (typeof count !== "number") return;
     const page = suggestedChunkPage(count, chunkSize, requestedPage);
     if (!page) return;
@@ -487,7 +524,7 @@ export function AdminLegacyImportPreviewView({
   }
 
   function applySuggestedRange(index: number, range: SuggestedRange): void {
-    const count = estimatedRows[index];
+    const count = rowCounts[index];
     if (busy || active.current || !trusted || recoveryPending || !liveForm() ||
         typeof count !== "number" || range.startRow < 1 || range.endRow > count ||
         range.startRow > range.endRow || !Number.isSafeInteger(range.startRow) || !Number.isSafeInteger(range.endRow)) return;
@@ -561,12 +598,23 @@ export function AdminLegacyImportPreviewView({
         setMessage("プレビューに失敗しました。権限・サーバー状態を確認してください。");
         return;
       }
+      const nextVerified = verifiedLegacySourceRows(verifiedRows, result.data.file_ranges);
+      if (nextVerified === null) {
+        setMessage("解析済み行数が前回のプレビューと一致しません。ファイルを選択し直してください。");
+        return;
+      }
       // Optional unmapped columns are auto-ignored by CURRENT. Overflow
       // disables mapping editing, not an otherwise valid preview credential.
       if (result.data.video_custom_field_candidates &&
           syncFieldCandidates(result.data.video_custom_field_candidates) === "invalid") {
         setMessage("追加列の情報を確認できません。再プレビューしてください。");
         return;
+      }
+      if (result.data.file_ranges !== undefined) {
+        // All file counts are confirmed. Retire any delayed local estimate
+        // and stop reading the remaining files just for row suggestions.
+        estimateEpoch.current += 1;
+        setVerifiedRows(nextVerified);
       }
       setPreview(result.data);
       setCredential({
@@ -655,7 +703,7 @@ export function AdminLegacyImportPreviewView({
       } else {
         if (isCompletedPlan(result.data, issued.planHash)) {
           const entries = completedChunkEntries({
-            files, ranges, estimatedRows, previewRanges: currentPreview?.file_ranges, chunkSize,
+            files, ranges, estimatedRows: rowCounts, previewRanges: currentPreview?.file_ranges, chunkSize,
           });
           if (entries.length) setCompletedChunks(current => recordCompletedChunks(current, entries));
         }
@@ -674,7 +722,7 @@ export function AdminLegacyImportPreviewView({
   // plan and confirmed range records; editing the form clears applyStatus.
   const completedNoticeEntries = currentApplyStatus?.status === "ok" && currentPreview &&
     isCompletedPlan(currentApplyStatus.data, currentPreview.plan_hash)
-    ? completedChunkEntries({ files, ranges, estimatedRows, previewRanges: currentPreview.file_ranges, chunkSize })
+    ? completedChunkEntries({ files, ranges, estimatedRows: rowCounts, previewRanges: currentPreview.file_ranges, chunkSize })
     : [];
 
   return (
@@ -703,7 +751,8 @@ export function AdminLegacyImportPreviewView({
         </select>
       </label> : null}
       {files.length > 0 ? <ul>{files.map((file, i) => {
-        const count = trusted ? estimatedRows[i] : undefined;
+        const count = trusted ? rowCounts[i] : undefined;
+        const verifiedCount = trusted && verifiedRows.has(i);
         const first = typeof count === "number" && count > chunkSize ? { startRow: 1, endRow: chunkSize } : null;
         const completed = trusted ? completedChunks.get(i) ?? new Set<number>() : new Set<number>();
         const next = typeof count === "number" ? nextSuggestedRange(count, chunkSize, ranges[i] ?? { start: "", end: "" }, completed) : null;
@@ -721,7 +770,7 @@ export function AdminLegacyImportPreviewView({
           <button type="button" data-legacy-remove-file aria-label={`${file.name}を削除`}
             disabled={busy || !trusted || recoveryPending} onClick={() => removeFile(i)}>削除</button>
           {trusted ? <p>{count === undefined ? "行数を推定中…" : count === null ?
-            "行数を推定できませんでした" : `推定 ${count.toLocaleString()} 行`}</p> : null}
+            "行数を推定できませんでした" : `${verifiedCount ? "解析済み" : "推定"} ${count.toLocaleString()} 行`}</p> : null}
           <label>開始位置（1始まり）
             <input type="number" name={`range_start_${i}`} min={1} step={1}
               inputMode="numeric" placeholder="先頭" aria-label={`${file.name}の開始位置`}
@@ -735,7 +784,7 @@ export function AdminLegacyImportPreviewView({
               onChange={event => changeRange(i, "end", event.currentTarget.value)} />
           </label>
           {first ? <div data-legacy-chunk-suggestions>
-            <p>提案範囲は推定です。各チャンクの反映完了を確認してから次の範囲をプレビューしてください。</p>
+            <p>{verifiedCount ? "提案範囲はサーバーで解析した行数に基づきます。" : "提案範囲は推定です。"}各チャンクの反映完了を確認してから次の範囲をプレビューしてください。</p>
             <p data-legacy-completed-chunks>完了チャンク: {completed.size}/{typeof count === "number" ? Math.ceil(count / chunkSize) : 0}</p>
             {selectedComplete ? <p role="status">この範囲は反映完了済みです。</p> : null}
             <button type="button" disabled={busy || !trusted || recoveryPending}
