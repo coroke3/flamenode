@@ -16,6 +16,11 @@ import type {
 
 export const ROUTE_SHARD_COUNT = 256;
 export const ROUTE_SHARD_DIR = "/_fn/routes";
+// Local admission budgets, not Cloudflare quotas or measured CPU limits.
+// The existing 52k-route fixture is <64 KiB per shard; reject oversize
+// output at build time rather than publish an unreadable route map.
+export const MAX_ROUTE_SHARD_BYTES = 256 * 1024;
+export const MAX_ROUTE_SHARD_CHUNKS = 1024;
 
 export type RouteShard = Readonly<{
   schemaVersion: 1;
@@ -159,16 +164,20 @@ export function buildRouteShards(
     }
     shard[key] = manifest.routes[rawKey];
   }
-  return shards.map((routes, shard) => ({
-    path: shardAssetPath(shard),
-    body: JSON.stringify({
+  const encoder = new TextEncoder();
+  return shards.map((routes, shard) => {
+    const body = JSON.stringify({
       schemaVersion: 1,
       generation: manifest.generation,
       shard,
       shardCount,
       routes,
-    } satisfies RouteShard),
-  }));
+    } satisfies RouteShard);
+    if (encoder.encode(body).byteLength > MAX_ROUTE_SHARD_BYTES) {
+      throw new Error(`ROUTE_SHARD_SIZE_LIMIT: shard ${shard} exceeds ${MAX_ROUTE_SHARD_BYTES} UTF-8 bytes`);
+    }
+    return { path: shardAssetPath(shard), body };
+  });
 }
 
 const KINDS: ReadonlySet<string> = new Set(["video", "user", "event"]);
