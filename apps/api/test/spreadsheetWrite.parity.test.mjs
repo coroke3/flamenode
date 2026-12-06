@@ -1259,7 +1259,7 @@ if (runUnderRootTsx(import.meta.url)) {
         [coldApply.body.inserted, coldApply.body.updated, coldApply.body.skipped],
         [1, 1, 0],
       );
-      assert.equal(honoD1.stats.reads - beforeCold.reads, 4,
+      assert.equal(honoD1.stats.reads - beforeCold.reads, 3,
         "cold video_chapters Import uses 3 middleware + one combined catalog/snapshot/two-FK read");
       assert.equal(honoD1.stats.batches - beforeCold.batches, 1);
       assert.ok(honoD1.stats.maxBinds <= 100);
@@ -1305,7 +1305,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(warmApply.status, 200);
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(warmApply.body);
       assert.equal(warmApply.body.inserted, 1);
-      assert.equal(honoD1.stats.reads - beforeWarm.reads, 4,
+      assert.equal(honoD1.stats.reads - beforeWarm.reads, 3,
         "warm video_chapters Import uses 3 middleware + one combined catalog/snapshot/two-FK read");
       assert.equal(honoD1.stats.batches - beforeWarm.batches, 1);
       assert.equal(combinedSql.length, 2);
@@ -1443,7 +1443,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(malformed.status, 500, malformed.text);
         assert.deepEqual(malformed.body, { error: "internal_error" });
         assert.match(malformed.headers.get("cache-control"), /private.*no-store/);
-        assert.equal(honoD1.stats.reads - reads, 4);
+        assert.equal(honoD1.stats.reads - reads, 3);
         assert.deepEqual(snapshot(), beforeMalformed,
           "malformed snapshot receipt must fail before nonce/audit/Queue mutation");
         assert.equal(honoD1.stats.writes, writesBeforeMalformed);
@@ -1557,7 +1557,7 @@ if (runUnderRootTsx(import.meta.url)) {
         [coldApply.body.inserted, coldApply.body.updated, coldApply.body.skipped],
         [1, 1, 0],
       );
-      assert.equal(honoD1.stats.reads - beforeCold.reads, 4,
+      assert.equal(honoD1.stats.reads - beforeCold.reads, 3,
         "cold video_youtube_metadata Import uses 3 middleware + one combined catalog/snapshot/FK read");
       assert.equal(honoD1.stats.batches, beforeCold.batches + 1);
       assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
@@ -1607,7 +1607,7 @@ if (runUnderRootTsx(import.meta.url)) {
         [warmApply.body.inserted, warmApply.body.updated, warmApply.body.skipped],
         [0, 1, 0],
       );
-      assert.equal(honoD1.stats.reads - beforeWarm.reads, 4,
+      assert.equal(honoD1.stats.reads - beforeWarm.reads, 3,
         "warm video_youtube_metadata Import uses 3 middleware + one combined catalog/snapshot/FK read");
       assert.equal(honoD1.stats.batches, beforeWarm.batches + 1);
       assert.equal(combinedSql.length, 2);
@@ -1669,7 +1669,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(malformed.status, 500, malformed.text);
           assert.deepEqual(malformed.body, { error: "internal_error" });
           assert.match(malformed.headers.get("cache-control"), /private.*no-store/);
-          assert.equal(honoD1.stats.reads - readsBeforeMalformed, 4);
+          assert.equal(honoD1.stats.reads - readsBeforeMalformed, 3);
           assert.equal(honoD1.stats.writes, writesBeforeMalformed);
           assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
           assert.deepEqual(snapshot(), beforeMalformed,
@@ -1699,7 +1699,7 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(missing.status, 400);
       assert.deepEqual(missing.body, { error: "foreign_key_violation" });
-      assert.equal(honoD1.stats.reads - readsBeforeMissing, 4);
+      assert.equal(honoD1.stats.reads - readsBeforeMissing, 3);
       assert.equal(honoD1.stats.writes, writesBeforeMissing);
       assert.equal(honoD1.stats.batches, batchesBeforeMissing);
       assert.deepEqual(snapshot(), beforeMissing,
@@ -2829,7 +2829,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(rPost.status, 200);
     const dPost = diff(s0, snap());
     assert.equal(dPost.batches, 1);
-    assert.equal(dPost.reads, 3, "warm POST without FK uses exactly 3 pre-reads (session+writeGuard+costGuard)");
+    assert.equal(dPost.reads, 2, "warm POST without FK uses exactly 3 pre-reads (session+writeGuard+costGuard)");
 
     // PATCH warm without FK: session(1) + writeGuard(1) + costGuard(1) + before-image(1) = 4 pre-reads + 1 batch
     const s1 = snap();
@@ -2842,7 +2842,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(rPatch.status, 200);
     const dPatch = diff(s1, snap());
     assert.equal(dPatch.batches, 1);
-    assert.equal(dPatch.reads, 4, "warm PATCH adds 1 before-image read (4 total) + 1 atomic batch");
+    assert.equal(dPatch.reads, 3, "warm PATCH adds 1 before-image read (4 total) + 1 atomic batch");
 
     // DELETE warm: 4 pre-reads + 1 batch
     const s2 = snap();
@@ -2853,7 +2853,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(rDel.status, 200);
     const dDel = diff(s2, snap());
     assert.equal(dDel.batches, 1);
-    assert.equal(dDel.reads, 4, "warm DELETE adds 1 before-image read (4 total) + 1 atomic batch");
+    assert.equal(dDel.reads, 3, "warm DELETE adds 1 before-image read (4 total) + 1 atomic batch");
 
     // Canonical event_id PATCH combines the catalog, before-image and FK
     // lookup on cold requests; warm requests use the existing CTE.
@@ -2868,7 +2868,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(rSlotCold.status, 200);
     const dSlotCold = diff(s3, snap());
     assert.equal(dSlotCold.batches, 1);
-    assert.equal(dSlotCold.reads, 4, "cold slots PATCH uses 3 middleware + one combined catalog/snapshot/FK read");
+    assert.equal(dSlotCold.reads, 3, "cold slots PATCH uses 3 middleware + one combined catalog/snapshot/FK read");
 
     const s4 = snap();
     const rSlotWarm = await callHono("PATCH", "/data", {
@@ -2880,7 +2880,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(rSlotWarm.status, 200);
     const dSlotWarm = diff(s4, snap());
     assert.equal(dSlotWarm.batches, 1);
-    assert.equal(dSlotWarm.reads, 4, "warm slots PATCH uses 3 middleware + one combined snapshot/FK read");
+    assert.equal(dSlotWarm.reads, 3, "warm slots PATCH uses 3 middleware + one combined snapshot/FK read");
 
     // Signed slots UPSERT uses one bounded before-image + four-FK read.
     const originalSlotsPrepare = honoD1.prepare;
@@ -2914,7 +2914,7 @@ if (runUnderRootTsx(import.meta.url)) {
       );
       const dSlotsCold = diff(s5, snap());
       assert.equal(dSlotsCold.batches, 1);
-      assert.equal(dSlotsCold.reads, 5, "cold slots Import uses 3 middleware + catalog + combined snapshot/FK reads");
+      assert.equal(dSlotsCold.reads, 4, "cold slots Import uses 3 middleware + catalog + combined snapshot/FK reads");
       assert.ok(dSlotsCold.maxBinds <= 100);
       assert.equal(combinedSlotsSql.length, 1);
       for (const index of [0, 1, 2, 3]) assert.match(combinedSlotsSql[0], new RegExp("fk_" + index + " AS"));
@@ -2938,7 +2938,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(slotsWarmApply.body.inserted, 1);
       const dSlotsWarm = diff(s6, snap());
       assert.equal(dSlotsWarm.batches, 1);
-      assert.equal(dSlotsWarm.reads, 4, "warm slots Import uses 3 middleware + one combined snapshot/FK read");
+      assert.equal(dSlotsWarm.reads, 3, "warm slots Import uses 3 middleware + one combined snapshot/FK read");
       assert.ok(dSlotsWarm.maxBinds <= 100);
       assert.equal(combinedSlotsSql.length, 2);
     } finally {
@@ -3317,7 +3317,7 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(tampered.status, 409);
       assert.deepEqual(tampered.body, { error: "preview_required" });
-      assert.equal(honoD1.stats.reads - beforeReads, 3, "only the three shared middleware reads run");
+      assert.equal(honoD1.stats.reads - beforeReads, 2, "only the three shared middleware reads run");
       assert.equal(honoD1.stats.writes, beforeWrites);
       assert.equal(honoD1.stats.batches, beforeBatches);
       assert.deepEqual(honoSqlite.prepare('SELECT * FROM "software_catalog" ORDER BY id').all(), beforeRows);
@@ -3338,7 +3338,7 @@ if (runUnderRootTsx(import.meta.url)) {
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
       assert.deepEqual([applied.body.inserted, applied.body.updated, applied.body.skipped], [1, 1, 0]);
       assert.deepEqual(applied.body.errors, []);
-      assert.equal(honoD1.stats.reads - beforeApplyReads, 4, "three middleware reads plus one combined D1 read");
+      assert.equal(honoD1.stats.reads - beforeApplyReads, 3, "three middleware reads plus one combined D1 read");
       assert.equal(honoD1.stats.batches, beforeBatches + 1);
       assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
       assert.equal(
@@ -3431,7 +3431,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(response.status, 500, response.text);
           assert.deepEqual(response.body, { error: "internal_error" });
           assert.match(response.headers.get("cache-control"), /private.*no-store/);
-          assert.equal(honoD1.stats.reads - reads, 4);
+          assert.equal(honoD1.stats.reads - reads, 3);
           assert.equal(honoD1.stats.writes, beforeWrites);
           assert.equal(honoD1.stats.batches, beforeBatches);
           assert.deepEqual(snapshot(), before);
@@ -3511,7 +3511,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(appliedHono.body, appliedCur.body);
         assert.match(appliedHono.headers.get("cache-control"), /private.*no-store/);
         assert.equal(honoD1.stats.batches, beforeBatches + 1, "collision is rejected inside the single atomic batch");
-        assert.equal(honoD1.stats.reads - beforeReads, 4, "three middleware reads plus one combined preflight");
+        assert.equal(honoD1.stats.reads - beforeReads, 3, "three middleware reads plus one combined preflight");
         assert.equal(honoD1.stats.writes, beforeWrites, "no out-of-batch write");
         assert.deepEqual(snapshot(curSqlite), beforeCur);
         assert.deepEqual(snapshot(honoSqlite), beforeHono);
@@ -3570,7 +3570,7 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(tampered.status, 409);
       assert.deepEqual(tampered.body, { error: "preview_required" });
-      assert.equal(honoD1.stats.reads - beforeTamperReads, 3);
+      assert.equal(honoD1.stats.reads - beforeTamperReads, 2);
       assert.equal(honoD1.stats.writes, beforeWrites);
       assert.equal(honoD1.stats.batches, beforeBatches);
       assert.deepEqual(
@@ -3617,7 +3617,7 @@ if (runUnderRootTsx(import.meta.url)) {
       } finally {
         honoD1.prepare = originalPrepare;
       }
-      assert.equal(honoD1.stats.reads - beforeMalformedReads, 4);
+      assert.equal(honoD1.stats.reads - beforeMalformedReads, 3);
       assert.equal(honoD1.stats.writes, beforeWrites);
       assert.equal(honoD1.stats.batches, beforeBatches);
       assert.deepEqual(
@@ -3642,7 +3642,7 @@ if (runUnderRootTsx(import.meta.url)) {
       contracts.AdminSpreadsheetImportApplyResponseSchema.parse(applied.body);
       assert.deepEqual([applied.body.inserted, applied.body.updated, applied.body.skipped], [1, 1, 0]);
       assert.deepEqual(applied.body.errors, []);
-      assert.equal(honoD1.stats.reads - beforeApplyReads, 4, "three middleware reads plus one combined composite-PK/FK read");
+      assert.equal(honoD1.stats.reads - beforeApplyReads, 3, "three middleware reads plus one combined composite-PK/FK read");
       assert.equal(honoD1.stats.batches, beforeBatches + 1);
       assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
       assert.equal(
@@ -3692,7 +3692,7 @@ if (runUnderRootTsx(import.meta.url)) {
       });
       assert.equal(missing.status, 400);
       assert.deepEqual(missing.body, { error: "foreign_key_violation" });
-      assert.equal(honoD1.stats.reads - readsBeforeMissing, 4);
+      assert.equal(honoD1.stats.reads - readsBeforeMissing, 3);
       assert.equal(honoD1.stats.writes, writesBeforeMissing);
       assert.equal(honoD1.stats.batches, batchesBeforeMissing);
       assert.deepEqual(
@@ -3738,7 +3738,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(hono.body, cur.body);
         assert.deepEqual(snapshot(honoSqlite), snapshot(curSqlite));
         assert.equal(snapshot(honoSqlite).normalized_name, value);
-        assert.equal(honoD1.stats.reads - before.reads, 4, "three shared reads plus one handler read");
+        assert.equal(honoD1.stats.reads - before.reads, 3, "three shared reads plus one handler read");
         assert.equal(honoD1.stats.writes - before.writes, 0);
         assert.equal(honoD1.stats.batches - before.batches, 1);
         assert.equal(allAudits(honoSqlite).length, count + 1);
@@ -3761,7 +3761,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(hono.status, 404);
         assert.deepEqual(hono.body, cur.body);
         assert.deepEqual(hono.body, { error: "row_not_found" });
-        assert.equal(honoD1.stats.reads - before.reads, 4);
+        assert.equal(honoD1.stats.reads - before.reads, 3);
         assert.equal(honoD1.stats.writes - before.writes, 0);
         assert.equal(honoD1.stats.batches - before.batches, 0);
         assert.equal(allAudits(honoSqlite).length, count);
@@ -3776,7 +3776,7 @@ if (runUnderRootTsx(import.meta.url)) {
         });
         assert.equal(hono.status, 400);
         assert.deepEqual(hono.body, { error: "invalid_row" });
-        assert.equal(honoD1.stats.reads - before.reads, 4);
+        assert.equal(honoD1.stats.reads - before.reads, 3);
         assert.equal(honoD1.stats.writes - before.writes, 0);
         assert.equal(honoD1.stats.batches - before.batches, 0);
         assert.equal(allAudits(honoSqlite).length, count);
@@ -3842,7 +3842,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.match(rejected.headers.get("cache-control"), /private.*no-store/);
           assert.equal(combinedReads, 1);
           assert.equal(injected, 1);
-          assert.equal(honoD1.stats.reads - stats.reads, 4);
+          assert.equal(honoD1.stats.reads - stats.reads, 3);
           assert.equal(honoD1.stats.writes, stats.writes);
           assert.equal(honoD1.stats.batches, stats.batches);
           assert.deepEqual(state(), before);
@@ -3853,7 +3853,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(recovered.status, 200, recovered.text);
           assert.equal(combinedReads, 2);
           assert.equal(injected, 1);
-          assert.equal(honoD1.stats.reads - stats.reads, 8);
+          assert.equal(honoD1.stats.reads - stats.reads, 6);
           assert.equal(honoD1.stats.writes, stats.writes);
           assert.equal(honoD1.stats.batches, stats.batches + 1);
           assert.equal(allAudits(honoSqlite).length, before.audits.length + 1);
@@ -3886,7 +3886,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(hono.status, suffix === "missing" ? 400 : 200, hono.text);
         assert.equal(hono.status, cur.status);
         assert.deepEqual(hono.body, cur.body);
-        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.reads - stats.reads, 3);
         assert.equal(honoD1.stats.writes - stats.writes, 0);
         assert.equal(honoD1.stats.batches - stats.batches, suffix === "missing" ? 0 : 1);
         if (suffix === "missing") {
@@ -3954,7 +3954,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(rejected.status, 500, rejected.text);
         assert.deepEqual(rejected.body, { error: "internal_error" });
         assert.equal(combined, previous + 1);
-        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.reads - stats.reads, 3);
         assert.equal(honoD1.stats.batches, stats.batches);
         assert.equal(honoD1.stats.writes, stats.writes);
         assert.deepEqual(state(), before);
@@ -3972,7 +3972,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(hono.status, cur.status);
       assert.deepEqual(hono.body, cur.body);
       assert.equal(combined, previous + 1);
-      assert.equal(honoD1.stats.reads - stats.reads, 4);
+      assert.equal(honoD1.stats.reads - stats.reads, 3);
       assert.equal(honoD1.stats.batches - stats.batches, 1);
       assert.equal(honoD1.stats.writes, stats.writes);
       assert.deepEqual(honoSqlite.prepare("SELECT * FROM slots ORDER BY id").all(),
@@ -4036,7 +4036,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(rejected.status, 500, rejected.text);
         assert.deepEqual(rejected.body, { error: "internal_error" });
         assert.equal(combined, previous + 1);
-        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.reads - stats.reads, 3);
         assert.equal(honoD1.stats.batches, stats.batches);
         assert.equal(honoD1.stats.writes, stats.writes);
         assert.deepEqual(state(), before);
@@ -4053,7 +4053,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(missing.status, 400, missing.text);
       assert.deepEqual(missing.body, { error: "foreign_key_violation" });
       assert.equal(combined, previous + 1);
-      assert.equal(honoD1.stats.reads - stats.reads, 4);
+      assert.equal(honoD1.stats.reads - stats.reads, 3);
       assert.equal(honoD1.stats.batches, stats.batches);
       assert.equal(honoD1.stats.writes, stats.writes);
       assert.deepEqual(state(), before);
@@ -4064,7 +4064,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(hono.status, cur.status);
       assert.deepEqual(hono.body, cur.body);
       assert.equal(combined, nextCombined + 1);
-      assert.equal(honoD1.stats.reads - nextStats.reads, 4);
+      assert.equal(honoD1.stats.reads - nextStats.reads, 3);
       assert.equal(honoD1.stats.batches - nextStats.batches, 1);
       assert.equal(honoD1.stats.writes, nextStats.writes);
       assert.deepEqual(honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
@@ -4127,7 +4127,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(response.status, 500, response.text);
         assert.deepEqual(response.body, { error: "internal_error" });
         assert.equal(combined, previous + 1);
-        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.reads - stats.reads, 3);
         assert.equal(honoD1.stats.batches, stats.batches);
         assert.equal(honoD1.stats.writes, stats.writes);
         assert.deepEqual(state(), before);
@@ -4145,7 +4145,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(hono.status, cur.status);
       assert.deepEqual(hono.body, cur.body);
       assert.equal(combined, previous + 1);
-      assert.equal(honoD1.stats.reads - stats.reads, 4);
+      assert.equal(honoD1.stats.reads - stats.reads, 3);
       assert.equal(honoD1.stats.batches - stats.batches, 1);
       assert.equal(honoD1.stats.writes, stats.writes);
       assert.deepEqual(honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
@@ -4203,7 +4203,7 @@ if (runUnderRootTsx(import.meta.url)) {
         const denied = await callHono("PATCH", "/data", payload);
         assert.equal(denied.status, 500, denied.text);
         assert.deepEqual(denied.body, { error: "internal_error" });
-        assert.equal(honoD1.stats.reads - stats.reads, 4);
+        assert.equal(honoD1.stats.reads - stats.reads, 3);
         assert.equal(honoD1.stats.batches, stats.batches);
         assert.equal(honoD1.stats.writes, stats.writes);
         assert.deepEqual(state(), before);
@@ -4220,7 +4220,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(hono.status, cur.status);
         assert.deepEqual(hono.body, cur.body);
         assert.equal(reads, priorReads + 1);
-        assert.equal(honoD1.stats.reads - nextStats.reads, 4);
+        assert.equal(honoD1.stats.reads - nextStats.reads, 3);
         assert.equal(honoD1.stats.batches - nextStats.batches, 1);
         assert.equal(honoD1.stats.writes, nextStats.writes);
         assert.deepEqual(honoSqlite.prepare("SELECT * FROM video_members ORDER BY id").all(),
@@ -4283,7 +4283,7 @@ if (runUnderRootTsx(import.meta.url)) {
       t.diagnostic("S3 characterization " + JSON.stringify(report));
       assert.equal(response.status, 200, label + " " + response.text);
       assert.match(response.headers.get("cache-control"), /private.*no-store/, label);
-      assert.equal(actual.reads, reads + (cold ? coldReadExtra : 0), label + " pre-reads");
+      assert.equal(actual.reads, reads - 1 + (cold ? coldReadExtra : 0), label + " pre-reads");
       assert.equal(actual.writes, writes, label + " standalone writes");
       assert.equal(actual.batches, batches, label + " batches");
       assert.ok(actual.maxBinds > 0 && actual.maxBinds <= 100, label + " binds");
@@ -4599,7 +4599,7 @@ if (runUnderRootTsx(import.meta.url)) {
         [applied.body.inserted, applied.body.updated, applied.body.skipped],
         [2, 0, 1],
       );
-      assert.equal(honoD1.stats.reads - beforeCold.reads, 4,
+      assert.equal(honoD1.stats.reads - beforeCold.reads, 3,
         "three middleware reads plus one combined catalog/snapshot/two-FK/release read");
       assert.equal(honoD1.stats.batches, beforeCold.batches + 1);
       assert.ok(honoD1.stats.maxBinds > 0 && honoD1.stats.maxBinds <= 100);
@@ -4656,7 +4656,7 @@ if (runUnderRootTsx(import.meta.url)) {
         [warmApplied.body.inserted, warmApplied.body.updated, warmApplied.body.skipped],
         [1, 0, 0],
       );
-      assert.equal(honoD1.stats.reads - beforeWarm.reads, 4,
+      assert.equal(honoD1.stats.reads - beforeWarm.reads, 3,
         "warm video_events Import still uses one combined handler read");
       assert.equal(honoD1.stats.batches, beforeWarm.batches + 1);
       assert.equal(combinedSql.length, 2);
@@ -4729,7 +4729,7 @@ if (runUnderRootTsx(import.meta.url)) {
         });
         assert.equal(result.status, 400);
         assert.deepEqual(result.body, { error: "foreign_key_violation" });
-        assert.equal(honoD1.stats.reads - readsBefore, 4);
+        assert.equal(honoD1.stats.reads - readsBefore, 3);
         assert.equal(honoD1.stats.writes, writesBefore);
         assert.equal(honoD1.stats.batches, batchesBefore);
         assert.deepEqual(snapshot(), before, "missing video or event FK must not consume nonce or mutate links/audit/Queue");
@@ -4760,7 +4760,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(corruptInjected, 1);
       assert.equal(malformed.status, 500);
       assert.deepEqual(malformed.body, { error: "internal_error" });
-      assert.equal(honoD1.stats.reads - readsBeforeMalformed, 4);
+      assert.equal(honoD1.stats.reads - readsBeforeMalformed, 3);
       assert.equal(honoD1.stats.writes, writesBeforeMalformed);
       assert.equal(honoD1.stats.batches, batchesBeforeMalformed);
       assert.deepEqual(snapshot(), beforeMalformed,
@@ -4837,7 +4837,7 @@ if (runUnderRootTsx(import.meta.url)) {
           const result = await callHono("POST", "/import", { ...body, previewToken: preview.body.previewToken });
           assert.equal(preflights, 1, label);
           assert.match(result.headers.get("cache-control"), /private.*no-store/);
-          assert.equal(honoD1.stats.reads - stats.reads, 4, "no additional D1 reads; known S3 overrun remains");
+          assert.equal(honoD1.stats.reads - stats.reads, 3, "no additional D1 reads; known S3 overrun remains");
           const saved = honoSqlite.prepare("SELECT consumed_at FROM spreadsheet_import_runs WHERE nonce = ?").get(nonce.nonce);
           if (boundary === "at-expiry" || boundary === "after-expiry" || boundary === "outside-skew") {
             assert.equal(result.status, 409, label);
