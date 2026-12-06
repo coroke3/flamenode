@@ -26,9 +26,27 @@ const OVER_BUDGET = "video_admin_member_d1_read_limit_exceeded";
  * than attempting to parse arbitrary multi-statement or write-capable SQL.
  * This is deliberately narrower than generic SQLite syntax.
  */
+function hasUnquotedSemicolon(sql: string): boolean {
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (inSingle) {
+      if (ch === "'") {
+        if (sql[i + 1] === "'") i++;
+        else inSingle = false;
+      }
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === ";") {
+      return true;
+    }
+  }
+  return inSingle;
+}
+
 function assertReadOnlySql(sql: string): void {
   if (typeof sql !== "string" || !/^\s*select\b/i.test(sql) ||
-      sql.includes(";") ||
+      hasUnquotedSemicolon(sql) ||
       // SQLite may expose side-effect functions through SELECT, including
       // quoted function identifiers. SA-085 only runs fixed D1 lookup SQL;
       // reject these names even inside literals/comments rather than trying

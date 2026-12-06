@@ -252,8 +252,8 @@ test("MIG-0650 U03bq authentic guard stack uses one per-request metered D1 facad
       const before = s.d1.stats.reads;
       const response = await s.send(valid());
       assert.equal(response.status, 501, "the unmounted SA-085 writer remains disabled");
-      assert.equal(s.d1.stats.reads - before, 3,
-        "actor/TOS, CostGuard and authoritative video SELECT each use one D1 read");
+      assert.equal(s.d1.stats.reads - before, 2,
+        "joined actor/TOS+CostGuard and authoritative video SELECT each use one D1 read");
       assert.equal(observed.length, i + 1);
       assert.notStrictEqual(observed[i], s.d1, "session receives the read-only facade, not raw DB");
       assert.deepEqual(Reflect.ownKeys(observed[i]), [], "raw DB properties remain hidden");
