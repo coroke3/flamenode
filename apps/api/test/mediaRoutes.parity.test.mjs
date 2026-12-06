@@ -48,6 +48,7 @@ function bindings({ allowed = 1, row = validRow, r2Fail = false, r2Missing = fal
                       user_role: "user",
                       user_is_banned: sessionUser.banned ? 1 : 0,
                       user_active_x_user_id: sessionUser.xId,
+                      user_active_x_id_invalid: 0,
                     }
                     : null;
                 }
