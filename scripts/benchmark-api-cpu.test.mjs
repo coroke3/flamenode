@@ -6047,6 +6047,10 @@ test("MIG-0639: ordered GET/playlist/HEAD replay preserves changed or missing ET
 
 test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () => {
   assert.deepEqual(requireInspectorResult({ id: 1, result: {} }, "Profiler.start"), {});
+  assert.deepEqual(requireInspectorResult({ id: 1 }, "Profiler.enable", { allowEmptyResult: true }), {});
+  for (const badVoid of [{ id: 1, error: { code: -32000 } }, { id: 1, method: "Profiler.enable" }, { id: 1, result: null }]) {
+    assert.throws(() => requireInspectorResult(badVoid, "Profiler.enable", { allowEmptyResult: true }), /Profiler\.enable failed/);
+  }
   const validProfile = {
     startTime: 100, endTime: 10_100,
     nodes: [
@@ -6247,7 +6251,7 @@ test("MIG-0639: CDP profiler commands and CPU profile receipts fail closed", () 
 
   const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "benchmark-api-cpu.mjs"), "utf8");
   const runStart = source.indexOf('const run = async (spec, rec = null, firstBuild = null) => {');
-  const start = source.indexOf('requireInspectorResult(await call("Profiler.start"), "Profiler.start");', runStart);
+  const start = source.indexOf('requireInspectorResult(await call("Profiler.start"), "Profiler.start", { allowEmptyResult: true });', runStart);
   const request = source.indexOf('res = await fetchWithDeadline(base + spec.path, {', start);
   const body = source.indexOf('buf = await res.arrayBuffer();', request);
   const stop = source.indexOf('stopResult = requireInspectorResult(await call("Profiler.stop"), "Profiler.stop");', body);

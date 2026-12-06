@@ -362,14 +362,18 @@ export function validateCpuProfilerCalibration(rows) {
  * Require a successful Chrome DevTools Protocol response envelope. A command
  * that returns an error or omits its result cannot be used as CPU evidence.
  */
-export function requireInspectorResult(reply, method) {
+export function requireInspectorResult(reply, method, options = {}) {
   if (!reply || typeof reply !== "object" || Array.isArray(reply)
-    || !Number.isSafeInteger(reply.id) || reply.id < 1) {
+    || !Number.isSafeInteger(reply.id) || reply.id < 1
+    || reply.method !== undefined) {
     throw new Error(`${method} failed: malformed inspector response`);
   }
   if (reply.error !== undefined) throw new Error(`${method} failed: inspector error`);
+  if (options.allowEmptyResult === true && reply.result === undefined) {
+    return {};
+  }
   if (!reply.result || typeof reply.result !== "object" || Array.isArray(reply.result)) {
-    throw new Error(`${method} failed: missing inspector result`);
+    throw new Error(`${method} failed: missing inspector result (keys=${Object.keys(reply).join(",")})`);
   }
   return reply.result;
 }
@@ -5088,10 +5092,11 @@ async function createWranglerTarget(plan, opts) {
         handshakeTimeout,
       }),
       initSession: async (session) => {
-        requireInspectorResult(await session.call("Profiler.enable"), "Profiler.enable");
+        requireInspectorResult(await session.call("Profiler.enable"), "Profiler.enable", { allowEmptyResult: true });
         requireInspectorResult(
           await session.call("Profiler.setSamplingInterval", { interval: SAMPLING_US }),
           "Profiler.setSamplingInterval",
+          { allowEmptyResult: true },
         );
       },
       assertWorkerRunning,
@@ -5123,7 +5128,7 @@ async function createWranglerTarget(plan, opts) {
       await requireBenchmarkOkReceipt(reg, "script upload");
       headers.set("x-bench-script", id);
     }
-    requireInspectorResult(await call("Profiler.start"), "Profiler.start");
+    requireInspectorResult(await call("Profiler.start"), "Profiler.start", { allowEmptyResult: true });
     let res, requestProvenance, buf, stopResult;
     try {
       res = await fetchWithDeadline(base + spec.path, {
