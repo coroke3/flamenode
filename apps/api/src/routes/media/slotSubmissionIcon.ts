@@ -7,7 +7,13 @@ import {
 } from "@flamenode/domain/slots/slotIdentity";
 import {
   getPublicMediaNamespace,
+  getMediaByteCacheKey,
+  discardUnusedCacheResponseBody,
   isPublicMediaObjectSafe,
+  readCachedMediaBytes,
+  isCompleteCachedMediaRepresentation,
+  isIdentityMediaContentEncoding,
+  isValidMediaEtag,
   normalizePublicMediaContentType,
   PUBLIC_MEDIA_CACHE_CONTROL,
 } from "./publicMedia.ts";
@@ -69,7 +75,12 @@ SELECT
   s.x_user_id AS slot_x_user_id,
   e.slot_visibility_mode,
   e.visibility_status AS event_visibility_status,
-  v.creator_icon_url
+  CASE
+    WHEN e.slot_visibility_mode = 'public_name'
+      AND v.visibility_status IS NOT 'public'
+    THEN NULL
+    ELSE v.creator_icon_url
+  END AS creator_icon_url
 FROM slots s
 INNER JOIN events e ON e.id = s.event_id
 LEFT JOIN videos v ON v.id = s.video_id
@@ -154,8 +165,9 @@ export async function probeSlotSubmissionIcon(
     row = await env.DB.prepare(SLOT_SUBMISSION_ICON_LOOKUP_SQL)
       .bind(slotId)
       .first<SlotSubmissionIconLookupRow>();
-  } catch (error) {
-    console.error("[slot-submission-icon] D1 lookup failed", error);
+  } catch {
+    // Provider exceptions may contain private SQL, bindings or credentials.
+    console.error("[slot-submission-icon] D1 lookup failed");
     return { kind: "unavailable" };
   }
 
@@ -221,46 +233,81 @@ export async function serveSlotSubmissionIconRow(
     "default" in caches
       ? (caches as unknown as { default: Cache }).default
       : null;
-  const encodedR2Key = r2Key.split("/").map(encodeURIComponent).join("/");
-  const cacheKey = cache && request
-    ? new Request(`${new URL(request.url).origin}/slot-icon/${encodedR2Key}`, {
-        method: "GET",
-      })
-    : null;
+  const cacheKey = cache ? getMediaByteCacheKey(request, r2Key, "slot") : null;
 
   if (cache && cacheKey) {
+    let hit: Response | null | undefined;
     try {
-      const hit = await cache.match(cacheKey);
-      if (hit) return hit;
+      hit = await cache.match(cacheKey);
+      if (hit?.status === 200 && hit.body && isCompleteCachedMediaRepresentation(hit.headers)) {
+        // Cache API metadata is untrusted. Rebuild only the public image headers,
+        // and enforce the same streamed byte ceiling as the origin media route.
+        const contentType = normalizePublicMediaContentType(hit.headers.get("content-type"));
+        const etag = hit.headers.get("etag");
+        if (contentType && isValidMediaEtag(etag)) {
+          const bytes = await readCachedMediaBytes(hit.body, hit.headers.get("content-length"));
+          if (bytes) {
+            return new Response(bytes, {
+              status: 200,
+              headers: {
+                "content-type": contentType,
+                etag,
+                "cache-control": cacheControl,
+                "x-content-type-options": "nosniff",
+              },
+            });
+          }
+        }
+      }
     } catch {
       // cache match failed (best effort)
+    } finally {
+      discardUnusedCacheResponseBody(hit);
     }
   }
 
   let obj: R2ObjectBody | null;
   try {
     obj = await env.BUCKET.get(r2Key);
-  } catch (error) {
-    console.error("[slot-submission-icon] R2 read failed", error);
+  } catch {
+    // Provider exceptions may contain private SQL, bindings or credentials.
+    console.error("[slot-submission-icon] R2 read failed");
     return mediaUnavailableResponse("Media storage unavailable");
   }
   if (!obj) return mediaNotFoundResponse();
 
-  const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
-  if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
-    await cancelR2BodyBestEffort(obj);
-    return mediaNotFoundResponse();
-  }
+  let response: Response;
+  try {
+    const contentType = normalizePublicMediaContentType(obj.httpMetadata?.contentType);
+    // R2 stores HTTP encoding metadata separately from the body. This route
+    // does not decode it or forward that header. Reject before returning any
+    // bytes, validating an ETag, or creating a public cache copy.
+    if (!isIdentityMediaContentEncoding(obj.httpMetadata?.contentEncoding)) {
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return mediaNotFoundResponse();
+    }
+    if (!contentType || !isPublicMediaObjectSafe({ size: obj.size, contentType })) {
+      void cancelR2BodyBestEffort(obj).catch(() => undefined);
+      return mediaNotFoundResponse();
+    }
 
-  const headers = new Headers();
-  headers.set("content-type", contentType);
-  headers.set("etag", obj.httpEtag);
-  headers.set("cache-control", cacheControl);
-  headers.set("x-content-type-options", "nosniff");
-  const response = new Response(obj.body, { headers });
+    const headers = new Headers();
+    headers.set("content-type", contentType);
+    headers.set("etag", obj.httpEtag);
+    headers.set("cache-control", cacheControl);
+    headers.set("x-content-type-options", "nosniff");
+    response = new Response(obj.body, { headers });
+  } catch (error) {
+    // Header/response construction failed before ownership was transferred to the response.
+    // Do not await cancellation here: a pending cleanup must not delay the original failure.
+    void cancelR2BodyBestEffort(obj).catch(() => undefined);
+    throw error;
+  }
   if (cache && cacheKey) {
     try {
-      await cachePublicResponse(cache, cacheKey, response.clone(), options?.waitUntil);
+      const cacheCopy = response.clone();
+      cacheCopy.headers.set("cache-control", "public, max-age=0, s-maxage=604800");
+      await cachePublicResponse(cache, cacheKey, cacheCopy, options?.waitUntil);
     } catch {
       // cache put failed (best effort)
     }
