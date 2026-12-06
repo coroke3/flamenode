@@ -38,9 +38,9 @@ import {
   type SnapshotManifest,
 } from "../src/lib/publicDataLoader.ts";
 import { eventReleaseObjectKey } from "../../../src/lib/publicData/staticEventDetailCore.ts";
-import { mirrorTables } from "./mirrorTables.ts";
+import { mirrorTables, type MirrorTableReport } from "./mirrorTables.ts";
 import { isFixedSnapshotRead } from "./snapshotReadPolicy.ts";
-import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader } from "./readPublicData.ts";
+import { D1_HTTP_ENV, MAX_D1_HTTP_STATEMENTS_OVERRIDE, isReadOnlyStatement, openD1HttpReader, type D1ReadReceipt } from "./readPublicData.ts";
 import { DEFAULT_R2_BUILD_BUCKET, readR2Json } from "./readR2Object.ts";
 
 // Keep legacy route-safe IDs (including a leading '_' or '-') while
@@ -128,6 +128,10 @@ export interface ProduceInput {
   nowSec?: number;
   /** Parsed `analytics/trending.json` (GA4 sync output; not derivable from D1). Absent = trending is not produced. */
   trending?: unknown;
+  /** Optional build-only D1 reader scope/receipt hooks; never used by Worker request code. */
+  setD1ReadScope?: (scope: string) => void;
+  getD1ReadReceipts?: () => D1ReadReceipt[];
+  getD1ResponseBytes?: () => number;
 }
 
 export interface ProducedSnapshot {
@@ -307,11 +311,33 @@ function assertSafeSnapshotWriteTargets(
   }
 }
 
+export interface SnapshotInventoryReport {
+  /** Route-safe, admitted public source IDs after bounded inventory validation. */
+  publicEvents: number;
+  publicVideos: number;
+  indexedCreators: number;
+  builtCreators: number;
+  skippedCreators: number;
+  blockedCreators: number;
+  hiddenEvents: number;
+  hiddenVideos: number;
+  blockedKeys: number;
+  mirroredRows: number;
+}
+
 export interface ProduceReport {
   generation: string;
   keys: number;
   bytes: number;
   d1Statements: number;
+  /** Decoded D1 REST response-body bytes consumed; null for local SQLite inputs. */
+  d1ResponseBytes: number | null;
+  /** Scoped D1 REST request/byte receipts; labels only, no SQL, binds or row data. */
+  d1ReadReceipts: D1ReadReceipt[];
+  /** Per-table/page mirror receipts, including the terminal empty page. */
+  mirrorTables: Record<string, MirrorTableReport>;
+  /** Exact bounded inventory counts used to assemble the public/blocked manifest. */
+  inventory: SnapshotInventoryReport;
   creators: number;
   /** batched: rows copied by the event/video table mirror. */
   mirroredRows: number;
@@ -362,6 +388,21 @@ function countingDb(db: D1Like, counter: { n: number }): D1Like {
 /** Fixed part of a batched run is about 45 statements; creators add about 3 per `creatorsPerQuery` plus profile chunks. */
 export const DEFAULT_MAX_REMOTE_STATEMENTS = MAX_D1_HTTP_STATEMENTS_OVERRIDE;
 
+// An adapter failure is not an empty read. The REST reader already checks
+// its transport envelope; enforce this at the programmatic D1 boundary too.
+// Keep valid adapter metadata and row values unchanged.
+function requireSnapshotReadReceipt(result: unknown): { results: Record<string, unknown>[] } {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new Error("snapshot producer: invalid query result receipt");
+  }
+  const receipt = result as { results?: unknown; success?: unknown };
+  if ((receipt.success !== undefined && receipt.success !== true) ||
+      !Array.isArray(receipt.results)) {
+    throw new Error("snapshot producer: invalid query result receipt");
+  }
+  return receipt as { results: Record<string, unknown>[] };
+}
+
 /** Counts terminal read attempts, refuses anything that is not a single SELECT/WITH and enforces the cap. */
 export function limitedDb(db: D1Like, counter: { n: number }, max: number, admit?: typeof isFixedSnapshotRead): D1Like {
   const assertBudget = () => {
@@ -387,7 +428,7 @@ export function limitedDb(db: D1Like, counter: { n: number }, max: number, admit
           assertBudget();
           counter.n += 1;
           const bound = db.prepare(sql).bind(...params) as { all(): Promise<{ results?: unknown[] }> };
-          return bound.all();
+          return requireSnapshotReadReceipt(await bound.all());
         },
       });
       return statement();
@@ -448,51 +489,77 @@ export function overlayDb(remote: D1Like, local: D1Like): D1Like {
     prepare(sql: string) {
       if (isLocalTrackingStatement(sql)) return local.prepare(sql);
       const base = remote.prepare(sql);
-      let bound: { all(): Promise<{ results?: unknown[] }> } | null = null;
-      const statement = {
+      // Preserve limitedDb's independent bind receipts through the overlay.
+      // A later bind must not change the parameters of an earlier statement.
+      type RemoteStatement = {
+        bind(...values: unknown[]): RemoteStatement;
+        all(): Promise<{ results?: unknown[] }>;
+        first(): Promise<unknown>;
+      };
+      const statement = (params: unknown[] = []): RemoteStatement => ({
         bind(...values: unknown[]) {
-          bound = base.bind(...values) as typeof bound;
-          return statement;
+          return statement(values);
         },
         async all() {
-          return (bound ?? (base.bind() as typeof bound))!.all();
+          const bound = base.bind(...params) as { all(): Promise<{ results?: unknown[] }> };
+          return requireSnapshotReadReceipt(await bound.all());
         },
         async first() {
-          const rows = (await statement.all()).results ?? [];
-          return rows[0] ?? null;
+          const receipt = requireSnapshotReadReceipt(await (base.bind(...params) as { all(): Promise<{ results?: unknown[] }> }).all());
+          return receipt.results[0] ?? null;
         },
-      };
-      return statement as never;
+      });
+      return statement() as never;
     },
   };
 }
 
+interface OwnedScratchDb extends D1Like {
+  close(): void;
+}
+
+/** Try every owned close, even if an earlier close fails. Preserve the
+ * original build failure instead of replacing it with a cleanup failure. */
+function closeOwnedScratch(databases: readonly { close(): void }[], buildFailed: boolean): void {
+  const errors: unknown[] = [];
+  for (let i = databases.length - 1; i >= 0; i--) {
+    try { databases[i].close(); } catch (error) { errors.push(error); }
+  }
+  if (!buildFailed && errors.length) throw new AggregateError(errors, "snapshot scratch cleanup failed");
+}
+
 /** A fresh in-memory database with every migration applied (schema only), for the tracking statements. */
-export async function openMigratedScratch(migrationsDir: string = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../migrations")): Promise<D1Like> {
+export async function openMigratedScratch(migrationsDir: string = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../migrations")): Promise<OwnedScratchDb> {
   const { DatabaseSync } = await import("node:sqlite");
   const sqlite = new DatabaseSync(":memory:");
-  for (const name of fs.readdirSync(migrationsDir).filter((n) => n.endsWith(".sql")).sort((a, b) => a.localeCompare(b))) {
-    const sql = fs.readFileSync(path.join(migrationsDir, name), "utf8");
-    if (name !== "0043_db_canonical_migration.sql") {
-      sqlite.exec(sql);
-    } else {
-      sqlite.exec("BEGIN IMMEDIATE");
-      sqlite.exec(sql);
-      sqlite.exec("COMMIT");
+  try {
+    for (const name of fs.readdirSync(migrationsDir).filter((n) => n.endsWith(".sql")).sort((a, b) => a.localeCompare(b))) {
+      const sql = fs.readFileSync(path.join(migrationsDir, name), "utf8");
+      if (name !== "0043_db_canonical_migration.sql") {
+        sqlite.exec(sql);
+      } else {
+        sqlite.exec("BEGIN IMMEDIATE");
+        sqlite.exec(sql);
+        sqlite.exec("COMMIT");
+      }
     }
+    return {
+      close() { sqlite.close(); },
+      prepare(sql: string) {
+        let params: unknown[] = [];
+        const statement = {
+          bind(...values: unknown[]) { params = values; return statement; },
+          async first() { return sqlite.prepare(sql).get(...(params as never[])) ?? null; },
+          async all() { return { results: sqlite.prepare(sql).all(...(params as never[])) }; },
+          async run() { const r = sqlite.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
+        };
+        return statement as never;
+      },
+    };
+  } catch (error) {
+    closeOwnedScratch([sqlite], true);
+    throw error;
   }
-  return {
-    prepare(sql: string) {
-      let params: unknown[] = [];
-      const statement = {
-        bind(...values: unknown[]) { params = values; return statement; },
-        async first() { return sqlite.prepare(sql).get(...(params as never[])) ?? null; },
-        async all() { return { results: sqlite.prepare(sql).all(...(params as never[])) }; },
-        async run() { const r = sqlite.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
-      };
-      return statement as never;
-    },
-  };
 }
 
 export function captureEnv(db: D1Like) {
@@ -527,11 +594,7 @@ async function firstRow(db: D1Like, sql: string, ...values: unknown[]): Promise<
 
 async function allRows(db: D1Like, sql: string, ...values: unknown[]): Promise<Record<string, unknown>[]> {
   const stmt = db.prepare(sql).bind(...values) as { all(): Promise<{ results?: Record<string, unknown>[] }> };
-  const result = await stmt.all();
-  if (!Array.isArray(result?.results)) {
-    throw new Error("snapshot producer: invalid query result receipt");
-  }
-  return result.results;
+  return requireSnapshotReadReceipt(await stmt.all()).results;
 }
 
 /** Parse the single-row MIG-0516 source-generation receipt without lossy Number coercion. */
@@ -556,8 +619,17 @@ export function parsePublicBuildGenerationReceipt(rows: unknown): string {
 const PUBLIC_BUILD_GENERATION_SQL =
   "SELECT CAST(requested_at AS TEXT) AS generation FROM public_build_state WHERE id = 1 AND typeof(requested_at) = 'integer'";
 
-async function readPublicBuildGeneration(db: D1Like): Promise<string> {
-  return parsePublicBuildGenerationReceipt(await allRows(db, PUBLIC_BUILD_GENERATION_SQL));
+async function readPublicBuildGeneration(
+  db: D1Like,
+  setD1ReadScope?: (scope: string) => void,
+  scope = "source-generation",
+): Promise<string> {
+  setD1ReadScope?.(scope);
+  try {
+    return parsePublicBuildGenerationReceipt(await allRows(db, PUBLIC_BUILD_GENERATION_SQL));
+  } finally {
+    setD1ReadScope?.("unscoped");
+  }
 }
 
 /** Enumerate the bounded raw inventory before filtering legacy route-unsafe IDs. */
@@ -621,14 +693,34 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
   // Bracket every batched source capture with the MIG-0516 marker. This detects
   // only source mutations whose transaction advances requested_at; it is not
   // an atomic D1 snapshot or a substitute for the final visibility inventories.
-  const sourceGenerationAtStart = batched ? await readPublicBuildGeneration(remote) : null;
-  const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openMigratedScratch())) : remote;
-  const { env, objects } = captureEnv(generatorDb);
+  const sourceGenerationAtStart = batched
+    ? await readPublicBuildGeneration(remote, input.setD1ReadScope, "source-generation:start")
+    : null;
+  async function withD1ReadScope<T>(scope: string, operation: () => Promise<T>): Promise<T> {
+    input.setD1ReadScope?.(scope);
+    try {
+      return await operation();
+    } finally {
+      input.setD1ReadScope?.("unscoped");
+    }
+  }
+  const rebuild = (targetEnv: unknown, target: string, id: string) =>
+    withD1ReadScope(`generator:${target}`, () => rebuildTarget(targetEnv as never, target, id));
+  const owned: OwnedScratchDb[] = [];
+  const openOwned = async () => {
+    const db = await openMigratedScratch();
+    owned.push(db);
+    return db;
+  };
   const realNow = Date.now;
-  if (input.nowSec !== undefined) Date.now = () => input.nowSec! * 1000;
-  const skippedCreators: string[] = [];
-  let mirrorRows = 0;
+  let buildFailed = false;
   try {
+    const generatorDb = batched ? overlayDb(remote, input.scratch ?? (await openOwned())) : remote;
+    const { env, objects } = captureEnv(generatorDb);
+    if (input.nowSec !== undefined) Date.now = () => input.nowSec! * 1000;
+    const skippedCreators: string[] = [];
+    let mirrorRows = 0;
+    let mirrorTableStats: Record<string, MirrorTableReport> = {};
     // The direct oracle writes to a local scratch DB that may already contain
     // CURRENT tracking rows. Never overwrite a legacy global index key owned
     // by a different target, even if that detail is no longer public/listed.
@@ -643,14 +735,14 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     // Top sections first: CURRENT composes top.json from them (and about-stats reads top_stats).
     for (const target of ["top_recommended", "top_latest", "top_nostalgic", "top_events", "top_announcements", "top_stats", "top_slot_stats"]) {
-      await rebuildTarget(env as never, target, "global");
+      await rebuild(env, target, "global");
     }
-    await rebuildTarget(env as never, "top", "global");
-    await rebuildTarget(env as never, "list_recent", "global");
-    await rebuildTarget(env as never, "recommend_core", "global");
-    await rebuildTarget(env as never, "users_index", "global");
-    await rebuildTarget(env as never, "recommend", "global");
-    await rebuildTarget(env as never, "rules", "global");
+    await rebuild(env, "top", "global");
+    await rebuild(env, "list_recent", "global");
+    await rebuild(env, "recommend_core", "global");
+    await rebuild(env, "users_index", "global");
+    await rebuild(env, "recommend", "global");
+    await rebuild(env, "rules", "global");
 
     const index = normalizeStaticUsersIndex((objects.get("users/index.json") ?? {}) as never);
     const creatorIds = [...new Set((index?.items ?? []).map((entry) => normalizeXId(entry.x_id)))].filter((id) => X_ID_PATTERN.test(id));
@@ -663,9 +755,9 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     }
     let userObjects = objects;
     if (batched) {
-      userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery);
+      userObjects = await readUserObjects(remote, creatorIds, Math.floor(Date.now() / 1000), input.creatorsPerQuery, { setD1ReadScope: input.setD1ReadScope });
     } else {
-      for (const id of creatorIds) await rebuildTarget(env as never, "user", id);
+      for (const id of creatorIds) await rebuild(env, "user", id);
     }
     for (const id of creatorIds) if (!userObjects.has(`users/${id}.json`)) skippedCreators.push(id);
 
@@ -676,9 +768,10 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     let evEnv = env;
     let evObjects = objects;
     if (batched) {
-      evDb = await openMigratedScratch();
-      const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize, { requireEmpty: true });
+      evDb = await openOwned();
+      const mirrored = await mirrorTables(remote as never, evDb as never, undefined, input.mirrorPageSize, { requireEmpty: true, setD1ReadScope: input.setD1ReadScope });
       mirrorRows = mirrored.rows;
+      mirrorTableStats = mirrored.tables;
       const captured = captureEnv(evDb);
       evEnv = captured.env;
       evObjects = captured.objects;
@@ -698,7 +791,7 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
     const isolateEventIndex = batched && eventIds.includes("index");
     let eventIndexEnv = evEnv;
     if (isolateEventIndex) {
-      const indexTracking = await openMigratedScratch();
+      const indexTracking = await openOwned();
       eventIndexEnv = {
         ...evEnv,
         DB: {
@@ -710,18 +803,18 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         },
       };
     }
-    await rebuildTarget(eventIndexEnv as never, "events_index", "global");
+    await rebuild(eventIndexEnv, "events_index", "global");
     const eventIndexPayload = isolateEventIndex ? evObjects.get("events/index.json") : undefined;
     // Only a build-local Map entry, never a real R2 object. If the composed
     // detail is absent, it cannot accidentally inherit the list payload.
     if (isolateEventIndex) evObjects.delete("events/index.json");
     for (const id of eventIds) {
-      for (const target of ["event_base", "event_slots", "event_release", "event"]) await rebuildTarget(evEnv as never, target, id);
+      for (const target of ["event_base", "event_slots", "event_release", "event"]) await rebuild(evEnv, target, id);
     }
-    await rebuildTarget(evEnv as never, "youtube_related_blocklist", "global");
-    await rebuildTarget(evEnv as never, "random_video_pool", "global");
+    await rebuild(evEnv, "youtube_related_blocklist", "global");
+    await rebuild(evEnv, "random_video_pool", "global");
     const videoIds = await readPublicVideoIds(evDb);
-    for (const id of videoIds) await rebuildTarget(evEnv as never, "video", id);
+    for (const id of videoIds) await rebuild(evEnv, "video", id);
 
     const out: ProducedSnapshot[] = [];
     const add = (key: string, payload: unknown | undefined): void => {
@@ -776,20 +869,20 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
 
     // Visibility fence: creators that exist but are not publicly listable are named in blockedKeys so the loader
     // refuses them even if an object were ever left in the directory.
-    const blockedRows = await allRows(
+    const blockedRows = await withD1ReadScope("inventory:blocked-creators", () => allRows(
       remote,
       `SELECT id FROM x_users WHERE approval_status IS NULL OR approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN}) LIMIT ?`,
       BLOCKED_USER_LIMIT + 1,
-    );
+    ));
     const blocked = verifiedInventoryIds(blockedRows, "blocked creator", BLOCKED_USER_LIMIT)
       .map((id) => normalizeXId(id)).filter((id) => X_ID_PATTERN.test(id));
     // Read one row beyond each bounded hidden inventory so overflow cannot silently omit a fence.
-    const hiddenEventRows = await allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
+    const hiddenEventRows = await withD1ReadScope("inventory:hidden-events", () => allRows(remote, `SELECT id FROM events WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1));
     const hiddenEvents = verifiedInventoryIds(hiddenEventRows, "hidden event", ID_LIST_LIMIT).filter((id) => EVENT_ID_PATTERN.test(id));
-    const hiddenVideoRows = await allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1);
+    const hiddenVideoRows = await withD1ReadScope("inventory:hidden-videos", () => allRows(remote, `SELECT id FROM videos WHERE visibility_status <> 'public' LIMIT ?`, ID_LIST_LIMIT + 1));
     const hiddenVideos = verifiedInventoryIds(hiddenVideoRows, "hidden video", ID_LIST_LIMIT).filter((id) => VIDEO_ID_PATTERN.test(id));
     if (batched) {
-      const sourceGenerationAtEnd = await readPublicBuildGeneration(remote);
+      const sourceGenerationAtEnd = await readPublicBuildGeneration(remote, input.setD1ReadScope, "source-generation:end");
       if (sourceGenerationAtEnd !== sourceGenerationAtStart) {
         throw new Error("snapshot producer: public source generation changed during capture");
       }
@@ -826,6 +919,21 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         keys: out.length,
         bytes: out.reduce((n, s) => n + Buffer.byteLength(s.json), 0),
         d1Statements: counter.n,
+        d1ResponseBytes: input.getD1ResponseBytes?.() ?? null,
+        d1ReadReceipts: input.getD1ReadReceipts?.() ?? [],
+        mirrorTables: mirrorTableStats,
+        inventory: {
+          publicEvents: eventIds.length,
+          publicVideos: videoIds.length,
+          indexedCreators: creatorIds.length,
+          builtCreators: creatorIds.length - skippedCreators.length,
+          skippedCreators: skippedCreators.length,
+          blockedCreators: blocked.length,
+          hiddenEvents: hiddenEvents.length,
+          hiddenVideos: hiddenVideos.length,
+          blockedKeys: manifest.blockedKeys.length,
+          mirroredRows: mirrorRows,
+        },
         creators: creatorIds.length - skippedCreators.length,
         mirroredRows: mirrorRows,
         skippedCreators,
@@ -835,29 +943,95 @@ async function produceSnapshotsExclusive(input: ProduceInput): Promise<ProduceRe
         elapsedMs: Math.round(performance.now() - started),
       },
     };
+  } catch (error) {
+    buildFailed = true;
+    throw error;
   } finally {
     if (input.nowSec !== undefined) Date.now = realNow;
+    closeOwnedScratch(owned, buildFailed);
   }
 }
 
 /** Writes `DIR/snapshot/...json`, `DIR/manifest.json` and `DIR/rules-current.json`; returns the env to use. */
+// The writer is also a programmatic boundary. Never authorize a stale file
+// in a reused output directory, or begin writing an inconsistent result.
+function checkedSnapshotWriteReceipt(result: ProduceResult, snapshots: ProducedSnapshot[]) {
+  const invalidManifest = () => new Error("snapshot writer: invalid manifest receipt");
+  const invalidSnapshot = () => new Error("snapshot writer: invalid snapshot envelope receipt");
+  const manifest = result.manifest;
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) ||
+      manifest.schemaVersion !== 1 || typeof manifest.generation !== "string" ||
+      manifest.generation.length === 0 || !Array.isArray(manifest.allowedKeys) ||
+      !Array.isArray(manifest.blockedKeys)) throw invalidManifest();
+  const generation = manifest.generation;
+  const allowedKeys = [...manifest.allowedKeys], blockedKeys = [...manifest.blockedKeys];
+  if (allowedKeys.some(key => typeof key !== "string") ||
+      blockedKeys.some(key => typeof key !== "string")) throw invalidManifest();
+  const allowed = new Set(allowedKeys), blocked = new Set(blockedKeys);
+  if (allowed.size !== allowedKeys.length || allowed.size !== snapshots.length ||
+      snapshots.some(snapshot => !allowed.has(snapshot.key) || blocked.has(snapshot.key))) throw invalidManifest();
+  // Duplicate blocked identities may arise from legacy normalization. They
+  // are not file destinations, so preserve their existing deny semantics.
+  for (const snapshot of snapshots) {
+    if (typeof snapshot.json !== "string" || snapshot.json.length === 0 ||
+        Buffer.byteLength(snapshot.json) > MAX_SNAPSHOT_BYTES) throw invalidSnapshot();
+    let envelope;
+    try {
+      envelope = JSON.parse(snapshot.json, (_key, value) => {
+        if (typeof value === "number" && !Number.isFinite(value)) throw invalidSnapshot();
+        return value;
+      });
+    } catch { throw invalidSnapshot(); }
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope) ||
+        envelope.schemaVersion !== 1 || envelope.generation !== generation ||
+        envelope.key !== snapshot.key || envelope.visibility !== "public" ||
+        !Object.hasOwn(envelope,"payload") || typeof envelope.sha256 !== "string" ||
+        envelope.sha256 !== snapshot.sha256 ||
+        envelope.sha256 !== sha256(JSON.stringify(envelope.payload))) throw invalidSnapshot();
+  }
+  const manifestJson = JSON.stringify({schemaVersion:1,generation,allowedKeys,blockedKeys},null,2);
+  // Serialize before touching output. A circular value, BigInt, or missing
+  // serialization must not leave new payloads paired with an old manifest.
+  let rulesJson: string | null = null;
+  const rules = result.rules;
+  if (rules !== null) {
+    try {
+      const json = JSON.stringify(rules);
+      if (typeof json !== "string") throw new Error("invalid rules");
+      rulesJson = json;
+    } catch { throw new Error("snapshot writer: invalid rules serialization"); }
+  }
+  return {snapshots,generation,manifestJson,rulesJson};
+}
+
 export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<string, string> {
   // Exported callers can supply a ProduceResult without using produceSnapshots.
   // Check the entire key set before touching any output, not during the loop.
-  assertUniqueSnapshotKeys(result.snapshots);
-  assertSnapshotWritePaths(result.snapshots);
+  const supplied = result.snapshots;
+  if (!Array.isArray(supplied)) throw new Error("snapshot writer: invalid snapshot envelope receipt");
+  const snapshots: ProducedSnapshot[] = [];
+  for (let i = 0, length = supplied.length; i < length; i++) {
+    if (!Object.hasOwn(supplied, i)) throw new Error("snapshot writer: invalid snapshot envelope receipt");
+    const item = supplied[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("snapshot writer: invalid snapshot envelope receipt");
+    const { key, json, sha256 } = item;
+    snapshots.push({key,json,sha256});
+  }
+  assertUniqueSnapshotKeys(snapshots);
+  assertSnapshotWritePaths(snapshots);
+  const staged = checkedSnapshotWriteReceipt(result, snapshots);
   // Validate payload, manifest and rules destinations as one set, even
   // when rules are absent: an old writer-owned rules file must be removed.
   // Do not touch any output until every destination has been checked.
-  assertSafeSnapshotWriteTargets(outDir, result.snapshots);
+  assertSafeSnapshotWriteTargets(outDir, staged.snapshots);
   // Win32 already rejects case-fold aliases lexically. Other platforms
   // preserve case-distinct keys only when their actual parent permits them.
   // The probe may create empty parent directories, but cannot write any
   // snapshot payload, manifest or rules before all collisions are checked.
   if (process.platform !== "win32") {
-    assertSnapshotFilesystemCase(outDir, result.snapshots, probeSnapshotDirectoryCase);
+    assertSnapshotFilesystemCase(outDir, staged.snapshots, probeSnapshotDirectoryCase);
   }
-  for (const snapshot of result.snapshots) {
+  for (const snapshot of staged.snapshots) {
     const file = path.join(outDir, snapshot.key);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, snapshot.json);
@@ -866,11 +1040,11 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
   const env: Record<string, string> = {
     FLAMENODE_SNAPSHOT_DIR: outDir,
     FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
-    FLAMENODE_SNAPSHOT_GENERATION: result.manifest.generation,
+    FLAMENODE_SNAPSHOT_GENERATION: staged.generation,
   };
   const rulesFile = path.join(outDir, "rules-current.json");
-  if (result.rules !== null) {
-    fs.writeFileSync(rulesFile, JSON.stringify(result.rules));
+  if (staged.rulesJson !== null) {
+    fs.writeFileSync(rulesFile, staged.rulesJson);
     env.FLAMENODE_RULES_SNAPSHOT_FILE = rulesFile;
   } else {
     // A direct --out caller may reuse its directory. Rules are a plain file,
@@ -879,50 +1053,63 @@ export function writeSnapshotDir(outDir: string, result: ProduceResult): Record<
     fs.rmSync(rulesFile, { force: true });
   }
   // Publish the manifest only after handling the optional rules artifact.
-  fs.writeFileSync(manifestFile, JSON.stringify(result.manifest, null, 2));
+  fs.writeFileSync(manifestFile, staged.manifestJson);
   return env;
 }
 
-async function openScratchDb(args: { sqlite?: string; sqlDump?: string }): Promise<D1Like> {
+async function openScratchDb(args: { sqlite?: string; sqlDump?: string }): Promise<OwnedScratchDb> {
   const { DatabaseSync } = await import("node:sqlite");
   const scratch = new DatabaseSync(":memory:");
-  // Copy SQLite tables in schema order before enabling FK checks; SQLite's sqlite_master order
-  // is not a topological dependency order. The source snapshot is read-only throughout.
-  scratch.exec("PRAGMA foreign_keys = OFF");
-  if (args.sqlite) {
-    // Copy through the backup-free route: attach read-only and copy tables is overkill; load the file bytes.
-    const source = new DatabaseSync(args.sqlite, { readOnly: true });
-    const rows = source.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid").all() as { sql: string }[];
-    for (const row of rows) scratch.exec(row.sql);
-    const tables = source.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[];
-    for (const { name } of tables) {
-      const data = source.prepare(`SELECT * FROM "${name}"`).all() as Record<string, unknown>[];
-      for (const row of data) {
-        const cols = Object.keys(row);
-        scratch.prepare(`INSERT INTO "${name}" (${cols.map((c) => `"${c}"`).join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...(Object.values(row) as never[]));
+  try {
+    // Copy SQLite tables in schema order before enabling FK checks; SQLite's sqlite_master order
+    // is not a topological dependency order. The source snapshot is read-only throughout.
+    scratch.exec("PRAGMA foreign_keys = OFF");
+    if (args.sqlite) {
+      // Copy through the backup-free route: attach read-only and copy tables is overkill; load the file bytes.
+      const source = new DatabaseSync(args.sqlite, { readOnly: true });
+      let copyFailed = false;
+      try {
+        const rows = source.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid").all() as { sql: string }[];
+        for (const row of rows) scratch.exec(row.sql);
+        const tables = source.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[];
+        for (const { name } of tables) {
+          const data = source.prepare(`SELECT * FROM "${name}"`).all() as Record<string, unknown>[];
+          for (const row of data) {
+            const cols = Object.keys(row);
+            scratch.prepare(`INSERT INTO "${name}" (${cols.map((c) => `"${c}"`).join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...(Object.values(row) as never[]));
+          }
+        }
+      } catch (error) {
+        copyFailed = true;
+        throw error;
+      } finally {
+        closeOwnedScratch([source], copyFailed);
       }
+    } else if (args.sqlDump) {
+      scratch.exec(fs.readFileSync(args.sqlDump, "utf-8"));
+    } else {
+      throw new Error("--sqlite FILE or --sql-dump FILE is required (no Cloudflare access from this producer)");
     }
-    source.close();
-  } else if (args.sqlDump) {
-    scratch.exec(fs.readFileSync(args.sqlDump, "utf-8"));
-  } else {
-    throw new Error("--sqlite FILE or --sql-dump FILE is required (no Cloudflare access from this producer)");
+    const broken = scratch.prepare("PRAGMA foreign_key_check").all();
+    if (broken.length) throw new Error("Local SQLite snapshot has broken foreign keys");
+    scratch.exec("PRAGMA foreign_keys = ON");
+    return {
+      close() { scratch.close(); },
+      prepare(sql: string) {
+        let params: unknown[] = [];
+        const statement = {
+          bind(...values: unknown[]) { params = values; return statement; },
+          async first() { return scratch.prepare(sql).get(...(params as never[])) ?? null; },
+          async all() { return { results: scratch.prepare(sql).all(...(params as never[])) }; },
+          async run() { const r = scratch.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
+        };
+        return statement;
+      },
+    };
+  } catch (error) {
+    closeOwnedScratch([scratch], true);
+    throw error;
   }
-  const broken = scratch.prepare("PRAGMA foreign_key_check").all();
-  if (broken.length) throw new Error("Local SQLite snapshot has broken foreign keys");
-  scratch.exec("PRAGMA foreign_keys = ON");
-  return {
-    prepare(sql: string) {
-      let params: unknown[] = [];
-      const statement = {
-        bind(...values: unknown[]) { params = values; return statement; },
-        async first() { return scratch.prepare(sql).get(...(params as never[])) ?? null; },
-        async all() { return { results: scratch.prepare(sql).all(...(params as never[])) }; },
-        async run() { const r = scratch.prepare(sql).run(...(params as never[])); return { meta: { changes: Number(r.changes) } }; },
-      };
-      return statement;
-    },
-  };
 }
 
 export interface SnapshotCliOptions {
@@ -963,32 +1150,97 @@ export function parseSnapshotCliArgs(argv: readonly string[]): SnapshotCliArgs {
   };
 }
 
+export function assertD1ReadReceiptConsistency(
+  report: ProduceReport,
+  reader: ReturnType<typeof openD1HttpReader>,
+): void {
+  const reported = report.d1ReadReceipts;
+  const observed = reader.readReceipts();
+  const sum = (field: "statements" | "responseBytes"): number | null => {
+    let total = 0;
+    for (const receipt of reported) {
+      const value = receipt[field];
+      if (!Number.isSafeInteger(value) || value < 0 || !Number.isSafeInteger(total + value)) return null;
+      total += value;
+    }
+    return total;
+  };
+  const invalid = reported.some((receipt) =>
+    typeof receipt.scope !== "string" ||
+    !/^[A-Za-z0-9:_-]{1,96}$/.test(receipt.scope) ||
+    !Number.isSafeInteger(receipt.statements) || receipt.statements < 1 ||
+    !Number.isSafeInteger(receipt.responseBytes) || receipt.responseBytes < 0 ||
+    !Number.isSafeInteger(receipt.maxResponseBytes) || receipt.maxResponseBytes < 0 ||
+    receipt.maxResponseBytes > receipt.responseBytes ||
+    !(receipt.rowsRead === null || (Number.isSafeInteger(receipt.rowsRead) && receipt.rowsRead >= 0)) ||
+    !(receipt.rowsWritten === null || (Number.isSafeInteger(receipt.rowsWritten) && receipt.rowsWritten >= 0)) ||
+    (receipt.rowsWritten !== null && receipt.rowsWritten !== 0)
+  );
+  const sameReceipts = reported.length === observed.length && reported.every((receipt, index) => {
+    const actual = observed[index];
+    return actual !== undefined &&
+      receipt.scope === actual.scope &&
+      receipt.statements === actual.statements &&
+      receipt.responseBytes === actual.responseBytes &&
+      receipt.maxResponseBytes === actual.maxResponseBytes &&
+      receipt.rowsRead === actual.rowsRead &&
+      receipt.rowsWritten === actual.rowsWritten;
+  });
+  const statementTotal = sum("statements");
+  const responseByteTotal = sum("responseBytes");
+  if (
+    invalid || !sameReceipts ||
+    statementTotal === null || responseByteTotal === null ||
+    statementTotal !== reader.statements() ||
+    statementTotal !== report.d1Statements ||
+    responseByteTotal !== reader.responseBytes() ||
+    responseByteTotal !== report.d1ResponseBytes
+  ) {
+    throw new Error("snapshot producer: D1 capacity receipts do not reconcile");
+  }
+}
+
 export async function main(argv: string[], options: SnapshotCliOptions = {}): Promise<ProduceResult> {
   const args = parseSnapshotCliArgs(argv);
   const env = options.env ?? process.env;
-  const db = args.d1Api
+  const d1Reader = args.d1Api
     ? openD1HttpReader({
         accountId: env[D1_HTTP_ENV.accountId]?.trim() ?? "",
         databaseId: env[D1_HTTP_ENV.databaseId]?.trim() ?? "",
         token: env[D1_HTTP_ENV.token]?.trim() ?? "",
         fetchFn: options.fetchFn,
         maxStatements: DEFAULT_MAX_REMOTE_STATEMENTS,
-      }).db
-    : await openScratchDb({sqlite: args.sqlite,sqlDump: args.sqlDump});
-  const trending = args.trendingR2
-    ? await readR2Json({accountId:env.CLOUDFLARE_ACCOUNT_ID?.trim()??"",
-      bucket:env.FLAMENODE_R2_BUCKET?.trim()||DEFAULT_R2_BUILD_BUCKET,
-      key:"analytics/trending.json",token:env.FLAMENODE_R2_READ_TOKEN?.trim()??"",
-      fetchFn:options.fetchFn})
-    : args.trendingFile ? JSON.parse(fs.readFileSync(args.trendingFile,"utf8")) : undefined;
-  const result = await produceSnapshots({
-    db,
-    mode:args.batched ? "batched" : "oracle",
-    maxRemoteStatements:DEFAULT_MAX_REMOTE_STATEMENTS,
-    generation:args.generation,
-    nowSec:args.now,
-    trending:trending===null?undefined:trending,
-  });
+      })
+    : null;
+  const ownedDb = d1Reader ? null : await openScratchDb({sqlite: args.sqlite,sqlDump: args.sqlDump});
+  const db = d1Reader?.db ?? ownedDb!;
+  let result: ProduceResult;
+  let buildFailed = false;
+  try {
+    const trending = args.trendingR2
+      ? await readR2Json({accountId:env.CLOUDFLARE_ACCOUNT_ID?.trim()??"",
+        bucket:env.FLAMENODE_R2_BUCKET?.trim()||DEFAULT_R2_BUILD_BUCKET,
+        key:"analytics/trending.json",token:env.FLAMENODE_R2_READ_TOKEN?.trim()??"",
+        fetchFn:options.fetchFn})
+      : args.trendingFile ? JSON.parse(fs.readFileSync(args.trendingFile,"utf8")) : undefined;
+    result = await produceSnapshots({
+      db,
+      mode:args.batched ? "batched" : "oracle",
+      maxRemoteStatements:DEFAULT_MAX_REMOTE_STATEMENTS,
+      generation:args.generation,
+      nowSec:args.now,
+      trending:trending===null?undefined:trending,
+      setD1ReadScope: d1Reader?.setScope,
+      getD1ReadReceipts: d1Reader?.readReceipts,
+      getD1ResponseBytes: d1Reader?.responseBytes,
+    });
+    if (d1Reader) assertD1ReadReceiptConsistency(result.report, d1Reader);
+  } catch (error) {
+    buildFailed = true;
+    throw error;
+  } finally {
+    if (ownedDb) closeOwnedScratch([ownedDb], buildFailed);
+  }
   const buildEnv = writeSnapshotDir(args.out, result);
   if (!options.quiet) {
     console.log(JSON.stringify({ report: result.report, env: buildEnv }, null, 2));
