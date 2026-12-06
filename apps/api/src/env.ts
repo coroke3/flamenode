@@ -27,6 +27,8 @@ export type Variables = {
   user: SessionUser | null;
   session: AuthSession | null;
   sessionState: "none" | "unavailable" | "user";
+  /** Internal fixed classification; never an ID or provider error. */
+  sessionInvalidActiveXId?: boolean;
   /** True when writeGuardMiddleware({ activeX }) already evaluated CostGuard. */
   costGuardEvaluated: boolean;
   /** Active X and approved X IDs read in the same user query. */
