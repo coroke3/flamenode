@@ -82,11 +82,35 @@ if (runUnderRootTsx(import.meta.url)) {
   const AUTH_SECRET = "test-auth-secret-mig-0644";
   const READ_RE = /^\s*(SELECT|WITH|PRAGMA)\b/i;
 
+  // Fixed lexical table hints for synthetic fixture accounting only, not SQL
+  // parsing, data access, or production telemetry. Never emit SQL/binds/rows.
+  const TRACE_TABLES = new Set([
+    "session", "sessions", "user", "users", "system_settings", "terms_versions",
+    "user_tos_consents", "x_users", "x_user_account_links", "x_user_aliases",
+    "x_identity_requests", "videos", "video_events", "video_members", "video_chapters",
+    "slots", "slot_reservation_groups", "video_moderation_cases",
+    "video_interactions", "events", "event_staff", "audit_logs",
+    "static_rebuild_queue", "notifications", "public_visibility_fences",
+  ]);
+  function readTableHints(sqlText) {
+    const hints = new Set();
+    for (const m of sqlText.matchAll(/\b(?:FROM|JOIN)\s+(?:"([a-z_]+)"(?!")|([a-z_][a-z_0-9$]*)(?![a-z_0-9$\u0080-\uFFFF]))(?!\s*\.)/gi)) {
+      const name = (m[1] ?? m[2]).toLowerCase();
+      if (TRACE_TABLES.has(name)) hints.add(name);
+    }
+    return hints.size ? [...hints].sort() : ["other"];
+  }
+
   function createAtomicD1(sqlite) {
     const stats = { statements: 0, reads: 0, writes: 0, batches: 0, maxBinds: 0 };
-    function execSync(sqlText, params, inBatch = false) {
+    const readTrace = [];
+    function recordRead(sqlText, method) {
+      stats.reads += 1;
+      readTrace.push({ method, batchOrdinal: stats.batches, tables: readTableHints(sqlText) });
+    }
+    function execSync(sqlText, params, inBatch = false, method = "batch") {
       if (!inBatch) {
-        if (READ_RE.test(sqlText)) stats.reads += 1;
+        if (READ_RE.test(sqlText)) recordRead(sqlText, method);
         else stats.writes += 1;
       }
       stats.statements += 1;
@@ -100,16 +124,16 @@ if (runUnderRootTsx(import.meta.url)) {
           return statement(sqlText, values);
         },
         async all() {
-          return execSync(sqlText, params);
+          return execSync(sqlText, params, false, "all");
         },
         async first() {
-          return execSync(sqlText, params).results[0] ?? null;
+          return execSync(sqlText, params, false, "first").results[0] ?? null;
         },
         async run() {
-          return execSync(sqlText, params);
+          return execSync(sqlText, params, false, "run");
         },
         async raw() {
-          stats.reads += 1;
+          recordRead(sqlText, "raw");
           stats.statements += 1;
           stats.maxBinds = Math.max(stats.maxBinds, params.length);
           const prepared = sqlite.prepare(sqlText);
@@ -127,6 +151,7 @@ if (runUnderRootTsx(import.meta.url)) {
     }
     return {
       stats,
+      readTrace,
       prepare: (sqlText) => statement(sqlText, []),
       async batch(statements) {
         stats.batches += 1;
@@ -142,6 +167,101 @@ if (runUnderRootTsx(import.meta.url)) {
       },
     };
   }
+
+  function readTraceReceipt(d1, before) {
+    const entries = d1.readTrace.slice(before.reads);
+    assert.equal(entries.length, d1.stats.reads - before.reads,
+      "standalone read trace must reconcile with existing counter");
+    assert.equal(d1.stats.batches - before.batches, 1);
+    const reads = entries.map(({ method, batchOrdinal, tables }) => {
+      assert.ok(batchOrdinal === before.batches || batchOrdinal === before.batches + 1,
+        "read must be before or after the single mutation batch");
+      return { method, phase: batchOrdinal === before.batches ? "before" : "after", tables };
+    });
+    return {
+      before: reads.filter(row => row.phase === "before").length,
+      after: reads.filter(row => row.phase === "after").length,
+      reads,
+    };
+  }
+
+  test("MIG-0644: read-phase receipts reconcile across consecutive native SQLite batches", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const sqlite = new DatabaseSync(":memory:");
+    try {
+      sqlite.exec("CREATE TABLE videos (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO videos VALUES (1, 'initial')");
+      const d1 = createAtomicD1(sqlite);
+      const select = () => d1.prepare("SELECT value FROM videos WHERE id = ?").bind(1);
+      const update = value => d1.prepare("UPDATE videos SET value = ? WHERE id = ?").bind(value, 1);
+      const before = { ...d1.stats };
+      assert.deepEqual(await select().first(), { value: "initial" });
+      assert.deepEqual(await select().raw(), [["initial"]]);
+      await d1.batch([update("committed"), select()]);
+      assert.deepEqual((await select().all()).results, [{ value: "committed" }]);
+      assert.deepEqual(readTraceReceipt(d1, before), { before: 2, after: 1, reads: [
+        { method: "first", phase: "before", tables: ["videos"] },
+        { method: "raw", phase: "before", tables: ["videos"] },
+        { method: "all", phase: "after", tables: ["videos"] },
+      ] });
+      assert.deepEqual(d1.stats, { statements: 5, reads: 3, writes: 0, batches: 1, maxBinds: 2 });
+
+      const next = { ...d1.stats };
+      assert.deepEqual((await select().run()).results, [{ value: "committed" }]);
+      await assert.rejects(d1.prepare("SELECT value FROM missing_table").first(), /no such table/);
+      await assert.rejects(d1.batch([update("rolled back"),
+        d1.prepare("INSERT INTO videos VALUES (?, ?)").bind(1, "duplicate")]), /UNIQUE constraint failed/);
+      assert.deepEqual(await select().first(), { value: "committed" });
+      assert.deepEqual(readTraceReceipt(d1, next), { before: 2, after: 1, reads: [
+        { method: "run", phase: "before", tables: ["videos"] },
+        { method: "first", phase: "before", tables: ["other"] },
+        { method: "first", phase: "after", tables: ["videos"] },
+      ] });
+      assert.deepEqual(d1.stats, { statements: 10, reads: 6, writes: 0, batches: 2, maxBinds: 2 });
+      assert.equal(d1.readTrace.length, d1.stats.reads);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("MIG-0644: standalone read hints retain video-event and visibility-fence resource classification", () => {
+    assert.deepEqual(readTableHints("SELECT video_id FROM video_events"), ["video_events"]);
+    assert.deepEqual(readTableHints('SELECT "video_id" FROM "video_events"'), ["video_events"]);
+    assert.deepEqual(readTableHints("SELECT COUNT(*) FROM VIDEO_EVENTS"), ["video_events"]);
+    assert.deepEqual(readTableHints("SELECT COUNT(*) FROM video_events WHERE video_id IN (SELECT id FROM videos UNION SELECT video_id FROM video_members)"), ["video_events", "video_members", "videos"]);
+    assert.deepEqual(readTableHints('SELECT 1 FROM "video_events" JOIN "events" ON 1 = 1 JOIN video_events AS v ON 1 = 1'), ["events", "video_events"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM other_table"), ["other"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM x_identity_requests"), ["x_identity_requests"]);
+    // The execute/revert visibility-transition planner reads its existing
+    // fence independently of the snapshot and audit-preparation reads.
+    assert.deepEqual(readTableHints('SELECT 1 FROM "public_visibility_fences"'), ["public_visibility_fences"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM PUBLIC_VISIBILITY_FENCES"), ["public_visibility_fences"]);
+    assert.deepEqual(readTableHints('SELECT 1 FROM "public_visibility_fences" JOIN "x_users" ON 1 = 1'), ["public_visibility_fences", "x_users"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM public_visibility_fences_archive"), ["other"]);
+    // A bare identifier can include digits, dollar signs or non-ASCII
+    // characters. Never attribute a distinct table to its known prefix.
+    for (const table of TRACE_TABLES) {
+      for (const suffix of ["0", "2", "99", "$archive", "_archive", "é", "あ"]) {
+        const distinct = table + suffix;
+        assert.deepEqual(readTableHints("SELECT 1 FROM " + distinct), ["other"]);
+        assert.deepEqual(readTableHints('SELECT 1 FROM "' + distinct + '"'), ["other"]);
+        assert.deepEqual(readTableHints("SELECT 1 FROM " + distinct.toUpperCase()), ["other"]);
+      }
+    }
+    assert.deepEqual(readTableHints("SELECT 1 FROM videos2 JOIN x_users ON 1=1"), ["x_users"]);
+    assert.deepEqual(readTableHints("SELECT 1 FROM videos JOIN x_users9 ON 1=1"), ["videos"]);
+    // Schema-qualified names are outside this bounded lexical hint contract.
+    // Do not classify a schema or a quoted identifier's escaped prefix as a table.
+    for (const table of TRACE_TABLES) {
+      for (const form of [table, table.toUpperCase(), '"' + table + '"']) {
+        assert.deepEqual(readTableHints("SELECT 1 FROM " + form + " AS t"), [table]);
+        for (const separator of [".", " . ", "\t.\n"]) {
+          assert.deepEqual(readTableHints("SELECT 1 FROM " + form + separator + "other"), ["other"]);
+        }
+      }
+      assert.deepEqual(readTableHints('SELECT 1 FROM "' + table + '""archive"'), ["other"]);
+      assert.deepEqual(readTableHints('SELECT 1 FROM "' + table + '" . other JOIN videos ON 1=1'), ["videos"]);
+    }
+  });
 
   function createMemoryBucket() {
     const store = new Map();
@@ -367,6 +487,72 @@ if (runUnderRootTsx(import.meta.url)) {
     return { status: res.status, headers: res.headers, body: await res.json() };
   }
 
+  test("MIG-0689: mounted X ID merge uses shared feature admission without skipping denial or fallback", async () => {
+    for (const [mode, failJoined, status, reason, sqliteReads, attemptedReads] of [
+      ["missing", false, 503, "maintenance_mode", 2, 2],
+      ["disabled", false, 503, "cost_guard_blocked", 2, 2],
+      ["disabled", true, 503, "cost_guard_blocked", 3, 4],
+      ["normal", false, 404, null, 3, 3],
+      ["normal", true, 404, null, 4, 5],
+    ]) {
+      const side = createSide();
+      try {
+        if (mode === "missing") {
+          side.sqlite.exec("DELETE FROM system_settings WHERE id = 'default'");
+        } else if (mode === "disabled") {
+          side.sqlite.prepare("UPDATE system_settings SET operation_mode = 'normal', disabled_features_json = ? WHERE id = 'default'")
+            .run(JSON.stringify(["xid_links"]));
+        }
+        let failedJoinedAttempts = 0;
+        const originalPrepare = side.d1.prepare.bind(side.d1);
+        if (failJoined) {
+          side.d1.prepare = query => {
+            const statement = originalPrepare(query);
+            if (!query.includes('LEFT JOIN "system_settings" s')) return statement;
+            return {
+              ...statement,
+              bind(...values) {
+                const bound = statement.bind(...values);
+                return {
+                  ...bound,
+                  async first() {
+                    failedJoinedAttempts++;
+                    throw new Error("combined admission provider failure");
+                  },
+                };
+              },
+            };
+          };
+        }
+        const state = () => ({
+          requests: side.sqlite.prepare("SELECT * FROM x_identity_requests ORDER BY id").all(),
+          audits: side.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
+          bucket: [...side.bucket.store.entries()],
+          wakes: [...side.queueWakes],
+          writes: side.d1.stats.writes,
+          batches: side.d1.stats.batches,
+        });
+        const before = state();
+        const start = side.d1.stats.reads;
+        const response = await callHono(side, "/missing/approve", {});
+        const label = mode + " fallback=" + failJoined;
+        assert.equal(response.status, status, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        if (reason !== null) assert.equal(response.body.reason, reason, label);
+        else assert.equal(response.body.ok, false, label);
+        const executedReads = side.d1.stats.reads - start;
+        assert.equal(executedReads, sqliteReads, label + " SQLite reads");
+        assert.equal(failedJoinedAttempts, failJoined ? 1 : 0, label);
+        // The injected rejection bypasses execSync's counters. Count that
+        // attempted provider read separately; a fallback is not an S3 pass.
+        assert.equal(executedReads + failedJoinedAttempts, attemptedReads, label + " attempted D1 reads");
+        assert.deepEqual(state(), before, label);
+      } finally {
+        side.sqlite.close();
+      }
+    }
+  });
+
   test("MIG-0644: forged zero Content-Length does not bypass JSON validation", async () => {
     const side = createSide();
     const writesBefore = side.d1.stats.writes;
@@ -535,7 +721,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const { NOW } = seedMergeScenario(cur.sqlite);
     seedMergeScenario(hon.sqlite);
 
-    // 1. SA-092 createXIdMergeRequest (check S3 D1 read budget: 4 pre-reads + 1 batch)
+    // 1. SA-092 createXIdMergeRequest (check S3 D1 read budget: 3 pre-reads + 1 batch)
     const curCreate = await runCurrentAction(cur, current.createXIdMergeRequest, {
       from_x_user_id: "@src_x",
       to_x_user_id: "tgt_x",
@@ -547,9 +733,10 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honCreate.headers.get("cache-control"), "private, no-store");
     assert.equal(honCreate.body.ok, true);
     assert.equal(honCreate.body.message, curCreate.message);
-    // 4 pre-reads (session+writeGuard+costGuard+1 IN lookup) + 1 loadApprovedActorXPairs in mutateWithAudit when active_x_user_id is set
-    assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 5);
+    // 3 pre-reads (session+joined writeGuard/CostGuard+1 IN lookup) + 1 loadApprovedActorXPairs in mutateWithAudit when active_x_user_id is set
+    assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 4);
     assert.equal(hon.d1.stats.batches - d1BeforeCreate.batches, 1);
+    console.log("[MIG-0644] SA-092 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeCreate)));
 
     // Also verify reject path on a second request (SA-094).
     const curRejCreate = await runCurrentAction(cur, current.createXIdMergeRequest, {
@@ -563,20 +750,24 @@ if (runUnderRootTsx(import.meta.url)) {
     const honRejectPreReads = hon.d1.stats.reads - d1BeforeReject.reads;
     console.log("[MIG-0644] SA-094 D1 pre-read baseline:", honRejectPreReads);
     assert.ok(Number.isInteger(honRejectPreReads) && honRejectPreReads >= 0);
+    // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
+    assert.ok(honRejectPreReads <= 4, "SA-094 shared admission read regression: at most 4; S3 remains open");
     assert.equal(hon.d1.stats.batches - d1BeforeReject.batches, 1);
+    console.log("[MIG-0644] SA-094 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeReject)));
     assert.equal(curRej.ok, true);
     assert.equal(honRej.status, 200);
     assert.equal(honRej.body.message, curRej.message);
 
-    // 2. SA-093 approveXIdMergeRequest (4 pre-reads + 1 batch, empty body allowed)
+    // 2. SA-093 approveXIdMergeRequest (3 pre-reads + 1 batch, empty body allowed)
     const curApp = await runCurrentAction(cur, current.approveXIdMergeRequest, { id: curCreate.id });
     const d1BeforeApp = { ...hon.d1.stats };
     const honApp = await callHono(hon, `/${honCreate.body.id}/approve`);
     assert.equal(curApp.ok, true);
     assert.equal(honApp.status, 200);
     assert.equal(honApp.body.message, curApp.message);
-    assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 5);
+    assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 4);
     assert.equal(hon.d1.stats.batches - d1BeforeApp.batches, 1);
+    console.log("[MIG-0644] SA-093 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeApp)));
 
     // 3. SA-096 executeXIdMergeRequest (check R2 fence, D1 tables, audit_logs, static_rebuild_queue, wake=0)
     const curExec = await runCurrentAction(cur, current.executeXIdMergeRequest, {
@@ -588,8 +779,9 @@ if (runUnderRootTsx(import.meta.url)) {
     const honExecPreReads = hon.d1.stats.reads - d1BeforeExec.reads;
     // Baseline measurement for S3 gate #724. This records the current cost;
     // it is not an acceptance assertion (the limit remains <=3).
-    assert.equal(honExecPreReads, 21, "SA-096 current mounted path read baseline");
+    assert.equal(honExecPreReads, 20, "SA-096 current mounted path read baseline (shared admission)");
     assert.equal(hon.d1.stats.batches - d1BeforeExec.batches, 1);
+    console.log("[MIG-0644] SA-096 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeExec)));
     assert.equal(curExec.ok, true, curExec.message);
     assert.equal(honExec.status, 200, JSON.stringify(honExec.body));
     assert.equal(honExec.body.ok, true);
@@ -660,7 +852,10 @@ if (runUnderRootTsx(import.meta.url)) {
     const honRevertRejectPreReads = hon.d1.stats.reads - d1BeforeRevertReject.reads;
     console.log("[MIG-0644] SA-095 D1 pre-read baseline:", honRevertRejectPreReads);
     assert.ok(Number.isInteger(honRevertRejectPreReads) && honRevertRejectPreReads >= 0);
+    // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
+    assert.ok(honRevertRejectPreReads <= 4, "SA-095 shared admission read regression: at most 4; S3 remains open");
     assert.equal(hon.d1.stats.batches - d1BeforeRevertReject.batches, 1);
+    console.log("[MIG-0644] SA-095 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeRevertReject)));
     assert.equal(curRevRej.ok, true);
     assert.equal(honRevRej.status, 200);
     assert.equal(honRevRej.body.message, curRevRej.message);
@@ -672,14 +867,15 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1BeforeRev = { ...hon.d1.stats };
     const honRev = await callHono(hon, "/reverts/rev-ok/approve", { confirm: "REVERT" });
     const honRevPreReads = hon.d1.stats.reads - d1BeforeRev.reads;
-    // The paired child/parent SELECT removes one pre-read from the prior
+    // The paired child/parent SELECT and shared admission each remove one pre-read from the prior
     // exact-head baseline (8). This is still over the S3 limit of 3.
     console.log("[MIG-0644] SA-097 D1 pre-read baseline:", honRevPreReads);
-    assert.equal(honRevPreReads, 7, "SA-097 fused resource read; S3 gate remains open");
+    assert.equal(honRevPreReads, 6, "SA-097 fused resource and shared admission reads; S3 gate remains open");
     assert.equal(curRev.ok, true, curRev.message);
     assert.equal(honRev.status, 200, JSON.stringify(honRev.body));
     assert.equal(honRev.body.message, curRev.message);
     assert.equal(hon.d1.stats.batches - d1BeforeRev.batches, 1);
+    console.log("[MIG-0644] SA-097 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeRev)));
 
     for (const side of [cur, hon]) {
       assert.equal(side.sqlite.prepare("SELECT approval_status FROM x_users WHERE id = 'src_x'").get().approval_status, "approved");
@@ -881,7 +1077,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(actual.body.ok, false, id);
       assert.equal(actual.body.message, expected.message, id);
       assert.equal(actual.headers.get("cache-control"), "private, no-store", id);
-      assert.equal(hon.d1.stats.reads - reads, 4, id + " guard + paired resource read");
+      assert.equal(hon.d1.stats.reads - reads, 3, id + " shared guard + paired resource read");
       assert.deepEqual(state(hon), before, id + " must not mutate any state");
     }
     cur.sqlite.close();
@@ -935,7 +1131,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(actual.body.ok, false, label);
           assert.equal(actual.body.message, expected.message, label);
           assert.equal(actual.headers.get("cache-control"), "private, no-store", label);
-          assert.equal(hon.d1.stats.reads - reads, keySafe ? 4 : 5, label + " only uncertain keys need fallback");
+          assert.equal(hon.d1.stats.reads - reads, keySafe ? 3 : 4, label + " only uncertain keys need fallback");
           assert.deepEqual(state(hon), before, label);
           assert.deepEqual(state(cur), beforeCurrent, label);
         } finally {
@@ -1099,7 +1295,7 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.deepEqual(response.body, {
           ok: false, message: "管理操作を処理できませんでした。再度お試しください。",
         });
-        assert.equal(side.d1.stats.reads - reads, 4, "guard + one paired query");
+        assert.equal(side.d1.stats.reads - reads, 3, "shared guard + one paired query");
         assert.deepEqual(state(), before);
       }
       assert.equal(getterCalls, 0, "row accessors must not run");
@@ -1189,7 +1385,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.deepEqual(response.body, {
             ok: false, message: "管理操作を処理できませんでした。再度お試しください。",
           });
-          assert.equal(side.d1.stats.reads - reads, 4);
+          assert.equal(side.d1.stats.reads - reads, 3);
           assert.deepEqual(state(), before);
         }
       }
@@ -1270,7 +1466,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(response.status, 409);
           assert.equal(response.headers.get("cache-control"), "private, no-store");
           assert.deepEqual(response.body, { ok: false, message });
-          assert.equal(side.d1.stats.reads - reads, 4);
+          assert.equal(side.d1.stats.reads - reads, 3);
           assert.deepEqual(state(), before);
         }
       }
@@ -1326,7 +1522,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(pairReads, 1);
       assert.equal(response.status, 400);
       assert.equal(response.body.message, "親統合申請に差し戻し用snapshotがありません。");
-      assert.equal(side.d1.stats.reads - before.reads, 5);
+      assert.equal(side.d1.stats.reads - before.reads, 4);
       assert.equal(side.d1.stats.writes, before.writes);
       assert.equal(side.d1.stats.batches, before.batches);
       assert.deepEqual(side.queueWakes, []);
