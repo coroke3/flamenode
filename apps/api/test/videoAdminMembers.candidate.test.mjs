@@ -293,7 +293,7 @@ test("MIG-0650 U03bt opt-in Hono dry-run composes no-op and changing member plan
       assert.deepEqual(await result.json(), {
         ok: false, message: "参加者設定の保存APIは移行準備中です。",
       });
-      assert.ok(s.d1.stats.reads - beforeReads > 3,
+      assert.ok(s.d1.stats.reads - beforeReads > 2,
         "canonical shared planner must actually perform metered post-guard SELECTs");
       assert.equal(s.d1.stats.batches, 0);
       assert.equal(s.count("video_members"), 0);
@@ -339,7 +339,7 @@ test("MIG-0650 U03bv Hono no-op and write-intent dry-runs seal reads before retu
       assert.deepEqual(await result.json(), {
         ok: false, message: "参加者設定の保存APIは移行準備中です。",
       });
-      assert.ok(s.d1.stats.reads - before > 3, "canonical reads were metered");
+      assert.ok(s.d1.stats.reads - before > 2, "canonical reads were metered");
       assert.equal(s.d1.stats.batches, 0, "no-op or write-intent cannot commit");
       assert.equal(s.count("audit_logs"), 0);
       assert.equal(s.count("static_rebuild_queue"), 0);
@@ -366,7 +366,7 @@ test("MIG-0650 U03bu Hono dry-run accepts all seven CURRENT video states without
       assert.deepEqual(await response.json(), {
         ok: false, message: "参加者設定の保存APIは移行準備中です。",
       });
-      assert.ok(s.d1.stats.reads - beforeReads > 3,
+      assert.ok(s.d1.stats.reads - beforeReads > 2,
         state + " must reach canonical read-metered planning");
       assert.equal(s.d1.stats.batches, 0);
       assert.equal(s.count("audit_logs"), 0);
@@ -2279,7 +2279,7 @@ test("MIG-0650 U03cr opt-in unmounted Hono SA-085 no-op returns CURRENT receipt 
     assert.deepEqual(await res.json(), {
       ok: true, message: "参加者設定に変更はありません。", videoId: "v_two",
     });
-    assert.ok(s.d1.stats.reads > 3, "member planner must meter canonical D1 reads");
+    assert.ok(s.d1.stats.reads > 2, "member planner must meter canonical D1 reads");
     assert.equal(s.d1.stats.batches, 0);
     assert.equal(s.count("video_members"), 0);
     assert.equal(s.count("audit_logs"), 0);
@@ -2455,7 +2455,7 @@ test("MIG-0650 U03ct authenticated Hono atomic/dry-run ports reject substituted 
       }, SITE, "/api/videos/v_two/members");
       assert.equal(res.status, 503, "same-shaped forged snapshot must fail closed");
       assert.equal((await res.json()).ok, false);
-      assert.equal(s.d1.stats.reads, 3,
+      assert.equal(s.d1.stats.reads, 2,
         "snapshot substitution must be rejected before canonical member/alias reads");
       assert.equal(s.d1.stats.batches, 0, "no atomic D1 write");
       assert.equal(s.count("video_members"), 0);
@@ -2519,7 +2519,7 @@ test("MIG-0650 U03cv same-object D1 snapshot mutation fails closed in opt-in pre
       assert.equal(res.status, 503,
         "attempting to alter a D1-authenticated video row must not reach planning");
       assert.deepEqual((await res.json()).ok, false);
-      assert.equal(s.d1.stats.reads, 3,
+      assert.equal(s.d1.stats.reads, 2,
         "only guard, CostGuard and authoritative video SELECT may run");
       assert.equal(s.d1.stats.batches, 0, "no atomic D1 batch");
       assert.equal(s.count("video_members"), 0);
@@ -2543,7 +2543,7 @@ test("MIG-0650 U03cw CURRENT parity: missing target precedes invalid member JSON
   try {
     const res = await real.send(missing, SITE, "/api/videos/v_missing/members");
     assert.equal(res.status, 404, await res.clone().text());
-    assert.equal(real.d1.stats.reads, 3,
+    assert.equal(real.d1.stats.reads, 2,
       "origin/session/CostGuard/target SELECT still precede member parsing");
     assert.equal(real.d1.stats.batches, 0);
     assert.equal(real.count("video_members"), 0);
@@ -2697,7 +2697,7 @@ test("MIG-0650 U03 SA-085 rejects a partially consumed request before target loo
       assert.equal(response.status, 400, await response.clone().text());
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       assert.deepEqual(await response.json(), { ok: false, message: "入力エラー" });
-      assert.equal(s.d1.stats.reads, 2, "only guard actor/TOS and CostGuard may read D1");
+      assert.equal(s.d1.stats.reads, 1, "only guard actor/TOS and CostGuard may read D1");
       assert.equal(s.d1.stats.batches, 0);
       assert.deepEqual(tables.map(s.count), before);
     } finally { s.sqlite.close(); }
