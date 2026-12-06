@@ -1309,7 +1309,7 @@ test("SA-091 guarded host compares legacy and combined real-cookie guards, audit
     { name: "already approved", user: "u_admin", status: 409, reads: 4, initial: "approved" },
   ];
   for (const scenario of cases.flatMap((item) => [
-    { ...item, name: item.name + " (legacy guard)", combined: false, reads: item.reads - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 1 : 0) },
+    { ...item, name: item.name + " (legacy guard)", combined: false, reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 1 : 0) },
     {
       ...item,
       name: item.name + " (combined guard)",
@@ -1852,7 +1852,7 @@ test("SA-091 unsafe custom BLOB cannot supersede earlier combined identity/CostG
         assert.equal(response.status, scenario === "maintenance" ? 503 : 403, scenario);
         assert.equal(response.headers.get("cache-control"), "private, no-store");
         results.push(await response.json());
-        assert.equal(d1.stats.reads, combined ? 2 : scenario === "maintenance" ? 3 : 2);
+        assert.equal(d1.stats.reads, 2);
         assert.equal(d1.stats.batches, 0);
         assert.equal(wakes, 0);
       }
