@@ -177,6 +177,7 @@ test("MIG-0652 U04 SA-024 T09: encoded legacy event IDs remain one route segment
   app.use("*", async (c, next) => {
     c.set("user", { id: "admin", role: "admin" });
     c.set("db", db);
+    c.set("costGuardSnapshot", { evaluatedFeature: "manage_event_archive", row: { operation_mode: "normal" } });
     c.set("costGuardEvaluated", true);
     await next();
   });
