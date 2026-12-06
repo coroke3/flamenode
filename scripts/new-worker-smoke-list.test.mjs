@@ -30,6 +30,20 @@ function tomlSections(body) {
   return sections.map(({ name, content }) => ({ name, content: content.join("\n") }));
 }
 
+// These reviewed nonproduction templates deliberately use one bare-key
+// assignment per line. Reject alternate TOML key syntax before relying on
+// literal-key assertions for routes, secrets, account IDs and bindings.
+// This is a restricted template grammar, not a general TOML parser.
+function assertPlainTemplateAssignments(sections) {
+  for (const { content } of sections) {
+    for (const line of content.split("\n")) {
+      if (/^[ \t]*(?:#.*)?$/.test(line)) continue;
+      assert.match(line, /^[ \t]*[A-Za-z0-9_-]+[ \t]*=/,
+        "Wrangler template requires a single bare assignment key");
+    }
+  }
+}
+
 function assertStrictWranglerTopology(siteBody, apiBody, appBody) {
   const cases = [
     {
@@ -55,6 +69,7 @@ function assertStrictWranglerTopology(siteBody, apiBody, appBody) {
   ];
   for (const { body, headers, main, workerName, bindings } of cases) {
     const sections = tomlSections(body);
+    assertPlainTemplateAssignments(sections);
     assert.deepEqual(sections.map((section) => section.name), ["<root>", ...headers],
       "Unexpected Wrangler TOML section or changed section order");
     const root = sections[0].content;
@@ -108,6 +123,15 @@ function assertStrictWranglerTopology(siteBody, apiBody, appBody) {
 
 test("MIG-0628 U02: strict TOML section and binding topology resists drift", () => {
   assertStrictWranglerTopology(gateway, api, personal);
+  // The retired key is forbidden regardless of the ordinary TOML key spelling.
+  // This is a literal-name guard, not a general TOML parser.
+  const retiredStylesheetKey = /^\s*(?:PUBLIC_PAGE_STYLESHEETS|"PUBLIC_PAGE_STYLESHEETS"|\x27PUBLIC_PAGE_STYLESHEETS\x27)\s*=/m;
+  assert.doesNotMatch(gateway, retiredStylesheetKey,
+    "D-11 removed the renderer; the obsolete stylesheet binding must not return");
+  for (const key of ["PUBLIC_PAGE_STYLESHEETS", '"PUBLIC_PAGE_STYLESHEETS"', "\x27PUBLIC_PAGE_STYLESHEETS\x27"]) {
+    assert.match(gateway.replace("[vars]\n", "[vars]\n" + key + ' = ""\n'), retiredStylesheetKey);
+  }
+  assert.doesNotMatch('# PUBLIC_PAGE_STYLESHEETS = ""\nPUBLIC_PAGE_STYLESHEETS_EXTRA = ""', retiredStylesheetKey);
 
   const movedAssetBinding = gateway.replace('binding = "ASSETS"\n', "")
     .replace("[vars]\n", '[vars]\nbinding = "ASSETS"\n');
@@ -176,6 +200,51 @@ test("MIG-0628 U02: strict TOML section and binding topology resists drift", () 
   const injectedRouteTable = api + '\n[[env.production.routes]]\npattern = "example.com/*"\n';
   assert.throws(() => assertStrictWranglerTopology(gateway, injectedRouteTable, personal),
     /Unexpected Wrangler TOML section/);
+});
+
+test("MIG-0628 / MIG-0411: quoted, escaped and dotted keys cannot bypass tracked template guards", () => {
+  const baseline = [gateway, api, personal];
+  const spellings = key => [
+    '"' + key + '"', "'" + key + "'",
+    '"\\u' + key.charCodeAt(0).toString(16).padStart(4,"0") + key.slice(1) + '"',
+    '"' + key.slice(0,-1) + '\\U' + key.charCodeAt(key.length-1).toString(16).padStart(8,"0") + '"',
+  ];
+  for (const [index, body] of baseline.entries()) {
+    // Use root positions for routes/account_id and an existing table for
+    // variable/binding keys, rather than appending under an unrelated table.
+    const table = index === 2 ? "[assets]" : "[vars]";
+    for (const [key,value,position] of [
+      ["route", '"example.invalid/*"', "root"],
+      ["routes", '["example.invalid/*"]', "root"],
+      ["custom_domain", "true", "root"],
+      ["account_id", '"fixture-account"', "root"],
+      ["AUTH_SECRET", '"fixture-only"', table],
+      ["WORKER_ADMIN_TOKEN", '"fixture-only"', table],
+      ["PUBLIC_PAGE_STYLESHEETS", '""', table],
+      ["binding", '"UNAPPROVED"', table],
+    ]) {
+      for (const spelling of spellings(key)) {
+        const line = spelling + " = " + value + "\n";
+        const altered = position === "root" ? line + body : body.replace(position+"\n",position+"\n"+line);
+        const inputs = baseline.slice(); inputs[index] = altered;
+        assert.throws(() => assertStrictWranglerTopology(...inputs),
+          /requires a single bare assignment key/, key + " / " + spelling);
+      }
+    }
+    for (const expression of ['vars.AUTH_SECRET', 'vars . "AUTH_SECRET"', '"vars".WORKER_ADMIN_TOKEN',
+      'env.production.routes', '"vars"."PUBLIC_PAGE_STYLESHEETS"']) {
+      const inputs = baseline.slice(); inputs[index] = expression + ' = "fixture"\n' + body;
+      assert.throws(() => assertStrictWranglerTopology(...inputs), /requires a single bare assignment key/);
+    }
+    // Comments, ordinary formatting, strings containing = or # and CRLF
+    // are still accepted by the narrow assignment-key guard.
+    for (const line of ['# "route" = "not a declaration"', '  # vars.AUTH_SECRET = "example"',
+      'NEXT_PUBLIC_EXAMPLE = "quoted=literal#text"', '\tEXAMPLE_KEY \t= "value"','   ']) {
+      const altered = body.replace(table+"\n",table+"\n"+line+"\n");
+      const inputs = baseline.slice(); inputs[index] = altered.replace(/\n/g,"\r\n");
+      assert.doesNotThrow(() => assertStrictWranglerTopology(...inputs));
+    }
+  }
 });
 
 test("MIG-0628 U02: three isolated configs preserve CURRENT compatibility and prohibit routes", () => {

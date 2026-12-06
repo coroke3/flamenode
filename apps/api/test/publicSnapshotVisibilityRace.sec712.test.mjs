@@ -6,7 +6,7 @@ import { runUnderRootTsx } from "./support/personalHarness.mjs";
 // while a stale, complete event playlist is fetched from R2. This is a
 // synthetic fake-R2 regression, not a workerd CPU / colo-consistency result.
 if (runUnderRootTsx(import.meta.url)) {
-  const { loadPublicSnapshot, revalidatePublicSnapshotManifest } = await import("../src/lib/publicSnapshot.ts");
+  const { loadPublicSnapshot, revalidatePublicSnapshotManifest, readBoundedR2Json } = await import("../src/lib/publicSnapshot.ts");
   const manifestKey = "visibility/blocked-entities.v1.json";
   const playlistKey = "events/evt-1/playlist.v1.json";
   const videoKey = "videos/vid-safe.json";
@@ -26,8 +26,10 @@ if (runUnderRootTsx(import.meta.url)) {
     public_events: [{ id: "evt-1", title: "Event", visibility_status: "public" }],
   };
 
-  function fixture() {
+  function fixture({ extraEntities = [], videoRequestId = "vid-safe", videoVisibility = "public" } = {}) {
     const calls = [];
+    const localVideoDetail = structuredClone(videoDetail);
+    localVideoDetail.video.visibility_status = videoVisibility;
     // Each fake R2 bucket owns its own artifact, so test-added legacy flags
     // cannot bleed into concurrent scenarios or mask an earlier regression.
     const localPlaylist = structuredClone(playlist);
@@ -37,11 +39,11 @@ if (runUnderRootTsx(import.meta.url)) {
     const manifest = () => JSON.stringify({
       schema_version: 1, revision: currentEtag === '"manifest-v1"' ? 1 : 2,
       generated_at: 1700000000,
-      entities: blockedEvent ? [
+      entities: [...(blockedEvent ? [
         { entity_type: "event", entity_id: "evt-1", fence_token: "fence-1", blocked_at: 1700000000 },
       ] : currentEtag === '"manifest-v2"' ? [
         { entity_type: "video", entity_id: "vid-revoked", fence_token: "fence-2", blocked_at: 1700000001 },
-      ] : [],
+      ] : []), ...extraEntities],
     });
     const bucket = {
       async get(key) {
@@ -51,11 +53,11 @@ if (runUnderRootTsx(import.meta.url)) {
           const value = manifest();
           return { etag: mode === "initial-empty-etag" ? "" : currentEtag, size: Buffer.byteLength(value), text: async () => value };
         }
-        if (key === videoKey) {
-          return { size: Buffer.byteLength(JSON.stringify(videoDetail)),
+        if (key === `videos/${videoRequestId}.json`) {
+          return { size: Buffer.byteLength(JSON.stringify(localVideoDetail)),
             json: async () => {
               if (mode === "video-race") currentEtag = '"manifest-v2"';
-              return structuredClone(videoDetail);
+              return structuredClone(localVideoDetail);
             } };
         }
         if (key === playlistKey) {
@@ -89,6 +91,66 @@ if (runUnderRootTsx(import.meta.url)) {
   function options(bucket, guardModeRaw = "enforce", key = playlistKey) {
     return { bucket, key, targetType: "event_slots", guardModeRaw, targetEntityId: "evt-1" };
   }
+
+  test("R2 snapshot: malformed size receipts fail closed before JSON read", async () => {
+    const invalidSizes = [
+      { label: "missing", omit: true },
+      { label: "undefined", size: undefined },
+      { label: "NaN", size: Number.NaN },
+      { label: "infinite", size: Number.POSITIVE_INFINITY },
+      { label: "fractional", size: 1.5 },
+      { label: "negative", size: -1 },
+      { label: "unsafe integer", size: Number.MAX_SAFE_INTEGER + 1 },
+      { label: "over limit", size: 17 },
+    ];
+    for (const item of invalidSizes) {
+      let jsonCalls = 0;
+      let cancelCalls = 0;
+      const object = {
+        body: { cancel: async () => { cancelCalls++; } },
+        json: async () => { jsonCalls++; return { ok: true }; },
+      };
+      if (!item.omit) object.size = item.size;
+      const result = await readBoundedR2Json(
+        { get: async () => object }, "snapshot.json", 16,
+      );
+      assert.equal(result, null, item.label);
+      assert.equal(jsonCalls, 0, item.label + ": JSON body must not be read");
+      assert.equal(cancelCalls, 1, item.label + ": rejected body must be released");
+    }
+
+    for (const maxBytes of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      let jsonCalls = 0;
+      let cancelCalls = 0;
+      const object = {
+        size: 1,
+        body: { cancel: async () => { cancelCalls++; } },
+        json: async () => { jsonCalls++; return { ok: true }; },
+      };
+      const result = await readBoundedR2Json(
+        { get: async () => object }, "snapshot.json", maxBytes,
+      );
+      assert.equal(result, null, "invalid maxBytes=" + String(maxBytes));
+      assert.equal(jsonCalls, 0, "invalid maxBytes must not read JSON");
+      assert.equal(cancelCalls, 1, "invalid maxBytes must release body");
+    }
+
+    for (const size of [0, 16]) {
+      let jsonCalls = 0;
+      let cancelCalls = 0;
+      const object = {
+        size,
+        body: { cancel: async () => { cancelCalls++; } },
+        json: async () => { jsonCalls++; return { size }; },
+      };
+      assert.deepEqual(await readBoundedR2Json(
+        { get: async () => object }, "snapshot.json", 16,
+      ), { size });
+      assert.equal(jsonCalls, 1, "valid size must be read");
+      assert.equal(cancelCalls, 0, "valid body must remain consumed by json");
+    }
+  });
+
 
   test("SEC-712 Hono: stable enforce playlist uses only 2 R2 GET + 1 post-read HEAD", async () => {
     const h = fixture();
@@ -163,6 +225,96 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(h.calls, guardModeRaw === "off"
         ? ["GET " + videoKey] : ["GET " + manifestKey, "GET " + videoKey]);
       assert.equal(Object.hasOwn(result.data, "manifestEtag"), false);
+    }
+  });
+
+  test("SEC-712 Hono: event fences cannot preempt a different video identity namespace", async (t) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    for (const videoRequestId of ["vid-safe", "yt-safe"]) {
+      for (const guardModeRaw of ["enforce", "observe", "off"]) {
+        for (const canonicalBlocked of [false, true]) {
+          for (const videoVisibility of ["public", "private"]) {
+            const extraEntities = [
+              { entity_type: "event", entity_id: videoRequestId, fence_token: "fence-collision", blocked_at: 1700000000 },
+              { entity_type: "event", entity_id: "evt-1", fence_token: "fence-event", blocked_at: 1700000000 },
+              ...(canonicalBlocked ? [
+                { entity_type: "video", entity_id: "vid-safe", fence_token: "fence-video", blocked_at: 1700000000 },
+              ] : []),
+            ];
+            const h = fixture({ extraEntities, videoRequestId, videoVisibility });
+            const key = `videos/${videoRequestId}.json`;
+            const previousWarnings = warn.mock.callCount();
+            const result = await loadPublicSnapshot({ bucket: h.bucket, key, targetType: "video",
+              targetEntityId: videoRequestId, guardModeRaw });
+            const allowed = videoVisibility === "public" && !(canonicalBlocked && guardModeRaw === "enforce");
+            assert.equal(result.kind, allowed ? "ok" : "not_found");
+            assert.deepEqual(h.calls, guardModeRaw === "off"
+              ? ["GET " + key] : ["GET " + manifestKey, "GET " + key]);
+            assert.equal(warn.mock.callCount(), previousWarnings, "no unrelated event-fence diagnostic");
+            if (allowed) {
+              assert.equal(result.data.video.id, "vid-safe");
+              assert.equal(result.data.public_events.length, guardModeRaw === "enforce" ? 0 : 1,
+                "nested event visibility is still enforced");
+              if (guardModeRaw === "enforce") {
+                assert.equal(await revalidatePublicSnapshotManifest(h.bucket, result.manifestEtag), true);
+                assert.equal(h.calls.at(-1), "HEAD " + manifestKey);
+              }
+            } else {
+              assert.equal(Object.hasOwn(result, "manifestEtag"), false);
+            }
+          }
+        }
+      }
+    }
+    for (const [targetType, key] of [
+      ["event", "events/evt-1.json"], ["event_base", "events/evt-1/base.v1.json"],
+      ["event_slots", playlistKey], ["event_release", "events/evt-1/release.v1.json"],
+    ]) {
+      const h = fixture();
+      h.setBlockedEvent(true);
+      const result = await loadPublicSnapshot({ bucket: h.bucket, key, targetType,
+        targetEntityId: "evt-1", guardModeRaw: "enforce" });
+      assert.deepEqual(result, { kind: "not_found" });
+      assert.deepEqual(h.calls, ["GET " + manifestKey], "actual event fence still denies before artifact GET");
+    }
+  });
+
+  test("SEC-712 mounted Hono: event namespace collision does not bypass private video visibility", async (t) => {
+    const { app } = await import("../src/app.ts");
+    const { createSqlite, createD1, createFakeKv } = await import("./support/publicEventsHarness.mjs");
+    const { resetOperationModeCachesForTests } = await import("../src/routes/live/operationMode.ts");
+    const sqlite = createSqlite();
+    t.after(() => sqlite.close());
+    const db = createD1(sqlite);
+    for (const videoRequestId of ["vid-safe", "yt-safe"]) {
+      for (const videoVisibility of ["public", "private"]) {
+        for (const canonicalBlocked of [false, true]) {
+          resetOperationModeCachesForTests();
+          const h = fixture({ videoRequestId, videoVisibility, extraEntities: [
+            { entity_type: "event", entity_id: videoRequestId, fence_token: "fence-collision", blocked_at: 1700000000 },
+            ...(canonicalBlocked ? [
+              { entity_type: "video", entity_id: "vid-safe", fence_token: "fence-video", blocked_at: 1700000000 },
+            ] : []),
+          ] });
+          const response = await app.request(`/api/videos/${videoRequestId}/viewer-overlay`, {}, {
+            DB: db, KV: createFakeKv(), BUCKET: h.bucket,
+            FORCE_STATIC_ONLY: "1", PUBLIC_VISIBILITY_GUARD_MODE: "enforce",
+          });
+          const allowed = videoVisibility === "public" && !canonicalBlocked;
+          assert.equal(response.status, allowed ? 200 : 404);
+          assert.equal(response.headers.get("Cache-Control"), "private, no-store, no-cache, must-revalidate");
+          assert.deepEqual(h.calls, [
+            "GET " + manifestKey,
+            "GET videos/" + videoRequestId + ".json",
+            ...(allowed ? ["HEAD " + manifestKey] : []),
+          ]);
+          if (allowed) assert.deepEqual((await response.json()).playlistItems, []);
+          else assert.deepEqual(await response.json(), { error: "video_not_found" });
+          assert.equal(db.stats.statements, 0);
+          assert.equal(db.stats.batches, 0);
+          assert.equal(db.stats.writes, 0);
+        }
+      }
     }
   });
 
