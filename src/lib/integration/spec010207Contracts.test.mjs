@@ -30,7 +30,28 @@ test("監査復元の競合検出とowner最後の一人保護は同じD1 mutati
   assert.match(adapters, /export function expectedRowCondition|RESTORE_ADAPTERS/);
   assert.match(expectedCondition, /Object\.entries\(expected\)/);
   assert.match(expectedCondition, /sql\.join\(predicates, sql` AND `\)/);
-  assert.match(adapters, /COUNT\(\*\).*permission_preset = 'owner'/s);
+  // The last-owner invariant is a live mutation predicate, independent of
+  // the historical before-image CAS (which force overwrite may bypass).
+  const staffAdapterStart = adapters.indexOf("const eventStaffAdapter:");
+  const staffAdapterEnd = adapters.indexOf("const videoMembersSetAdapter:", staffAdapterStart);
+  assert.ok(staffAdapterStart >= 0 && staffAdapterEnd > staffAdapterStart);
+  const staffAdapter = adapters.slice(staffAdapterStart, staffAdapterEnd);
+  assert.match(staffAdapter, /\(\$\{currentIsOwner \? 0 : 1\}\s*=\s*1\s+AND\s+event_staff\.permission_preset\s*<>\s*'owner'\)/);
+  assert.match(staffAdapter, /OR\s+\$\{nextPreset\}\s*=\s*'owner'/);
+  assert.match(staffAdapter, /OR\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+event_staff\s+WHERE\s+event_id\s*=\s*\$\{eventId\}\s+AND\s+permission_preset\s*=\s*'owner'\s+LIMIT\s+1\s+OFFSET\s+1\s*\)/);
+  for (const [method, preset] of [
+    ["delete", "null"],
+    ["update", "nextPreset"],
+  ]) {
+    const mutationStart = staffAdapter.indexOf("query: db." + method + "(eventStaff)");
+    assert.ok(mutationStart >= 0);
+    const mutationEnd = staffAdapter.indexOf("};", mutationStart);
+    assert.ok(mutationEnd > mutationStart);
+    const mutation = staffAdapter.slice(mutationStart, mutationEnd);
+    assert.match(mutation, /expectedChanges:\s*1\s*,/);
+    assert.match(mutation, /where\(and\(\s*eq\(eventStaff\.id, id\),\s*eq\(eventStaff\.event_id, eventId\),/);
+    assert.match(mutation, new RegExp("ownerMutationGuard\\(" + preset + "\\),\\s*expectedRowCondition\\(options\\),"));
+  }
   assert.match(read("packages/server-core/src/audit/mutate.ts"), /changes\(\)/);
   assert.match(restore, /getRestoreRegistration|persistFailedRestoreRun/);
 });

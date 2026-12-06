@@ -9,20 +9,44 @@ import { WORKER_TARGETS } from "./new-worker-dry-run.mjs";
  * Ops is static-only and not in the three-target dry-run list, but must still
  * be audited. Missing templates fail rather than silently reducing the budget.
  */
+const REQUIRED_CURRENT_WORKERS = ["content-jobs", "fast-jobs", "sync-jobs"];
+
+function assertWorkerDirectory(directory) {
+  if (!fs.lstatSync(directory).isDirectory()) {
+    throw new Error("Wrangler config parent must be a real directory (budget audit)");
+  }
+}
+
 export function readWorkerConfigs(repoRoot) {
   const workersRoot = path.join(repoRoot, "workers");
-  const currentConfigs = fs
-    .readdirSync(workersRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(workersRoot, entry.name, "wrangler.toml"))
-    .filter((filePath) => fs.existsSync(filePath));
-  const targetConfigs = WORKER_TARGETS.map((target) => path.join(repoRoot, target.config));
-
-  const opsConfig = path.join(repoRoot, "apps/ops/wrangler.toml");
-  return [path.join(repoRoot, "wrangler.toml"), ...currentConfigs, ...targetConfigs, opsConfig].map((filePath) => ({
-    filePath,
-    text: fs.readFileSync(filePath, "utf8"),
-  }));
+  assertWorkerDirectory(workersRoot);
+  // Keep the three CURRENT templates mandatory even when a checkout has lost
+  // a file. Discover additional templates too; code-only worker directories
+  // are not deployments and need no wrangler.toml.
+  const currentNames = new Set(REQUIRED_CURRENT_WORKERS);
+  for (const entry of fs.readdirSync(workersRoot, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) throw new Error("Symbolic Worker entry (budget audit)");
+    if (!entry.isDirectory()) continue;
+    const candidate = path.join(workersRoot, entry.name, "wrangler.toml");
+    if (fs.lstatSync(candidate, { throwIfNoEntry: false })) currentNames.add(entry.name);
+  }
+  const currentConfigs = [...currentNames].sort().map(name => `workers/${name}/wrangler.toml`);
+  const targetConfigs = WORKER_TARGETS.map(target => target.config);
+  const configPaths = ["wrangler.toml", ...currentConfigs, ...targetConfigs, "apps/ops/wrangler.toml"];
+  return configPaths.map(relative => {
+    const segments = relative.split("/");
+    let parent = repoRoot;
+    for (const segment of segments.slice(0, -1)) {
+      parent = path.join(parent, segment);
+      assertWorkerDirectory(parent);
+    }
+    const filePath = path.join(repoRoot, relative);
+    if (!fs.lstatSync(filePath).isFile()) {
+      throw new Error("Wrangler config must be a regular file (budget audit)");
+    }
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(filePath));
+    return { filePath, text };
+  });
 }
 
 /** Drops a TOML end-of-line comment while keeping `#` inside quoted strings. */
@@ -116,6 +140,13 @@ function readBudgetTables(configText) {
     current.entries.set(key, { raw, arrayTokens });
   }
   return tables;
+}
+
+/** Require an explicit boolean false in the actual [assets] table. */
+export function checkStaticAssetsBypassWorker(configText) {
+  const assets = readBudgetTables(configText).find(({ name }) => name === "assets");
+  assert.equal(assets?.entries.get("run_worker_first")?.raw, "false",
+    "Root Wrangler [assets].run_worker_first must be explicitly false (budget audit)");
 }
 
 export function parseCronExpressions(configText) {
