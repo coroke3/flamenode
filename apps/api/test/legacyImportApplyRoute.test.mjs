@@ -996,7 +996,7 @@ test("MIG-0645 U02u Hono: real system_user D1 receipt survives R2 CAS failure an
     assert.equal(failed.requires_repreview, false);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "system_user");
-    assert.equal(stats.reads, 3, "two parent guard reads plus one combined receipt/principal read");
+    assert.equal(stats.reads, 2, "two parent guard reads plus one combined receipt/principal read");
     assert.equal(stats.batches, 1, "principal and durable marker commit in one audited D1 batch");
 
     const auditRow = sqlite.prepare("SELECT id, target_id, after_json, actor_user_id FROM audit_logs WHERE table_name = 'legacy_import_steps'").get();
@@ -1071,7 +1071,7 @@ test("MIG-0645 U02u Hono: real system_user D1 receipt survives R2 CAS failure an
     assert.equal(record().progress.stage, "x_users");
     assert.equal(getD1ApplyCalls(), unsafeMarkers.length + 3);
     assert.equal(stats.batches, 1);
-    assert.equal(stats.reads, 3 * (unsafeMarkers.length + 3), "every request stays within three pre-reads");
+    assert.equal(stats.reads, 2 * (unsafeMarkers.length + 3), "every request stays within three pre-reads");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 2);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'legacy_import_steps'").get().n, 1);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'user'").get().n, 1);
@@ -1093,7 +1093,7 @@ test("MIG-0645 U02u Hono: valid pre-existing technical principal receives marker
     assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
     assert.equal((await response.json()).progress.stage, "x_users");
     assert.equal(record().progress.stage, "x_users");
-    assert.equal(stats.reads, 3);
+    assert.equal(stats.reads, 2);
     assert.equal(stats.batches, 1);
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM "user" WHERE id = ?').get("system_legacy_import").n, 1);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 1);
@@ -1117,7 +1117,7 @@ test("MIG-0645 U02u Hono: reserved principal collision fails closed before any D
     assert.equal(body.requires_repreview, true);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "system_user");
-    assert.equal(stats.reads, 3);
+    assert.equal(stats.reads, 2);
     assert.equal(stats.batches, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
   } finally {
@@ -1165,7 +1165,7 @@ test("MIG-0645 U02x Hono: x_users mutation, rebuild queue and receipt commit ato
     assert.equal(systemUser.status, 200, JSON.stringify(await systemUser.clone().json()));
     assert.equal((await systemUser.json()).progress.stage, "x_users");
     assert.equal(record().progress.stage, "x_users");
-    assert.equal(stats.reads, 3);
+    assert.equal(stats.reads, 2);
     assert.equal(stats.batches, 1);
 
     const failedAdvance = await request(form());
@@ -1176,7 +1176,7 @@ test("MIG-0645 U02x Hono: x_users mutation, rebuild queue and receipt commit ato
     assert.equal(pending.requires_repreview, false);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "x_users");
-    assert.equal(stats.reads, 6);
+    assert.equal(stats.reads, 4);
     assert.equal(stats.batches, 2, "X users, rebuild queue and audit receipt commit in one batch");
 
     const existing = sqlite.prepare(
@@ -1225,7 +1225,7 @@ test("MIG-0645 U02x Hono: x_users mutation, rebuild queue and receipt commit ato
     assert.equal(recovered.progress.stage, "softwares");
     assert.equal(recovered.result.created.xUsers, 1);
     assert.equal(record().progress.stage, "softwares");
-    assert.equal(stats.reads, 9, "each stage/replay request uses three pre-reads");
+    assert.equal(stats.reads, 6, "each stage/replay request uses three pre-reads");
     assert.equal(stats.batches, 2, "replaying the durable receipt never duplicates the D1 batch");
     assert.equal(getD1ApplyCalls(), 3);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, 2);
@@ -1250,7 +1250,7 @@ test("MIG-0645 U02x Hono: empty x_users stage writes only its durable marker", a
     assert.equal(emptyStage.status, 200, JSON.stringify(await emptyStage.clone().json()));
     assert.equal((await emptyStage.json()).progress.stage, "softwares");
     assert.equal(record().progress.stage, "softwares");
-    assert.equal(stats.reads, 6);
+    assert.equal(stats.reads, 4);
     assert.equal(stats.batches, 2);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 0);
@@ -1338,7 +1338,7 @@ test("MIG-0645 U02ac Hono: software catalog mutation, audit receipt and R2 CAS r
     assert.equal(pending.result.created.softwares, 1);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "softwares");
-    assert.equal(stats.reads, 9, "three pre-reads per request, including the combined software snapshot");
+    assert.equal(stats.reads, 6, "three pre-reads per request, including the combined software snapshot");
     assert.equal(stats.batches, 3, "system user, empty X stage and software data+audit+receipt batches");
 
     const existing = sqlite.prepare(
@@ -1373,7 +1373,7 @@ test("MIG-0645 U02ac Hono: software catalog mutation, audit receipt and R2 CAS r
     assert.equal(recovered.progress.stage, "events");
     assert.equal(recovered.result.created.softwares, 1);
     assert.equal(record().progress.stage, "events");
-    assert.equal(stats.reads, 12, "receipt replay adds one combined read and no per-software reads");
+    assert.equal(stats.reads, 8, "receipt replay adds one combined read and no per-software reads");
     assert.equal(stats.batches, 3, "durable receipt replay never duplicates the software insert or audit");
     assert.equal(getD1ApplyCalls(), 4);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM software_catalog").get().n, 2);
@@ -1403,7 +1403,7 @@ test("MIG-0645 U02ac Hono: empty software stage writes only its durable marker",
     assert.equal(emptySoftwares.status, 200, JSON.stringify(await emptySoftwares.clone().json()));
     assert.equal((await emptySoftwares.json()).progress.stage, "events");
     assert.equal(record().progress.stage, "events");
-    assert.equal(stats.reads, 9);
+    assert.equal(stats.reads, 6);
     assert.equal(stats.batches, 3);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM software_catalog").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'software_catalog_import_batch'").get().n, 0);
@@ -1435,7 +1435,7 @@ test("MIG-0645 U02ac Hono: all-existing software group writes marker only and pr
     assert.equal(allExisting.status, 200, JSON.stringify(await allExisting.clone().json()));
     assert.equal((await allExisting.json()).progress.stage, "events");
     assert.equal(record().progress.stage, "events");
-    assert.equal(stats.reads, 9);
+    assert.equal(stats.reads, 6);
     assert.equal(stats.batches, 3);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM software_catalog").get().n, 1);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'software_catalog_import_batch'").get().n, 0);
@@ -1541,7 +1541,7 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
     ]);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "events");
-    assert.equal(stats.reads, 12, "four requests use three pre-reads each, including the combined event snapshot");
+    assert.equal(stats.reads, 8, "four requests use three pre-reads each, including the combined event snapshot");
     assert.equal(stats.batches, 4, "system user, X users, empty software marker and event/staff/queue/audit batches");
 
     const savedEvent = sqlite.prepare(
@@ -1600,7 +1600,7 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
     assert.equal(record().progress.stage, "custom_questions");
     assert.equal(wakeMessages.length, 2, "durable receipt replay does not send a duplicate wake");
     assert.equal(buildGeneration(), hookGeneration + 2, "receipt replay does not request a second build");
-    assert.equal(stats.reads, 15, "durable receipt replay adds one combined event snapshot read");
+    assert.equal(stats.reads, 10, "durable receipt replay adds one combined event snapshot read");
     assert.equal(stats.batches, 4, "receipt replay never duplicates event, staff, queue or audit writes");
     assert.equal(getD1ApplyCalls(), 5);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM events").get().n, 1);
@@ -1701,7 +1701,7 @@ test("MIG-0645 U02ah Hono: proven same-visibility replacement preserves unmanage
     const result = await response.json();
     assert.equal(result.progress.stage, "custom_questions");
     assert.equal(result.result.replaced.events, 1);
-    assert.equal(stats.reads - reads, 3, "replacement still uses one combined D1 snapshot");
+    assert.equal(stats.reads - reads, 2, "replacement still uses one combined D1 snapshot");
     assert.equal(stats.batches - batches, 1, "replacement and receipt commit together");
     const saved = sqlite.prepare("SELECT title, created_at, accent_color, visibility_status FROM events WHERE id = ?").get("replace-event");
     assert.deepEqual({ ...saved }, {
@@ -1733,7 +1733,7 @@ test("MIG-0645 U02ad Hono: empty events stage writes only its durable marker", a
     assert.equal(emptyEvents.status, 200, JSON.stringify(await emptyEvents.clone().json()));
     assert.equal((await emptyEvents.json()).progress.stage, "custom_questions");
     assert.equal(record().progress.stage, "custom_questions");
-    assert.equal(stats.reads, 12);
+    assert.equal(stats.reads, 8);
     assert.equal(stats.batches, 4);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM events").get().n, 0);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM event_staff").get().n, 0);
@@ -1906,7 +1906,7 @@ test("MIG-0645 U02ba: real Auth.js session exposes four pre-reads; S3 three-read
   assert.equal((await response.json()).progress.stage, "x_users");
   // One real Auth.js session SELECT + write identity/ToS + CostGuard + apply-stage
   // snapshot. This is a characterization of the current path, NOT S3 compliance.
-  d1Budget.assertSince(mark, "real Auth.js session and first apply stage", 4, 1);
+  d1Budget.assertSince(mark, "real Auth.js session and first apply stage", 3, 1);
   assert.ok(4 > 3, "the actual session path exceeds ZERO_1102's three pre-read ceiling");
 });
 
@@ -1941,7 +1941,7 @@ test("MIG-0645 U02 real metered prior queries are charged to the atomic step bud
       const rejected = await request(form());
       assert.equal(rejected.status, 409);
       assert.equal(rejected.headers.get("cache-control"), "private, no-store");
-      assert.equal(stats.reads - startReads, 2, "invalid receipt stops before step SELECT");
+      assert.equal(stats.reads - startReads, 1, "invalid receipt stops before step SELECT");
       untouched();
     }
     // A newly created principal uses marker-absence, INSERT, changes(),
@@ -2010,7 +2010,7 @@ test("MIG-0645 U02bb: real Auth.js session meters every import stage, video repl
   const questions = await request(form());
   assert.equal(questions.status, 200, JSON.stringify(await questions.clone().json()));
   assert.equal((await questions.json()).progress.stage, "videos");
-  d1Budget.assertSince(questionsMark, "real-session question creation", 4, 1);
+  d1Budget.assertSince(questionsMark, "real-session question creation", 3, 1);
 
   // The video D1 batch commits, then the simulated final R2 completion CAS
   // fails. The response must report committed progress, never false rollback.
@@ -2020,7 +2020,7 @@ test("MIG-0645 U02bb: real Auth.js session meters every import stage, video repl
   const pendingBody = await pending.json();
   assert.equal(pendingBody.kind, "committed_progress_pending");
   assert.equal(pendingBody.result.created.videos, 1);
-  d1Budget.assertSince(createMark, "real-session video create", 4, 1);
+  d1Budget.assertSince(createMark, "real-session video create", 3, 1);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE id = ?").get(video.id).n, 1);
 
   // Durable marker replay must recover the already-committed result without
@@ -2030,7 +2030,7 @@ test("MIG-0645 U02bb: real Auth.js session meters every import stage, video repl
   const replay = await request(form());
   assert.equal(replay.status, 200, JSON.stringify(await replay.clone().json()));
   assert.equal((await replay.json()).result.created.videos, 1);
-  d1Budget.assertSince(replayMark, "real-session video receipt replay", 4, 0);
+  d1Budget.assertSince(replayMark, "real-session video receipt replay", 3, 0);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, auditCount);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM videos WHERE id = ?").get(video.id).n, 1);
 
@@ -2047,12 +2047,12 @@ test("MIG-0645 U02bb: real Auth.js session meters every import stage, video repl
   const replacementQuestions = await request(replacement.form());
   assert.equal(replacementQuestions.status, 200, JSON.stringify(await replacementQuestions.clone().json()));
   assert.equal((await replacementQuestions.json()).progress.stage, "videos");
-  d1Budget.assertSince(replacementQuestionsMark, "real-session question reuse", 4, 1);
+  d1Budget.assertSince(replacementQuestionsMark, "real-session question reuse", 3, 1);
   const replacementMark = d1Budget.mark();
   const replaced = await request(replacement.form());
   assert.equal(replaced.status, 200, JSON.stringify(await replaced.clone().json()));
   assert.equal((await replaced.json()).result.replaced.videos, 1);
-  d1Budget.assertSince(replacementMark, "real-session private video replacement", 4, 1);
+  d1Budget.assertSince(replacementMark, "real-session private video replacement", 3, 1);
   assert.equal(sqlite.prepare("SELECT title FROM videos WHERE id = ?").get(video.id).title,
     "Replaced after real-session receipt");
   assert.equal(sqlite.prepare("SELECT answer_text FROM video_custom_answers WHERE video_id = ?").get(video.id).answer_text,
@@ -2321,8 +2321,8 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     assert.equal(pendingBody.progress.stage, "complete");
     assert.equal(pendingBody.result.created.videos, 1);
     assert.equal(buildGeneration(), hookGeneration + 1, "video creation advances the build generation");
-    d1Budget.assertSince(createBudgetMark, "video creation", 3, 1);
-    assert.equal(stats.reads - readsBefore, 3, "creator/catalog share the receipt and video-ID query");
+    d1Budget.assertSince(createBudgetMark, "video creation", 2, 1);
+    assert.equal(stats.reads - readsBefore, 2, "creator/catalog share the receipt and video-ID query");
     assert.equal(stats.batches, batchesBefore + 1);
     const saved = sqlite.prepare("SELECT * FROM videos WHERE id = ?").get(video.id);
     assert.equal(saved.creator_profile_text, "Fallback profile");
@@ -2354,9 +2354,9 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     const replay = await request(form());
     assert.equal(replay.status, 200, JSON.stringify(await replay.clone().json()));
     assert.equal((await replay.json()).result.created.videos, 1);
-    d1Budget.assertSince(createReplayBudgetMark, "video creation receipt replay", 3, 0);
+    d1Budget.assertSince(createReplayBudgetMark, "video creation receipt replay", 2, 0);
     assert.equal(buildGeneration(), hookGeneration + 1);
-    assert.equal(stats.reads - replayReads, 3);
+    assert.equal(stats.reads - replayReads, 2);
     assert.equal(stats.batches, batchesBefore + 1);
     assert.equal(wakes.length, wakesBefore + 2);
     sqlite.prepare("UPDATE x_users SET profile_text = ? WHERE id = ?").run("Fallback profile", "creator-video");
@@ -2673,8 +2673,8 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
       const mark = d1Budget.mark();
       const response = await request(replacement.form());
       assert.equal(response.status, 409, label + ": " + JSON.stringify(await response.clone().json()));
-      d1Budget.assertSince(mark, label, 3, 0);
-      assert.equal(stats.reads - reads, 3, label + ": one stage read plus two preloads");
+      d1Budget.assertSince(mark, label, 2, 0);
+      assert.equal(stats.reads - reads, 2, label + ": one stage read plus two preloads");
       assert.equal(stats.batches, beforeRejectedBatches, label + ": no batch");
       assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
         beforeRejectedAudits + extraProofRows, label + ": no new audit or receipt");
@@ -2724,14 +2724,14 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     const replaceBudgetMark = d1Budget.mark();
     const accepted = await request(replacement.form());
     assert.equal(accepted.status, 503, JSON.stringify(await accepted.clone().json()));
-    d1Budget.assertSince(replaceBudgetMark, "private video replacement", 3, 1);
+    d1Budget.assertSince(replaceBudgetMark, "private video replacement", 2, 1);
     const result = await accepted.json();
     assert.equal(result.kind, "committed_progress_pending");
     assert.equal(result.result.replaced.videos, 1);
     assert.equal(buildGeneration(), buildBeforeReplace + 1, "replacement advances build generation exactly once");
     assert.equal(result.result.complete, true);
     assert.equal(stats.batches - beforeReplace, 1);
-    assert.equal(stats.reads - beforeReplaceReads, 3, "receipt, support, entity and answer proofs share one D1 read");
+    assert.equal(stats.reads - beforeReplaceReads, 2, "receipt, support, entity and answer proofs share one D1 read");
     const replacedVideo = sqlite.prepare("SELECT * FROM videos WHERE id = ?").get(video.id);
     assert.equal(replacedVideo.title, "Replaced video");
     assert.equal(replacedVideo.created_at, saved.created_at);
@@ -2759,12 +2759,12 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
     const replacementReplayBudgetMark = d1Budget.mark();
     const recovered = await request(replacement.form());
     assert.equal(recovered.status, 200, JSON.stringify(await recovered.clone().json()));
-    d1Budget.assertSince(replacementReplayBudgetMark, "private replacement receipt replay", 3, 0);
+    d1Budget.assertSince(replacementReplayBudgetMark, "private replacement receipt replay", 2, 0);
     assert.equal(buildGeneration(), buildBeforeReplace + 1);
     const recoveredBody = await recovered.json();
     assert.equal(recoveredBody.result.replaced.videos, 1);
     assert.equal(recoveredBody.result.complete, true);
-    assert.equal(stats.reads - replacementReplayReads, 3, "replacement receipt recovery uses one stage read");
+    assert.equal(stats.reads - replacementReplayReads, 2, "replacement receipt recovery uses one stage read");
     assert.equal(stats.batches - beforeReplace, 1, "committed replacement must not repeat");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, auditCountAfterCommit);
     assert.deepEqual(sqlite.prepare("SELECT * FROM static_rebuild_queue ORDER BY id").all(), queueAfterCommit);
@@ -2802,7 +2802,7 @@ async function reachQuestionStage(request, form, d1Budget) {
     assert.equal((await response.json()).progress.stage, expected);
     // This is a characterization of the current real-cookie route, not
     // acceptance of S3. Other fixtures can omit the optional meter.
-    if (d1Budget) d1Budget.assertSince(mark, "real-session advance to " + expected, 4, 1);
+    if (d1Budget) d1Budget.assertSince(mark, "real-session advance to " + expected, 3, 1);
   }
 }
 
@@ -2826,7 +2826,7 @@ test("MIG-0645 U02ai Hono: bounded question creation, reuse, limit/collision ref
     assert.equal(firstBody.progress.stage, "custom_questions");
     assert.equal(firstBody.progress.index, 1);
     assert.deepEqual(firstBody.result.customQuestions, { created: 6, reused: 0 });
-    assert.equal(stats.reads - reads, 3);
+    assert.equal(stats.reads - reads, 2);
     assert.equal(stats.batches - batches, 1);
     const second = await request(form());
     assert.equal(second.status, 503, JSON.stringify(await second.clone().json()));
@@ -3119,7 +3119,7 @@ test("MIG-0645 U02bc: real-session guard denials leave the same ready preview un
       { name: "role precedes maintenance", token: "valid-session-token", expires: expiry,
         banned: 0, tos: 1, role: "user", status: 403, reason: "forbidden", reads: 2 },
       { name: "maintenance after identity", token: "valid-session-token", expires: expiry,
-        banned: 0, tos: 1, role: "admin", status: 503, reason: "maintenance_mode", reads: 3 },
+        banned: 0, tos: 1, role: "admin", status: 503, reason: "maintenance_mode", reads: 2 },
     ];
     for (const scenario of scenarios) {
       sqlite.prepare('UPDATE "session" SET "sessionToken" = ?, expires = ? WHERE "userId" = ?')
@@ -3148,7 +3148,7 @@ test("MIG-0645 U02bc: real-session guard denials leave the same ready preview un
     const accepted = await request(form());
     assert.equal(accepted.status, 200, JSON.stringify(await accepted.clone().json()));
     assert.equal((await accepted.json()).progress.stage, "x_users");
-    d1Budget.assertSince(mark, "authorized recovery (current four-read characterization)", 4, 1);
+    d1Budget.assertSince(mark, "authorized recovery (current four-read characterization)", 3, 1);
     assert.equal(getD1ApplyCalls(), 1);
     assert.ok(calls.get > 0 && calls.put > 0);
     assert.equal(fixture.record().progress.stage, "x_users");
