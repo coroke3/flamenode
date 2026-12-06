@@ -61,9 +61,17 @@ async function run(db: MirrorSource, sql: string, ...values: unknown[]): Promise
   await (db.prepare(sql).bind(...values) as { run(): Promise<unknown> }).run();
 }
 
+export interface MirrorTableReport {
+  statements: number;
+  rows: number;
+  /** Row counts for each remote page, including the terminal empty page at exact multiples. */
+  pageRows: number[];
+}
+
 export interface MirrorReport {
   statements: number;
   rows: number;
+  tables: Record<string, MirrorTableReport>;
 }
 
 /**
@@ -75,12 +83,12 @@ export async function mirrorTables(
   scratch: MirrorSource,
   tables: readonly string[] = MIRRORED_TABLES,
   pageSize: number = DEFAULT_MIRROR_PAGE_SIZE,
-  options: { requireEmpty?: boolean } = {},
+  options: { requireEmpty?: boolean; setD1ReadScope?: (scope: string) => void } = {},
 ): Promise<MirrorReport> {
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     throw new RangeError("mirror pageSize must be a positive safe integer");
   }
-  const report: MirrorReport = { statements: 0, rows: 0 };
+  const report: MirrorReport = { statements: 0, rows: 0, tables: {} };
   const quoteIdentifier = (value: string): string => `"${value.replaceAll('"', '""')}"`;
   // The build owns a fresh scratch DB. Check every destination before any
   // mutation or remote read, so migration seed rows cannot be overwritten.
@@ -98,6 +106,8 @@ export async function mirrorTables(
     await run(scratch, `DROP TRIGGER IF EXISTS "${String(trigger.name)}"`);
   }
   for (const table of tables) {
+    const tableReport: MirrorTableReport = { statements: 0, rows: 0, pageRows: [] };
+    report.tables[table] = tableReport;
     // table_xinfo sees generated/hidden names too. Copy only ordinary writable
     // columns, but use every name when deciding whether SQLite's rowid aliases
     // are shadowed by a real or generated column.
@@ -125,13 +135,21 @@ export async function mirrorTables(
     // represent the entire 64-bit range. Include its minimum on the first page.
     let after: bigint | null = null;
     for (;;) {
-      const page = await rows(
-        remote,
-        `SELECT CAST(${rowidExpression} AS TEXT) AS "__rid", ${sourceColumns} FROM ${quoteIdentifier(table)} AS ${sourceAlias} WHERE ${rowidExpression} ${after === null ? ">=" : ">"} CAST(? AS INTEGER) ORDER BY ${rowidExpression} ASC LIMIT ?`,
-        (after ?? MIN_ROWID).toString(),
-        pageSize,
-      );
+      let page: Row[];
+      options.setD1ReadScope?.(`mirror:${table}:page:${tableReport.statements + 1}`);
+      try {
+        page = await rows(
+          remote,
+          `SELECT CAST(${rowidExpression} AS TEXT) AS "__rid", ${sourceColumns} FROM ${quoteIdentifier(table)} AS ${sourceAlias} WHERE ${rowidExpression} ${after === null ? ">=" : ">"} CAST(? AS INTEGER) ORDER BY ${rowidExpression} ASC LIMIT ?`,
+          (after ?? MIN_ROWID).toString(),
+          pageSize,
+        );
+      } finally {
+        options.setD1ReadScope?.("unscoped");
+      }
       report.statements += 1;
+      tableReport.statements += 1;
+      tableReport.pageRows.push(page.length);
       if (page.length > pageSize) throw new Error("mirror: page size exceeded");
       // Validate the entire receipt before copying any of this page. A bad
       // cursor must not skip/repeat rows; an omitted column is not SQL NULL.
@@ -159,6 +177,7 @@ export async function mirrorTables(
       for (const row of page) {
         await run(scratch, insert, ...columns.map((c) => row[c] ?? null));
         report.rows += 1;
+        tableReport.rows += 1;
       }
       if (page.length < pageSize) break;
     }
