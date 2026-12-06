@@ -525,7 +525,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(honoBody, cur.result);
 
       // S3 & D-0603-1 checks
-      assert.equal(wHono.d1.stats.reads, 3, "S3 <= 3 pre-batch D1 reads (2 guard + 1 duplicate probe)");
+      assert.equal(wHono.d1.stats.reads, 2, "S3 <= 3 pre-batch D1 reads (1 joined guard + 1 duplicate probe)");
       assert.equal(wHono.d1.stats.batches, 1);
       assert.ok(cur.wakes.length > 0, "CURRENT sends queue wakes");
       assert.equal(NOOP_SA086_WAKE_HOST.wakeCount, 0);
@@ -574,7 +574,7 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(current.result.ok, true, JSON.stringify(current.atomicFailure));
           assert.equal(response.status, 200);
           assert.deepEqual(actual, current.result);
-          assert.equal(wHono.d1.stats.reads, 3);
+          assert.equal(wHono.d1.stats.reads, 2);
           assert.equal(wHono.d1.stats.batches, 1);
           assert.equal(honoWakes.length, 0);
           const before = snapshotDb(wCurrent.sqlite);
