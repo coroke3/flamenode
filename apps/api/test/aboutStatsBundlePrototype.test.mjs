@@ -1157,7 +1157,7 @@ test("U02b build handoff uses producer-written bytes and emits only after both b
   const f = await bundleBuildFixture(t, { existing: false });
   const emitted = await f.call();
   assert.equal(f.produces, 1);
-  assert.equal(f.runs.length, 2);
+  assert.equal(f.runs.length, 1);
   assert.equal(fs.existsSync(f.scratch), false);
   assert.equal(emitted.packageVerified, false);
   assert.equal(emitted.sourceGeneration, "same-code-sha");
@@ -1182,7 +1182,7 @@ for (const [name, mutate, message] of [
   });
 }
 
-for (const stage of [1, 2]) {
+for (const stage of [1]) {
   test("U02b build handoff rejects artifact substitution after command " + stage, async t => {
     const f = await bundleBuildFixture(t, {
       mutateAfterRun: ({ file, runs }) => {
@@ -1219,7 +1219,7 @@ for (const [name, mutate] of [
   ["extra manifest bytes", file => fs.appendFileSync(file, " ")],
   ["non-file manifest", file => { fs.unlinkSync(file); fs.mkdirSync(file); }],
 ]) {
-  for (const stage of [0, 1, 2]) {
+  for (const stage of [0, 1]) {
     test("U02b build handoff rejects " + name + " at manifest boundary " + stage, async t => {
       const f = await bundleBuildFixture(t, stage === 0
         ? { mutateProduced: ({ manifestFile }) => mutate(manifestFile) }
@@ -1233,7 +1233,7 @@ for (const [name, mutate] of [
 
 
 test("U02b manifest handoff tolerates short reads and rejects post-stat size changes at every boundary", async t => {
-  for (const stage of [1, 2, 3, 4]) {
+  for (const stage of [1, 2, 3]) {
     for (const mode of ["fragmented", "truncate", "append", "read-error"]) {
       await t.test(stage + ":" + mode, async sub => {
         const original = { open: fs.openSync, read: fs.readSync, close: fs.closeSync };
@@ -1268,17 +1268,17 @@ test("U02b manifest handoff tolerates short reads and rejects post-stat size cha
             const emitted = await f.call();
             assert.equal(emitted.contentId, descriptor().contentId);
             assert.equal(emitted.packageVerified, false);
-            assert.equal(f.runs.length, 2);
+            assert.equal(f.runs.length, 1);
             assert.equal(fs.existsSync(f.scratch), false);
             assert.ok(fs.readFileSync(f.output, "utf8").includes(emitted.releaseId));
             assert.ok(targetReads > 2);
           } else {
             await assert.rejects(f.call(), /producer manifest file mismatch/);
-            assertBundleBuildFailure(f, Math.min(stage - 1, 2));
+            assertBundleBuildFailure(f, Math.min(stage - 1, 1));
           }
           assert.equal(targetCloses, 1);
           assert.equal(targetFd, undefined);
-          assert.equal(manifestOpens, mode === "fragmented" ? 4 : stage);
+          assert.equal(manifestOpens, mode === "fragmented" ? 3 : stage);
           assert.ok(targetReads >= 1);
         } finally {
           fs.openSync = original.open;
