@@ -4706,8 +4706,10 @@ export function createInspectorSession(socket, options = {}) {
       invalidate(new Error("inspector returned malformed message"), true);
       return;
     }
+    // JSON-RPC 2.0: any message carrying a `method` is an event or server
+    // request/echo, never a response to our pending command `id`.
+    if (typeof message.method === "string") return;
     if (!Object.prototype.hasOwnProperty.call(message, "id")) {
-      if (typeof message.method === "string") return;
       invalidate(new Error("inspector returned an uncorrelated message"), true);
       return;
     }
