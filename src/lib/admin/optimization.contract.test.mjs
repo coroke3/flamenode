@@ -172,7 +172,7 @@ test("イベント出力APIは404とキャッシュヒット応答を共通化�
   assert.ok((eventExportRoute.match(/return notFoundResponse\(req\)/g) ?? []).length >= 3);
   assert.match(
     eventExportRoute,
-    /readCachedPayload\(\s*payloadCacheKey,\s*eventId,\s*format,\s*refreshMinutes\s*\*\s*60,\s*\)/,
+    /readCachedPayload\(\s*payloadCacheKey,\s*eventId,\s*format,\s*refreshMinutes\s*\*\s*60,\s*freshBody,\s*\)/,
   );
   assert.match(eventExportRoute, /readPublicJsonCache<unknown>\(cacheKey/);
 });
