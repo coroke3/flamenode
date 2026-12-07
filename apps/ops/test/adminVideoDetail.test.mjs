@@ -2593,15 +2593,22 @@ test("MIG-0729 U02: A -> B -> A remount shares document video lease and blocks c
     });
     assert.equal(posts.length, 1, "returning to A while prior POST is unresolved must not start a second POST");
 
-    // 4. Resolve first POST: A2 transitions to readback, triggers fresh GET, stays locked until fresh GET arrives.
+    // 4. Resolve first POST: A2 transitions to readback without implicit refresh; stays locked until explicit fresh GET completes.
     settled = true;
     const getsBeforeSettle = gets.length;
     await React.act(async () => {
       firstPost.resolve(json(200, { ok: true, message: "OLD_VIEW_SAVED" }));
     });
-    assert.equal(gets.length, getsBeforeSettle + 1, "external lease settlement triggers fresh authoritative GET");
+    assert.equal(gets.length, getsBeforeSettle, "stale settlement must not implicitly trigger a GET");
     assert.doesNotMatch(dom.window.document.body.textContent, /OLD_VIEW_SAVED/, "stale notice must not leak into returned view");
     assert.equal(approveBtn()?.disabled, true, "controls remain locked until post-settlement GET arrives");
+    const refreshBtn = [...dom.window.document.querySelectorAll("button")]
+      .find(b => b.textContent.trim() === "最新の作品詳細を再取得");
+    assert.ok(refreshBtn, "readback banner must prompt explicit refresh");
+    await React.act(async () => {
+      refreshBtn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    assert.equal(gets.length, getsBeforeSettle + 1, "explicit readback click initiates fresh authoritative GET");
 
     // 5. Deliver fresh post-settlement GET: controls unlock cleanly with fresh state.
     await React.act(async () => {

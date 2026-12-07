@@ -418,7 +418,6 @@ export function createAdminVideoMutationGate(options?: {
           readbackAfter = latestRequested;
           phase = "readback";
           notify();
-          options?.onExternalSettled?.();
         }
       };
       if (lease) lease.listeners.add(onLeaseChange);
@@ -514,8 +513,8 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
   // Explicit GET recovery differs from a silent post-mutation refresh.
   const retry = () => setRetryKey(value => value + 1);
   const gate = React.useMemo(
-    () => createAdminVideoMutationGate({ videoId: id, onExternalSettled: refresh }),
-    [generation, id, eventId, retryKey, refresh],
+    () => createAdminVideoMutationGate({ videoId: id }),
+    [generation, id, eventId, retryKey],
   );
   const phase = React.useSyncExternalStore(gate.subscribe, gate.getPhase, gate.getPhase);
   React.useLayoutEffect(() => gate.activate(), [gate]);
