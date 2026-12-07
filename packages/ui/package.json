@@ -20,8 +20,8 @@
     "./styles/video-members.css": "./src/styles/video-members.css"
   },
   "scripts": {
-    "build": "tsc",
-    "typecheck": "tsc --noEmit",
+    "build": "tsc -p ../domain/tsconfig.json && tsc",
+    "typecheck": "tsc -p ../domain/tsconfig.json && tsc --noEmit",
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "peerDependencies": {
