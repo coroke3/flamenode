@@ -56,6 +56,7 @@ function validQueueRows(page: ManageVideosResponse, eventId: string, filter: str
   if (label === undefined || page.filterLabel !== label ||
     page.event.id !== eventId || page.statusFilter !== filter ||
     page.offset !== offset || page.pageSize !== PAGE_SIZE || page.rows.length > limit ||
+    typeof page.listRevision !== "string" || page.listRevision.length === 0 ||
     page.pendingCount < 0 || !Number.isSafeInteger(page.pendingCount) ||
     (page.isAdmin && !page.canApproveVideoStatus)) return false;
   // Match CURRENT/Hono group aliases; the all filter also admits legacy statuses.
@@ -112,7 +113,8 @@ function sameHeader(a: ManageVideosResponse, b: ManageVideosResponse): boolean {
     a.canApproveVideoStatus === b.canApproveVideoStatus &&
     a.statusFilter === b.statusFilter &&
     a.filterLabel === b.filterLabel &&
-    a.isReviewFilter === b.isReviewFilter;
+    a.isReviewFilter === b.isReviewFilter &&
+    a.listRevision === b.listRevision;
 }
 // CURRENT and Hono use created_at DESC, id DESC (SQLite BINARY). JS's
 // UTF-16 string comparison reverses some BMP/supplementary Unicode pairs.

@@ -28,7 +28,7 @@ function listFixture() {
   return {
     isAdmin: false, event: { id: "event/1", title: "Event A", accent_color: null },
     pendingCount: 1, canApproveVideoStatus: true, statusFilter: "review",
-    filterLabel: "審査待ち", isReviewFilter: true, offset: 0, pageSize: 100,
+    filterLabel: "審査待ち", isReviewFilter: true, offset: 0, pageSize: 100, listRevision: "rev-1",
     rows: [{ id: "vid/1", title: "READ_ONLY_VIDEO", source_type: "youtube",
       youtube_video_id: null, display_name: "投稿者", visibility_status: "pending",
       created_at: 1730000000, stage_permission_summary: "—", required_unanswered_count: 0 }],
@@ -435,5 +435,91 @@ test("MIG-0724 U03b: trusted-host authority rotation retires same-provider revie
         c.init.cache==="no-store"&&c.init.credentials==="same-origin"&&c.init.redirect==="error"&&
         !JSON.stringify(c.init.headers).includes("principal-")));
     }finally{await React.act(async()=>root.unmount());target.remove();}
+  }
+});
+
+test("MIG-0724 U02: cross-page same-count swap revision mismatch prompts explicit retry and recovers", async () => {
+  const mkRow = (i) => ({
+    id: "vid-" + i, title: "VIDEO_" + i, source_type: "youtube", youtube_video_id: null,
+    display_name: "投稿者", visibility_status: "pending", created_at: 1730000000 - i,
+    stage_permission_summary: "—", required_unanswered_count: 0,
+  });
+  let attempt = 0;
+  const calls = [];
+  const fetchFn = async (path, init) => {
+    calls.push({ path, init });
+    const isSecondPage = path.includes("offset=100");
+    if (attempt === 0) {
+      if (!isSecondPage) {
+        return response(200, {
+          ...listFixture(), pendingCount: 101, offset: 0, listRevision: "rev-before",
+          rows: Array.from({ length: 100 }, (_, i) => mkRow(i)),
+        });
+      }
+      attempt = 1;
+      return response(200, {
+        ...listFixture(), pendingCount: 101, offset: 100, listRevision: "rev-after",
+        rows: [mkRow(101)],
+      });
+    }
+    return response(200, {
+      ...listFixture(), pendingCount: 101, offset: isSecondPage ? 100 : 0, listRevision: "rev-after",
+      rows: isSecondPage ? [mkRow(101)] : Array.from({ length: 100 }, (_, i) => mkRow(i + 1)),
+    });
+  };
+  const ui = await renderRoute("/manage/events/event%2F1/videos", {
+    list: React.createElement(ManageVideosRoute, { fetchFn }),
+    detail: React.createElement(ManageVideoDetailRoute, { fetchFn }),
+  });
+  try {
+    assert.equal(calls.length, 2);
+    assert.ok(ui.target.querySelector('[role="alert"]'));
+    assert.equal(ui.target.querySelector(".manage-event-page-shell"), null);
+    assert.doesNotMatch(ui.target.textContent, /VIDEO_0|VIDEO_101/);
+    const retry = ui.target.querySelector("button");
+    assert.equal(retry?.textContent, "再取得");
+    await React.act(async () => retry.click());
+    assert.equal(calls.length, 4);
+    assert.ok(ui.target.querySelector(".manage-event-page-shell"));
+    assert.match(ui.target.textContent, /101 件（審査待ち）/);
+    assert.match(ui.target.textContent, /VIDEO_101/);
+  } finally {
+    await ui.cleanup();
+  }
+});
+
+test("MIG-0724 U03: admin detail link uses document navigation to CURRENT instead of Ops UnmigratedView", async () => {
+  const fetchFn = async () => response(200, { ...detailFixture(), isAdmin: true, canReview: true });
+  const target = document.createElement("div");
+  document.body.append(target);
+  const root = createRoot(target);
+  let spaIntercepted = null;
+  const onWindowClick = (event) => {
+    spaIntercepted = event.defaultPrevented;
+    event.preventDefault();
+  };
+  window.addEventListener("click", onWindowClick);
+  try {
+    await React.act(async () => root.render(
+      React.createElement(MemoryRouter, { initialEntries: ["/manage/events/event%2F1/videos/vid%2F1"] },
+        React.createElement(Routes, null,
+          React.createElement(Route, { path: "/manage/events/:id/videos/:videoId", element: React.createElement(ManageVideoDetailRoute, { fetchFn }) }),
+          React.createElement(Route, { path: "/admin/*", element: React.createElement("section", { "aria-label": "運営コンソール" }, "移行準備中") }),
+        )),
+    ));
+    const adminLink = [...target.querySelectorAll(".video-review-actions a")]
+      .find((a) => a.textContent.trim() === "管理者用詳細");
+    assert.ok(adminLink, "admin detail link should be rendered for admin");
+    assert.equal(adminLink.getAttribute("href"), "/admin/videos/vid%2F1");
+    await React.act(async () => {
+      adminLink.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    assert.equal(spaIntercepted, false, "must perform document navigation to CURRENT rather than SPA Link interception");
+    assert.doesNotMatch(target.textContent, /移行準備中/);
+    assert.match(target.textContent, /PRIVATE_REVIEW_DETAIL/);
+  } finally {
+    window.removeEventListener("click", onWindowClick);
+    await React.act(async () => root.unmount());
+    target.remove();
   }
 });

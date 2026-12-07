@@ -20,7 +20,7 @@ const page = (offset, rows, options = {}) => ({
   isAdmin: false, event: { id: "event/1", title: "イベント", accent_color: null },
   pendingCount: 150, canApproveVideoStatus: true, statusFilter: "review",
   filterLabel: filterLabels[options.statusFilter ?? "review"], isReviewFilter: true,
-  offset, pageSize: 100, rows, ...options,
+  offset, pageSize: 100, listRevision: "rev-1", rows, ...options,
 });
 const create = fn => createManageVideosApi(fn);
 test("MIG-0724 U02 T01: 150 rows require exactly two sequential GETs and no more than 200", async () => {
@@ -480,4 +480,26 @@ test("MIG-0724 U02: admin and approval capability must agree in every page and c
     assert.deepEqual(result,{status:"unavailable"});
     assert.equal(calls,invalidPage===0?1:2);
   }
+});
+
+test("MIG-0724 U02: same-count concurrent swap across page boundary fails closed on listRevision mismatch", async () => {
+  const first = page(0, Array.from({ length: 100 }, (_, i) => orderedRow(i)), {
+    pendingCount: 101,
+    listRevision: "rev-before",
+  });
+  // While page 2 is fetched, v0 becomes public and older v101 becomes pending:
+  // pendingCount stays 101, v100 shifts to index 99 (skipped), and page 2 returns [v101] in valid descending order.
+  const second = page(100, [orderedRow(101)], {
+    pendingCount: 101,
+    listRevision: "rev-after",
+  });
+  let calls = 0;
+  const result = await create(async () => response(200, calls++ === 0 ? first : second)).getList("event/1", "review");
+  assert.deepEqual(result, { status: "unavailable" });
+  assert.equal(calls, 2);
+
+  // Empty listRevision must also fail closed at both client and direct presenter seam.
+  const emptyRev = page(0, [orderedRow(0)], { pendingCount: 1, listRevision: "" });
+  assert.equal(validManageVideosReceipt(emptyRev, "event/1", "review"), false);
+  assert.deepEqual(await create(async () => response(200, emptyRev)).getList("event/1", "review"), { status: "unavailable" });
 });

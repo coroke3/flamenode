@@ -133,8 +133,9 @@ export function EventVideoDetailContent({
           className="fn-btn fn-btn-primary fn-btn-sm"><Icon name="edit" size={11} aria-hidden /> 作品内容を確認</OpsLink>
         <OpsLink href={videoReviewPublicHref(video)}
           className="fn-btn fn-btn-ghost fn-btn-sm">公開ページ</OpsLink>
-        {isAdmin ? <OpsLink href={`/admin/videos/${encodedVideo}`}
-          className="fn-btn fn-btn-ghost fn-btn-sm">管理者用詳細</OpsLink> : null}
+        {/* MIG-0729 (/admin/videos/:id) is not registered in OpsRoutes yet; use a document link to CURRENT. */}
+        {isAdmin ? <a href={`/admin/videos/${encodedVideo}`}
+          className="fn-btn fn-btn-ghost fn-btn-sm">管理者用詳細</a> : null}
       </>}
     />
     </ManageEventPageShell>
