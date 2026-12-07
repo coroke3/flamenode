@@ -257,6 +257,32 @@ test("U01 CURRENT status filter stays on client; security warning and INFO count
   assert.equal(new JSDOM(security).window.document.querySelectorAll("tbody tr")[2].children[2].textContent, "—");
 });
 
+test("MIG-0736 review fix: access_token_not_null suppresses misleading residual note on ok/0 while preserving warn notes", () => {
+  const producerNote = "OAuth トークンが残存しています。DBに平文トークンが保存されていないか確認してください。";
+  const failureNote = "検査自体の実行に失敗しました。DB接続、schema適用状況、サーバーログを確認してください。";
+  const cleanHtml = render(h(DiagnosticStatusResults, {
+    kind: "security",
+    results: [{ id: "access_token_not_null", label: "OAuth トークン残存", status: "ok", count: 0, samples: [], note: producerNote }],
+    onRefresh: () => {},
+  }));
+  assert.ok(!cleanHtml.includes("OAuth トークンが残存しています"), "ok/0 must not display residual-token warning");
+  assert.equal(new JSDOM(cleanHtml).window.document.querySelectorAll("tbody tr")[0].children[3].textContent.trim(), "—");
+
+  const detectedHtml = render(h(DiagnosticStatusResults, {
+    kind: "security",
+    results: [{ id: "access_token_not_null", label: "OAuth トークン残存", status: "warn", count: 2, samples: [], note: producerNote }],
+    onRefresh: () => {},
+  }));
+  assert.ok(detectedHtml.includes("OAuth トークンが残存しています"), "warn/count>0 must display residual-token note");
+
+  const failedHtml = render(h(DiagnosticStatusResults, {
+    kind: "security",
+    results: [{ id: "access_token_not_null", label: "OAuth トークン残存", status: "warn", count: 1, samples: [], note: failureNote }],
+    onRefresh: () => {},
+  }));
+  assert.ok(failedHtml.includes("検査自体の実行に失敗しました"), "warn inspection-failure note must be preserved");
+});
+
 test("U01 health preserves deep and integrity navigation; errors never show diagnostics", () => {
   const base = { status: "ok", data: { status: "all", results: operationalResults, error: null } };
   const html = render(h(AdminHealthView, { data: base, fullRun: false, initialFilter: "all", onRefresh: () => {} }));

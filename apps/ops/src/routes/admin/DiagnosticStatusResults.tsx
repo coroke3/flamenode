@@ -16,6 +16,14 @@ export function normalizeDiagnosticFilter(value: string | null | undefined): Dia
   return value === "warn" || value === "info" || value === "ok" ? value : "all";
 }
 
+function visibleSecurityNote(result: DiagnosticResult): string | undefined {
+  if (!result.note) return undefined;
+  if (result.id === "access_token_not_null" && result.status === "ok" && result.count === 0) {
+    return undefined;
+  }
+  return result.note;
+}
+
 function badgeClass(status: DiagnosticResult["status"], kind: DiagnosticKind): string {
   return status === "ok" ? "fn-badge-accent"
     : status === "info" ? (kind === "health" ? "fn-badge-neutral" : "fn-badge-soft")
@@ -207,8 +215,8 @@ export function DiagnosticStatusResults({
                   {kind === "security" && result.status === "info" ? "—" : result.count}
                 </td>
                 <td>
-                  {kind === "security" && result.note ? (
-                    <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{result.note}</span>
+                  {kind === "security" && visibleSecurityNote(result) ? (
+                    <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{visibleSecurityNote(result)}</span>
                   ) : result.samples.length === 0 ? (
                     <span style={{ color: "var(--text-muted)", fontSize: 12 }}>—</span>
                   ) : (
