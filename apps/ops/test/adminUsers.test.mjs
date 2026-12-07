@@ -2945,3 +2945,106 @@ test("MIG-0731 U02/U04: unread denied and invalid admin-write response bodies ar
     assert.equal(cancelCalls, 1, "unread body must be cancelled exactly once; status=" + scenario.status);
   }
 });
+
+test("MIG-0731 U02/U04: stalled or late response headers expire to unverified without replay or body read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const policyPayload = { default_editable_fields: "title", upcoming_editable_fields: "chapters" };
+  const actions = [
+    ["role", f => createAdminUserEditMutations(f).setRole("u1", "moderator")],
+    ["policy", f => createEditableFieldsMutations(f).save(policyPayload)],
+  ];
+  for (const [name, invoke] of actions) {
+    // Case 1: headers never arrive -> deadline aborts and classifies as unverified without replay.
+    let calls = 0, signal;
+    const pendingNever = invoke(async (_path, init) => {
+      calls++;
+      signal = init.signal;
+      return new Promise(() => {});
+    });
+    t.mock.timers.tick(5_000);
+    assert.equal(signal.aborted, true, name + " header deadline must abort fetch");
+    assert.deepEqual(await pendingNever, { status: "unverified" }, name + " stalled headers -> unverified");
+    assert.equal(calls, 1, name + " must never replay POST/PUT");
+
+    // Case 2: headers resolve AFTER deadline expires -> body is cancelled/unread, result stays unverified.
+    let lateCalls = 0, lateReads = 0, lateCancels = 0, releaseHeaders, lateSignal;
+    const headerPromise = new Promise(resolve => { releaseHeaders = resolve; });
+    const pendingLate = invoke(async (_path, init) => {
+      lateCalls++;
+      lateSignal = init.signal;
+      return headerPromise;
+    });
+    t.mock.timers.tick(5_000);
+    assert.equal(lateSignal.aborted, true);
+    assert.deepEqual(await pendingLate, { status: "unverified" }, name + " expired before late headers");
+    releaseHeaders({
+      status: 200, ok: true, type: "basic", redirected: false,
+      headers: new Headers({ "content-type": "application/json" }),
+      body: { cancel() { lateCancels++; return Promise.resolve(); } },
+      json() { lateReads++; return Promise.resolve({ ok: true }); },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(lateCalls, 1);
+    assert.equal(lateReads, 0, name + " late response body must never be read");
+    assert.equal(lateCancels, 1, name + " late response body must be cancelled");
+  }
+});
+
+test("MIG-0731 U01/U02: unregistered admin tabs use document navigation instead of Ops UnmigratedView", async () => {
+  const saved = {
+    window: globalThis.window, document: globalThis.document, act: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users" });
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(dom.window.document.getElementById("root"));
+  let spaIntercepted = null;
+  const onClick = (event) => {
+    spaIntercepted = event.defaultPrevented;
+    event.preventDefault();
+  };
+  dom.window.addEventListener("click", onClick);
+  try {
+    await React.act(async () => root.render(
+      React.createElement(MemoryRouter, { initialEntries: ["/admin/users"] },
+        React.createElement(Routes, null,
+          React.createElement(Route, {
+            path: "/admin/users",
+            element: React.createElement("div", null,
+              React.createElement(AdminUserManagementTabs, { view: "discord" }),
+              React.createElement(AdminUserTabs, { userId: "u_alice", active: "detail" }),
+            ),
+          }),
+          React.createElement(Route, {
+            path: "/admin/*",
+            element: React.createElement("section", { "aria-label": "運営コンソール" }, "移行準備中"),
+          }),
+        )),
+    ));
+    for (const [label, expectedHref] of [
+      ["X ID連携申請", "/admin/x-link-requests"],
+      ["X ID統合申請", "/admin/x-id-merges"],
+      ["操作履歴", "/admin/audit?actor=u_alice"],
+    ]) {
+      const link = [...dom.window.document.querySelectorAll("a")]
+        .find(a => a.textContent.trim() === label);
+      assert.ok(link, "tab link must exist: " + label);
+      assert.equal(link.getAttribute("href"), expectedHref);
+      spaIntercepted = null;
+      await React.act(async () => {
+        link.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      });
+      assert.equal(spaIntercepted, false, label + " must perform document navigation to CURRENT");
+      assert.doesNotMatch(dom.window.document.body.textContent, /移行準備中/, label + " must not land on UnmigratedView");
+    }
+  } finally {
+    dom.window.removeEventListener("click", onClick);
+    await React.act(async () => root.unmount());
+    dom.window.close();
+    if (saved.window === undefined) delete globalThis.window; else globalThis.window = saved.window;
+    if (saved.document === undefined) delete globalThis.document; else globalThis.document = saved.document;
+    if (saved.act === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = saved.act;
+  }
+});

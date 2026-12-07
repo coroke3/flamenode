@@ -45,8 +45,10 @@ const USER_COLUMNS = [
   "active_x_user_id",
   "active_x_name",
   "linked_x_user_ids",
+  "linked_x_user_count",
   "created_at",
 ] as const;
+const ADMIN_USERS_LINKED_X_PREVIEW_LIMIT = 10;
 const XUSER_COLUMNS = [
   "id",
   "x_name",
@@ -187,14 +189,20 @@ export const adminUsersRoutes = new Hono<AppEnv>()
             INNER JOIN x_users x ON x.id = linked.x_user_id
             WHERE linked.auth_user_id = u.id AND x.approval_status = 'approved'
             ORDER BY x.id
+            LIMIT ${ADMIN_USERS_LINKED_X_PREVIEW_LIMIT}
           ) linked_x), '[]')`;
+        const linkedXCount = `(SELECT COUNT(*)
+            FROM x_user_account_links linked
+            INNER JOIN x_users x ON x.id = linked.x_user_id
+            WHERE linked.auth_user_id = u.id AND x.approval_status = 'approved')`;
         const row = await db
           .prepare(
             `SELECT (SELECT COUNT(*) FROM "user" u WHERE ${filter.sql}) AS total,
                (SELECT json_group_array(json_object(${jsonObject(USER_COLUMNS, ["linked_x_user_ids"])})) FROM (
                   SELECT u.id AS id, u.name AS name, u.image AS image, u.role AS role, u.is_banned AS is_banned,
                     u.can_create_events AS can_create_events, u.active_x_user_id AS active_x_user_id,
-                    ${activeName} AS active_x_name, ${linkedXIds} AS linked_x_user_ids, u.created_at AS created_at
+                    ${activeName} AS active_x_name, ${linkedXIds} AS linked_x_user_ids,
+                    ${linkedXCount} AS linked_x_user_count, u.created_at AS created_at
                   FROM "user" u WHERE ${filter.sql}
                   ORDER BY u.created_at DESC LIMIT ? OFFSET ?) r) AS rows`,
           )

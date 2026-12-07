@@ -35,8 +35,10 @@ export const AdminUserRowSchema = z.object({
   can_create_events: nullableNumber,
   active_x_user_id: nullableString,
   active_x_name: nullableString,
-  /** All approved X IDs linked to this Discord user, in raw SQLite BINARY order. */
+  /** Bounded preview (up to 10) of approved X IDs linked to this Discord user, in raw SQLite BINARY order. */
   linked_x_user_ids: z.array(z.string()).optional(),
+  /** Total count of approved X IDs linked to this Discord user (full list up to 100 is on /api/admin-read/users/:id). */
+  linked_x_user_count: z.number().optional(),
   created_at: z.number(),
 });
 export type AdminUserRow = z.infer<typeof AdminUserRowSchema>;

@@ -235,10 +235,12 @@ if (runUnderRootTsx(import.meta.url)) {
       userRows = userRows.map((row) => {
         const activeId = normalizeXId(row.active_x_user_id);
         const active = activeId ? (byUser.get(row.id) ?? []).find((link) => normalizeXId(link.x_user_id) === activeId) : undefined;
+        const allLinked = (byUser.get(row.id) ?? []).map((link) => link.x_user_id);
         return {
           ...row,
           active_x_name: active?.x_name ?? null,
-          linked_x_user_ids: (byUser.get(row.id) ?? []).map((link) => link.x_user_id),
+          linked_x_user_ids: allLinked.slice(0, 10),
+          linked_x_user_count: allLinked.length,
         };
       });
     }
@@ -563,6 +565,44 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(r.body.degraded, false);
     }
     assert.deepEqual((await get("/api/admin-read/users?view=links")).body, { redirect: "/admin/x-link-requests" });
+  });
+
+  test("T01 users-budget: 50 Discord users x 100 approved 15-char X IDs stay under 64 KiB JSON cap without degrading", async () => {
+    const bigSqlite = createSqlite();
+    seed(bigSqlite);
+    const insUser = bigSqlite.prepare(
+      'INSERT INTO "user" (id, name, email, role, discord_id, created_at, is_tos_accepted) VALUES (?, ?, ?, ?, ?, ?, 1)',
+    );
+    const insX = bigSqlite.prepare(
+      "INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, 'approved')",
+    );
+    const insLink = bigSqlite.prepare(
+      "INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES (?, ?, 'owner', 1, 1)",
+    );
+    const xIds = Array.from({ length: 100 }, (_, j) => `xid_budget_${String(j).padStart(4, "0")}`);
+    for (const xid of xIds) insX.run(xid, "X " + xid);
+    for (let i = 0; i < 50; i += 1) {
+      const uid = `u_heavy_${String(i).padStart(2, "0")}`;
+      insUser.run(uid, `Heavy ${i}`, `heavy${i}@example.test`, "user", `d_heavy_${i}`, 2_000_000_000 + i);
+      for (const xid of xIds) insLink.run(xid, uid);
+    }
+    const d1 = createD1(bigSqlite);
+    const res = await app.request(
+      "/api/admin-read/users?view=discord&page=1",
+      { method: "GET", headers: cookie("tok-root") },
+      { DB: d1, AUTH_SECRET: "test-secret" },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(d1.stats.writes, 0);
+    assert.ok(d1.stats.statements <= 2);
+    const body = await res.json();
+    assert.equal(body.degraded, false);
+    assert.equal(body.users.length, 50);
+    assert.ok(body.paging.total >= 50);
+    for (const u of body.users) {
+      assert.equal(u.linked_x_user_ids.length, 10);
+      assert.equal(u.linked_x_user_count, 100);
+    }
   });
 
   test("T01 users: active X name via normalized IDs; orphan links and active holders in the xid enrichment", async () => {

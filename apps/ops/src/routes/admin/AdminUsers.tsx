@@ -66,14 +66,19 @@ export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElem
                     </a></>
                 : "—"}
               {(() => {
+                const rawLinkedCount = (user.linked_x_user_ids ?? []).length;
                 const linkedXIds = Array.from(new Set(
                   (user.linked_x_user_ids ?? []).map(normalizeXId).filter(Boolean),
                 ));
-                return linkedXIds.length > 0 ? (
+                const overflowCount = Math.max(0, (user.linked_x_user_count ?? rawLinkedCount) - rawLinkedCount);
+                return linkedXIds.length > 0 || overflowCount > 0 ? (
                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
                     {linkedXIds.map((xid) => (
                       <span key={xid} className="fn-badge fn-badge-soft">@{xid}</span>
                     ))}
+                    {overflowCount > 0 ? (
+                      <span className="fn-badge fn-badge-soft">+{overflowCount}件</span>
+                    ) : null}
                   </div>
                 ) : null;
               })()}

@@ -41,7 +41,9 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
 ): Promise<AdminGuardedWriteResult<T>> {
   let forbidden = false;
   let unverified = false;
+  let timedOut = false;
   let responseStatus: number | null = null;
+  let headerTimer: ReturnType<typeof setTimeout> | undefined;
   let receiptTimer: ReturnType<typeof setTimeout> | undefined;
   let receiptController: AbortController | undefined;
   let expireReceipt: (() => void) | undefined;
@@ -54,7 +56,26 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     // of this operation's result; never decode its body or retry the write.
     const controller = new AbortController();
     receiptController = controller;
-    const response = await fetchFn(url, { ...init, redirect: "error", signal: controller.signal });
+    headerTimer = setTimeout(() => {
+      timedOut = true;
+      unverified = true;
+      controller.abort();
+      expireReceipt?.();
+    }, ADMIN_WRITE_RECEIPT_DEADLINE_MS);
+    let response: Response;
+    try {
+      response = await fetchFn(url, { ...init, redirect: "error", signal: controller.signal });
+    } finally {
+      if (headerTimer !== undefined) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+    }
+    if (timedOut || controller.signal.aborted) {
+      cancelUnreadAdminResponseBody(response);
+      unverified = true;
+      throw new Error("late_admin_write_headers");
+    }
     const status = response.status;
     responseStatus = status;
     observeStatus?.(status);
@@ -106,6 +127,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     }, ADMIN_WRITE_RECEIPT_DEADLINE_MS);
     return response;
   }, method, path, body), deadline]).finally(() => {
+    if (headerTimer !== undefined) clearTimeout(headerTimer);
     if (receiptTimer !== undefined) clearTimeout(receiptTimer);
   });
   if (forbidden) return { status: "forbidden" };
