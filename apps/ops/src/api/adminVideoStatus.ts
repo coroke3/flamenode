@@ -23,6 +23,8 @@ const ALLOWED_CASE_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
  * requires readback, never automatic replay. */
 export const ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS = 5_000;
 
+const JSON_CONTENT_TYPE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i;
+
 function discardLateMutationResponse(response: Response): void {
   try {
     // A noncooperative fetch may resolve after its caller has retired.
@@ -169,7 +171,9 @@ async function post(
     // redirected response as the selected mutation receipt. Refetch state,
     // not the mutation; do not expose the redirect destination or body.
     if (res.redirected || res.type === "opaqueredirect" || res.type === "opaque" ||
-        res.status === 0 || (res.status >= 300 && res.status < 400)) {
+        res.type === "error" || !Number.isInteger(res.status) || res.status < 200 || res.status > 599 ||
+        res.ok !== (res.status >= 200 && res.status < 300) ||
+        (res.status >= 300 && res.status < 400)) {
       throw new Error("Unexpected admin video mutation redirect or opaque receipt");
     }
     if (res.status === 401) return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
@@ -181,6 +185,12 @@ async function post(
     // Do not parse an optimistic success body; require the canonical 200.
     if (res.status >= 200 && res.status < 300 && res.status !== 200) {
       throw new Error("Unexpected non-final admin video mutation status");
+    }
+    // Require a direct, complete JSON representation before reading the body.
+    // A range-marked or non-JSON receipt is unverified and must reconcile via GET.
+    if (res.headers?.has("content-range") ||
+        !JSON_CONTENT_TYPE.test(res.headers?.get("content-type") ?? "")) {
+      throw new Error("Unexpected admin video mutation media type or partial receipt");
     }
     const parsed = resultFromResponse(await readMutationResponseJson(res, controller, responseBodyDeadlineMs), body);
     if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true };

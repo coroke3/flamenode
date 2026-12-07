@@ -2250,6 +2250,7 @@ test("MIG-0729 U02b: stalled final mutation JSON bodies abort and require readba
         ok: true,
         redirected: false,
         type: "basic",
+        headers: new Headers({ "content-type": "application/json" }),
         json() {
           bodyReads++;
           return new Promise(() => {});
@@ -2481,4 +2482,163 @@ test("MIG-0729 U02: stalled detail GET distinguishes missing headers, invalid 20
       assert.equal(cancels,mode==="headers"?1:0);
     }
   }finally{t.mock.timers.reset();}
+});
+
+test("MIG-0729 U02: mutation adapters reject non-JSON or Content-Range 200 receipts before reading body", async () => {
+  const form = new FormData();
+  form.set("video_id", "video-1");
+  form.set("status", "private");
+  form.set("case_type", "void");
+  form.set("review_event_id", "event/1");
+  const unknown = {
+    ok: false,
+    message: "通信状態を確認し、作品の現在の状態を再取得してください。",
+    retryable: true,
+  };
+  const badResponses = [
+    () => new Response(JSON.stringify({ ok: true, nextHref: "/admin/videos/next?event=event%2F1" }), {
+      status: 200, headers: { "content-type": "text/plain" },
+    }),
+    () => new Response(JSON.stringify({ ok: true, nextHref: "/admin/videos/next?event=event%2F1" }), {
+      status: 200, headers: { "content-type": "application/json", "content-range": "bytes 0-32/64" },
+    }),
+    () => new Response(JSON.stringify({ ok: true, nextHref: "/admin/videos/next?event=event%2F1" }), {
+      status: 200, headers: { "content-type": "application/json; charset=iso-8859-1" },
+    }),
+    () => new Response(JSON.stringify({ ok: true, nextHref: "/admin/videos/next?event=event%2F1" }), {
+      status: 200,
+    }),
+    () => new Response(JSON.stringify({ ok: false, message: "validation" }), {
+      status: 400, headers: { "content-type": "text/html" },
+    }),
+  ];
+  for (const kind of ["approve", "approveAndNext", "setStatus", "moderation"]) {
+    for (const makeRes of badResponses) {
+      let calls = 0;
+      const res = makeRes();
+      const fetchFn = async (_path, init) => {
+        calls++;
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "manual");
+        return res;
+      };
+      const action = kind === "moderation"
+        ? createModerationCaseAction(fetchFn)
+        : createAdminVideoStatusActions(fetchFn)[kind];
+      const out = await action(form);
+      assert.deepEqual(out, unknown, `${kind} must classify incoherent metadata as unverified`);
+      assert.equal(out.nextHref, undefined, `${kind} must never navigate on incoherent metadata`);
+      assert.equal(calls, 1, `${kind} must never replay POST`);
+      assert.equal(res.bodyUsed, false, `${kind} must not read body on incoherent metadata`);
+    }
+  }
+});
+
+test("MIG-0729 U02: A -> B -> A remount shares document video lease and blocks concurrent POST until settlement + readback", async () => {
+  await withMutationDom(async ({ dom, root }) => {
+    const firstPost = deferredReceipt();
+    const posts = [];
+    const gets = [];
+    const postSettlementGet = deferredReceipt();
+    let settled = false;
+    const fetchFn = async (path, init) => {
+      if (init?.method === "POST") {
+        posts.push({ path, body: JSON.parse(init.body) });
+        return firstPost.promise;
+      }
+      gets.push(path);
+      if (path.startsWith("/api/admin-read/videos/video-2")) {
+        return json(200, { ...detail, event: null, video: { ...detail.video, id: "video-2", title: "VIDEO_B" } });
+      }
+      if (settled) {
+        return postSettlementGet.promise;
+      }
+      return json(200, { ...detail, event: null, video: { ...detail.video, id: "video-1", title: "VIDEO_A" } });
+    };
+    const renderAt = (entry, key) => React.act(async () => {
+      root.render(React.createElement(MemoryRouter, { key, initialEntries: [entry] },
+        React.createElement(Routes, null,
+          React.createElement(Route, {
+            path: "/admin/videos/:id",
+            element: React.createElement(AdminVideoDetail, { fetchFn }),
+          }),
+        )));
+    });
+    const approveBtn = () => [...dom.window.document.querySelectorAll("button")]
+      .find(b => b.textContent.trim() === "承認");
+
+    // 1. Mount A and start a pending approve POST.
+    await renderAt("/admin/videos/video-1", "a1");
+    assert.match(dom.window.document.body.textContent, /VIDEO_A/);
+    assert.equal(approveBtn()?.disabled, false);
+    await React.act(async () => {
+      approveBtn().dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(approveBtn()?.disabled, true);
+
+    // 2. Navigate A -> B (video-2 is unaffected and interactive).
+    await renderAt("/admin/videos/video-2", "b1");
+    assert.match(dom.window.document.body.textContent, /VIDEO_B/);
+    assert.equal(approveBtn()?.disabled, false);
+
+    // 3. Return B -> A while first POST is still unresolved: controls must remain disabled and no second POST may start.
+    await renderAt("/admin/videos/video-1", "a2");
+    assert.match(dom.window.document.body.textContent, /VIDEO_A/);
+    assert.match(dom.window.document.body.textContent, /作品操作を処理中/);
+    assert.equal(approveBtn()?.disabled, true);
+    assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled, true);
+    await React.act(async () => {
+      approveBtn().dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    assert.equal(posts.length, 1, "returning to A while prior POST is unresolved must not start a second POST");
+
+    // 4. Resolve first POST: A2 transitions to readback, triggers fresh GET, stays locked until fresh GET arrives.
+    settled = true;
+    const getsBeforeSettle = gets.length;
+    await React.act(async () => {
+      firstPost.resolve(json(200, { ok: true, message: "OLD_VIEW_SAVED" }));
+    });
+    assert.equal(gets.length, getsBeforeSettle + 1, "external lease settlement triggers fresh authoritative GET");
+    assert.doesNotMatch(dom.window.document.body.textContent, /OLD_VIEW_SAVED/, "stale notice must not leak into returned view");
+    assert.equal(approveBtn()?.disabled, true, "controls remain locked until post-settlement GET arrives");
+
+    // 5. Deliver fresh post-settlement GET: controls unlock cleanly with fresh state.
+    await React.act(async () => {
+      postSettlementGet.resolve(json(200, {
+        ...detail, event: null, video: { ...detail.video, id: "video-1", title: "VIDEO_A_FRESH", visibility_status: "pending" },
+      }));
+    });
+    assert.match(dom.window.document.body.textContent, /VIDEO_A_FRESH/);
+    assert.equal(approveBtn()?.disabled, false);
+    assert.equal(posts.length, 1);
+  });
+
+  // Also verify direct gate-level A -> B -> A lease sharing without React.
+  const doc = new JSDOM("<!doctype html><html><body></body></html>").window.document;
+  const gateA1 = createAdminVideoMutationGate({ videoId: "video-1", leaseDocument: doc });
+  const gateA2 = createAdminVideoMutationGate({ videoId: "video-1", leaseDocument: doc });
+  const gateB = createAdminVideoMutationGate({ videoId: "video-2", leaseDocument: doc });
+  const retireA1 = gateA1.activate();
+  const retireB = gateB.activate();
+  const pendingA1 = deferredReceipt();
+  let calls = 0;
+  const form = new FormData();
+  const run1 = gateA1.run(async () => { calls++; return pendingA1.promise; }, form);
+  assert.equal(calls, 1);
+  retireA1();
+  const retireA2 = gateA2.activate();
+  try {
+    assert.equal(gateA2.getPhase(), "pending");
+    assert.equal(gateB.getPhase(), "idle");
+    const blocked = await gateA2.run(async () => { calls++; return { ok: true }; }, form);
+    assert.equal(blocked.ok, false);
+    assert.equal(calls, 1, "new gate for same video must not invoke transport while prior POST is pending");
+    pendingA1.resolve({ ok: true });
+    await run1;
+    assert.equal(gateA2.getPhase(), "readback");
+  } finally {
+    retireA2();
+    retireB();
+  }
 });

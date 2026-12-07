@@ -340,23 +340,68 @@ type AdminVideoDetailSnapshot = { detail: AdminVideoDetailResponse; refreshKey: 
 
 type AdminVideoMutationPhase = "idle" | "pending" | "readback";
 
-/** Serialize the four mutation ports of one admitted detail view. The
- * server still owns authorization, CAS and cross-document concurrency.
- * A successful or uncertain settlement holds the gate until a fresh GET
- * initiated after settlement is admitted, never a cached read. */
-export function createAdminVideoMutationGate() {
+type SharedAdminVideoLease = {
+  owner: object | null;
+  listeners: Set<(event: "acquired" | "settled", owner: object) => void>;
+};
+const documentAdminVideoLeases = new WeakMap<Document, Map<string, SharedAdminVideoLease>>();
+
+function getSharedAdminVideoLease(doc: Document, videoId: string): SharedAdminVideoLease {
+  let map = documentAdminVideoLeases.get(doc);
+  if (!map) {
+    map = new Map();
+    documentAdminVideoLeases.set(doc, map);
+  }
+  let lease = map.get(videoId);
+  if (!lease) {
+    lease = { owner: null, listeners: new Set() };
+    map.set(videoId, lease);
+  }
+  return lease;
+}
+
+function pruneSharedAdminVideoLease(doc: Document, videoId: string, lease: SharedAdminVideoLease): void {
+  if (lease.owner !== null || lease.listeners.size > 0) return;
+  const map = documentAdminVideoLeases.get(doc);
+  if (map?.get(videoId) === lease) map.delete(videoId);
+}
+
+/** Serialize the four mutation ports of one admitted detail view and share
+ * an in-flight lease per (Document, videoId) so A -> B -> A remounts cannot
+ * dispatch a second POST before the earlier request settles. The server still
+ * owns authorization, CAS and cross-tab/reload concurrency. A successful or
+ * uncertain settlement holds the gate until a fresh GET initiated after
+ * settlement is admitted, never a cached read. */
+export function createAdminVideoMutationGate(options?: {
+  videoId?: string;
+  leaseDocument?: Document | null;
+  onExternalSettled?: () => void;
+}) {
+  const videoId = options?.videoId?.trim() || "";
+  const leaseDoc = videoId
+    ? (options?.leaseDocument !== undefined ? options.leaseDocument : (typeof document !== "undefined" ? document : null))
+    : null;
+  const getLease = () => (leaseDoc && videoId ? getSharedAdminVideoLease(leaseDoc, videoId) : null);
   let phase: AdminVideoMutationPhase = "idle";
   let active: object | null = null;
   let latestRequested = 0;
   let readbackAfter = 0;
   const listeners = new Set<() => void>();
+  const notify = () => {
+    if (active !== null) for (const listener of [...listeners]) listener();
+  };
   const setPhase = (next: AdminVideoMutationPhase) => {
     if (phase === next) return;
     phase = next;
-    if (active !== null) for (const listener of [...listeners]) listener();
+    notify();
+  };
+  const getPhase = (): AdminVideoMutationPhase => {
+    const lease = getLease();
+    if (lease && lease.owner !== null) return "pending";
+    return phase;
   };
   return {
-    getPhase: () => phase,
+    getPhase,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -364,28 +409,63 @@ export function createAdminVideoMutationGate() {
     activate() {
       const lifetime = {};
       active = lifetime;
-      return () => { if (active === lifetime) active = null; };
+      const lease = getLease();
+      const onLeaseChange = (event: "acquired" | "settled", owner: object) => {
+        if (active !== lifetime || owner === lifetime) return;
+        if (event === "acquired") {
+          notify();
+        } else {
+          readbackAfter = latestRequested;
+          phase = "readback";
+          notify();
+          options?.onExternalSettled?.();
+        }
+      };
+      if (lease) lease.listeners.add(onLeaseChange);
+      return () => {
+        if (active === lifetime) active = null;
+        if (lease && leaseDoc) {
+          lease.listeners.delete(onLeaseChange);
+          pruneSharedAdminVideoLease(leaseDoc, videoId, lease);
+        }
+      };
     },
     observeReadback(requested: number, received: number | null) {
       latestRequested = Math.max(latestRequested, requested);
-      if (active !== null && phase === "readback" &&
+      const lease = getLease();
+      if (active !== null && (!lease || lease.owner === null) && phase === "readback" &&
           requested > readbackAfter && received === requested) setPhase("idle");
     },
     async run(action: AdminVideoMutation, form: FormData): Promise<AdminVideoMutationResult> {
       const lifetime = active;
-      if (lifetime === null || phase !== "idle") {
+      const lease = getLease();
+      if (lifetime === null || phase !== "idle" || (lease && lease.owner !== null)) {
         return { ok: false, message: "別の作品操作の処理中、または最新状態の確認が必要です。" };
       }
       // Acquire before invoking the transport or waiting for React to render.
+      if (lease) {
+        lease.owner = lifetime;
+        for (const listener of [...lease.listeners]) listener("acquired", lifetime);
+      }
       setPhase("pending");
       try {
         const result = await action(form);
         readbackAfter = latestRequested;
+        if (lease && lease.owner === lifetime) {
+          lease.owner = null;
+          for (const listener of [...lease.listeners]) listener("settled", lifetime);
+          if (leaseDoc) pruneSharedAdminVideoLease(leaseDoc, videoId, lease);
+        }
         setPhase(active === lifetime && result.ok === false && !result.retryable
           ? "idle" : "readback");
         return result;
       } catch (error) {
         readbackAfter = latestRequested;
+        if (lease && lease.owner === lifetime) {
+          lease.owner = null;
+          for (const listener of [...lease.listeners]) listener("settled", lifetime);
+          if (leaseDoc) pruneSharedAdminVideoLease(leaseDoc, videoId, lease);
+        }
         setPhase("readback");
         throw error;
       }
@@ -433,7 +513,10 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
     load, JSON.stringify([generation, id, eventId, retryKey]), refreshKey);
   // Explicit GET recovery differs from a silent post-mutation refresh.
   const retry = () => setRetryKey(value => value + 1);
-  const gate = React.useMemo(() => createAdminVideoMutationGate(), [generation, id, eventId, retryKey]);
+  const gate = React.useMemo(
+    () => createAdminVideoMutationGate({ videoId: id, onExternalSettled: refresh }),
+    [generation, id, eventId, retryKey, refresh],
+  );
   const phase = React.useSyncExternalStore(gate.subscribe, gate.getPhase, gate.getPhase);
   React.useLayoutEffect(() => gate.activate(), [gate]);
   const receiptRefreshKey = result.status === "ok" && result.data !== null ? result.data.refreshKey : null;
