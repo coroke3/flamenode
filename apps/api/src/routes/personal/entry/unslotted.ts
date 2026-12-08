@@ -101,7 +101,11 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   if (!page) return c.json({ error: "invalid_query" }, 400);
   const { offset, limit } = page;
   const requestNow = Math.floor(Date.now() / 1000);
-  const receipt = parseEntryReadReceipt(params, offset, requestNow);
+  // Legacy `?offset=N` paging remains HTTP 200 when `event_scope` is absent and no receipt params are sent.
+  // Explicit `event_scope=current-prefix` (or any request carrying receipt params) enforces strict receipts.
+  const receipt = parseEntryReadReceipt(params, offset, requestNow, {
+    requireReceiptOnContinuation: page.currentPrefix,
+  });
   if (!receipt) return c.json({ error: "invalid_query" }, 400, { "Cache-Control": "private, no-store" });
   const now = receipt.optionsSnapshotAt;
   // Probe a successor only when another page is permitted. Such a page

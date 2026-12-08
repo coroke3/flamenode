@@ -5,6 +5,16 @@ import { MAX_ENTRY_OFFSET } from "./rows.ts";
  *
  * The SHA-256 fingerprint is a continuity check, not a secret or authorization token.
  * Every page re-runs authentication, ownership and current eligibility predicates.
+ *
+ * Continuation modes:
+ * - Legacy offset-only mode (`requireReceiptOnContinuation = false` and neither
+ *   `options_snapshot_at` nor `read_scope` supplied): preserves `?offset=N` HTTP 200
+ *   paging with current request time and no `read_scope` check.
+ * - Strict receipt mode (`requireReceiptOnContinuation = true`, e.g. unslotted
+ *   `event_scope=current-prefix`, OR either `options_snapshot_at` / `read_scope`
+ *   supplied): `offset > 0` requires canonical `offset`, `options_snapshot_at <= now`,
+ *   and 64-hex `read_scope` (HTTP 400 `invalid_query` otherwise; HTTP 409
+ *   `read_scope_changed` when the recomputed scope differs).
  */
 export interface EntryReadReceipt {
   optionsSnapshotAt: number;
@@ -15,13 +25,18 @@ export function parseEntryReadReceipt(
   params: URLSearchParams,
   offset: number,
   now: number,
+  options: { requireReceiptOnContinuation?: boolean; maxOffset?: number } = {},
 ): EntryReadReceipt | null {
+  const { requireReceiptOnContinuation = false, maxOffset = MAX_ENTRY_OFFSET } = options;
   const offsets = params.getAll("offset");
-  if (offsets.length > 1) return null;
   const timestamps = params.getAll("options_snapshot_at");
   const scopes = params.getAll("read_scope");
   if (timestamps.length === 0 && scopes.length === 0) {
-    return offset === 0 ? { optionsSnapshotAt: now, expectedReadScope: null } : null;
+    if (offsets.length > 1 && requireReceiptOnContinuation) return null;
+    if (offset === 0 || !requireReceiptOnContinuation) {
+      return { optionsSnapshotAt: now, expectedReadScope: null };
+    }
+    return null;
   }
   if (offset === 0 || timestamps.length !== 1 || scopes.length !== 1 || offsets.length !== 1) return null;
 
@@ -30,7 +45,7 @@ export function parseEntryReadReceipt(
       !/^(0|[1-9][0-9]*)$/.test(rawOffset)) return null;
   const requestedOffset = Number(rawOffset);
   if (!Number.isSafeInteger(requestedOffset) || requestedOffset < 0 ||
-      Math.min(requestedOffset, MAX_ENTRY_OFFSET) !== offset) return null;
+      Math.min(requestedOffset, maxOffset) !== offset) return null;
 
   const rawTimestamp = timestamps[0];
   const expectedReadScope = scopes[0];

@@ -7,8 +7,11 @@ import { OnboardingStateSchema, PersonalUserSchema } from "./shared.ts";
 
 /**
  * Paging of the event lists (ZERO_1102 S2: at most 100 rows and 64 KiB per response). `truncated` = more rows may follow;
- * `nextOffset` = the `?offset=` that continues the list (null when complete, or when the next offset is beyond the 900 clamp: truncated stays true). A full page of exactly 100 rows reports
- * truncated and its continuation can be empty.
+ * `nextOffset` = the `?offset=` that continues the list (null when complete, or when the next offset reaches the 1,000-row
+ * reachable window on slotted [offsets 0..999] / exceeds the 900 clamp on index & legacy unslotted: truncated stays true).
+ * Legacy `?offset=N` continuation remains HTTP 200 without receipt params; supplying `options_snapshot_at` + `read_scope`
+ * (required on `offset > 0` when unslotted `event_scope=current-prefix` is set) enables strict receipt-bound continuation
+ * (HTTP 400 `invalid_query` on malformed/incomplete receipts; HTTP 409 `read_scope_changed` on scope drift).
  */
 const pagingShape = { truncated: z.boolean(), nextOffset: z.number().nullable() };
 

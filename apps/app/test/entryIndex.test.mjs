@@ -1297,3 +1297,92 @@ test("MIG-0716 U01b: blocked initial entry identity must agree with the route-sp
     }
   }
 });
+
+test("MIG-0716 U01b: slotted continuation follows byte-cut cursors past offset 900 up to 1000 non-fixed options", async () => {
+  const fixed = {
+    id: "ev_fixed",
+    title: "Fixed Event",
+    parts_json: null,
+    youtube_description_template: null,
+    required_video_fields_json: null,
+    video_form_settings_json: null,
+    custom_questions: [],
+  };
+  const makeOpt = (i) => ({
+    id: `ev_${String(i).padStart(4, "0")}`,
+    title: `Event ${i}`,
+    parts_json: null,
+    youtube_description_template: null,
+    required_video_fields_json: null,
+    video_form_settings_json: null,
+    custom_questions: [],
+  });
+  const base = {
+    kind: "ready",
+    optionsSnapshotAt: 1_700_000_000,
+    readScope: "a".repeat(64),
+    user: user({ active_x_user_id: "x1" }),
+    activeXId: "x1",
+    submitBlock: null,
+    initialProfile: {
+      display_name: "Alice",
+      icon_url: null,
+      profile_text: null,
+      youtube_channel_url: null,
+      other_social_links: null,
+    },
+    xIdOptions: [{ id: "x1", x_name: "Alice X" }],
+    softwareSuggestions: [],
+    iconCandidates: [],
+    channelCandidates: [],
+    slot: {
+      id: "sl1",
+      slot_label: null,
+      display_name: null,
+      has_reservation_group: false,
+      reserved_at_x_id: "x1",
+      start_time: 1_700_000_000,
+      end_time: 1_700_000_000,
+      group_size: 1,
+    },
+    event: { id: "ev_fixed", title: "Fixed Event" },
+    activeXName: "Alice X",
+    slotPart: null,
+  };
+  const requestedOffsets = [];
+  const api = createPersonalApi(async (input) => {
+    const parsed = new URL(input, "https://example.test");
+    const offset = Number(parsed.searchParams.get("offset") ?? "0");
+    requestedOffsets.push(offset);
+    if (offset === 0) {
+      return respond(200, {
+        ...base,
+        eventOptions: [fixed, ...Array.from({ length: 40 }, (_, i) => makeOpt(i))],
+        truncated: true,
+        nextOffset: 40,
+      });
+    }
+    if (offset < 940) {
+      return respond(200, {
+        ...base,
+        eventOptions: Array.from({ length: 100 }, (_, i) => makeOpt(offset + i)),
+        truncated: true,
+        nextOffset: offset + 100,
+      });
+    }
+    assert.equal(offset, 940);
+    return respond(200, {
+      ...base,
+      eventOptions: Array.from({ length: 59 }, (_, i) => makeOpt(offset + i)),
+      truncated: false,
+      nextOffset: null,
+    });
+  });
+  const res = await api.getSlottedEntry("sl1");
+  assert.equal(res.status, "ok");
+  assert.equal(res.data.kind, "ready");
+  assert.equal(res.data.eventOptions.length, 1000);
+  assert.equal(res.data.truncated, false);
+  assert.equal(res.data.nextOffset, null);
+  assert.deepEqual(requestedOffsets, [0, 40, 140, 240, 340, 440, 540, 640, 740, 840, 940]);
+});

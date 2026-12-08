@@ -1751,14 +1751,36 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(changedQuery.body, { error: "read_scope_changed" });
       assertBudget(changedQuery);
 
+      // Legacy offset-only paging remains HTTP 200 when event_scope is absent and no receipt params are supplied.
+      const legacyUnslotted = await call(`/api/personal/entry/unslotted?event_q=${prefix}&offset=100`, "tok-alice");
+      assert.equal(legacyUnslotted.status, 200);
+      assert.equal(legacyUnslotted.body.eventOptions.length, 30);
+      assert.equal(legacyUnslotted.body.truncated, false);
+      assert.equal(legacyUnslotted.body.nextOffset, null);
+      assertBudget(legacyUnslotted);
+
       const slottedPath = "/api/personal/entry/slotted?slot=sl-g1";
       const slottedFirst = await call(slottedPath, "tok-alice");
       assert.equal(slottedFirst.status, 200);
       assert.equal(slottedFirst.body.kind, "ready");
-      const missingSlotted = await call(slottedPath + "&offset=100", "tok-alice");
-      assert.equal(missingSlotted.status, 400);
-      assert.deepEqual(missingSlotted.body, { error: "invalid_query" });
-      assertBudget(missingSlotted);
+      const legacySlotted = await call(slottedPath + "&offset=100", "tok-alice");
+      assert.equal(legacySlotted.status, 200);
+      assert.equal(legacySlotted.body.kind, "ready");
+      assertBudget(legacySlotted);
+      const partialSlottedScope = await call(
+        slottedPath + `&offset=100&read_scope=${slottedFirst.body.readScope}`,
+        "tok-alice",
+      );
+      assert.equal(partialSlottedScope.status, 400);
+      assert.deepEqual(partialSlottedScope.body, { error: "invalid_query" });
+      assertBudget(partialSlottedScope);
+      const partialSlottedTs = await call(
+        slottedPath + `&offset=100&options_snapshot_at=${slottedFirst.body.optionsSnapshotAt}`,
+        "tok-alice",
+      );
+      assert.equal(partialSlottedTs.status, 400);
+      assert.deepEqual(partialSlottedTs.body, { error: "invalid_query" });
+      assertBudget(partialSlottedTs);
       const wrongSlottedScope = await callContinuation(slottedPath, "tok-alice", 100, {
         ...slottedFirst.body, readScope: "f".repeat(64),
       });
@@ -1766,6 +1788,92 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(wrongSlottedScope.body, { error: "read_scope_changed" });
       assertBudget(wrongSlottedScope);
     } finally {
+      dropEvents(prefix);
+    }
+  });
+
+  test("S2 bounds: slotted byte-cut continuation reaches 999 / 1000 / 1001 terminal boundary via issued cursors", async () => {
+    const prefix = "sl_cut_";
+    const fixed = "zzzzzz_cut_fixed";
+    const slot = "sl-cut-boundary";
+    const add = (id, index, template = null) => insertEvent(id, {
+      allow_user_video_event_links: 1,
+      entry_start_time: NOW - 1000,
+      entry_end_time: NOW + 6000,
+      start_time: NOW + 700_000 + index,
+      end_time: NOW + 800_000 + index,
+      youtube_description_template: template,
+    });
+    const assertBudget = (r) => {
+      assert.equal(r.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual({ statements: r.stats.statements, batches: r.stats.batches, writes: r.stats.writes }, { statements: 3, batches: 0, writes: 0 });
+      assert.ok(r.stats.maxBinds <= 100);
+      assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
+    };
+    const walkCursors = async (slottedPath) => {
+      const first = await call(slottedPath, "tok-alice");
+      assert.equal(first.status, 200);
+      assert.equal(first.body.kind, "ready");
+      assertBudget(first);
+      const seen = new Set(first.body.eventOptions.map(o => o.id));
+      assert.equal(seen.size, first.body.eventOptions.length);
+      const offsets = [0];
+      let page = first;
+      while (page.body.truncated && page.body.nextOffset !== null) {
+        const nextOffset = page.body.nextOffset;
+        assert.ok(nextOffset > offsets.at(-1), "cursor must advance");
+        offsets.push(nextOffset);
+        page = await callContinuation(slottedPath, "tok-alice", nextOffset, first.body);
+        assert.equal(page.status, 200);
+        assert.equal(page.body.kind, "ready");
+        assertBudget(page);
+        for (const opt of page.body.eventOptions) {
+          assert.equal(opt.id === fixed, false, "fixed event must not repeat on continuations");
+          assert.equal(seen.has(opt.id), false, `duplicate event ${opt.id} at offset ${nextOffset}`);
+          seen.add(opt.id);
+        }
+      }
+      return { offsets, seen, last: page.body };
+    };
+    try {
+      const base = sqlite.prepare(`SELECT COUNT(*) AS n FROM events
+        WHERE visibility_status = 'public'
+          AND (entry_start_time IS NOT NULL OR entry_end_time IS NOT NULL)
+          AND (entry_start_time IS NULL OR entry_start_time <= ?)
+          AND (entry_end_time IS NULL OR entry_end_time > ?)
+          AND (start_time IS NULL OR end_time IS NULL OR end_time > ?)
+          AND allow_user_video_event_links = 1`).get(NOW, NOW, NOW).n;
+      assert.ok(base < 999);
+      add(fixed, 0);
+      sqlite.prepare("INSERT INTO slots (id,event_id,status,reserved_by_user_id,x_user_id,start_time,sort_order) VALUES (?,?,?,?,?,?,?)")
+        .run(slot, fixed, "reserved", "u_alice", "alice_x", NOW + 900_000, 0);
+      const longTemplate = "あ".repeat(480); // ~1,440 UTF-8 bytes
+      for (let i = 0; i < 999 - base; i += 1) {
+        add(`${prefix}${String(i).padStart(4, "0")}`, i, i < 60 ? longTemplate : null);
+      }
+
+      const slottedPath = `/api/personal/entry/slotted?slot=${slot}`;
+      const r999 = await walkCursors(slottedPath);
+      assert.ok(r999.offsets[1] < 100, `expected first page byte cut (< 100), got ${r999.offsets[1]}`);
+      assert.ok(r999.offsets.at(-1) > 900, `expected continuation offset > 900, got ${r999.offsets.at(-1)}`);
+      assert.equal(r999.last.truncated, false);
+      assert.equal(r999.last.nextOffset, null);
+      assert.equal(r999.seen.size, 1000, "1 fixed + 999 non-fixed accepting events");
+
+      add(`${prefix}extra999`, 999);
+      const r1000 = await walkCursors(slottedPath);
+      assert.equal(r1000.last.truncated, false);
+      assert.equal(r1000.last.nextOffset, null);
+      assert.equal(r1000.seen.size, 1001, "1 fixed + 1000 non-fixed accepting events");
+
+      add(`${prefix}extra1000`, 1000);
+      const r1001 = await walkCursors(slottedPath);
+      assert.equal(r1001.last.truncated, true);
+      assert.equal(r1001.last.nextOffset, null);
+      assert.equal(r1001.seen.size, 1001, "capped at 1 fixed + 1000 non-fixed accepting events");
+    } finally {
+      sqlite.prepare("DELETE FROM slots WHERE id = ?").run(slot);
+      sqlite.prepare("DELETE FROM events WHERE id = ?").run(fixed);
       dropEvents(prefix);
     }
   });

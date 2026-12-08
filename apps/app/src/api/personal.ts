@@ -113,7 +113,8 @@ const MAX_CURRENT_UNSLOTTED_OPTIONS = 120;
 // Both Hono entry producers use ENTRY_PAGE_ROWS = 100 before byte cuts.
 const ENTRY_PAGE_ROWS = 100;
 const MAX_ENTRY_OFFSET = 900;
-const MAX_SLOTTED_CONTINUATION_PAGES = MAX_ENTRY_OFFSET;
+const MAX_SLOTTED_OPTIONS = MAX_ENTRY_OFFSET + ENTRY_PAGE_ROWS;
+const MAX_SLOTTED_CONTINUATION_PAGES = MAX_SLOTTED_OPTIONS;
 const MAX_UNSLOTTED_CONTINUATION_PAGES = MAX_CURRENT_UNSLOTTED_OPTIONS;
 
 type EntryFormContext = Pick<UnslottedEntryResponse, "user" | "activeXId" | "submitBlock" | "initialProfile" | "xIdOptions" | "softwareSuggestions" | "iconCandidates" | "channelCandidates">;
@@ -397,13 +398,13 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
           (!initial.truncated && acceptingCount === ENTRY_PAGE_ROWS)) return { status: "unavailable" };
       if (!initial.truncated) return initial.nextOffset === null ? first : { status: "unavailable" };
       if (initial.nextOffset === null || initial.nextOffset !== acceptingCount || acceptingCount <= 0 ||
-          initial.nextOffset > MAX_ENTRY_OFFSET) return { status: "unavailable" };
+          initial.nextOffset >= MAX_SLOTTED_OPTIONS) return { status: "unavailable" };
       const initialContext = entryFormContextKey(initial);
 
       let previousOffset = 0;
       let cursor: number | null = initial.nextOffset;
       for (let pageNumber = 0; pageNumber < MAX_SLOTTED_CONTINUATION_PAGES; pageNumber += 1) {
-        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor > MAX_ENTRY_OFFSET) {
+        if (cursor === null || !Number.isSafeInteger(cursor) || cursor <= previousOffset || cursor >= MAX_SLOTTED_OPTIONS) {
           return { status: "unavailable" };
         }
         const currentOffset: number = cursor;
@@ -430,14 +431,16 @@ export function createPersonalApi(fetchFn: FetchLike = (input, init) => fetch(in
           return { status: "unavailable" };
         }
         // A full nonterminal accepting page is always reported truncated by Hono.
-        // At offset 900 the actual terminal probe may certify exactly 100 rows.
-        if (page.eventOptions.length > ENTRY_PAGE_ROWS ||
-            (!page.truncated && currentOffset < MAX_ENTRY_OFFSET && page.eventOptions.length === ENTRY_PAGE_ROWS)) {
+        // On a terminal page (offset + pageLimit === 1000, i.e. offset >= 900),
+        // the terminal probe may certify a full pageLimit page as complete.
+        const pageLimit = Math.min(ENTRY_PAGE_ROWS, MAX_SLOTTED_OPTIONS - currentOffset);
+        if (page.eventOptions.length > pageLimit ||
+            (!page.truncated && currentOffset + pageLimit < MAX_SLOTTED_OPTIONS && page.eventOptions.length === pageLimit)) {
           return { status: "unavailable" };
         }
         if (!page.truncated && page.nextOffset !== null) return { status: "unavailable" };
         if (page.truncated && page.nextOffset !== null &&
-            (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset > MAX_ENTRY_OFFSET)) {
+            (page.nextOffset !== currentOffset + page.eventOptions.length || page.nextOffset <= currentOffset || page.nextOffset >= MAX_SLOTTED_OPTIONS)) {
           return { status: "unavailable" };
         }
         if (!appendUniqueOptions(options, seen, page.eventOptions, validSlottedEntryOption)) return { status: "unavailable" };

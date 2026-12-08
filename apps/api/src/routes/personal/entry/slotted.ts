@@ -21,8 +21,6 @@ import {
   jsonBytes,
   loadArmRows,
   MAX_RESPONSE_BYTES,
-  nextOffsetOf,
-  parseOffset,
   takeWithinBytes,
 } from "./rows.ts";
 import { partNameAt, SLOT_PART_CTES } from "./slotPart.ts";
@@ -66,6 +64,16 @@ interface EventOptionRow {
 
 // BINARY key range: the underscore at the end of the canonical prefix precedes ASCII 0x60.
 const STAGE_PERMISSION_PREFIX_END = STAGE_PERMISSION_QUESTION_KEY + "\x60";
+// Reachable non-fixed accepting-event window (1,000 rows, offsets 0..999).
+// Keeping offset up to 999 with pageLimit = min(100, 1000 - offset) lets byte-cut short pages
+// continue all the way to the 1,000-row terminal boundary without exceeding SQL LIMIT <= 100.
+const MAX_SLOTTED_EVENTS = MAX_ENTRY_OFFSET + ENTRY_PAGE_ROWS;
+const MAX_SLOTTED_OFFSET = MAX_SLOTTED_EVENTS - 1;
+
+function parseSlottedOffset(value: string | undefined): number {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, MAX_SLOTTED_OFFSET) : 0;
+}
 
 const optionObject = (alias: string) =>
   `json_object('id', ${alias}.id, 'title', ${alias}.title, 'parts_json', ${alias}.parts_json,
@@ -77,7 +85,9 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   if (!sessionUser) return c.json({ error: "Unauthorized" }, 401);
   const db = c.env.DB;
   const slotId = c.req.query("slot") ?? "";
-  const offset = parseOffset(c.req.query("offset"));
+  const offset = parseSlottedOffset(c.req.query("offset"));
+  const pageLimit = Math.min(ENTRY_PAGE_ROWS, MAX_SLOTTED_EVENTS - offset);
+  const isTerminalPage = offset + pageLimit === MAX_SLOTTED_EVENTS;
   const ctx = await loadPersonalContext(db, sessionUser, {});
   if (!ctx) return c.json({ error: "Unauthorized" }, 401);
   const user = ctx.user;
@@ -85,7 +95,10 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
 
   const activeXId = user.active_x_user_id;
   const requestNow = Math.floor(Date.now() / 1000);
-  const receipt = parseEntryReadReceipt(new URL(c.req.url).searchParams, offset, requestNow);
+  const receipt = parseEntryReadReceipt(new URL(c.req.url).searchParams, offset, requestNow, {
+    requireReceiptOnContinuation: false,
+    maxOffset: MAX_SLOTTED_OFFSET,
+  });
   // Preserve CURRENT early redirects/404s even when a continuation query is malformed.
   const now = receipt?.optionsSnapshotAt ?? requestNow;
   // x_user_id is the reservation's identity snapshot, not its owner (CURRENT comment): the owner continues the flow;
@@ -100,7 +113,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
 
   // The terminal receipt is a primary-key successor probe after the final emitted ID.
   // It reuses the current page CTE and excludes the pinned slot event from the accepting list.
-  const terminalProbeSql = offset === MAX_ENTRY_OFFSET
+  const terminalProbeSql = isTerminalPage
     ? `
          UNION ALL
          SELECT 'acc_terminal' AS k, json_object('more', EXISTS (
@@ -120,7 +133,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
          WHERE EXISTS (SELECT 1 FROM go)
       `
     : "";
-  const terminalProbeBinds = offset === MAX_ENTRY_OFFSET ? [now, now, now] : [];
+  const terminalProbeBinds = isTerminalPage ? [now, now, now] : [];
 
   const stage = stageQuestionArm("opt_ids");
   const questions = customQuestionArm("opt_ids");
@@ -157,7 +170,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
              AND events.allow_user_video_event_links = 1
              AND (? = 0 OR events.id <> (SELECT id FROM ev))
            ORDER BY events.id
-           LIMIT ${ENTRY_PAGE_ROWS} OFFSET ?
+           LIMIT ? OFFSET ?
          ),
          opt_ids AS (SELECT id FROM acc UNION SELECT id FROM ev WHERE ? = 0),
          ${SLOT_PART_CTES}
@@ -202,7 +215,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
          UNION ALL
          ${candidateArms()}${terminalProbeSql}`,
       )
-      .bind(slotId, ...owner.params, activeXId, now, now, now, offset, offset, offset, ...terminalProbeBinds),
+      .bind(slotId, ...owner.params, activeXId, now, now, now, offset, pageLimit, offset, offset, ...terminalProbeBinds),
   );
 
   const slot = armOne<SlotRow>(arms, "slot");
@@ -241,15 +254,15 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   const accepting = armOf<EventOptionRow>(arms, "acc");
   // Every accepting page is capped by the SQL LIMIT; never construct a partial form
   // from a provider result that violates that bound.
-  if (accepting.length > ENTRY_PAGE_ROWS) throw new Error("entry_continuation_invalid");
+  if (accepting.length > pageLimit) throw new Error("entry_continuation_invalid");
   let terminalMore = false;
-  if (offset === MAX_ENTRY_OFFSET) {
+  if (isTerminalPage) {
     const terminalRows = armOf<{ more?: unknown }>(arms, "acc_terminal");
     const more = terminalRows[0]?.more;
     // In this same statement, a successor after the terminal page exists only
-    // when the current accepting page is full.
+    // when the current accepting page fills the remaining window (pageLimit).
     if (terminalRows.length !== 1 || (more !== 0 && more !== 1) ||
-        (more === 1 && accepting.length !== ENTRY_PAGE_ROWS)) {
+        (more === 1 && accepting.length !== pageLimit)) {
       throw new Error("entry_continuation_invalid");
     }
     terminalMore = more === 1;
@@ -353,7 +366,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
     MAX_RESPONSE_BYTES - jsonBytes({ ...rest, eventOptions: [], truncated: true, nextOffset: 1000 }),
   );
   // A full terminal page is complete only when no eligible non-slot event follows its last ID.
-  const truncated = offset === MAX_ENTRY_OFFSET ? fit.cut || terminalMore : accepting.length >= ENTRY_PAGE_ROWS || fit.cut;
+  const truncated = isTerminalPage ? fit.cut || terminalMore : accepting.length >= pageLimit || fit.cut;
   const slotEventIncluded = fit.items.some((option) => option.id === ev.id);
   if (offset === 0 && !slotEventIncluded) {
     // Do not silently omit the fixed slot event when the byte budget cuts before its ordered position.
@@ -363,11 +376,12 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   // A fixed slot event can fit while no accepting option fits. Returning the
   // same cursor would make the client loop forever, so fail closed.
   if (truncated && keptAccepting === 0) throw new Error("slotted_entry_no_progress");
+  const next = offset + keptAccepting;
   const body: SlottedEntryResponse = {
     ...rest,
     eventOptions: fit.items,
     truncated,
-    nextOffset: truncated ? nextOffsetOf(offset + keptAccepting) : null,
+    nextOffset: truncated && next < MAX_SLOTTED_EVENTS ? next : null,
   };
   assertResponseBytes(body);
   return c.json(body);
