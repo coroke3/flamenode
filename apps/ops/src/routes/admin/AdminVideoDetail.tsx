@@ -338,10 +338,11 @@ export function adminVideoReadbackPending(receiptRefreshKey: number, requestedRe
 }
 type AdminVideoDetailSnapshot = { detail: AdminVideoDetailResponse; refreshKey: number };
 
-type AdminVideoMutationPhase = "idle" | "pending" | "readback";
+type AdminVideoMutationPhase = "idle" | "pending" | "readback" | "unconfirmed";
 
 type SharedAdminVideoLease = {
   owner: object | null;
+  unconfirmed: boolean;
   listeners: Set<(event: "acquired" | "settled", owner: object) => void>;
 };
 const documentAdminVideoLeases = new WeakMap<Document, Map<string, SharedAdminVideoLease>>();
@@ -354,14 +355,14 @@ function getSharedAdminVideoLease(doc: Document, videoId: string): SharedAdminVi
   }
   let lease = map.get(videoId);
   if (!lease) {
-    lease = { owner: null, listeners: new Set() };
+    lease = { owner: null, unconfirmed: false, listeners: new Set() };
     map.set(videoId, lease);
   }
   return lease;
 }
 
 function pruneSharedAdminVideoLease(doc: Document, videoId: string, lease: SharedAdminVideoLease): void {
-  if (lease.owner !== null || lease.listeners.size > 0) return;
+  if (lease.owner !== null || lease.unconfirmed || lease.listeners.size > 0) return;
   const map = documentAdminVideoLeases.get(doc);
   if (map?.get(videoId) === lease) map.delete(videoId);
 }
@@ -369,9 +370,9 @@ function pruneSharedAdminVideoLease(doc: Document, videoId: string, lease: Share
 /** Serialize the four mutation ports of one admitted detail view and share
  * an in-flight lease per (Document, videoId) so A -> B -> A remounts cannot
  * dispatch a second POST before the earlier request settles. The server still
- * owns authorization, CAS and cross-tab/reload concurrency. A successful or
- * uncertain settlement holds the gate until a fresh GET initiated after
- * settlement is admitted, never a cached read. */
+ * owns authorization, CAS and cross-tab/reload concurrency. A terminal
+ * settlement can use a fresh GET to update the displayed baseline. An
+ * unconfirmed server outcome keeps the document lease fenced across remounts. */
 export function createAdminVideoMutationGate(options?: {
   videoId?: string;
   leaseDocument?: Document | null;
@@ -397,8 +398,19 @@ export function createAdminVideoMutationGate(options?: {
   };
   const getPhase = (): AdminVideoMutationPhase => {
     const lease = getLease();
+    if (lease?.unconfirmed) return "unconfirmed";
     if (lease && lease.owner !== null) return "pending";
     return phase;
+  };
+  const finish = (lease: SharedAdminVideoLease | null, lifetime: object, next: AdminVideoMutationPhase) => {
+    readbackAfter = latestRequested;
+    if (lease && lease.owner === lifetime) {
+      lease.unconfirmed = next === "unconfirmed";
+      lease.owner = null;
+      for (const listener of [...lease.listeners]) listener("settled", lifetime);
+      if (leaseDoc) pruneSharedAdminVideoLease(leaseDoc, videoId, lease);
+    }
+    setPhase(next);
   };
   return {
     getPhase,
@@ -416,7 +428,7 @@ export function createAdminVideoMutationGate(options?: {
           notify();
         } else {
           readbackAfter = latestRequested;
-          phase = "readback";
+          phase = lease?.unconfirmed ? "unconfirmed" : "readback";
           notify();
         }
       };
@@ -438,7 +450,7 @@ export function createAdminVideoMutationGate(options?: {
     async run(action: AdminVideoMutation, form: FormData): Promise<AdminVideoMutationResult> {
       const lifetime = active;
       const lease = getLease();
-      if (lifetime === null || phase !== "idle" || (lease && lease.owner !== null)) {
+      if (lifetime === null || getPhase() !== "idle") {
         return { ok: false, message: "別の作品操作の処理中、または最新状態の確認が必要です。" };
       }
       // Acquire before invoking the transport or waiting for React to render.
@@ -449,23 +461,12 @@ export function createAdminVideoMutationGate(options?: {
       setPhase("pending");
       try {
         const result = await action(form);
-        readbackAfter = latestRequested;
-        if (lease && lease.owner === lifetime) {
-          lease.owner = null;
-          for (const listener of [...lease.listeners]) listener("settled", lifetime);
-          if (leaseDoc) pruneSharedAdminVideoLease(leaseDoc, videoId, lease);
-        }
-        setPhase(active === lifetime && result.ok === false && !result.retryable
-          ? "idle" : "readback");
+        const next = result.outcomeUnknown ? "unconfirmed"
+          : active === lifetime && result.ok === false && !result.retryable ? "idle" : "readback";
+        finish(lease, lifetime, next);
         return result;
       } catch (error) {
-        readbackAfter = latestRequested;
-        if (lease && lease.owner === lifetime) {
-          lease.owner = null;
-          for (const listener of [...lease.listeners]) listener("settled", lifetime);
-          if (leaseDoc) pruneSharedAdminVideoLease(leaseDoc, videoId, lease);
-        }
-        setPhase("readback");
+        finish(lease, lifetime, "unconfirmed");
         throw error;
       }
     },
@@ -551,7 +552,8 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
   );
 
   const data = result.data.detail;
-  const readbackPending = phase === "readback" || adminVideoReadbackPending(result.data.refreshKey, refreshKey);
+  const readbackPending = phase === "readback" || phase === "unconfirmed" ||
+    adminVideoReadbackPending(result.data.refreshKey, refreshKey);
   const writeBlocked = phase !== "idle" || readbackPending;
   const video = data.video;
   const links = adminVideoManagementLinks(video.id);
@@ -567,7 +569,9 @@ export function AdminVideoDetail({ fetchFn = browserFetch }: { fetchFn?: OpsFetc
       {data.truncated ? <p role="status">一部の項目は件数上限により省略されています。</p> : null}
       {phase === "pending" ? <p role="status">作品操作を処理中です。他の変更操作は完了まで停止しています。</p> : null}
       {readbackPending && phase !== "pending" ? <section role="status" className="fn-card">
-        <p>最新の作品状態を確認できるまで、変更操作を停止しています。表示中の情報は前回取得時点のものです。</p>
+        {phase === "unconfirmed"
+          ? <p>前の操作が完了したか確認できないため、この画面からの変更を停止しています。作品詳細を再取得しても停止は解除されません。</p>
+          : <p>最新の作品状態を確認できるまで、変更操作を停止しています。表示中の情報は前回取得時点のものです。</p>}
         <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm" onClick={refresh}>
           最新の作品詳細を再取得
         </button>

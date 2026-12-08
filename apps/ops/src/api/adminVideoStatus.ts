@@ -12,6 +12,7 @@ export interface AdminVideoMutationResult {
   nextHref?: string;
   pendingPublicReflection?: boolean;
   retryable?: boolean;
+  outcomeUnknown?: true;
 }
 export type AdminVideoMutation = (data: FormData) => Promise<AdminVideoMutationResult>;
 const ALLOWED_STATUSES = new Set(["pending", "public", "private", "voided"]);
@@ -104,6 +105,7 @@ function resultFromResponse(data: unknown, submitted: Record<string, string>): A
       ok: false,
       message: typeof x.message === "string" ? x.message : "状態を再取得してから操作してください。",
       retryable: true,
+      outcomeUnknown: true,
     };
   }
   // Only CURRENT's public approve-and-next operation can return a queue
@@ -193,7 +195,7 @@ async function post(
       throw new Error("Unexpected admin video mutation media type or partial receipt");
     }
     const parsed = resultFromResponse(await readMutationResponseJson(res, controller, responseBodyDeadlineMs), body);
-    if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true };
+    if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true, outcomeUnknown: true };
     if (res.status < 200 || res.status >= 300) {
       // A 400/422 validation failure is not an uncertain write and must not
       // trigger an unnecessary refetch. Conflicts and server errors must
@@ -203,12 +205,16 @@ async function post(
         ok: false,
         message: parsed.message ?? "作品状態を再取得してください。",
         ...(refresh ? { retryable: true } : {}),
+        ...(res.status >= 500 || parsed.outcomeUnknown ? { outcomeUnknown: true } : {}),
       };
     }
     return parsed;
   } catch {
     // No automatic replay after an uncertain write: the mutation may already be committed.
-    return { ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true };
+    return {
+      ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。",
+      retryable: true, outcomeUnknown: true,
+    };
   }
 }
 const value = (fd: FormData, name: string) => String(fd.get(name) ?? "").trim();

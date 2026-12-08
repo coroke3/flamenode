@@ -603,7 +603,7 @@ test("MIG-0729 U02: only HTTP 200 is a committed mutation receipt", async () => 
   const unknown = {
     ok: false,
     message: "通信状態を確認し、作品の現在の状態を再取得してください。",
-    retryable: true,
+    retryable: true, outcomeUnknown: true,
   };
   const statuses = [201, 202, 203, 204, 205, 206, 207, 208, 226];
   for (const kind of ["approve", "approveAndNext", "setStatus", "moderation"]) {
@@ -635,7 +635,7 @@ test("MIG-0729 U02: all provisional writes refuse redirect and opaque receipts w
   form.set("private_note", "PRIVATE_NOTE_CANARY");
   form.set("review_event_id", "e1");
   const invalid = {
-    ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true,
+    ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true, outcomeUnknown: true,
   };
   const receipts = [
     ...[300, 301, 302, 303, 304, 305, 307, 308, 399].map(status => ({ status, type: "basic", redirected: false })),
@@ -2142,6 +2142,12 @@ test("MIG-0729 U02: one admitted detail gate serializes all four mutation ports 
     if(settlement==="throw"){
       deferred.reject(new Error("unknown"));
       await assert.rejects(start,/unknown/);
+      gate.observeReadback(4,4);
+      assert.equal(gate.getPhase(),"unconfirmed");
+      assert.equal((await gate.run(async()=>{calls.push(second);return {ok:true};},{})).ok,false);
+      assert.deepEqual(calls,[first]);
+      retire();unsubscribe();
+      continue;
     }else{
       const result=settlement==="success"?{ok:true}:settlement==="retryable"?{ok:false,retryable:true}:{ok:false,retryable:false};
       deferred.resolve(result);
@@ -2219,8 +2225,10 @@ test("MIG-0729 U02: mounted status and case controls serialize pending writes be
       assert.equal(posts.length,1);
       await React.act(async()=>fresh.resolve(json(200,{...detail,video:{...detail.video,title:"FRESH"}})));
       assert.match(dom.window.document.body.textContent,/FRESH/);
-      assert.equal(approve().disabled,false);
-      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,false);
+      const remainsBlocked=outcome!=="success";
+      assert.equal(approve().disabled,remainsBlocked);
+      assert.equal(dom.window.document.querySelector('[name="private_note"]').disabled,remainsBlocked);
+      if(remainsBlocked) assert.match(dom.window.document.body.textContent,/作品詳細を再取得しても停止は解除されません/);
       assert.equal(posts.length,1);
       assert.equal(gets.length,2);
     });
@@ -2235,7 +2243,7 @@ test("MIG-0729 U02b: stalled final mutation JSON bodies abort and require readba
   const unknown = {
     ok: false,
     message: "通信状態を確認し、作品の現在の状態を再取得してください。",
-    retryable: true,
+    retryable: true, outcomeUnknown: true,
   };
 
   for (const kind of ["status", "moderation"]) {
@@ -2306,7 +2314,7 @@ test("MIG-0729 U02b: stalled mutation headers settle all four ports as uncertain
   const unknown = {
     ok: false,
     message: "通信状態を確認し、作品の現在の状態を再取得してください。",
-    retryable: true,
+    retryable: true, outcomeUnknown: true,
   };
   const make = (mode, fn, ms) => mode === "moderation"
     ? createModerationCaseAction(fn, ms)
@@ -2386,7 +2394,50 @@ test("MIG-0729 U02b: stalled mutation headers settle all four ports as uncertain
   assert.ok(settled.every(signal => !signal.aborted));
 });
 
-test("MIG-0729 U02: status_unverified means GET reconciliation, not replay of any admin mutation", async () => {
+test("MIG-0729 U02: a post-timeout GET cannot admit a second write while the first submission is still running", async () => {
+  const dom = new JSDOM();
+  const form = new FormData();
+  form.set("video_id", "video-1");
+  form.set("case_type", "void");
+  const finishFirst = deferredReceipt();
+  let posts = 0;
+  let commits = 0;
+  const action = createModerationCaseAction(async () => {
+    posts++;
+    if (posts === 1) await finishFirst.promise;
+    commits++;
+    return json(200, { ok: true });
+  }, 5);
+  const options = { videoId: "video-1", leaseDocument: dom.window.document };
+  const first = createAdminVideoMutationGate(options);
+  const retireFirst = first.activate();
+  try {
+    assert.equal((await first.run(action, form)).outcomeUnknown, true);
+    assert.equal(commits, 0, "the first write is still running after the client deadline");
+    retireFirst();
+    const returned = createAdminVideoMutationGate(options);
+    const retireReturned = returned.activate();
+    try {
+      returned.observeReadback(1, 1); // The GET returned the unchanged pre-write snapshot.
+      assert.equal(returned.getPhase(), "unconfirmed");
+      assert.equal((await returned.run(action, form)).ok, false);
+      assert.equal(posts, 1);
+      finishFirst.resolve();
+      await finishFirst.promise;
+      assert.equal(commits, 1);
+      returned.observeReadback(2, 2);
+      assert.equal(returned.getPhase(), "unconfirmed", "an ordinary GET has no terminal operation receipt");
+    } finally {
+      retireReturned();
+    }
+  } finally {
+    finishFirst.resolve();
+    retireFirst();
+    dom.window.close();
+  }
+});
+
+test("MIG-0729 U02: status_unverified stays write-blocked after GET reconciliation", async () => {
   const form=new FormData();
   form.set("video_id","video-1");
   form.set("status","public");
@@ -2416,18 +2467,18 @@ test("MIG-0729 U02: status_unverified means GET reconciliation, not replay of an
         try{
           gate.observeReadback(4,4);
           assert.deepEqual(await gate.run(action,form),{ok:false,
-            message:success?"管理者APIの応答が不正です。":text??fallback,retryable:true});
-          assert.equal(gate.getPhase(),"readback");
+            message:success?"管理者APIの応答が不正です。":text??fallback,retryable:true,outcomeUnknown:true});
+          assert.equal(gate.getPhase(),"unconfirmed");
           assert.equal(posts,1);
           for(const other of modes){
             assert.equal((await gate.run(make(other,async()=>{posts++;return json(200,{ok:true});}),form)).ok,false);
           }
           gate.observeReadback(4,4);
           gate.observeReadback(5,4);
-          assert.equal(gate.getPhase(),"readback");
+          assert.equal(gate.getPhase(),"unconfirmed");
           assert.equal(posts,1);
           gate.observeReadback(5,5);
-          assert.equal(gate.getPhase(),"idle");
+          assert.equal(gate.getPhase(),"unconfirmed");
           assert.equal(posts,1,"readback does not itself dispatch another mutation");
         }finally{retire();}
       }
@@ -2493,7 +2544,7 @@ test("MIG-0729 U02: mutation adapters reject non-JSON or Content-Range 200 recei
   const unknown = {
     ok: false,
     message: "通信状態を確認し、作品の現在の状態を再取得してください。",
-    retryable: true,
+    retryable: true, outcomeUnknown: true,
   };
   const badResponses = [
     () => new Response(JSON.stringify({ ok: true, nextHref: "/admin/videos/next?event=event%2F1" }), {
