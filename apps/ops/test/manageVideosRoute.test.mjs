@@ -488,38 +488,17 @@ test("MIG-0724 U02: cross-page same-count swap revision mismatch prompts explici
   }
 });
 
-test("MIG-0724 U03: admin detail link uses document navigation to CURRENT instead of Ops UnmigratedView", async () => {
-  const fetchFn = async () => response(200, { ...detailFixture(), isAdmin: true, canReview: true });
-  const target = document.createElement("div");
-  document.body.append(target);
-  const root = createRoot(target);
-  let spaIntercepted = null;
-  const onWindowClick = (event) => {
-    spaIntercepted = event.defaultPrevented;
-    event.preventDefault();
-  };
-  window.addEventListener("click", onWindowClick);
+test("MIG-0724 U03: truncated admin review never links to an unregistered Ops detail", async () => {
+  const fetchFn = async () => response(200, { ...detailFixture(), isAdmin: true, truncated: true });
+  const ui = await renderRoute("/manage/events/event%2F1/videos/vid%2F1",
+    { detail: React.createElement(ManageVideoDetailRoute, { fetchFn }) });
   try {
-    await React.act(async () => root.render(
-      React.createElement(MemoryRouter, { initialEntries: ["/manage/events/event%2F1/videos/vid%2F1"] },
-        React.createElement(Routes, null,
-          React.createElement(Route, { path: "/manage/events/:id/videos/:videoId", element: React.createElement(ManageVideoDetailRoute, { fetchFn }) }),
-          React.createElement(Route, { path: "/admin/*", element: React.createElement("section", { "aria-label": "運営コンソール" }, "移行準備中") }),
-        )),
-    ));
-    const adminLink = [...target.querySelectorAll(".video-review-actions a")]
-      .find((a) => a.textContent.trim() === "管理者用詳細");
-    assert.ok(adminLink, "admin detail link should be rendered for admin");
-    assert.equal(adminLink.getAttribute("href"), "/admin/videos/vid%2F1");
-    await React.act(async () => {
-      adminLink.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-    });
-    assert.equal(spaIntercepted, false, "must perform document navigation to CURRENT rather than SPA Link interception");
-    assert.doesNotMatch(target.textContent, /移行準備中/);
-    assert.match(target.textContent, /PRIVATE_REVIEW_DETAIL/);
+    assert.match(ui.target.textContent, /PRIVATE_REVIEW_DETAIL/);
+    assert.match(ui.target.querySelector('[role="alert"]')?.textContent ?? "", /一部はAPIの上限により省略/);
+    assert.doesNotMatch(ui.target.textContent, /旧管理画面|管理者用詳細/);
+    assert.equal(ui.target.querySelector('a[href^="/admin/videos/"]'), null);
+    assert.ok(ui.target.querySelector('a[href="/dashboard/edit/vid%2F1?privileged=event"]'));
   } finally {
-    window.removeEventListener("click", onWindowClick);
-    await React.act(async () => root.unmount());
-    target.remove();
+    await ui.cleanup();
   }
 });

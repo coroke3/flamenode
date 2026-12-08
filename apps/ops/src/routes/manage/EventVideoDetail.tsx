@@ -124,7 +124,6 @@ export function EventVideoDetailContent({
       accentStyle={manageEventAccentStyle(event.accent_color)}>
     {truncated ? <p role="alert" className="fn-muted fn-text-sm">
       回答・メンバー・チャプター・使用ソフトの一部はAPIの上限により省略されています。
-      全件確認が必要な場合は旧管理画面で確認してください。
     </p> : null}
     <VideoReviewDetailPanel
       video={video} statusForm={statusForm}
@@ -133,9 +132,6 @@ export function EventVideoDetailContent({
           className="fn-btn fn-btn-primary fn-btn-sm"><Icon name="edit" size={11} aria-hidden /> 作品内容を確認</OpsLink>
         <OpsLink href={videoReviewPublicHref(video)}
           className="fn-btn fn-btn-ghost fn-btn-sm">公開ページ</OpsLink>
-        {/* MIG-0729 (/admin/videos/:id) is not registered in OpsRoutes yet; use a document link to CURRENT. */}
-        {isAdmin ? <a href={`/admin/videos/${encodedVideo}`}
-          className="fn-btn fn-btn-ghost fn-btn-sm">管理者用詳細</a> : null}
       </>}
     />
     </ManageEventPageShell>

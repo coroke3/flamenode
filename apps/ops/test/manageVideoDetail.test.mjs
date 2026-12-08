@@ -109,7 +109,7 @@ test("MIG-0724 U03: public review link follows CURRENT normalized YouTube or saf
   }
 });
 
-test("MIG-0724 U03: rendered public destination remains canonical without changing protected links", () => {
+test("MIG-0724 U03: rendered public and edit destinations stay canonical while admin detail is unavailable", () => {
   const yt="AbCdEfGhI12";
   for (const isAdmin of [false,true]) for (const [id,youtube_video_id,expected] of [
     ["vid/1","https://youtu.be/"+yt+"?t=3","/"+yt],
@@ -127,8 +127,7 @@ test("MIG-0724 U03: rendered public destination remains canonical without changi
       assert.equal(publicLink?.getAttribute("href"),expected);
       assert.equal(links.find(a=>a.textContent.trim()==="作品内容を確認")?.getAttribute("href"),
         "/dashboard/edit/"+encodeURIComponent(id)+"?privileged=event");
-      assert.equal(links.find(a=>a.textContent.trim()==="管理者用詳細")?.getAttribute("href"),
-        isAdmin?"/admin/videos/"+encodeURIComponent(id):undefined);
+      assert.equal(document.querySelector('a[href^="/admin/videos/"]'), null);
       assert.equal(document.querySelectorAll("form").length,0);
     } finally {document.defaultView.close();}
   }
@@ -139,7 +138,6 @@ test("MIG-0724 U03: admin and staff edit UI depends on audit-verified injected c
   const readOnly = render({ status: "ok", data });
   assert.match(readOnly.body.textContent, /API移行の検証完了後/);
   assert.equal(readOnly.querySelectorAll("button").length, 0);
-  assert.ok(readOnly.querySelector('a[href="/admin/videos/vid%2F1"]'));
   const action = async () => ({ ok: true });
   const live = render({ status: "ok", data }, { approveAction: action, approveAndNextAction: action, statusAction: action });
   assert.equal(live.querySelectorAll("button").length, 3);
