@@ -1,5 +1,5 @@
 import * as React from "react";
-import { adminAuditHref, adminUserDetailRouteHref } from "../../api/adminUsers.js";
+import { adminUserDetailRouteHref } from "../../api/adminUsers.js";
 import { OpsLink } from "../shared/OpsLink.js";
 import { Icon, type IconName } from "../shared/Icon.js";
 
@@ -10,49 +10,30 @@ type UserTabItem = {
   href: string;
   label: string;
   icon: IconName;
-  /** Unregistered Ops destinations (/admin/audit) must use document navigation to CURRENT. */
-  documentNavigation?: boolean;
 };
 
-/** CURRENT resource tabs: use the same exact-ID guard as the user list and edit header.
- * An ambiguous route ID must not navigate to another subject; its audit query
- * can still be addressed losslessly when the query encoder accepts it.
- */
+/** Use the same exact-ID guard as the user list and edit header. */
 export function AdminUserTabs({ userId, active }: {
   userId: string;
   active?: AdminUserTabKey;
 }): React.ReactElement | null {
   const detailHref = adminUserDetailRouteHref(userId);
-  const auditHref = adminAuditHref("actor", userId);
+  if (!detailHref) return null;
+  // The audit tab returns with the protected Ops audit route.
   const tabs: UserTabItem[] = [
-    ...(detailHref ? [
-      { key: "detail" as const, href: detailHref, label: "ユーザー詳細", icon: "user" as const },
-      { key: "edit" as const, href: detailHref + "/edit", label: "設定編集", icon: "edit" as const },
-    ] : []),
-    ...(auditHref ? [
-      { key: "audit" as const, href: auditHref, label: "操作履歴", icon: "clock" as const, documentNavigation: true },
-    ] : []),
+    { key: "detail", href: detailHref, label: "ユーザー詳細", icon: "user" },
+    { key: "edit", href: detailHref + "/edit", label: "設定編集", icon: "edit" },
   ];
-  if (tabs.length === 0) return null;
   return (
     <nav className="fn-console-resource-tabs" aria-label="ユーザー管理メニュー">
       {tabs.map((tab) => {
         const isActive = tab.key === active;
         const className = `fn-btn fn-btn-sm ${isActive ? "fn-btn-primary" : "fn-btn-ghost"}`;
         const ariaCurrent = isActive ? "page" : undefined;
-        const content = (
-          <>
+        return (
+          <OpsLink key={tab.key} href={tab.href} className={className} aria-current={ariaCurrent}>
             <Icon name={tab.icon} size={11} aria-hidden />
             {tab.label}
-          </>
-        );
-        return tab.documentNavigation ? (
-          <a key={tab.key} href={tab.href} className={className} aria-current={ariaCurrent}>
-            {content}
-          </a>
-        ) : (
-          <OpsLink key={tab.key} href={tab.href} className={className} aria-current={ariaCurrent}>
-            {content}
           </OpsLink>
         );
       })}

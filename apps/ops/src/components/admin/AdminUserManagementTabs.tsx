@@ -10,8 +10,6 @@ type TabItem = {
   href: string;
   label: string;
   icon: IconName;
-  /** Unregistered Ops destinations must use document navigation to CURRENT instead of Ops SPA UnmigratedView. */
-  documentNavigation?: boolean;
 };
 
 export function AdminUserManagementTabs({ active, view, q = "", status = "" }: Props): React.ReactElement {
@@ -28,8 +26,7 @@ export function AdminUserManagementTabs({ active, view, q = "", status = "" }: P
     { key: "discord", href: href("discord"), label: "Discordユーザー", icon: "discord" },
     { key: "xid", href: href("xid"), label: "X ID", icon: "x" },
     { key: "permissions", href: href("permissions"), label: "権限管理", icon: "settings" },
-    { key: "link-requests", href: "/admin/x-link-requests", label: "X ID連携申請", icon: "user", documentNavigation: true },
-    { key: "merges", href: "/admin/x-id-merges", label: "X ID統合申請", icon: "users", documentNavigation: true },
+    // Request and merge tabs return with their protected Ops routes.
   ];
   return (
     <nav className="fn-console-resource-tabs" aria-label="ユーザー管理メニュー">
@@ -37,19 +34,10 @@ export function AdminUserManagementTabs({ active, view, q = "", status = "" }: P
         const isActive = tab.key === selected;
         const className = `fn-btn fn-btn-sm ${isActive ? "fn-btn-primary" : "fn-btn-ghost"}`;
         const ariaCurrent = isActive ? "page" : undefined;
-        const content = (
-          <>
+        return (
+          <OpsLink key={tab.key} href={tab.href} className={className} aria-current={ariaCurrent}>
             <Icon name={tab.icon} size={11} aria-hidden />
             {tab.label}
-          </>
-        );
-        return tab.documentNavigation ? (
-          <a key={tab.key} href={tab.href} className={className} aria-current={ariaCurrent}>
-            {content}
-          </a>
-        ) : (
-          <OpsLink key={tab.key} href={tab.href} className={className} aria-current={ariaCurrent}>
-            {content}
           </OpsLink>
         );
       })}

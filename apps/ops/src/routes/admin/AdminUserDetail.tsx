@@ -3,7 +3,7 @@ import { useParams } from "react-router-dom";
 import type {
   AdminUserDetailAuditRow, AdminUserDetailResponse,
 } from "@flamenode/contracts";
-import { adminAuditHref, adminResourceHref, createAdminUsersApi, LINKED_X_LIMIT } from "../../api/adminUsers.js";
+import { adminResourceHref, createAdminUsersApi, LINKED_X_LIMIT } from "../../api/adminUsers.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -42,11 +42,7 @@ function AuditRows({ rows, empty, timeline }: {
         ? "fn-badge-danger" : a.operation === "CREATE"
           ? "fn-badge-accent" : "fn-badge-soft")}>{a.operation}</span></td>
       <td className={timeline === "target" ? "fn-td-secondary" : "fn-td-mono fn-td-ellipsis"}>
-        {timeline === "target"
-          ? (a.actor_user_id ?? "-")
-          : a.target_id
-            ? <a href={adminAuditHref("record", a.target_id)}>{a.target_id}</a>
-            : "—"}
+        {timeline === "target" ? (a.actor_user_id ?? "-") : (a.target_id || "—")}
       </td>
     </tr>)}</tbody>
   </FnTable>;

@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { MemoryRouter, Routes, Route, useLocation, useParams, matchRoutes, useNavigate } from "react-router-dom";
 import {
-  normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams, adminUserDetailRouteHref,
+  normalizeUsersTab, usersListPath, usersPageHref, createAdminUsersApi, usersQueryFromSearchParams, adminUserDetailRouteHref, adminAuditHref,
 } from "../.test-dist/apps/ops/src/api/adminUsers.js";
 import { AdminUserManagementTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserManagementTabs.js";
 import { AdminUserTabs } from "../.test-dist/apps/ops/src/components/admin/AdminUserTabs.js";
@@ -407,7 +407,7 @@ test("MIG-0731 U01: admin tab navigation preserves q/status only where CURRENT d
   assert.match(html, /view=discord&amp;q=A%26B&amp;status=banned/);
   assert.match(html, /view=xid&amp;q=A%26B/);
   assert.match(html, /view=permissions/);
-  assert.match(html, /\/admin\/x-link-requests/);
+  assert.doesNotMatch(html, /\/admin\/(?:x-link-requests|x-id-merges)/);
 });
 
 const detailFixture = {
@@ -807,7 +807,7 @@ test("MIG-0731 U02b: writes preserve exact Hono routes, JSON keys and fail-close
   assert.deepEqual(await schemaInvalidSuccess.setRole("u1", "admin"), { status: "unverified" });
 });
 
-test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit record links", () => {
+test("MIG-0731 U04: detail keeps encoded video links and shows audit record IDs as text", () => {
   const data = {
     ...detailFixture,
     recentVideos: [
@@ -821,7 +821,8 @@ test("MIG-0731 U04: CURRENT detail navigation preserves encoded video and audit 
   };
   const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data }));
   assert.match(html, /href="\/admin\/videos\/video%2Fa%26b"/);
-  assert.match(html, /href="\/admin\/audit\?record=row%2Fa%26b"/);
+  assert.match(html, /row\/a&amp;b/);
+  assert.doesNotMatch(html, /href="\/admin\/audit/);
   assert.match(html, /My video/);
   const videos = html.split("投稿作品 (2)")[1].split("X ID 連携申請履歴")[0];
   assert.match(videos, /<ul class="fn-console-list">/);
@@ -1067,7 +1068,7 @@ test("MIG-0731 U04: CURRENT registration relative-time boundary parity (seconds 
   assert.equal(formatAdminUserCreatedRelative(now + 10, now), "今");
 });
 
-test("MIG-0731 U04: CURRENT Discord role badges and audit link semantics", () => {
+test("MIG-0731 U04: CURRENT Discord role badges and no link to unregistered audit route", () => {
   const base = { ...fixture.users[0], can_create_events: 0 };
   const cases = [
     [{ role: "admin", is_banned: 0 }, "fn-badge-accent", "ADMIN"],
@@ -1082,8 +1083,7 @@ test("MIG-0731 U04: CURRENT Discord role badges and audit link semantics", () =>
     }));
     assert.ok(html.includes('class="fn-badge ' + tone + '">' + label + '</span>'),
       "incorrect role badge for " + JSON.stringify(fields));
-    assert.match(html, /title="このユーザーが実行した管理操作の監査ログ"/);
-    assert.match(html, /href="\/admin\/audit\?actor=u1"/);
+    assert.doesNotMatch(html, /href="\/admin\/audit/);
   }
   const hosted = renderUserRows(React.createElement(DiscordRows, {
     rows: [{ ...base, can_create_events: 1 }],
@@ -1330,7 +1330,8 @@ test("MIG-0731 U04: two audit timelines use CURRENT-specific fourth column and a
   assert.match(operator, /<th>レコード<\/th>/);
   assert.doesNotMatch(operator, /<th>実行者<\/th>/);
   assert.match(operator, /class="fn-badge fn-badge-soft">UPDATE<\/span>/);
-  assert.match(operator, /href="\/admin\/audit\?record=record%2Fa%26b"/);
+  assert.match(operator, /record\/a&amp;b/);
+  assert.doesNotMatch(operator, /href="\/admin\/audit/);
   for (const section of [target, operator]) {
     assert.match(section, /class="fn-hscroll-surface"/);
     assert.match(section, /横にスクロールして全体を表示できます/);
@@ -1480,39 +1481,23 @@ test("MIG-0731 U02: linked-X cap is a lower bound, never an exact total or a tru
 
 
 test("MIG-0731 U02: unsafe user resource tabs cannot navigate to a different subject", () => {
-  const navFrom = html => html.split('aria-label="ユーザー管理メニュー"')[1].split("</nav>")[0];
-  function assertAuditOnly(html, id) {
-    const nav = navFrom(html);
-    const links = [...nav.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
-    assert.equal(links.length, 1);
-    assert.ok(links[0][1].includes('href="/admin/audit?actor=' + encodeURIComponent(id) + '"'));
-    assert.ok(links[0][2].includes("操作履歴"));
-    assert.doesNotMatch(nav, /href="\/admin\/users\//);
-    assert.doesNotMatch(nav, /ユーザー詳細|設定編集|aria-current="page"/);
-  }
-  for (const id of ["u%2F1", "u%2f1", "%2F", ".", "..", "u\u0000x"]) {
-    assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserTabs, {
-      userId: id, active: "detail",
-    })), id);
-  }
-  for (const id of ["", "\ud800", "\udc00"]) {
-    assert.equal(renderToStaticMarkup(adminPageElement(AdminUserTabs, {
-      userId: id, active: "edit",
-    })), "");
+  const noResourceTabs = (html) => assert.doesNotMatch(html, /aria-label="ユーザー管理メニュー"/);
+  for (const id of ["u%2F1", "u%2f1", "%2F", ".", "..", "u\u0000x", "", "\ud800", "\udc00"]) {
+    assert.equal(renderToStaticMarkup(adminPageElement(AdminUserTabs, { userId: id, active: "detail" })), "");
   }
   // The detail/edit components must use the guarded tabs, not rebuild paths.
   const id = "u%2F1";
-  assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
+  noResourceTabs(renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
     data: { ...detailFixture, user: { ...detailFixture.user, id } },
-  })), id);
-  assertAuditOnly(renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
+  })));
+  noResourceTabs(renderToStaticMarkup(adminPageElement(AdminUserEditContent, {
     data: { user: { id, name: "Tester", role: "user", is_banned: 0,
       can_create_events: 0, is_notification_enabled: 1 }, xUserIds: [], truncated: false },
     onSaved() {}, onAccessRevoked() {},
-  })), id);
+  })));
 });
 
-test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded audit actor", () => {
+test("MIG-0731 U02: both user pages retain mounted detail/edit tabs and lossless audit actor encoding", () => {
   const id = "u/a&b?x#%";
   const encoded = encodeURIComponent(id);
   const detail = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, {
@@ -1526,12 +1511,11 @@ test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded
   const expected = [
     [`/admin/users/${encoded}`, "ユーザー詳細"],
     [`/admin/users/${encoded}/edit`, "設定編集"],
-    [`/admin/audit?actor=${encoded}`, "操作履歴"],
   ];
   for (const [html, activeIndex] of [[detail, 0], [edit, 1]]) {
     const nav = html.split('aria-label="ユーザー管理メニュー"')[1].split("</nav>")[0];
     const links = [...nav.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
-    assert.equal(links.length, 3);
+    assert.equal(links.length, 2);
     for (const [index, [href, label]] of expected.entries()) {
       const [, attrs, body] = links[index];
       assert.ok(attrs.includes('href="' + href + '"'), href);
@@ -1540,7 +1524,7 @@ test("MIG-0731 U02: both user pages retain all CURRENT resource tabs and encoded
       assert.ok(attrs.includes(index === activeIndex ? "fn-btn-primary" : "fn-btn-ghost"));
     }
     assert.equal((nav.match(/aria-current="page"/g) ?? []).length, 1);
-    assert.equal(new URL(expected[2][0], "https://example.test").searchParams.get("actor"), id);
+    assert.equal(new URL(adminAuditHref("actor", id), "https://example.test").searchParams.get("actor"), id);
   }
 });
 
@@ -1723,18 +1707,17 @@ test("MIG-0731 U02/U04: unaddressable legacy IDs remain visible without unsafe n
     const hrefs = links.map(a => a.getAttribute("href"));
     const encoded = encodeURIComponent(safe);
     for (const href of ["/admin/users/" + encoded, "/user/" + encoded,
-      "/admin/videos/" + encoded, "/admin/audit?actor=" + encoded,
-      "/admin/audit?record=" + encoded, "/admin/x-link-requests",
-      "/admin/audit?actor=.."]) assert.ok(hrefs.includes(href), href);
+      "/admin/videos/" + encoded]) assert.ok(hrefs.includes(href), href);
     for (const href of ["/admin/users/..", "/admin/users/.", "/user/..", "/admin/videos/undefined",
-      "/admin/audit?record=undefined"]) assert.ok(!hrefs.includes(href), href);
+      "/admin/audit?record=undefined", "/admin/x-link-requests",
+      "/admin/audit?actor=" + encoded, "/admin/audit?record=" + encoded]) assert.ok(!hrefs.includes(href), href);
     for (const name of ["Legacy user", "Legacy linked X", "Legacy owner", "Legacy profile", "Legacy video"]) {
       assert.ok(doc.body.textContent.includes(name), name);
     }
     const legacyVideo = links.find(a => a.textContent === "Legacy video");
     assert.ok(legacyVideo);
     assert.equal(legacyVideo.hasAttribute("href"), false);
-    assert.equal(links.filter(a => !a.hasAttribute("href")).length, 6);
+    assert.equal(links.filter(a => !a.hasAttribute("href")).length, 5);
   } finally {
     dom.window.close();
   }
@@ -2991,60 +2974,18 @@ test("MIG-0731 U02/U04: stalled or late response headers expire to unverified wi
   }
 });
 
-test("MIG-0731 U01/U02: unregistered admin tabs use document navigation instead of Ops UnmigratedView", async () => {
-  const saved = {
-    window: globalThis.window, document: globalThis.document, act: globalThis.IS_REACT_ACT_ENVIRONMENT,
-  };
-  const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "https://flamenode.invalid/admin/users" });
-  globalThis.window = dom.window;
-  globalThis.document = dom.window.document;
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  const root = createRoot(dom.window.document.getElementById("root"));
-  let spaIntercepted = null;
-  const onClick = (event) => {
-    spaIntercepted = event.defaultPrevented;
-    event.preventDefault();
-  };
-  dom.window.addEventListener("click", onClick);
-  try {
-    await React.act(async () => root.render(
-      React.createElement(MemoryRouter, { initialEntries: ["/admin/users"] },
-        React.createElement(Routes, null,
-          React.createElement(Route, {
-            path: "/admin/users",
-            element: React.createElement("div", null,
-              React.createElement(AdminUserManagementTabs, { view: "discord" }),
-              React.createElement(AdminUserTabs, { userId: "u_alice", active: "detail" }),
-            ),
-          }),
-          React.createElement(Route, {
-            path: "/admin/*",
-            element: React.createElement("section", { "aria-label": "運営コンソール" }, "移行準備中"),
-          }),
-        )),
-    ));
-    for (const [label, expectedHref] of [
-      ["X ID連携申請", "/admin/x-link-requests"],
-      ["X ID統合申請", "/admin/x-id-merges"],
-      ["操作履歴", "/admin/audit?actor=u_alice"],
-    ]) {
-      const link = [...dom.window.document.querySelectorAll("a")]
-        .find(a => a.textContent.trim() === label);
-      assert.ok(link, "tab link must exist: " + label);
-      assert.equal(link.getAttribute("href"), expectedHref);
-      spaIntercepted = null;
-      await React.act(async () => {
-        link.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-      });
-      assert.equal(spaIntercepted, false, label + " must perform document navigation to CURRENT");
-      assert.doesNotMatch(dom.window.document.body.textContent, /移行準備中/, label + " must not land on UnmigratedView");
-    }
-  } finally {
-    dom.window.removeEventListener("click", onClick);
-    await React.act(async () => root.unmount());
-    dom.window.close();
-    if (saved.window === undefined) delete globalThis.window; else globalThis.window = saved.window;
-    if (saved.document === undefined) delete globalThis.document; else globalThis.document = saved.document;
-    if (saved.act === undefined) delete globalThis.IS_REACT_ACT_ENVIRONMENT; else globalThis.IS_REACT_ACT_ENVIRONMENT = saved.act;
-  }
+test("MIG-0731 U01/U02: unregistered admin destinations stay out of the rendered tabs", () => {
+  const tabs = renderToStaticMarkup(React.createElement(MemoryRouter, null,
+    React.createElement(React.Fragment, null,
+      React.createElement(AdminUserManagementTabs, { view: "discord" }),
+      React.createElement(AdminUserTabs, { userId: "u_alice", active: "detail" }),
+    ),
+  ));
+  assert.doesNotMatch(tabs, /\/admin\/(?:x-link-requests|x-id-merges|audit)|X ID連携申請|X ID統合申請|操作履歴/);
+  assert.match(tabs, /href="\/admin\/users\/u_alice\/edit"/);
+  const alias = renderToStaticMarkup(React.createElement(MemoryRouter, { initialEntries: ["/admin/users?view=links"] },
+    React.createElement(AdminUsers),
+  ));
+  assert.match(alias, /href="\/admin\/users"/);
+  assert.doesNotMatch(alias, /x-link-requests|aria-busy="true"/);
 });

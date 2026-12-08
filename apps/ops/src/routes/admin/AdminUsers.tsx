@@ -2,7 +2,7 @@ import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import { normalizeXId } from "@flamenode/domain/xid";
 import type { AdminUserRow, AdminUsersResponse, AdminXUserRow } from "@flamenode/contracts";
-import { adminAuditHref, adminResourceHref, adminUserDetailRouteHref, createAdminUsersApi, normalizeUsersTab, usersPageHref, usersQueryFromSearchParams } from "../../api/adminUsers.js";
+import { adminResourceHref, adminUserDetailRouteHref, createAdminUsersApi, normalizeUsersTab, usersPageHref, usersQueryFromSearchParams } from "../../api/adminUsers.js";
 import { AdminUserManagementTabs } from "../../components/admin/AdminUserManagementTabs.js";
 import { useApiResult } from "../useApiResult.js";
 import { NotFoundView } from "../NotFoundView.js";
@@ -93,12 +93,7 @@ export function DiscordRows({ rows }: { rows: AdminUserRow[] }): React.ReactElem
                 : null}
             </td>
             <td>{formatAdminUserCreatedRelative(user.created_at)}</td>
-            <td>
-              <UserDetailLink id={user.id} />
-              <a className="fn-btn fn-btn-ghost fn-btn-sm"
-                title="このユーザーが実行した管理操作の監査ログ"
-                href={adminAuditHref("actor", user.id)}>監査</a>
-            </td>
+            <td><UserDetailLink id={user.id} /></td>
           </tr>
         ))}
         {rows.length === 0 ? <tr><td colSpan={5}>対象ユーザーが見つかりません。</td></tr> : null}
@@ -138,7 +133,7 @@ export function XIdRows({ rows }: { rows: AdminXUserRow[] }): React.ReactElement
           </td>
           <td>{x.primary_auth_user_id
             ? <UserDetailLink id={x.primary_auth_user_id} />
-            : <a className="fn-btn fn-btn-ghost fn-btn-sm" href="/admin/x-link-requests">申請を見る</a>}</td>
+            : null}</td>
         </tr>)}
         {rows.length === 0 ? <tr><td colSpan={4}>対象 X ID が見つかりません。</td></tr> : null}
       </tbody>
@@ -294,13 +289,16 @@ export function AdminUsers(): React.ReactElement {
   }, [view, result, permissionActivity.finishReadback]);
   React.useEffect(() => {
     if (writeRedirect) { window.location.assign(writeRedirect); return; }
-    if (view === "links") window.location.assign("/admin/x-link-requests");
     if (result.status === "anonymous") window.location.assign("/entry");
     if (result.status === "forbidden") window.location.assign(result.redirect || "/dashboard");
-  }, [result, view, writeRedirect]);
+  }, [result, writeRedirect]);
   // Hide the entire private users/permissions response on a denied policy write.
   if (writeRedirect) return <section role="alert">管理画面へのアクセスが終了しました。</section>;
-  if (result.status === "loading" || view === "links" ||
+  if (view === "links") return <section role="status">
+    <p>この画面からはX ID連携申請を開けません。</p>
+    <OpsLink href="/admin/users">ユーザー一覧へ</OpsLink>
+  </section>;
+  if (result.status === "loading" ||
       result.status === "anonymous" || result.status === "forbidden") {
     return <div role="status" aria-busy="true">読み込み中...</div>;
   }

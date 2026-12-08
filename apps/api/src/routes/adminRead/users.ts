@@ -15,6 +15,7 @@ import type {
 import { normalizeXId } from "@flamenode/domain/xid";
 import type { AppEnv } from "../../env.ts";
 import {
+  MAX_JSON_COLUMN_BYTES,
   parseJsonColumn,
   TERMS_REACCEPT_REQUIRED_CASE_SQL,
   TERMS_REACCEPT_REQUIRED_CTE_SQL,
@@ -195,18 +196,43 @@ export const adminUsersRoutes = new Hono<AppEnv>()
             FROM x_user_account_links linked
             INNER JOIN x_users x ON x.id = linked.x_user_id
             WHERE linked.auth_user_id = u.id AND x.approval_status = 'approved')`;
+        // Reserve the full page with empty preview arrays. Each added ID
+        // costs its escaped UTF-8 JSON bytes plus a comma after the first
+        // entry. Visiting the first entry of every row before the second
+        // preserves each row's ordered prefix when the page runs out of room.
         const row = await db
           .prepare(
-            `SELECT (SELECT COUNT(*) FROM "user" u WHERE ${filter.sql}) AS total,
-               (SELECT json_group_array(json_object(${jsonObject(USER_COLUMNS, ["linked_x_user_ids"])})) FROM (
+            `WITH page_rows AS MATERIALIZED (
                   SELECT u.id AS id, u.name AS name, u.image AS image, u.role AS role, u.is_banned AS is_banned,
                     u.can_create_events AS can_create_events, u.active_x_user_id AS active_x_user_id,
-                    ${activeName} AS active_x_name, ${linkedXIds} AS linked_x_user_ids,
+                    ${activeName} AS active_x_name, '[]' AS linked_x_user_ids, ${linkedXIds} AS preview,
                     ${linkedXCount} AS linked_x_user_count, u.created_at AS created_at
                   FROM "user" u WHERE ${filter.sql}
-                  ORDER BY u.created_at DESC LIMIT ? OFFSET ?) r) AS rows`,
+                  ORDER BY u.created_at DESC LIMIT ? OFFSET ?
+               ), page_json AS MATERIALIZED (
+                 SELECT r.id, ROW_NUMBER() OVER () AS position,
+                   json_object(${jsonObject(USER_COLUMNS, ["linked_x_user_ids"])}) AS base,
+                   r.preview
+                 FROM page_rows r
+               ), budget AS (
+                 SELECT ${MAX_JSON_COLUMN_BYTES} - 2
+                   - COALESCE(SUM(length(CAST(base AS BLOB))), 0)
+                   - MAX(0, COUNT(*) - 1) AS remaining FROM page_json
+               ), preview_cost AS (
+                 SELECT p.position, x.key AS ordinal, x.value AS x_id,
+                   SUM(length(CAST(json_quote(x.value) AS BLOB)) + (x.key > 0))
+                     OVER (ORDER BY x.key, p.position ROWS UNBOUNDED PRECEDING) AS used
+                 FROM page_json p JOIN json_each(p.preview) x
+               ), admitted_preview AS (
+                 SELECT position, json_group_array(x_id ORDER BY ordinal) AS ids
+                 FROM preview_cost WHERE used <= (SELECT remaining FROM budget) GROUP BY position
+               )
+               SELECT (SELECT COUNT(*) FROM "user" u WHERE ${filter.sql}) AS total,
+                 (SELECT COALESCE('[' || group_concat(
+                    json_set(p.base, '$.linked_x_user_ids', json(COALESCE(a.ids, '[]'))), ',' ORDER BY p.position) || ']', '[]')
+                  FROM page_json p LEFT JOIN admitted_preview a ON a.position = p.position) AS rows`,
           )
-          .bind(...filter.params, ...filter.params, pageSize, offset)
+          .bind(...filter.params, pageSize, offset, ...filter.params)
           .first<{ total: number; rows: string | null }>();
         total = Number(row?.total ?? 0);
         users = parseJsonColumn<AdminUserRow[]>(row?.rows, []);
