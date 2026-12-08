@@ -6,9 +6,13 @@ import { AdminLayout } from "./admin/AdminLayout.js";
 import { AdminApiEndpointsPage } from "./admin/AdminApiEndpoints.js";
 import { AdminCostGuard } from "./admin/AdminCostGuard.js";
 import { AdminEvents } from "./admin/AdminEvents.js";
+import { AdminHealth } from "./admin/AdminHealth.js";
+import { AdminIntegrity } from "./admin/AdminIntegrity.js";
 import { AdminNotifications } from "./admin/AdminNotifications.js";
 import { AdminCompatRedirect } from "./admin/AdminRedirects.js";
+import { AdminSecurity } from "./admin/AdminSecurity.js";
 import { AdminTop } from "./admin/AdminTop.js";
+import { AdminWorkers } from "./admin/AdminWorkers.js";
 import { AnnouncementCreatePage, AnnouncementEditPage } from "./admin/AnnouncementEditor.js";
 import { AnnouncementsPage } from "./admin/Announcements.js";
 import { EventGroupCreatePage, EventGroupEditPage } from "./admin/EventGroupEdit.js";
@@ -106,6 +110,10 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
               <Route path="rules/:id/edit" element={<AdminRuleEditPage />} />
               <Route path="cost-guard" element={<AdminCostGuard />} />
               <Route path="notifications" element={<AdminNotifications />} />
+              <Route path="health" element={<AdminHealth />} />
+              <Route path="health/integrity" element={<AdminIntegrity />} />
+              <Route path="security" element={<AdminSecurity />} />
+              <Route path="workers" element={<AdminWorkers />} />
               <Route path="static-builds" element={<StaticBuilds />} />
               <Route path="youtube-sync" element={<YoutubeSync />} />
               <Route path="youtube-sync/playlists" element={<YoutubePlaylists />} />

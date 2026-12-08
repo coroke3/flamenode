@@ -14,6 +14,7 @@ import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/route
 import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult, isRefreshingDiagnosticResult, isDiagnosticRequestPending } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
+import { OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 
 test("MIG-0736 U02: pending generation is independent of the retained result status", () => {
   for(const status of ["loading","ok","unavailable","anonymous","forbidden","notFound","unsupported"]){
@@ -30,6 +31,63 @@ const h = (type, props, ...children) => React.createElement(type, props, ...chil
 const render = (element, path = "/admin/health") =>
   renderToStaticMarkup(h(MemoryRouter, { initialEntries: [path] }, element));
 const response = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+test("MIG-0736: the Ops router mounts all four diagnostics behind the admin gate", async (t) => {
+  const dom = new JSDOM("<div id='root'></div>", { url: "http://localhost", pretendToBeVisual: true });
+  dom.window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const previous = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  });
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path) => {
+    if (path.startsWith("/api/admin-read/ops/")) requests.push(path);
+    return response(503, {});
+  });
+
+  const target = document.querySelector("#root");
+  for (const [path, heading, endpoints] of [
+    ["/admin/health", "DB ヘルスチェック", ["/api/admin-read/ops/health"]],
+    ["/admin/health/integrity", "DB 整合性チェック", []],
+    ["/admin/security", "セキュリティチェック", []],
+    ["/admin/workers", "バックグラウンド処理監視", ["/api/admin-read/ops/workers"]],
+  ]) {
+    const root = createRoot(target);
+    requests.length = 0;
+    let allow;
+    const summary = new Promise((resolve) => { allow = resolve; });
+    const api = { getSummary: () => summary };
+    try {
+      await React.act(async () => root.render(h(MemoryRouter, { initialEntries: [path] }, h(OpsRoutes, { api }))));
+      assert.equal(target.querySelector("[data-admin-shell]"), null, path);
+      assert.deepEqual(requests, [], path);
+      await React.act(async () => allow({
+        status: "ok",
+        summary: { loggedIn: true, role: "admin", canAccessAdmin: true, canAccessManage: true },
+      }));
+      assert.equal(target.querySelector("[data-admin-shell] main h1")?.textContent, heading, path);
+      assert.deepEqual(requests, endpoints, path);
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  }
+});
+
 const results = [
   { id: "a", label: "安全", status: "ok", count: 0, samples: [] },
   { id: "b", label: "注意", status: "warn", count: 2, samples: ["id:a", "id:b"], note: "要確認" },
