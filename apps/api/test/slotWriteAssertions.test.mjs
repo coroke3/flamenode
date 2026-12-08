@@ -122,12 +122,16 @@ test("MIG-0656: chunk session assertion uses exact millisecond expiry", () => {
     }
     const now = Date.parse("2026-12-02T09:00:00.000Z");
     setClock.run(new Date(now).toISOString());
-    // Decimal text admitted by INTEGER affinity and finite REAL values
-    // continue to compare numerically, rather than lexicographically.
-    for (const valid of [now + 1, String(now + 1), now + 0.5]) {
-      setExpiry.run(valid);
-      assert.equal(check(), 1);
+    // INTEGER affinity stores exact decimal integer text as INTEGER.
+    setExpiry.run(String(now + 1));
+    assert.equal(check(), 1);
+    // Values that retain another storage type, or are unsafe JS integers,
+    // cannot extend the session past the admitted expiry.
+    for (const invalid of [now + 0.5, "future", Buffer.from(String(now + 1)), 9007199254740992n]) {
+      setExpiry.run(invalid);
+      assert.throws(check, /malformed JSON/i);
     }
+    setExpiry.run(now + 1);
     db.exec("UPDATE session SET userId='other'");
     assert.throws(check, /malformed JSON/i);
     db.exec("DELETE FROM session");

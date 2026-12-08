@@ -15,7 +15,7 @@ import type { AppEnv } from "../../env.ts";
 import { extractSessionToken } from "../../auth/session.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { auditPreloaded } from "../admin/body.ts";
-import { canUpdateEventLabels, buildSlotChunkSessionAssertion, buildSlotChunkScopeAssertion } from "./slotWriteScopedRead.ts";
+import { requireEmptySlotBody, canUpdateEventLabels, buildSlotChunkSessionAssertion, buildSlotChunkScopeAssertion } from "./slotWriteScopedRead.ts";
 import { verifySlotChunkCostGuard, buildSlotChunkCostGuardAssertion } from "./slotChunkCostGuard.ts";
 import { writeGuardDenyResponse } from "../../middleware/writeOrigin.ts";
 import {
@@ -32,7 +32,7 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const WRITE_FAILED = "予約枠の解放に失敗しました。再読み込み後にお試しください。";
 
 export const slotSingleReleaseRoutes = new Hono<AppEnv>();
-slotSingleReleaseRoutes.post("/:slotId/release", costGuardMiddleware("manage_slot_update"), async (c) => {
+slotSingleReleaseRoutes.post("/:slotId/release", costGuardMiddleware("manage_slot_update"), requireEmptySlotBody, async (c) => {
   c.header("Cache-Control", NO_STORE);
   const user = c.get("user");
   if (!user) return c.json({ ok: false, message: "ログインが必要です。" }, 401);

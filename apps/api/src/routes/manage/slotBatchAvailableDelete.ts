@@ -17,7 +17,7 @@ import type { AppEnv } from "../../env.ts";
 import { extractSessionToken } from "../../auth/session.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
-import { SLOT_BATCH_WRITE_SNAPSHOT_SQL, parseSlotRows, canUpdateEventLabels, buildSlotChunkScopeAssertion, buildSlotChunkSessionAssertion } from "./slotWriteScopedRead.ts";
+import { requireEmptySlotBody, SLOT_BATCH_WRITE_SNAPSHOT_SQL, parseSlotRows, canUpdateEventLabels, buildSlotChunkScopeAssertion, buildSlotChunkSessionAssertion } from "./slotWriteScopedRead.ts";
 import { verifySlotChunkCostGuard, buildSlotChunkCostGuardAssertion } from "./slotChunkCostGuard.ts";
 import { writeGuardDenyResponse } from "../../middleware/writeOrigin.ts";
 import { selectSlotBatchRows } from "./slotWriteSelection.ts";
@@ -130,7 +130,7 @@ slotBatchAvailableDeleteRoutes.post("/batch-delete", costGuardMiddleware("manage
 });
 
 /** SA-061 DELETE /:slotId; no JSON body is accepted. */
-slotBatchAvailableDeleteRoutes.delete("/:slotId", costGuardMiddleware("manage_slot_delete"), async (c) => {
+slotBatchAvailableDeleteRoutes.delete("/:slotId", costGuardMiddleware("manage_slot_delete"), requireEmptySlotBody, async (c) => {
   c.header("Cache-Control", NO_STORE);
   const user = c.get("user");
   if (!user) return c.json({ok:false,message:"ログインが必要です。"},401);

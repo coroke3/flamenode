@@ -314,7 +314,7 @@ test("SA-059 U03z: expiring exception after middleware read denies before scoped
     const s=setup({mode:mode==="read_only"?"read_only":"normal",onFirst:(sql,sqlite)=>{
       // The initial middleware CostGuard already received its ALLOW row.
       // Expire the same exception BEFORE the event/staff/slots scope read.
-      if(expired || !sql.includes("FROM system_settings WHERE id"))return;
+      if(expired || !sql.includes('FROM system_settings s WHERE s."id" = ?'))return;
       expired=true;
       sqlite.prepare("UPDATE system_settings SET cost_guard_exception_until=? WHERE id='default'")
         .run(Math.floor(Date.now()/1000)-1);
@@ -352,7 +352,7 @@ test("SA-059 U03x: CostGuard revocation after middleware SELECT but before scope
     const s=setup({onFirst:(query,sqlite)=>{
       // The FIRST CostGuard SELECT returns the previously approved policy;
       // mutate immediately after that result, before the event/slot scope read.
-      if(flipped || !query.includes("FROM system_settings WHERE id")) return;
+      if(flipped || !query.includes('FROM system_settings s WHERE s."id" = ?')) return;
       flipped=true;
       if(scenario.kind==="read-only"){
         sqlite.prepare("UPDATE system_settings SET operation_mode='read_only' WHERE id='default'").run();

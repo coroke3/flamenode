@@ -78,8 +78,15 @@ manageRoutes.use("*", requireAuth());
 // and slot path receives writeGuard(identity/TOS) -> DB before its handler;
 // onlyMutating keeps the GET staff endpoint read-only.
 for (const path of scopedWritePaths) {
-  manageRoutes.use(path, onlyMutating((c, next) =>
-    writeGuardMiddleware({ ...originOptions(c), requiredRole: null })(c, next)));
+  manageRoutes.use(path, onlyMutating((c, next) => {
+    const id = c.req.param("id");
+    const submittedSlotEventId = submittedDangerWritePaths.includes(path) &&
+      id && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : undefined;
+    return writeGuardMiddleware({
+      ...originOptions(c), requiredRole: null, submittedSlotEventId,
+      requireCombinedAdmission: !playlistWritePaths.includes(path),
+    })(c, next);
+  }));
   manageRoutes.use(path, onlyMutating(dbMiddleware));
 }
 for (const path of staffWritePaths) {
@@ -89,7 +96,7 @@ for (const path of staffWritePaths) {
 }
 manageRoutes.use(singleSlotDeletePath, (c, next) =>
   c.req.method === "DELETE"
-    ? writeGuardMiddleware({ ...originOptions(c), requiredRole: null })(c, next)
+    ? writeGuardMiddleware({ ...originOptions(c), requiredRole: null, requireCombinedAdmission: true })(c, next)
     : next());
 manageRoutes.use(singleSlotDeletePath, (c, next) =>
   c.req.method === "DELETE" ? dbMiddleware(c, next) : next());

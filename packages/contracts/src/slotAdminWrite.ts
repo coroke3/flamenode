@@ -90,8 +90,9 @@ export type SlotBatchLabelsBody = z.infer<typeof SlotBatchLabelsBodySchema>;
 /**
  * SA-059 deletes all available slots; SA-060/061 release/delete one slot;
  * SA-056/057 are dangerous submitted-slot operations. All use eventId/slotId
- * from the URL. CURRENT has no confirmation FormData field for SA-056/057;
- * authorization, CAS/version checks and audit must be implemented by Hono.
+ * from the URL. Hono accepts an absent or zero-byte body, or a JSON empty
+ * object, before reading the mutation target. CURRENT has no confirmation
+ * FormData field for SA-056/057.
  */
 export const SlotNoBodySchema = z.object({}).strict();
 

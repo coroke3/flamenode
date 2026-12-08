@@ -291,7 +291,7 @@ test("MIG-0656 U04t: CostGuard change between middleware and label scope denies 
   for(const policy of ["read-only","disabled-feature","missing-settings"]){
     let injected=false;
     const s=setup({onFirst:(sql,sqlite)=>{
-      if(injected||!sql.includes("FROM system_settings WHERE id"))return;
+      if(injected||!sql.includes('FROM system_settings s WHERE s."id" = ?'))return;
       injected=true;
       if(policy==="read-only")
         sqlite.prepare("UPDATE system_settings SET operation_mode='read_only' WHERE id='default'").run();

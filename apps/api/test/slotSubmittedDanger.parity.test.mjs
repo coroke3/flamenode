@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { Hono } from "hono";
 import { drizzle } from "drizzle-orm/d1";
 import * as schema from "@flamenode/db/schema";
+import { manageRoutes } from "../src/routes/manage/index.ts";
 import { slotSubmittedDangerRoutes } from "../src/routes/manage/slotSubmittedDanger.ts";
 import { SUBMITTED_VIDEO_AUDIT_COLUMNS } from "../src/routes/manage/slotSubmittedVideoAudit.ts";
 import { createAdminD1, seedBase, seedEvent } from "./helpers/sqliteD1.mjs";
@@ -41,7 +42,7 @@ const video=(patch={})=>({
   created_at:50,updated_at:400,...patch,
 });
 function setup({kind="force-release",count=2,actor=ADMIN,staff=false,
-  mode="normal",onFirst,mutate,seedVideo=true,parentSessionState,cookieToken=SESSION_TOKEN}={}){
+  mode="normal",onFirst,mutate,seedVideo=true,parentSessionState,cookieToken=SESSION_TOKEN,realParent=false}={}){
   const submittedReads=[];
   const {db,sqlite,stats}=createAdminD1({
     onFirst:(sql,sqlite)=>{
@@ -96,30 +97,79 @@ function setup({kind="force-release",count=2,actor=ADMIN,staff=false,
   }
   mutate?.({sqlite,write,insertVideo});
   const app=new Hono();
-  app.use("*",async(c,next)=>{
+  if (realParent) app.route("/api/manage", manageRoutes);
+  else app.use("*",async(c,next)=>{
     c.set("user",actor);
     c.set("sessionState",parentSessionState ?? (actor?"user":"none"));
     c.set("db",drizzle(c.env.DB,{schema}));
-    if(actor)c.set("actorSnapshotJsonById",{
-      [actor.id]:canonicalSlotAuditSnapshotJson(sqlite, actor.id),
-    });
+    if (actor) {
+      c.set("actorSnapshotJsonById", { [actor.id]: canonicalSlotAuditSnapshotJson(sqlite, actor.id) });
+      const eventId = c.req.path.split("/")[4];
+      const staffRows = sqlite.prepare(`SELECT es.permission_preset, es.custom_permission_keys_json
+        FROM event_staff es
+        JOIN x_user_account_links l ON l.x_user_id = es.x_user_id
+        JOIN x_users x ON x.id = l.x_user_id
+        WHERE es.event_id = ? AND l.auth_user_id = ? AND x.approval_status = 'approved'
+        LIMIT 101`).all(eventId, actor.id);
+      c.set("submittedSlotStaff", { eventId, staffJson: JSON.stringify(staffRows) });
+    }
     await next();
   });
-  // Intentional TEST-ONLY mount: manage/index.ts remains untouched.
-  app.route("/api/manage/events/:id/slots",slotSubmittedDangerRoutes);
-  const post=(slotId="s0",eventId="ev-1",op=kind)=>app.request(
-    ORIGIN+"/api/manage/events/"+eventId+"/slots/"+slotId+"/"+
-      (op==="force-release"?"force-release-submitted":"release-video-keep-reservation"),
-    {method:"POST",headers:{Origin:ORIGIN,Cookie:cookieToken?"__Secure-authjs.session-token="+cookieToken:""}},
-    {DB:db,NEXT_PUBLIC_SITE_URL:ORIGIN},
+  if (!realParent) app.route("/api/manage/events/:id/slots", slotSubmittedDangerRoutes);
+  const request = (method, suffix, body, eventId = "ev-1") => app.request(
+    ORIGIN + "/api/manage/events/" + eventId + "/slots" + suffix,
+    {
+      method,
+      headers: { Origin: ORIGIN, Cookie: cookieToken ? "__Secure-authjs.session-token=" + cookieToken : "",
+        ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    },
+    { DB: db, NEXT_PUBLIC_SITE_URL: ORIGIN },
   );
+  const post = (slotId = "s0", eventId = "ev-1", op = kind) => request("POST", "/" + slotId +
+    (op === "force-release" ? "/force-release-submitted" : "/release-video-keep-reservation"), undefined, eventId);
   const row=(table,id)=>sqlite.prepare("SELECT * FROM "+table+" WHERE id=?").get(id);
   const countRows=table=>sqlite.prepare("SELECT COUNT(*) AS n FROM "+table).get().n;
-  return {sqlite,stats,submittedReads,post,row,countRows,write,insertVideo};
+  return {sqlite,stats,submittedReads,post,request,row,countRows,write,insertVideo};
 }
 const countEffects=s=>({
   audits:s.countRows("audit_logs"),outbox:s.countRows("notification_outbox"),
   queue:s.countRows("static_rebuild_queue"),
+});
+
+test("MIG-0656: all nine mounted slot writes use three pre-reads and one audited batch", async () => {
+  const campaigns = [
+    ["POST", "/s0/force-release-submitted", "submitted", {}],
+    ["POST", "/s0/release-video-keep-reservation", "submitted"],
+    ["POST", "/generate-chunk", null, { mode: "count", count: 1, start_index: 5 }],
+    ["POST", "/delete-available-chunk", "available"],
+    ["POST", "/s0/release", "reserved"],
+    ["DELETE", "/s0", "available"],
+    ["POST", "/batch-delete", "available", { slot_ids: ["s0"] }],
+    ["POST", "/batch-release", "reserved", { slot_ids: ["s0"] }],
+    ["PATCH", "/labels", "available", { slot_ids: ["s0"], label: "updated" }],
+  ];
+  for (const [method, path, status, body] of campaigns) {
+    const s = setup({
+      realParent: true,
+      count: status === null ? 0 : status === "submitted" ? 2 : 1,
+      mutate({ sqlite }) {
+        if (status !== null && status !== "submitted") {
+          sqlite.prepare("UPDATE slots SET status=?, reservation_group_id=NULL, video_id=NULL").run(status);
+        }
+      },
+    });
+    try {
+      const response = await s.request(method, path, body);
+      assert.equal(response.status, 200, method + " " + path + ": " + await response.clone().text());
+      assert.equal(s.stats.reads, 3, "Auth.js session, joined admission, and bounded target snapshot");
+      assert.equal(s.stats.batches, 1);
+      assert.ok(countEffects(s).audits > 0);
+      assert.ok(countEffects(s).queue > 0);
+    } finally {
+      s.sqlite.close();
+    }
+  }
 });
 
 test("SA-056 U03f: 20 submitted slots -> available, complete video strict audit, one DM, three queues, one batch",async()=>{
@@ -140,7 +190,7 @@ test("SA-056 U03f: 20 submitted slots -> available, complete video strict audit,
     assert.equal(s.row("videos","vid").scheduling_type,"manual");
     assert.deepEqual(countEffects(s),{audits:21,outbox:1,queue:3});
     assert.equal(s.stats.batches,1);
-    assert.equal(s.submittedReads.length,3,"only 3 scoped SA-056 prereads");
+    assert.equal(s.submittedReads.length,1,"one authorized SA-056 snapshot");
     const videoAudit=s.sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='videos'").get();
     assert.equal(videoAudit.retention_class,"long_audit");
     const before=JSON.parse(videoAudit.before_json),after=JSON.parse(videoAudit.after_json);
@@ -197,7 +247,7 @@ test("SA-056/057 U03l: completed operation replay and opposite operation create 
           ok:false,message:operation==="force-release"
             ?"提出済みの枠だけ強制解放できます。":"提出済みの枠だけを操作できます。",
         });
-        assert.equal(s.submittedReads.length-readsBeforeReplay,1,"replay reads only anchor");
+        assert.equal(s.submittedReads.length-readsBeforeReplay,1,"replay uses one target snapshot");
         assert.deepEqual(countEffects(s),{audits:3,outbox:1,queue:3});
         assert.equal(s.stats.batches,1,"no second D1 mutation batch");
         assert.deepEqual(s.row("slots","s0"),before);
@@ -207,17 +257,13 @@ test("SA-056/057 U03l: completed operation replay and opposite operation create 
   }
 });
 
-test("SA-056/057: ineligible anchor preserves CURRENT refusal before group or video reads",async()=>{
+test("SA-056/057: ineligible anchor preserves CURRENT refusal without decoding group or video",async()=>{
   for(const kind of ["force-release","keep-reservation"]){
     for(const status of ["available","reserved","legacy-unknown"]){
       const s=setup({kind,mutate:({sqlite})=>{
         // Preserve deliberately inconsistent legacy group/video links to
         // prove that a non-submitted anchor wins before any later lookup.
         sqlite.prepare("UPDATE slots SET status=? WHERE id='s0'").run(status);
-      },onFirst:(sql)=>{
-        if(/AS (group_json|video_json|refs_json)\b/.test(sql)){
-          throw Error("ineligible anchor must not reach subsequent reads");
-        }
       }});
       try{
         const before=s.row("slots","s0"), sibling=s.row("slots","s1"), vid=s.row("videos","vid");
@@ -288,7 +334,7 @@ test("SA-056/057 U03i: JS-trim Unicode group classification preserves exact RAW 
           audits:grouped?3:1,outbox:1,queue:3,
         });
         assert.equal(s.stats.batches,1);
-        assert.equal(s.submittedReads.length,grouped?3:2);
+        assert.equal(s.submittedReads.length,1);
         const dm=s.sqlite.prepare("SELECT dedupe_key FROM notification_outbox").get();
         assert.ok(dm.dedupe_key.includes(grouped?":g:":":solo:"),dm.dedupe_key);
       }finally{s.sqlite.close();}
@@ -355,22 +401,22 @@ test("SA-056/057 U03m: independent outside-group and cross-event references bloc
         assert.equal(s.countRows("audit_logs"),2);
         assert.equal(s.countRows("notification_outbox"),1);
         assert.equal(s.stats.batches,1);
-        assert.equal(s.submittedReads.length,3,
-          "anchor, event-scoped group and global video-reference reads stay within 3 prereads");
+        assert.equal(s.submittedReads.length,1,
+          "anchor, event-scoped group and global video references share the snapshot");
       }finally{s.sqlite.close();}
     }
   }
 });
 test("SA-056/057 U03f: linked approved staff allowed; denied staff cannot inspect event existence",async()=>{
-  const denied=setup({actor:STAFF});
+  const denied=setup({actor:STAFF,realParent:true});
   try{
     assert.equal((await denied.post()).status,404);
     assert.equal((await denied.post("s0","missing")).status,404);
     assert.deepEqual(countEffects(denied),{audits:0,outbox:0,queue:0});
     assert.equal(denied.stats.batches,0);
-    assert.equal(denied.submittedReads.length,2,"one scoped event/anchor read per denied request");
+    assert.equal(denied.submittedReads.length,0,"denied requests never read the target");
   }finally{denied.sqlite.close();}
-  const allowed=setup({actor:STAFF,staff:true});
+  const allowed=setup({actor:STAFF,staff:true,realParent:true});
   try{
     assert.equal((await allowed.post()).status,200);
     assert.equal(allowed.countRows("audit_logs"),3);
@@ -590,6 +636,7 @@ test("SA-056/057 U03f: mounted in manage parent with no immediate Queue wake",()
 test("SA-056/057 U04i: post-anchor authorization/session/policy revocation aborts both dangerous writes",async()=>{
   for(const kind of ["force-release","keep-reservation"]){
     for(const change of ["session-deleted","session-expired","session-reassigned",
+      "session-text","session-blob","session-fractional","session-unsafe",
       "staff-revoked","x-approval-revoked","tos-revoked","major-terms-published",
       "role-changed","banned","read-only","event-deleted"]){
       let injected=false;
@@ -600,6 +647,14 @@ test("SA-056/057 U04i: post-anchor authorization/session/policy revocation abort
         if(change==="session-deleted")sqlite.prepare('DELETE FROM "session" WHERE "sessionToken"=?').run(SESSION_TOKEN);
         if(change==="session-expired")sqlite.prepare('UPDATE "session" SET "expires"=? WHERE "sessionToken"=?')
           .run(Date.now()-60000,SESSION_TOKEN);
+        const malformedExpiry = {
+          "session-text": "malformed-expiry",
+          "session-blob": Buffer.from("9999999999999"),
+          "session-fractional": Date.now() + 600_000.5,
+          "session-unsafe": Number.MAX_SAFE_INTEGER + 1,
+        };
+        if (Object.hasOwn(malformedExpiry, change)) sqlite.prepare('UPDATE "session" SET "expires"=? WHERE "sessionToken"=?')
+          .run(malformedExpiry[change], SESSION_TOKEN);
         if(change==="session-reassigned")sqlite.prepare('UPDATE "session" SET "userId"=? WHERE "sessionToken"=?')
           .run("other-user",SESSION_TOKEN);
         if(change==="staff-revoked")sqlite.prepare("UPDATE event_staff SET permission_preset='reviewer' WHERE event_id='ev-1'").run();
@@ -627,7 +682,7 @@ test("SA-056/057 U04i: post-anchor authorization/session/policy revocation abort
         assert.equal(s.row("videos","vid").scheduling_type,"slotted");
         assert.deepEqual(countEffects(s),{audits:0,outbox:0,queue:0});
         assert.equal(s.stats.batches,1,"one rolled-back atomic D1 batch");
-        assert.ok(s.stats.reads<=4,"one CostGuard + three bounded scoped SELECTs");
+        assert.ok(s.stats.reads<=2,"one CostGuard read plus the target snapshot");
       }finally{s.sqlite.close();}
     }
   }
@@ -664,7 +719,7 @@ test("SA-056/057 U04l: CostGuard revocation between middleware and scoped snapsh
       const s=setup({kind,onFirst:(sql,sqlite)=>{
         // D1 first() has materialized the allowed middleware settings row,
         // but the bound event/staff/anchor SELECT has not yet started.
-        if(switched||!sql.includes("FROM system_settings WHERE id"))return;
+        if(switched||!sql.includes('FROM system_settings s WHERE s."id" = ?'))return;
         switched=true;
         if(policy==="read-only")
           sqlite.prepare("UPDATE system_settings SET operation_mode='read_only' WHERE id='default'").run();
@@ -727,13 +782,13 @@ test("SA-056/057 U04l: post-anchor CostGuard revocation rolls back slot, video, 
         assert.equal(s.row("videos","vid").scheduling_type,"slotted");
         assert.deepEqual(countEffects(s),{audits:0,outbox:0,queue:0});
         assert.equal(s.stats.batches,1,"atomic policy assertion rejects after read");
-        assert.ok(s.stats.reads<=4,"CostGuard plus three scoped reads only");
+        assert.ok(s.stats.reads<=2,"CostGuard plus the target snapshot");
       }finally{s.sqlite.close();}
     }
   }
 });
 
-test("SA-056/057 reject invalid submitted group before any video/ref read", async () => {
+test("SA-056/057 reject invalid submitted group before considering the video receipt", async () => {
   const changed = "提出グループの状態が変わりました。画面を更新して再試行してください。";
   const mixed = "提出グループの予約情報または作品が一致しないため中止しました。";
   for (const kind of ["force-release", "keep-reservation"]) {
@@ -749,13 +804,10 @@ test("SA-056/057 reject invalid submitted group before any video/ref read", asyn
         { count:2, sql:"UPDATE slots SET reserved_by_user_id=NULL", message:"提出グループの予約情報が不整合なため中止しました。" },
       ] : []),
     ]) {
-      let videoReads=0;
-      const s=setup({kind,count:fixture.count,onFirst(sql) {
-        if (/AS (video_json|refs_json)\b/.test(sql)) {
-          videoReads++;
-          throw new Error("unexpected later provider failure");
-        }
-      },mutate({sqlite}) { if(fixture.sql)sqlite.exec(fixture.sql); }});
+      const s=setup({kind,count:fixture.count,mutate({sqlite}) {
+        if (fixture.sql) sqlite.exec(fixture.sql);
+        sqlite.exec("UPDATE videos SET title=X'FF' WHERE id='vid'");
+      }});
       try {
         const before=s.sqlite.prepare("SELECT * FROM slots ORDER BY id").all();
         const beforeVideo=s.row("videos","vid");
@@ -764,8 +816,7 @@ test("SA-056/057 reject invalid submitted group before any video/ref read", asyn
         assert.equal(res.status,409,kind+" "+fixture.sql);
         assert.equal(res.headers.get("cache-control"),"private, no-store");
         assert.deepEqual(await res.json(),{ok:false,message:fixture.message});
-        assert.equal(s.submittedReads.length,2);
-        assert.equal(videoReads,0);
+        assert.equal(s.submittedReads.length,1);
         assert.equal(s.stats.batches,0);
         assert.deepEqual(s.sqlite.prepare("SELECT * FROM slots ORDER BY id").all(),before);
         assert.deepEqual(s.row("videos","vid"),beforeVideo);

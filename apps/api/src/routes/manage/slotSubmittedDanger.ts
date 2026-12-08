@@ -5,8 +5,8 @@
  * parent applies Origin BEFORE Auth.js session, requireAuth, TOS/writeGuard
  * and DB/audit preloads; this handler checks event.slots-scoped permission.
  *
- * Max S3 prereads: anchor+approved-linked staff, exact RAW group (if grouped),
- * complete video audit before + submitted refs (if video). One atomic audited
+ * S3 prereads: session, write admission plus staff, then one authorized
+ * anchor/group/video snapshot. One atomic audited
  * D1 batch: RAW-group/full-slot and all-video-refs CAS, exact slot/video DML,
  * 1-21 strict long audits, three static rebuild queue intents and DM Outbox.
  * No immediate Queue wake and no direct mutation outside mutateWithAudit.
@@ -17,22 +17,17 @@ import { buildSlotChangeQueueBatch } from "@flamenode/server-core/staticRebuild/
 import type { AppEnv } from "../../env.ts";
 import { extractSessionToken } from "../../auth/session.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
-import { buildSlotChunkSessionAssertion, buildSlotChunkScopeAssertion } from "./slotWriteScopedRead.ts";
+import { requireEmptySlotBody, canUpdateEventLabels, buildSlotChunkSessionAssertion, buildSlotChunkScopeAssertion } from "./slotWriteScopedRead.ts";
 import { verifySlotChunkCostGuard, buildSlotChunkCostGuardAssertion } from "./slotChunkCostGuard.ts";
 import { writeGuardDenyResponse } from "../../middleware/writeOrigin.ts";
 import { auditPreloaded } from "../admin/body.ts";
 import { isWriteConflict } from "../events/templates.ts";
 import {
-  SLOT_SUBMITTED_DANGER_ANCHOR_SQL,
-  SLOT_SUBMITTED_DANGER_RAW_GROUP_SQL,
-  SLOT_SUBMITTED_DANGER_VIDEO_REFS_SQL,
-  selectAuthorizedSubmittedDangerAnchor,
-  needsSubmittedDangerGroupRead,
+  SLOT_SUBMITTED_DANGER_SNAPSHOT_SQL,
+  decodeSubmittedDangerAnchor,
   decodeSubmittedDangerGroupRead,
   decodeSubmittedDangerVideoRead,
-  type SubmittedDangerAnchorRead,
-  type SubmittedDangerGroupRead,
-  type SubmittedDangerVideoRefsRead,
+  type SubmittedDangerRead,
 } from "./slotSubmittedDangerSnapshot.ts";
 import { buildSubmittedDangerAtomicPlan } from "./slotSubmittedDangerMutation.ts";
 import { buildSubmittedDangerStrictAudits } from "./slotSubmittedDangerAudit.ts";
@@ -65,16 +60,20 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
     return c.json({ ok: false, message: WRITE_FAILED }, 503);
   }
 
+  const staff = c.get("submittedSlotStaff");
+  if (staff?.eventId !== eventId) return c.json({ ok: false, message: WRITE_FAILED }, 503);
   try {
-    // Read #1. The same 404 for denied and nonexistent event is returned
-    // BEFORE the raw group/video query and BEFORE any mutation or queue plan.
-    const first = await c.env.DB.prepare(SLOT_SUBMITTED_DANGER_ANCHOR_SQL)
-      .bind(eventId, eventId, user.id, eventId, slotId)
-      .first<SubmittedDangerAnchorRead>();
+    if (!canUpdateEventLabels(user.role, staff.staffJson)) return c.json({ ok: false, message: "Not Found" }, 404);
+  } catch {
+    return c.json({ ok: false, message: "Not Found" }, 404);
+  }
+
+  try {
+    const first = await c.env.DB.prepare(SLOT_SUBMITTED_DANGER_SNAPSHOT_SQL)
+      .bind(eventId, slotId, eventId)
+      .first<SubmittedDangerRead>();
     if (!first) return c.json({ ok: false, message: WRITE_FAILED }, 503);
-    const authorized = selectAuthorizedSubmittedDangerAnchor({
-      eventId, slotId, actorRole: user.role, read: first,
-    });
+    const authorized = decodeSubmittedDangerAnchor(eventId, slotId, first);
     if (!authorized.ok) {
       return c.json(
         { ok: false, message: authorized.message },
@@ -82,14 +81,11 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
       );
     }
 
-    // The same scoped read projects CostGuard; reject a denial appearing
-    // after parent middleware, before any expensive group/video work.
+    // Recheck CostGuard against the target snapshot and again in the batch.
     const guard = verifySlotChunkCostGuard(first.cost_guard_json, "manage_slot_update");
     if (!guard.approved) return writeGuardDenyResponse(c, guard.reason, 503);
 
-    // CURRENT rejects an ineligible anchor before either group or video
-    // lookup, with an operation-specific message. Do not let a subsequent
-    // provider failure mask that result or spend reads on an invalid action.
+    // Use the operation-specific anchor refusal before decoding any dependents.
     if (authorized.anchor.status !== "submitted") {
       return c.json({
         ok: false,
@@ -99,36 +95,13 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
       }, 409);
     }
 
-    // Read #2, only when JS-trim classifies a nonempty group. Always bind
-    // the untouched stored key: SQL trim() differs for Unicode whitespace.
-    const groupRead = needsSubmittedDangerGroupRead(authorized.anchor)
-      ? await c.env.DB.prepare(SLOT_SUBMITTED_DANGER_RAW_GROUP_SQL)
-        .bind(eventId, authorized.anchor.reservation_group_id)
-        .first<SubmittedDangerGroupRead>()
-      : null;
-    if (needsSubmittedDangerGroupRead(authorized.anchor) && !groupRead) {
-      return c.json({ ok: false, message: WRITE_FAILED }, 503);
-    }
-
-    // CURRENT checks the complete group and reservation subject before
-    // resolving the video. Reject a known-invalid group before read #3;
-    // a later D1 failure cannot replace that refusal.
-    const group = decodeSubmittedDangerGroupRead({ kind, eventId, slotId, authorized, groupRead });
+    const group = decodeSubmittedDangerGroupRead({ kind, eventId, slotId, authorized, groupRead: first });
     if (!group.ok) {
       return c.json({ ok: false, message: group.message }, 409);
     }
 
-    // Read #3 only for an admitted group with a nonblank video ID.
-    const videoId = group.videoId;
-    const videoRead = videoId
-      ? await c.env.DB.prepare(SLOT_SUBMITTED_DANGER_VIDEO_REFS_SQL)
-        .bind(videoId, videoId)
-        .first<SubmittedDangerVideoRefsRead>()
-      : null;
-    if (videoId && !videoRead) {
-      return c.json({ ok: false, message: WRITE_FAILED }, 503);
-    }
-    const selection = decodeSubmittedDangerVideoRead(group, videoRead);
+    if (first.video_json === "unavailable") return c.json({ ok: false, message: WRITE_FAILED }, 503);
+    const selection = decodeSubmittedDangerVideoRead(group, first);
     if (!selection.ok) {
       return c.json({ ok: false, message: selection.message }, 409);
     }
@@ -156,7 +129,7 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
     await mutateWithAudit(db, {
       preMutationAssertions: [
         db.run(buildSlotChunkSessionAssertion(user.id, sessionToken)),
-        db.run(buildSlotChunkScopeAssertion({ eventId, actorUserId: user.id, actorRole: user.role, staffJson: first.staff_json })),
+        db.run(buildSlotChunkScopeAssertion({ eventId, actorUserId: user.id, actorRole: user.role, staffJson: staff.staffJson })),
         db.run(buildSlotChunkCostGuardAssertion(guard)),
         ...plan.preMutationAssertions.map((item) => db.run(item)),
       ],
@@ -199,7 +172,7 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
 }
 
 /** Explicit paths, both POST-only; they do not overlap existing SA-060. */
-slotSubmittedDangerRoutes.post("/:slotId/force-release-submitted", costGuardMiddleware("manage_slot_update"), (c) =>
+slotSubmittedDangerRoutes.post("/:slotId/force-release-submitted", costGuardMiddleware("manage_slot_update"), requireEmptySlotBody, (c) =>
   submittedDanger(c, "force-release"));
-slotSubmittedDangerRoutes.post("/:slotId/release-video-keep-reservation", costGuardMiddleware("manage_slot_update"), (c) =>
+slotSubmittedDangerRoutes.post("/:slotId/release-video-keep-reservation", costGuardMiddleware("manage_slot_update"), requireEmptySlotBody, (c) =>
   submittedDanger(c, "keep-reservation"));

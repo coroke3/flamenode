@@ -17,7 +17,7 @@ import type { AppEnv } from "../../env.ts";
 import { extractSessionToken } from "../../auth/session.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { auditPreloaded } from "../admin/body.ts";
-import { canUpdateEventLabels, buildSlotChunkScopeAssertion, buildSlotChunkSessionAssertion } from "./slotWriteScopedRead.ts";
+import { requireEmptySlotBody, canUpdateEventLabels, buildSlotChunkScopeAssertion, buildSlotChunkSessionAssertion } from "./slotWriteScopedRead.ts";
 import {
   SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,
   selectAvailableDeleteChunk,
@@ -33,7 +33,7 @@ const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const WRITE_FAILED = "空き枠の削除に失敗しました。再読み込み後にお試しください。";
 
 export const slotAvailableDeleteChunkRoutes = new Hono<AppEnv>();
-slotAvailableDeleteChunkRoutes.post("/delete-available-chunk", costGuardMiddleware("manage_slot_delete"), async (c) => {
+slotAvailableDeleteChunkRoutes.post("/delete-available-chunk", costGuardMiddleware("manage_slot_delete"), requireEmptySlotBody, async (c) => {
   c.header("Cache-Control", NO_STORE);
   const user = c.get("user");
   if (!user) return c.json({ ok: false, message: "ログインが必要です。" }, 401);

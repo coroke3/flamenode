@@ -3,8 +3,22 @@
  * MUST enforce Origin, session/TOS write guard and DB adapter before mounting.
  */
 import { resolveStaffPermissionKeys, type StaffPermissionRow } from "./access.ts";
+import type { MiddlewareHandler } from "hono";
+import { SlotNoBodySchema } from "@flamenode/contracts";
 import { sql, type SQL } from "@flamenode/server-core/sql";
+import type { AppEnv } from "../../env.ts";
+import { BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
+
+/** A URL-targeted slot operation accepts zero bytes or a strict empty JSON object. */
+export const requireEmptySlotBody: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const body = await readAdminJsonBody(c.req.raw, { allowEmpty: true }).catch(() => null);
+  if (body?.kind === "too_large") return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
+  if (body?.kind !== "ok" || !SlotNoBodySchema.safeParse(body.value).success) {
+    return c.json({ ok: false, message: "入力エラー" }, 400);
+  }
+  await next();
+};
 
 const SLOT_COLUMNS = [
   "id", "event_id", "reserved_by_user_id", "x_user_id",
@@ -226,6 +240,8 @@ export function buildSlotChunkSessionAssertion(actorUserId: string, sessionToken
       SELECT 1 FROM "session" s
       WHERE s."sessionToken" = ${sessionToken}
         AND s."userId" = ${actorUserId}
+        AND typeof(s."expires") = 'integer'
+        AND s."expires" <= 9007199254740991 -- Number.MAX_SAFE_INTEGER
         -- Avoid Julian-day floating subtraction and truncation at the strict
         -- millisecond boundary. Both clock reads share SQLite's statement time.
         AND s."expires" > (CAST(strftime('%s', 'now') AS INTEGER) * 1000

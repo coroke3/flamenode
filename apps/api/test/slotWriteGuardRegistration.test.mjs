@@ -126,6 +126,7 @@ function realAuthHarness() {
   const { db, sqlite, stats } = createAdminD1();
   seedBase(sqlite);
   sqlite.exec('CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY, "userId" TEXT, "expires" INTEGER)');
+  sqlite.exec("CREATE TABLE event_staff (event_id TEXT, x_user_id TEXT, permission_preset TEXT, custom_permission_keys_json TEXT)");
   const token = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
   sqlite.prepare('INSERT INTO "session" ("sessionToken", "userId", "expires") VALUES (?, ?, ?)')
     .run(token, "admin-1", Date.now() + 60_000);
@@ -209,6 +210,30 @@ test("MIG-0656 U03g: real Auth.js session + accepted TOS passes both guards into
       const res = await h.request(method, path);
       assert.equal(res.status, EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE.get(method + " " + path), path + ": reaches mounted handler");
       assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+    }
+    assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+  } finally { h.sqlite.close(); }
+});
+
+test("MIG-0656: all five empty-body routes reject malformed or oversized input before any target read", async () => {
+  const h = realAuthHarness();
+  try {
+    for (const [method, path] of CANDIDATES.filter(([, route]) =>
+      /(?:delete-available-chunk|\/a|\/release|force-release-submitted|release-video-keep-reservation)$/.test(route))) {
+      for (const [body, expected] of [
+        ['{"slot_id":"different"}', 400], ["null", 400], ["[]", 400], ["{", 400],
+        [" ".repeat(65_536) + "{}", 413],
+      ]) {
+        const before = h.stats.reads;
+        const response = await h.request(method, path, { body, headers: { "content-type": "application/json" } });
+        assert.equal(response.status, expected, method + " " + path);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        assert.equal(h.stats.reads - before, 2, "session and admission reads only");
+      }
+      for (const body of [undefined, "", " { } "]) {
+        const response = await h.request(method, path, { body });
+        assert.equal(response.status, 503, "accepted empty body reaches the missing target table");
+      }
     }
     assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
   } finally { h.sqlite.close(); }

@@ -1,19 +1,10 @@
 /**
- * MIG-0656 U03b: SA-056/057 bounded submitted-slot D1 reads, UNMOUNTED.
- *
- * Sequential reads under S3 budget: (1) scoped existence, approved linked
- * event.slots staff grants and full anchor; (2) up to 21 RAW group members
- * when JS-trim says grouped; (3) video summary + up to 21 submitted refs
- * when JS-trim says video is present. At most three pre-reads, one eventual
- * D1 audited batch. No D1 requests are made by this pure module.
- *
- * The caller MUST reject unauthorized users after read (1), BEFORE reading
- * group or video; this module offers an authorization-enforcing decoder.
- * Read-time results NEVER authorize a mutation: same-batch group, video
- * reference set, per-slot CAS, strict audit, Queue and Outbox are pending.
+ * MIG-0656 SA-056/057 target snapshot. The mounted handler authorizes
+ * event.slots from parent admission before querying slot and video data.
+ * The atomic batch independently verifies the session, scope and target CAS.
  */
 import { MAX_SLOTS_PER_VIDEO } from "@flamenode/domain/slots/limits";
-import { SUBMITTED_VIDEO_AUDIT_JSON_FIELDS, parseSubmittedVideoAuditBefore } from "./slotSubmittedVideoAudit.ts";
+import { SUBMITTED_VIDEO_AUDIT_COLUMNS, SUBMITTED_VIDEO_AUDIT_JSON_FIELDS, parseSubmittedVideoAuditBefore } from "./slotSubmittedVideoAudit.ts";
 import { canUpdateEventLabels, isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 import {
@@ -32,6 +23,40 @@ const COLUMNS = [
   "updated_at", "version",
 ] as const;
 const FIELDS = COLUMNS.map(name => "'" + name + "', s.\"" + name + "\"").join(", ");
+
+// Match ECMAScript trim for classifying legacy group keys and looking up the
+// anchor's video. Select group members by exact stored key, including padding.
+const JS_TRIM_SPACE = "char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)";
+// JSON1 throws on a BLOB. Return that failure as a receipt so a group refusal
+// still wins, as it did when the group and video used separate reads.
+const VIDEO_HAS_BLOB = SUBMITTED_VIDEO_AUDIT_COLUMNS
+  .map(column => `typeof(v."${column}") = 'blob'`).join(" OR ");
+
+/** Bind event ID, slot ID, event ID. The parent has already authorized staff. */
+export const SLOT_SUBMITTED_DANGER_SNAPSHOT_SQL = `
+  WITH anchor AS MATERIALIZED (
+    SELECT * FROM slots WHERE event_id = ? AND id = ? LIMIT 1
+  ), submitted AS MATERIALIZED (
+    SELECT *, NULLIF(trim(video_id, ${JS_TRIM_SPACE}), '') AS video_key
+    FROM anchor WHERE status = 'submitted'
+  )
+  SELECT (SELECT id FROM events WHERE id = ? LIMIT 1) AS exists_id,
+    ${SLOT_CHUNK_COST_GUARD_SELECT},
+    (SELECT json_object(${FIELDS}) FROM anchor s) AS anchor_json,
+    (SELECT json_group_array(json_object(${FIELDS})) FROM (
+      SELECT member.* FROM submitted a JOIN slots member
+        ON member.event_id = a.event_id AND member.reservation_group_id = a.reservation_group_id
+      WHERE trim(a.reservation_group_id, ${JS_TRIM_SPACE}) <> ''
+      LIMIT ${MAX_SLOTS_PER_VIDEO + 1}
+    ) s) AS group_json,
+    (SELECT CASE WHEN ${VIDEO_HAS_BLOB} THEN 'unavailable'
+      ELSE json_object(${SUBMITTED_VIDEO_AUDIT_JSON_FIELDS}) END
+      FROM submitted a JOIN videos v ON v.id = a.video_key LIMIT 1) AS video_json,
+    (SELECT json_group_array(json_object('id', s.id)) FROM (
+      SELECT ref.id FROM submitted a JOIN slots ref ON ref.video_id = a.video_key
+      WHERE ref.status = 'submitted' LIMIT ${MAX_SLOTS_PER_VIDEO + 1}
+    ) s) AS refs_json
+`;
 
 /** Five binds: eventId, eventId, actorId, eventId, slotId. */
 export const SLOT_SUBMITTED_DANGER_ANCHOR_SQL = [
@@ -88,6 +113,8 @@ export type SubmittedDangerVideoRefsRead = {
   video_json: string | null;
   refs_json: string | null;
 };
+export type SubmittedDangerRead = Omit<SubmittedDangerAnchorRead, "staff_json"> &
+  SubmittedDangerGroupRead & SubmittedDangerVideoRefsRead;
 export type AuthorizedSubmittedDangerAnchor =
   | { ok: true; anchor: SlotLabelWriteRow }
   | { ok: false; message: string };
@@ -124,11 +151,17 @@ export function selectAuthorizedSubmittedDangerAnchor(input: {
   }
   // Do not parse anchor_json or expose row status before auth is confirmed.
   try {
-    if (!canUpdateEventLabels(input.actorRole, read.staff_json) ||
-        read.exists_id !== eventId) {
+    if (!canUpdateEventLabels(input.actorRole, read.staff_json)) {
       return { ok: false, message: FORBIDDEN };
     }
   } catch { return { ok: false, message: FORBIDDEN }; }
+  return decodeSubmittedDangerAnchor(eventId, slotId, read);
+}
+
+export function decodeSubmittedDangerAnchor(
+  eventId: string, slotId: string, read: Pick<SubmittedDangerAnchorRead, "exists_id" | "anchor_json">,
+): AuthorizedSubmittedDangerAnchor {
+  if (read.exists_id !== eventId) return { ok: false, message: FORBIDDEN };
   const anchor = parseJson(read.anchor_json);
   if (anchor === null) return { ok: false, message: "対象の枠が見つかりません。" };
   if (!isSlotRow(anchor, eventId) || anchor.id !== slotId) {
