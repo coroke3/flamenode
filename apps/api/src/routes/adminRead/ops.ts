@@ -53,8 +53,8 @@ const MAX_OPS_BACKFILL_CURSOR_CODE_UNITS = 128;
 const MAX_OPS_ROW_TEXT_CODE_UNITS = 8192;
 /** Draft pre-transfer cap across the four displayed operational-health sample groups. */
 const MAX_OPERATIONAL_HEALTH_SAMPLE_BYTES = 10_000;
-const MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS = 1024;
-const OMITTED_BACKFILL_ERROR = "長いエラー詳細は応答サイズ上限のため省略しました。";
+const MAX_BACKFILL_SUMMARY_ERROR_BYTES = 1024;
+const OMITTED_STATIC_REBUILD_ERROR = "エラー詳細は保存形式または応答サイズの制限により省略しました。";
 const utf8Encoder = new TextEncoder();
 /** Serialized size in UTF-8 bytes (not UTF-16 units). Lists apply it to every row, the first included. */
 function utf8Size(value: unknown): number {
@@ -736,6 +736,9 @@ adminOpsRoutes.get("/health/checks/:checkId", dbMiddleware, async (c) => {
   if (!id || !HEALTH_CHECK_IDS.some((checkId) => checkId === id)) {
     return c.json({ error: "not_found" }, 404);
   }
+  // Retain the catalog ID, but do not execute the unbounded CURRENT scans
+  // until the bounded replacement passes parity and the MIG-0606 CPU gate.
+  if (id === "like_count_drift") return c.json({ error: "unavailable" }, 503);
   // Invoke the selected CURRENT check unchanged. Only the serialized HTTP
   // envelope is bounded here; SQL receipt alternatives remain staged pending
   // their Work Order decision / CPU gate. This does not perform D-03 cutover.
@@ -805,17 +808,26 @@ function backfillKindFromReason(reason: string): StaticBackfillKind | null {
   );
 }
 
+// Check the stored bytes before projecting TEXT. SQLite's TEXT substr/length
+// stop at NUL, which can silently turn a real error into an empty string.
+const STATIC_REBUILD_ERROR_OMITTED =
+  "(error IS NOT NULL AND (typeof(error) <> 'text' OR length(CAST(error AS BLOB)) > ? " +
+  "OR instr(CAST(error AS BLOB), X'00') > 0))";
+
 adminOpsRoutes.get("/static-builds", async (c) => {
   let oversizedKvState = false;
   const [queue, aggregates, backfillState, sharedInputs] = await Promise.all([
     c.env.DB.prepare(
-      "SELECT id, status, target_type, target_id, reason, priority, attempt_count, updated_at, " +
-        "substr(error, 1, ?) AS error FROM static_rebuild_queue ORDER BY updated_at DESC LIMIT ?",
+      `SELECT id, status, target_type, target_id, reason, priority, attempt_count, updated_at,
+        CASE WHEN error_omitted THEN ? ELSE error END AS error, error_omitted
+        FROM (SELECT *, ${STATIC_REBUILD_ERROR_OMITTED} AS error_omitted
+          FROM static_rebuild_queue ORDER BY updated_at DESC LIMIT ?)
+        ORDER BY updated_at DESC`,
     )
-      .bind(MAX_OPS_ROW_TEXT_CODE_UNITS + 1, MAX_STATIC_QUEUE_ROWS)
-      .all<AdminStaticBuildsResponse["rows"][number]>(),
+      .bind(OMITTED_STATIC_REBUILD_ERROR, MAX_OPS_ROW_TEXT_CODE_UNITS, MAX_STATIC_QUEUE_ROWS)
+      .all<AdminStaticBuildsResponse["rows"][number] & { error_omitted: number }>(),
     c.env.DB.prepare(
-      `SELECT 'bf_count' AS kind, a, b, n FROM (
+      `SELECT 'bf_count' AS kind, a, b, n, 0 AS error_omitted FROM (
          SELECT CASE
            WHEN reason = 'backfill_video_v2' OR reason GLOB 'backfill_video_v2_*' THEN 'backfill_video_v2'
            WHEN reason = 'backfill_user_profile' OR reason GLOB 'backfill_user_profile_*' THEN 'backfill_user_profile'
@@ -831,8 +843,10 @@ adminOpsRoutes.get("/static-builds", async (c) => {
          GROUP BY a, b
          LIMIT ?)
        UNION ALL
-       SELECT 'bf_fail' AS kind, reason AS a, error AS b, NULL AS n FROM (
-         SELECT reason, substr(error, 1, ?) AS error FROM static_rebuild_queue
+       SELECT 'bf_fail' AS kind, reason AS a, CASE WHEN error_omitted THEN ? ELSE error END AS b,
+         NULL AS n, error_omitted FROM (
+         SELECT reason, error, ${STATIC_REBUILD_ERROR_OMITTED} AS error_omitted
+         FROM static_rebuild_queue
           WHERE status IN ('failed', 'dead_letter')
             AND (
               reason = 'backfill_video_v2' OR reason GLOB 'backfill_video_v2_*'
@@ -841,12 +855,12 @@ adminOpsRoutes.get("/static-builds", async (c) => {
             )
           ORDER BY updated_at DESC LIMIT ?)
        UNION ALL
-       SELECT 'count' AS kind, status AS a, NULL AS b, COUNT(*) AS n FROM static_rebuild_queue GROUP BY status
+       SELECT 'count' AS kind, status AS a, NULL AS b, COUNT(*) AS n, 0 AS error_omitted FROM static_rebuild_queue GROUP BY status
        UNION ALL
-       SELECT 'mode' AS kind, operation_mode AS a, NULL AS b, NULL AS n FROM (SELECT operation_mode FROM system_settings LIMIT 1)`,
+       SELECT 'mode' AS kind, operation_mode AS a, NULL AS b, NULL AS n, 0 AS error_omitted FROM (SELECT operation_mode FROM system_settings LIMIT 1)`,
     )
-      .bind(MAX_BACKFILL_COUNT_ROWS, MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS + 1, MAX_BACKFILL_FAILURE_ROWS)
-      .all<{ kind: string; a: string | null; b: string | null; n: number | null }>(),
+      .bind(MAX_BACKFILL_COUNT_ROWS, OMITTED_STATIC_REBUILD_ERROR, MAX_BACKFILL_SUMMARY_ERROR_BYTES, MAX_BACKFILL_FAILURE_ROWS)
+      .all<{ kind: string; a: string | null; b: string | null; n: number | null; error_omitted: number }>(),
     (async () => {
       try {
         const raw = await c.env.KV?.get(STATIC_BACKFILL_KV_KEY);
@@ -916,14 +930,8 @@ adminOpsRoutes.get("/static-builds", async (c) => {
     if (row.kind !== "bf_fail") continue;
     const kind = backfillKindFromReason(String(row.a ?? ""));
     if (!kind || backfillQueue[kind].lastError || !row.b) continue;
-    // Prevent a giant provider diagnostic from being stringified or sent in
-    // the admin response. Keep ordinary error messages intact.
-    if (row.b.length > MAX_BACKFILL_SUMMARY_ERROR_CODE_UNITS) {
-      backfillQueue[kind].lastError = OMITTED_BACKFILL_ERROR;
-      truncated = true;
-    } else {
-      backfillQueue[kind].lastError = row.b;
-    }
+    backfillQueue[kind].lastError = row.b;
+    if (row.error_omitted === 1) truncated = true;
   }
 
   // Budget the complete JSON envelope FIRST, before adding the row list.
@@ -948,7 +956,8 @@ adminOpsRoutes.get("/static-builds", async (c) => {
   }
   const availableRowBytes = Math.min(MAX_OPS_LIST_BYTES, MAX_OPS_HTTP_BYTES - headerBytes);
   let used = 0;
-  for (const row of queue.results) {
+  for (const { error_omitted, ...row } of queue.results) {
+    if (error_omitted === 1) body.truncated = true;
     // A single D1 string can exceed the entire S2 JSON serialization limit.
     // Count input code units before JSON.stringify (control chars may expand
     // to 6 escaped ASCII bytes per UTF-16 unit).

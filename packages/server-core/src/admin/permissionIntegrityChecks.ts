@@ -47,7 +47,7 @@ function decodeCustomTextHex(value: unknown): string {
   }
 }
 
-/** Unmounted U05 successor: stop admission at 101 custom identities, return an explicit header even when empty, and withhold payload on refusal. */
+/** Selected U05 check: stop admission at 101 custom identities, return an explicit header even when empty, and withhold payload on refusal. */
 export const STAGED_CUSTOM_PERMISSION_RECEIPT_SQL = `WITH candidates AS MATERIALIZED (
   SELECT rowid AS rid FROM event_staff WHERE permission_preset = 'custom' LIMIT ${CUSTOM_JSON_MAX_ROWS + 1}
 ), cardinality AS MATERIALIZED (
@@ -82,7 +82,7 @@ FROM header h CROSS JOIN sized z CROSS JOIN event_staff s ON s.rowid = z.rid
 WHERE h.complete = 1
 ORDER BY kind, seq`;
 
-/** Staged only: an explicit header distinguishes an empty set from a lost result. */
+/** An explicit header distinguishes an empty set from a lost result. */
 export type StagedCustomPermissionRow = {
   id: string; event_id: string; x_user_id: string;
   permission_preset: "custom"; custom_permission_keys_json: string | null;
@@ -289,103 +289,16 @@ export async function buildPermissionIntegrityChecks(
       .from(sql`event_staff`)
       .where(sql`permission_preset IN ('owner', 'manager', 'custom')`)
       .limit(500)
-      : selectedId === "staff_custom_json_invalid" ? (() => {
-        const rowBytes = sql<number>`COALESCE(length(CAST(id AS BLOB)), 0)
-          + COALESCE(length(CAST(event_id AS BLOB)), 0)
-          + COALESCE(length(CAST(x_user_id AS BLOB)), 0)
-          + COALESCE(length(CAST(custom_permission_keys_json AS BLOB)), 0)`;
-        const textSafe = sql<number>`CASE WHEN
-          typeof(id) = 'text' AND instr(CAST(id AS BLOB), X'00') = 0
-          AND typeof(event_id) = 'text' AND instr(CAST(event_id AS BLOB), X'00') = 0
-          AND typeof(x_user_id) = 'text' AND instr(CAST(x_user_id AS BLOB), X'00') = 0
-          AND (custom_permission_keys_json IS NULL OR
-            (typeof(custom_permission_keys_json) = 'text'
-              AND instr(CAST(custom_permission_keys_json AS BLOB), X'00') = 0))
-          THEN 1 ELSE 0 END`;
-        const totalCount = sql<number>`COUNT(*) OVER()`;
-        const totalRawBytes = sql<number>`SUM(${rowBytes}) OVER()`;
-        // Hex fields are ASCII; reserve their exact 2x raw bytes plus a
-        // conservative fixed JSON envelope before transferring any payload.
-        const complete = sql<number>`CASE WHEN
-          ${totalCount} <= ${CUSTOM_JSON_MAX_ROWS}
-          AND (2 * ${totalRawBytes}
-            + ${CUSTOM_JSON_ROW_ENVELOPE_BYTES} * ${totalCount}
-            + ${CUSTOM_JSON_HEADER_ENVELOPE_BYTES}) <= ${CUSTOM_JSON_MAX_TRANSFER_BYTES}
-          AND MIN(${textSafe}) OVER() = 1
-          THEN 1 ELSE 0 END`;
-        return db.select({
-          complete,
-          total_count: sql<number>`CASE WHEN ${totalCount} > ${CUSTOM_JSON_MAX_ROWS}
-            THEN ${CUSTOM_JSON_MAX_ROWS + 1} ELSE ${totalCount} END`,
-          total_raw_bytes: sql<number>`CASE WHEN ${totalRawBytes} > ${CUSTOM_JSON_MAX_TRANSFER_BYTES}
-            THEN ${CUSTOM_JSON_MAX_TRANSFER_BYTES + 1} ELSE ${totalRawBytes} END`,
-          id_hex: sql<string | null>`CASE WHEN ${complete} = 1 THEN hex(CAST(id AS BLOB)) ELSE NULL END`,
-          event_id_hex: sql<string | null>`CASE WHEN ${complete} = 1 THEN hex(CAST(event_id AS BLOB)) ELSE NULL END`,
-          x_user_id_hex: sql<string | null>`CASE WHEN ${complete} = 1 THEN hex(CAST(x_user_id AS BLOB)) ELSE NULL END`,
-          custom_permission_keys_json_hex: sql<string | null>`CASE WHEN ${complete} = 1
-            AND custom_permission_keys_json IS NOT NULL
-            THEN hex(CAST(custom_permission_keys_json AS BLOB)) ELSE NULL END`,
-        })
-          .from(sql`event_staff`)
-          .where(sql`permission_preset = 'custom'`)
-          .limit(CUSTOM_JSON_MAX_ROWS);
-      })() : Promise.resolve([]),
+      : selectedId === "staff_custom_json_invalid"
+        ? db.all(sql.raw(STAGED_CUSTOM_PERMISSION_RECEIPT_SQL))
+        : Promise.resolve([]),
   ]);
-  type CustomJsonReceipt = {
-    complete: number; total_count: number; total_raw_bytes: number;
-    id_hex: string | null; event_id_hex: string | null; x_user_id_hex: string | null;
-    custom_permission_keys_json_hex: string | null;
-  };
   type StaffDiagnosticRow = {
     id: string; event_id: string; x_user_id: string;
     permission_preset: EventStaffPreset; custom_permission_keys_json: string | null;
   };
   const staffRows: StaffDiagnosticRow[] = selectedId === "staff_custom_json_invalid"
-    ? (() => {
-      const rows = staffRowsRaw as unknown as CustomJsonReceipt[];
-      if (!Array.isArray(rows) || rows.length > CUSTOM_JSON_MAX_ROWS) {
-        throw new IntegrityCheckUnavailableError();
-      }
-      if (rows.length === 0) return [];
-      const totalRawBytes = rows[0]?.total_raw_bytes;
-      if (typeof totalRawBytes !== "number" || !Number.isSafeInteger(totalRawBytes) ||
-          totalRawBytes < 0 || 2 * totalRawBytes + CUSTOM_JSON_ROW_ENVELOPE_BYTES * rows.length +
-            CUSTOM_JSON_HEADER_ENVELOPE_BYTES > CUSTOM_JSON_MAX_TRANSFER_BYTES ||
-          rows.some((row) => !row || typeof row !== "object" ||
-            row.complete !== 1 || row.total_count !== rows.length ||
-            row.total_raw_bytes !== totalRawBytes)) {
-        throw new IntegrityCheckUnavailableError();
-      }
-      let observedRawBytes = 0;
-      const seenIds = new Set<string>();
-      const decoded: StaffDiagnosticRow[] = [];
-      for (const row of rows) {
-        const { id_hex, event_id_hex, x_user_id_hex, custom_permission_keys_json_hex } = row;
-        if (typeof id_hex !== "string" || typeof event_id_hex !== "string" ||
-            typeof x_user_id_hex !== "string" ||
-            (custom_permission_keys_json_hex !== null && typeof custom_permission_keys_json_hex !== "string")) {
-          throw new IntegrityCheckUnavailableError();
-        }
-        // ASCII hex carries exactly two characters per stored byte. Check
-        // cumulative receipt weight before allocating/decoding the next row.
-        observedRawBytes += (id_hex.length + event_id_hex.length + x_user_id_hex.length +
-          (custom_permission_keys_json_hex?.length ?? 0)) / 2;
-        if (observedRawBytes > totalRawBytes) throw new IntegrityCheckUnavailableError();
-        const id = decodeCustomTextHex(id_hex);
-        if (seenIds.has(id)) throw new IntegrityCheckUnavailableError();
-        seenIds.add(id);
-        decoded.push({
-          id,
-          event_id: decodeCustomTextHex(event_id_hex),
-          x_user_id: decodeCustomTextHex(x_user_id_hex),
-          permission_preset: "custom",
-          custom_permission_keys_json: custom_permission_keys_json_hex === null
-            ? null : decodeCustomTextHex(custom_permission_keys_json_hex),
-        });
-      }
-      if (observedRawBytes !== totalRawBytes) throw new IntegrityCheckUnavailableError();
-      return decoded;
-    })()
+    ? decodeStagedCustomPermissionReceipt(staffRowsRaw)
     : staffRowsRaw as unknown as StaffDiagnosticRow[];
 
   // Keep the established three-result compatibility Promise.all shape used by the

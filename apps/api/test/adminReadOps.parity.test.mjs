@@ -4881,11 +4881,12 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         d1: boundedDb, env: env("cursor-ok"),
       });
       assert.ok(
-        seenSql.some((sql) => /substr\(error, 1, \?\) AS error FROM static_rebuild_queue ORDER BY/.test(sql)),
+        seenSql.some((sql) => sql.includes("CASE WHEN error_omitted THEN ? ELSE error END AS error") &&
+          sql.includes("length(CAST(error AS BLOB))")),
         "queue rows must be truncated by the SQL reader before entering JS",
       );
       assert.ok(
-        seenSql.some((sql) => /SELECT reason, substr\(error, 1, \?\) AS error FROM static_rebuild_queue/.test(sql)),
+        seenSql.some((sql) => sql.includes("'bf_fail' AS kind") && sql.includes("length(CAST(error AS BLOB))")),
         "backfill summary errors must be truncated by the SQL reader before entering JS",
       );
       assert.equal(failed.status, 200, failed.text.slice(0, 200));
@@ -4893,10 +4894,27 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       assert.equal(failed.body.truncated, true, "diagnostic omission must be signalled");
       assert.equal(failed.body.backfillState.runs.video_v2.cursor, "cursor-ok");
       assert.match(failed.body.backfillQueue.video_v2.lastError, /省略/);
+      assert.equal(failed.body.rows.find((row) => row.id === "sec799-backfill")?.error,
+        failed.body.backfillQueue.video_v2.lastError);
       assert.doesNotMatch(failed.text, /あ{100}/, "raw oversized provider diagnostic must not leak");
       assert.equal(failed.stats.statements, 3, "session + 2 D1 reads");
       assert.equal(failed.stats.writes, 0);
       assert.equal(failed.headers.get("cache-control"), "private, no-store");
+      const omitted = failed.body.backfillQueue.video_v2.lastError;
+      const storedError = sqlite.prepare("UPDATE static_rebuild_queue SET error = CAST(? AS TEXT) WHERE id = ?");
+      for (const [stored, expected, truncated] of [
+        ["\0private-nul-tail", omitted, true],
+        ["before\0private-nul-tail", omitted, true],
+        ["あ".repeat(341) + "a", "あ".repeat(341) + "a", false],
+      ]) {
+        storedError.run(Buffer.from(stored), "sec799-backfill");
+        const receipt = await call("/api/admin-read/ops/static-builds", ADMIN, { d1: boundedDb, env: env("cursor-ok") });
+        assert.equal(receipt.status, 200);
+        assert.equal(receipt.body.truncated, truncated);
+        assert.equal(receipt.body.backfillQueue.video_v2.lastError, expected);
+        assert.equal(receipt.body.rows.find((row) => row.id === "sec799-backfill")?.error, expected);
+        assert.doesNotMatch(receipt.text, /private-nul-tail/);
+      }
     } finally {
       sqlite.prepare("DELETE FROM static_rebuild_queue WHERE id = ?").run("sec799-backfill");
     }
@@ -4967,7 +4985,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     assert.ok(byId.x_id_merge_pending_stale.count >= 2 && byId.open_moderation_cases_overdue.count >= 1);
     assert.equal((await get("/ops/health?status=info")).body.status, "info");
 
-    const { HEALTH_CHECK_IDS, runHealthChecks, runBoundedLikeCountDriftCandidate } = await import("@flamenode/server-core/admin/healthChecks");
+    const { HEALTH_CHECK_IDS, runHealthChecks } = await import("@flamenode/server-core/admin/healthChecks");
     const deep = await call("/api/admin-read/ops/health?deep=1", ADMIN);
     assert.equal(deep.status, 200);
     assert.deepEqual(deep.body, { status: "all", results: [], error: null, checkIds: [...HEALTH_CHECK_IDS] });
@@ -5019,15 +5037,18 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     ).get(retentionCutoff).n;
     assert.ok(expectedRetention >= 12, "fixture exercises COUNT beyond LIMIT 10");
     const fullResults = await runHealthChecks(refDb);
-    const xLikeCandidate = await runBoundedLikeCountDriftCandidate(refDb);
     for (const id of HEALTH_CHECK_IDS) {
       const result = await call("/api/admin-read/ops/health/checks/" + encodeURIComponent(id), ADMIN);
+      if (id === "like_count_drift") {
+        assert.equal(result.status, 503);
+        assert.deepEqual(result.body, { error: "unavailable" });
+        assert.equal(result.stats.statements, 1, "only the session query runs for the held check");
+        assert.equal(result.stats.writes, 0);
+        assert.equal(result.headers.get("cache-control"), "private, no-store");
+        continue;
+      }
       assert.equal(result.status, 200, id + " " + result.text.slice(0, 200));
-      // The Hono per-check route must match CURRENT's X-keyed check exactly;
-      // it does not use Auth-only rows or perform the separate D-03 cutover.
-      const expectedResults = id === "like_count_drift"
-        ? [xLikeCandidate]
-        : fullResults.filter((row) => row.id === id);
+      const expectedResults = fullResults.filter((row) => row.id === id);
       assert.deepEqual(canon(result.body), canon({ status: "all", results: expectedResults, error: null }), id);
       if (id === "audit_logs_retention_candidates") {
         assert.equal(result.body.results[0]?.count, expectedRetention,
@@ -5564,7 +5585,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     }
   });
 
-  test("MIG-0626 U06: per-check like-count keeps CURRENT X-keyed runner pending MIG-0606 CPU decision", async () => {
+  test("MIG-0626 U06: per-check like-count is held without running the CURRENT X-keyed scan", async () => {
     const { runHealthCheckById } = await import("@flamenode/server-core/admin/healthChecks");
     const endpoint = "/api/admin-read/ops/health/checks/like_count_drift";
     const prefix = "mig0626-like-x-";
@@ -5581,15 +5602,16 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       auth_user_id: authIds[i], video_id: id, interaction_type: type, created_at: T0,
     });
     const measure = async (token = ADMIN) => call(endpoint, token, { d1: createD1(sqlite) });
-    const assertCurrent = async (receipt, statements) => {
-      assert.equal(receipt.status, 200, receipt.text.slice(0, 160));
+    const assertHeld = async () => {
+      const receipt = await measure();
+      assert.equal(receipt.status, 503);
+      assert.deepEqual(receipt.body, { error: "unavailable" });
       assert.equal(receipt.headers.get("cache-control"), "private, no-store");
-      assert.equal(receipt.stats.statements, statements);
+      assert.equal(receipt.stats.statements, 1);
       assert.equal(receipt.stats.writes, 0);
       assert.ok(Buffer.byteLength(receipt.text) <= 64 * 1024);
       const current = await runHealthCheckById(refDb, "like_count_drift");
       assert.ok(current);
-      assert.deepEqual(receipt.body, canon({ status: "all", results: [current], error: null }));
       return current;
     };
 
@@ -5606,8 +5628,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         });
       }
 
-      const empty = await measure();
-      const emptyCurrent = await assertCurrent(empty, 2);
+      const emptyCurrent = await assertHeld();
       assert.equal(emptyCurrent.count, 0, "no eligible stored-like videos skips CURRENT's interaction read");
 
       const cases = [
@@ -5634,8 +5655,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         }
       }
 
-      const first = await measure();
-      const firstCurrent = await assertCurrent(first, 3);
+      const firstCurrent = await assertHeld();
       assert.equal(firstCurrent.count, 7);
       assert.equal(firstCurrent.samples.length, 5);
       assert.match(firstCurrent.samples[0], /04-abs-equal/);
@@ -5669,20 +5689,18 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         authInteraction(id, 0, "like");
       }
       for (let i = 0; i < 7; i++) video(prefix + "zz-aggregate-" + i, 6);
-      const many = await measure();
-      const manyCurrent = await assertCurrent(many, 3);
+      const manyCurrent = await assertHeld();
       assert.equal(manyCurrent.count, 14);
       assert.deepEqual(manyCurrent.samples, firstCurrent.samples);
 
-      // The new route keeps the response envelope bounded even though the
-      // CURRENT checker itself remains unchanged pending MIG-0606 measurement.
+      // The held route must not read even when CURRENT contains an oversized sample.
       sqlite.exec("UPDATE videos SET app_like_count = 0; DELETE FROM video_interactions_auth; DELETE FROM video_interactions");
       const oversizedId = prefix + "oversized-" + "x".repeat(70_000);
       video(oversizedId, 6);
       const oversized = await measure();
       assert.equal(oversized.status, 503);
       assert.deepEqual(oversized.body, { error: "unavailable" });
-      assert.equal(oversized.stats.statements, 3);
+      assert.equal(oversized.stats.statements, 1);
       assert.equal(oversized.stats.writes, 0);
       assert.equal(oversized.headers.get("cache-control"), "private, no-store");
       assert.doesNotMatch(oversized.text, /oversized-/);
@@ -6292,7 +6310,14 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         const actual = await call(path, ADMIN, { d1: fault.d1 });
         const health = ids === HEALTH_CHECK_IDS;
         const staticNoRead = health ? staticHealth.has(id) : staticIntegrity.has(id);
-        if (staticNoRead) {
+        if (health && id === "like_count_drift") {
+          assert.equal(actual.status, 503, id);
+          assert.deepEqual(actual.body, { error: "unavailable" }, id);
+          assert.equal(fault.attempts(), 1, id);
+          assert.equal(fault.failures(), 0, id);
+          assert.equal(actual.stats.statements, 1, id);
+          noStore(actual);
+        } else if (staticNoRead) {
           assert.equal(actual.status, 200, id);
           if (health) {
             assert.equal(actual.body.error, null, id);
@@ -6459,29 +6484,30 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     }
   });
 
+  function customRowsWithHeader(rows, complete = 1, count = rows.length) {
+    const fields = ["id_hex", "event_id_hex", "x_user_id_hex", "custom_permission_keys_json_hex"];
+    const bytes = rows.reduce((total, row) => total +
+      fields.reduce((sum, field) => sum + (row[field]?.length ?? 0) / 2, 0), 0);
+    return [{
+      kind: 0, seq: 0, total_count: count, total_raw_bytes: bytes, complete,
+      id_hex: null, event_id_hex: null, x_user_id_hex: null, custom_permission_keys_json_hex: null,
+    }, ...rows.map((row, i) => ({
+      ...row, kind: 1, seq: i + 1, total_count: null, total_raw_bytes: null, complete: null,
+    }))];
+  }
+
   test("MIG-0626 U05: selected custom diagnostics use a complete <=100-row hex receipt", async () => {
     const { buildPermissionIntegrityChecks } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
     const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
-    let jsonReads = 0, queries = 0, orderedQueries = 0;
-    const totalRawBytes = Array.from({ length: 5 }, (_, i) =>
-      Buffer.byteLength("custom-" + i + "ev1custom-x-" + i + "{not json")).reduce((a, b) => a + b, 0);
-    const customRows = Array.from({ length: 5 }, (_, i) => ({
-      complete: 1, total_count: 5, total_raw_bytes: totalRawBytes,
+    let queries = 0, orderedQueries = 0;
+    const customRows = customRowsWithHeader(Array.from({ length: 5 }, (_, i) => ({
       id_hex: hex("custom-" + i), event_id_hex: hex("ev1"), x_user_id_hex: hex("custom-x-" + i),
-      get custom_permission_keys_json_hex() { jsonReads++; return hex("{not json"); },
-    }));
+      custom_permission_keys_json_hex: hex("{not json"),
+    })));
     const db = {
+      async all() { queries++; return customRows; },
       select(columns) {
         queries++;
-        if (Object.hasOwn(columns, "complete")) {
-          assert.deepEqual(Object.keys(columns), [
-            "complete", "total_count", "total_raw_bytes", "id_hex", "event_id_hex",
-            "x_user_id_hex", "custom_permission_keys_json_hex",
-          ]);
-          return { from: () => ({ where: () => ({ limit: async limit => {
-            assert.equal(limit, 100); return customRows;
-          } }) }) };
-        }
         assert.deepEqual(Object.keys(columns), ["id", "event_id", "x_user_id", "total_count"]);
         return { from: () => ({ where: () => ({
           orderBy: () => { orderedQueries++; return { limit: async limit => {
@@ -6498,13 +6524,11 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     assert.deepEqual(manager[0].issues, [{
       id: "manager", title: "@manager-x", description: "危険権限: video.permissions", adminHref: "/manage/events/ev1/staff",
     }]);
-    assert.equal(jsonReads, 0);
     assert.equal(orderedQueries, 1);
     const custom = await buildPermissionIntegrityChecks(db, "staff_custom_json_invalid");
     assert.equal(custom[0].count, 5);
     assert.equal(custom[0].issues.length, 5);
     assert.equal(custom[0].moreCount, 0);
-    assert.equal(jsonReads, 5);
     assert.equal(queries, 2);
   });
 
@@ -6513,18 +6537,15 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
     for (const preset of ["custom", "manager"]) {
       for (const total of [0, 1, 49, 50, 51, 100, 101, 500]) {
-        let displayReads = 0, jsonReads = 0;
+        let displayReads = 0;
         const visible = Math.min(total, 50);
-        const rawBytes = total <= 100 ? Array.from({ length: total }, (_, i) =>
-          Buffer.byteLength("id-" + i + "ev 1x-" + i + "{not json")).reduce((a, b) => a + b, 0) : 49153;
-        const customRows = Array.from({ length: Math.min(total, 100) }, (_, i) => ({
-          complete: Number(total <= 100), total_count: total,
-          total_raw_bytes: rawBytes,
-          get id_hex() { displayReads++; return total <= 100 ? hex("id-" + i) : null; },
-          get event_id_hex() { displayReads++; return total <= 100 ? hex("ev 1") : null; },
-          get x_user_id_hex() { displayReads++; return total <= 100 ? hex("x-" + i) : null; },
-          get custom_permission_keys_json_hex() { jsonReads++; return total <= 100 ? hex("{not json") : null; },
-        }));
+        const customRows = total > 100 ? customRowsWithHeader([], 0, 101) :
+          customRowsWithHeader(Array.from({ length: total }, (_, i) => ({
+            id_hex: hex("id-" + i),
+            event_id_hex: hex("ev 1"),
+            x_user_id_hex: hex("x-" + i),
+            custom_permission_keys_json_hex: hex("{not json"),
+          })));
         const managerRows = Array.from({ length: visible }, (_, i) => ({
           total_count: total,
           get id() { displayReads++; return "id-" + i; },
@@ -6532,12 +6553,8 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
           get x_user_id() { displayReads++; return "x-" + i; },
         }));
         const db = {
-          select(columns) {
-            if (Object.hasOwn(columns, "complete")) return {
-              from: () => ({ where: () => ({ limit: async limit => {
-                assert.equal(limit, 100); return customRows;
-              } }) }),
-            };
+          async all() { return customRows; },
+          select() {
             return { from: () => ({ where: () => ({
               orderBy: () => ({ limit: async limit => {
                 assert.equal(limit, 50); return managerRows;
@@ -6549,12 +6566,10 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
         if (preset === "custom" && total > 100) {
           await assert.rejects(() => buildPermissionIntegrityChecks(db, checkId), IntegrityCheckUnavailableError);
           assert.equal(displayReads, 0);
-          assert.equal(jsonReads, 0);
           continue;
         }
         const result = await buildPermissionIntegrityChecks(db, checkId);
-        assert.equal(displayReads, preset === "custom" ? total * 3 : visible * 3);
-        assert.equal(jsonReads, preset === "custom" ? total : 0);
+        assert.equal(displayReads, preset === "custom" ? 0 : visible * 3);
         if (total === 0) { assert.deepEqual(result, []); continue; }
         assert.equal(result[0].count, total);
         assert.equal(result[0].moreCount, total - visible);
@@ -6567,102 +6582,78 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     }
   });
 
-  test("MIG-0626 U05: selected custom diagnostics ignore other presets and fail closed above 100", async () => {
+  test("MIG-0626 U05: selected custom diagnostics fail closed above 100", async () => {
     const { buildPermissionIntegrityChecks, IntegrityCheckUnavailableError } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
     const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
-    for (const [ownerCount, managerCount, customCount] of [
-      [499, 0, 5], [500, 0, 5], [0, 500, 5], [0, 0, 5], [0, 0, 101],
-    ]) {
-      let jsonReads = 0;
-      const unrelated = [
-        ...Array.from({length:ownerCount},(_,i)=>({permission_preset:"owner",get custom_permission_keys_json(){throw Error("owner JSON accessed")}})),
-        ...Array.from({length:managerCount},(_,i)=>({permission_preset:"manager",get custom_permission_keys_json(){throw Error("manager JSON accessed")}})),
-      ];
-      const rawBytes = customCount <= 100 ? Array.from({ length: customCount }, (_, i) =>
-        Buffer.byteLength("custom-" + i + "ev1custom-x-" + i + "{not json")).reduce((a, b) => a + b, 0) : 49153;
-      const rows = Array.from({length:Math.min(customCount,100)},(_,i)=>({
-        complete:Number(customCount<=100),total_count:customCount,
-        total_raw_bytes:rawBytes,
-        id_hex:customCount<=100?hex("custom-"+i):null,
-        event_id_hex:customCount<=100?hex("ev1"):null,
-        x_user_id_hex:customCount<=100?hex("custom-x-"+i):null,
-        get custom_permission_keys_json_hex(){if(customCount>100)return null;jsonReads++;return hex("{not json");},
-      }));
-      let queries=0;
-      const db={select(columns){
-        queries++;
-        assert.deepEqual(Object.keys(columns),[
-          "complete","total_count","total_raw_bytes","id_hex","event_id_hex","x_user_id_hex","custom_permission_keys_json_hex",
-        ]);
-        return {from:()=>({where:()=>({limit:async limit=>{assert.equal(limit,100);return rows;}})})};
-      }};
-      assert.equal(unrelated.length,ownerCount+managerCount);
-      if(customCount>100){
-        await assert.rejects(()=>buildPermissionIntegrityChecks(db,"staff_custom_json_invalid"),IntegrityCheckUnavailableError);
-        assert.equal(jsonReads,0);
-      }else{
-        const result=await buildPermissionIntegrityChecks(db,"staff_custom_json_invalid");
-        assert.equal(result.length,customCount===0?0:1);
-        if(customCount>0){
-          assert.equal(result[0].count,customCount);
-          assert.equal(result[0].issues.length,Math.min(customCount,50));
-          assert.equal(result[0].moreCount,Math.max(0,customCount-50));
+    for (const customCount of [0, 5, 100, 101]) {
+      const rows = customCount > 100 ? customRowsWithHeader([], 0, 101) :
+        customRowsWithHeader(Array.from({ length: customCount }, (_, i) => ({
+          id_hex: hex("custom-" + i),
+          event_id_hex: hex("ev1"),
+          x_user_id_hex: hex("custom-x-" + i),
+          custom_permission_keys_json_hex: hex("{not json"),
+        })));
+      let queries = 0;
+      const db = { async all() { queries++; return rows; } };
+      if (customCount > 100) {
+        await assert.rejects(() => buildPermissionIntegrityChecks(db, "staff_custom_json_invalid"), IntegrityCheckUnavailableError);
+      } else {
+        const result = await buildPermissionIntegrityChecks(db, "staff_custom_json_invalid");
+        assert.equal(result.length, customCount === 0 ? 0 : 1);
+        if (customCount > 0) {
+          assert.equal(result[0].count, customCount);
+          assert.equal(result[0].issues.length, Math.min(customCount, 50));
+          assert.equal(result[0].moreCount, Math.max(0, customCount - 50));
         }
-        assert.equal(jsonReads,customCount);
       }
-      assert.equal(queries,1);
+      assert.equal(queries, 1);
     }
   });
 
   test("MIG-0626 U05: custom hex receipts reject inconsistent counters, byte weights and identities", async () => {
     const { buildPermissionIntegrityChecks, IntegrityCheckUnavailableError } = await import("@flamenode/server-core/admin/permissionIntegrityChecks");
     const hex = value => Buffer.from(value, "utf8").toString("hex").toUpperCase();
-    const withCounters = rows => {
-      const rawBytes = rows.reduce((sum, row) => sum +
-        [row.id_hex, row.event_id_hex, row.x_user_id_hex, row.custom_permission_keys_json_hex]
-          .reduce((n, value) => n + (value?.length ?? 0) / 2, 0), 0);
-      return rows.map(row => ({ ...row, complete: 1, total_count: rows.length, total_raw_bytes: rawBytes }));
-    };
-    const fixture = () => withCounters([
+    const fixture = () => customRowsWithHeader([
       { id_hex: hex("id-1"), event_id_hex: hex("ev"), x_user_id_hex: hex("x"), custom_permission_keys_json_hex: hex("{not json") },
       { id_hex: hex("id-2"), event_id_hex: hex("ev"), x_user_id_hex: hex("x"), custom_permission_keys_json_hex: null },
     ]);
     const execute = rows => buildPermissionIntegrityChecks({
-      select() { return { from: () => ({ where: () => ({ limit: async () => rows }) }) }; },
+      async all() { return rows; },
     }, "staff_custom_json_invalid");
     const valid = await execute(fixture());
     assert.equal(valid[0].count, 1);
     assert.equal(valid[0].issues[0].id, "id-1");
-    assert.deepEqual(await execute([]), []);
+    assert.deepEqual(await execute(customRowsWithHeader([])), []);
+    await assert.rejects(execute([]), IntegrityCheckUnavailableError, "missing empty header");
     for (const [label, mutate] of [
       ["string complete", rows => { rows[0].complete = "1"; }],
       ["boolean complete", rows => { rows[0].complete = true; }],
       ["string count", rows => { rows[0].total_count = "2"; }],
       ["missing byte count", rows => { delete rows[0].total_raw_bytes; }],
       ["NaN byte count", rows => { rows[0].total_raw_bytes = NaN; }],
-      ["fractional byte count", rows => { rows.forEach(row => row.total_raw_bytes += 0.5); }],
+      ["fractional byte count", rows => { rows[0].total_raw_bytes += 0.5; }],
       ["different byte counts", rows => { rows[1].total_raw_bytes++; }],
-      ["underreported bytes", rows => { rows.forEach(row => row.total_raw_bytes--); }],
-      ["overreported bytes", rows => { rows.forEach(row => row.total_raw_bytes++); }],
-      ["duplicate identity", rows => { rows[1].id_hex = rows[0].id_hex; }],
+      ["underreported bytes", rows => { rows[0].total_raw_bytes--; }],
+      ["overreported bytes", rows => { rows[0].total_raw_bytes++; }],
+      ["duplicate identity", rows => { rows[2].id_hex = rows[1].id_hex; }],
       ["truncated result", rows => { rows.pop(); }],
-      ["missing field", rows => { delete rows[0].custom_permission_keys_json_hex; }],
-      ["odd hex", rows => { rows[0].id_hex = "1"; }],
-      ["malformed UTF-8", rows => { rows[0].id_hex = "80" + rows[0].id_hex.slice(2); }],
-      ["embedded NUL", rows => { rows[0].id_hex = "00" + rows[0].id_hex.slice(2); }],
-      ["incomplete", rows => { rows[1].complete = 0; }],
+      ["missing field", rows => { delete rows[1].custom_permission_keys_json_hex; }],
+      ["odd hex", rows => { rows[1].id_hex = "1"; }],
+      ["malformed UTF-8", rows => { rows[1].id_hex = "80" + rows[1].id_hex.slice(2); }],
+      ["embedded NUL", rows => { rows[1].id_hex = "00" + rows[1].id_hex.slice(2); }],
+      ["incomplete", rows => { rows[0].complete = 0; }],
     ]) {
       const rows = fixture();
       mutate(rows);
       await assert.rejects(execute(rows), IntegrityCheckUnavailableError, label);
     }
     // Both counter and payload must fit the exact SQL admission formula.
-    const atLimit = withCounters([{
+    const atLimit = customRowsWithHeader([{
       id_hex: hex("i"), event_id_hex: hex("e"), x_user_id_hex: hex("x"),
       custom_permission_keys_json_hex: hex(" ".repeat((48 * 1024 - 1024 - 256) / 2 - 3)),
     }]);
     assert.equal((await execute(atLimit))[0].count, 1);
-    atLimit[0].custom_permission_keys_json_hex += "20";
+    atLimit[1].custom_permission_keys_json_hex += "20";
     atLimit[0].total_raw_bytes++;
     await assert.rejects(execute(atLimit), IntegrityCheckUnavailableError, "one raw byte beyond the transfer cap");
   });
@@ -6713,7 +6704,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       display_name: "synthetic staff", permission_preset: preset,
       custom_permission_keys_json: json, created_at: T0, updated_at: T0,
     });
-    const measure = async (check, token = ADMIN) => {
+    const measure = async (check, token = ADMIN, transformRows = (rows) => rows) => {
       const d1 = createD1(sqlite);
       const prepare = d1.prepare;
       const projections = [];
@@ -6732,7 +6723,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
             async all() {
               const result = await stmt.all();
               projections.push({ rows: result.results.length, bytes: Buffer.byteLength(JSON.stringify(result.results)) });
-              return result;
+              return { ...result, results: transformRows(result.results) };
             },
           };
         };
@@ -6803,7 +6794,10 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       const empty = await measure(invalid);
       readOnly(empty);
       assert.deepEqual(empty.body, { ran: true, results: [] });
-      assert.deepEqual(empty.projections.map((p) => p.rows), [0]);
+      assert.deepEqual(empty.projections.map((p) => p.rows), [1]);
+      const missingEmptyHeader = await measure(invalid, ADMIN, () => []);
+      readOnly(missingEmptyHeader, 503);
+      assert.deepEqual(missingEmptyHeader.body, { error: "unavailable" });
 
       for (const [suffix, json] of cases) add(suffix, json);
       add("owner", "{not json", "owner");
@@ -6812,14 +6806,19 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       const corpus = await measure(invalid);
       readOnly(corpus);
       const expectedIssues = cases.filter(([, , bad]) => bad).map(([suffix]) => issue(suffix));
-      assert.deepEqual(corpus.projections.map((p) => p.rows), [cases.length],
-        "custom-only SQL does not transfer the owner/manager rows");
+      assert.deepEqual(corpus.projections.map((p) => p.rows), [cases.length + 1],
+        "the header and only custom rows cross the SQL boundary");
       assert.equal(corpus.body.results.length, 1);
       const sortIssues = (items) => [...items].sort((a, b) => a.id.localeCompare(b.id));
       const received = corpus.body.results[0];
       assert.deepEqual({ ...received, issues: sortIssues(received.issues) },
         result(expectedIssues.length, sortIssues(expectedIssues)));
       assert.doesNotMatch(corpus.text, /bogus\.key|not json/);
+      for (const transform of [(rows) => rows.slice(1), (rows) => rows.slice(0, -1)]) {
+        const partial = await measure(invalid, ADMIN, transform);
+        readOnly(partial, 503);
+        assert.deepEqual(partial.body, { error: "unavailable" });
+      }
       const owner = await measure("staff_owner_missing_permissions");
       // The canonical owner preset resolves all its own keys. The selected
       // check must not touch event_staff when there are no missing keys.
@@ -6851,7 +6850,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       const malformed = await measure(invalid);
       readOnly(malformed, 503);
       assert.deepEqual(malformed.body, { error: "unavailable" });
-      assert.deepEqual(malformed.projections.map((p) => p.rows), [1]);
+      assert.deepEqual(malformed.projections.map((p) => p.rows), [2]);
 
       sqlite.exec("UPDATE event_staff SET permission_preset = 'public_staff'");
       sqlite.exec("INSERT INTO event_staff (id,event_id,x_user_id,display_name,permission_preset,custom_permission_keys_json,created_at,updated_at) " +
@@ -6875,7 +6874,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
       readOnly(bulk, 503);
       assert.deepEqual(bulk.body, { error: "unavailable" },
         "a 100-row prefix of 620 custom rows is never presented as a complete result");
-      assert.deepEqual(bulk.projections.map((p) => p.rows), [100]);
+      assert.deepEqual(bulk.projections.map((p) => p.rows), [1]);
       assert.ok(bulk.projections[0].bytes < 48 * 1024,
         "overflow receipt contains no custom JSON or identity payload");
       const denied = await measure(invalid, "tok-alice");
@@ -7661,7 +7660,7 @@ ORDER BY kind, updated_at DESC, created_at DESC`);
     {
       name: "static-builds", path: "/ops/static-builds", rowsKey: "rows",
       env: { KV: { async get() { return null; } }, BUCKET: { async head() { return null; } } },
-      seed: (id, text, at) => ins("static_rebuild_queue", { id, target_type: "video", target_id: id, status: "failed", priority: "normal", attempt_count: 1, created_at: at, updated_at: at, error: text }),
+      seed: (id, text, at) => ins("static_rebuild_queue", { id, target_type: "video", target_id: text, status: "failed", priority: "normal", attempt_count: 1, created_at: at, updated_at: at, error: null }),
       clean: () => sqlite.exec("DELETE FROM static_rebuild_queue WHERE id LIKE 'bb-%'"),
     },
     {
