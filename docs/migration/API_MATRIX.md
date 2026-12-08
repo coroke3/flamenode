@@ -671,7 +671,9 @@ Implementation: PR #514, mounted in `apps/api/src/routes/manage/index.ts` under 
 Guard and D1 budget:
 - Parent `manageRoutes` applies `onlyMutating` (and `DELETE`-scoped for `/:slotId`) `originGuardMiddleware` before `sessionMiddleware()` -> `requireAuth()` -> `writeGuardMiddleware` (TOS/reaccept + `actorSnapshotJsonById`) -> `dbMiddleware`.
 - Each mounted handler attaches its own route-scoped `costGuardMiddleware` (`manage_slot_create` for SA-058, `manage_slot_delete` for SA-059/061/062, `manage_slot_update` for SA-056/057/060/063/064) so sibling slot routes never double-run CostGuard or apply an unrelated feature key.
-- Scoped snapshot reads (`<= 3` D1 pre-reads total incl. session/CostGuard) + single atomic `mutateWithAudit` D1 batch with same-batch session/actor/TOS/staff/CostGuard/CAS assertions, strict audit, conditional notification outbox, and static rebuild queue (`wake=0` per `D-0603-1`).
+- For all nine routes, the full parent request uses at most three D1 pre-reads: session, combined admission (TOS, actor, CostGuard, and linked staff scope for SA-056/057), and bounded target snapshot. The single atomic `mutateWithAudit` batch rechecks session identity and a strictly future safe integer millisecond expiry, actor, TOS, staff, CostGuard, and CAS, then commits strict audit, conditional notification outbox, and static rebuild queue (`wake=0` per `D-0603-1`).
+- SA-056/057/059/060/061 accept an absent or zero-byte body or a JSON empty object. Admission and scoped CostGuard precede the bounded body check, which precedes the target read. Malformed or non-empty bodies return 400; oversized bodies return 413.
+- The parent-request read budget is exercised on all nine routes with local Hono/SQLite. Hosted provider and quiet Workerd S3 measurements, browser acceptance, and Lead approval remain pending.
 
 | SA | CURRENT | Target (Hono) | Invariants & Effects | State |
 | --- | --- | --- | --- | --- |
