@@ -52,6 +52,9 @@ if (runUnderRootTsx(import.meta.url)) {
   const { planVideoVisibilityTransition: planShared } = await import(
     "@flamenode/server-core/visibility/videoTransition"
   );
+  const { planManageVideoStatusCommitAssertion } = await import(
+    "@flamenode/server-core/video/manageStatusAccess"
+  );
   const { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY: MANIFEST_KEY } = await import(
     "@flamenode/server-core/visibility/manifestCore"
   );
@@ -62,11 +65,20 @@ if (runUnderRootTsx(import.meta.url)) {
   function seed(sqlite) {
     sqlite.exec(`
       INSERT INTO "user" (
-        id, name, email, role, is_banned, discord_id, active_x_user_id,
+        id, name, email, role, is_banned, is_tos_accepted, discord_id, active_x_user_id,
         is_notification_enabled
       ) VALUES
-        ('u-recipient', 'Recipient', 'r@example.test', 'user', 0, 'discord-r', NULL, 1),
-        ('u-actor', 'Actor', 'a@example.test', 'admin', 0, 'discord-a', 'x_actor', 1);
+        ('u-recipient', 'Recipient', 'r@example.test', 'user', 0, 1, 'discord-r', NULL, 1),
+        ('u-actor', 'Actor', 'a@example.test', 'admin', 0, 1, 'discord-a', 'x_actor', 1);
+      INSERT INTO "session" ("sessionToken", "userId", "expires")
+        VALUES ('tok-actor', 'u-actor', 4102444800000);
+      INSERT INTO system_settings (
+        id, operation_mode, disabled_features_json, cost_guard_exception_until,
+        cost_guard_exception_features_json
+      ) VALUES ('default', 'normal', NULL, NULL, NULL)
+      ON CONFLICT(id) DO UPDATE SET
+        operation_mode='normal', disabled_features_json=NULL,
+        cost_guard_exception_until=NULL, cost_guard_exception_features_json=NULL;
       INSERT INTO x_users (id, x_name, approval_status)
         VALUES ('x_actor', 'Actor X', 'approved');
       INSERT INTO x_users (id, x_name, approval_status)
@@ -495,6 +507,19 @@ if (runUnderRootTsx(import.meta.url)) {
       const mutationInput = {
         db, videoId: "vid-1", requestedStatus: nextStatus, transition,
         reason: "audited differential", logTag: "status-differential",
+        ...(useCurrent ? {} : {
+          preMutationAssertions: [
+            planManageVideoStatusCommitAssertion(
+              db,
+              { id: "u-actor", role: "admin" },
+              null,
+              "vid-1",
+              "tok-actor",
+              "admin_video_status",
+              ["evt-1"],
+            ),
+          ],
+        }),
         ...(enableWake ? { notificationWakeSource: "admin", staticRebuildWakeSource: "admin" } : {}),
       };
       // An R2 transport error, foreign token or unreadable rollback cannot
@@ -544,7 +569,13 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(result.retryable, false, "lost R2 ownership is fail-closed");
       } else if (forceStaleCas) {
         assert.equal(result.ok, false, "the stale CAS must fail");
-        assert.equal(result.retryable, true, "a D1 CAS failure is recoverable");
+        if (useCurrent) {
+          assert.equal(result.errorCode, "concurrent_update");
+          assert.equal(result.retryable, true, "CURRENT unguarded D1 CAS failure is recoverable");
+        } else {
+          assert.equal(result.errorCode, "status_unverified");
+          assert.equal(result.retryable, false, "Hono guarded D1 failure requires reauthorization");
+        }
       } else {
         assert.deepEqual(result, {
           ok: true,
@@ -682,7 +713,13 @@ if (runUnderRootTsx(import.meta.url)) {
   test("stale D1 CAS rolls back audit/outbox/rebuild and compensates only its R2 fence token", async () => {
     const current = await executeAuditedStatus("private", true, true);
     const hono = await executeAuditedStatus("private", false, true);
-    assert.deepEqual(hono, current, "CURRENT Next/Hono mutation adapters preserve identical rollback semantics");
+    const { result: _cRes, ...currentState } = current;
+    const { result: _hRes, ...honoState } = hono;
+    assert.deepEqual(honoState, currentState, "CURRENT Next/Hono mutation adapters preserve identical rollback state");
+    assert.equal(current.result.errorCode, "concurrent_update");
+    assert.equal(current.result.retryable, true);
+    assert.equal(hono.result.errorCode, "status_unverified");
+    assert.equal(hono.result.retryable, false);
     assert.equal(current.batches, 1, "an atomic D1 batch was attempted");
     assert.equal(current.video.visibility_status, "public");
     assert.equal(current.video.updated_at, 2000, "the competing update is untouched");
@@ -701,7 +738,11 @@ if (runUnderRootTsx(import.meta.url)) {
   test("private-to-public stale D1 CAS rolls back release fence, audit and rebuild on both hosts", async () => {
     const current = await executeAuditedStatus("public", true, true, false, false, "private");
     const hono = await executeAuditedStatus("public", false, true, false, false, "private");
-    assert.deepEqual(hono, current, "CURRENT/Hono public release must have identical rollback semantics");
+    const { result: _cRes, ...currentState } = current;
+    const { result: _hRes, ...honoState } = hono;
+    assert.deepEqual(honoState, currentState, "CURRENT/Hono public release must have identical rollback state");
+    assert.equal(hono.result.errorCode, "status_unverified");
+    assert.equal(hono.result.retryable, false);
     assert.equal(current.result.ok, false);
     assert.equal(current.result.retryable, true, "stale D1 status is retryable, not a success");
     assert.equal(current.batches, 1, "the atomic mutation was attempted once");
@@ -1090,6 +1131,19 @@ if (runUnderRootTsx(import.meta.url)) {
           const mutationInput = {
             db, videoId: "vid-1", requestedStatus: scenario.nextStatus, transition,
             reason: scenario.name, logTag: "status-dedupe-regression",
+            ...(useCurrent ? {} : {
+              preMutationAssertions: [
+                planManageVideoStatusCommitAssertion(
+                  db,
+                  { id: "u-actor", role: "admin" },
+                  null,
+                  "vid-1",
+                  "tok-actor",
+                  "admin_video_status",
+                  ["evt-1"],
+                ),
+              ],
+            }),
           };
           const result = useCurrent
             ? await executeCurrentStatusMutation(mutationInput)

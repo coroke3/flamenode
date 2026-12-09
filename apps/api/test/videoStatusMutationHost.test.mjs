@@ -740,6 +740,7 @@ test("Hono full status executor fails closed after successful R2 precommit and s
       db,
       videoId: "video-failed-rollback",
       requestedStatus: "private",
+      preMutationAssertions: ["trusted-guard"],
       transition: {
         mutationStatements: ["video-update"],
         expectedMutationChanges: [1],
@@ -786,7 +787,7 @@ test("Hono full status executor fails closed after successful R2 precommit and s
   }
 });
 
-test("Hono executor permits CAS conflict retry only after a verified successful R2 rollback", async () => {
+test("Hono guarded executor completes verified R2 rollback without status reread on D1 batch failure", async () => {
   const sqlite = createSqlite();
   try {
     sqlite.prepare(`
@@ -855,6 +856,7 @@ test("Hono executor permits CAS conflict retry only after a verified successful 
       db,
       videoId: "video-rollback-ok",
       requestedStatus: "private",
+      preMutationAssertions: ["trusted-guard"],
       transition: {
         mutationStatements: ["video-update"],
         expectedMutationChanges: [1],
@@ -872,19 +874,22 @@ test("Hono executor permits CAS conflict retry only after a verified successful 
     }, host);
     assert.deepEqual(result, {
       ok: false,
-      message: "別の担当者が状態を変更しました。状態を再取得してもう一度お試しください。",
-      errorCode: "concurrent_update",
+      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified",
       traceId: "trace-rollback-success",
-      retryable: true,
-    }, "retryable CAS conflict is safe only after R2 cleanup is positively confirmed");
+      retryable: false,
+    }, "guarded Hono failure remains fail-closed even after verified R2 cleanup");
     assert.equal(writes, 2);
     assert.equal(mutationCalls, 1);
-    assert.equal(rereadCalls, 1);
+    assert.equal(rereadCalls, 0);
     assert.deepEqual(stored.entities, [unrelated], "foreign manifest entries remain untouched");
     assert.equal(await host.confirmCompensation("video-rollback-ok"), true);
     assert.equal(d1.stats.batches, 0);
     assert.equal(d1.stats.writes, 0);
-    assert.deepEqual(logs, [], "no false compensation-outage warning on verified rollback");
+    assert.deepEqual(logs, [[
+      "warn", "[admin-video-status] guarded status mutation unverified",
+      { traceId: "trace-rollback-success", error_code: "status_guard_or_mutation_failed" },
+    ]], "verified rollback emits only the guarded unverified diagnostic");
   } finally {
     sqlite.close();
   }
@@ -1023,16 +1028,163 @@ test("MIG-0603 explicit Hono budget reserves late-failure recovery without infla
             fenceToken: fenced ? "fence" : null, depublicizedFromPublic: true,
           },
         }, host);
-        const expected = over ? [] : [
+        const expected = !guarded || over ? [] : [
           ...(fenced ? ["precommit"] : []), "mutate",
           ...(fenced ? ["compensate", "confirm"] : []),
-          ...(!guarded && !compound ? ["reread"] : []),
         ];
         assert.deepEqual(events, expected);
         assert.equal(result.ok, false);
-        assert.equal(result.errorCode, over || guarded || compound ? "status_unverified" : "concurrent_update");
-        assert.equal(result.retryable, !over && !guarded && !compound);
+        assert.equal(result.errorCode, "status_unverified");
+        assert.equal(result.retryable, false);
       }
     }
+  }
+});
+
+test("Hono status writes reject missing or empty commit-time authorization assertions with zero R2/D1 effects", async () => {
+  for (const invalidAssertions of [undefined, [], [null], [undefined]]) {
+    const events = [];
+    const logs = [];
+    const host = createVideoVisibilityStatusMutationHost({
+      env: {
+        BUCKET: {
+          get: async () => { events.push("r2.get"); return null; },
+          put: async () => { events.push("r2.put"); return { etag: "e1" }; },
+        },
+      },
+      get(key) {
+        events.push("context:" + key);
+        if (key === "auditSettings") return { enabled: true, retentionDays: 90 };
+        if (key === "actorSnapshotJsonById") return { admin: '{"role":"admin"}' };
+        throw new Error("unexpected context read: " + key);
+      },
+    }, {
+      createTraceId: () => "trace-missing-guard",
+      mutateWithAudit: async () => {
+        events.push("mutateWithAudit");
+        return ["audit-should-not-run"];
+      },
+    });
+    host.preCommit = async () => { events.push("preCommit"); };
+    host.compensate = async () => { events.push("compensate"); };
+    host.confirmCompensation = async () => { events.push("confirmCompensation"); return true; };
+    host.rereadStatus = async () => { events.push("rereadStatus"); return "public"; };
+    host.log = (level, tag, details) => logs.push([level, tag, details]);
+
+    const result = await executeHonoVideoVisibilityStatusMutation({
+      db: {},
+      videoId: "v-1",
+      requestedStatus: "private",
+      reason: "moderation",
+      logTag: "admin-video-status",
+      ...(invalidAssertions === undefined ? {} : { preMutationAssertions: invalidAssertions }),
+      transition: {
+        targetVideoId: "v-1",
+        targetStatus: "private",
+        mutationStatements: ["video-update"],
+        expectedMutationChanges: [1],
+        audits: [{ table_name: "videos", target_id: "v-1", operation: "UPDATE" }],
+        notificationBatch: { statements: ["notice"], expectedChanges: [1] },
+        queueBatch: { statements: ["rebuild"] },
+        visibilityChanged: true,
+        fenceToken: "vf-1",
+        depublicizedFromPublic: true,
+        publicCacheKeys: [],
+        exportEventIds: [],
+      },
+    }, host);
+
+    assert.deepEqual(result, {
+      ok: false,
+      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified",
+      traceId: "trace-missing-guard",
+      retryable: false,
+    });
+    assert.deepEqual(events, [], "missing/empty commit assertion must cause zero R2, D1, or context effects");
+    assert.deepEqual(logs, [[
+      "warn",
+      "[admin-video-status] missing commit-time authorization assertion",
+      { traceId: "trace-missing-guard", error_code: "status_authorization_assertion_missing" },
+    ]]);
+
+    await assert.rejects(
+      async () => host.mutate({}, {
+        preMutationAssertions: invalidAssertions,
+        mutationStatements: ["video-update"],
+        expectedMutationChanges: [1],
+        audits: [{ table_name: "videos", target_id: "v-1", operation: "UPDATE" }],
+      }),
+      /status_authorization_assertion_missing/,
+      "direct host.mutate also refuses missing/empty commit assertions",
+    );
+    assert.throws(
+      () => host.prepareMutation({}, {
+        preMutationAssertions: invalidAssertions,
+        mutationStatements: ["video-update"],
+        expectedMutationChanges: [1],
+        audits: [{ table_name: "videos", target_id: "v-1", operation: "UPDATE" }],
+      }, { fenced: true, statusRereadPossible: false }),
+      /status_authorization_assertion_missing/,
+      "direct host.prepareMutation also refuses missing/empty commit assertions",
+    );
+    assert.deepEqual(events, [], "defense-in-depth host checks never invoke mutateWithAudit");
+  }
+});
+
+test("Hono status mutation rejects mismatched targetVideoId or targetStatus before any R2 or D1 effect", async () => {
+  for (const mismatch of [
+    { videoId: "v-other", requestedStatus: "private" },
+    { videoId: "v-1", requestedStatus: "voided" },
+  ]) {
+    const events = [];
+    const host = createVideoVisibilityStatusMutationHost({
+      env: {},
+      get() {
+        events.push("context");
+        return undefined;
+      },
+    }, {
+      createTraceId: () => "trace-plan-mismatch",
+      mutateWithAudit: async () => {
+        events.push("mutate");
+        return [];
+      },
+    });
+    host.preCommit = async () => { events.push("preCommit"); };
+    host.compensate = async () => { events.push("compensate"); };
+    host.rereadStatus = async () => { events.push("reread"); return "public"; };
+
+    const result = await executeHonoVideoVisibilityStatusMutation({
+      db: {},
+      videoId: mismatch.videoId,
+      requestedStatus: mismatch.requestedStatus,
+      reason: "mismatch",
+      logTag: "admin-video-status",
+      preMutationAssertions: ["trusted-guard"],
+      transition: {
+        targetVideoId: "v-1",
+        targetStatus: "private",
+        mutationStatements: ["video-update"],
+        expectedMutationChanges: [1],
+        audits: [{ table_name: "videos", target_id: "v-1", operation: "UPDATE" }],
+        notificationBatch: { statements: [], expectedChanges: [] },
+        queueBatch: { statements: [] },
+        visibilityChanged: true,
+        fenceToken: "vf-1",
+        depublicizedFromPublic: true,
+        publicCacheKeys: [],
+        exportEventIds: [],
+      },
+    }, host);
+
+    assert.deepEqual(result, {
+      ok: false,
+      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified",
+      traceId: "trace-plan-mismatch",
+      retryable: false,
+    });
+    assert.deepEqual(events, [], "mismatched transition plan must never touch R2 or D1");
   }
 });

@@ -692,11 +692,18 @@ export function planManageVideoStatusCommitAssertion(
   // Dynamic major-terms and current CostGuard are checked inside this
   // assertion; wiring their trusted context into the shared MIG-0602 route
   // and proving the route-wide S3 budget still need Issue #692 approval.
+  // Match Hono resolveSessionUser's millisecond clock (expiresMs > nowMs) inside
+  // the atomic D1 assertion. julianday('now') reads SQLite's millisecond OS clock
+  // in a single evaluation (supported across SQLite/D1 versions) without second-
+  // boundary truncation. Reject non-numeric storage classes so SQLite type ordering
+  // (TEXT/BLOB > INTEGER) cannot bypass expiry.
+  const nowEpochMsSql = sql`CAST(ROUND((julianday('now') - 2440587.5) * 86400000.0) AS INTEGER)`;
   const activeSessionStillValid = sql`EXISTS (
     SELECT 1 FROM ${sessions}
     WHERE ${sessions.sessionToken} = ${sessionToken}
       AND ${sessions.userId} = ${user.id}
-      AND ${sessions.expires} > unixepoch('now') * 1000
+      AND typeof(${sessions.expires}) IN ('integer', 'real')
+      AND ${sessions.expires} > ${nowEpochMsSql}
   )`;
   // Mirrors CURRENT termsReacceptRequiredCondition and Hono loadTosState
   // (aligned in #901): the latest published major requires consent when

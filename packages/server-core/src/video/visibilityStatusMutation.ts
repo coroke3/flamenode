@@ -1,9 +1,27 @@
+import { eq } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
+import { videos } from "@flamenode/db/schema";
 import { SAME_VIDEO_STATUS_MESSAGE } from "@flamenode/domain/video";
+import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
 import type { QueueWakeSource } from "../queues/wakeBudget.ts";
 import { D1_MAX_BATCH_QUERIES } from "../audit/mutateBudget.ts";
 import type { VideoVisibilityTransitionPlan } from "../visibility/videoTransition.ts";
+
+/** Status-only reread kept inside the shared server-core DB boundary. */
+export async function readVideoVisibilityStatus(
+  db: ServerCoreDb,
+  videoId: string,
+): Promise<string | undefined> {
+  const row = (
+    await db
+      .select({ visibility_status: videos.visibility_status })
+      .from(videos)
+      .where(eq(videos.id, videoId))
+      .limit(1)
+  )[0];
+  return row?.visibility_status;
+}
 
 export type VideoStatusActionResult = {
   ok: boolean;
@@ -106,6 +124,20 @@ export async function executeVideoVisibilityStatusMutation<DB>(
 
   if (transition.validationError) {
     return { ok: false, message: transition.validationError };
+  }
+
+  // Reject mismatched R2/caller target vs. planned D1 transition before any side effect.
+  if (
+    (transition.targetVideoId !== undefined && transition.targetVideoId !== videoId) ||
+    (transition.targetStatus !== undefined && transition.targetStatus !== requestedStatus)
+  ) {
+    return {
+      ok: false,
+      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified",
+      traceId,
+      retryable: false,
+    };
   }
 
   // The count is a trusted, request-local server receipt, never body input.

@@ -7,8 +7,6 @@
  * them; this module never sends a notification or static-rebuild wake.
  */
 import type { Context } from "hono";
-import { eq } from "drizzle-orm";
-import { videos } from "@flamenode/db/schema";
 import {
   AuditMutationError,
   mutateWithAudit,
@@ -26,6 +24,9 @@ import {
 } from "@flamenode/server-core/visibility/videoTransition";
 import {
   executeVideoVisibilityStatusMutation,
+  readVideoVisibilityStatus,
+  type ExecuteVideoVisibilityStatusMutationInput,
+  type VideoStatusActionResult,
   type VideoVisibilityStatusMutationHost,
 } from "@flamenode/server-core/video/visibilityStatusMutation";
 import { createVideoVisibilityTransitionHost } from "./videoTransitionHost.ts";
@@ -72,19 +73,24 @@ export function createVideoVisibilityStatusMutationHost(
   const transitionHost: VideoVisibilityTransitionHost =
     createVideoVisibilityTransitionHost(c);
   const runMutation = options.mutateWithAudit ?? mutateWithAudit;
-  const mutationInput = (payload: Parameters<VideoVisibilityStatusMutationHost<ServerCoreDb>["mutate"]>[1]) => ({
-        // Only a trusted server-side snapshot/commit guard may supply this.
-        // mutateWithAudit executes it FIRST inside its single atomic D1 batch;
-        // it is not an additional preflight read or permission bypass.
-        preMutationAssertions: payload.preMutationAssertions,
-        mutationStatements: payload.mutationStatements,
-        expectedMutationChanges: payload.expectedMutationChanges,
-        audits: payload.audits,
-        ...(payload.callerQueryCount === undefined ? {} : { callerQueryCount: payload.callerQueryCount }),
-        // Intentionally no notificationWakeSource/staticRebuildWakeSource.
-        // D1 outbox rows remain durable and are drained by recovery cron.
-        preloaded: preloadedAuditContext(c),
-      });
+  const mutationInput = (payload: Parameters<VideoVisibilityStatusMutationHost<ServerCoreDb>["mutate"]>[1]) => {
+    if (!hasCommitAuthorizationAssertions(payload.preMutationAssertions)) {
+      throw new AuditMutationError("status_authorization_assertion_missing");
+    }
+    return {
+      // Only a trusted server-side snapshot/commit guard may supply this.
+      // mutateWithAudit executes it FIRST inside its single atomic D1 batch;
+      // it is not an additional preflight read or permission bypass.
+      preMutationAssertions: payload.preMutationAssertions,
+      mutationStatements: payload.mutationStatements,
+      expectedMutationChanges: payload.expectedMutationChanges,
+      audits: payload.audits,
+      ...(payload.callerQueryCount === undefined ? {} : { callerQueryCount: payload.callerQueryCount }),
+      // Intentionally no notificationWakeSource/staticRebuildWakeSource.
+      // D1 outbox rows remain durable and are drained by recovery cron.
+      preloaded: preloadedAuditContext(c),
+    };
+  };
 
   return {
     createTraceId: options.createTraceId ?? createTraceId,
@@ -126,25 +132,54 @@ export function createVideoVisibilityStatusMutationHost(
     },
     rethrowFrameworkControl: () => undefined,
     isAuditMutationError: (error) => error instanceof AuditMutationError,
-    rereadStatus: async (db, videoId) => {
-      const row = (
-        await db
-          .select({ visibility_status: videos.visibility_status })
-          .from(videos)
-          .where(eq(videos.id, videoId))
-          .limit(1)
-      )[0];
-      return row?.visibility_status;
-    },
+    rereadStatus: (db, videoId) => readVideoVisibilityStatus(db, videoId),
     isVisibilityPrecommitFailure,
     markPendingPublicReflection,
     log: (level, tag, details) => console[level](tag, details),
   };
 }
 
+type SharedHonoStatusMutationInput =
+  ExecuteVideoVisibilityStatusMutationInput<ServerCoreDb>;
+type RequiredCommitAssertions = NonNullable<
+  SharedHonoStatusMutationInput["preMutationAssertions"]
+>;
+
+export type ExecuteHonoVideoVisibilityStatusMutationInput = Omit<
+  SharedHonoStatusMutationInput,
+  "preMutationAssertions"
+> & {
+  /** Trusted admin/manage commit-time authorization assertion (required on Hono). */
+  preMutationAssertions: RequiredCommitAssertions;
+};
+
+function hasCommitAuthorizationAssertions(
+  assertions: SharedHonoStatusMutationInput["preMutationAssertions"],
+): assertions is RequiredCommitAssertions {
+  return Array.isArray(assertions) && assertions.length > 0 && assertions.every((item) => item != null);
+}
+
 export function executeHonoVideoVisibilityStatusMutation(
-  input: Parameters<typeof executeVideoVisibilityStatusMutation<ServerCoreDb>>[0],
+  input: ExecuteHonoVideoVisibilityStatusMutationInput,
   host: VideoVisibilityStatusMutationHost<ServerCoreDb>,
-) {
+): Promise<VideoStatusActionResult> {
+  if (!hasCommitAuthorizationAssertions(input.preMutationAssertions)) {
+    const traceId = host.createTraceId();
+    try {
+      host.log("warn", `[${input.logTag}] missing commit-time authorization assertion`, {
+        traceId,
+        error_code: "status_authorization_assertion_missing",
+      });
+    } catch {
+      // Best-effort diagnostics only.
+    }
+    return Promise.resolve({
+      ok: false,
+      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+      errorCode: "status_unverified",
+      traceId,
+      retryable: false,
+    });
+  }
   return executeVideoVisibilityStatusMutation(input, host);
 }

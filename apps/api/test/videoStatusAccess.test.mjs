@@ -2941,3 +2941,78 @@ test("MIG-0603 U02a: staff and link receipts require exact own-data projection b
   assert.equal(getters, 0);
   assert.equal(writes, 0);
 });
+
+test("MIG-0603 commit-time session expiry uses millisecond precision and rejects non-numeric expiry values", async () => {
+  // Ensure we are well past the start of the current second so a same-second
+  // expired timestamp (> floor(now/1000)*1000 && < now) is deterministic.
+  while (Date.now() % 1000 < 120) {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    sqlite.exec('UPDATE "user" SET is_tos_accepted=1');
+    enableStatusCostGuard(sqlite);
+    const d1 = createVideoStatusD1(sqlite);
+    const db = drizzle(d1, { schema });
+    const user = { id: "u_mgr", role: "user" };
+    const runBatch = async () => {
+      const guard = planManageVideoStatusCommitAssertion(
+        db, user, "evA", "v1", "tok-mgr", "manage_video_status", ["evA"],
+      );
+      const update = db.run(sql`UPDATE videos SET visibility_status = 'public' WHERE id = 'v1'`);
+      return db.batch([guard, update].map((stmt) => preparedStatusTestBatchItem(db, stmt)));
+    };
+
+    // 1. Expired within the current second: strictly greater than unixepoch('now') * 1000
+    //    but strictly less than the current millisecond clock.
+    const nowMs = Date.now();
+    const secondStartMs = Math.floor(nowMs / 1000) * 1000;
+    const expiredSameSecondMs = secondStartMs + 1;
+    assert.ok(expiredSameSecondMs > secondStartMs && expiredSameSecondMs < nowMs);
+    sqlite.prepare("UPDATE session SET expires = ? WHERE sessionToken = 'tok-mgr'").run(expiredSameSecondMs);
+    await assert.rejects(
+      runBatch(),
+      /malformed JSON|not-valid-json/,
+      "session expired earlier within the same second must be rejected at commit time",
+    );
+    assert.equal(
+      sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
+      "pending",
+    );
+
+    // 2. Exact expiry boundary (expires <= commit nowMs) must be rejected.
+    sqlite.prepare("UPDATE session SET expires = ? WHERE sessionToken = 'tok-mgr'").run(Date.now());
+    await assert.rejects(
+      runBatch(),
+      /malformed JSON|not-valid-json/,
+      "session at exact expiry timestamp (expires <= nowMs) must be rejected",
+    );
+
+    // 3. Invalid non-numeric storage classes must be rejected despite SQLite type ordering (TEXT/BLOB > INTEGER).
+    for (const [label, sqlUpdate] of [
+      ["text digits with suffix", "UPDATE session SET expires = '99999999999999ms' WHERE sessionToken = 'tok-mgr'"],
+      ["empty text", "UPDATE session SET expires = '' WHERE sessionToken = 'tok-mgr'"],
+      ["text non-numeric", "UPDATE session SET expires = 'not-a-timestamp' WHERE sessionToken = 'tok-mgr'"],
+      ["blob value", "UPDATE session SET expires = X'39393939' WHERE sessionToken = 'tok-mgr'"],
+    ]) {
+      sqlite.exec(sqlUpdate);
+      await assert.rejects(
+        runBatch(),
+        /malformed JSON|not-valid-json/,
+        `invalid session expiry (${label}) must be rejected`,
+      );
+    }
+
+    // 4. Valid future millisecond timestamp commits cleanly.
+    sqlite.prepare("UPDATE session SET expires = ? WHERE sessionToken = 'tok-mgr'").run(Date.now() + 5_000);
+    await runBatch();
+    assert.equal(
+      sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
+      "public",
+      "session expiring in the future must authorize commit",
+    );
+  } finally {
+    sqlite.close();
+  }
+});

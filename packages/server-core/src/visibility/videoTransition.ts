@@ -69,6 +69,10 @@ export type VideoVisibilityTransitionContext =
 type VideoRow = typeof videos.$inferSelect;
 
 export type VideoVisibilityTransitionPlan = {
+  /** Bound target video ID from the planner so R2 fence and D1 DML cannot diverge. */
+  targetVideoId?: string;
+  /** Bound target status from the planner so caller arguments cannot diverge. */
+  targetStatus?: string;
   mutationStatements: BatchItem<"sqlite">[];
   expectedMutationChanges: (number | null)[];
   audits: WriteAuditLogInput[];
@@ -183,6 +187,8 @@ export async function planVideoVisibilityTransition(
   );
   if (!publicEligibility.ok) {
     return {
+      targetVideoId: input.video.id,
+      targetStatus: input.nextStatus,
       mutationStatements: [],
       expectedMutationChanges: [],
       audits: [],
@@ -328,6 +334,8 @@ export async function planVideoVisibilityTransition(
     : [];
 
   return {
+    targetVideoId: input.video.id,
+    targetStatus: input.nextStatus,
     mutationStatements,
     expectedMutationChanges,
     audits,
