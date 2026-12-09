@@ -1,4 +1,4 @@
-/** MIG-0736 U02b: Worker monitoring display port, unmounted until Admin shell owner releases router. */
+/** MIG-0736 U02b: Worker monitoring screen mounted at /admin/workers under guarded AdminLayout. */
 import * as React from "react";
 import type { AdminWorkersResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";

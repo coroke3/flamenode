@@ -1,4 +1,4 @@
-/** MIG-0736 U02c: isolated integrity screen; backend parity/route mount waits for MIG-0626. */
+/** MIG-0736 U02c: Mounted at /admin/health/integrity under guarded AdminLayout; explicit run backend/per-check integration remains deferred to PR #505 (MIG-0626). */
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import { AdminIntegrityResponseSchema, type AdminIntegrityResponse } from "@flamenode/contracts";
@@ -290,7 +290,7 @@ export function AdminIntegrityCandidateView({ data, shouldRun, onRefresh }: {
 /**
  * MIG-0736 U03b staged controller. Use the canonical shared schema by
  * default; the current pre-run-only schema rejects a catalog before any
- * selected check. The route remains unregistered until MIG-0626 acceptance.
+ * selected check. This candidate controller remains unregistered until MIG-0626 acceptance.
  * Schema injection is retained only for isolated pre-integration fixtures.
  * Explicit reruns use a new read key, hiding the preceding complete receipt
  * before the new collection starts, even if a transient request fails.

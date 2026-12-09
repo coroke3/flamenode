@@ -1,4 +1,4 @@
-/** MIG-0736 U01. Not mounted until the Ops Admin shell and diagnostic back end are ready. */
+/** MIG-0736 U01: Mounted at /admin/health under guarded AdminLayout; deep per-check backend integration remains deferred to PR #505 (MIG-0626). */
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminHealthResponse } from "@flamenode/contracts";
