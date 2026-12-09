@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { dom, flush, ok } from "./helpers.mjs";
 
 const { getEditPermissions, encodeCollaboratorVideoId, validEditPermissionsReceipt } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
-const { Permissions, permissionsReadScopeKey, createPermissionDocumentRetirement, permissionDocumentRetirementFor } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
+const { Permissions, permissionsReadScopeKey, createPermissionDocumentRetirement, permissionDocumentRetirementFor, createPermissionWriteRegistry } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
 const { notificationUrlEnvFromBuild } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
 const managerHostForTest = {
@@ -18,7 +18,7 @@ const res = (status, body = null) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
 });
 
-async function mountPermissions(path, load, reload = () => {}, hostAdapterForTest) {
+async function mountPermissions(path, load, reload = () => {}, hostAdapterForTest, writeRegistryForTest = createPermissionWriteRegistry()) {
   const container = dom.window.document.createElement("div");
   const root = createRoot(container);
   const retirementForTest = createPermissionDocumentRetirement();
@@ -29,12 +29,12 @@ async function mountPermissions(path, load, reload = () => {}, hostAdapterForTes
         React.createElement(Route, {
           path: "/dashboard/edit/:id/permissions",
           element: React.createElement(Permissions, {
-            load, reload, hostAdapterForTest, retirementForTest, retirementEventsForTest,
+            load, reload, hostAdapterForTest, retirementForTest, retirementEventsForTest, writeRegistryForTest,
           }),
         }))));
   });
   await flush();
-  return { container, retirementEvents: retirementEventsForTest, unmount: () => act(async () => root.unmount()) };
+  return { container, retirementEvents: retirementEventsForTest, writeRegistry: writeRegistryForTest, unmount: () => act(async () => root.unmount()) };
 }
 
 async function press(container, label) {
@@ -563,12 +563,14 @@ test("MIG-0715 U02 preserves explicit 409/403 denial and distinguishes network/a
     videoId: "v", xUserId: "valid", displayName: "A",
     canEdit: true, notify: false,
   };
-  for (const [status, data] of [
-    [409, { ok: false, message: "競合しています。" }],
-    [403, { ok: false, message: "権限がありません。" }],
+  for (const [status, data, expected] of [
+    [400, { ok: false, message: "入力不正です。" }, { status: "ok", data: { ok: false, message: "入力不正です。" } }],
+    [409, { ok: false, message: "競合しています。" }, { status: "ok", data: { ok: false, message: "競合しています。" } }],
+    [403, { ok: false, message: "権限がありません。" }, { status: "forbidden", message: "権限がありません。" }],
+    [404, { ok: false, message: "作品が見つかりません。" }, { status: "not_found", message: "作品が見つかりません。" }],
   ]) {
     assert.deepEqual(await upsertVideoCollaborator(payload, async () => writeResponse(status, data)),
-      { status: "ok", data }, "valid API denials remain visible");
+      expected, "valid API denials preserve distinct authz vs conflict/validation statuses");
   }
   assert.equal((await upsertVideoCollaborator(payload, async () => writeResponse(401, { ok: true }))).status, "anonymous");
   assert.equal((await upsertVideoCollaborator(payload, async () => writeResponse(500, { ok: true }))).status, "unavailable");
@@ -1335,7 +1337,7 @@ test("MIG-0715: a redirect or followed redirect cannot acknowledge a collaborato
     assert.deepEqual(await call(async (_url, init) => {
       assert.equal(init.redirect, "error");
       return writeResponse(403, { ok: false, message: "denied" });
-    }), { status: "ok", data: { ok: false, message: "denied" } });
+    }), { status: "forbidden", message: "denied" });
     assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
   }
 });
@@ -1360,10 +1362,14 @@ test("MIG-0715: 5xx collaborator receipts are unknown even with a denial envelop
         assert.equal(bodyReads, 0, "5xx cannot acknowledge a write");
       }
     }
-    for (const status of [400, 403, 409, 422]) {
+    for (const status of [400, 403, 404, 409, 422]) {
       const denial = { ok: false, message: "explicit denial" };
-      assert.deepEqual(await call(async () => writeResponse(status, denial)),
-        { status: "ok", data: denial });
+      const expected = status === 403
+        ? { status: "forbidden", message: denial.message }
+        : status === 404
+          ? { status: "not_found", message: denial.message }
+          : { status: "ok", data: denial };
+      assert.deepEqual(await call(async () => writeResponse(status, denial)), expected);
     }
     assert.deepEqual(await call(async () => writeResponse(401, { ok: false })), { status: "anonymous" });
     assert.deepEqual(await call(async () => writeResponse(200, { ok: true, videoId: "v" })), { status: "ok", data: { ok: true, videoId: "v" } });
@@ -1453,7 +1459,7 @@ test("MIG-0715 U04 candidate: only exact-resource final collaborator acknowledge
     const success = { ok: true, videoId: "v", unchanged: 1 };
     assert.deepEqual(await call(async () => writeResponse(200, success)), { status: "ok", data: success });
     assert.deepEqual(await call(async () => writeResponse(403, { ok: false, message: "denied" })),
-      { status: "ok", data: { ok: false, message: "denied" } });
+      { status: "forbidden", message: "denied" });
   }
 });
 
@@ -1889,7 +1895,8 @@ test("MIG-0715 SA-082/084: only complete JSON 4xx receipts establish a definite 
           return {status,ok:false,redirected:false,type:"basic",headers,
             json:async()=>{reads++;return denial}};
         });
-        assert.deepEqual(result,valid?{status:"ok",data:denial}:{status:"unavailable"});
+        const expected=!valid?{status:"unavailable"}:status===403?{status:"forbidden",message:denial.message}:status===404?{status:"not_found",message:denial.message}:{status:"ok",data:denial};
+        assert.deepEqual(result,expected);
         assert.equal(requests,1);
         assert.equal(reads,valid?1:0,"invalid denial must not consume a body or allow resubmission");
       }
@@ -1961,7 +1968,7 @@ test("MIG-0715 SA-082/084: only a direct 401 retires the session without reading
             requests++;assert.equal(init.redirect,"error");
             return {type,redirected,ok,status,headers:new Headers({"content-type":"application/json"}),json:async()=>{reads++;return payload}};
           });
-          const expected=!direct?{status:"unavailable"}:status===401?{status:"anonymous"}:{status:"ok",data:payload};
+          const expected=!direct?{status:"unavailable"}:status===401?{status:"anonymous"}:status===403?{status:"forbidden",message:payload.message}:{status:"ok",data:payload};
           assert.deepEqual(result,expected);
           assert.equal(requests,1);
           assert.equal(reads,direct&&status!==401?1:0);
@@ -1996,5 +2003,266 @@ test("MIG-0715 U03b: direct write 401 evicts the whole permission receipt withou
       const next=new URL(link.href,"https://flamenode.test").searchParams.get("next");
       assert.equal(next,"/dashboard/edit/A/permissions");
     }finally{await m.unmount();globalThis.fetch=previousFetch}
+  }
+});
+
+
+test("MIG-0715 U03b: write-side 403/404 immediately retires parent private inventory and re-enables only after fresh GET", async () => {
+  for (const [httpStatus, message, expectedHeading] of [
+    [403, "編集権限がありません。", /編集権限がありません/],
+    [404, "対象の作品が見つかりません。", /ページが見つかりません/],
+  ]) {
+    for (const operation of ["grant", "revoke"]) {
+      const previousFetch = globalThis.fetch;
+      let writes = 0, loads = 0;
+      const firstReceipt = permissionReceipt("A", "revoked-secret");
+      firstReceipt.privilegeMode = "admin";
+      firstReceipt.publicMembers = [{ x_user_id: "second", display_name: "公開メンバー", role: null, can_edit: 0 }];
+      const freshReceipt = permissionReceipt("A", "reauthorized-fresh");
+      freshReceipt.privilegeMode = "admin";
+      freshReceipt.publicMembers = [{ x_user_id: "second", display_name: "公開メンバー", role: null, can_edit: 0 }];
+      const load = async () => {
+        loads++;
+        if (loads === 1) return ok(firstReceipt);
+        if (loads === 2) return ok({ kind: "no_access", privilegeMode: "normal" });
+        return ok(freshReceipt);
+      };
+      globalThis.fetch = async (_path, init) => {
+        writes++;
+        assert.equal(init.method, operation === "grant" ? "PUT" : "POST");
+        return res(httpStatus, { ok: false, message });
+      };
+      const m = await mountPermissions("/dashboard/edit/A/permissions?privileged=admin", load, undefined, managerHostForTest);
+      try {
+        assert.ok(m.container.querySelector("#video-collab-perms"));
+        assert.ok(m.container.querySelector("nav[aria-label='作品管理メニュー']"));
+        await press(m.container, operation === "grant" ? "公開メンバー @second" : "変更");
+        await press(m.container, operation === "grant" ? "付与のみ" : "解除する");
+        assert.equal(writes, 1);
+        assert.equal(loads, 1, "403/404 must retire immediately without auto-refreshing");
+        assert.match(m.container.textContent, expectedHeading);
+        assert.ok(m.container.textContent.includes(message));
+        assert.doesNotMatch(m.container.textContent, /revoked-secret|共同編集者|編集できる人を管理/);
+        assert.equal(m.container.querySelector("#video-collab-perms,nav"), null);
+        assert.deepEqual([...m.container.querySelectorAll("button")].map((b) => b.textContent.trim()), ["再取得"]);
+        // Fresh GET returning no_access keeps controls retired.
+        await press(m.container, "再取得");
+        assert.equal(loads, 2);
+        assert.equal(writes, 1);
+        assert.match(m.container.textContent, /編集権限がありません/);
+        assert.equal(m.container.querySelector("#video-collab-perms,nav"), null);
+      } finally {
+        await m.unmount();
+        globalThis.fetch = previousFetch;
+      }
+
+      // Fresh authorized GET after 403/404 reopens controls with fresh data.
+      let loads2 = 0, writes2 = 0;
+      const load2 = async () => {
+        loads2++;
+        return ok(loads2 === 1 ? firstReceipt : freshReceipt);
+      };
+      globalThis.fetch = async () => {
+        writes2++;
+        return res(httpStatus, { ok: false, message });
+      };
+      const m2 = await mountPermissions("/dashboard/edit/A/permissions?privileged=admin", load2, undefined, managerHostForTest);
+      try {
+        await press(m2.container, operation === "grant" ? "公開メンバー @second" : "変更");
+        await press(m2.container, operation === "grant" ? "付与のみ" : "解除する");
+        assert.equal(m2.container.querySelector("#video-collab-perms"), null);
+        await press(m2.container, "再取得");
+        assert.equal(loads2, 2);
+        assert.equal(writes2, 1);
+        assert.ok(m2.container.querySelector("#video-collab-perms"));
+        assert.match(m2.container.textContent, /reauthorized-fresh/);
+        assert.doesNotMatch(m2.container.textContent, /revoked-secret/);
+        assert.equal([...m2.container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, false);
+      } finally {
+        await m2.unmount();
+        globalThis.fetch = previousFetch;
+      }
+    }
+  }
+});
+
+test("MIG-0715 U03b: pending write stays fenced across privilege-mode and route remounts until settlement and subsequent authorized read", async () => {
+  const previousFetch = globalThis.fetch;
+  const writeRegistry = createPermissionWriteRegistry();
+  const retirementForTest = createPermissionDocumentRetirement();
+  const retirementEventsForTest = new dom.window.EventTarget();
+  let loads = 0;
+  let writes = 0;
+  let resolveWrite;
+  const load = async ({ videoId, privilegeModes }) => {
+    loads++;
+    const receipt = permissionReceipt(videoId, `load-${loads}`);
+    receipt.privilegeMode = privilegeModes[0] === "admin" ? "admin" : privilegeModes[0] === "event" ? "event" : "normal";
+    receipt.publicMembers = [{ x_user_id: "second", display_name: "公開メンバー", role: null, can_edit: 0 }];
+    return ok(receipt);
+  };
+  globalThis.fetch = () => {
+    writes++;
+    return new Promise((resolve) => { resolveWrite = resolve; });
+  };
+  let navigateTo;
+  function NavProbe() {
+    navigateTo = useNavigate();
+    return null;
+  }
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions?privileged=admin"] },
+          React.createElement(NavProbe),
+          React.createElement(Routes, null,
+            React.createElement(Route, { path: "/dashboard", element: React.createElement("div", null, "dashboard-home") }),
+            React.createElement(Route, {
+              path: "/dashboard/edit/:id/permissions",
+              element: React.createElement(Permissions, {
+                load,
+                hostAdapterForTest: managerHostForTest,
+                retirementForTest,
+                retirementEventsForTest,
+                writeRegistryForTest: writeRegistry,
+              }),
+            }))),
+      );
+    });
+    await flush();
+    assert.equal(loads, 1);
+    assert.ok(container.querySelector("#video-collab-perms"));
+
+    // Start first write and hold its response pending.
+    await press(container, "変更");
+    await press(container, "解除する");
+    assert.equal(writes, 1);
+    assert.equal(typeof resolveWrite, "function");
+
+    // 1) Remount via privilege query change while first write is still pending.
+    await act(async () => { navigateTo("/dashboard/edit/A/permissions?privileged=event"); });
+    await flush();
+    assert.equal(loads, 2, "fresh GET completed before original mutation settled");
+    assert.ok(container.querySelector("#video-collab-perms"));
+    const changeBtnAfterQuery = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更"));
+    const grantBtnAfterQuery = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("公開メンバー @second"));
+    assert.equal(changeBtnAfterQuery.disabled, true, "second write must stay blocked while first is pending across query remount");
+    assert.equal(grantBtnAfterQuery.disabled, true);
+    assert.match(container.textContent, /前の編集権限の変更が処理中です/);
+    await press(container, "変更");
+    assert.equal(writes, 1, "must not dispatch a second write during pending remount");
+
+    // 2) Navigate away and back while first write is STILL pending.
+    await act(async () => { navigateTo("/dashboard"); });
+    await flush();
+    assert.match(container.textContent, /dashboard-home/);
+    await act(async () => { navigateTo("/dashboard/edit/A/permissions?privileged=admin"); });
+    await flush();
+    assert.equal(loads, 3);
+    assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, true);
+    await press(container, "変更");
+    assert.equal(writes, 1, "must not dispatch a second write after route away-and-back remount");
+
+    // 3) Settle first write with 200 ok; writes must STILL stay blocked until a subsequent authorized read completes.
+    await act(async () => {
+      resolveWrite(res(200, { ok: true, videoId: "A", message: "解除しました。" }));
+    });
+    await flush();
+    assert.equal(
+      [...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled,
+      true,
+      "GET completed before settlement cannot reopen writes",
+    );
+    assert.match(container.textContent, /前の編集権限の変更が完了しました/);
+    await press(container, "変更");
+    assert.equal(writes, 1);
+
+    // 4) Perform a subsequent authorized read started AFTER settlement -> reopens writes.
+    await press(container, "最新の一覧を再取得");
+    assert.equal(loads, 4);
+    assert.equal(writes, 1);
+    assert.equal(
+      [...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled,
+      false,
+      "subsequent post-settlement authorized read reopens writes",
+    );
+  } finally {
+    if (resolveWrite) resolveWrite(res(200, { ok: true, videoId: "A" }));
+    await act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("MIG-0715 U03b: unknown outcome stays fenced across same-authority remounts and fresh GETs without blocking other videos or authorities", async () => {
+  const previousFetch = globalThis.fetch;
+  const writeRegistry = createPermissionWriteRegistry();
+  const retirementForTest = createPermissionDocumentRetirement();
+  const retirementEventsForTest = new dom.window.EventTarget();
+  let loads = 0;
+  let writes = 0;
+  let rejectWrite;
+  const load = async ({ videoId }) => {
+    loads++;
+    const receipt = permissionReceipt(videoId, `u-${loads}`);
+    receipt.publicMembers = [{ x_user_id: "second", display_name: "公開メンバー", role: null, can_edit: 0 }];
+    return ok(receipt);
+  };
+  globalThis.fetch = () => {
+    writes++;
+    return new Promise((_resolve, reject) => { rejectWrite = reject; });
+  };
+  let navigateTo;
+  function NavProbe() {
+    navigateTo = useNavigate();
+    return null;
+  }
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  let adapter = managerHostForTest;
+  const renderTree = () => React.createElement(MemoryRouter, { initialEntries: ["/dashboard/edit/A/permissions?privileged=admin"] },
+    React.createElement(NavProbe),
+    React.createElement(Routes, null,
+      React.createElement(Route, {
+        path: "/dashboard/edit/:id/permissions",
+        element: React.createElement(Permissions, {
+          load,
+          hostAdapterForTest: adapter,
+          retirementForTest,
+          retirementEventsForTest,
+          writeRegistryForTest: writeRegistry,
+        }),
+      })));
+  try {
+    await act(async () => { root.render(renderTree()); });
+    await flush();
+    await press(container, "変更");
+    await press(container, "解除する");
+    assert.equal(writes, 1);
+
+    // Remount to another privilege mode while pending, then fail with unknown network error.
+    await act(async () => { navigateTo("/dashboard/edit/A/permissions?privileged=event"); });
+    await flush();
+    await act(async () => { rejectWrite(Error("connection reset")); });
+    await flush();
+    assert.match(container.textContent, /処理結果を確認できませんでした/);
+    assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, true);
+
+    // Remount back to admin (fresh GET): unknown outcome must STAY fenced.
+    await act(async () => { navigateTo("/dashboard/edit/A/permissions?privileged=admin"); });
+    await flush();
+    assert.match(container.textContent, /処理結果を確認できませんでした/);
+    assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, true);
+    await press(container, "変更");
+    assert.equal(writes, 1, "unknown outcome must remain fenced across remounts and fresh GETs");
+
+    // Different video under same authority is NOT blocked.
+    await act(async () => { navigateTo("/dashboard/edit/B/permissions"); });
+    await flush();
+    assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, false);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
   }
 });

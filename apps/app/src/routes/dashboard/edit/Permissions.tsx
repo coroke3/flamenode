@@ -2,7 +2,13 @@ import * as React from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import type { EditPermissionsResponse } from "@flamenode/contracts";
 import { getEditPermissions, validEditPermissionsReceipt, type EditPermissionsReadResult } from "../../../api/videoCollaborators.js";
-import { VideoCollabPermsManager } from "../../../components/VideoCollabPermsManager.js";
+import {
+  VideoCollabPermsManager,
+  createPermissionWriteRegistry,
+  IDLE_PERMISSION_WRITE_STATE,
+  type PermissionWriteRegistry,
+} from "../../../components/VideoCollabPermsManager.js";
+export { createPermissionWriteRegistry };
 import type { NotificationUrlEnv, NotificationRuntimeMode } from "../../../lib/videoPermissionNotification.js";
 import { AuthUnavailable, BannedNotice, LoginRequired, SessionLoading } from "../../guard.js";
 import { AppLink, useDocumentTitle } from "../../ui/AppLink.js";
@@ -10,12 +16,20 @@ import { Icon } from "../../ui/Icon.js";
 import { ACTIVE_X_CHANGED_EVENT } from "../../../lib/activeXSwitchEvents.js";
 import { videoPageHref } from "../../../lib/youtubeId.js";
 
-type LoadState = { status: "loading" } | EditPermissionsReadResult;
+type LoadState =
+  | { status: "loading" }
+  | { status: "write_denied"; reason: "forbidden" | "not_found"; message?: string }
+  | EditPermissionsReadResult;
 type ManagerHostInput = {
   authorityKey: string;
   notificationUrlEnv: NotificationUrlEnv & { NODE_ENV: NotificationRuntimeMode };
 };
-type ManagerHost = ManagerHostInput & { onRefresh: () => void; onSessionLost?: () => void };
+type ManagerHost = ManagerHostInput & {
+  onRefresh: () => void;
+  onSessionLost?: () => void;
+  onAccessDenied?: (reason: "forbidden" | "not_found", message?: string) => void;
+  writeRegistry?: PermissionWriteRegistry;
+};
 
 const reloadDocument = () => window.location.reload();
 
@@ -74,6 +88,18 @@ export function permissionDocumentRetirementFor(doc: Document): PermissionDocume
   return retirement;
 }
 
+const permissionWriteRegistries = new WeakMap<Document, PermissionWriteRegistry>();
+const serverWriteRegistry = createPermissionWriteRegistry();
+
+export function permissionWriteRegistryFor(doc: Document): PermissionWriteRegistry {
+  let registry = permissionWriteRegistries.get(doc);
+  if (!registry) {
+    registry = createPermissionWriteRegistry();
+    permissionWriteRegistries.set(doc, registry);
+  }
+  return registry;
+}
+
 
 /** Scope a committed private read to the exact resource, ordered query tuple
  * and host authority generation. The host key is opaque, non-secret, and
@@ -93,6 +119,7 @@ export function Permissions({
   hostAdapterForTest,
   retirementForTest,
   retirementEventsForTest,
+  writeRegistryForTest,
 }: {
   load?: typeof getEditPermissions;
   reload?: () => void;
@@ -101,6 +128,8 @@ export function Permissions({
   /** Isolate document lifetimes in mounted tests, never set by the live router. */
   retirementForTest?: PermissionDocumentRetirement;
   retirementEventsForTest?: EventTarget;
+  /** Isolate host-owned write registry in mounted tests, never set by the live router. */
+  writeRegistryForTest?: PermissionWriteRegistry;
 }): React.ReactElement {
   useDocumentTitle("編集権限の管理");
   const { id } = useParams<{ id: string }>();
@@ -113,6 +142,8 @@ export function Permissions({
   // production host; this fence is not a global authorization decision.
   const retirement = retirementForTest ?? (typeof document === "undefined"
     ? serverRetirement : permissionDocumentRetirementFor(document));
+  const writeRegistry = writeRegistryForTest ?? (typeof document === "undefined"
+    ? serverWriteRegistry : permissionWriteRegistryFor(document));
   const documentRetired = React.useSyncExternalStore(
     retirement.subscribe, retirement.isRetired, serverNotRetired,
   );
@@ -152,17 +183,33 @@ export function Permissions({
   // of the test host. An ordinary refetch or new adapter object with the
   // same opaque key does not invalidate the current read.
   const readScope = permissionsReadScopeKey(id, modes, hostAdapterForTest?.authorityKey);
-  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} hostAdapterForTest={hostAdapterForTest} retirement={retirement} />;
+  return <PermissionsForResource key={readScope} id={id} modes={modes} load={load} hostAdapterForTest={hostAdapterForTest} retirement={retirement} writeRegistry={writeRegistry} />;
 }
 
-function PermissionsForResource({ id, modes, load, hostAdapterForTest, retirement }: {
+function PermissionsForResource({ id, modes, load, hostAdapterForTest, retirement, writeRegistry }: {
   id: string;
   modes: readonly string[];
   load: typeof getEditPermissions;
   hostAdapterForTest?: ManagerHostInput;
   retirement: PermissionDocumentRetirement;
+  writeRegistry: PermissionWriteRegistry;
 }): React.ReactElement {
   const queryKey = JSON.stringify(modes);
+  const authorityKey = hostAdapterForTest?.authorityKey;
+  const subscribeWriteState = React.useCallback(
+    (listener: () => void) =>
+      authorityKey ? writeRegistry.subscribe(authorityKey, id, listener) : () => {},
+    [writeRegistry, authorityKey, id],
+  );
+  const getWriteState = React.useCallback(
+    () => (authorityKey ? writeRegistry.getState(authorityKey, id) : IDLE_PERMISSION_WRITE_STATE),
+    [writeRegistry, authorityKey, id],
+  );
+  const writeState = React.useSyncExternalStore(
+    subscribeWriteState,
+    getWriteState,
+    () => IDLE_PERMISSION_WRITE_STATE,
+  );
   const [snapshot, setSnapshot] = React.useState<{ loader: typeof load; result: LoadState }>({
     loader: load,
     result: { status: "loading" },
@@ -173,6 +220,12 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest, retiremen
   const [refreshFailed, setRefreshFailed] = React.useState(false);
   const [sessionLost, setSessionLost] = React.useState(false);
   const sessionLostRef = React.useRef(false);
+  const isSessionLostNow = React.useCallback(
+    () =>
+      sessionLostRef.current ||
+      (authorityKey ? writeRegistry.getState(authorityKey, id).status === "session_lost" : false),
+    [authorityKey, writeRegistry, id],
+  );
   const onSessionLost = React.useCallback(() => {
     sessionLostRef.current = true;
     setSessionLost(true);
@@ -180,21 +233,36 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest, retiremen
     setRefreshing(false);
     setRefreshFailed(false);
   }, [load]);
+  const onAccessDenied = React.useCallback(
+    (reason: "forbidden" | "not_found", message?: string) => {
+      // Immediately retire private inventory and write controls on write-side 403/404.
+      setSnapshot({ loader: load, result: { status: "write_denied", reason, message } });
+      setRefreshing(false);
+      setRefreshFailed(false);
+    },
+    [load],
+  );
   const onRefresh = React.useCallback(() => {
-    if (sessionLostRef.current || retirement.isRetired()) return;
+    if (isSessionLostNow() || retirement.isRetired()) return;
     setRefreshing(true);
     setRefreshFailed(false);
     setRefreshKey((value) => value + 1);
-  }, [retirement]);
+  }, [isSessionLostNow, retirement]);
 
   React.useEffect(() => {
-    if (sessionLostRef.current || retirement.isRetired()) return;
+    if (isSessionLostNow() || retirement.isRetired()) return;
     const controller = new AbortController();
-    const inactive = () => controller.signal.aborted || sessionLostRef.current || retirement.isRetired();
+    const inactive = () => controller.signal.aborted || isSessionLostNow() || retirement.isRetired();
+    const currentWriteStatus = authorityKey ? writeRegistry.getState(authorityKey, id).status : "idle";
+    // Capture a post-settlement read token before dispatching GET. A read
+    // started while a write is still pending receives null and cannot reopen writes.
+    const readToken = authorityKey ? writeRegistry.captureReadToken(authorityKey, id) : null;
     // A post-write refresh keeps the last committed read view on screen instead
     // of flashing SessionLoading. The manager is hidden while the receipt is
     // refreshed; only a fresh authorized, non-truncated receipt re-enables it.
-    const preservePrevious = refreshKey > 0 && state.status === "ok";
+    // Never preserve private inventory after a write-side access denial.
+    const preservePrevious =
+      refreshKey > 0 && state.status === "ok" && currentWriteStatus !== "access_denied";
     if (!preservePrevious) setSnapshot({ loader: load, result: { status: "loading" } });
     Promise.resolve()
       .then(() => {
@@ -216,6 +284,14 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest, retiremen
             setRefreshFailed(true);
             return;
           }
+          if (
+            authorityKey &&
+            ownedResult.status === "ok" &&
+            ownedResult.data.kind === "ok" &&
+            !ownedResult.data.truncated
+          ) {
+            writeRegistry.confirmAuthorizedRead(authorityKey, id, readToken);
+          }
           setSnapshot({ loader: load, result: ownedResult });
           setRefreshing(false);
           setRefreshFailed(false);
@@ -236,11 +312,43 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest, retiremen
     // Capture the committed view at the refresh boundary; refreshKey is the trigger.
     // Exact ordered values (including duplicates) are represented by queryKey.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, queryKey, load, refreshKey, sessionLost, retirement]);
+  }, [id, queryKey, load, refreshKey, sessionLost, retirement, authorityKey, writeRegistry]);
 
-  if (sessionLost) return <LoginRequired next={"/dashboard/edit/" + encodeURIComponent(id) + "/permissions"} />;
+  if (sessionLost || writeState.status === "session_lost") {
+    return <LoginRequired next={"/dashboard/edit/" + encodeURIComponent(id) + "/permissions"} />;
+  }
 
   if (state.status === "loading") return <SessionLoading />;
+  if (
+    state.status === "write_denied" ||
+    (writeState.status === "access_denied" && state.status === "ok" && state.data.kind === "ok")
+  ) {
+    const retiredWriteDenial =
+      state.status === "write_denied"
+        ? state
+        : writeState.status === "access_denied"
+          ? { reason: writeState.reason, message: writeState.message }
+          : { reason: "forbidden" as const, message: undefined };
+    return (
+      <div className="fn-public-container fn-page fn-guard-shell">
+        <div className="fn-empty fn-guard-card">
+          <h1 className="fn-guard-title">
+            {retiredWriteDenial.reason === "not_found"
+              ? "ページが見つかりません"
+              : "編集権限がありません"}
+          </h1>
+          <p className="fn-empty-message" role="alert">
+            {retiredWriteDenial.message
+              ? `${retiredWriteDenial.message} 安全のため、以前の権限情報と変更操作を非表示にしました。再度確認するには再取得してください。`
+              : "編集権限の更新が拒否されました。安全のため、以前の権限情報と変更操作を非表示にしました。再度確認するには再取得してください。"}
+          </p>
+          <button type="button" className="fn-btn fn-btn-ghost fn-btn-sm fn-mt-md" onClick={onRefresh} disabled={refreshing}>
+            再取得
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (state.status === "invalid") {
     return (
       <div className="fn-public-container fn-page fn-guard-shell">
@@ -262,7 +370,7 @@ function PermissionsForResource({ id, modes, load, hostAdapterForTest, retiremen
   if (state.status === "not_found") return <NotFound />;
   // The live route does not pass this adapter until MIG-0650 is DONE.
   const managerHost: ManagerHost | undefined = hostAdapterForTest
-    ? { ...hostAdapterForTest, onRefresh, onSessionLost }
+    ? { ...hostAdapterForTest, onRefresh, onSessionLost, onAccessDenied, writeRegistry }
     : undefined;
   return (
     <PermissionsReadView
@@ -379,6 +487,8 @@ export function PermissionsReadView({
                 notificationUrlEnv={managerHost.notificationUrlEnv}
                 onRefresh={managerHost.onRefresh}
                 onSessionLost={managerHost.onSessionLost}
+                onAccessDenied={managerHost.onAccessDenied}
+                writeRegistry={managerHost.writeRegistry}
               />
             ) : (
               <>

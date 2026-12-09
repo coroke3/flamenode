@@ -120,19 +120,67 @@ test("MIG-0715 U03 revoke preserves public membership and passes no notification
   } finally { globalThis.fetch = priorFetch; }
 });
 
-test("MIG-0715 U03 rejected permissions show Hono message and never report a refresh", async () => {
+test("MIG-0715 U03 validation and conflict denials show Hono message, keep controls enabled, and never refresh", async () => {
   const priorFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    ok: false, message: "権限がありません。",
-  }), { status: 403, headers: { "content-type": "application/json" } });
   try {
-    const m = await mount();
-    await press(button(m.container, "変更"));
-    await press(button(m.container, "解除する"));
-    assert.match(m.container.textContent, /権限がありません/);
-    assert.equal(m.refreshed, 0);
-    assert.equal(button(m.container, "変更").disabled, false, "explicit denial is a known outcome");
-    await m.unmount();
+    for (const [status, message] of [
+      [400, "入力内容を確認してください。"],
+      [409, "他の変更と競合しました。"],
+    ]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({
+        ok: false, message,
+      }), { status, headers: { "content-type": "application/json" } });
+      const m = await mount();
+      try {
+        await press(button(m.container, "変更"));
+        await press(button(m.container, "解除する"));
+        assert.ok(m.container.textContent.includes(message));
+        assert.equal(m.refreshed, 0);
+        assert.equal(button(m.container, "変更").disabled, false, "typed validation/conflict denial keeps controls enabled");
+      } finally { await m.unmount(); }
+    }
+  } finally { globalThis.fetch = priorFetch; }
+});
+
+test("MIG-0715 U03: write-side 403 and 404 immediately retire standalone private inventory and controls", async () => {
+  const priorFetch = globalThis.fetch;
+  try {
+    for (const [status, reason, message] of [
+      [403, "forbidden", "権限がありません。"],
+      [404, "not_found", "対象の作品が見つかりません。"],
+    ]) {
+      for (const host of ["absent", "normal", "throws"]) {
+        let writes = 0, sessionLost = 0;
+        const deniedCalls = [];
+        globalThis.fetch = async () => {
+          writes++;
+          return new Response(JSON.stringify({ ok: false, message }), {
+            status, headers: { "content-type": "application/json" },
+          });
+        };
+        const m = await mount({
+          onSessionLost: () => { sessionLost++; },
+          onAccessDenied: host === "absent" ? undefined : (r, msg) => {
+            deniedCalls.push({ reason: r, message: msg });
+            if (host === "throws") throw Error("host");
+          },
+        });
+        try {
+          await press(button(m.container, "変更"));
+          await press(button(m.container, "解除する"));
+          assert.equal(writes, 1);
+          assert.equal(m.refreshed, 0);
+          assert.equal(sessionLost, 0, "403/404 must not trigger onSessionLost");
+          assert.deepEqual(deniedCalls, host === "absent" ? [] : [{ reason, message }]);
+          assert.equal(m.container.querySelector("button,input,form,#video-collab-perms"), null);
+          assert.ok(m.container.textContent.includes(message));
+          assert.doesNotMatch(m.container.textContent, /共同作者|公開メンバー/);
+          await m.rerender({ videoTitle: "same-owner-refresh", subjects: [editor({ display_name: "replacement" })] });
+          assert.equal(m.container.querySelector("button,input,#video-collab-perms"), null);
+          assert.equal(writes, 1);
+        } finally { await m.unmount(); }
+      }
+    }
   } finally { globalThis.fetch = priorFetch; }
 });
 
@@ -508,7 +556,7 @@ test("MIG-0715 U03: direct write 401 retires standalone manager even if host is 
 test("MIG-0715 U03: non-401 JSON cannot forge session loss and a retired 401 cannot affect new authority",async()=>{
   const prior=globalThis.fetch;
   let lost=0,writes=0,resolveOld;
-  globalThis.fetch=async()=>{writes++;return new Response(JSON.stringify({ok:false,message:"known denial",sessionLost:true}),{status:403,headers:{"content-type":"application/json"}})};
+  globalThis.fetch=async()=>{writes++;return new Response(JSON.stringify({ok:false,message:"known denial",sessionLost:true}),{status:409,headers:{"content-type":"application/json"}})};
   const m=await mount({onSessionLost:()=>{lost++}});
   try{
     await press(button(m.container,"変更"));await press(button(m.container,"解除する"));

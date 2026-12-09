@@ -181,6 +181,8 @@ export interface VideoCollaboratorResult {
 
 export type VideoCollaboratorWriteResult =
   | WriteResult<VideoCollaboratorResult>
+  | { status: "forbidden"; message?: string }
+  | { status: "not_found"; message?: string }
   | { status: "invalid"; message: string };
 
 export interface CollaboratorPermissionIntent {
@@ -375,7 +377,23 @@ async function sendCollaboratorWrite(
   if (httpStatus === 200 && result.status === "ok" && !result.data.ok) {
     return { status: "unavailable" };
   }
-  return validatedWriteResult(result, videoId, budget);
+  const validated = validatedWriteResult(result, videoId, budget);
+  // Preserve write-side authorization denial (403) and hidden-resource (404)
+  // distinctly from typed validation/conflict denials (400/409/422) so the
+  // parent read and its controls can retire private inventory immediately.
+  if (validated.status === "ok" && !validated.data.ok) {
+    if (httpStatus === 403) {
+      return validated.data.message !== undefined
+        ? { status: "forbidden", message: validated.data.message }
+        : { status: "forbidden" };
+    }
+    if (httpStatus === 404) {
+      return validated.data.message !== undefined
+        ? { status: "not_found", message: validated.data.message }
+        : { status: "not_found" };
+    }
+  }
+  return validated;
 }
 
 /** SA-082 provisional: same-origin PUT; server alone decides the grant. */

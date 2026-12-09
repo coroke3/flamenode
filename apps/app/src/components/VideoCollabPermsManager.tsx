@@ -5,13 +5,20 @@ import { buildVideoEditPermissionGrantedNotification, type NotificationUrlEnv } 
 
 const styles = { addPanel: "vcollab-addPanel", badge: "vcollab-badge", badgeAccent: "vcollab-badgeAccent", badgeOk: "vcollab-badgeOk", badgeWarn: "vcollab-badgeWarn", badges: "vcollab-badges", calloutWarn: "vcollab-calloutWarn", candidateBtn: "vcollab-candidateBtn", candidateList: "vcollab-candidateList", dialog: "vcollab-dialog", dialogBackdrop: "vcollab-dialogBackdrop", dialogBody: "vcollab-dialogBody", dialogFooter: "vcollab-dialogFooter", dialogMessage: "vcollab-dialogMessage", dialogNote: "vcollab-dialogNote", dialogTitle: "vcollab-dialogTitle", feedbackErr: "vcollab-feedbackErr", feedbackOk: "vcollab-feedbackOk", fieldRow: "vcollab-fieldRow", intro: "vcollab-intro", previewBox: "vcollab-previewBox", root: "vcollab-root", row: "vcollab-row", rowActions: "vcollab-rowActions", rowHead: "vcollab-rowHead", rowIdentity: "vcollab-rowIdentity", rowList: "vcollab-rowList", rowStatus: "vcollab-rowStatus", rowSub: "vcollab-rowSub", section: "vcollab-section", sectionHint: "vcollab-sectionHint", sectionTitle: "vcollab-sectionTitle" } as const;
 
-type VideoCollabResult = { ok: boolean; message?: string; sessionLost?: true };
+type VideoCollabResult = {
+  ok: boolean;
+  message?: string;
+  sessionLost?: true;
+  accessDenied?: "forbidden" | "not_found";
+};
 
 function unwrapWriteResult(r: VideoCollaboratorWriteResult): VideoCollabResult {
   if (r.status === "unavailable") throw new Error("mutation result unknown");
   if (r.status === "anonymous") return { ok: false, sessionLost: true, message: "ログインが必要です。" };
+  if (r.status === "forbidden") return { ok: false, accessDenied: "forbidden", message: r.message };
+  if (r.status === "not_found") return { ok: false, accessDenied: "not_found", message: r.message };
   if (r.status === "invalid") return { ok: false, message: r.message };
-  // Only the admitted HTTP status above can classify session loss. A
+  // Only the admitted HTTP status above can classify session loss or access denial. A
   // JSON result may contain unknown fields; never propagate those flags.
   return { ok: r.data.ok, message: r.data.message };
 }
@@ -60,8 +67,12 @@ interface Props {
   notificationUrlEnv: NotificationUrlEnv & { NODE_ENV: "production" | "development" | "test" };
   /** Inject route-level refetch; never optimistically change owner privileges. */
   onRefresh: () => void;
-  /** Optional owner-scoped callback to retire the enclosing private read. */
+  /** Optional owner-scoped callback to retire the enclosing private read on 401. */
   onSessionLost?: () => void;
+  /** Optional owner-scoped callback to retire the enclosing private read on 403/404. */
+  onAccessDenied?: (reason: "forbidden" | "not_found", message?: string) => void;
+  /** Optional host-owned write registry keyed by authority and video across remounts. */
+  writeRegistry?: PermissionWriteRegistry;
 }
 
 type GrantDialogState = {
@@ -272,20 +283,166 @@ export function createPermissionWriteFence() {
   };
 }
 
+export type PermissionWriteRegistryState =
+  | { status: "idle"; seq: number }
+  | { status: "pending"; seq: number }
+  | { status: "needs_read"; seq: number }
+  | { status: "access_denied"; seq: number; reason: "forbidden" | "not_found"; message?: string }
+  | { status: "session_lost"; seq: number }
+  | { status: "unknown"; seq: number };
+
+export const IDLE_PERMISSION_WRITE_STATE: PermissionWriteRegistryState = Object.freeze({
+  status: "idle",
+  seq: 0,
+});
+
+function writeRegistryKey(authorityKey: string, videoId: string): string {
+  return JSON.stringify([authorityKey, videoId]);
+}
+
+/**
+ * Host-owned registry keyed by (authorityKey, videoId) across route and
+ * privilege-mode remounts. Keeps pending and unknown outcomes fenced, and
+ * requires settlement plus a subsequent authorized non-truncated read before
+ * reopening writes. Unknown outcomes stay fenced until document reload /
+ * reconciliation with the writer.
+ */
+export function createPermissionWriteRegistry() {
+  const entries = new Map<string, PermissionWriteRegistryState>();
+  const listeners = new Map<string, Set<() => void>>();
+
+  const notify = (key: string) => {
+    const subs = listeners.get(key);
+    if (!subs) return;
+    for (const listener of [...subs]) listener();
+  };
+
+  const getEntry = (key: string): PermissionWriteRegistryState =>
+    entries.get(key) ?? IDLE_PERMISSION_WRITE_STATE;
+
+  const setEntry = (key: string, next: PermissionWriteRegistryState) => {
+    entries.set(key, next);
+    notify(key);
+  };
+
+  return {
+    getState(authorityKey: string, videoId: string): PermissionWriteRegistryState {
+      return getEntry(writeRegistryKey(authorityKey, videoId));
+    },
+    subscribe(authorityKey: string, videoId: string, listener: () => void): () => void {
+      const key = writeRegistryKey(authorityKey, videoId);
+      let subs = listeners.get(key);
+      if (!subs) {
+        subs = new Set();
+        listeners.set(key, subs);
+      }
+      subs.add(listener);
+      return () => {
+        subs?.delete(listener);
+        if (subs && subs.size === 0) listeners.delete(key);
+      };
+    },
+    begin(authorityKey: string, videoId: string): number | null {
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (current.status !== "idle") return null;
+      const seq = current.seq + 1;
+      setEntry(key, { status: "pending", seq });
+      return seq;
+    },
+    settleSuccess(authorityKey: string, videoId: string, writeToken: number): void {
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (current.status !== "pending" || current.seq !== writeToken) return;
+      setEntry(key, { status: "needs_read", seq: writeToken });
+    },
+    settleKnownDenial(
+      authorityKey: string,
+      videoId: string,
+      writeToken: number,
+      canReopenImmediately: boolean,
+    ): void {
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (current.status !== "pending" || current.seq !== writeToken) return;
+      setEntry(key, {
+        status: canReopenImmediately ? "idle" : "needs_read",
+        seq: writeToken,
+      });
+    },
+    settleAccessDenied(
+      authorityKey: string,
+      videoId: string,
+      writeToken: number,
+      reason: "forbidden" | "not_found",
+      message?: string,
+    ): void {
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (current.status !== "pending" || current.seq !== writeToken) return;
+      setEntry(key, {
+        status: "access_denied",
+        seq: writeToken,
+        reason,
+        ...(message !== undefined ? { message } : {}),
+      });
+    },
+    settleSessionLost(authorityKey: string, videoId: string, writeToken: number): void {
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (current.status !== "pending" || current.seq !== writeToken) return;
+      setEntry(key, { status: "session_lost", seq: writeToken });
+    },
+    settleUnknown(authorityKey: string, videoId: string, writeToken?: number): void {
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (current.status === "unknown") return;
+      if (writeToken !== undefined && current.seq !== writeToken) return;
+      setEntry(key, { status: "unknown", seq: Math.max(current.seq, writeToken ?? current.seq) });
+    },
+    /** Capture a token only for reads started AFTER settlement. */
+    captureReadToken(authorityKey: string, videoId: string): number | null {
+      const current = getEntry(writeRegistryKey(authorityKey, videoId));
+      if (current.status === "needs_read" || current.status === "access_denied") {
+        return current.seq;
+      }
+      return null;
+    },
+    /** Reopen writes only after a complete, authorized, non-truncated read started post-settlement. */
+    confirmAuthorizedRead(authorityKey: string, videoId: string, readToken: number | null): void {
+      if (readToken === null) return;
+      const key = writeRegistryKey(authorityKey, videoId);
+      const current = getEntry(key);
+      if (
+        (current.status === "needs_read" || current.status === "access_denied") &&
+        current.seq === readToken
+      ) {
+        setEntry(key, { status: "idle", seq: current.seq });
+      }
+    },
+  };
+}
+
+export type PermissionWriteRegistry = ReturnType<typeof createPermissionWriteRegistry>;
+
 function VideoCollabPermsManagerForOwner({
   videoId,
   videoTitle,
   subjects,
   publicMembers = [],
   editPrivilegeMode = "normal",
+  authorityKey,
   onRefresh,
   onSessionLost,
+  onAccessDenied,
+  writeRegistry,
   notificationPreview,
   notificationPreviewUrl,
 }: Props & { notificationPreview: string | null; notificationPreviewUrl: string | null }): React.ReactElement {
   const activeRef = React.useRef(false);
   const refreshRef = React.useRef(onRefresh);
   const sessionLostCallbackRef = React.useRef(onSessionLost);
+  const accessDeniedCallbackRef = React.useRef(onAccessDenied);
   React.useLayoutEffect(() => {
     activeRef.current = true;
     return () => { activeRef.current = false; };
@@ -293,11 +450,30 @@ function VideoCollabPermsManagerForOwner({
   React.useLayoutEffect(() => {
     refreshRef.current = onRefresh;
     sessionLostCallbackRef.current = onSessionLost;
-  }, [onRefresh, onSessionLost]);
-  const [pending, startTransition] = React.useTransition();
+    accessDeniedCallbackRef.current = onAccessDenied;
+  }, [onRefresh, onSessionLost, onAccessDenied]);
+  const subscribeRegistry = React.useCallback(
+    (listener: () => void) =>
+      writeRegistry ? writeRegistry.subscribe(authorityKey, videoId, listener) : () => {},
+    [writeRegistry, authorityKey, videoId],
+  );
+  const getRegistryState = React.useCallback(
+    () => (writeRegistry ? writeRegistry.getState(authorityKey, videoId) : IDLE_PERMISSION_WRITE_STATE),
+    [writeRegistry, authorityKey, videoId],
+  );
+  const registryState = React.useSyncExternalStore(
+    subscribeRegistry,
+    getRegistryState,
+    () => IDLE_PERMISSION_WRITE_STATE,
+  );
+  const [pending, setPending] = React.useState(false);
   const [writeFence] = React.useState(createPermissionWriteFence);
   const [reloadRequired, setReloadRequired] = React.useState(false);
   const [sessionLost, setSessionLost] = React.useState(false);
+  const [accessDenied, setAccessDenied] = React.useState<{
+    reason: "forbidden" | "not_found";
+    message?: string;
+  } | null>(null);
   const [message, setMessage] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [grantDialog, setGrantDialog] = React.useState<GrantDialogState | null>(null);
@@ -329,6 +505,16 @@ function VideoCollabPermsManagerForOwner({
     return !already;
   });
 
+  const registryPending = registryState.status === "pending";
+  const registryNeedsRead = registryState.status === "needs_read";
+  const registryUnknown = registryState.status === "unknown";
+  const registryBlocked = registryState.status !== "idle";
+  const writesDisabled = pending || reloadRequired || registryBlocked;
+
+  const isSynchronouslyBlocked = () =>
+    writeFence.needsReload() ||
+    (writeRegistry ? writeRegistry.getState(authorityKey, videoId).status !== "idle" : false);
+
   const blockUntilReload = () => {
     writeFence.requireReload();
     setReloadRequired(true);
@@ -342,26 +528,47 @@ function VideoCollabPermsManagerForOwner({
     failureMessage: string,
   ) => {
     // pending の描画前に確認ボタンが再度押されても、付与・解除を重複送信しない。
-    if (!activeRef.current || pending || !writeFence.begin()) return;
+    if (!activeRef.current || pending || writeFence.needsReload()) return;
+    let writeToken: number | null = null;
+    if (writeRegistry) {
+      writeToken = writeRegistry.begin(authorityKey, videoId);
+      if (writeToken === null) return;
+      if (!writeFence.begin()) {
+        writeRegistry.settleKnownDenial(authorityKey, videoId, writeToken, true);
+        return;
+      }
+    } else if (!writeFence.begin()) {
+      return;
+    }
+    setPending(true);
     setError(null);
     setMessage(null);
-    startTransition(async () => {
+    void (async () => {
       try {
-        if (!activeRef.current) return;
+        if (!activeRef.current) {
+          if (writeRegistry && writeToken !== null) {
+            writeRegistry.settleKnownDenial(authorityKey, videoId, writeToken, true);
+          }
+          return;
+        }
         let result: VideoCollabResult;
         try {
           result = await action();
         } catch {
+          if (writeRegistry && writeToken !== null) {
+            writeRegistry.settleUnknown(authorityKey, videoId, writeToken);
+          }
           if (!activeRef.current) return;
           // 通信が途切れた場合は未保存と断定せず、再送前に現在の権限を確認させる。
           blockUntilReload();
           setError("編集権限の処理結果を確認できませんでした。最新の権限を確認するためページを再読み込みしてください。再読み込みまでは変更操作を停止しています。");
           return;
         }
-        // The request may already have committed on the server. Do not retry
-        // or refresh a different owner; ignore its retired UI completion.
-        if (!activeRef.current) return;
         if (result.sessionLost === true) {
+          if (writeRegistry && writeToken !== null) {
+            writeRegistry.settleSessionLost(authorityKey, videoId, writeToken);
+          }
+          if (!activeRef.current) return;
           // Latch retirement before invoking the host; even an absent or
           // throwing host must leave the standalone manager noninteractive.
           blockUntilReload();
@@ -369,15 +576,44 @@ function VideoCollabPermsManagerForOwner({
           try { sessionLostCallbackRef.current?.(); } catch { /* Keep local denial. */ }
           return;
         }
+        if (result.accessDenied) {
+          if (writeRegistry && writeToken !== null) {
+            writeRegistry.settleAccessDenied(
+              authorityKey, videoId, writeToken, result.accessDenied, result.message,
+            );
+          }
+          if (!activeRef.current) return;
+          // Latch retirement before invoking the host; a write-side 403/404
+          // must immediately retire private inventory and controls.
+          blockUntilReload();
+          setAccessDenied({ reason: result.accessDenied, message: result.message });
+          try {
+            accessDeniedCallbackRef.current?.(result.accessDenied, result.message);
+          } catch { /* Keep local denial. */ }
+          return;
+        }
         if (!result.ok) {
+          if (writeRegistry && writeToken !== null) {
+            writeRegistry.settleKnownDenial(authorityKey, videoId, writeToken, activeRef.current);
+          }
+          if (!activeRef.current) return;
           setError(result.message ?? failureMessage);
           return;
         }
+        if (writeRegistry && writeToken !== null) {
+          writeRegistry.settleSuccess(authorityKey, videoId, writeToken);
+        }
+        // The request may already have committed on the server. Do not retry
+        // or refresh a different owner; ignore its retired UI completion.
+        if (!activeRef.current) return;
         const savedMessage = result.message ?? successMessage;
         setMessage(savedMessage);
         try {
           refreshRef.current();
         } catch {
+          if (writeRegistry && writeToken !== null) {
+            writeRegistry.settleUnknown(authorityKey, videoId, writeToken);
+          }
           // 保存後の表示更新失敗で、成功した権限変更を失敗へ戻さない。
           if (activeRef.current) {
             blockUntilReload();
@@ -386,12 +622,13 @@ function VideoCollabPermsManagerForOwner({
         }
       } finally {
         writeFence.finish();
+        if (activeRef.current) setPending(false);
       }
-    });
+    })();
   };
 
   const submitUpsert = (draft: VideoCollabSubject | NewSubjectDraft, options: { notify: boolean }) => {
-    if (!activeRef.current || writeFence.needsReload() || notificationPreview === null) return;
+    if (!activeRef.current || isSynchronouslyBlocked() || notificationPreview === null) return;
     const xUserId = resolvedSubjectXId(draft);
     if (!xUserId) {
       setError("X ID は英数字とアンダースコア20文字以内で入力してください。");
@@ -408,7 +645,7 @@ function VideoCollabPermsManagerForOwner({
   };
 
   const submitRevoke = (subject: VideoCollabSubject) => {
-    if (!activeRef.current || writeFence.needsReload()) return;
+    if (!activeRef.current || isSynchronouslyBlocked()) return;
     const xUserId = resolvedSubjectXId(subject);
     if (!xUserId) {
       setError("編集権限を解除するには有効な X ID が必要です。");
@@ -428,7 +665,7 @@ function VideoCollabPermsManagerForOwner({
     subject: VideoCollabSubject | NewSubjectDraft,
     displayName: string,
   ) => {
-    if (!activeRef.current || writeFence.needsReload()) return;
+    if (!activeRef.current || isSynchronouslyBlocked()) return;
     if (!hasResolvableSubject(subject)) {
       setError("X ID は英数字とアンダースコア20文字以内で入力してください。");
       return;
@@ -462,8 +699,8 @@ function VideoCollabPermsManagerForOwner({
           <button
             type="button"
             className="fn-btn fn-btn-ghost fn-btn-sm"
-            disabled={pending || reloadRequired}
-            onClick={() => { if (!writeFence.needsReload()) setRevokeDialog({ subject: s }); }}
+            disabled={writesDisabled}
+            onClick={() => { if (!isSynchronouslyBlocked()) setRevokeDialog({ subject: s }); }}
           >
             変更
           </button>
@@ -472,7 +709,21 @@ function VideoCollabPermsManagerForOwner({
     );
   };
 
-  if (sessionLost) return <p role="alert" className={styles.feedbackErr}>ログインが必要です。</p>;
+  if (sessionLost || registryState.status === "session_lost") {
+    return <p role="alert" className={styles.feedbackErr}>ログインが必要です。</p>;
+  }
+  const deniedInfo = accessDenied ?? (registryState.status === "access_denied"
+    ? { reason: registryState.reason, message: registryState.message }
+    : null);
+  if (deniedInfo) {
+    return (
+      <p role="alert" className={styles.feedbackErr}>
+        {deniedInfo.message ?? (deniedInfo.reason === "not_found"
+          ? "対象の作品が見つかりません。"
+          : "編集権限を管理する権限がありません。")}
+      </p>
+    );
+  }
 
   return (
     <div id="video-collab-perms" className={styles.root}>
@@ -537,7 +788,7 @@ function VideoCollabPermsManagerForOwner({
                   <button
                     type="button"
                     className={styles.candidateBtn}
-                    disabled={pending || reloadRequired}
+                    disabled={writesDisabled}
                     onClick={() =>
                       openGrantDialog(
                         {
@@ -567,7 +818,7 @@ function VideoCollabPermsManagerForOwner({
 
       <AddHiddenEditorForm
         key={notificationPreviewUrl ?? ""}
-        pending={pending || reloadRequired}
+        pending={writesDisabled}
         onAdd={(draft) => openGrantDialog(draft, draft.display_name)}
       />
 
@@ -581,9 +832,34 @@ function VideoCollabPermsManagerForOwner({
           <span aria-hidden="true">!</span> {error}
         </p>
       ) : null}
+      {!error && registryPending && !pending ? (
+        <p className={styles.feedbackErr} role="status">
+          <span aria-hidden="true">!</span> 前の編集権限の変更が処理中です。完了後に最新の一覧を確認するまで変更操作を停止しています。
+        </p>
+      ) : null}
+      {!error && registryNeedsRead && !pending ? (
+        <div className={styles.feedbackErr} role="alert">
+          <p style={{ margin: 0 }}>
+            <span aria-hidden="true">!</span> 前の編集権限の変更が完了しました。最新の一覧を再取得して確認するまで変更操作を停止しています。
+          </p>
+          <button
+            type="button"
+            className="fn-btn fn-btn-ghost fn-btn-sm"
+            style={{ marginTop: 8 }}
+            onClick={() => { refreshRef.current(); }}
+          >
+            最新の一覧を再取得
+          </button>
+        </div>
+      ) : null}
+      {!error && registryUnknown ? (
+        <p className={styles.feedbackErr} role="alert">
+          <span aria-hidden="true">!</span> 編集権限の処理結果を確認できませんでした。最新の権限を確認するためページを再読み込みしてください。再読み込みまでは変更操作を停止しています。
+        </p>
+      ) : null}
 
       <PermissionDialog
-        open={!!grantDialog && !reloadRequired}
+        open={!!grantDialog && !writesDisabled}
         title="作品編集に参加させますか？"
         message={
           grantDialog
@@ -616,7 +892,7 @@ function VideoCollabPermsManagerForOwner({
       />
 
       <PermissionDialog
-        open={!!revokeDialog && !reloadRequired}
+        open={!!revokeDialog && !writesDisabled}
         title="編集権限を変更しますか？"
         message={
           revokeDialog
