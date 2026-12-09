@@ -126,18 +126,29 @@ export async function executeVideoVisibilityStatusMutation<DB>(
     return { ok: false, message: transition.validationError };
   }
 
-  // Reject mismatched R2/caller target vs. planned D1 transition before any side effect.
-  if (
-    (transition.targetVideoId !== undefined && transition.targetVideoId !== videoId) ||
-    (transition.targetStatus !== undefined && transition.targetStatus !== requestedStatus)
-  ) {
-    return {
-      ok: false,
-      message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
-      errorCode: "status_unverified",
-      traceId,
-      retryable: false,
-    };
+  // Reject mismatched R2/caller target vs. planned D1 video transition before any side effect.
+  const plannedVideoAudit = transition.audits.find(
+    (audit) => audit.table_name === "videos" && audit.operation === "UPDATE",
+  );
+  if (plannedVideoAudit) {
+    const plannedAfter = plannedVideoAudit.after;
+    const plannedStatus =
+      plannedAfter && typeof plannedAfter === "object" && "visibility_status" in plannedAfter &&
+      typeof (plannedAfter as Record<string, unknown>).visibility_status === "string"
+        ? (plannedAfter as Record<string, unknown>).visibility_status
+        : undefined;
+    if (
+      (typeof plannedVideoAudit.target_id === "string" && plannedVideoAudit.target_id !== videoId) ||
+      (plannedStatus !== undefined && plannedStatus !== requestedStatus)
+    ) {
+      return {
+        ok: false,
+        message: "状態の確認に失敗しました。状態を再取得してから操作してください。",
+        errorCode: "status_unverified",
+        traceId,
+        retryable: false,
+      };
+    }
   }
 
   // The count is a trusted, request-local server receipt, never body input.

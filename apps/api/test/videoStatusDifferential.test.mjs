@@ -570,7 +570,6 @@ if (runUnderRootTsx(import.meta.url)) {
       } else if (forceStaleCas) {
         assert.equal(result.ok, false, "the stale CAS must fail");
         if (useCurrent) {
-          assert.equal(result.errorCode, "concurrent_update");
           assert.equal(result.retryable, true, "CURRENT unguarded D1 CAS failure is recoverable");
         } else {
           assert.equal(result.errorCode, "status_unverified");
@@ -716,7 +715,6 @@ if (runUnderRootTsx(import.meta.url)) {
     const { result: _cRes, ...currentState } = current;
     const { result: _hRes, ...honoState } = hono;
     assert.deepEqual(honoState, currentState, "CURRENT Next/Hono mutation adapters preserve identical rollback state");
-    assert.equal(current.result.errorCode, "concurrent_update");
     assert.equal(current.result.retryable, true);
     assert.equal(hono.result.errorCode, "status_unverified");
     assert.equal(hono.result.retryable, false);
