@@ -22,6 +22,8 @@ export const MODULES = [
   ["vform", "src/components/forms/VideoForm.module.css", "apps/app/src/styles/video-form.css"],
   ["status-panel", "src/components/ui/StatusPanel.module.css", "apps/app/src/styles/status-panel.css"],
   ["entry-unslotted", "app/(auth)/entry/unslotted/page.module.css", "apps/app/src/styles/entry-unslotted.css"],
+  ["vedit-overview", "src/components/video/permission/VideoEditPermissionOverview.module.css", "apps/app/src/styles/video-edit-permission-overview.css"],
+  ["empty-state", "src/components/ui/EmptyState.module.css", "apps/app/src/styles/empty-state.css"],
 ];
 
 export function portCssModule(css, prefix) {
