@@ -2860,6 +2860,8 @@ export const ROUTE_INVENTORY = [
   ["HONO-AR-35", "GET", "/api/admin-read/ops/top", "a"],
   ["HONO-AR-36", "GET", "/api/admin-read/ops/cost-guard", "a"],
   ["HONO-AR-37", "GET", "/api/admin-read/ops/youtube-sync", "a"],
+  ["HONO-AR-38", "GET", "/api/admin-read/ops/health/checks/:checkId", "a", { params: (k) => ({ checkId: k === "invalid" ? "unknown_bench_check" : "system_settings_single_row" }) }],
+  ["HONO-AR-39", "GET", "/api/admin-read/ops/integrity/:checkId", "a", { params: (k) => ({ checkId: k === "invalid" ? "unknown_bench_check" : "videos_primary_event_missing_event" }) }],
   ["HONO-MG-01", "GET", "/api/manage/navigation", "s"],
   // SA-031..034: real staff create/update/delete, CSV, and owner transfer.
   ["SA-034", "POST", "/api/manage/events/:id/owner-transfer", "w", { setup: benchTransferSetup }],
@@ -3270,6 +3272,8 @@ const ROUTE_EXPECT = {
   "GET /api/admin-read/ops/notifications": { normal: [200], limit: [200], invalid: [401] },
   "GET /api/admin-read/ops/health": { normal: [200], limit: [200], invalid: [401] },
   "GET /api/admin-read/ops/integrity": { normal: [200], limit: [200], invalid: [401] },
+  "GET /api/admin-read/ops/health/checks/:checkId": { normal: [200], limit: [200], invalid: [401] },
+  "GET /api/admin-read/ops/integrity/:checkId": { normal: [200], limit: [200], invalid: [401] },
   "GET /api/admin-read/ops/static-builds": { normal: [200], limit: [200], invalid: [401] },
   "GET /api/admin-read/ops/workers": { normal: [200], limit: [200], invalid: [401] },
   "GET /api/admin-read/ops/security": { normal: [200], limit: [200], invalid: [401] },

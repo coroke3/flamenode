@@ -3320,7 +3320,7 @@ test("MIG-0639: real inventory selection keeps diagnostic variant explicit", () 
   const plan = { adminToken: "t" };
   const standard = buildScenarios(plan);
   assert.equal(selectBenchmarkScenarios(standard), standard);
-  assert.equal(standard.length, 161);
+  assert.equal(standard.length, 163);
   assert.throws(() => selectBenchmarkScenarios(standard, ["RH-031-PLAYLIST"]), /unknown --only scenario id/);
   const diagnostic = buildScenarios(plan, { includeEventPlaylist: true });
   assert.deepEqual(selectBenchmarkScenarios(diagnostic, ["RH-031-PLAYLIST"]).map(s => s.id),
@@ -3333,12 +3333,12 @@ test("MIG-0639: real inventory selection keeps diagnostic variant explicit", () 
 test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receipts", async () => {
   const plan = { adminToken: "mig0626-u06-fixture" };
   const standard = buildScenarios(plan);
-  assert.equal(standard.length, 161, "the default inventory remains unchanged");
+  assert.equal(standard.length, 163, "the default inventory remains unchanged");
   assert.equal(standard.some((scenario) => scenario.id === LIKE_COUNT_DRIFT_SCENARIO_ID), false);
   assert.throws(() => selectBenchmarkScenarios(standard, [LIKE_COUNT_DRIFT_SCENARIO_ID]), /unknown --only scenario id/);
 
   const diagnostic = buildScenarios(plan, { includeAdminLikeCountDrift: true });
-  assert.equal(diagnostic.length, 162);
+  assert.equal(diagnostic.length, 164);
   assert.deepEqual(selectBenchmarkScenarios(diagnostic, [LIKE_COUNT_DRIFT_SCENARIO_ID]).map((scenario) => scenario.id),
     [LIKE_COUNT_DRIFT_SCENARIO_ID, "BASELINE"]);
   const scenario = diagnostic.find((candidate) => candidate.id === LIKE_COUNT_DRIFT_SCENARIO_ID);
@@ -3425,10 +3425,10 @@ test("MIG-0639 / MIG-0626 U06: opt-in X-keyed per-check fixture and exact receip
 test("MIG-0639 / MIG-0626 U06: opt-in failed-notification fixture and exact receipts", async () => {
   const plan = { adminToken: "mig0626-notification-fixture" };
   const standard = buildScenarios(plan);
-  assert.equal(standard.length, 161);
+  assert.equal(standard.length, 163);
   assert.ok(!standard.some(s => s.id === NOTIFICATION_FAILED_VOLUME_SCENARIO_ID));
   const selected = buildScenarios(plan, { includeAdminLikeCountDrift: true, includeAdminNotificationFailedVolume: true });
-  assert.equal(selected.length, 163);
+  assert.equal(selected.length, 165);
   assert.deepEqual(selectBenchmarkScenarios(selected, [NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, LIKE_COUNT_DRIFT_SCENARIO_ID]).map(s => s.id),
     [LIKE_COUNT_DRIFT_SCENARIO_ID, NOTIFICATION_FAILED_VOLUME_SCENARIO_ID, "BASELINE"]);
   const sc = buildAdminNotificationFailedVolumeScenario();
@@ -3471,14 +3471,14 @@ test("MIG-0639 / MIG-0626 U06: opt-in failed-notification fixture and exact rece
 test("MIG-0639 / MIG-0626 U06: opt-in mixed-reservation-group fixture and exact receipts", async () => {
   const plan = { adminToken: "mig0626-reservation-group-fixture" };
   const standard = buildScenarios(plan);
-  assert.equal(standard.length, 161);
+  assert.equal(standard.length, 163);
   assert.ok(!standard.some(s => s.id === RESERVATION_GROUP_USER_MIX_SCENARIO_ID));
   const selected = buildScenarios(plan, {
     includeAdminLikeCountDrift: true,
     includeAdminNotificationFailedVolume: true,
     includeAdminReservationGroupUserMix: true,
   });
-  assert.equal(selected.length, 164);
+  assert.equal(selected.length, 166);
   assert.deepEqual(selectBenchmarkScenarios(selected, [
     RESERVATION_GROUP_USER_MIX_SCENARIO_ID,
     NOTIFICATION_FAILED_VOLUME_SCENARIO_ID,
@@ -3629,7 +3629,8 @@ const MAIN_HONO_METHODS = new Set([
   "GET /api/admin-read/rules", "GET /api/admin-read/rules/:id", "GET /api/admin-read/permissions/simulator", "GET /api/admin-read/api-endpoints",
   "GET /api/admin-read/audit-settings", "GET /api/admin-read/audit", "GET /api/admin-read/audit/restore", "GET /api/admin-read/audit/:id",
   "GET /api/admin-read/audit/:id/payload/:field", "GET /api/admin-read/ops/notifications", "GET /api/admin-read/ops/health",
-  "GET /api/admin-read/ops/integrity", "GET /api/admin-read/ops/static-builds", "GET /api/admin-read/ops/workers", "GET /api/admin-read/ops/security",
+  "GET /api/admin-read/ops/integrity", "GET /api/admin-read/ops/health/checks/:checkId", "GET /api/admin-read/ops/integrity/:checkId",
+  "GET /api/admin-read/ops/static-builds", "GET /api/admin-read/ops/workers", "GET /api/admin-read/ops/security",
   "GET /api/admin-read/ops/youtube-playlists", "GET /api/admin-read/ops/youtube-quota", "GET /api/admin-read/ops/top",
   "GET /api/admin-read/ops/cost-guard", "GET /api/admin-read/ops/youtube-sync", "GET /api/manage/navigation",
   "POST /api/manage/events/:id/owner-transfer",
@@ -3707,7 +3708,7 @@ test("MIG-0639 T01: every main Hono method has exactly one scenario (named or in
   assert.equal(new Set(titles).size, titles.length, "no method has two scenarios");
   assert.deepEqual([...MAIN_HONO_METHODS].filter((m) => !titles.includes(m)), [], "methods without a scenario");
   assert.deepEqual(titles.filter((t) => !MAIN_HONO_METHODS.has(t)), [], "scenarios for methods that are not mounted");
-  assert.equal(MAIN_HONO_METHODS.size, 159);
+  assert.equal(MAIN_HONO_METHODS.size, 161);
 });
 
 test("MIG-0639 T01: the method list equals the routes mounted in apps/api/src/app.ts", async () => {
@@ -4152,8 +4153,8 @@ test("MIG-0804: opt-in Auth.js session records actual unmounted factory and fres
   const plan = { adminToken:"authjs-benchmark", authJsSession:true };
   const defaults = buildScenarios({adminToken:"authjs-benchmark"});
   const selected = buildScenarios(plan);
-  assert.equal(defaults.length,161);
-  assert.equal(selected.length,163);
+  assert.equal(defaults.length,163);
+  assert.equal(selected.length,165);
   const sc = selectBenchmarkScenarios(selected,["AUTHJS-SESSION-FRESH"]).find(s=>s.id==="AUTHJS-SESSION-FRESH");
   assert.ok(sc);
   assert.ok(!workerSource("default").includes("createUnmountedAuthRoutes"));
@@ -5918,8 +5919,8 @@ test("MIG-0639: explicit playlist fixtures retain default 161/video-only input a
   const { normalizePublicVisibilityBlockedEntitiesManifest } = await import("../packages/server-core/src/visibility/manifestCore.ts");
   const defaults = buildScenarios({ adminToken: "t" });
   const selected = buildScenarios({ adminToken: "t" }, { includeEventPlaylist: true });
-  assert.equal(defaults.length, 161);
-  assert.equal(selected.length, 162);
+  assert.equal(defaults.length, 163);
+  assert.equal(selected.length, 164);
   assert.deepEqual(selected.filter((sc) => sc.id !== "RH-031-PLAYLIST").map((sc) => sc.id), defaults.map((sc) => sc.id));
   assert.equal(selected.at(-1).id, "BASELINE");
   const original = defaults.find((sc) => sc.id === "RH-031");
@@ -7661,7 +7662,7 @@ test("MIG-0639: campaign report binds the exact source inventory and named warm 
     expectedWarmKinds: Object.keys(s.warmModes ?? {}) }));
   const metaFor = (only = null, includePending = false) => ({ measurementGateInputs: { only, includePending, partial: only !== null } });
   const standard = rows(build());
-  assert.equal(standard.length, 161);
+  assert.equal(standard.length, 163);
   assert.deepEqual(standard, rows(buildScenarios(ctx)));
   assert.doesNotThrow(() => reconcileBenchmarkCampaignSelection(metaFor(), standard));
   const rh013 = standard.findIndex(s => s.id === "RH-013");
@@ -7717,7 +7718,7 @@ test("MIG-0639: campaign report binds the exact source inventory and named warm 
     measurementEnvironmentEligible: host.eligible, measurementEnvironmentStopReason: host.stopReason,
     hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures };
   const report = createBenchmarkJsonReport(meta, results);
-  assert.equal(report.results.length, 161);
+  assert.equal(report.results.length, 163);
   assert.deepEqual(report.results[rh013].expectedWarmKinds, ["scheduled-warm", "realtime-warm"]);
   assert.equal(report.results[rh013].agg.verdict, "STOP_BASELINE");
   const subset = results.filter(r => r.id === "BASELINE" || r.id === "RH-013");
@@ -7854,7 +7855,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     hostContractPassed: host.hostContractPassed, hostContractFailures: host.hostContractFailures };
   const report = JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results)));
   assert.deepEqual(verifyBenchmarkAcceptanceReport(report, approved),
-    { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+    { localBudgetConsistency: true, commit: sha, scenarioCount: 163 });
 
   // Exercise the actual file-based entry point with the full source-defined
   // synthetic campaign. A consistency result is explicitly not acceptance.
@@ -7868,7 +7869,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     fs.writeFileSync(approvedPath, approvedJson);
     const args = ["--verify-report", reportPath, "--approved-plan", approvedPath];
     assert.deepEqual(verifyBenchmarkReportFiles(args), {
-      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      localBudgetConsistency: true, commit: sha, scenarioCount: 163,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
 
@@ -7886,7 +7887,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     const legacyDecodedReport = JSON.parse(malformedReport.toString("utf8"));
     assert.equal(legacyDecodedReport.meta.opaqueDiagnostic, "\ufffd(");
     assert.deepEqual(verifyBenchmarkAcceptanceReport(legacyDecodedReport, approved),
-      { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+      { localBudgetConsistency: true, commit: sha, scenarioCount: 163 });
     fs.writeFileSync(reportPath, malformedReport);
     assert.throws(() => verifyBenchmarkReportFiles(args), /benchmark JSON must be valid UTF-8/);
     assert.deepEqual(fs.readFileSync(reportPath), malformedReport);
@@ -7925,7 +7926,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     assert.notEqual(equivalentReport, reportJson);
     fs.writeFileSync(reportPath, equivalentReport);
     assert.deepEqual(verifyBenchmarkReportFiles(args), {
-      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      localBudgetConsistency: true, commit: sha, scenarioCount: 163,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
     assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentReport);
@@ -7958,7 +7959,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     assert.deepEqual(JSON.parse(equivalentNumbers), report);
     fs.writeFileSync(reportPath, equivalentNumbers);
     assert.deepEqual(verifyBenchmarkReportFiles(args), {
-      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      localBudgetConsistency: true, commit: sha, scenarioCount: 163,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
     assert.equal(fs.readFileSync(reportPath, "utf8"), equivalentNumbers);
@@ -8009,7 +8010,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     const unicodeReport = '{"encodingDiagnostic":"日本😀�",' + reportJson.slice(1);
     fs.writeFileSync(reportPath, unicodeReport);
     assert.deepEqual(verifyBenchmarkReportFiles(args), {
-      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      localBudgetConsistency: true, commit: sha, scenarioCount: 163,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
     assert.equal(fs.readFileSync(reportPath, "utf8"), unicodeReport);
@@ -8065,7 +8066,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
     }, null, 2).replace('"expectedCommit"', '"expected\\u0043ommit"');
     fs.writeFileSync(approvedPath, equivalentPlan);
     assert.deepEqual(verifyBenchmarkReportFiles(args), {
-      localBudgetConsistency: true, commit: sha, scenarioCount: 161,
+      localBudgetConsistency: true, commit: sha, scenarioCount: 163,
       measurementAttested: false, migrationAcceptance: false, productionAcceptance: false,
     });
     for (const invalid of [
@@ -8093,7 +8094,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   // optional field remains valid, as checked above.
   assert.deepEqual(verifyBenchmarkAcceptanceReport({
     ...report, meta: { ...report.meta, baselinePreflightResolutionMs: 0.1 },
-  }, approved), { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+  }, approved), { localBudgetConsistency: true, commit: sha, scenarioCount: 163 });
   for (const initial of [null, undefined, false, "0.1", -1, 0, 0.001, 0.099, 0.0995,
     0.1005, 0.101, NaN, Infinity, 1e100]) {
     assert.throws(() => verifyBenchmarkAcceptanceReport({
@@ -8316,7 +8317,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
   }
   assert.deepEqual(verifyBenchmarkAcceptanceReport(
     JSON.parse(JSON.stringify(createBenchmarkJsonReport(meta, results))), approved),
-    { localBudgetConsistency: true, commit: sha, scenarioCount: 161 });
+    { localBudgetConsistency: true, commit: sha, scenarioCount: 163 });
   const route = report.results[0];
   const changed = patch => ({ ...report, results: [{ ...route, ...patch }, ...report.results.slice(1)] });
   assert.throws(() => verifyBenchmarkAcceptanceReport(changed({ id: "invented" }), approved), /inventory or verdict differs/);
@@ -8365,7 +8366,7 @@ test("MIG-0639: offline acceptance checker reconstructs complete parsed v1 recei
 
 test("MIG-0639: offline HTTP expectation derives from source request factories", () => {
   const plan = buildBenchmarkCampaignScenarios({ adminToken: "status-fixture" });
-  assert.equal(plan.length, 161);
+  assert.equal(plan.length, 163);
   const rh013 = plan.find(s => s.id === "RH-013");
   // Check the helper does not consume RH-013 fixture or IP state. The
   // global cursor may already be advanced by other tests.
