@@ -502,16 +502,30 @@ function parseJsonOrThrow<T>(raw: string | null | undefined, fallback: T): T {
   return JSON.parse(raw) as T;
 }
 
+// Treat malformed provider timestamps as untimed without mutating source rows (matches CURRENT slotGroupingCore.ts).
+function finiteStartTime(value: number | null | undefined): number | null {
+  return value != null && Number.isFinite(value) ? value : null;
+}
+
 function sortSlotsChronologically<
   T extends { id?: string | null; start_time: number | null; sort_order?: number | null },
 >(rows: readonly T[]): T[] {
   return [...rows].sort((a, b) => {
-    const aTimed = a.start_time != null;
-    const bTimed = b.start_time != null;
+    // Malformed timestamps must not bypass the order/id tie-breaker via NaN.
+    const aStart = finiteStartTime(a.start_time);
+    const bStart = finiteStartTime(b.start_time);
+    const aTimed = aStart !== null;
+    const bTimed = bStart !== null;
     if (aTimed !== bTimed) return aTimed ? -1 : 1;
-    const startDiff = (a.start_time ?? 0) - (b.start_time ?? 0);
+    const startDiff = (aStart ?? 0) - (bStart ?? 0);
     if (startDiff !== 0) return startDiff;
-    const orderDiff = (a.sort_order ?? 0) - (b.sort_order ?? 0);
+    const aOrder = a.sort_order != null && Number.isSafeInteger(a.sort_order)
+      ? a.sort_order
+      : 0;
+    const bOrder = b.sort_order != null && Number.isSafeInteger(b.sort_order)
+      ? b.sort_order
+      : 0;
+    const orderDiff = aOrder - bOrder;
     return orderDiff || (a.id ?? "").localeCompare(b.id ?? "");
   });
 }
@@ -540,6 +554,8 @@ function areSlotsInSamePart<T extends { start_time: number | null; sort_order?: 
     return (
       prev.sort_order != null &&
       next.sort_order != null &&
+      Number.isSafeInteger(prev.sort_order) &&
+      Number.isSafeInteger(next.sort_order) &&
       next.sort_order === prev.sort_order + 1
     );
   }
