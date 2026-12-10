@@ -4,6 +4,8 @@
  * Scalar helpers reproduce CURRENT src/lib/video/customQuestions.ts and
  * src/lib/video/formSettings.ts without importing server-only dependencies.
  */
+import { isStagePermissionQuestionKey } from "../video/formSettings.ts";
+
 export type GeneralQuestionPlannerType = "text" | "textarea" | "radio" | "checkbox" | "select";
 export type GeneralQuestionPlanningDraft = {
   question_key: string;
@@ -27,9 +29,6 @@ const VALID_TYPES: ReadonlySet<string> = new Set(["text", "textarea", "select", 
 function normalizeQuestionKey(raw: unknown): string {
   if (typeof raw !== "string") return "";
   return raw.trim().replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
-}
-function isStagePermissionQuestionKey(key: string): boolean {
-  return key === "stage_permission" || key.startsWith("stage_permission_");
 }
 export function parseGeneralQuestionType(value: unknown): GeneralQuestionPlannerType {
   if (typeof value === "string" && VALID_TYPES.has(value)) return value as GeneralQuestionPlannerType;
