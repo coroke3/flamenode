@@ -144,7 +144,10 @@
     "./video/permissionNotificationBatch": "./src/video/permissionNotificationBatch.ts",
     "./video/permissionGrantDm": "./src/video/permissionGrantDm.ts",
     "./video/replaceVideoMembers": "./src/video/replaceVideoMembers.ts",
-    "./video/videoAtomicBudget": "./src/video/videoAtomicBudget.ts"
+    "./video/videoAtomicBudget": "./src/video/videoAtomicBudget.ts",
+    "./admin/healthChecks": "./src/admin/healthChecks.ts",
+    "./admin/integrityChecks": "./src/admin/integrityChecks.ts",
+    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
