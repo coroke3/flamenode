@@ -48,8 +48,9 @@ export function EventEdit(props: EventEditProps): React.ReactElement {
   }, [fetchFn]);
   // EventForm's existing draft owner normalization trims its input. Until
   // that contract is changed, do not let two different opaque IDs alias.
-  if (!authority || !authority.authUserId ||
-      authority.authUserId !== authority.authUserId.trim() || !authority.generation ||
+  if (!authority || typeof authority.authUserId !== "string" || !authority.authUserId ||
+      authority.authUserId !== authority.authUserId.trim() ||
+      typeof authority.generation !== "string" || !authority.generation ||
       provider.fetchFn !== fetchFn) return loading();
 
   // Remount even on explicit refresh: fail closed before the next authorized

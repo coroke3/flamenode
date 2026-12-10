@@ -12,14 +12,28 @@ import { OpsLink as Link } from "../../components/shared/OpsLink.js";
 import { NotFoundView } from "../NotFoundView.js";
 import { useApiResult } from "../useApiResult.js";
 
+/**
+ * A future protected host must supply the verified committed account identity
+ * and a distinct generation for each authorization lifetime. Not derived from
+ * a route, localStorage, Active X, role, or an unverified read. Never a token.
+ * The server still authorizes every read and eventual mutation independently.
+ */
+export interface EventNewAuthority {
+  authUserId: string;
+  generation: string;
+}
+
 type EventNewProps = Pick<EventFormProps, "createEvent" | "updateEvent" | "router"> & {
+  authority: EventNewAuthority | null;
   fetchFn?: OpsFetch;
   refreshKey?: number;
 };
 
+const loading = () => <p role="status" aria-busy="true">読み込み中…</p>;
+
 /** Required write/navigation ports are supplied by the future protected host. */
 export function EventNew(props: EventNewProps): React.ReactElement {
-  const { fetchFn } = props;
+  const { authority, fetchFn } = props;
   const [provider, setProvider] = React.useState({ fetchFn, revision: 0 });
   React.useEffect(() => {
     setProvider(previous => previous.fetchFn === fetchFn ? previous : {
@@ -27,15 +41,19 @@ export function EventNew(props: EventNewProps): React.ReactElement {
     });
   }, [fetchFn]);
 
-  // Changing a provider must retire the old read and form before any new response.
-  // The shared read hook keys requests by query, not by loader identity.
-  if (provider.fetchFn !== fetchFn) return <p role="status" aria-busy="true">読み込み中…</p>;
-  return <EventNewRead key={provider.revision} {...props} />;
+  // Changing authority or provider must retire the old read and form before any new response.
+  // The shared read hook keys requests by query, not by loader or authority identity.
+  if (!authority || typeof authority.authUserId !== "string" || !authority.authUserId ||
+      authority.authUserId !== authority.authUserId.trim() ||
+      typeof authority.generation !== "string" || !authority.generation ||
+      provider.fetchFn !== fetchFn) return loading();
+  const key = JSON.stringify([authority.authUserId, authority.generation, provider.revision]);
+  return <EventNewRead key={key} {...props} authority={authority} />;
 }
 
 function EventNewRead({
-  fetchFn, refreshKey = 0, createEvent, updateEvent, router,
-}: EventNewProps): React.ReactElement {
+  authority, fetchFn, refreshKey = 0, createEvent, updateEvent, router,
+}: Omit<EventNewProps, "authority"> & { authority: EventNewAuthority }): React.ReactElement {
   const { search } = useLocation();
   // Only the initial/unavailable recovery UI changes this key. Ordinary
   // same-template host refresh still preserves the current owner's edits.
@@ -54,10 +72,10 @@ function EventNewRead({
   }, [redirect]);
 
   if (result.status === "loading" || result.status === "anonymous" || result.status === "forbidden") {
-    return <p role="status" aria-busy="true">読み込み中…</p>;
+    return loading();
   }
   if (result.status === "notFound") return <NotFoundView />;
-  if (result.status !== "ok") {
+  if (result.status !== "ok" || result.data.userId !== authority.authUserId) {
     return <section role="alert">
       <p>イベント作成情報を取得できませんでした。再読み込みしてください。</p>
       <button type="button" className="fn-btn fn-btn-ghost" onClick={() => setRetryKey(key => key + 1)}>

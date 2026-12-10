@@ -161,7 +161,10 @@ async function withEventNew(props, run, entry = "/admin/events/new?template=t1")
       }) });
       let updateProps;
       function Host() {
-        const [current, update] = React.useState(props);
+        const [current, update] = React.useState({
+          authority: { authUserId: "admin-account", generation: "g1" },
+          ...props,
+        });
         const location = useLocation();
         updateProps = update;
         return React.createElement(React.Profiler, { id: "event-new", onRender() {
@@ -257,7 +260,7 @@ test("MIG-0721 U03b: query A-B-A, provider replacement and unmount retire reads 
     assert.ok(container.querySelector("form"));
     await update({ refreshKey: 1 });
     const frameStart = commits.length;
-    await update({ fetchFn: second });
+    await update({ fetchFn: second, authority: { authUserId: "second-owner", generation: "g2" } });
     assert.ok(pending[3].init.signal.aborted);
     assert.equal(container.querySelector("form"), null);
     assert.ok(commits.slice(frameStart).every(commit => !commit.hasForm));
@@ -289,13 +292,13 @@ test("MIG-0721 U03b: same-owner refresh retains edits while server-user changes 
     assert.equal(container.querySelector('[name="title"]').value, "Owner A before debounce");
     status = 200;
     body = { ...eventNew, userId: "other-account" };
-    await update({ refreshKey: 3 });
+    await update({ authority: { authUserId: "other-account", generation: "g2" }, refreshKey: 3 });
     assert.notEqual(container.querySelector("form"), original);
     assert.equal(container.querySelector('[name="title"]').value, "");
     assert.equal(JSON.parse(dom.window.localStorage.getItem(eventDraftKey("admin-account"))).value.title, "Owner A before debounce");
     await change("title", "Owner B before debounce");
     body = eventNew;
-    await update({ refreshKey: 4 });
+    await update({ authority: { authUserId: "admin-account", generation: "g3" }, refreshKey: 4 });
     assert.equal(container.querySelector('[name="title"]').value, "Owner A before debounce");
     assert.equal(JSON.parse(dom.window.localStorage.getItem(eventDraftKey("other-account"))).value.title, "Owner B before debounce");
   });
@@ -2677,4 +2680,66 @@ test("MIG-0721 U02/U03: retired form reads settle before noncooperative fetch or
       }
     }
   }
+});
+
+test("MIG-0721 U03b: authority rotation, removal and mismatched GET owner clear stale EventNew form state", async () => {
+  for (const invalid of [
+    null,
+    { authUserId: "", generation: "g1" },
+    { authUserId: " admin-account ", generation: "g1" },
+    { authUserId: "admin-account", generation: "" },
+    { authUserId: 123, generation: "g1" },
+    { authUserId: "admin-account", generation: 1 },
+  ]) {
+    let calls = 0;
+    await withEventNew({ ...eventNewPorts, authority: invalid, fetchFn: async () => { calls++; return json(200, eventNew); } },
+      async ({ container }) => {
+        assert.equal(calls, 0);
+        assert.equal(container.querySelector("form"), null);
+        assert.ok(container.querySelector('[role="status"]'));
+      });
+  }
+
+  const pending = [];
+  const fetchFn = (url, init) => new Promise(resolve => pending.push({ url, init, resolve }));
+  await withEventNew({
+    ...eventNewPorts,
+    authority: { authUserId: "admin-account", generation: "g1" },
+    fetchFn,
+  }, async ({ dom, container, change, update, commits }) => {
+    assert.equal(pending.length, 1);
+    await React.act(async () => pending[0].resolve(json(200, eventNew)));
+    assert.ok(container.querySelector("form"));
+    await change("title", "Owner A secret draft");
+
+    // Rotating authority behind the SAME fetchFn must immediately clear the stale form
+    // and never preserve Owner A's form if the follow-up GET fails (503).
+    const frameStart = commits.length;
+    await update({ authority: { authUserId: "other-account", generation: "g2" } });
+    assert.equal(container.querySelector("form"), null);
+    assert.ok(commits.slice(frameStart).every(commit => !commit.hasForm));
+    assert.equal(JSON.parse(dom.window.localStorage.getItem(eventDraftKey("admin-account"))).value.title, "Owner A secret draft");
+    assert.equal(pending.length, 2);
+    await React.act(async () => pending[1].resolve(json(503, {})));
+    assert.equal(container.querySelector("form"), null);
+    assert.match(container.querySelector('[role="alert"]').textContent, /取得できません/);
+
+    // Same-owner generation change + mismatched GET userId must fail closed without mounting form.
+    await update({ authority: { authUserId: "admin-account", generation: "g3" } });
+    assert.equal(pending.length, 3);
+    await React.act(async () => pending[2].resolve(json(200, { ...eventNew, userId: "other-account" })));
+    assert.equal(container.querySelector("form"), null);
+    assert.match(container.querySelector('[role="alert"]').textContent, /取得できません/);
+
+    // Explicit retry with matching owner mounts cleanly, and authority removal clears it immediately.
+    await React.act(async () => container.querySelector('[role="alert"] button').click());
+    assert.equal(pending.length, 4);
+    await React.act(async () => pending[3].resolve(json(200, eventNew)));
+    assert.ok(container.querySelector("form"));
+    assert.equal(container.querySelector('[name="title"]').value, "Owner A secret draft");
+
+    await update({ authority: null });
+    assert.equal(container.querySelector("form"), null);
+    assert.ok(container.querySelector('[role="status"]'));
+  });
 });
