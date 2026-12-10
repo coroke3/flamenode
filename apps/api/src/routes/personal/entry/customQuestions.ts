@@ -76,6 +76,40 @@ export function rowToQuestion(row: CustomQuestionRow): EntryCustomQuestion {
   };
 }
 
+/**
+ * SQL emits exactly one nested question receipt per option event, even when
+ * there are no questions. Missing/malformed/foreign receipts are not an
+ * empty question list. Preserve SQL row ordering and existing business caps.
+ */
+export function readCompleteEventQuestionRows<T extends { event_id: string }>(
+  receipts: readonly Record<string, unknown>[],
+  eventIds: readonly string[],
+  maxRowsPerEvent: number,
+): T[] {
+  const pending = new Set(eventIds);
+  if (pending.size !== eventIds.length || receipts.length !== eventIds.length ||
+      eventIds.some(id => typeof id !== "string")) {
+    throw new Error("entry_question_receipt_invalid");
+  }
+  const out: T[] = [];
+  for (const receipt of receipts) {
+    if (!receipt || typeof receipt.event_id !== "string" ||
+        !pending.delete(receipt.event_id) || !Array.isArray(receipt.rows) ||
+        receipt.rows.length > maxRowsPerEvent) {
+      throw new Error("entry_question_receipt_invalid");
+    }
+    for (const row of receipt.rows) {
+      if (!row || typeof row !== "object" || Array.isArray(row) ||
+          row.event_id !== receipt.event_id) {
+        throw new Error("entry_question_receipt_invalid");
+      }
+      out.push(row as T);
+    }
+  }
+  if (pending.size !== 0) throw new Error("entry_question_receipt_invalid");
+  return out;
+}
+
 /** CURRENT fetchActiveCustomQuestionsForEvents' result and limit assertions, over rows already read in order. */
 export function groupCustomQuestions(
   rows: readonly CustomQuestionRow[],
