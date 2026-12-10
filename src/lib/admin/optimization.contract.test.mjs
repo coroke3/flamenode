@@ -37,7 +37,7 @@ const [
   readFile(new URL("./securityChecks.ts", import.meta.url), "utf8"),
   readFile(new URL("./spreadsheet/discovery.ts", import.meta.url), "utf8"),
   readFile(new URL("./xIdMergeImpact.ts", import.meta.url), "utf8"),
-  readFile(new URL("./permissionIntegrityChecks.ts", import.meta.url), "utf8"),
+  readFile(new URL("../../../packages/server-core/src/admin/permissionIntegrityChecks.ts", import.meta.url), "utf8"),
   readFile(new URL("../staticRebuild/liveApi.ts", import.meta.url), "utf8"),
   readFile(new URL("../publicData/loader.ts", import.meta.url), "utf8"),
   readFile(new URL("../../../packages/domain/src/auth/permissions/presets.ts", import.meta.url), "utf8"),
@@ -114,7 +114,7 @@ test("X ID統合影響件数は単一DB読取で取得する", () => {
 test("権限整合性検査は独立読取を並列化し総件数を保持する", () => {
   assert.match(
     permissionIntegrityChecks,
-    /const \[sqlChecks, duplicateX, staffRows\] = await Promise\.all/,
+    /const \[sqlChecks, duplicateX, staffRowsRaw\] = await Promise\.all/,
   );
   assert.ok((permissionIntegrityChecks.match(/COUNT\(\*\) OVER\(\)/g) ?? []).length >= 1);
   assert.match(permissionIntegrityChecks, /permission_preset IN \('owner', 'manager', 'custom'\)/);
@@ -172,7 +172,7 @@ test("イベント出力APIは404とキャッシュヒット応答を共通化�
   assert.ok((eventExportRoute.match(/return notFoundResponse\(req\)/g) ?? []).length >= 3);
   assert.match(
     eventExportRoute,
-    /readCachedPayload\(\s*payloadCacheKey,\s*eventId,\s*format,\s*refreshMinutes\s*\*\s*60,\s*\)/,
+    /readCachedPayload\(\s*payloadCacheKey,\s*eventId,\s*format,\s*refreshMinutes\s*\*\s*60,\s*freshBody,\s*\)/,
   );
   assert.match(eventExportRoute, /readPublicJsonCache<unknown>\(cacheKey/);
 });

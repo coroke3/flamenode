@@ -10,6 +10,8 @@ import { applyEdgePolicy, type EdgePolicyEnv } from "./edgePolicy.ts";
 import { loadR2PrebuiltHtml, type R2HtmlBucket, type RebuildQueue, type ServeDecision } from "./r2Html.ts";
 import {
   FIXED_PUBLIC_PAGES,
+  MAX_ROUTE_SHARD_BYTES,
+  MAX_ROUTE_SHARD_CHUNKS,
   fixedPublicPath,
   parseRouteShard,
   revocationKey,
@@ -72,12 +74,29 @@ function textResponse(
 
 const unavailable = () => textResponse(503, "Service Unavailable");
 
+// Discard an upstream body only when the gateway owns it and will not
+// forward it. Provider cancellation is best effort and must not delay a
+// fallback (or mask its fail-closed response).
+function discardAssetBody(asset: Response | undefined): void {
+  try {
+    void Promise.resolve(asset?.body?.cancel()).catch(() => {});
+  } catch { /* best effort */ }
+}
+
+// A public HTML receipt must refer to the exact requested asset. Neither
+// a followed response nor a partial representation can inherit its fence.
+function isDirectHtmlReceipt(asset: Response): boolean {
+  return !asset.redirected && !asset.headers.has("content-range");
+}
+
 async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: string): Promise<Response> {
   const extra = status === 503 ? { "Retry-After": "30" } : {};
   const assetPath = status === 404 ? "/404" : "/503/";
   if (env.ASSETS) {
+    let asset: Response | undefined;
+    let transferred = false;
     try {
-      const asset = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
+      asset = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
       // Static Assets may return 200 for /503/ or 404 for the generated
       // /404 HTML (not_found_handling="404-page"). In both cases, verify the
       // payload before relabeling it as HTML. A generic 200 text/plain or an
@@ -86,8 +105,8 @@ async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: s
       const validHtml = /^text\/html(?:\s*;|$)/i.test(asset.headers.get("Content-Type") ?? "");
       const nonempty = asset.headers.get("Content-Length") !== "0" &&
         (method === "HEAD" || asset.body !== null);
-      if (validStatus && validHtml && nonempty) {
-        return new Response(method === "HEAD" ? null : asset.body, {
+      if (isDirectHtmlReceipt(asset) && validStatus && validHtml && nonempty) {
+        const response = new Response(method === "HEAD" ? null : asset.body, {
           status,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -96,9 +115,13 @@ async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: s
             ...extra,
           },
         });
+        transferred = method !== "HEAD";
+        return response;
       }
     } catch {
       // The static error page can be absent. Retain a fail-closed status and headers.
+    } finally {
+      if (!transferred) discardAssetBody(asset);
     }
   }
   return new Response(method === "HEAD" ? null : status === 404 ? "Not Found" : "Service Unavailable", {
@@ -135,7 +158,9 @@ const SHARD_CACHE_LIMIT = 64;
 const shardCache = new Map<number, RouteShard>();
 
 function rememberShard(index: number, shard: RouteShard): void {
-  if (shardCache.size >= SHARD_CACHE_LIMIT) {
+  // Concurrent misses can complete for the same index. Replacing a
+  // present entry does not consume another slot.
+  if (!shardCache.has(index) && shardCache.size >= SHARD_CACHE_LIMIT) {
     const oldest = shardCache.keys().next().value;
     if (oldest !== undefined) shardCache.delete(oldest);
   }
@@ -147,6 +172,49 @@ export function resetGatewayCaches(): void {
   shardCache.clear();
 }
 
+// Bound actual decoded input, including a lying or absent size hint and
+// empty-chunk floods. Reject corrupt UTF-8 rather than changing route data.
+// A partial/invalid read is never cached; cleanup cannot block the fallback.
+async function readRouteShardBody(response: Response): Promise<string | null> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let complete = false;
+  try {
+    const declared = response.headers.get("content-length");
+    if (declared && /^\d+$/.test(declared) && Number(declared) > MAX_ROUTE_SHARD_BYTES) return null;
+    reader = response.body?.getReader();
+    if (!reader) return null;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const parts: string[] = [];
+    let bytes = 0;
+    for (;;) {
+      const receipt = await reader.read();
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
+          typeof receipt.done !== "boolean" || (receipt.done && receipt.value !== undefined)) return null;
+      const { done, value } = receipt;
+      if (done) {
+        parts.push(decoder.decode());
+        complete = true;
+        return parts.join("");
+      }
+      if (parts.length >= MAX_ROUTE_SHARD_CHUNKS || !(value instanceof Uint8Array) ||
+          value.byteLength > MAX_ROUTE_SHARD_BYTES - bytes) return null;
+      bytes += value.byteLength;
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+  } catch {
+    return null;
+  } finally {
+    if (reader) {
+      if (!complete) {
+        try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* best effort */ }
+      }
+      try { reader.releaseLock(); } catch { /* best effort */ }
+    } else {
+      discardAssetBody(response);
+    }
+  }
+}
+
 function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
   return async (key) => {
     const index = shardIndexForKey(key);
@@ -154,12 +222,19 @@ function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
     if (!shard) {
       let response: Response;
       try {
-        response = await assets.fetch(new Request(new URL(shardAssetPath(index), origin)));
+        response = await assets.fetch(new Request(new URL(shardAssetPath(index), origin), { redirect: "manual" }));
       } catch {
         return undefined;
       }
-      if (response.status !== 200) return undefined;
-      const parsed = parseRouteShard(await response.text(), index);
+      // Only a direct, complete response can establish route authority.
+      // A followed redirect can read another route or escape the one-read budget.
+      if (response.status !== 200 || response.redirected || response.headers.has("content-range")) {
+        discardAssetBody(response);
+        return undefined;
+      }
+      const raw = await readRouteShardBody(response);
+      if (raw === null) return undefined;
+      const parsed = parseRouteShard(raw, index);
       if (!parsed) return undefined;
       shard = parsed;
       rememberShard(index, shard);
@@ -197,6 +272,31 @@ function entitySubPage(path: string): { parent: string; sub: string } | null {
   const user = USER_SUB_PAGE.exec(path);
   return user ? { parent: `/user/${user[1]}`, sub: user[2] } : null;
 }
+// Static Assets may redirect a slots page to its slash variant, or a
+// zero-slot event to its own parent (the generated 307 _redirects rule).
+// The parent fence does not authorize any other redirect destination.
+function admittedSlotRedirect(asset: Response, key: string, requestUrl: URL): Response | undefined {
+  if (asset.redirected || ![301, 302, 307, 308].includes(asset.status)) return undefined;
+  const location = asset.headers.get("Location");
+  if (!location || /[\u0000-\u0020\u007f\\#]/.test(location)) return undefined;
+  let target: URL;
+  try { target = new URL(location, requestUrl); } catch { return undefined; }
+  if (target.origin !== requestUrl.origin || target.username || target.password ||
+      (target.search !== "" && target.search !== requestUrl.search)) return undefined;
+  const parent = `/${key}`;
+  const slots = `${parent}/slots`;
+  const zeroSlots = asset.status === 307 && (target.pathname === parent || target.pathname === parent + "/");
+  const slashVariant = (target.pathname === slots || target.pathname === slots + "/") &&
+    target.pathname !== requestUrl.pathname;
+  if (!zeroSlots && !slashVariant) return undefined;
+  // Emit a local path, never the raw upstream Location or a cacheable
+  // redirect that could bypass a later parent revocation check.
+  return new Response(null, {
+    status: asset.status,
+    headers: { Location: target.pathname + target.search, "Cache-Control": NO_STORE },
+  });
+}
+
 const GROUP_SLUG_PATH = /^\/groups\/([^/]+)\/?$/;
 
 /** CURRENT `/groups` -> `/event`, `/groups/{slug}` -> `/event#event-group-{slug}`; null otherwise. */
@@ -226,7 +326,12 @@ async function servePage(
     } catch {
       return unavailablePage(env, url, request.method);
     }
+    if (!isDirectHtmlReceipt(asset)) {
+      discardAssetBody(asset);
+      return unavailablePage(env, url, request.method);
+    }
     if (asset.status === 200 || asset.status === 304) return asset;
+    discardAssetBody(asset);
     // Anything but a miss (a redirect, an error) is not known-good public HTML.
     if (asset.status !== 404) return unavailablePage(env, url, request.method);
   }
@@ -304,8 +409,17 @@ export default {
               redirect: "manual",
             });
         const asset = await env.ASSETS.fetch(assetRequest);
-        if (asset.status === 200 || asset.status === 304 ||
-          (subPage.sub === "slots" && asset.status >= 300 && asset.status < 400)) return asset;
+        if (!isDirectHtmlReceipt(asset)) {
+          discardAssetBody(asset);
+          return unavailablePage(env, url, request.method);
+        }
+        if (asset.status === 200 || asset.status === 304) return asset;
+        if (subPage.sub === "slots" && asset.status >= 300 && asset.status < 400) {
+          const redirect = admittedSlotRedirect(asset, decision.key, url);
+          discardAssetBody(asset);
+          return redirect ?? unavailablePage(env, url, request.method);
+        }
+        discardAssetBody(asset);
         if (asset.status === 404) return notFoundPage(env, url, request.method);
         return unavailablePage(env, url, request.method);
       } catch {
@@ -321,9 +435,9 @@ export default {
         );
         // This page is known to exist. Asset 404/5xx means an incomplete build,
         // not a stable public 404 or an uncacheable error supplied by the origin.
-        return asset.status === 200 || asset.status === 304
-          ? asset
-          : unavailablePage(env, url, request.method);
+        if (isDirectHtmlReceipt(asset) && (asset.status === 200 || asset.status === 304)) return asset;
+        discardAssetBody(asset);
+        return unavailablePage(env, url, request.method);
       } catch {
         return unavailablePage(env, url, request.method);
       }
@@ -339,13 +453,16 @@ export default {
         : new Request(request, { redirect: "manual" });
       try {
         const asset = await env.ASSETS.fetch(target);
-        if (FIXED_PUBLIC_PAGES.has(fixed) && asset.status !== 200 && asset.status !== 304) {
+        if (FIXED_PUBLIC_PAGES.has(fixed) &&
+            (!isDirectHtmlReceipt(asset) || (asset.status !== 200 && asset.status !== 304))) {
           // A listed public HTML page that is absent or failing is a temporary build error.
+          discardAssetBody(asset);
           return unavailablePage(env, url, request.method);
         }
         if (!FIXED_PUBLIC_PAGES.has(fixed) && asset.status >= 500) {
           // Static asset upstream failures must not leak cacheable 5xx responses.
           // Do not substitute an HTML error page for CSS, JS, JSON, or fonts.
+          discardAssetBody(asset);
           return textResponse(503, "Service Unavailable", { "Retry-After": "30" }, request.method);
         }
         return asset;

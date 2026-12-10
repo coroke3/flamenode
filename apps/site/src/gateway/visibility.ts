@@ -49,6 +49,22 @@ type RedirectCheck =
   | Readonly<{ ok: false; decision: GatewayDecision }>;
 
 const NOT_FOUND = { action: "deny", status: 404, reason: "not_found" } as const;
+const CORRUPT_MANIFEST = { action: "unavailable", status: 503, reason: "manifest_corrupt" } as const;
+
+// BuildRouteMap emits a single safe ID segment for videos, and a kind/ID
+// pair for users/events. Same-site syntax alone is not evidence that this
+// receipt owns the looked-up asset. Reject decoded URL delimiters too.
+function canonicalMatchesKey(
+  key: string,
+  resolution: Extract<RouteResolution, { type: "canonical" }>,
+): boolean {
+  const prefix = resolution.kind === "video" ? "" : resolution.kind + "/";
+  if (!key.startsWith(prefix)) return false;
+  const slug = key.slice(prefix.length);
+  return /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(slug) &&
+    !/[?#]/.test(resolution.canonicalPath) &&
+    routeKeyFromPath(resolution.canonicalPath) === key;
+}
 
 /**
  * Follows a redirect target to its canonical entry (at most MAX_REDIRECT_HOPS route
@@ -58,6 +74,7 @@ const NOT_FOUND = { action: "deny", status: 404, reason: "not_found" } as const;
  */
 async function checkRedirectTarget(
   sourceKey: string,
+  generation: string,
   targetPath: string,
   lookup: RouteLookup,
   isRevoked: GatewayRevocationChecker,
@@ -72,12 +89,16 @@ async function checkRedirectTarget(
     seen.add(key);
     const found = await lookup(key);
     if (!found) return { ok: false, decision: { action: "unavailable", status: 503, reason: "manifest_missing" } };
+    // Never combine entries from distinct build generations, even when
+    // the target is absent. A retry can resolve a coherent publication.
+    if (found.generation !== generation) return { ok: false, decision: CORRUPT_MANIFEST };
     const { resolution } = found;
     if (resolution === null) return { ok: false, decision: NOT_FOUND };
     if (!isValidResolution(resolution)) {
       return { ok: false, decision: { action: "unavailable", status: 503, reason: "manifest_corrupt" } };
     }
     if (resolution.type === "canonical") {
+      if (!canonicalMatchesKey(key, resolution)) return { ok: false, decision: CORRUPT_MANIFEST };
       if (await isRevoked(resolution.kind, resolution.id)) {
         return { ok: false, decision: { action: "deny", status: 404, reason: "revoked" } };
       }
@@ -104,17 +125,20 @@ export async function evaluateVisibility(
   const found = await lookup(key);
   if (!found) return { action: "unavailable", status: 503, reason: "manifest_missing" };
   const { resolution, generation } = found;
+  if (typeof generation !== "string" || !generation.trim()) return CORRUPT_MANIFEST;
   if (resolution === null) return NOT_FOUND;
   if (!isValidResolution(resolution)) {
     return { action: "unavailable", status: 503, reason: "manifest_corrupt" };
   }
+
+  if (resolution.type === "canonical" && !canonicalMatchesKey(key, resolution)) return CORRUPT_MANIFEST;
 
   // Without the revocation fence a page unpublished after the build could be served,
   // or forwarded to by one of its aliases.
   if (!isRevoked) return { action: "unavailable", status: 503, reason: "revocation_unavailable" };
 
   if (resolution.type === "redirect") {
-    const check = await checkRedirectTarget(key, resolution.targetPath, lookup, isRevoked);
+    const check = await checkRedirectTarget(key, generation, resolution.targetPath, lookup, isRevoked);
     if (!check.ok) return check.decision;
     return {
       action: "redirect",
