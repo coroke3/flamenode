@@ -1,0 +1,255 @@
+import {
+  monotonicVideoUpdatedAt,
+  planVideoVisibilityFence,
+  validateVideoPublicEligibility,
+} from "@flamenode/domain/video";
+import { AuditMutationError, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
+import { generateId } from "@flamenode/server-core/id";
+import { sql } from "@flamenode/server-core/sql";
+import { Hono } from "hono";
+import type { AppEnv } from "../../env.ts";
+import { beginAdminVideoOperation } from "../../lib/adminVideoOperationBarrier.ts";
+import { MAX_SINGLE_ROW_LIMIT } from "../../lib/limits.ts";
+import { costGuardMiddleware } from "../../middleware/costGuard.ts";
+import { onlyMutating } from "../../middleware/writeOrigin.ts";
+import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "./body.ts";
+
+const ALLOWED_CASE_TYPES = new Set(["rights", "duplicate", "void", "x_reapply", "operator"]);
+const ALLOWED_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
+
+interface VideoRow {
+  id: string;
+  visibility_status: string;
+  updated_at: number;
+  source_type: string;
+  youtube_video_id: string | null;
+}
+
+function parseDueAt(raw: unknown): number | null | "invalid" {
+  if (raw == null) return null;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : "invalid";
+  }
+  if (typeof raw !== "string") return "invalid";
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 ? n : "invalid";
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs) || parsedMs < 0) return "invalid";
+  return Math.floor(parsedMs / 1000);
+}
+
+export const adminModerationWriteRoutes = new Hono<AppEnv>();
+adminModerationWriteRoutes.use("*", onlyMutating(costGuardMiddleware("admin_moderation_create")));
+
+adminModerationWriteRoutes.post("/cases", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const db = c.get("db");
+  const userId = c.get("user")!.id;
+
+  const bodyResult = await readAdminJsonBody(c.req.raw);
+  if (bodyResult.kind === "too_large") {
+    return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
+  }
+  if (bodyResult.kind !== "ok") {
+    return c.json({ ok: false, message: "入力内容を確認してください。" }, 400);
+  }
+
+  const raw = bodyResult.value;
+  const videoId = typeof raw.video_id === "string" ? raw.video_id.trim() : "";
+  const caseType = typeof raw.case_type === "string" ? raw.case_type.trim() : "";
+  const publicReason = typeof raw.public_reason === "string" ? raw.public_reason.trim() : "";
+  const privateNote = typeof raw.private_note === "string" ? raw.private_note.trim() : "";
+  const relatedXUserIdRaw = typeof raw.related_x_user_id === "string" ? raw.related_x_user_id.trim() : "";
+  const relatedXUserId = relatedXUserIdRaw || null;
+  const nextVideoStatus = typeof raw.video_status === "string" ? raw.video_status.trim() : "";
+  const dueAt = parseDueAt(raw.due_at);
+
+  if (!videoId || videoId.length > 128) {
+    return c.json({ ok: false, message: "video_id が必要です。" }, 400);
+  }
+  if (!ALLOWED_CASE_TYPES.has(caseType)) {
+    return c.json({ ok: false, message: "不正な case_type です。" }, 400);
+  }
+  if (
+    publicReason.length > 1000 ||
+    privateNote.length > 2000 ||
+    (relatedXUserId !== null && relatedXUserId.length > 40) ||
+    !ALLOWED_VIDEO_STATUSES.has(nextVideoStatus) ||
+    dueAt === "invalid"
+  ) {
+    return c.json({ ok: false, message: "入力が不正です。" }, 400);
+  }
+
+  const op = beginAdminVideoOperation(videoId, "moderation_case");
+  if (!op.ok) {
+    return c.json(
+      {
+        ok: false,
+        message: "別の更新処理が進行中です。完了後に再試行してください。",
+        retryable: true,
+        errorCode: "operation_in_progress",
+      },
+      409,
+    );
+  }
+
+  try {
+    const video = await c.env.DB.prepare(
+      `SELECT id, visibility_status, updated_at, source_type, youtube_video_id
+       FROM videos WHERE id = ? LIMIT ${MAX_SINGLE_ROW_LIMIT}`,
+    )
+      .bind(videoId)
+      .first<VideoRow>();
+
+    if (!video) {
+      return c.json({ ok: false, message: "対象作品が見つかりません。" }, 404);
+    }
+
+    const existingOpenCase = await c.env.DB.prepare(
+      `SELECT id FROM video_moderation_cases
+       WHERE video_id = ? AND case_type = ? AND status = 'open'
+       LIMIT ${MAX_SINGLE_ROW_LIMIT}`,
+    )
+      .bind(videoId, caseType)
+      .first<{ id: string }>();
+
+    if (existingOpenCase) {
+      return c.json(
+        {
+          ok: false,
+          message: "同じ種類の open case が既に存在します。既存 case を更新してください。",
+          retryable: true,
+        },
+        409,
+      );
+    }
+
+    if (nextVideoStatus) {
+      const eligibility = validateVideoPublicEligibility(video, nextVideoStatus);
+      if (!eligibility.ok) {
+        return c.json({ ok: false, message: eligibility.message }, 400);
+      }
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const id = generateId("vmc");
+    const publicReasonVal = publicReason || null;
+    const privateNoteVal = privateNote || null;
+
+    const mutationStatements = [];
+    const expectedMutationChanges: (number | null)[] = [];
+    const audits: Parameters<typeof mutateWithAudit>[1]["audits"][number][] = [];
+
+    let pendingPublicReflection = false;
+    if (nextVideoStatus && nextVideoStatus !== video.visibility_status) {
+      const nextUpdatedAt = monotonicVideoUpdatedAt(video.updated_at, now);
+      pendingPublicReflection = planVideoVisibilityFence(video.visibility_status, nextVideoStatus) !== null;
+      mutationStatements.push(
+        db.run(sql`
+          UPDATE videos
+          SET visibility_status = ${nextVideoStatus}, updated_at = ${nextUpdatedAt}
+          WHERE id = ${videoId} AND visibility_status = ${video.visibility_status} AND updated_at = ${video.updated_at}
+        `),
+      );
+      expectedMutationChanges.push(1);
+      audits.push({
+        table_name: "videos",
+        target_id: videoId,
+        operation: "UPDATE",
+        before: { ...video },
+        after: { ...video, visibility_status: nextVideoStatus, updated_at: nextUpdatedAt },
+        actor_user_id: userId,
+        retention_class: "long_audit",
+        context: "admin_moderation_create",
+        reason: publicReasonVal,
+        strict: true,
+      });
+    }
+
+    mutationStatements.push(
+      db.run(sql`
+        INSERT INTO video_moderation_cases (
+          id, video_id, case_type, status, public_reason, private_note,
+          due_at, locked_until, attempt_count, related_x_user_id,
+          created_by_user_id, resolved_by_user_id, created_at, resolved_at
+        ) VALUES (
+          ${id}, ${videoId}, ${caseType}, 'open', ${publicReasonVal}, ${privateNoteVal},
+          ${dueAt}, ${null}, ${0}, ${relatedXUserId},
+          ${userId}, ${null}, ${now}, ${null}
+        )
+      `),
+    );
+    expectedMutationChanges.push(1);
+    audits.push({
+      table_name: "video_moderation_cases",
+      target_id: id,
+      operation: "CREATE",
+      before: null,
+      after: {
+        id,
+        video_id: videoId,
+        case_type: caseType,
+        status: "open",
+        public_reason: publicReasonVal,
+        private_note: privateNoteVal,
+        due_at: dueAt,
+        locked_until: null,
+        attempt_count: 0,
+        related_x_user_id: relatedXUserId,
+        created_by_user_id: userId,
+        resolved_by_user_id: null,
+        created_at: now,
+        resolved_at: null,
+      },
+      actor_user_id: userId,
+      retention_class: "long_audit",
+      context: "admin_moderation_create",
+      reason: publicReasonVal || "運営確認ケースの作成",
+      strict: true,
+    });
+
+    try {
+      await mutateWithAudit(db, {
+        mutationStatements,
+        expectedMutationChanges,
+        preloaded: auditPreloaded(c),
+        audits,
+      });
+    } catch (error) {
+      if (error instanceof AuditMutationError) {
+        return c.json(
+          {
+            ok: false,
+            message: "他の操作で更新されています。再読み込みして確認してください。",
+            retryable: true,
+          },
+          409,
+        );
+      }
+      return c.json(
+        {
+          ok: false,
+          message: "確認ケースの作成に失敗しました。",
+          retryable: true,
+        },
+        500,
+      );
+    }
+
+    return c.json(
+      {
+        ok: true,
+        message: "確認ケースを作成しました。",
+        id,
+        ...(pendingPublicReflection ? { pendingPublicReflection: true } : {}),
+      },
+      200,
+    );
+  } finally {
+    op.release();
+  }
+});
