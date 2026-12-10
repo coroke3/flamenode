@@ -6,11 +6,19 @@ import { AdminLayout } from "./admin/AdminLayout.js";
 import { AdminApiEndpointsPage } from "./admin/AdminApiEndpoints.js";
 import { AdminCostGuard } from "./admin/AdminCostGuard.js";
 import { AdminEvents } from "./admin/AdminEvents.js";
+import { AdminHealth } from "./admin/AdminHealth.js";
+import { AdminIntegrity } from "./admin/AdminIntegrity.js";
 import { AdminXLinkRequests } from "./admin/AdminXLinkRequests.js";
 import { AdminXIdMerges } from "./admin/AdminXIdMerges.js";
 import { AdminNotifications } from "./admin/AdminNotifications.js";
 import { AdminCompatRedirect } from "./admin/AdminRedirects.js";
+import { AdminSecurity } from "./admin/AdminSecurity.js";
 import { AdminTop } from "./admin/AdminTop.js";
+import { AdminModeration } from "./admin/AdminModeration.js";
+import { AdminUserDetail } from "./admin/AdminUserDetail.js";
+import { AdminUserEdit } from "./admin/AdminUserEdit.js";
+import { AdminUsers } from "./admin/AdminUsers.js";
+import { AdminWorkers } from "./admin/AdminWorkers.js";
 import { AnnouncementCreatePage, AnnouncementEditPage } from "./admin/AnnouncementEditor.js";
 import { AnnouncementsPage } from "./admin/Announcements.js";
 import { EventGroupCreatePage, EventGroupEditPage } from "./admin/EventGroupEdit.js";
@@ -29,6 +37,7 @@ import { ManageDashboard } from "./manage/ManageDashboard.js";
 import { ManageReviewRedirect } from "./manage/ManageReviewRedirect.js";
 import { EventOverview } from "./manage/EventOverview.js";
 import { EventAudience } from "./manage/EventAudience.js";
+import { ManageVideosRoute, ManageVideoDetailRoute } from "./manage/ManageVideosRoute.js";
 import { EventStaffReadOnlyPage } from "./manage/EventStaffReadOnlyPage.js";
 import type { OpsFetch } from "../api/read.js";
 
@@ -78,6 +87,8 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
           <Route path="events/:id/audience" element={<ManageEventAudienceRoute />} />
           <Route path="events/:id/review" element={<ManageReviewRedirect />} />
           <Route path="events/:id/staff" element={<ManageStaffRoute />} />
+          <Route path="events/:id/videos" element={<ManageVideosRoute />} />
+          <Route path="events/:id/videos/:videoId" element={<ManageVideoDetailRoute />} />
           <Route path="*" element={<UnmigratedView />} />
         </Routes>
       </ManageLayout>
@@ -98,6 +109,10 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
             <Route path="/manage/*" element={manage} />
             <Route path="/admin" element={adminFrame}>
               <Route index element={<AdminTop />} />
+              <Route path="users" element={<AdminUsers />} />
+              <Route path="users/:id" element={<AdminUserDetail />} />
+              <Route path="users/:id/edit" element={<AdminUserEdit />} />
+              <Route path="moderation" element={<AdminModeration readOnly />} />
               <Route path="x-link-requests" element={<AdminXLinkRequests />} />
               <Route path="x-id-merges" element={<AdminXIdMerges />} />
               <Route path="permissions/simulator" element={<PermissionSimulator />} />
@@ -110,6 +125,10 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
               <Route path="rules/:id/edit" element={<AdminRuleEditPage />} />
               <Route path="cost-guard" element={<AdminCostGuard />} />
               <Route path="notifications" element={<AdminNotifications />} />
+              <Route path="health" element={<AdminHealth />} />
+              <Route path="health/integrity" element={<AdminIntegrity />} />
+              <Route path="security" element={<AdminSecurity />} />
+              <Route path="workers" element={<AdminWorkers />} />
               <Route path="static-builds" element={<StaticBuilds />} />
               <Route path="youtube-sync" element={<YoutubeSync />} />
               <Route path="youtube-sync/playlists" element={<YoutubePlaylists />} />
