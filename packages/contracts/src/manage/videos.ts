@@ -26,6 +26,8 @@ export const ManageVideosResponseSchema = z.object({
   isReviewFilter: z.boolean(),
   offset: z.number(),
   pageSize: z.number(),
+  /** Snapshot revision binding paginated reads (offset 0 and 100) to the same ordered top-200 queue state. */
+  listRevision: z.string().min(1),
   rows: z.array(ManageVideoQueueRowSchema),
 });
 
