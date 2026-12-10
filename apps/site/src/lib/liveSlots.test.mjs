@@ -33,7 +33,7 @@ test("fetchLiveSlots returns an unavailable result on unknown API status", async
   const seen = [];
   const response = await fetchLiveSlots("event-1", undefined, async (url, init) => {
     seen.push({ url, credentials: init.credentials });
-    return { ok: true, json: async () => ({ slots: [{ id: "slot-1", status: "archived" }] }) };
+    return { ok: true, status: 200, json: async () => ({ event_id: "event-1", truncated: false, slots: [{ id: "slot-1", status: "archived" }] }) };
   });
   assert.equal(response, null);
   assert.deepEqual(seen, [{ url: "/api/live/events/event-1/slots", credentials: "omit" }]);
