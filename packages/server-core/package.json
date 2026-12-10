@@ -123,7 +123,10 @@
     "./video/softwareLabels": "./src/video/softwareLabels.ts",
     "./video/computeEditSections": "./src/video/computeEditSections.ts",
     "./video/staticRebuildFlags": "./src/video/staticRebuildFlags.ts",
-    "./video/updatePayload": "./src/video/updatePayload.ts"
+    "./video/updatePayload": "./src/video/updatePayload.ts",
+    "./admin/healthChecks": "./src/admin/healthChecks.ts",
+    "./admin/integrityChecks": "./src/admin/integrityChecks.ts",
+    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
