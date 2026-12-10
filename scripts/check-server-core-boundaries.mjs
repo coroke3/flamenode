@@ -249,9 +249,12 @@ export function validateServerCoreBoundaries(options = {}) {
     }
   }
 
-  // MIG-0617 (L2): Hono routes reach D1 only through server-core (the db handle comes from
-  // dbMiddleware, the `sql` tag from @flamenode/server-core/sql).
-  const apiRouteDirs = options.apiRouteDirs ?? [path.join(rootDir, "apps", "api", "src", "routes")];
+  // MIG-0617 (L2) & MIG-0603: Hono routes and visibility adapters reach D1 only through
+  // server-core (the db handle comes from dbMiddleware, the `sql` tag from @flamenode/server-core/sql).
+  const apiRouteDirs = options.apiRouteDirs ?? [
+    path.join(rootDir, "apps", "api", "src", "routes"),
+    path.join(rootDir, "apps", "api", "src", "visibility"),
+  ];
   for (const dir of apiRouteDirs) {
     for (const file of collectSourceFiles(dir)) {
       const content = fs.readFileSync(file, "utf8");
@@ -261,8 +264,8 @@ export function validateServerCoreBoundaries(options = {}) {
             file: rel(file),
             line,
             specifier,
-            rule: "apps/api routes reach D1 through server-core",
-            message: "apps/api/src/routes must not import drizzle-orm or @flamenode/db; use @flamenode/server-core (and c.get(\"db\"))",
+            rule: "apps/api routes and visibility adapters reach D1 through server-core",
+            message: "apps/api/src/routes and apps/api/src/visibility must not import drizzle-orm or @flamenode/db; use @flamenode/server-core (and c.get(\"db\"))",
           });
         }
       }
