@@ -8,6 +8,8 @@ import { AdminCostGuard } from "./admin/AdminCostGuard.js";
 import { AdminEvents } from "./admin/AdminEvents.js";
 import { AdminHealth } from "./admin/AdminHealth.js";
 import { AdminIntegrity } from "./admin/AdminIntegrity.js";
+import { AdminXLinkRequests } from "./admin/AdminXLinkRequests.js";
+import { AdminXIdMerges } from "./admin/AdminXIdMerges.js";
 import { AdminNotifications } from "./admin/AdminNotifications.js";
 import { AdminCompatRedirect } from "./admin/AdminRedirects.js";
 import { AdminSecurity } from "./admin/AdminSecurity.js";
@@ -111,6 +113,8 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
               <Route path="users/:id" element={<AdminUserDetail />} />
               <Route path="users/:id/edit" element={<AdminUserEdit />} />
               <Route path="moderation" element={<AdminModeration readOnly />} />
+              <Route path="x-link-requests" element={<AdminXLinkRequests />} />
+              <Route path="x-id-merges" element={<AdminXIdMerges />} />
               <Route path="permissions/simulator" element={<PermissionSimulator />} />
               <Route path="announcements" element={<AnnouncementsPage />} />
               <Route path="announcements/new" element={<AnnouncementCreatePage />} />
