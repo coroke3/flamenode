@@ -118,7 +118,10 @@
     "./legacyImport/progress": "./src/legacyImport/progress.ts",
     "./legacyImport/previewStore": "./src/legacyImport/previewStore.ts",
     "./legacyImport/d1Apply": "./src/legacyImport/d1Apply.ts",
-    "./legacyImport/preflight": "./src/legacyImport/preflight.ts"
+    "./legacyImport/preflight": "./src/legacyImport/preflight.ts",
+    "./admin/healthChecks": "./src/admin/healthChecks.ts",
+    "./admin/integrityChecks": "./src/admin/integrityChecks.ts",
+    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
