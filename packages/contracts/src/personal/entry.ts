@@ -7,10 +7,19 @@ import { OnboardingStateSchema, PersonalUserSchema } from "./shared.ts";
 
 /**
  * Paging of the event lists (ZERO_1102 S2: at most 100 rows and 64 KiB per response). `truncated` = more rows may follow;
- * `nextOffset` = the `?offset=` that continues the list (null when complete, or when the next offset is beyond the 900 clamp: truncated stays true). A full page of exactly 100 rows reports
- * truncated and its continuation can be empty.
+ * `nextOffset` = the `?offset=` that continues the list (null when complete, or when the next offset reaches the 1,000-row
+ * reachable window on slotted [offsets 0..999] / exceeds the 900 clamp on index & legacy unslotted: truncated stays true).
+ * Legacy `?offset=N` continuation remains HTTP 200 without receipt params; supplying `options_snapshot_at` + `read_scope`
+ * (required on `offset > 0` when unslotted `event_scope=current-prefix` is set) enables strict receipt-bound continuation
+ * (HTTP 400 `invalid_query` on malformed/incomplete receipts; HTTP 409 `read_scope_changed` on scope drift).
  */
 const pagingShape = { truncated: z.boolean(), nextOffset: z.number().nullable() };
+
+/** Continuation continuity receipt; this is not an authorization capability. */
+const entryReadReceiptShape = {
+  optionsSnapshotAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  readScope: z.string().regex(/^[a-f0-9]{64}$/),
+};
 
 export const EntryEventSchema = z.object({
   id: z.string(),
@@ -127,6 +136,7 @@ export const SlottedEntryResponseSchema = z.discriminatedUnion("kind", [
     activeXName: z.string().nullable(),
     slotPart: z.string().nullable(),
     eventOptions: z.array(SlottedEventOptionSchema),
+    ...entryReadReceiptShape,
     ...pagingShape,
   }),
 ]);
@@ -136,6 +146,7 @@ export const UnslottedEntryResponseSchema = z.object({
   ...formCommonShape,
   eventQuery: z.string(),
   eventOptions: z.array(UnslottedEventOptionSchema),
+  ...entryReadReceiptShape,
   ...pagingShape,
 });
 
