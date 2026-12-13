@@ -240,13 +240,13 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
       db, eventRow, ownerRow, questionRows: questions.questions, questionChunks: questions.chunks,
       queue, actorUserId, ownerSnapshot: owner,
       hasRenameTombstone: false, preloaded: auditPreloaded(c),
-      // Successful parent stack: session + ToS + CostGuard; this handler:
-      // combined optional template/duplicate/tombstone + linked-X resolution
-      // + exact owner lookup.
-      // buildEventChangeQueueBatch plans SQL without executing a query.
-      // Candidate accounting only; the actual shared admission meter is
-      // still required before this router can satisfy S3 and be mounted.
-      callerQueryCount: 6,
+      // Parent stack: session + one joined ToS/CostGuard read on success.
+      // Reserve two additional attempts for a failed join followed by the
+      // separate ToS and CostGuard reads. The handler then reads the combined
+      // template/ID state, linked identity, and exact approved owner.
+      // The atomic audit planner accounts separately for preload misses.
+      // This 50-statement reserve does not close the request-wide S3 budget.
+      callerQueryCount: 7,
     });
     if (!plan.ok) return c.json({ ok: false, message: plan.message }, 409);
     await mutateWithAudit(db, plan);

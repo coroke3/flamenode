@@ -9,7 +9,7 @@
  */
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import { Hono } from "hono";
-import { events } from "@flamenode/db/schema";
+import { events, publicVisibilityFences } from "@flamenode/db/schema";
 import {
   mutateWithAudit,
   planD1AuditMutationBudget,
@@ -136,16 +136,28 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
   const actorUserId = c.get("user")!.id;
   const db = c.get("db");
   try {
-    const before = (await db.select().from(events).where(eq(events.id, eventId)).limit(1))[0];
-    if (!before) return c.json({ ok: false, message: "イベントが見つかりません。" }, 404);
+    // Observe the event and its indexed fence in the same D1 invocation. The
+    // join has no matching fence on a same-status archive, which needs no R2.
+    const snapshot = (await db.select({
+      event: getTableColumns(events),
+      fence: {
+        fence_token: publicVisibilityFences.fence_token,
+        state: publicVisibilityFences.state,
+      },
+    }).from(events).leftJoin(publicVisibilityFences, and(
+      eq(publicVisibilityFences.entity_type, "event"),
+      eq(publicVisibilityFences.entity_id, events.id),
+      sql`${events.visibility_status} <> 'private'`,
+    )).where(eq(events.id, eventId)).limit(1))[0];
+    if (!snapshot) return c.json({ ok: false, message: "イベントが見つかりません。" }, 404);
 
+    const { event: before, fence: observedFence } = snapshot;
     const now = eventArchiveNextRevision(before, eventId, Math.floor(Date.now() / 1000));
     if (now === null) {
       return c.json({ ok: false, message: ARCHIVE_MUTATION_FAILURE }, 500);
     }
     const after = { ...before, visibility_status: "private" as const, updated_at: now };
-    // The shared visibility planner may read D1 to reuse an active fence token.
-    // Resolve it before spreading statements or touching the R2 manifest.
+    // Preserve the shared token/revision CAS from the joined observation.
     const visibilityTransition = await planEventVisibilityTransition({
       db, eventId,
       previousStatus: before.visibility_status,
@@ -153,6 +165,7 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
       actorUserId,
       reason: "event_private",
       now,
+      observedFence,
     });
     const queue = await buildEventChangeQueueBatch(db, {
       eventId,
@@ -200,13 +213,9 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
       retention_class: "long_audit" as const,
       strict: true,
     };
-    // Preserve the conservative caller reserve and explicitly charge the
-    // extra authoritative D1 fence SELECT on a public visibility boundary
-    // (the async server-core planner introduced by PR #679). Keep the same
-    // budget on both this preflight and mutateWithAudit; never undercount an
-    // R2 precommit that happens before the D1 batch.
-    const callerQueryCount = D1_RESERVED_CALLER_QUERIES +
-      (visibilityTransition.fenceToken ? 1 : 0);
+    // The event and fence now share one D1 invocation. The reserve is not
+    // an executed-read meter and stays conservative for guard fallbacks.
+    const callerQueryCount = D1_RESERVED_CALLER_QUERIES;
     // All limit checks happen BEFORE an externally visible R2 manifest write.
     const budget = planD1AuditMutationBudget({
       mutationStatementCount: mutationStatements.length,
@@ -227,12 +236,13 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
         fenceToken: visibilityTransition.fenceToken,
         reason: "event_private",
         visibilityHost: host,
-        compensateOnFailure: async () => {
+        reusesFenceToken: observedFence?.fence_token === visibilityTransition.fenceToken,
+        compensateOnFailure: async (compensationHost) => {
           if (!visibilityTransition.fenceToken) return;
           await compensateEventVisibilityFenceOnD1Failure(db, {
             eventId,
             fenceToken: visibilityTransition.fenceToken,
-          }, host);
+          }, compensationHost);
         },
         commit: async () => {
           d1CommitStarted = true;

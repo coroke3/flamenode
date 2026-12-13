@@ -61,7 +61,7 @@ test("MIG-0652 U02 precommit T02: R2 must block event and verify token before D1
   assert.equal(compensations, 0);
 });
 
-test("MIG-0652 U02 precommit T03: failed R2 read never starts D1 and invokes compensation", async () => {
+test("MIG-0652 U02 precommit T03: failed initial R2 read never starts D1 or attempts compensation", async () => {
   const problem = new Error("r2 unavailable secret");
   const f = fixture({ readError: problem });
   let compensations = 0;
@@ -73,8 +73,8 @@ test("MIG-0652 U02 precommit T03: failed R2 read never starts D1 and invokes com
     }),
     (error) => error === problem,
   );
-  assert.deepEqual(f.calls, ["r2.read", "compensate"]);
-  assert.equal(compensations, 1);
+  assert.deepEqual(f.calls, ["r2.read"]);
+  assert.equal(compensations, 0);
 });
 
 test("MIG-0652 U02 precommit T04: verification read failure compensates without committing", async () => {
@@ -121,7 +121,7 @@ test("MIG-0652 U02 precommit T06: failed compensation and warning sink preserve 
     throw warningError;
   };
   try {
-    const precommit = fixture({ readError: precommitError });
+    const precommit = fixture({ verifyError: precommitError });
     let precommitCompensations = 0;
     await assert.rejects(
       runEventWriteBehindVisibilityFence({
@@ -137,8 +137,8 @@ test("MIG-0652 U02 precommit T06: failed compensation and warning sink preserve 
       (error) => error === precommitError,
     );
     assert.equal(precommitCompensations, 1);
-    assert.deepEqual(precommit.calls, ["r2.read", "compensate"],
-      "failed precommit read must not write R2 or start D1");
+    assert.deepEqual(precommit.calls, ["r2.read", "r2.write", "r2.read", "compensate"],
+      "failed verification after a possible write must avoid D1 commit");
 
     const d1 = fixture();
     let d1Compensations = 0;
@@ -206,7 +206,7 @@ test("MIG-0652 U02 precommit T08: prior same-target fence token is immutable und
     /public_visibility_fence_token_mismatch/,
   );
   assert.equal(commits, 0, "the second operation cannot reach D1");
-  assert.deepEqual(f.calls, ["r2.read", "compensate"]);
+  assert.deepEqual(f.calls, ["r2.read"]);
   assert.equal(f.manifest.revision, 7);
   assert.deepEqual(f.manifest.entities, [original]);
 });

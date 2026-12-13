@@ -118,10 +118,9 @@ test("MIG-0652 U04 SA-024 T07: code preserves R2 block -> audited D1 -> cache or
   assert.ok(source.includes('eventLifecycleRoutes.delete("/:eventId"'));
   assert.ok(source.includes('costGuardMiddleware("manage_event_archive")'));
   assert.ok(source.includes("await planEventVisibilityTransition({"),
-    "the Hono archive must await the D1 fence lookup added by PR #679 before composing its mutation batch");
-  assert.ok(source.includes("const callerQueryCount = D1_RESERVED_CALLER_QUERIES +"),
-    "PR #679 additional D1 fence read must be charged before the R2 precommit");
-  assert.ok(source.includes("(visibilityTransition.fenceToken ? 1 : 0)"));
+    "the Hono archive must use the shared D1 fence planner before composing its mutation batch");
+  assert.ok(source.includes(".leftJoin(publicVisibilityFences"));
+  assert.ok(source.includes("const callerQueryCount = D1_RESERVED_CALLER_QUERIES;"));
   assert.equal((source.match(/      callerQueryCount,|            callerQueryCount,/g) ?? []).length, 2,
     "both preflight planner and audited mutation must use the same caller D1 reserve");
   assert.ok(source.includes("runEventWriteBehindVisibilityFence({"));
@@ -164,6 +163,7 @@ test("MIG-0652 U04 SA-024 T09: encoded legacy event IDs remain one route segment
       reads += 1;
       const query = {
         from() { return query; },
+        leftJoin() { return query; },
         where() { return query; },
         limit: async () => [],
       };
@@ -189,6 +189,7 @@ test("MIG-0652 U04 SA-024 T09: encoded legacy event IDs remain one route segment
     "an event with spaces",
     "旧イベント_2020",
     "legacy.event.2019",
+    "legacy?query#fragment",
   ]) {
     const beforeReads = reads;
     const response = await app.request(
@@ -207,5 +208,16 @@ test("MIG-0652 U04 SA-024 T09: encoded legacy event IDs remain one route segment
       message: "イベントが見つかりません。",
     }, id);
     assert.equal(reads, beforeReads + 1, id);
+  }
+
+  for (const id of [".", ".."]) {
+    const beforeReads = reads;
+    const path = id.replaceAll(".", "%2E");
+    const response = await app.request(
+      `https://example.org/api/admin/events/${path}`,
+      { method: "DELETE", body: JSON.stringify({ event_id: id, confirm: id }) },
+    );
+    assert.equal(response.status, 404, "URL-normalized dot segment must be unroutable");
+    assert.equal(reads, beforeReads, "body confirmation cannot supply a missing route identity");
   }
 });

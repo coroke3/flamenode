@@ -20,9 +20,11 @@ const SESSION_TOKEN = "11111111-1111-4111-8111-111111111111";
 const VALID_SESSION_COOKIE = "__Secure-authjs.session-token=" + SESSION_TOKEN;
 
 function createAtomicD1(sqlite, timeline, beforeBatch = null) {
-  const stats = { batches: 0, statements: 0 };
-  const run = (query, params, arrays = false) => {
+  const stats = { batches: 0, statements: 0, preReads: 0, batchStatements: 0 };
+  const run = (query, params, arrays = false, inBatch = false) => {
     stats.statements++;
+    if (inBatch) stats.batchStatements++;
+    else if (stats.batches === 0) stats.preReads++;
     const statement = sqlite.prepare(query);
     if (arrays) statement.setReturnArrays(true);
     try {
@@ -55,7 +57,7 @@ function createAtomicD1(sqlite, timeline, beforeBatch = null) {
       sqlite.exec("BEGIN");
       try {
         const result = statements.map((s) => ({
-          results: run(s._sql, s._params),
+          results: run(s._sql, s._params, false, true),
           success: true,
           meta: { changes: sqlite.prepare("SELECT changes() AS n").get().n },
         }));
@@ -69,7 +71,7 @@ function createAtomicD1(sqlite, timeline, beforeBatch = null) {
   };
 }
 
-function createR2(timeline, { rejectPut = false, hideFirstVerification = false, seedManifest = null, concurrentFirstPutEntry = null } = {}) {
+function createR2(timeline, { rejectPut = false, hideFirstVerification = false, seedManifest = null, concurrentFirstPutEntry = null, loseFirstPutAck = false } = {}) {
   let body = seedManifest === null ? null : JSON.stringify(seedManifest);
   let etag = seedManifest === null ? null : "etag-seed";
   let version = 0;
@@ -78,6 +80,19 @@ function createR2(timeline, { rejectPut = false, hideFirstVerification = false, 
   const key = "visibility/blocked-entities.v1.json";
   return {
     get manifest() { return body === null ? null : JSON.parse(body); },
+    replaceBlock(replacement) {
+      const manifest = JSON.parse(body);
+      body = JSON.stringify({
+        ...manifest,
+        revision: manifest.revision + 1,
+        entities: manifest.entities.map((entry) =>
+          entry.entity_type === replacement.entity_type && entry.entity_id === replacement.entity_id
+            ? replacement
+            : entry),
+      });
+      etag = "etag-" + ++version;
+      timeline.push("r2.concurrent-write");
+    },
     async get(path) {
       assert.equal(path, key);
       timeline.push("r2.get");
@@ -120,6 +135,10 @@ function createR2(timeline, { rejectPut = false, hideFirstVerification = false, 
       }
       body = next;
       etag = "etag-" + ++version;
+      if (loseFirstPutAck) {
+        loseFirstPutAck = false;
+        throw new Error("private provider acknowledgement lost");
+      }
       return { etag };
     },
   };
@@ -1021,16 +1040,16 @@ test("MIG-0652 U04 SQLite T29: canonicalized JSON cannot override URI identity o
   }
 });
 
-test("MIG-0652 U04 SQLite T30: audited archive stays within D1 Free invocation query budget under real auth guards", async () => {
+test("MIG-0652 U04 SQLite T30: normal archive uses three pre-reads and one audited batch under real auth guards", async (t) => {
   // Count every prepared SQL statement actually executed by the in-memory D1
   // wrapper, including the real Auth.js lookup, identity/write/cost guards,
-  // event/queue pre-reads and each atomic batch statement. Setup SQL runs
+  // joined event/fence read and each atomic batch statement. Setup SQL runs
   // against SQLite directly and is intentionally not charged to a request.
-  // This is a deterministic query-count regression, NOT workerd/D1 billing.
+  // This is a deterministic query-count regression, NOT Workerd/D1 billing.
   assert.equal(D1_MAX_BATCH_QUERIES, 50, "update this test if D1 policy changes");
   for (const variant of [
-    { name: "public to private", status: "public", r2: true },
-    { name: "already private idempotent archive", status: "private", r2: false },
+    { name: "public to private", status: "public", r2: true, batchStatements: 10 },
+    { name: "already private idempotent archive", status: "private", r2: false, batchStatements: 8 },
   ]) {
     const f = setup({
       status: variant.status, r2: variant.r2,
@@ -1047,8 +1066,10 @@ test("MIG-0652 U04 SQLite T30: audited archive stays within D1 Free invocation q
       f.d1.stats.statements <= D1_MAX_BATCH_QUERIES,
       variant.name + " executed " + f.d1.stats.statements + " logical D1 queries, above " + D1_MAX_BATCH_QUERIES,
     );
-    // PR #679 is merged: planEventVisibilityTransition already executes the
-    // public-boundary D1 fence SELECT, so f.d1.stats.statements includes it.
+    assert.equal(f.d1.stats.preReads, 3, variant.name);
+    assert.equal(f.d1.stats.batchStatements, variant.batchStatements, variant.name);
+    assert.equal(f.d1.stats.statements, 3 + variant.batchStatements, variant.name);
+    t.diagnostic(variant.name + " D1 counters: " + JSON.stringify(f.d1.stats));
     assert.equal(f.read("events", "WHERE id = '" + EVENT + "'")[0].visibility_status, "private");
     assert.equal(f.read("audit_logs", "WHERE target_id = '" + EVENT + "'").length, 1);
     assert.ok(f.read("static_rebuild_queue").some((row) => row.reason === "event_private"));
@@ -1392,5 +1413,92 @@ test("MIG-0652 U04: invalid revision or lossy INTEGER snapshot fails before R2 a
         f.sqlite.close();
       }
     }
+  }
+});
+
+
+test("MIG-0652 U04: lost R2 PUT acknowledgement compensates only the new uncommitted block", async (t) => {
+  const f = setup({ r2Options: { loseFirstPutAck: true } });
+  t.mock.method(console, "error", () => {});
+  try {
+    const response = await f.request();
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.doesNotMatch(await response.text(), /provider acknowledgement/);
+    assert.equal(f.d1.stats.batches, 0);
+    assert.equal(f.read("events")[0].visibility_status, "public");
+    assert.equal(f.read("public_visibility_fences").length, 0);
+    assert.equal(f.read("audit_logs").length, 0);
+    assert.equal(f.read("static_rebuild_queue").length, 0);
+    assert.deepEqual(f.timeline.slice(0, 2), ["r2.get", "r2.put"]);
+    assert.deepEqual(f.timeline.slice(-2), ["r2.get", "r2.put"], "owned block is reread before compensation");
+    assert.ok(f.timeline.filter((op) => op === "r2.put").length <= 4, "provider retries stay bounded");
+    assert.deepEqual(f.bucket.manifest.entities, []);
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("MIG-0652 U04: a stale joined fence owner cannot overwrite its concurrent replacement", async (t) => {
+  const priorBlock = {
+    entity_type: "event", entity_id: EVENT, fence_token: "prior-owner",
+    blocked_at: 50, reason: "previous_projection",
+  };
+  const seedManifest = { schema_version: 1, revision: 8, generated_at: 50, entities: [priorBlock] };
+  const f = setup({
+    enforceOrigin: true, enforceSession: true, enforceWriteGuard: true,
+    r2Options: { seedManifest },
+    beforeBatch(sqlite) {
+      sqlite.prepare("UPDATE public_visibility_fences SET fence_token = ?, updated_at = ? WHERE entity_id = ?")
+        .run("winning-owner", 51, EVENT);
+    },
+  });
+  t.mock.method(console, "error", () => {});
+  try {
+    insert(f.sqlite, "public_visibility_fences", {
+      entity_type: "event", entity_id: EVENT, fence_token: priorBlock.fence_token,
+      state: "release_pending", updated_at: 50,
+    });
+    const response = await f.request();
+    assert.equal(response.status, 500);
+    assert.equal(f.d1.stats.preReads, 3);
+    assert.equal(f.d1.stats.batches, 1);
+    assert.equal(f.read("events")[0].visibility_status, "public");
+    assert.equal(f.read("public_visibility_fences")[0].fence_token, "winning-owner");
+    assert.equal(f.read("audit_logs").length, 0);
+    assert.equal(f.read("static_rebuild_queue").length, 0);
+    assert.deepEqual(f.timeline, ["r2.get", "r2.get", "d1.batch"]);
+    assert.deepEqual(f.bucket.manifest, seedManifest);
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+
+test("MIG-0652 U04: a failed archive cannot remove a later R2 block that shares the token", async (t) => {
+  let winner;
+  const f = setup({
+    beforeBatch(sqlite) {
+      const attempted = f.bucket.manifest.entities[0];
+      winner = { ...attempted, blocked_at: attempted.blocked_at + 1, reason: "newer_writer" };
+      f.bucket.replaceBlock(winner);
+      sqlite.prepare("UPDATE events SET updated_at = updated_at + 5 WHERE id = ?").run(EVENT);
+    },
+  });
+  t.mock.method(console, "error", () => {});
+  try {
+    const response = await f.request();
+    assert.equal(response.status, 500);
+    assert.equal(f.d1.stats.batches, 1);
+    assert.deepEqual(f.bucket.manifest.entities, [winner]);
+    assert.deepEqual(f.timeline, [
+      "r2.get", "r2.put", "r2.get", "d1.batch", "r2.concurrent-write", "r2.get",
+    ]);
+    assert.equal(f.read("events")[0].visibility_status, "public");
+    assert.equal(f.read("public_visibility_fences").length, 0);
+    assert.equal(f.read("audit_logs").length, 0);
+    assert.equal(f.read("static_rebuild_queue").length, 0);
+  } finally {
+    f.sqlite.close();
   }
 });

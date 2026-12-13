@@ -710,6 +710,32 @@ test("MIG-0652 U03: real-cookie admin create persists exact fields, owner, audit
   assert.equal(externalCalls(), 0, "no R2, Queue wake or remote side effect");
 });
 
+test("MIG-0652 U03: CREATE preserves recovered admission and charges audit preload misses separately", async (t) => {
+  for (const failJoined of [false, true]) {
+    let failedAttempts = 0;
+    const { sqlite, d1, request } = createRouteFixture({ beforeRead(_sqlite, sql) {
+      if (failJoined && failedAttempts === 0 && sql.includes("AS cost_guard_settings_id")) {
+        failedAttempts++;
+        throw new Error("synthetic joined admission failure");
+      }
+    } });
+    try {
+      sqlite.prepare("UPDATE system_settings SET audit_compact_after_days = 30.5 WHERE id = 'default'").run();
+      const response = await request();
+      assert.equal(response.status, 200);
+      assert.equal(d1.stats.reads, failJoined ? 8 : 6);
+      assert.equal(failedAttempts, failJoined ? 1 : 0);
+      assert.equal(d1.stats.batches, 1);
+      assert.equal(d1.stats.statements, d1.stats.reads + d1.stats.batchStatements);
+      assert.ok(d1.stats.statements <= 50);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 2);
+      t.diagnostic(JSON.stringify({ failJoined, failedAttempts, ...d1.stats }));
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
 test("MIG-0652 U03: template defaults inherit only when presence flags are absent", async () => {
   for (const explicitEmpty of [false, true]) {
     const { sqlite, d1, request } = createRouteFixture();
