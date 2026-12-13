@@ -56,7 +56,7 @@ test("SA-090/091: result DTO is closed and carries only CURRENT result fields", 
 });
 
 import { drizzle } from "drizzle-orm/d1";
-import { executeXIdLinkApproval, prepareXIdLinkApprovalMutation } from "@flamenode/server-core/xid/linkRequestReview";
+import { executeXIdLinkApproval, executeXIdSlotBindContinuation, prepareXIdLinkApprovalMutation } from "@flamenode/server-core/xid/linkRequestReview";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { atomicD1, seedChapterWorld } from "./support/chapterSeed.mjs";
 import {
@@ -2581,20 +2581,37 @@ test("SA-090 unmounted approval host wires request-scoped ports and preserves co
   }
 });
 
-test("SA-090 concrete snapshot host keeps notification admission and post-commit recovery request-local", async () => {
-  for (const enabled of [0, 1]) {
+test("SA-090 decision host commits approval and durable pending work without inline slot binding", async (t) => {
+  for (const { enabled, actorUserId, actorXUserId, loseAck } of [
+    { enabled: 1, actorUserId: "u_admin", actorXUserId: null, loseAck: false },
+    { enabled: 0, actorUserId: "u_multi", actorXUserId: "x_staff", loseAck: true },
+  ]) {
     const sqlite = createSqlite();
     try {
       seedChapterWorld(sqlite);
+      insert(sqlite, "event_staff", {
+        id: "decision-staff", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "Decision reviewer", permission_preset: "xid_reviewer",
+      });
       sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id='u_nox'").run(enabled);
       insert(sqlite, "session", {
-        sessionToken: "tok_snapshot_approval", userId: "u_admin", expires: Date.now() + 3_600_000,
+        sessionToken: "tok_snapshot_approval", userId: actorUserId, expires: Date.now() + 3_600_000,
       });
       insert(sqlite, "x_identity_requests", {
         id: "snapshot-host-request", request_type: "new_link", requested_by_auth_user_id: "u_nox",
         requested_x_id: "SnapshotX", status: "pending", requested_at: 10, updated_at: 10,
       });
-      const d1 = atomicD1(sqlite);
+      const native = atomicD1(sqlite);
+      const dispatchReadCounts = [];
+      const d1 = {
+        ...native,
+        async batch(statements) {
+          dispatchReadCounts.push(native.stats.reads);
+          const result = await native.batch(statements);
+          if (loseAck) throw new Error("Network connection lost.");
+          return result;
+        },
+      };
       const app = new Hono();
       const site = "https://app.flamenode.example";
       const outbox = () => sqlite.prepare("SELECT * FROM notification_outbox ORDER BY delivery_route,id").all();
@@ -2613,12 +2630,6 @@ test("SA-090 concrete snapshot host keeps notification admission and post-commit
               readWaitUntil: () => null,
               readKv: () => null,
             };
-          },
-          bindSlots: async (context, db, receipt) => {
-            effects.push(["bind", context.env.DB === d1, context.get("user")?.id,
-              request().status, outbox().length, receipt.request.status,
-              receipt.prepared === null, receipt.now, db === context.get("db")]);
-            throw new Error("fixture pending slot binding");
           },
           now: () => 206,
         },
@@ -2645,13 +2656,15 @@ test("SA-090 concrete snapshot host keeps notification admission and post-commit
         assert.deepEqual(outbox(), []);
         assert.deepEqual(effects, []);
       }
+      const readsBeforeDecision = d1.stats.reads;
       const response = await post(true);
-      assert.equal(response.status, 503);
+      assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), {
-        ok: false, message: "承認は完了しましたが、予約枠の反映は再試行待ちです。",
+        ok: true, message: "承認は完了しました。予約枠の反映は処理待ちです。",
       });
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       assert.equal(d1.stats.batches, 1);
+      t.diagnostic(`${actorUserId} standalone reads before decision batch: ${dispatchReadCounts[0] - readsBeforeDecision}`);
       assert.deepEqual({ ...request() }, { status: "approved", slot_bind_status: "pending" });
       const committed = outbox();
       assert.equal(committed.length, 1 + enabled);
@@ -2661,7 +2674,7 @@ test("SA-090 concrete snapshot host keeps notification admission and post-commit
       ]);
       const channel = committed[0];
       assert.equal(channel.type, "discord_webhook");
-      assert.equal(channel.recipient_user_id, "u_admin");
+      assert.equal(channel.recipient_user_id, actorUserId);
       const channelPayload = JSON.parse(channel.payload_json);
       assert.equal(channelPayload.url, "/admin/x-link-requests");
       assert.equal(channelPayload.thread_name, "[X ID承認] @snapshotx / @snapshotx");
@@ -2671,32 +2684,123 @@ test("SA-090 concrete snapshot host keeps notification admission and post-commit
         assert.equal(committed[1].recipient_user_id, "u_nox");
         assert.equal(JSON.parse(committed[1].payload_json).url, site + "/dashboard/settings");
       }
-      assert.deepEqual(effects, [
-        ["wake", true, "u_admin", "approved", 1 + enabled],
-        ["bind", true, "u_admin", "approved", 1 + enabled, "pending", false, 206, true],
-        ["bind", true, "u_admin", "approved", 1 + enabled, "approved", true, 206, true],
-      ]);
-      const audits = sqlite.prepare(
-        "SELECT table_name,target_id,operation FROM audit_logs WHERE context='x-identity-request' AND actor_user_id='u_admin' ORDER BY table_name,target_id",
-      ).all();
+      const expectedEffects = loseAck ? [] : [["wake", true, actorUserId, "approved", 1 + enabled]];
+      assert.deepEqual(effects, expectedEffects);
+      const readAudits = () => sqlite.prepare(
+        "SELECT table_name,target_id,operation,actor_x_user_id FROM audit_logs WHERE context='x-identity-request' AND actor_user_id=? ORDER BY table_name,target_id",
+      ).all(actorUserId);
+      const audits = readAudits();
       assert.equal(audits.length, 4);
-      // A second authorized request retries the pending bind only. Changing
-      // the notification preference cannot replay the committed identity/outbox.
+      assert.ok(audits.every(row => row.actor_x_user_id === actorXUserId));
+      // A repeated HTTP decision with work pending does not run continuation.
       sqlite.prepare("UPDATE user SET is_notification_enabled=? WHERE id='u_nox'").run(1 - enabled);
       const retry = await post(true);
-      assert.equal(retry.status, 503);
+      assert.equal(retry.status, 200);
+      assert.deepEqual(await retry.json(), {
+        ok: true, message: "承認は完了しました。予約枠の反映は処理待ちです。",
+      });
       assert.deepEqual(outbox(), committed);
       assert.equal(d1.stats.batches, 1);
-      assert.equal(effects.filter(([kind]) => kind === "wake").length, 1);
-      assert.deepEqual(effects.slice(3), [
-        ["bind", true, "u_admin", "approved", 1 + enabled, "approved", true, 206, true],
-        ["bind", true, "u_admin", "approved", 1 + enabled, "approved", true, 206, true],
-      ]);
-      assert.deepEqual(sqlite.prepare(
-        "SELECT table_name,target_id,operation FROM audit_logs WHERE context='x-identity-request' AND actor_user_id='u_admin' ORDER BY table_name,target_id",
-      ).all(), audits);
+      assert.deepEqual(effects, expectedEffects);
+      assert.deepEqual(readAudits(), audits);
     } finally {
       sqlite.close();
     }
+  }
+});
+
+test("SA-090 separate continuation resumes approved work after an ambiguous attempt, page and completion", async (t) => {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "x_identity_requests", {
+      id: "continue-bind", request_type: "existing_link", requested_by_auth_user_id: "u_owner",
+      requested_x_id: "x_owner", status: "approved", slot_bind_status: "pending",
+      requested_at: 10, updated_at: 10, slot_bind_updated_at: 10,
+    });
+    for (let index = 0; index < 36; index++) {
+      insert(sqlite, "slots", {
+        id: "continuation-slot-" + index,
+        event_id: index % 2 === 0 ? "ev1" : "ev2",
+        reserved_by_user_id: "u_owner",
+        reserved_x_id_snapshot: index === 34 ? null : index === 35 ? "other" : "x_owner",
+        status: "reserved", start_time: index, sort_order: index, updated_at: 10, version: 1,
+      });
+    }
+    const marker = () => sqlite.prepare(
+      "SELECT slot_bind_status AS status, slot_bind_attempt_count AS attempts FROM x_identity_requests WHERE id='continue-bind'",
+    ).get();
+    const boundCount = () => sqlite.prepare("SELECT count(*) AS n FROM slots WHERE x_user_id='x_owner'").get().n;
+    const generation = () => sqlite.prepare("SELECT requested_at FROM public_build_state WHERE id=1").get().requested_at;
+    let now = 220;
+    const executedQueryCounts = [];
+    async function invoke({ failBatch, committed = true, caller = 0, beforeBatch } = {}) {
+      const native = atomicD1(sqlite);
+      let batchNumber = 0;
+      const db = drizzle({
+        ...native,
+        async batch(statements) {
+          batchNumber++;
+          beforeBatch?.(batchNumber);
+          if (batchNumber === failBatch && !committed) throw Error("Network connection lost.");
+          const result = await native.batch(statements);
+          if (batchNumber === failBatch) throw Error("Network connection lost.");
+          return result;
+        },
+      });
+      const outcome = await executeXIdSlotBindContinuation(db, {
+        requestId: "continue-bind", actorUserId: "u_admin", actorXUserId: null,
+        now: now++, callerQueryCountBeforeRead: caller, loadWakeHost: async () => { throw Error("no wake"); },
+      });
+      const executedQueries = native.stats.reads + native.stats.batchStatements;
+      executedQueryCounts.push(executedQueries);
+      assert.ok(caller + executedQueries <= 50,
+        JSON.stringify({ outcome, caller, reads: native.stats.reads, batchStatements: native.stats.batchStatements }));
+      assert.ok(batchNumber <= 2);
+      return outcome;
+    }
+    assert.deepEqual(await invoke({ caller: 50 }), { kind: "deferred", reason: "budget" });
+    assert.deepEqual(await invoke({ failBatch: 1, committed: false }), { kind: "outcome_unknown", stage: "attempt" });
+    assert.equal(marker().attempts, 0);
+    assert.deepEqual(await invoke({ failBatch: 1 }), { kind: "outcome_unknown", stage: "attempt" });
+    assert.equal(marker().attempts, 1);
+    assert.equal(boundCount(), 0);
+    assert.deepEqual(await invoke({ beforeBatch(batch) {
+      if (batch === 2) sqlite.exec("UPDATE x_identity_requests SET slot_bind_attempt_count=3 WHERE id='continue-bind'");
+    } }), { kind: "outcome_unknown", stage: "page" });
+    assert.equal(boundCount(), 0);
+    assert.deepEqual(await invoke({ failBatch: 2, committed: false }), { kind: "outcome_unknown", stage: "page" });
+    assert.equal(boundCount(), 0);
+
+    const startingGeneration = generation();
+    assert.deepEqual(await invoke({ failBatch: 2 }), { kind: "outcome_unknown", stage: "page" });
+    assert.ok(boundCount() > 0 && boundCount() < 35);
+    const generationAfterFirstPage = generation();
+    assert.ok(generationAfterFirstPage > startingGeneration);
+    assert.equal(marker().status, "pending");
+    for (let page = 0; page < 12 && boundCount() < 35; page++) {
+      const before = boundCount();
+      const outcome = await invoke();
+      assert.equal(outcome.kind, "progress");
+      assert.ok(boundCount() > before);
+    }
+    assert.equal(boundCount(), 35);
+    assert.equal(marker().status, "pending");
+    assert.deepEqual(await invoke({ failBatch: 2, committed: false }), { kind: "outcome_unknown", stage: "completion" });
+    assert.equal(marker().status, "pending");
+    assert.deepEqual(await invoke({ failBatch: 2 }), { kind: "outcome_unknown", stage: "completion" });
+    assert.equal(marker().status, "complete");
+    const complete = marker();
+    assert.deepEqual(await invoke(), { kind: "complete" });
+    assert.deepEqual(marker(), complete);
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM slots WHERE version=2 AND x_user_id='x_owner'").get().n, 35);
+    assert.equal(sqlite.prepare("SELECT version FROM slots WHERE id='continuation-slot-35'").get().version, 1);
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM audit_logs WHERE table_name='slots'").get().n, 35);
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM audit_logs WHERE target_id='continue-bind' AND json_extract(after_json,'$.slot_bind_status')='complete'").get().n, 1);
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM static_rebuild_queue WHERE target_type='event_slots'").get().n, 2);
+    assert.equal(sqlite.prepare("SELECT count(*) AS n FROM notification_outbox").get().n, 0);
+    t.diagnostic(`Continuation fixture maximum executed D1 logical statements per invocation: ${Math.max(...executedQueryCounts)}`);
+  } finally {
+    sqlite.close();
   }
 });

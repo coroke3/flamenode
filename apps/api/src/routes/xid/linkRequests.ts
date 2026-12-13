@@ -42,7 +42,8 @@ export type XIdLinkReviewAuthorization =
 /**
  * SA-090/091 review authority is separate from the generic xid_links write guard.
  * Admins are allowed directly; staff must hold xid.link_requests on an approved
- * linked X identity. The returned actor is the identity that actually granted access.
+ * linked X identity. TARGET records the identity that actually granted access
+ * rather than deriving the audit actor from the currently selected profile.
  */
 export async function authorizeXIdLinkRequestReview(
   db: ServerCoreDb,
@@ -227,15 +228,14 @@ export function createXIdLinkApprovalHostRoutes(
 
 
 /**
- * SA-090 concrete notification host candidate. Only the queue wake and
- * bounded slot-bind implementations remain host ports. Create the notification
- * snapshot inside the authorized execution, never at router creation or from
- * the request body/Origin header. The shared executor renews it on preparation
- * retry and owns the audited batch and post-commit effects. Still unmounted.
+ * SA-090 decision-only host candidate. The audited decision leaves the
+ * approved/pending continuation marker in D1. No slot-bind port runs in
+ * this HTTP request. The notification snapshot belongs to the authorized
+ * request and is never built from a request-supplied site origin.
  */
 export function createXIdLinkApprovalSnapshotHostRoutes(
   guard: MiddlewareHandler<AppEnv>,
-  ports: Pick<XIdLinkApprovalHostPorts, "loadWakeHost" | "bindSlots" | "now">,
+  ports: Pick<XIdLinkApprovalHostPorts, "loadWakeHost" | "now">,
 ): Hono<AppEnv> {
   return createApprovalRoutes(
     guard,
@@ -246,7 +246,7 @@ export function createXIdLinkApprovalSnapshotHostRoutes(
         allowLocalPreview: context.env.FLAMENODE_LOCAL_PREVIEW === "1",
       }, input.actorUserId),
       loadWakeHost: () => ports.loadWakeHost(context),
-      bindSlots: (bindingDb, receipt) => ports.bindSlots(context, bindingDb, receipt),
+      slotBinding: "deferred",
       ...(ports.now ? { now: ports.now } : {}),
     }),
     xidLinkRequestReviewCandidateAuthorizationMiddleware,

@@ -818,7 +818,7 @@ export type XIdLinkApprovalExecutionOutcome = {
   body: { ok: boolean; message: string };
 };
 
-export type XIdLinkApprovalExecutionInput = {
+type XIdLinkApprovalDecisionInput = {
   requestId: string;
   actorUserId: string;
   actorXUserId: string | null;
@@ -826,6 +826,10 @@ export type XIdLinkApprovalExecutionInput = {
   buildDm: Parameters<typeof prepareXIdLinkApprovalMutation>[1]["buildDm"];
   loadChannel: Parameters<typeof prepareXIdLinkApprovalMutation>[1]["loadChannel"];
   loadWakeHost: QueueWakeHostLoader;
+  now?: () => number;
+};
+
+export type XIdLinkApprovalExecutionInput = XIdLinkApprovalDecisionInput & {
   /**
    * Host-owned CURRENT slot-binding flow. A null preparation means this is a
    * retry of an already-approved request; the host resolves its canonical bind
@@ -841,20 +845,8 @@ export type XIdLinkApprovalExecutionInput = {
       now: number;
     },
   ) => Promise<void>;
-  now?: () => number;
 };
 
-/**
- * SA-090 approval execution/reconciliation shared by CURRENT and Hono hosts.
- * Each attempt starts from a fresh complete request row. The identity decision,
- * audit, notification outbox and static rebuild statements commit in one batch.
- * Reservation binding is an explicit host port and runs only after that batch.
- *
- * If the provider loses the acknowledgement after commit, the fresh request
- * receipt is authoritative: retry only the pending slot-bind phase and never
- * replay the identity approval or its notifications. A failed slot-bind phase
- * gets one bounded retry, then returns a fixed pending result for recovery.
- */
 /** A LIMIT 1 query has three distinct outcomes: missing, exact row, or
  * invalid receipt. A different ID or contradictory cardinality cannot
  * authorize preparation, slot binding, or a terminal decision response. */
@@ -891,9 +883,15 @@ function hasValidXIdApprovalStatus(row: object): boolean {
     (marker.value === "pending" || marker.value === "complete");
 }
 
+/**
+ * SA-090 confirms the identity decision, audit, notification outbox and static
+ * rebuild in one batch. The decision-only host leaves the durable slot marker
+ * pending and reconciles ambiguous dispatch without repeating the write.
+ * A host supplying the legacy inline binder retains its bounded retry path.
+ */
 export async function executeXIdLinkApproval(
   db: ServerCoreDb,
-  input: XIdLinkApprovalExecutionInput,
+  input: XIdLinkApprovalExecutionInput | (XIdLinkApprovalDecisionInput & { slotBinding: "deferred" }),
 ): Promise<XIdLinkApprovalExecutionOutcome> {
   const missing = (): XIdLinkApprovalExecutionOutcome => ({
     status: 404,
@@ -907,12 +905,20 @@ export async function executeXIdLinkApproval(
     status: 503,
     body: { ok: false, message: "承認は完了しましたが、予約枠の反映は再試行待ちです。" },
   });
+  const scheduled = (): XIdLinkApprovalExecutionOutcome => ({
+    status: 200,
+    body: { ok: true, message: "承認は完了しました。予約枠の反映は処理待ちです。" },
+  });
   const processed = (status: XIdLinkApprovalRequestRow["status"]): XIdLinkApprovalExecutionOutcome => {
     const result = processedXIdRequestMessage(status, "approve");
     return { status: result.ok ? 200 : 409, body: result };
   };
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  // The decision-only host leaves approved/pending in D1 for a separate
+  // continuation. A failed HTTP invocation must not replay a write batch.
+  const bindSlots = "bindSlots" in input ? input.bindSlots : undefined;
+  const attempts = bindSlots ? 2 : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     let phase: "request-read" | "prepare" | "atomic-mutation" | "slot-bind" = "request-read";
     try {
       const request = scopedXIdReviewReceipt(
@@ -927,8 +933,9 @@ export async function executeXIdLinkApproval(
       const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
       if (request.status !== "pending") {
         if (request.status === "approved" && request.slot_bind_status === "pending") {
+          if (!bindSlots) return scheduled();
           phase = "slot-bind";
-          await input.bindSlots(db, {
+          await bindSlots(db, {
             request,
             prepared: null,
             actorUserId: input.actorUserId,
@@ -968,8 +975,9 @@ export async function executeXIdLinkApproval(
         preloaded: input.preloaded,
       }, input.loadWakeHost);
 
+      if (!bindSlots) return scheduled();
       phase = "slot-bind";
-      await input.bindSlots(db, {
+      await bindSlots(db, {
         request,
         prepared,
         actorUserId: input.actorUserId,
@@ -991,6 +999,7 @@ export async function executeXIdLinkApproval(
       } catch {
         // Logging is optional and cannot change the controlled response.
       }
+      if (!bindSlots && phase !== "atomic-mutation") return unavailable();
       let current:
         | Pick<XIdLinkApprovalRequestRow, "status" | "slot_bind_status">
         | null
@@ -1015,11 +1024,12 @@ export async function executeXIdLinkApproval(
       }
       if (current === null) return missing();
       if (current?.status === "approved" && current.slot_bind_status === "pending") {
+        if (!bindSlots) return scheduled();
         if (attempt === 0) continue;
         return bindPending();
       }
       if (current && current.status !== "pending") return processed(current.status);
-      if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
+      if (bindSlots && attempt === 0 && isRetryableXIdMutationError(error)) continue;
       return unavailable();
     }
   }
@@ -3211,6 +3221,9 @@ type XIdSlotBindAtomicPagePreparation =
   | { kind: "empty" | "no_target" }
   | { kind: "prepared"; mutation: AtomicAuditMutationInput; eventIds: string[]; deferred: number };
 
+const XID_SLOT_BIND_AUTHORITY_READS = 3;
+const XID_SLOT_BIND_ATOMIC_PAGE_READS = XID_SLOT_BIND_AUTHORITY_READS + 1;
+
 /**
  * Staged, one-page atomic assembly. Derive all assertions, rows and queue
  * targets here from one captured request/token; never accept a caller's
@@ -3238,12 +3251,11 @@ export async function prepareXIdSlotBindAtomicPage(
     return { kind: "deferred", reason: "invalid_input" };
   }
   const actorXValidationQueryCount = actorXUserId === null ? 0 : 1;
-  const authorityReadReserve = 3;
   const preMutationAssertionCount = 3;
   // One slot UPDATE, one queue UPSERT, one build-generation UPDATE; all
   // three have changes assertions. Admission is deliberately conservative
   // even if the page is empty or the authority read stops early.
-  const callerQueryCount = callerQueryCountBeforeAuthority + authorityReadReserve + 1;
+  const callerQueryCount = callerQueryCountBeforeAuthority + XID_SLOT_BIND_ATOMIC_PAGE_READS;
   if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
     mutationStatementCount: 3, mutationAssertionCount: 3,
     preMutationAssertionCount, auditEntryCount: 1, distinctActorCount: 1,
@@ -3264,7 +3276,7 @@ export async function prepareXIdSlotBindAtomicPage(
       authority: ready.authority,
       maxRowsPerChunk: 3,
       actorXValidationQueryCount,
-      callerQueryCountBeforePage: callerQueryCountBeforeAuthority + authorityReadReserve,
+      callerQueryCountBeforePage: callerQueryCountBeforeAuthority + XID_SLOT_BIND_AUTHORITY_READS,
       preMutationAssertionCount,
     });
     if (page.kind !== "planned") return page;
@@ -3466,7 +3478,7 @@ export async function prepareXIdSlotBindGuardedCompletion(
       !Number.isSafeInteger(callerQueryCountBeforeRead) || callerQueryCountBeforeRead < 0) {
     return { kind: "deferred", reason: "invalid_input" };
   }
-  const callerQueryCount = callerQueryCountBeforeRead + 5;
+  const callerQueryCount = callerQueryCountBeforeRead + XID_SLOT_BIND_AUTHORITY_READS + 2;
   if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
     mutationStatementCount: 1, mutationAssertionCount: 1,
     preMutationAssertionCount: 4, auditEntryCount: 1, distinctActorCount: 1,
@@ -3586,7 +3598,8 @@ export type XIdSlotBindGuardedAttemptInput = {
 
 type XIdSlotBindGuardedAttemptPreparation =
   | XIdSlotBindAtomicPageDeferred
-  | { kind: "prepared"; mutation: AtomicAuditMutationInput; token: XIdSlotBindCasToken };
+  | { kind: "already_complete" }
+  | { kind: "prepared"; mutation: AtomicAuditMutationInput; token: XIdSlotBindCasToken; request: XIdLinkApprovalRequestRow };
 
 /** Read the full request once, reuse the existing strict audit image, and
  * fence every column when acquiring the attempt. The increment is bounded
@@ -3623,8 +3636,12 @@ export async function prepareXIdSlotBindGuardedAttempt(
   } catch {
     return { kind: "deferred", reason: "read_failed" };
   }
-  if (current.status !== "approved" || current.slot_bind_status !== "pending" ||
+  if (current.status !== "approved" ||
       !(SLOT_BIND_AUTHORITY_REQUEST_TYPES as readonly string[]).includes(current.request_type)) {
+    return { kind: "deferred", reason: "stale_request" };
+  }
+  if (current.slot_bind_status === "complete") return { kind: "already_complete" };
+  if (current.slot_bind_status !== "pending") {
     return { kind: "deferred", reason: "stale_request" };
   }
   if (current.slot_bind_attempt_count >= Number.MAX_SAFE_INTEGER) {
@@ -3632,16 +3649,15 @@ export async function prepareXIdSlotBindGuardedAttempt(
   }
   try {
     const token = { attemptCount: current.slot_bind_attempt_count + 1, updatedAt: now };
+    const update = { slot_bind_attempt_count: token.attemptCount, slot_bind_updated_at: token.updatedAt };
     const plan = planXIdSlotBindAttempt(db, { current, actorUserId, actorXUserId, now });
     const mutation: AtomicAuditMutationInput = {
       ...plan,
-      mutationStatements: [db.update(xIdentityRequests).set({
-        slot_bind_attempt_count: token.attemptCount, slot_bind_updated_at: token.updatedAt,
-      }).where(stagedXIdSlotBindRequestCas(current))],
+      mutationStatements: [db.update(xIdentityRequests).set(update).where(stagedXIdSlotBindRequestCas(current))],
       callerQueryCount,
     };
     if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
-    return { kind: "prepared", mutation, token };
+    return { kind: "prepared", mutation, token, request: { ...current, ...update } };
   } catch {
     return { kind: "deferred", reason: "invalid_plan" };
   }
@@ -3649,6 +3665,7 @@ export async function prepareXIdSlotBindGuardedAttempt(
 
 export type XIdSlotBindGuardedAttemptOutcome =
   | XIdSlotBindAtomicPageDeferred
+  | { kind: "already_complete" }
   | { kind: "committed"; token: XIdSlotBindCasToken }
   | { kind: "outcome_unknown" };
 
@@ -3668,4 +3685,57 @@ export async function executeXIdSlotBindGuardedAttempt(
     return { kind: "outcome_unknown" };
   }
   return { kind: "committed", token: prepared.token };
+}
+
+export type XIdSlotBindContinuationOutcome =
+  | XIdSlotBindAtomicPageDeferred
+  | { kind: "complete" | "remaining" | "no_target" }
+  | { kind: "progress"; eventIds: string[]; deferred: number }
+  | { kind: "outcome_unknown"; stage: "attempt" | "page" | "completion" };
+
+/**
+ * One background continuation invocation for a trusted, freshly authorized
+ * host. The approved/pending row is the durable work marker. Acquire a new
+ * full-row CAS token on each invocation and execute at most one page, or
+ * completion when the page is empty. No request-local token survives here.
+ * The caller reserves any work it owns outside this function, including
+ * authorization. The write request's S3 budget is separate from this
+ * background invocation's shared D1 logical-statement ceiling.
+ */
+export async function executeXIdSlotBindContinuation(
+  db: ServerCoreDb,
+  input: XIdSlotBindGuardedAttemptInput & { loadWakeHost: QueueWakeHostLoader },
+): Promise<XIdSlotBindContinuationOutcome> {
+  if (typeof input.loadWakeHost !== "function") return { kind: "deferred", reason: "invalid_input" };
+  const attempt = await prepareXIdSlotBindGuardedAttempt(db, input);
+  if (attempt.kind === "already_complete") return { kind: "complete" };
+  if (attempt.kind !== "prepared") return attempt;
+  const callerQueryCountBeforeAuthority = planAtomicAuditMutationBudget(attempt.mutation).totalQueryCount;
+  try {
+    await mutateWithAudit(db, attempt.mutation);
+  } catch {
+    return { kind: "outcome_unknown", stage: "attempt" };
+  }
+  const outcome = await executeXIdSlotBindAtomicPage(db, {
+    ...input,
+    request: attempt.request,
+    expectedToken: attempt.token,
+    callerQueryCountBeforeAuthority,
+  });
+  if (outcome.kind === "outcome_unknown") return { kind: "outcome_unknown", stage: "page" };
+  if (outcome.kind === "committed") {
+    return { kind: "progress", eventIds: outcome.eventIds, deferred: outcome.deferred };
+  }
+  if (outcome.kind !== "empty") return outcome.kind === "deferred" ? outcome : { kind: outcome.kind };
+
+  // An empty receipt cannot complete the marker. The guarded completion
+  // re-reads the marker, authority and absence and then checks them in-batch.
+  const completion = await executeXIdSlotBindGuardedCompletion(db, {
+    ...input,
+    expectedToken: attempt.token,
+    callerQueryCountBeforeRead: callerQueryCountBeforeAuthority + XID_SLOT_BIND_ATOMIC_PAGE_READS,
+  });
+  if (completion.kind === "outcome_unknown") return { kind: "outcome_unknown", stage: "completion" };
+  if (completion.kind === "committed") return { kind: "complete" };
+  return completion.kind === "deferred" ? completion : { kind: completion.kind };
 }
