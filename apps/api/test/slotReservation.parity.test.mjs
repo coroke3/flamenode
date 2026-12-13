@@ -1246,9 +1246,19 @@ if (runUnderRootTsx(import.meta.url)) {
       { name: "late Greek pending fallback provider failure", user: "u_pend", pendingChange: true,
         pendingRaw: "\u039f\u03a3", pendingKey: "\u03bf\u03c2", fallbackFault: true, status: 503, postReads: 0 },
     );
+    const combined = scenarios.filter((scenario) =>
+      scenario.name === "late Greek pending identity success" ||
+      scenario.name === "late Greek pending second-slot CAS"
+    );
+    for (const scenario of combined) {
+      scenarios.push({ ...scenario, name: scenario.name + " with audit settings reread", auditReread: true });
+    }
     for (const scenario of scenarios) {
       const label = scenario.user + ": " + scenario.name + (scenario.bulk ? " / two slots" : " / one slot");
       const w = world();
+      if (scenario.auditReread) {
+        w.sqlite.prepare("UPDATE system_settings SET audit_normal_retention_days = -1 WHERE id = 'default'").run();
+      }
       const token = "s3-reserve-reconcile";
       const eventId = scenario.override ? "ev2" : "ev_limit";
       const target = scenario.override ? "ev2_3" : "lim_3";
@@ -1379,6 +1389,7 @@ if (runUnderRootTsx(import.meta.url)) {
           : [
               "read", "read", "read",
               ...(scenario.pendingChange ? ["read"] : []),
+              ...(scenario.auditReread ? ["read"] : []),
               "batch-enter",
               scenario.success ? "batch-committed" : "batch-rolled-back",
               ...Array(scenario.postReads).fill("read"),
@@ -1401,7 +1412,10 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.match(trace[2].sql, /invalid_snapshot/, label);
         const enter = kinds.indexOf("batch-enter");
         const settlement = kinds.indexOf(scenario.success ? "batch-committed" : "batch-rolled-back");
-        const expectedPreReads = 3 + (scenario.pendingChange ? 1 : 0);
+        const expectedPreReads = 3 + (scenario.pendingChange ? 1 : 0) + (scenario.auditReread ? 1 : 0);
+        if (scenario.auditReread) {
+          assert.match(trace[expectedPreReads - 1].sql, /FROM "system_settings"/i, label);
+        }
         const expectedBatches = scenario.fallbackFault ? 0 : 1;
         const expectedPostReads = scenario.success || scenario.fallbackFault ? 0 : scenario.postReads;
         const budget = {
@@ -2061,8 +2075,11 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(w.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0);
   });
 
-  test("S3 #725: real HTTPS secure-cookie mutation paths stay within 3 D1 pre-reads", async () => {
+  async function checkSecureCookieMutationReads(auditReread) {
     const w = world();
+    if (auditReread) {
+      w.sqlite.prepare("UPDATE system_settings SET audit_normal_retention_days = -1 WHERE id = 'default'").run();
+    }
     const token = "synthetic-s3-reservation-session";
     insert(w.sqlite, "session", {
       sessionToken: token, userId: "u_owner", expires: NOW_SEC * 1000 + 60000,
@@ -2099,8 +2116,10 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(response.headers.get("cache-control"), "private, no-store");
         const readCount = w.d1.stats.reads - beforeReads;
         const statements = w.d1.stats.readSql.slice(sqlOffset);
-        assert.equal(readCount, 3, "ZERO_1102 S3 three-read budget " + operation);
-        assert.equal(statements.length, readCount);
+        assert.equal(readCount, auditReread ? 4 : 3, "request pre-reads " + operation);
+        // SQL trace covers first()/all() only. The count also includes the
+        // standalone Drizzle raw() read of noncanonical audit settings.
+        assert.equal(statements.length, 3);
         assert.match(statements[0], /FROM "session" s/);
         assert.match(statements[1], /terms_reaccept_required/);
         assert.match(statements[1], /JOIN "system_settings" settings/);
@@ -2174,7 +2193,16 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.deepEqual(state(w), deniedState, "all denial paths leave slot/audit/outbox/queue rows unchanged");
     } finally {
       thaw();
+      w.sqlite.close();
     }
+  }
+
+  test("S3 #725: real HTTPS secure-cookie mutation paths stay within 3 D1 pre-reads", async () => {
+    await checkSecureCookieMutationReads(false);
+  });
+
+  test("S3 #725: noncanonical audit settings add exactly one pre-read to each successful slot mutation", async () => {
+    await checkSecureCookieMutationReads(true);
   });
 
   test("S3 #725: reuse pending count only for the exact CURRENT reservation count key", async () => {
@@ -2612,11 +2640,12 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("S3 #725: tied-edge outer wire overflow retains complete fitting receipts only", async () => {
     for (const direction of ["forward", "backward"]) {
-      for (const [selectedWide, occupied, raceMode] of [
+      for (const [selectedWide, occupied, raceMode, auditReread = false] of [
         [false, false, null], [true, false, null],
         [true, "reserved", null], [true, "submitted", null],
         [true, false, "insert"], [true, false, "reorder"],
         [true, "reserved", "release"], [true, "submitted", "release"],
+        [true, false, null, true], [true, "reserved", null, true],
       ]) {
         const a = world();
         const b = world();
@@ -2644,6 +2673,9 @@ if (runUnderRootTsx(import.meta.url)) {
           }
         }
         for (const w of [a, b]) {
+          if (auditReread) {
+            w.sqlite.prepare("UPDATE system_settings SET audit_normal_retention_days = -1 WHERE id = 'default'").run();
+          }
           // The marginal case omits the full external row but would have
           // fitted the retired compact available or occupied receipt.
           w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("\\".repeat(raceMode ? 2570 : 4096));
@@ -2767,7 +2799,8 @@ if (runUnderRootTsx(import.meta.url)) {
           }
           assert.equal(snapshotReads, 1);
           assert.equal(fallbackReads, selectedWide ? 1 : 0);
-          assert.equal(b.d1.stats.reads - reads, selectedWide ? 4 : 3);
+          const expectedReads = 3 + Number(selectedWide) + Number(auditReread && success);
+          assert.equal(b.d1.stats.reads - reads, expectedReads);
           assert.equal(b.d1.stats.batches - batches, success ? 1 : 0);
         } finally {
           thawB();
