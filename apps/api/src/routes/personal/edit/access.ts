@@ -38,14 +38,16 @@ export function pageEventIds(video: VideoAccessRow, videoEventIds: readonly stri
 
 /**
  * A deterministic continuation guard, not an authorization token or an atomic D1 snapshot.
- * It binds the authenticated/active-X identity, video version, resolved access flags, exact normal-mode fields,
- * first-YouTube-attach exception and ordered loaded event IDs. It does not freeze mutable form-option data.
- * Event titles are deliberately excluded: the form-options access projection does not load them.
+ * It binds the authenticated/active-X identity, all 8 access-critical video fields (including visibility_status
+ * so a public->private change without an updated_at bump invalidates continuation), resolved access flags,
+ * exact normal-mode fields, first-YouTube-attach exception and ordered loaded event IDs. It does not freeze
+ * mutable event/question/answer rows. Event titles are deliberately excluded: the form-options access projection
+ * does not load them.
  */
 export async function editReadScopeOf(args: {
   userId: string;
   activeXId: string | null;
-  video: Pick<VideoAccessRow, "id" | "updated_at">;
+  video: VideoAccessRow;
   access: EditAccess;
   eventIds: readonly string[];
   generalFields: ReadonlySet<GeneralEditableFieldKey> | undefined;
@@ -53,12 +55,21 @@ export async function editReadScopeOf(args: {
 }): Promise<string> {
   const { access } = args;
   const payload = JSON.stringify({
-    version: 2,
+    version: 3,
     generalFields: args.generalFields === undefined ? null : [...args.generalFields].sort(),
     allowInitialYoutubeAttach: args.allowInitialYoutubeAttach,
     userId: args.userId,
     activeXId: args.activeXId,
-    video: [args.video.id, args.video.updated_at],
+    video: [
+      args.video.id,
+      args.video.updated_at,
+      args.video.visibility_status,
+      args.video.youtube_video_id,
+      args.video.scheduling_type,
+      args.video.source_type,
+      args.video.primary_event_id,
+      args.video.creator_x_user_id,
+    ],
     privilegeMode: access.privilegeMode,
     ownership: [
       access.ownership.isCreatorOwner,

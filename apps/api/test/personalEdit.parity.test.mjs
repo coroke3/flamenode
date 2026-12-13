@@ -1175,6 +1175,60 @@ if (runUnderRootTsx(import.meta.url)) {
     );
   });
 
+  test("U01b2b mutable-data coherence: video access-critical fields without updated_at bump and future optionsSnapshotAt fail closed", async () => {
+    const orig = sqlite.prepare(
+      "SELECT visibility_status, youtube_video_id, scheduling_type, source_type, primary_event_id, creator_x_user_id, updated_at FROM videos WHERE id = 'ed-own1'",
+    ).get();
+    assert.ok(orig);
+    assert.equal(orig.visibility_status, "public");
+    const assertStale = async (label, column, nextValue) => {
+      const first = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(first.status, 200, label);
+      const scope = first.body.readScope;
+      try {
+        sqlite.prepare(`UPDATE videos SET ${column} = ? WHERE id = 'ed-own1'`).run(nextValue);
+        assert.equal(
+          sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at,
+          orig.updated_at,
+          `${label} keeps updated_at unchanged`,
+        );
+        const cont = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt), "tok-alice");
+        assert.equal(cont.status, 409, label);
+        assert.deepEqual(cont.body, { error: "read_scope_changed" }, label);
+        assert.equal(cont.headers.get("cache-control"), "private, no-store", label);
+        assert.deepEqual(
+          { statements: cont.stats.statements, batches: cont.stats.batches, writes: cont.stats.writes },
+          { statements: 3, batches: 0, writes: 0 },
+          label,
+        );
+      } finally {
+        sqlite.prepare(`UPDATE videos SET ${column} = ? WHERE id = 'ed-own1'`).run(orig[column]);
+      }
+    };
+
+    await assertStale("visibility public->private", "visibility_status", "private");
+    await assertStale("youtube_video_id change", "youtube_video_id", "ytCHANGED");
+    await assertStale("scheduling_type change", "scheduling_type", "manual");
+    await assertStale("source_type change", "source_type", "external");
+    await assertStale("creator_x_user_id change", "creator_x_user_id", "alice_y");
+
+    // Future optionsSnapshotAt must be rejected even with a matching readScope (matches entry/readScope.ts).
+    const base = await call(formUrl("ed-own1"), "tok-alice");
+    assert.equal(base.status, 200);
+    const future = await call(
+      formUrl("ed-own1", undefined, 100, base.body.readScope, base.body.optionsSnapshotAt + 60),
+      "tok-alice",
+    );
+    assert.equal(future.status, 409, "future optionsSnapshotAt");
+    assert.deepEqual(future.body, { error: "read_scope_changed" });
+    assert.equal(future.headers.get("cache-control"), "private, no-store");
+
+    // After restore, edit page and form-options still share the exact same readScope.
+    const pageAfter = await call(url("ed-own1", ""), "tok-alice");
+    const optsAfter = await call(formUrl("ed-own1"), "tok-alice");
+    assert.equal(pageAfter.body.readScope, optsAfter.body.readScope);
+  });
+
   test("U01b2a read scope distinguishes effective fields inside one unchanged permission section", async () => {
     const fixtures = [
       {
