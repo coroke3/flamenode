@@ -1,6 +1,10 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../../env.ts";
-import { loadPublicSnapshot } from "../../lib/publicSnapshot.ts";
+import {
+  loadPublicSnapshot,
+  resolveGuardMode,
+  revalidatePublicSnapshotManifest,
+} from "../../lib/publicSnapshot.ts";
 import { resolvePublicOperationMode } from "../live/operationMode.ts";
 import {
   checkPublicApiRateLimit,
@@ -58,6 +62,29 @@ const MAX_PROJECTED_ITEMS = 5_000;
 const LIST_CACHE_CONTROL =
   "public, max-age=30, s-maxage=60, stale-while-revalidate=120";
 
+type LoadedListResult = {
+  page: StaticRecentVideoPage;
+  manifestEtags: Array<string | undefined>;
+};
+
+function hasUsableManifestEtag(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** Require one consistent, non-empty opaque manifest ETag across all snapshots
+ * that contributed to an enforce-mode list/search response. */
+export function resolveUniformManifestEtag(
+  etags: readonly (string | undefined)[],
+): string | null {
+  if (etags.length === 0) return null;
+  const first = etags[0];
+  if (!hasUsableManifestEtag(first)) return null;
+  for (let i = 1; i < etags.length; i += 1) {
+    if (etags[i] !== first) return null;
+  }
+  return first;
+}
+
 function compactSearchChars(value: string): string {
   return value
     .normalize("NFKC")
@@ -90,7 +117,7 @@ async function loadEventVideos(
   page: number,
   limit: number,
   q?: string,
-): Promise<StaticRecentVideoPage | null> {
+): Promise<LoadedListResult | null> {
   let snapshot = await loadPublicSnapshot({
     bucket,
     key: `events/${eventId}/base.v1.json`,
@@ -115,14 +142,17 @@ async function loadEventVideos(
   if (!eventListPayloadSupportsSort(payload, sort)) return null;
   const eventInfo = extractEventListInfo(payload);
   if (!eventInfo) return null;
-  return pageEventBaseVideos({
-    payload,
-    sort,
-    page,
-    pageSize: limit,
-    q,
-    eventTitle: eventInfo.title,
-  });
+  return {
+    page: pageEventBaseVideos({
+      payload,
+      sort,
+      page,
+      pageSize: limit,
+      q,
+      eventTitle: eventInfo.title,
+    }),
+    manifestEtags: [snapshot.manifestEtag],
+  };
 }
 
 async function loadSearchVideos(
@@ -133,7 +163,7 @@ async function loadSearchVideos(
   sort: "new" | "old" | "score",
   page: number,
   limit: number,
-): Promise<StaticRecentVideoPage | null> {
+): Promise<LoadedListResult | null> {
   const manifestSnapshot = await loadPublicSnapshot({
     bucket,
     key: staticVideoSearchPostingManifestObjectKey("current"),
@@ -150,7 +180,7 @@ async function loadSearchVideos(
   const grams = staticSearchQueryGrams(query);
   // CURRENT loadStaticVideoPostingPage: no gram falls through to search-index-lite.json.
   if (manifest && manifest.generation.startsWith("videos-") && grams.length > 0) {
-
+    const postingEtags: Array<string | undefined> = [manifestSnapshot.manifestEtag];
     const directories = new Map<number, StaticSearchPostingDirectory>();
     const options: Array<{ gram: string; total: number; pages: number[] }> = [];
     let directoryMiss = false;
@@ -169,6 +199,9 @@ async function loadSearchVideos(
           targetType: "search_index",
           guardModeRaw,
         });
+        if (dirSnapshot.kind === "ok") {
+          postingEtags.push(dirSnapshot.manifestEtag);
+        }
         const normalizedDir =
           dirSnapshot.kind === "ok" && dirSnapshot.data
             ? normalizeStaticVideoSearchPostingDirectory(dirSnapshot.data)
@@ -190,7 +223,10 @@ async function loadSearchVideos(
 
     if (!directoryMiss) {
       if (options.length === 0) {
-        return { videos: [], total: 0, generatedAt: manifest.generated_at };
+        return {
+          page: { videos: [], total: 0, generatedAt: manifest.generated_at },
+          manifestEtags: postingEtags,
+        };
       }
       options.sort((a, b) => a.total - b.total || a.gram.localeCompare(b.gram));
       const selected = options[0]!;
@@ -209,6 +245,9 @@ async function loadSearchVideos(
             targetType: "search_index",
             guardModeRaw,
           });
+          if (pageSnapshot.kind === "ok") {
+            postingEtags.push(pageSnapshot.manifestEtag);
+          }
           const postingPage =
             pageSnapshot.kind === "ok" && pageSnapshot.data
               ? normalizeStaticVideoSearchPostingPage(pageSnapshot.data)
@@ -238,9 +277,12 @@ async function loadSearchVideos(
           const safePage = Math.min(Math.max(1, Math.floor(page)), totalPages);
           const start = (safePage - 1) * limit;
           return {
-            videos: ordered.slice(start, start + limit).map(toListVideo),
-            total,
-            generatedAt: manifest.generated_at,
+            page: {
+              videos: ordered.slice(start, start + limit).map(toListVideo),
+              total,
+              generatedAt: manifest.generated_at,
+            },
+            manifestEtags: postingEtags,
           };
         }
       }
@@ -259,13 +301,16 @@ async function loadSearchVideos(
   if (!payload) return null;
   const poolSize = Array.isArray(payload.videos) ? payload.videos.length : 0;
   if (!shouldUseStaticCollection(strategy, poolSize)) return null;
-  return searchStaticIndexVideos({
-    payload,
-    q,
-    sort,
-    page,
-    pageSize: limit,
-  });
+  return {
+    page: searchStaticIndexVideos({
+      payload,
+      q,
+      sort,
+      page,
+      pageSize: limit,
+    }),
+    manifestEtags: [liteSnapshot.manifestEtag],
+  };
 }
 
 async function loadPopularVideos(
@@ -274,7 +319,7 @@ async function loadPopularVideos(
   strategy: PublicDataStrategy,
   page: number,
   limit: number,
-): Promise<StaticRecentVideoPage | null> {
+): Promise<LoadedListResult | null> {
   const snapshot = await loadPublicSnapshot({
     bucket,
     key: "list/popular.json",
@@ -286,7 +331,10 @@ async function loadPopularVideos(
     ? (snapshot.data as any).items.length
     : 0;
   if (!shouldUseStaticCollection(strategy, poolSize)) return null;
-  return normalizeStaticPopularVideoPage(snapshot.data as any, page, limit);
+  return {
+    page: normalizeStaticPopularVideoPage(snapshot.data as any, page, limit),
+    manifestEtags: [snapshot.manifestEtag],
+  };
 }
 
 async function loadRecentVideos(
@@ -296,7 +344,7 @@ async function loadRecentVideos(
   sort: "new" | "old" | "score",
   page: number,
   limit: number,
-): Promise<StaticRecentVideoPage | null> {
+): Promise<LoadedListResult | null> {
   const snapshot = await loadPublicSnapshot({
     bucket,
     key: "list/recent.json",
@@ -309,7 +357,10 @@ async function loadRecentVideos(
   if (!shouldUseStaticCollection(strategy, poolSize)) return null;
   const payloadForNormalize =
     sort === "old" ? sortRecentPayloadForList(payload, sort) : payload;
-  return normalizeStaticRecentVideoPage(payloadForNormalize, page, limit);
+  return {
+    page: normalizeStaticRecentVideoPage(payloadForNormalize, page, limit),
+    manifestEtags: [snapshot.manifestEtag],
+  };
 }
 
 export const videoListRoutes = new Hono<AppEnv>();
@@ -344,14 +395,19 @@ videoListRoutes.get("/", async (c) => {
 
   const searchTooShort =
     q.length > 0 && compactSearchChars(q).length < MIN_SEARCH_CHARS;
+  const enforceVisibility =
+    resolveGuardMode(c.env.PUBLIC_VISIBILITY_GUARD_MODE) === "enforce";
 
-  let listPage: StaticRecentVideoPage | null;
+  let loaded: LoadedListResult | null;
   if (searchTooShort) {
-    listPage = { videos: [], total: 0, generatedAt: null };
+    loaded = {
+      page: { videos: [], total: 0, generatedAt: null },
+      manifestEtags: [],
+    };
   } else {
     try {
       if (eventId) {
-        listPage = await loadEventVideos(
+        loaded = await loadEventVideos(
           c.env.BUCKET,
           c.env.PUBLIC_VISIBILITY_GUARD_MODE,
           eventId,
@@ -361,7 +417,7 @@ videoListRoutes.get("/", async (c) => {
           q,
         );
       } else if (q) {
-        listPage = await loadSearchVideos(
+        loaded = await loadSearchVideos(
           c.env.BUCKET,
           c.env.PUBLIC_VISIBILITY_GUARD_MODE,
           strategy,
@@ -371,7 +427,7 @@ videoListRoutes.get("/", async (c) => {
           limit,
         );
       } else if (sort === "score") {
-        listPage = await loadPopularVideos(
+        loaded = await loadPopularVideos(
           c.env.BUCKET,
           c.env.PUBLIC_VISIBILITY_GUARD_MODE,
           strategy,
@@ -379,7 +435,7 @@ videoListRoutes.get("/", async (c) => {
           limit,
         );
       } else {
-        listPage = await loadRecentVideos(
+        loaded = await loadRecentVideos(
           c.env.BUCKET,
           c.env.PUBLIC_VISIBILITY_GUARD_MODE,
           strategy,
@@ -398,15 +454,31 @@ videoListRoutes.get("/", async (c) => {
     }
   }
 
-  if (!listPage) {
+  if (!loaded) {
     return publicServiceUnavailableResponse("static_list_unavailable");
   }
 
+  const listPage = loaded.page;
   const items: PublicVideoDto[] = listPage.videos.map((row) => ({
     ...(pickKeys(row as any, PUBLIC_VIDEO_KEYS) as any),
     status: "public" as const,
   }));
   const payload = { items, total: listPage.total, page, limit };
   assertNoForbiddenKeys(payload);
-  return publicJsonResponse(c.req.raw, payload, LIST_CACHE_CONTROL);
+  const response = await publicJsonResponse(c.req.raw, payload, LIST_CACHE_CONTROL);
+
+  // Revalidate the visibility manifest ETag immediately before emitting a
+  // cacheable 200 or 304 response in enforce mode. Any missing/drifted ETag
+  // or HEAD failure fails closed with 503 no-store.
+  if (enforceVisibility && !searchTooShort) {
+    const admissionEtag = resolveUniformManifestEtag(loaded.manifestEtags);
+    if (
+      !admissionEtag ||
+      !(await revalidatePublicSnapshotManifest(c.env.BUCKET, admissionEtag))
+    ) {
+      return publicServiceUnavailableResponse("static_list_unavailable");
+    }
+  }
+
+  return response;
 });

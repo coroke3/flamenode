@@ -404,6 +404,149 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(pubRef.calls, 0, "RH-032 must execute 0 D1 statements");
   });
 
+  test("T10: RH-032 enforce revalidates visibility manifest ETag before 200/304", async () => {
+    const { resolveUniformManifestEtag } = await import("../src/routes/videos/list.ts");
+    assert.equal(resolveUniformManifestEtag([]), null);
+    assert.equal(resolveUniformManifestEtag([undefined]), null);
+    assert.equal(resolveUniformManifestEtag([""]), null);
+    assert.equal(resolveUniformManifestEtag(["   "]), null);
+    assert.equal(resolveUniformManifestEtag(['"v1"', '"v2"']), null);
+    assert.equal(resolveUniformManifestEtag(['"v1"', undefined]), null);
+    assert.equal(resolveUniformManifestEtag(['"v1"', '"v1"']), '"v1"');
+
+    const manifestKey = "visibility/blocked-entities.v1.json";
+    const recentPayload = {
+      generated_at: 1700000000,
+      total: 1,
+      items: [
+        {
+          id: "v1",
+          title: "Video 1",
+          youtube_video_id: "yt1",
+          display_name: "Author 1",
+          icon_url: "https://img/1.png",
+          scheduled_time: 1700001000,
+          status: "public",
+        },
+      ],
+    };
+
+    function createRaceBucket(mode = "stable") {
+      let currentEtag = '"etag-v1"';
+      const calls = [];
+      const manifestBody = () => JSON.stringify({
+        schema_version: 1,
+        revision: currentEtag === '"etag-v1"' ? 1 : 2,
+        generated_at: 1700000000,
+        entities: currentEtag === '"etag-v1"'
+          ? []
+          : [{ entity_type: "video", entity_id: "v1", fence_token: "f2", blocked_at: 1700000001 }],
+      });
+      return {
+        calls,
+        bucket: {
+          async get(key) {
+            calls.push("GET " + key);
+            if (key === manifestKey) {
+              const text = manifestBody();
+              return { etag: currentEtag, size: Buffer.byteLength(text), text: async () => text };
+            }
+            if (key === "list/recent.json") {
+              const text = JSON.stringify(recentPayload);
+              return {
+                etag: '"recent-v1"',
+                size: Buffer.byteLength(text),
+                json: async () => {
+                  if (mode === "race") currentEtag = '"etag-v2"';
+                  return structuredClone(recentPayload);
+                },
+              };
+            }
+            return null;
+          },
+          async head(key) {
+            calls.push("HEAD " + key);
+            if (mode === "head-error") throw new Error("r2_head_failed");
+            if (mode === "head-missing") return null;
+            if (mode === "head-empty") return { etag: " " };
+            return { etag: currentEtag };
+          },
+        },
+      };
+    }
+
+    const baseEnv = setupTestEnv().env;
+    const enforceEnv = { ...baseEnv, PUBLIC_VISIBILITY_GUARD_MODE: "enforce" };
+
+    // Stable enforce 200 -> post-read HEAD performed
+    const stable = createRaceBucket("stable");
+    clearPublicApiRateLimitForTests();
+    const okRes = await app.request(new Request("http://localhost/api/videos"), {}, {
+      ...enforceEnv,
+      BUCKET: stable.bucket,
+    });
+    assert.equal(okRes.status, 200);
+    const responseEtag = okRes.headers.get("ETag");
+    assert.ok(responseEtag);
+    assert.deepEqual(stable.calls, [
+      "GET " + manifestKey,
+      "GET list/recent.json",
+      "HEAD " + manifestKey,
+    ]);
+
+    // Stable enforce 304 -> post-read HEAD performed
+    const stable304 = createRaceBucket("stable");
+    clearPublicApiRateLimitForTests();
+    const notModRes = await app.request(
+      new Request("http://localhost/api/videos", {
+        headers: { "If-None-Match": responseEtag },
+      }),
+      {},
+      { ...enforceEnv, BUCKET: stable304.bucket },
+    );
+    assert.equal(notModRes.status, 304);
+    assert.deepEqual(stable304.calls, [
+      "GET " + manifestKey,
+      "GET list/recent.json",
+      "HEAD " + manifestKey,
+    ]);
+
+    // Race / malformed HEAD / HEAD error -> 503 no-store on both 200 and 304 requests
+    for (const mode of ["race", "head-error", "head-missing", "head-empty"]) {
+      for (const withIfNoneMatch of [false, true]) {
+        const h = createRaceBucket(mode);
+        clearPublicApiRateLimitForTests();
+        const headers = withIfNoneMatch ? { "If-None-Match": responseEtag } : {};
+        const deniedRes = await app.request(
+          new Request("http://localhost/api/videos", { headers }),
+          {},
+          { ...enforceEnv, BUCKET: h.bucket },
+        );
+        assert.equal(deniedRes.status, 503, `${mode} ifNoneMatch=${withIfNoneMatch}`);
+        assert.equal(deniedRes.headers.get("Cache-Control"), "no-store");
+        assert.deepEqual(await deniedRes.json(), { error: "static_list_unavailable" });
+        assert.deepEqual(h.calls, [
+          "GET " + manifestKey,
+          "GET list/recent.json",
+          "HEAD " + manifestKey,
+        ]);
+      }
+    }
+
+    // off / observe do not perform post-read HEAD
+    for (const guardMode of ["off", "observe"]) {
+      const h = createRaceBucket("race");
+      clearPublicApiRateLimitForTests();
+      const res = await app.request(new Request("http://localhost/api/videos"), {}, {
+        ...baseEnv,
+        PUBLIC_VISIBILITY_GUARD_MODE: guardMode,
+        BUCKET: h.bucket,
+      });
+      assert.equal(res.status, 200, guardMode);
+      assert.equal(h.calls.filter((c) => c === "HEAD " + manifestKey).length, 0, guardMode);
+    }
+  });
+
   test("T09: Upper boundary measurements and query pages", async () => {
     const { bucket, env } = setupTestEnv();
 
