@@ -25,8 +25,20 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   const { app } = await import("../src/app.ts");
+  const { Hono } = await import("hono");
   const { invalidateSpreadsheetCaches } = await import("../src/routes/admin/spreadsheet/catalog.ts");
-  const { invalidateSpreadsheetWriteCaches, resolveSpreadsheetWriteTableContext } = await import("../src/routes/admin/spreadsheet/write.ts");
+  const {
+    createSpreadsheetWriteParityRoutes,
+    invalidateSpreadsheetWriteCaches,
+    resolveSpreadsheetWriteTableContext,
+  } = await import("../src/routes/admin/spreadsheet/write.ts");
+  const { createSpreadsheetImportParityRoutes } = await import("../src/routes/admin/spreadsheet/import.ts");
+  const { buildSpreadsheetAuditHistoryLookup, classifySpreadsheetAuditHistoryCandidate } =
+    await import("../src/routes/admin/spreadsheet/auditTargetId.ts");
+  const parityApp = new Hono();
+  parityApp.route("/api/admin/spreadsheet", createSpreadsheetWriteParityRoutes());
+  parityApp.route("/api/admin/spreadsheet", createSpreadsheetImportParityRoutes());
+  parityApp.route("/", app);
   const currentDiscovery = await import("../../../src/lib/admin/spreadsheet/discovery.ts");
   const currentColumns = await import("../../../src/lib/admin/spreadsheet/tableContext.ts");
   const currentDataRoute = await import("../../../app/api/admin/spreadsheet/data/route.ts");
@@ -163,13 +175,15 @@ if (runUnderRootTsx(import.meta.url)) {
       SPREADSHEET_IMPORT_PREVIEW_SECRET: PREVIEW_SECRET,
     };
 
-    async function callHono(method, path, body, { token = "root", headers = { Origin: SITE }, env = honoEnv } = {}) {
+    async function callHono(method, path, body, {
+      token = "root", headers = { Origin: SITE }, env = honoEnv, targetApp = parityApp,
+    } = {}) {
       const reqHeaders = {
         ...(token ? { cookie: `__Secure-authjs.session-token=tok-${token}` } : {}),
         ...(body !== undefined ? { "content-type": "application/json" } : {}),
         ...headers,
       };
-      const res = await app.request(
+      const res = await targetApp.request(
         `${SITE}/api/admin/spreadsheet${path}`,
         {
           method,
@@ -224,6 +238,146 @@ if (runUnderRootTsx(import.meta.url)) {
       .prepare("SELECT target_type, target_id, reason, priority, status, requested_by_user_id FROM static_rebuild_queue ORDER BY rowid ASC")
       .all();
   }
+
+  test("MIG-0638 V1: 3 reads and 1 batch, edit-start CAS, audit identity, and excluded routes", async () => {
+    resetAllCaches();
+    const { curSqlite, honoSqlite, honoD1, honoEnv, callHono } = createFixture();
+    const send = (method, path, body, env = honoEnv) => callHono(method, path, body, { targetApp: app, env });
+    const target = {
+      table: "software_catalog", primaryKey: { id: "sw-base" }, column: "name",
+      expectedValue: "Base Soft", value: "Changed",
+    };
+    async function measure(method, path, body, status, reads, batches, env) {
+      const before = { ...honoD1.stats };
+      const response = await send(method, path, body, env);
+      assert.equal(response.status, status, response.text);
+      assert.equal(honoD1.stats.reads - before.reads, reads);
+      assert.equal(honoD1.stats.writes - before.writes, 0);
+      assert.equal(honoD1.stats.batches - before.batches, batches);
+      assert.match(response.headers.get("cache-control"), /private.*no-store/);
+      return response.body;
+    }
+    const baselineAudits = allAudits(honoSqlite);
+    const baselineQueue = allQueueRows(honoSqlite);
+    try {
+      await measure("PATCH", "/data", target, 404, 0, 0, { ...honoEnv, ADMIN_SPREADSHEET_ENABLED: undefined });
+      for (const [method, path] of [["POST", "/data"], ["DELETE", "/data"], ["POST", "/import"]]) {
+        assert.deepEqual(await measure(method, path, target, 501, 0, 0), { error: "spreadsheet_v1_unsupported" });
+      }
+      await measure("PATCH", "/data", { ...target, table: "video_members" }, 501, 2, 0);
+      await measure("PATCH", "/data", { ...target, expectedValue: undefined }, 428, 2, 0);
+      await measure("PATCH", "/data", { ...target, expectedValue: "old stale value" }, 409, 3, 0);
+      await measure("PATCH", "/data", target, 200, 3, 1);
+      await measure("PATCH", "/data", { ...target, expectedValue: "Changed", value: "雪" }, 200, 3, 1);
+
+      const lookup = buildSpreadsheetAuditHistoryLookup("software_catalog", { id: "sw-base" });
+      const logs = allAudits(honoSqlite).slice(baselineAudits.length);
+      assert.equal(logs.length, 2);
+      for (const log of logs) {
+        assert.equal(log.context, lookup.v1.context);
+        assert.equal(log.target_id, lookup.v1.target_id);
+        assert.equal(log.restore_strategy, "none");
+        assert.equal(log.restore_status, "not_restorable");
+        assert.equal(classifySpreadsheetAuditHistoryCandidate(lookup, log), "v1_exact");
+      }
+      const legacyLog = { ...logs[0], ...lookup.legacy, id: "historical-software-audit" };
+      insert(honoSqlite, "audit_logs", legacyLog);
+      assert.equal(classifySpreadsheetAuditHistoryCandidate(lookup, legacyLog), "legacy_snapshot_exact");
+      const historyRequest = (path, body) => app.request(SITE + path, {
+        method: body ? "POST" : "GET",
+        headers: { Origin: SITE, cookie: "__Secure-authjs.session-token=tok-root", "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      }, honoEnv);
+      for (const [identity, expectedIds] of [[lookup.legacy, [legacyLog.id]], [lookup.v1, logs.map(row => row.id)]]) {
+        const list = await historyRequest("/api/admin-read/audit?table=software_catalog&record=" +
+          encodeURIComponent(identity.target_id));
+        assert.equal(list.status, 200);
+        assert.deepEqual((await list.json()).rows.map(row => row.id).sort(), expectedIds.sort());
+      }
+      for (const id of [legacyLog.id, logs[0].id]) {
+        const detail = await historyRequest("/api/admin-read/audit/" + id);
+        assert.equal(detail.status, 200);
+        assert.equal((await detail.json()).row.id, id);
+        const dryRun = await historyRequest("/api/admin/audit/dry-run", { audit_id: id, reason: "compatibility" });
+        assert.equal(dryRun.status, 200);
+        assert.equal((await dryRun.json()).ok, false);
+      }
+      assert.equal(honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-base'").get().name, "雪");
+      assert.deepEqual(allQueueRows(honoSqlite), baselineQueue);
+      const auditsBeforeRace = allAudits(honoSqlite);
+
+      // Simulate a real competing writer between the third read and the batch.
+      // The rejection must preserve the competitor and roll back this audit.
+      const batch = honoD1.batch;
+      honoD1.batch = async statements => {
+        honoSqlite.exec("UPDATE software_catalog SET name='Competitor' WHERE id='sw-base'");
+        return batch(statements);
+      };
+      const previousError = console.error;
+      try {
+        console.error = () => {};
+        await measure("PATCH", "/data", { ...target, expectedValue: "雪" }, 500, 3, 1);
+      } finally {
+        console.error = previousError;
+        honoD1.batch = batch;
+      }
+      assert.equal(honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-base'").get().name, "Competitor");
+      assert.deepEqual(allAudits(honoSqlite), auditsBeforeRace);
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
+  test("MIG-0638 V1: combined admission failure and invalid audit preloads do not reread D1", async () => {
+    resetAllCaches();
+    const { curSqlite, honoSqlite, honoD1, callHono } = createFixture();
+    const call = () => callHono("PATCH", "/data", {
+      table: "software_catalog", primaryKey: { id: "sw-base" }, column: "name",
+      expectedValue: "Base Soft", value: "Never written",
+    }, { targetApp: app });
+    const prepare = honoD1.prepare;
+    let failedAttempts = 0;
+    const baselineAudits = allAudits(honoSqlite);
+    try {
+      // An executed provider call can return an error before it reaches SQLite.
+      honoD1.prepare = sql => {
+        const stmt = prepare(sql);
+        if (sql.includes("AS cost_guard_settings_id")) {
+          const bind = stmt.bind;
+          stmt.bind = (...args) => ({
+            ...bind(...args),
+            async first() {
+              failedAttempts++;
+              throw new Error("provider error");
+            },
+          });
+        }
+        return stmt;
+      };
+      assert.equal((await call()).status, 503);
+      assert.equal(honoD1.stats.reads + failedAttempts, 2);
+      assert.equal(failedAttempts, 1);
+      honoD1.prepare = prepare;
+
+      honoSqlite.exec("UPDATE system_settings SET audit_compact_after_days = -0.5 WHERE id = 'default'");
+      let before = honoD1.stats.reads;
+      assert.equal((await call()).status, 503);
+      assert.equal(honoD1.stats.reads - before, 2);
+      honoSqlite.exec("UPDATE system_settings SET audit_compact_after_days = 30 WHERE id = 'default'");
+      honoSqlite.exec("UPDATE user SET name = X'1234' WHERE id = 'u_root'");
+      before = honoD1.stats.reads;
+      assert.equal((await call()).status, 503);
+      assert.equal(honoD1.stats.reads - before, 2);
+      assert.equal(honoD1.stats.batches, 0);
+      assert.deepEqual(allAudits(honoSqlite), baselineAudits);
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
 
   test("MIG-0638 guards: origin, ADMIN_SPREADSHEET_ENABLED=0, auth, role, CostGuard, preview secret", async () => {
     resetAllCaches();

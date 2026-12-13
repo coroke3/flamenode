@@ -46,6 +46,12 @@ export const AdminSpreadsheetTablesResponseSchema = z.object({
 
 export const AdminSpreadsheetErrorSchema = z.object({ error: z.string() });
 
+export const ADMIN_SPREADSHEET_V1_MAX_CELL_CHARS = 4096;
+
+export function isAdminSpreadsheetV1PatchTarget(table: unknown, column: unknown): boolean {
+  return table === "software_catalog" && column === "name";
+}
+
 export const AdminSpreadsheetMutationResponseSchema = z.object({
   ok: z.literal(true),
   pendingPublicReflection: z.boolean(),

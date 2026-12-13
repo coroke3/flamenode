@@ -39,6 +39,24 @@ test("MIG-0737 RH-004/005/006 preserve CURRENT methods, URL and JSON payloads", 
   }
 });
 
+test("MIG-0638 V1 sends captured expected value only for software catalog name edits", async () => {
+  const calls = [];
+  const fetchFn = async (_, init) => {
+    calls.push(JSON.parse(init.body));
+    return json(409, { error: "spreadsheet_edit_conflict" });
+  };
+  const v1 = {
+    table: "software_catalog", primaryKey: { id: "record:雪" }, column: "name",
+    expectedValue: "original 雪", value: "edited",
+  };
+  assert.deepEqual(await patchSpreadsheetCell(fetchFn, v1), { status: "conflict" });
+  assert.deepEqual(await patchSpreadsheetCell(fetchFn, { ...patch, expectedValue: "do not send" }),
+    { status: "unavailable" });
+  assert.deepEqual(calls, [v1, patch]);
+  assert.deepEqual(await patchSpreadsheetCell(async () => json(409, { error: "unrelated" }), v1),
+    { status: "unavailable" });
+});
+
 test("MIG-0737 RH-004 null cell updates and empty string are distinct", async () => {
   const bodies = [];
   const fn = async (_, init) => {

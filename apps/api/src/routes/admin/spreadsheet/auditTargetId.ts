@@ -1,15 +1,14 @@
 /**
- * MIG-0638 / Issue #674: versioned identity for FUTURE spreadsheet audit rows.
+ * MIG-0638 / Issue #674: versioned identity for the guarded spreadsheet V1 writer.
  *
- * IMPORTANT: this is an unmounted contract, not a production format migration.
+ * Older audit rows keep their original identifier and historical context.
  * CURRENT audit rows use context "admin_spreadsheet" and a colon-joined
  * target_id. Their historical strings must not be reinterpreted as V1 by
  * inspecting target_id alone: a legacy single-column value can mimic any
  * prefix. V1 must use BOTH this context marker and the encoded target_id.
  *
- * Never rewrite historical audit rows, silently combine legacy history with
- * V1 history, or opt into this writer contract without an approved lookup
- * and restore migration plan.
+ * A history consumer can query both identities and attribute only legacy
+ * records with a confirming snapshot. Identification does not grant restore.
  */
 
 export const SPREADSHEET_AUDIT_PK_V1_CONTEXT = "admin_spreadsheet_pk_v1";
@@ -58,7 +57,7 @@ function canonicalPkParts(pk: Record<string, string>): [string, string][] {
   return parts.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 }
 
-/** Generate a stable identity WITHOUT changing CURRENT or Hono audit writes. */
+/** Generate the collision-free identity for a new V1 audit row. */
 export function buildSpreadsheetAuditIdentityV1(
   pk: Record<string, string>,
 ): SpreadsheetAuditIdentityV1 {

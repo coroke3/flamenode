@@ -1,23 +1,28 @@
 /**
- * MIG-0638 U01b: Hono admin spreadsheet CRUD write routes (RH-004 PATCH, RH-005 POST, RH-006 DELETE)
- * under /api/admin/spreadsheet/data.
+ * MIG-0638 U01b: default-off Hono V1 spreadsheet PATCH and the broader
+ * differential parity harness for RH-004/005/006 under /api/admin/spreadsheet/data.
  *
  * CURRENT: app/api/admin/spreadsheet/data/route.ts + src/lib/admin/spreadsheet/{query,routeHandler,guard,errors,staticRebuildPlan}.ts.
  *
- * Guard order (matches CURRENT requireSpreadsheetAdminWrite + Hono /api/admin):
+ * Legacy parity harness guard order (CURRENT requireSpreadsheetAdminWrite):
  *   1. originGuardMiddleware (pure, 0 D1) -> 403 invalid_origin / 503 origin_verification_unavailable
  *   2. spreadsheetEnabledGuard (pure, 0 D1) -> 404 spreadsheet_disabled
  *   3. sessionMiddleware (1 D1)
- *   4. writeGuardMiddleware (1 D1 -> 401/403/503, sets actorSnapshotJsonById)
- *   5. dbMiddleware
- *   6. costGuardMiddleware("admin_spreadsheet") (1 D1 -> 503, sets auditSettings)
+ *   4. writeGuardMiddleware (normally 1 joined D1 read, legacy provider fallback allowed)
+ *   5. dbMiddleware (0 D1)
+ *   6. costGuardMiddleware("admin_spreadsheet") (evaluates the joined receipt)
  *
  * D-0603-1: static_rebuild_queue rows are committed atomically inside mutateWithAudit's D1 batch,
  * with zero immediate Queue wakes (background Cron consumes static_rebuild_queue).
  */
 import { Hono, type Context, type MiddlewareHandler, type Next } from "hono";
 import type { AdminSpreadsheetColumnMeta } from "@flamenode/contracts";
-import { AdminSpreadsheetMutationResponseSchema } from "@flamenode/contracts";
+import {
+  ADMIN_SPREADSHEET_V1_MAX_CELL_CHARS,
+  AdminSpreadsheetMutationResponseSchema,
+  isAdminSpreadsheetV1PatchTarget,
+} from "@flamenode/contracts";
+import { snapshotPreloadedAuditContext } from "@flamenode/server-core/audit/logger";
 import {
   assertAtomicAuditMutationBindLimits,
   mutateWithAudit,
@@ -31,14 +36,18 @@ import { buildStaticRebuildQueueBatch } from "@flamenode/server-core/staticRebui
 import type { EnqueueStaticRebuildInput } from "@flamenode/server-core/staticRebuild/types";
 import { sessionMiddleware } from "../../../auth/session.ts";
 import type { AppEnv } from "../../../env.ts";
-import { costGuardMiddleware } from "../../../middleware/costGuard.ts";
+import { costGuardMiddleware, evaluateCostGuardFromRow } from "../../../middleware/costGuard.ts";
 import { dbMiddleware } from "../../../middleware/db.ts";
 import {
+  evaluateAdminWriteGuard,
+  loadTosState,
   onlyMutating,
   originGuardMiddleware,
+  writeGuardDenyResponse,
   writeGuardMiddleware,
 } from "../../../middleware/writeOrigin.ts";
-import { auditPreloaded } from "../body.ts";
+import { auditPreloaded, MAX_ADMIN_JSON_BODY_BYTES } from "../body.ts";
+import { buildSpreadsheetAuditIdentityV1 } from "./auditTargetId.ts";
 import {
   getSpreadsheetDb,
   quoteIdent,
@@ -2116,6 +2125,7 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
   body: ReturnType<typeof parseSpreadsheetCrudBody>,
   operatorId: string,
   now = Date.now(),
+  requireLiveCatalog = false,
 ): Promise<{
   ctx: SpreadsheetWriteTableContext;
   foreignKeys: readonly SpreadsheetForeignKey[];
@@ -2150,7 +2160,7 @@ async function resolveSoftwareCatalogWriteContextWithSnapshot(
       id.length > SPREADSHEET_DEFAULT_MAX_CELL_CHARS) return null;
 
   const cached = writeContextCache.get(def.table);
-  if (cached && now - cached.cachedAt < WRITE_CACHE_TTL_MS) return null;
+  if (!requireLiveCatalog && cached && now - cached.cachedAt < WRITE_CACHE_TTL_MS) return null;
 
   let receipt: { success?: boolean; results?: unknown[] };
   try {
@@ -2301,13 +2311,17 @@ async function spreadsheetEnabledGuard(
   await next();
 }
 
+export function applySpreadsheetWriteAvailability(routes: Hono<AppEnv>, path: string): void {
+  routes.use(path, onlyMutating((c, next) => originGuardMiddleware(spreadsheetOriginOptions(c))(c, next)));
+  routes.use(path, onlyMutating(spreadsheetEnabledGuard));
+}
+
 export function applySpreadsheetWriteMiddleware(
   routes: Hono<AppEnv>,
   path: string,
   session?: MiddlewareHandler<AppEnv>,
 ): void {
-  routes.use(path, onlyMutating((c, next) => originGuardMiddleware(spreadsheetOriginOptions(c))(c, next)));
-  routes.use(path, onlyMutating(spreadsheetEnabledGuard));
+  applySpreadsheetWriteAvailability(routes, path);
   routes.use(
     path,
     onlyMutating(
@@ -4513,6 +4527,7 @@ export async function buildCrudAtomicBatch(
     callerQueryCount: number;
     queueTargets: readonly EnqueueStaticRebuildInput[];
     preloaded: ReturnType<typeof auditPreloaded>;
+    auditIdentityV1?: true;
   },
 ): Promise<AtomicAuditMutationInput> {
   // Match CURRENT: one route composer for all fanout sizes, including
@@ -4533,10 +4548,17 @@ export async function buildCrudAtomicBatch(
   if (queue.statements.length > SPREADSHEET_MAX_STATIC_REBUILD_QUEUE_STATEMENTS) {
     throw new Error(SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED);
   }
+  let audit = base.audit as AtomicAuditMutationInput["audits"][number];
+  if (options.auditIdentityV1) {
+    // The existing audited-batch planner already proved target/snapshot/bind identity.
+    const snapshot = base.audit.before ?? base.audit.after!;
+    const key = Object.fromEntries(ctx.primaryKeys.map(column => [column, String(snapshot[column])]));
+    audit = { ...audit, ...buildSpreadsheetAuditIdentityV1(key) };
+  }
   const input: AtomicAuditMutationInput = {
     mutationStatements: [base.mutation, ...queue.statements],
     expectedMutationChanges: [1, ...queue.expectedChanges],
-    audits: [base.audit],
+    audits: [audit],
     callerQueryCount: options.callerQueryCount,
     preloaded: options.preloaded,
     staticRebuildWakeSource: queue.statements.length > 0 ? "admin" : undefined,
@@ -5236,11 +5258,10 @@ async function handleCrudWrite(
   }
 }
 
-export function createSpreadsheetWriteRoutes(
-  options: { session?: MiddlewareHandler<AppEnv> } = {},
-): Hono<AppEnv> {
+/** This router is only mounted by the full CURRENT parity harness. */
+export function createSpreadsheetWriteParityRoutes(): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
-  applySpreadsheetWriteMiddleware(routes, "/data", options.session);
+  applySpreadsheetWriteMiddleware(routes, "/data");
 
   // RH-004 PATCH /api/admin/spreadsheet/data
   routes.patch("/data", (c) => handleCrudWrite(c, "PATCH"));
@@ -5249,5 +5270,128 @@ export function createSpreadsheetWriteRoutes(
   // RH-006 DELETE /api/admin/spreadsheet/data
   routes.delete("/data", (c) => handleCrudWrite(c, "DELETE"));
 
+  return routes;
+}
+
+
+export function spreadsheetV1Unsupported(c: Context<AppEnv>): Response {
+  return c.json({ error: "spreadsheet_v1_unsupported" }, 501, PRIVATE_HEADERS);
+}
+
+async function spreadsheetV1Admission(c: Context<AppEnv>, next: Next): Promise<void | Response> {
+  const user = c.get("user");
+  let db: D1Database | undefined;
+  try {
+    db = c.env.DB;
+  } catch {
+    return writeGuardDenyResponse(c, "db_unavailable", 503);
+  }
+
+  // Origin and flag have already passed. A failed combined read is terminal:
+  // the legacy guard may retry ToS and CostGuard, which would exceed S3.
+  const admission: { snapshot?: Awaited<ReturnType<typeof loadTosState>> } = {};
+  const identity = await evaluateAdminWriteGuard({
+    user,
+    hasDb: db !== undefined,
+    originOk: true,
+    sessionUnavailable: c.get("sessionState") === "unavailable",
+    loadTosState: user && db ? async () => {
+      admission.snapshot = await loadTosState(db, user.id, undefined, true, true);
+      return admission.snapshot;
+    } : undefined,
+  });
+  if (!identity.ok) return writeGuardDenyResponse(c, identity.reason, identity.status);
+
+  const snapshot = admission.snapshot;
+  const cost = evaluateCostGuardFromRow(snapshot?.cost_guard_settings ?? null, "admin_spreadsheet");
+  if (cost.denied) return writeGuardDenyResponse(c, cost.denied, 503);
+  const actorId = identity.user.id;
+  const preloaded = snapshotPreloadedAuditContext({
+    settings: cost.auditSettings,
+    actorSnapshotJsonById: { [actorId]: snapshot?.actor_snapshot_json ?? "" },
+  }, [actorId]);
+  // An invalid preload would make the audit logger query D1. Abort instead.
+  const actorSnapshot = preloaded?.actorSnapshotJsonById?.[actorId];
+  if (!preloaded?.settings || !actorSnapshot) {
+    return writeGuardDenyResponse(c, "db_unavailable", 503);
+  }
+  c.set("auditSettings", preloaded.settings);
+  c.set("actorSnapshotJsonById", { [actorId]: actorSnapshot });
+  await next();
+}
+
+async function handleSpreadsheetV1Patch(c: Context<AppEnv>): Promise<Response> {
+  const actorId = c.get("user")?.id;
+  if (!actorId) return writeGuardDenyResponse(c, "unauthenticated", 401);
+  try {
+    const rawBody = await readSpreadsheetJsonBody<Record<string, unknown>>(
+      c.req.raw,
+      MAX_ADMIN_JSON_BODY_BYTES,
+    );
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      throw new Error("invalid_json");
+    }
+    if (!isAdminSpreadsheetV1PatchTarget(rawBody.table, rawBody.column)) {
+      return spreadsheetV1Unsupported(c);
+    }
+    if (!Object.hasOwn(rawBody, "expectedValue")) {
+      return c.json({ error: "spreadsheet_edit_precondition_required" }, 428, PRIVATE_HEADERS);
+    }
+    const body = parseSpreadsheetCrudBody("PATCH", rawBody);
+    const expected = rawBody.expectedValue;
+    const validCell = (value: unknown): value is string =>
+      typeof value === "string" && value.length <= ADMIN_SPREADSHEET_V1_MAX_CELL_CHARS &&
+      !/[\u0000\uD800-\uDFFF]/u.test(value);
+    if (body.method !== "PATCH" || Object.keys(body.primaryKey).length !== 1 ||
+        !Object.hasOwn(body.primaryKey, "id") || !validCell(body.primaryKey.id) ||
+        !body.primaryKey.id.trim() || !validCell(body.value) || !body.value.length ||
+        !validCell(expected) || !expected.length) {
+      throw new Error("invalid_row");
+    }
+    const readCounter = { reads: 0 };
+    // Cold and warm both read live metadata and the fresh full-row snapshot in
+    // one D1 call. The admission never follows a schema or provider fallback.
+    const current = await resolveSoftwareCatalogWriteContextWithSnapshot(
+      countingRawDb(getSpreadsheetDb(c.env.DB), readCounter), body, actorId, Date.now(), true,
+    );
+    if (!current || readCounter.reads !== 1 || typeof current.before.name !== "string") {
+      return writeGuardDenyResponse(c, "db_unavailable", 503);
+    }
+    if (current.before.name !== expected) {
+      return c.json({ error: "spreadsheet_edit_conflict" }, 409, PRIVATE_HEADERS);
+    }
+    const plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(
+      current.ctx, current.prepared, current.before, actorId,
+    );
+    const drizzle = c.get("db");
+    const atomic = await buildCrudAtomicBatch(drizzle, current.ctx, plan, {
+      authorizedActorId: actorId,
+      callerQueryCount: 2 + readCounter.reads,
+      queueTargets: [],
+      preloaded: auditPreloaded(c),
+      auditIdentityV1: true,
+    });
+    await mutateWithAudit(drizzle, atomic, NOOP_WAKE_HOST);
+    return c.json(AdminSpreadsheetMutationResponseSchema.parse({
+      ok: true,
+      pendingPublicReflection: false,
+    }), 200, PRIVATE_HEADERS);
+  } catch (error) {
+    return spreadsheetWriteFailure(c, error);
+  }
+}
+
+export function createSpreadsheetWriteRoutes(): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  applySpreadsheetWriteAvailability(routes, "/data");
+  routes.patch(
+    "/data",
+    sessionMiddleware() as unknown as MiddlewareHandler<AppEnv>,
+    spreadsheetV1Admission,
+    dbMiddleware,
+    handleSpreadsheetV1Patch,
+  );
+  routes.post("/data", spreadsheetV1Unsupported);
+  routes.delete("/data", spreadsheetV1Unsupported);
   return routes;
 }

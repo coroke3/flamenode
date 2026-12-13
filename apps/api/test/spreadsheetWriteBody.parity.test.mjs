@@ -17,7 +17,7 @@ function request(body, headers = {}) {
   });
 }
 
-test("U01b body reader matches CURRENT outside the explicit cleanup and decimal-comparison deltas", () => {
+test("U01b body reader matches CURRENT outside explicit cleanup, bounded decimal comparison and V1 body limit", () => {
   assert.ok(current.includes(marker));
   assert.ok(target.includes(marker));
   let expected = current.slice(current.indexOf(marker)).trimEnd();
@@ -46,6 +46,13 @@ test("U01b body reader matches CURRENT outside the explicit cleanup and decimal-
 ,
     ["  let reachedEof = false;", "  let reachedEof = false;\n  let bodyRejected = false;"],
     ["  } catch (error) {\n    // An incomplete body", "  } catch (error) {\n    bodyRejected = true;\n    // An incomplete body"],
+    ["function assertSpreadsheetContentLength(req: Request): void {",
+      "function assertSpreadsheetContentLength(req: Request, maxBytes: number): void {"],
+    ["const max = String(SPREADSHEET_JSON_BODY_MAX_BYTES);", "const max = String(maxBytes);"],
+    ["export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {",
+      "export async function readSpreadsheetJsonBody<T>(\n  req: Request,\n  maxBytes = SPREADSHEET_JSON_BODY_MAX_BYTES,\n): Promise<T> {"],
+    ["assertSpreadsheetContentLength(req);", "assertSpreadsheetContentLength(req, maxBytes);"],
+    ["if (byteLength > SPREADSHEET_JSON_BODY_MAX_BYTES)", "if (byteLength > maxBytes)"],
     ["    reader.releaseLock();", "    // Cleanup must not replace an established body rejection. A completed\n    // successful read whose cleanup fails is still rejected as invalid JSON.\n    try { reader.releaseLock(); } catch { if (!bodyRejected) throw invalidJson(); }"]
   ];
   for (const [before, after] of edits) {
@@ -53,6 +60,16 @@ test("U01b body reader matches CURRENT outside the explicit cleanup and decimal-
     expected = expected.replace(before, after);
   }
   assert.equal(target.slice(target.indexOf(marker)).trimEnd(), expected);
+});
+
+test("V1 cap applies to both the declared and streamed UTF-8 bytes", async () => {
+  const body = JSON.stringify({ value: "雪" });
+  const bytes = new TextEncoder().encode(body).byteLength;
+  assert.deepEqual(await readSpreadsheetJsonBody(request(body), bytes), { value: "雪" });
+  await assert.rejects(() => readSpreadsheetJsonBody(request("{}", { "content-length": String(bytes + 1) }), bytes),
+    /payload_too_large/);
+  await assert.rejects(() => readSpreadsheetJsonBody(request(body, { "content-length": "2" }), bytes - 1),
+    /payload_too_large/);
 });
 
 test("accepts valid UTF-8 JSON with CURRENT supported charset", async () => {

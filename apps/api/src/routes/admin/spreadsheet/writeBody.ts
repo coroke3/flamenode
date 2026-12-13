@@ -24,7 +24,7 @@ function assertSpreadsheetJsonContentType(req: Request): void {
   if (!charset) throw invalidJson();
 }
 
-function assertSpreadsheetContentLength(req: Request): void {
+function assertSpreadsheetContentLength(req: Request, maxBytes: number): void {
   const raw = req.headers.get("content-length");
   if (raw === null) return;
   const normalized = raw.trim();
@@ -33,7 +33,7 @@ function assertSpreadsheetContentLength(req: Request): void {
   // can be far longer than the seven-digit bound; no arbitrary-precision
   // integer allocation is needed to reject it.
   const significant = normalized.replace(/^0+/, "");
-  const max = String(SPREADSHEET_JSON_BODY_MAX_BYTES);
+  const max = String(maxBytes);
   if (significant.length > max.length ||
       (significant.length === max.length && significant > max)) {
     throw new Error("payload_too_large");
@@ -41,9 +41,12 @@ function assertSpreadsheetContentLength(req: Request): void {
 }
 
 /** JSON bodyをUTF-8 byte上限付きstreamで読み込む。 */
-export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
+export async function readSpreadsheetJsonBody<T>(
+  req: Request,
+  maxBytes = SPREADSHEET_JSON_BODY_MAX_BYTES,
+): Promise<T> {
   assertSpreadsheetJsonContentType(req);
-  assertSpreadsheetContentLength(req);
+  assertSpreadsheetContentLength(req, maxBytes);
   if (!req.body) throw invalidJson();
 
   const reader = req.body.getReader();
@@ -61,7 +64,7 @@ export async function readSpreadsheetJsonBody<T>(req: Request): Promise<T> {
         break;
       }
       byteLength += value.byteLength;
-      if (byteLength > SPREADSHEET_JSON_BODY_MAX_BYTES) {
+      if (byteLength > maxBytes) {
         throw new Error("payload_too_large");
       }
       text += decoder.decode(value, { stream: true });

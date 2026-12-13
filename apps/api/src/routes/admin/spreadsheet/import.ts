@@ -1,5 +1,6 @@
 /**
- * MIG-0638 U02: Hono admin spreadsheet import route (RH-008 POST /api/admin/spreadsheet/import).
+ * MIG-0638 U02: staged parity handler for RH-008 POST /api/admin/spreadsheet/import.
+ * The default-off V1 surface does not perform import preview or application.
  * CURRENT: app/api/admin/spreadsheet/import/route.ts + src/lib/admin/spreadsheet/{query,importPrepCore,importPreviewToken}.ts.
  *
  * Security & atomicity invariants:
@@ -43,7 +44,9 @@ import {
 import type { SpreadsheetDelimiterMode } from "./paste.ts";
 import { isSpreadsheetColumnEditable, isValidSqliteTableName } from "./registry.ts";
 import {
+  applySpreadsheetWriteAvailability,
   applySpreadsheetWriteMiddleware,
+  spreadsheetV1Unsupported,
   countingRawDb,
   deriveSpreadsheetQueueTargets,
   buildSpreadsheetMemberFkReleaseLookup,
@@ -628,7 +631,8 @@ async function handleImportPost(c: Context<AppEnv>): Promise<Response> {
   }
 }
 
-export function createSpreadsheetImportRoutes(
+/** This router is only mounted by the full CURRENT parity harness. */
+export function createSpreadsheetImportParityRoutes(
   options: { session?: MiddlewareHandler<AppEnv> } = {},
 ): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
@@ -637,5 +641,13 @@ export function createSpreadsheetImportRoutes(
   // RH-008 POST /api/admin/spreadsheet/import
   routes.post("/import", handleImportPost);
 
+  return routes;
+}
+
+
+export function createSpreadsheetImportRoutes(): Hono<AppEnv> {
+  const routes = new Hono<AppEnv>();
+  applySpreadsheetWriteAvailability(routes, "/import");
+  routes.post("/import", spreadsheetV1Unsupported);
   return routes;
 }
