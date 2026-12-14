@@ -126,3 +126,15 @@ test("MIG-0656 U01: scalar slot labels retain CURRENT native FormData Unicode se
     assert.equal(SlotBatchLabelsBodySchema.safeParse({ slot_ids: ["a"], label: raw }).success, n <= 200);
   }
 });
+
+test("MIG-0656 M3: SlotBatchIdsBodySchema bounds raw array size and 64-char trimmed slot IDs", () => {
+  const maxId = "a".repeat(64);
+  const overId = "a".repeat(65);
+  assert.deepEqual(SlotBatchIdsBodySchema.parse({ slot_ids: [" " + maxId + " "] }), { slot_ids: [maxId] });
+  assert.equal(SlotBatchIdsBodySchema.safeParse({ slot_ids: [overId] }).success, false);
+  assert.equal(SlotBatchLabelsBodySchema.safeParse({ slot_ids: [overId], label: "ok" }).success, false);
+
+  const overMaxRaw = Array.from({ length: 101 }, () => "a");
+  assert.equal(SlotBatchIdsBodySchema.safeParse({ slot_ids: overMaxRaw }).success, false);
+  assert.equal(SlotBatchLabelsBodySchema.safeParse({ slot_ids: overMaxRaw, label: "ok" }).success, false);
+});

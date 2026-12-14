@@ -10,7 +10,7 @@
  */
 import { sql, type SQL } from "@flamenode/server-core/sql";
 import { MAX_SLOTS_PER_VIDEO } from "@flamenode/domain/slots/limits";
-import type { SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
+import { isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 
 export type SingleReleaseAtomicPlan = {
   preMutationAssertions: SQL[];
@@ -32,23 +32,10 @@ function validateReleaseRows(eventId: string, rows: readonly SlotLabelWriteRow[]
     throw new Error("slot_single_release_solo_has_extra_rows");
   }
   for (const row of rows) {
-    if (!row || typeof row.id !== "string" ||
+    if (!isCompleteSlotAuditRow(row) ||
         !row.id.trim() || row.id !== row.id.trim() || ids.has(row.id) ||
         row.event_id !== eventId || row.status !== "reserved" ||
-        (row.reservation_group_id !== null && typeof row.reservation_group_id !== "string") ||
-        typeof row.version !== "number" || !Number.isSafeInteger(row.version) ||
-        row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER ||
-        typeof row.updated_at !== "number" ||
-        !Number.isSafeInteger(row.updated_at) ||
-        (row.reserved_by_user_id !== null && typeof row.reserved_by_user_id !== "string") ||
-        (row.x_user_id !== null && typeof row.x_user_id !== "string") ||
-        (row.reserved_x_id_snapshot !== null &&
-          typeof row.reserved_x_id_snapshot !== "string") ||
-        (row.display_name !== null && typeof row.display_name !== "string") ||
-        (row.slot_label !== null && typeof row.slot_label !== "string") ||
-        (row.video_id !== null && typeof row.video_id !== "string") ||
-        (row.start_time !== null && !Number.isSafeInteger(row.start_time)) ||
-        (row.sort_order !== null && !Number.isSafeInteger(row.sort_order)) ||
+        row.version >= Number.MAX_SAFE_INTEGER ||
         row.reserved_by_user_id !== anchor.reserved_by_user_id ||
         row.x_user_id !== anchor.x_user_id ||
         (activeGroup !== null && row.reservation_group_id !== activeGroup)) {
@@ -96,39 +83,42 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
     WITH expected AS (
       SELECT
         json_extract(j.value, '$.id') AS id,
-        json_extract(j.value, '$.event_id') AS event_id,
-        json_extract(j.value, '$.status') AS status,
-        json_extract(j.value, '$.version') AS version,
-        json_extract(j.value, '$.updated_at') AS updated_at,
-        json_extract(j.value, '$.reservation_group_id') AS reservation_group_id,
-        json_extract(j.value, '$.reserved_by_user_id') AS reserved_by_user_id,
-        json_extract(j.value, '$.x_user_id') AS x_user_id,
-        json_extract(j.value, '$.reserved_x_id_snapshot') AS reserved_x_id_snapshot,
-        json_extract(j.value, '$.display_name') AS display_name,
-        json_extract(j.value, '$.slot_label') AS slot_label,
-        json_extract(j.value, '$.start_time') AS start_time,
-        json_extract(j.value, '$.sort_order') AS sort_order,
-        json_extract(j.value, '$.video_id') AS video_id
+        j.value AS value
       FROM json_each(${expected}) AS j
     )
     SELECT CASE WHEN
       (SELECT COUNT(*) FROM expected AS e
         CROSS JOIN slots AS s ON s.id = e.id
-        WHERE s.event_id = e.event_id
-          AND s.status = e.status
-          AND s.version = e.version
-          AND s.updated_at = e.updated_at
-          AND s.reservation_group_id IS e.reservation_group_id
-          AND s.reserved_by_user_id IS e.reserved_by_user_id
-          AND s.x_user_id IS e.x_user_id
-          AND s.reserved_x_id_snapshot IS e.reserved_x_id_snapshot
+        WHERE typeof(s.id) = json_type(e.value, '$.id')
+          AND CAST(s.id AS BLOB) IS CAST(json_extract(e.value, '$.id') AS BLOB)
+          AND typeof(s.event_id) = json_type(e.value, '$.event_id')
+          AND CAST(s.event_id AS BLOB) IS CAST(json_extract(e.value, '$.event_id') AS BLOB)
+          AND typeof(s.status) = json_type(e.value, '$.status')
+          AND CAST(s.status AS BLOB) IS CAST(json_extract(e.value, '$.status') AS BLOB)
+          AND typeof(s.version) = json_type(e.value, '$.version')
+          AND s.version IS json_extract(e.value, '$.version')
+          AND typeof(s.updated_at) = json_type(e.value, '$.updated_at')
+          AND s.updated_at IS json_extract(e.value, '$.updated_at')
+          AND typeof(s.reservation_group_id) = json_type(e.value, '$.reservation_group_id')
+          AND CAST(s.reservation_group_id AS BLOB) IS CAST(json_extract(e.value, '$.reservation_group_id') AS BLOB)
+          AND typeof(s.reserved_by_user_id) = json_type(e.value, '$.reserved_by_user_id')
+          AND CAST(s.reserved_by_user_id AS BLOB) IS CAST(json_extract(e.value, '$.reserved_by_user_id') AS BLOB)
+          AND typeof(s.x_user_id) = json_type(e.value, '$.x_user_id')
+          AND CAST(s.x_user_id AS BLOB) IS CAST(json_extract(e.value, '$.x_user_id') AS BLOB)
+          AND typeof(s.reserved_x_id_snapshot) = json_type(e.value, '$.reserved_x_id_snapshot')
+          AND CAST(s.reserved_x_id_snapshot AS BLOB) IS CAST(json_extract(e.value, '$.reserved_x_id_snapshot') AS BLOB)
           -- The strict long audit and notification planner use the complete
           -- fourteen-column before image, not only its reservation identity.
-          AND s.display_name IS e.display_name COLLATE BINARY
-          AND s.slot_label IS e.slot_label COLLATE BINARY
-          AND s.start_time IS e.start_time
-          AND s.sort_order IS e.sort_order
-          AND s.video_id IS e.video_id COLLATE BINARY
+          AND typeof(s.display_name) = json_type(e.value, '$.display_name')
+          AND CAST(s.display_name AS BLOB) IS CAST(json_extract(e.value, '$.display_name') AS BLOB)
+          AND typeof(s.slot_label) = json_type(e.value, '$.slot_label')
+          AND CAST(s.slot_label AS BLOB) IS CAST(json_extract(e.value, '$.slot_label') AS BLOB)
+          AND typeof(s.start_time) = json_type(e.value, '$.start_time')
+          AND s.start_time IS json_extract(e.value, '$.start_time')
+          AND typeof(s.sort_order) = json_type(e.value, '$.sort_order')
+          AND s.sort_order IS json_extract(e.value, '$.sort_order')
+          AND typeof(s.video_id) = json_type(e.value, '$.video_id')
+          AND CAST(s.video_id AS BLOB) IS CAST(json_extract(e.value, '$.video_id') AS BLOB)
       ) = ${rows.length}
       AND NOT EXISTS (
         SELECT 1 FROM json_each(${groupKeys}) AS g
@@ -149,15 +139,20 @@ export function buildSlotSingleReleaseAtomicPlan(input: {
       SELECT s.id FROM json_each(${expected}) AS j
       CROSS JOIN slots AS s ON json_extract(j.value, '$.id') = s.id
       WHERE s.event_id = ${eventId} AND s.status = 'reserved'
-        AND json_extract(j.value, '$.version') = s.version
-        AND json_extract(j.value, '$.updated_at') = s.updated_at
-        AND json_extract(j.value, '$.reservation_group_id')
-            IS s.reservation_group_id
-        AND json_extract(j.value, '$.reserved_by_user_id')
-            IS s.reserved_by_user_id
-        AND json_extract(j.value, '$.x_user_id') IS s.x_user_id
-        AND json_extract(j.value, '$.reserved_x_id_snapshot')
-            IS s.reserved_x_id_snapshot
+        AND typeof(s.id) = json_type(j.value, '$.id')
+        AND CAST(s.id AS BLOB) IS CAST(json_extract(j.value, '$.id') AS BLOB)
+        AND typeof(s.version) = json_type(j.value, '$.version')
+        AND s.version IS json_extract(j.value, '$.version')
+        AND typeof(s.updated_at) = json_type(j.value, '$.updated_at')
+        AND s.updated_at IS json_extract(j.value, '$.updated_at')
+        AND typeof(s.reservation_group_id) = json_type(j.value, '$.reservation_group_id')
+        AND CAST(s.reservation_group_id AS BLOB) IS CAST(json_extract(j.value, '$.reservation_group_id') AS BLOB)
+        AND typeof(s.reserved_by_user_id) = json_type(j.value, '$.reserved_by_user_id')
+        AND CAST(s.reserved_by_user_id AS BLOB) IS CAST(json_extract(j.value, '$.reserved_by_user_id') AS BLOB)
+        AND typeof(s.x_user_id) = json_type(j.value, '$.x_user_id')
+        AND CAST(s.x_user_id AS BLOB) IS CAST(json_extract(j.value, '$.x_user_id') AS BLOB)
+        AND typeof(s.reserved_x_id_snapshot) = json_type(j.value, '$.reserved_x_id_snapshot')
+        AND CAST(s.reserved_x_id_snapshot AS BLOB) IS CAST(json_extract(j.value, '$.reserved_x_id_snapshot') AS BLOB)
     )
   `;
 

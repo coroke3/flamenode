@@ -75,8 +75,12 @@ export type SlotGenerateBody = z.infer<typeof SlotGenerateBodySchema>;
  * maximum of 3 rows. Preserve that order for typed JSON array bodies.
  * Unsupported scalar IDs fail rather than being silently stringified.
  */
+const SLOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
 export const SlotBatchIdsBodySchema = z.object({
-  slot_ids: z.array(z.string().trim().min(1))
+  slot_ids: z.array(z.string().trim().regex(SLOT_ID_PATTERN))
+    .min(1)
+    .max(100)
     .transform((ids) => Array.from(new Set(ids)))
     .pipe(z.array(z.string()).min(1).max(3)),
 });

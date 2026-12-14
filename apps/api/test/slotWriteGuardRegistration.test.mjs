@@ -432,3 +432,122 @@ test("MIG-0656: interrupted JSON bodies keep fixed private failure receipts on f
     } finally { h.sqlite.close(); }
   }
 });
+
+test("MIG-0656 H2: empty-body slot routes return 503 on stream error and 413 on declared Content-Length > 64KB", async () => {
+  const emptyBodyRoutes = CANDIDATES.filter(([, route]) =>
+    /(?:delete-available-chunk|\/a|\/release|force-release-submitted|release-video-keep-reservation)$/.test(route));
+  assert.equal(emptyBodyRoutes.length, 5);
+  for (const [method, path] of emptyBodyRoutes) {
+    const h = realAuthHarness();
+    try {
+      const app = new Hono();
+      app.route("/api/manage", manageRoutes);
+      for (const partial of [false, true]) {
+        let pulls = 0;
+        const body = new ReadableStream({
+          pull(controller) {
+            if (partial && pulls++ === 0) controller.enqueue(new TextEncoder().encode("{"));
+            else controller.error(new Error("stream private-canary"));
+          },
+        });
+        const before = h.stats.reads;
+        const req = new Request(SITE + path, {
+          method,
+          headers: {
+            Origin: SITE,
+            Cookie: "__Secure-authjs.session-token=" + h.token,
+            "Content-Type": "application/json",
+          },
+          body,
+          duplex: "half",
+        });
+        const res = await app.fetch(req, { DB: h.db, NEXT_PUBLIC_SITE_URL: SITE });
+        assert.equal(res.status, 503, method + " " + path + " partial=" + partial);
+        assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+        assert.equal((await res.json()).ok, false);
+        assert.equal(h.stats.reads - before, 2, method + " " + path + ": session + admission only");
+      }
+      const beforeCl = h.stats.reads;
+      const clRes = await h.request(method, path, {
+        headers: { "Content-Length": "65537", "Content-Type": "application/json" },
+        body: "",
+      });
+      assert.equal(clRes.status, 413, method + " " + path + " Content-Length: 65537");
+      assert.equal(clRes.headers.get("Cache-Control"), "private, no-store");
+      assert.deepEqual(await clRes.json(), { ok: false, message: "リクエストが大きすぎます。" });
+      assert.equal(h.stats.reads - beforeCl, 2, method + " " + path + ": no target read on 413");
+      assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+    } finally {
+      h.sqlite.close();
+    }
+  }
+});
+
+test("MIG-0656 H3: DELETE on the five static slot subpaths runs writeGuard only once", async () => {
+  const staticSlotPaths = [
+    "/api/manage/events/ev-1/slots/batch-delete",
+    "/api/manage/events/ev-1/slots/batch-release",
+    "/api/manage/events/ev-1/slots/labels",
+    "/api/manage/events/ev-1/slots/generate-chunk",
+    "/api/manage/events/ev-1/slots/delete-available-chunk",
+  ];
+  const h = realAuthHarness();
+  const originalPrepare = h.db.prepare;
+  let admissionPrepares = 0;
+  try {
+    h.db.prepare = (sql) => {
+      if (sql.includes("is_tos_accepted")) admissionPrepares++;
+      return originalPrepare(sql);
+    };
+    const app = new Hono();
+    app.route("/api/manage", manageRoutes);
+    for (const path of staticSlotPaths) {
+      const before = admissionPrepares;
+      const res = await app.request(SITE + path, {
+        method: "DELETE",
+        headers: { Origin: SITE, Cookie: "__Secure-authjs.session-token=" + h.token },
+      }, { DB: h.db, NEXT_PUBLIC_SITE_URL: SITE });
+      assert.equal(admissionPrepares - before, 1, "DELETE " + path + " must execute writeGuard once");
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+    }
+    assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+  } finally {
+    h.db.prepare = originalPrepare;
+    h.sqlite.close();
+  }
+});
+
+test("MIG-0656 Gap: requireCombinedAdmission fails closed with 503 and performs no fallback D1 read", async () => {
+  const h = realAuthHarness();
+  const originalPrepare = h.db.prepare;
+  let admissionPrepares = 0;
+  let fallbackSettingsPrepares = 0;
+  try {
+    h.db.prepare = (sql) => {
+      if (sql.includes("is_tos_accepted")) {
+        admissionPrepares++;
+        throw new Error("combined admission D1 failure");
+      }
+      if (sql.includes("FROM system_settings")) fallbackSettingsPrepares++;
+      return originalPrepare(sql);
+    };
+    const app = new Hono();
+    app.route("/api/manage", manageRoutes);
+    for (const [method, path] of PARENT_GUARDED_MOUNTED_PATHS) {
+      const before = admissionPrepares;
+      const res = await app.request(SITE + path, {
+        method,
+        headers: { Origin: SITE, Cookie: "__Secure-authjs.session-token=" + h.token },
+      }, { DB: h.db, NEXT_PUBLIC_SITE_URL: SITE });
+      assert.equal(res.status, 503, method + " " + path);
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+      assert.equal((await res.json()).reason, "db_unavailable");
+      assert.equal(admissionPrepares - before, 1, method + " " + path + ": no ToS-only retry");
+    }
+    assert.equal(fallbackSettingsPrepares, 0, "no fallback CostGuard D1 read");
+    assert.deepEqual(h.effects(), { batches: 0, audits: 0, queue: 0 });
+  } finally {
+    h.db.prepare = originalPrepare;
+    h.sqlite.close();
+  }
+});

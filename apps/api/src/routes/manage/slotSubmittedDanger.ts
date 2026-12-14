@@ -73,6 +73,12 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
       .bind(eventId, slotId, eventId)
       .first<SubmittedDangerRead>();
     if (!first) return c.json({ ok: false, message: WRITE_FAILED }, 503);
+    if (first.exists_id !== eventId) return c.json({ ok: false, message: "Not Found" }, 404);
+
+    // Recheck CostGuard against the target snapshot and again in the batch.
+    const guard = verifySlotChunkCostGuard(first.cost_guard_json, "manage_slot_update");
+    if (!guard.approved) return writeGuardDenyResponse(c, guard.reason, 503);
+
     const authorized = decodeSubmittedDangerAnchor(eventId, slotId, first);
     if (!authorized.ok) {
       return c.json(
@@ -80,10 +86,6 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
         authorized.message === "Not Found" ? 404 : 409,
       );
     }
-
-    // Recheck CostGuard against the target snapshot and again in the batch.
-    const guard = verifySlotChunkCostGuard(first.cost_guard_json, "manage_slot_update");
-    if (!guard.approved) return writeGuardDenyResponse(c, guard.reason, 503);
 
     // Use the operation-specific anchor refusal before decoding any dependents.
     if (authorized.anchor.status !== "submitted") {

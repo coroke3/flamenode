@@ -257,3 +257,15 @@ test("SA-060 U04: complete audit before-images and exact anchor/group agreement"
   assert.deepEqual(choose(solo,[]),{ok:true,rows:[solo]});
   assert.deepEqual(choose({...solo,sort_order:0.5},[]),changed);
 });
+
+test("MIG-0656 L1: active grouped anchor with empty group_json returns state-changed retry message", () => {
+  const anchor = slot("s0", { reservation_group_id: "group" });
+  const result = selectSingleReservedReleaseSnapshot("ev", "s0", {
+    anchor_json: JSON.stringify(anchor),
+    group_json: "[]",
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    message: "指定した枠の状態が変わりました。再試行してください。",
+  });
+});

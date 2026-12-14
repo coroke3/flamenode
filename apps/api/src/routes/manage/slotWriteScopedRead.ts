@@ -12,9 +12,11 @@ import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 
 /** A URL-targeted slot operation accepts zero bytes or a strict empty JSON object. */
 export const requireEmptySlotBody: MiddlewareHandler<AppEnv> = async (c, next) => {
+  c.header("Cache-Control", "private, no-store");
   const body = await readAdminJsonBody(c.req.raw, { allowEmpty: true }).catch(() => null);
-  if (body?.kind === "too_large") return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
-  if (body?.kind !== "ok" || !SlotNoBodySchema.safeParse(body.value).success) {
+  if (body === null) return c.json({ ok: false, message: "リクエストの読み取りに失敗しました。" }, 503);
+  if (body.kind === "too_large") return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
+  if (body.kind !== "ok" || !SlotNoBodySchema.safeParse(body.value).success) {
     return c.json({ ok: false, message: "入力エラー" }, 400);
   }
   await next();
@@ -63,6 +65,7 @@ export const SLOT_BATCH_WRITE_SNAPSHOT_SQL = `
       INNER JOIN x_users x ON x.id = l.x_user_id
       WHERE es.event_id = ? AND l.auth_user_id = ?
         AND x.approval_status = 'approved'
+      ORDER BY es.x_user_id ASC
       LIMIT 101
     ) staff) AS staff_json,
     (SELECT json_group_array(json_object(
@@ -217,6 +220,7 @@ export function buildSlotChunkScopeAssertion(input: {
           JOIN x_users x ON x.id = l.x_user_id
           WHERE es.event_id = ${eventId} AND l.auth_user_id = ${actorUserId}
             AND x.approval_status = 'approved'
+          ORDER BY es.x_user_id ASC
           LIMIT 101
         ) staff
       ) IS ${staffJson}

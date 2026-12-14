@@ -56,6 +56,18 @@ const submittedDangerWritePaths = [
   "/events/:id/slots/:slotId/release-video-keep-reservation",
 ];
 const scopedWritePaths = [...playlistWritePaths, ...slotWritePaths, ...submittedDangerWritePaths];
+const scopedWriteMethods: Record<string, "POST" | "PUT" | "PATCH"> = {
+  "/events/:id/youtube-playlist": "PUT",
+  "/events/:id/youtube-playlist/sync": "POST",
+  "/events/:id/slots/batch-delete": "POST",
+  "/events/:id/slots/batch-release": "POST",
+  "/events/:id/slots/labels": "PATCH",
+  "/events/:id/slots/:slotId/release": "POST",
+  "/events/:id/slots/generate-chunk": "POST",
+  "/events/:id/slots/delete-available-chunk": "POST",
+  "/events/:id/slots/:slotId/force-release-submitted": "POST",
+  "/events/:id/slots/:slotId/release-video-keep-reservation": "POST",
+};
 // Dynamic :slotId path overlaps /batch-delete etc. Apply ONLY to DELETE.
 const singleSlotDeletePath = "/events/:id/slots/:slotId";
 
@@ -65,7 +77,9 @@ const originOptions = (c: import("hono").Context<AppEnv>) => ({
   allowLocalPreview: () => c.env.FLAMENODE_LOCAL_PREVIEW === "1",
 });
 for (const path of scopedWritePaths) {
-  manageRoutes.use(path, onlyMutating((c, next) => originGuardMiddleware(originOptions(c))(c, next)));
+  const method = scopedWriteMethods[path];
+  manageRoutes.use(path, (c, next) =>
+    c.req.method === method ? originGuardMiddleware(originOptions(c))(c, next) : next());
 }
 for (const path of staffWritePaths) {
   manageRoutes.use(path, onlyMutating((c, next) => originGuardMiddleware(originOptions(c))(c, next)));
@@ -78,7 +92,9 @@ manageRoutes.use("*", requireAuth());
 // and slot path receives writeGuard(identity/TOS) -> DB before its handler;
 // onlyMutating keeps the GET staff endpoint read-only.
 for (const path of scopedWritePaths) {
-  manageRoutes.use(path, onlyMutating((c, next) => {
+  const method = scopedWriteMethods[path];
+  manageRoutes.use(path, (c, next) => {
+    if (c.req.method !== method) return next();
     const id = c.req.param("id");
     const submittedSlotEventId = submittedDangerWritePaths.includes(path) &&
       id && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : undefined;
@@ -86,8 +102,9 @@ for (const path of scopedWritePaths) {
       ...originOptions(c), requiredRole: null, submittedSlotEventId,
       requireCombinedAdmission: !playlistWritePaths.includes(path),
     })(c, next);
-  }));
-  manageRoutes.use(path, onlyMutating(dbMiddleware));
+  });
+  manageRoutes.use(path, (c, next) =>
+    c.req.method === method ? dbMiddleware(c, next) : next());
 }
 for (const path of staffWritePaths) {
   manageRoutes.use(path, onlyMutating((c, next) =>

@@ -11,6 +11,7 @@
 import { sql, type SQL } from "@flamenode/server-core/sql";
 import { MAX_SLOTS_PER_VIDEO } from "@flamenode/domain/slots/limits";
 import type { SubmittedDangerKind, SubmittedDangerSelection } from "./slotSubmittedDangerSelection.ts";
+import { isCompleteSlotAuditRow } from "./slotWriteScopedRead.ts";
 import {
   SUBMITTED_VIDEO_AUDIT_COLUMNS,
   parseSubmittedVideoAuditBefore,
@@ -31,6 +32,10 @@ const FIELDS = [
   "sort_order","reservation_group_id","video_id","status",
   "updated_at","version",
 ] as const;
+
+const VIDEO_INTEGER_COLUMNS = new Set<string>([
+  "scheduled_time", "app_like_count", "score_updated_at", "created_at", "updated_at",
+]);
 
 export function buildSubmittedDangerAtomicPlan(input: {
   kind: SubmittedDangerKind;
@@ -57,24 +62,16 @@ export function buildSubmittedDangerAtomicPlan(input: {
   }
   const ids = new Set<string>();
   for (const row of rows) {
-    if (!row || typeof row.id !== "string" || !row.id.trim() ||
+    if (!isCompleteSlotAuditRow(row) || !row.id.trim() ||
         row.id !== row.id.trim() || ids.has(row.id) ||
         row.event_id !== eventId || row.status !== "submitted" ||
-        !Number.isSafeInteger(row.version) || row.version < 0 ||
         row.version >= Number.MAX_SAFE_INTEGER ||
-        !Number.isSafeInteger(row.updated_at) ||
-        (row.sort_order !== null && !Number.isSafeInteger(row.sort_order)) ||
-        (row.start_time !== null && !Number.isSafeInteger(row.start_time)) ||
         row.reservation_group_id !== anchor.reservation_group_id ||
         row.reserved_by_user_id !== anchor.reserved_by_user_id ||
         row.x_user_id !== anchor.x_user_id ||
         row.reserved_x_id_snapshot !== anchor.reserved_x_id_snapshot ||
         row.display_name !== anchor.display_name ||
-        row.video_id !== anchor.video_id ||
-        ["reserved_by_user_id","x_user_id","reserved_x_id_snapshot",
-          "display_name","slot_label","reservation_group_id","video_id"]
-          .some(k => row[k as keyof typeof row] !== null &&
-            typeof row[k as keyof typeof row] !== "string")) {
+        row.video_id !== anchor.video_id) {
       throw Error("slot_submitted_danger_invalid_row");
     }
     ids.add(row.id);
@@ -128,20 +125,34 @@ export function buildSubmittedDangerAtomicPlan(input: {
     SELECT CASE WHEN
       (SELECT COUNT(*) FROM expected AS e
         CROSS JOIN slots AS s ON s.id = e.id
-        WHERE
-          s.event_id IS json_extract(e.value,'$.event_id')
-          AND s.status IS json_extract(e.value,'$.status')
+        WHERE typeof(s.id) = json_type(e.value,'$.id')
+          AND CAST(s.id AS BLOB) IS CAST(json_extract(e.value,'$.id') AS BLOB)
+          AND typeof(s.event_id) = json_type(e.value,'$.event_id')
+          AND CAST(s.event_id AS BLOB) IS CAST(json_extract(e.value,'$.event_id') AS BLOB)
+          AND typeof(s.status) = json_type(e.value,'$.status')
+          AND CAST(s.status AS BLOB) IS CAST(json_extract(e.value,'$.status') AS BLOB)
+          AND typeof(s.version) = json_type(e.value,'$.version')
           AND s.version IS json_extract(e.value,'$.version')
+          AND typeof(s.updated_at) = json_type(e.value,'$.updated_at')
           AND s.updated_at IS json_extract(e.value,'$.updated_at')
-          AND s.reservation_group_id IS json_extract(e.value,'$.reservation_group_id')
-          AND s.reserved_by_user_id IS json_extract(e.value,'$.reserved_by_user_id')
-          AND s.x_user_id IS json_extract(e.value,'$.x_user_id')
-          AND s.reserved_x_id_snapshot IS json_extract(e.value,'$.reserved_x_id_snapshot')
-          AND s.display_name IS json_extract(e.value,'$.display_name')
-          AND s.slot_label IS json_extract(e.value,'$.slot_label')
+          AND typeof(s.reservation_group_id) = json_type(e.value,'$.reservation_group_id')
+          AND CAST(s.reservation_group_id AS BLOB) IS CAST(json_extract(e.value,'$.reservation_group_id') AS BLOB)
+          AND typeof(s.reserved_by_user_id) = json_type(e.value,'$.reserved_by_user_id')
+          AND CAST(s.reserved_by_user_id AS BLOB) IS CAST(json_extract(e.value,'$.reserved_by_user_id') AS BLOB)
+          AND typeof(s.x_user_id) = json_type(e.value,'$.x_user_id')
+          AND CAST(s.x_user_id AS BLOB) IS CAST(json_extract(e.value,'$.x_user_id') AS BLOB)
+          AND typeof(s.reserved_x_id_snapshot) = json_type(e.value,'$.reserved_x_id_snapshot')
+          AND CAST(s.reserved_x_id_snapshot AS BLOB) IS CAST(json_extract(e.value,'$.reserved_x_id_snapshot') AS BLOB)
+          AND typeof(s.display_name) = json_type(e.value,'$.display_name')
+          AND CAST(s.display_name AS BLOB) IS CAST(json_extract(e.value,'$.display_name') AS BLOB)
+          AND typeof(s.slot_label) = json_type(e.value,'$.slot_label')
+          AND CAST(s.slot_label AS BLOB) IS CAST(json_extract(e.value,'$.slot_label') AS BLOB)
+          AND typeof(s.start_time) = json_type(e.value,'$.start_time')
           AND s.start_time IS json_extract(e.value,'$.start_time')
+          AND typeof(s.sort_order) = json_type(e.value,'$.sort_order')
           AND s.sort_order IS json_extract(e.value,'$.sort_order')
-          AND s.video_id IS json_extract(e.value,'$.video_id')
+          AND typeof(s.video_id) = json_type(e.value,'$.video_id')
+          AND CAST(s.video_id AS BLOB) IS CAST(json_extract(e.value,'$.video_id') AS BLOB)
       ) = ${rows.length}
       AND NOT EXISTS (
         SELECT 1 FROM json_each(${groupKeys}) AS g
@@ -176,10 +187,28 @@ export function buildSubmittedDangerAtomicPlan(input: {
         CROSS JOIN (SELECT ${completeJson} AS before_json) AS receipt
         WHERE v.id = ${videoId}
         AND ${sql.join(
-          SUBMITTED_VIDEO_AUDIT_COLUMNS.map(name => sql`
-            ${sql.raw('v."' + name + '"')}
-              IS json_extract(receipt.before_json, ${sql.raw("'$." + name + "'")})
-          `),
+          SUBMITTED_VIDEO_AUDIT_COLUMNS.map(name => {
+            const col = sql.raw('v."' + name + '"');
+            const path = sql.raw("'$." + name + "'");
+            if (name === "score") {
+              // videos.score is REAL; JS JSON.stringify(0.0) emits 0 (json_type='integer').
+              return sql`
+                typeof(${col}) IN ('integer', 'real')
+                AND json_type(receipt.before_json, ${path}) IN ('integer', 'real')
+                AND ${col} IS json_extract(receipt.before_json, ${path})
+              `;
+            }
+            if (VIDEO_INTEGER_COLUMNS.has(name)) {
+              return sql`
+                typeof(${col}) = json_type(receipt.before_json, ${path})
+                AND ${col} IS json_extract(receipt.before_json, ${path})
+              `;
+            }
+            return sql`
+              typeof(${col}) = json_type(receipt.before_json, ${path})
+              AND CAST(${col} AS BLOB) IS CAST(json_extract(receipt.before_json, ${path}) AS BLOB)
+            `;
+          }),
           sql` AND `,
         )}) = 1
     ` : sql``;
@@ -215,13 +244,22 @@ export function buildSubmittedDangerAtomicPlan(input: {
     SELECT s.id FROM json_each(${expected}) AS j
       CROSS JOIN slots AS s ON json_extract(j.value,'$.id') = s.id
       WHERE s.event_id = ${eventId} AND s.status = 'submitted'
-        AND json_extract(j.value,'$.version') = s.version
-        AND json_extract(j.value,'$.updated_at') = s.updated_at
-        AND json_extract(j.value,'$.reservation_group_id') IS s.reservation_group_id
-        AND json_extract(j.value,'$.reserved_by_user_id') IS s.reserved_by_user_id
-        AND json_extract(j.value,'$.x_user_id') IS s.x_user_id
-        AND json_extract(j.value,'$.reserved_x_id_snapshot') IS s.reserved_x_id_snapshot
-        AND json_extract(j.value,'$.video_id') IS s.video_id
+        AND typeof(s.id) = json_type(j.value,'$.id')
+        AND CAST(s.id AS BLOB) IS CAST(json_extract(j.value,'$.id') AS BLOB)
+        AND typeof(s.version) = json_type(j.value,'$.version')
+        AND s.version IS json_extract(j.value,'$.version')
+        AND typeof(s.updated_at) = json_type(j.value,'$.updated_at')
+        AND s.updated_at IS json_extract(j.value,'$.updated_at')
+        AND typeof(s.reservation_group_id) = json_type(j.value,'$.reservation_group_id')
+        AND CAST(s.reservation_group_id AS BLOB) IS CAST(json_extract(j.value,'$.reservation_group_id') AS BLOB)
+        AND typeof(s.reserved_by_user_id) = json_type(j.value,'$.reserved_by_user_id')
+        AND CAST(s.reserved_by_user_id AS BLOB) IS CAST(json_extract(j.value,'$.reserved_by_user_id') AS BLOB)
+        AND typeof(s.x_user_id) = json_type(j.value,'$.x_user_id')
+        AND CAST(s.x_user_id AS BLOB) IS CAST(json_extract(j.value,'$.x_user_id') AS BLOB)
+        AND typeof(s.reserved_x_id_snapshot) = json_type(j.value,'$.reserved_x_id_snapshot')
+        AND CAST(s.reserved_x_id_snapshot AS BLOB) IS CAST(json_extract(j.value,'$.reserved_x_id_snapshot') AS BLOB)
+        AND typeof(s.video_id) = json_type(j.value,'$.video_id')
+        AND CAST(s.video_id AS BLOB) IS CAST(json_extract(j.value,'$.video_id') AS BLOB)
   `;
   const update = clearReservation ? sql`
     UPDATE slots SET status = ${nextStatus},

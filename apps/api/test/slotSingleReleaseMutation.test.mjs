@@ -311,3 +311,36 @@ test("SA-060: selected PK seeks and exact raw-group phantom CAS with dense event
     assert.equal(read(db, "foreign-0").status, "reserved");
   } finally { db.close(); }
 });
+
+test("MIG-0656 M1 (SA-060): REAL 1.0 and BLOB storage-class drift roll back the release CAS", () => {
+  const createUntyped = (rows) => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE slots (" + columns.map(k => (k === "id" ? "id TEXT PRIMARY KEY" : k)).join(", ") + ")");
+    const insert = db.prepare("INSERT INTO slots VALUES (" + columns.map(() => "?").join(",") + ")");
+    for (const r of rows) insert.run(...columns.map(k => r[k]));
+    return db;
+  };
+  const mutations = [
+    ["version", 1.0, "real"],
+    ["updated_at", 100.0, "real"],
+    ["start_time", 123.0, "real"],
+    ["sort_order", 1.0, "real"],
+    ["version", Buffer.from("1"), "blob"],
+    ["slot_label", Buffer.from("Keep"), "blob"],
+    ["display_name", Buffer.from("Name"), "blob"],
+  ];
+  for (const [col, value, expectedType] of mutations) {
+    const rows = makeGroup(2);
+    const db = createUntyped(rows);
+    try {
+      const plan = buildSlotSingleReleaseAtomicPlan({ eventId: "ev", rows, updatedAt: 200 });
+      db.prepare("UPDATE slots SET " + col + " = ? WHERE id = 'slot-1'").run(value);
+      assert.equal(db.prepare("SELECT typeof(" + col + ") AS t FROM slots WHERE id = 'slot-1'").get().t, expectedType);
+      assert.throws(() => atomicTransaction(db, plan), /malformed JSON/i, col + ":" + expectedType);
+      assert.equal(read(db, "slot-0").status, "reserved");
+      assert.equal(read(db, "slot-1").status, "reserved");
+    } finally {
+      db.close();
+    }
+  }
+});

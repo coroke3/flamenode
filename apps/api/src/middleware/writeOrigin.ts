@@ -363,6 +363,7 @@ export async function loadTosState(
            JOIN x_users linked_x ON linked_x.id = l.x_user_id
            WHERE es.event_id = ? AND l.auth_user_id = u.id
              AND linked_x.approval_status = 'approved'
+           ORDER BY es.x_user_id ASC
            LIMIT 101
          ) staff) AS submitted_slot_staff_json`;
   // Normalize the already strict numeric ToS flag in SQL; never transfer a

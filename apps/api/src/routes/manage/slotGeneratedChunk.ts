@@ -42,6 +42,7 @@ SELECT
     JOIN x_users x ON x.id = l.x_user_id
     WHERE es.event_id = ? AND l.auth_user_id = ?
       AND x.approval_status = 'approved'
+    ORDER BY es.x_user_id ASC
     LIMIT 101
   ) staff) AS staff_json,
   ${SLOT_CHUNK_COST_GUARD_SELECT}

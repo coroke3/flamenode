@@ -40,7 +40,7 @@ export const SLOT_SINGLE_RELEASE_SNAPSHOT_SQL = [
   " JOIN x_user_account_links l ON l.x_user_id = es.x_user_id",
   " JOIN x_users x ON x.id = l.x_user_id",
   " WHERE es.event_id = ? AND l.auth_user_id = ?",
-  " AND x.approval_status = 'approved' LIMIT 101",
+  " AND x.approval_status = 'approved' ORDER BY es.x_user_id ASC LIMIT 101",
   ") staff) AS staff_json,",
   SLOT_CHUNK_COST_GUARD_SELECT + ",",
   "(SELECT json_object(" + FIELDS + ") FROM slots s",
@@ -107,7 +107,13 @@ export function selectSingleReservedReleaseSnapshot(
         row.reservation_group_id !== anchor.reservation_group_id)) {
     return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
   }
-  if (groupUnknown.length === 0 || groupUnknown.length > MAX_SLOTS_PER_VIDEO) {
+  if (groupUnknown.length === 0) {
+    return {
+      ok: false,
+      message: "指定した枠の状態が変わりました。再試行してください。",
+    };
+  }
+  if (groupUnknown.length > MAX_SLOTS_PER_VIDEO) {
     return {
       ok: false,
       message: "一度に解放できる枠は " + MAX_SLOTS_PER_VIDEO + " 件までです。",

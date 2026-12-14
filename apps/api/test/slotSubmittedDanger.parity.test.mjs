@@ -825,3 +825,54 @@ test("SA-056/057 reject invalid submitted group before considering the video rec
     }
   }
 });
+
+test("MIG-0656 M2: maintenance mode flip after middleware with missing slotId returns 503, not 409", async () => {
+  for (const kind of ["force-release", "keep-reservation"]) {
+    let switched = false;
+    const s = setup({
+      kind,
+      onFirst(sql, sqlite) {
+        if (switched || !sql.includes('FROM system_settings s WHERE s."id" = ?')) return;
+        switched = true;
+        sqlite.prepare("UPDATE system_settings SET operation_mode = 'read_only' WHERE id = 'default'").run();
+      },
+    });
+    try {
+      const res = await s.post("missing-slot", "ev-1", kind);
+      assert.equal(switched, true, kind + ": maintenance mode flipped after middleware");
+      assert.equal(res.status, 503, kind + ": " + await res.clone().text());
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+      assert.equal((await res.json()).reason, "maintenance_mode");
+      assert.equal(s.stats.batches, 0);
+      assert.deepEqual(countEffects(s), { audits: 0, outbox: 0, queue: 0 });
+    } finally {
+      s.sqlite.close();
+    }
+  }
+});
+
+test("MIG-0656 Gap: valid submitted group with BLOB in videos returns 503 with zero side effects", async () => {
+  for (const kind of ["force-release", "keep-reservation"]) {
+    const s = setup({
+      kind,
+      count: 2,
+      mutate({ sqlite }) {
+        sqlite.exec("UPDATE videos SET title = X'FF' WHERE id = 'vid'");
+      },
+    });
+    try {
+      const res = await s.post("s0", "ev-1", kind);
+      assert.equal(res.status, 503, kind + ": " + await res.clone().text());
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+      assert.deepEqual(await res.json(), {
+        ok: false,
+        message: "提出済み枠の変更に失敗しました。画面を更新して再試行してください。",
+      });
+      assert.equal(s.submittedReads.length, 1);
+      assert.equal(s.stats.batches, 0);
+      assert.deepEqual(countEffects(s), { audits: 0, outbox: 0, queue: 0 });
+    } finally {
+      s.sqlite.close();
+    }
+  }
+});
