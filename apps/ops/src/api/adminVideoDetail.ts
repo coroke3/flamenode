@@ -62,12 +62,18 @@ export function adminVideoBackHref(event: string | null): string {
 }
 
 /**
- * The status-write handler accepts only a matching open case of type "void".
- * CURRENT's fallback to an unrelated open case is rejected by that handler.
- * Do not advertise a possible un-void action until a valid case exists.
+ * The status-write handler accepts a matching open case created by a void
+ * transition ("void", "duplicate", or "rights"). Unrelated open cases are
+ * rejected by that handler, so do not advertise un-void until one exists.
  */
 export function selectOpenVoidCaseId(cases: readonly AdminVideoModerationCase[]): string | null {
-  return cases.find((item) => item.status === "open" && item.case_type === "void")?.id ?? null;
+  return (
+    cases.find(
+      (item) =>
+        item.status === "open" &&
+        (item.case_type === "void" || item.case_type === "duplicate" || item.case_type === "rights"),
+    )?.id ?? null
+  );
 }
 
 type AdminVideoDetailResult = OpsResult<AdminVideoDetailResponse> | { status: "invalid" };

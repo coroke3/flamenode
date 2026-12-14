@@ -721,4 +721,83 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(moderationConflict.body.ok, false);
     assert.equal(moderationConflict.body.retryable, true);
   });
+
+  test("MIG-0729: duplicate/rights void cases can un-void; review_event_id>128 returns 400; naive due_at uses JST; video_id up to 256", async () => {
+    const sqlite = createSqlite();
+    seed(sqlite);
+    const d1 = createControlledD1(sqlite);
+
+    // 1. Void with category=duplicate, then un-void using the open duplicate case.
+    const voidRes = await postJson(
+      "/api/admin/videos/av-private/status",
+      {
+        video_id: "av-private",
+        status: "voided",
+        void_reason_category: "duplicate",
+        reason: "duplicate upload",
+      },
+      d1,
+    );
+    assert.equal(voidRes.status, 200);
+    const dupCase = sqlite
+      .prepare(
+        "SELECT id, case_type, status FROM video_moderation_cases WHERE video_id = 'av-private' AND case_type = 'duplicate' AND status = 'open'",
+      )
+      .get();
+    assert.ok(dupCase, "expected open duplicate moderation case");
+
+    const unvoidRes = await postJson(
+      "/api/admin/videos/av-private/status",
+      {
+        video_id: "av-private",
+        status: "private",
+        case_id: dupCase.id,
+        reason: "restore false-positive duplicate",
+      },
+      d1,
+    );
+    assert.equal(unvoidRes.status, 200);
+
+    // 2. review_event_id > 128 returns 400 instead of silently clearing scope.
+    const longEventRes = await postJson(
+      "/api/admin/videos/av-pending-1/status",
+      {
+        video_id: "av-pending-1",
+        status: "public",
+        reason: "long event",
+        review_event_id: "e".repeat(129),
+      },
+      d1,
+    );
+    assert.equal(longEventRes.status, 400);
+
+    // 3. Timezone-naive datetime-local due_at is interpreted as JST (+09:00).
+    const dueRes = await postJson(
+      "/api/admin/moderation/cases",
+      {
+        video_id: "av-pending-2",
+        case_type: "operator",
+        public_reason: "jst due date",
+        due_at: "2026-12-15T09:00",
+      },
+      d1,
+    );
+    assert.equal(dueRes.status, 200);
+    const createdCase = sqlite
+      .prepare("SELECT due_at FROM video_moderation_cases WHERE id = ?")
+      .get(dueRes.body.id);
+    assert.equal(createdCase.due_at, Math.floor(Date.parse("2026-12-15T09:00+09:00") / 1000));
+
+    // 4. video_id length 129..256 passes length validation (returns 404 when missing, not 400).
+    const longVidRes = await postJson(
+      "/api/admin/moderation/cases",
+      {
+        video_id: "v".repeat(129),
+        case_type: "operator",
+        public_reason: "long video id",
+      },
+      d1,
+    );
+    assert.equal(longVidRes.status, 404);
+  });
 }

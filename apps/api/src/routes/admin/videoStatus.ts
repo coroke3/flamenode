@@ -140,8 +140,10 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
   const reason = typeof raw.reason === "string" ? raw.reason.trim() : "";
   const caseId = typeof raw.case_id === "string" ? raw.case_id.trim() : "";
   const andNext = raw.and_next === "1" || raw.and_next === true;
-  const reviewEventIdRaw = typeof raw.review_event_id === "string" ? raw.review_event_id.trim() : "";
-  const reviewEventId = reviewEventIdRaw && reviewEventIdRaw.length <= 128 ? reviewEventIdRaw : "";
+  const reviewEventId = typeof raw.review_event_id === "string" ? raw.review_event_id.trim() : "";
+  if (reviewEventId.length > 128) {
+    return c.json({ ok: false, message: "review_event_idが上限を超えています。" }, 400);
+  }
   const voidReasonCategory = typeof raw.void_reason_category === "string" ? raw.void_reason_category.trim() : "";
 
   if (reason.length > 500) {
@@ -206,7 +208,7 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
       openVoidCase = await c.env.DB.prepare(
         `SELECT id, video_id, case_type, status, public_reason, private_note, resolved_by_user_id, resolved_at
          FROM video_moderation_cases
-         WHERE id = ? AND video_id = ? AND case_type = 'void' AND status = 'open'
+         WHERE id = ? AND video_id = ? AND case_type IN ('void', 'duplicate', 'rights') AND status = 'open'
          LIMIT ${MAX_SINGLE_ROW_LIMIT}`,
       )
         .bind(caseId, videoId)

@@ -86,7 +86,8 @@ function parseDueAt(raw: unknown): number | null | "invalid" {
     const n = Number(trimmed);
     return Number.isSafeInteger(n) && n >= 0 ? n : "invalid";
   }
-  const parsedMs = Date.parse(trimmed);
+  const naiveLocal = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(trimmed);
+  const parsedMs = Date.parse(naiveLocal ? `${trimmed}+09:00` : trimmed);
   if (!Number.isFinite(parsedMs) || parsedMs < 0) return "invalid";
   return Math.floor(parsedMs / 1000);
 }
@@ -117,7 +118,7 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
   const nextVideoStatus = typeof raw.video_status === "string" ? raw.video_status.trim() : "";
   const dueAt = parseDueAt(raw.due_at);
 
-  if (!videoId || videoId.length > 128) {
+  if (!videoId || videoId.length > 256) {
     return c.json({ ok: false, message: "video_id が必要です。" }, 400);
   }
   if (!isAllowedCaseType(caseType)) {

@@ -366,12 +366,16 @@ test("MIG-0729 U02: 404, 403, invalid DTO and mismatched private detail are fail
     { status: "notFound" });
 });
 
-test("MIG-0729 T03: only same-video open void case can unlock voided status", () => {
-  const other = { id: "other", case_type: "rights", status: "open" };
+test("MIG-0729 T03: only same-video open void-transition case can unlock voided status", () => {
+  const other = { id: "other", case_type: "operator", status: "open" };
   const voidCase = { id: "void", case_type: "void", status: "open" };
+  const duplicateCase = { id: "dup", case_type: "duplicate", status: "open" };
+  const rightsCase = { id: "rights", case_type: "rights", status: "open" };
   assert.equal(selectOpenVoidCaseId([other, voidCase]), "void");
+  assert.equal(selectOpenVoidCaseId([other, duplicateCase]), "dup");
+  assert.equal(selectOpenVoidCaseId([other, rightsCase]), "rights");
   assert.equal(selectOpenVoidCaseId([other]), null,
-    "a rights case cannot satisfy the server's case_type=void precondition");
+    "an unrelated operator case cannot satisfy the server's void-case precondition");
   assert.equal(selectOpenVoidCaseId([{ ...voidCase, status: "closed" }]), null);
   assert.equal(selectOpenVoidCaseId([{ ...voidCase, status: "resolved" }, other]), null);
   assert.equal(selectOpenVoidCaseId([other, { ...voidCase, status: "open" }]), "void");
@@ -398,8 +402,8 @@ test("MIG-0729 T03: unrelated case cannot unlock voided, an open void case can",
   const base = {
     ...detail,
     video: { ...detail.video, visibility_status: "voided" },
-    moderationCases: [{ id: "rights-1", case_type: "rights", status: "open" }],
-    openVoidCaseId: "rights-1", // The read DTO's legacy fallback is untrusted.
+    moderationCases: [{ id: "operator-1", case_type: "operator", status: "open" }],
+    openVoidCaseId: "operator-1", // The read DTO's legacy fallback is untrusted.
   };
   try {
     await React.act(async () => {
@@ -416,7 +420,7 @@ test("MIG-0729 T03: unrelated case cannot unlock voided, an open void case can",
     const apply = [...dom.window.document.querySelectorAll("button")]
       .find(button => button.textContent.trim() === "適用");
     assert.ok(apply);
-    assert.equal(apply.disabled, true, "unrelated rights case must not authorize un-void");
+    assert.equal(apply.disabled, true, "unrelated operator case must not authorize un-void");
     assert.match(dom.window.document.body.textContent,
       /voided解除には open な moderation case が必要/);
     assert.equal(writes, 0);
