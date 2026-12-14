@@ -13,8 +13,8 @@ import { sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { slots } from "@flamenode/db/schema";
 import { buildSlotAtomicAuditPlan } from "@flamenode/domain/slots/atomicAuditPlan";
-import type { PreloadedAuditContext } from "../audit/logger.ts";
-import { mutateWithAudit } from "../audit/mutate.ts";
+import { readCanonicalPreloadedAuditSettings, type PreloadedAuditContext } from "../audit/logger.ts";
+import { mutateWithAudit, planAtomicAuditMutationBudget, type AtomicAuditMutationInput } from "../audit/mutate.ts";
 import type { ServerCoreDb } from "../db.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
 import { buildSlotChangeQueueBatch } from "../staticRebuild/hooks.ts";
@@ -29,6 +29,16 @@ export type SlotCoreBulkMutation = {
   statusGuard?: "available" | "reserved" | "submitted";
 };
 
+// Auth.js session + fused ToS/CostGuard/audit gate + the slot snapshot.
+const SLOT_HONO_BASE_PRE_READS = 3;
+
+const SLOT_HONO_FALLBACK_REASONS = {
+  "pending-x-recount": "slot_user_reserve",
+  "alternate-neighbor-refetch": "slot_user_extend",
+} as const;
+
+export type SlotHonoReadPath = "standard" | keyof typeof SLOT_HONO_FALLBACK_REASONS;
+
 export async function commitSlotMutationPlanCore(args: {
   db: ServerCoreDb;
   mutations: readonly SlotCoreBulkMutation[];
@@ -39,8 +49,16 @@ export async function commitSlotMutationPlanCore(args: {
   notificationWakeSource?: "web";
   preloaded?: PreloadedAuditContext;
   callerQueryCount?: number;
+  honoReadPath?: SlotHonoReadPath;
   loadWakeHost: QueueWakeHostLoader;
 }): Promise<void> {
+  const fallback = args.honoReadPath !== undefined && args.honoReadPath !== "standard"
+    ? args.honoReadPath
+    : undefined;
+  if (fallback !== undefined && SLOT_HONO_FALLBACK_REASONS[fallback] !== args.reason) {
+    throw new Error("slot_mutation_unexpected_operation_pre_read");
+  }
+
   const now = Math.floor(Date.now() / 1000);
   // Fail closed on empty or duplicate rows before acquiring Queue or D1
   // batch execution; the pure plan snapshots old and new column values.
@@ -102,7 +120,7 @@ export async function commitSlotMutationPlanCore(args: {
   // The presence of extra guard statements alone cannot wake notifications;
   // only a caller that saved an outbox item may set notificationWakeSource.
   const wakeNotification = args.notificationWakeSource;
-  await mutateWithAudit(args.db, {
+  const atomicMutation: AtomicAuditMutationInput = {
     mutationStatements: [
       ...mutationStatements,
       ...queue.statements,
@@ -115,8 +133,24 @@ export async function commitSlotMutationPlanCore(args: {
     ],
     audits,
     preloaded: args.preloaded,
-    callerQueryCount: args.callerQueryCount,
+    callerQueryCount: args.honoReadPath === undefined
+      ? args.callerQueryCount
+      : SLOT_HONO_BASE_PRE_READS + (fallback === undefined ? 0 : 1),
     notificationWakeSource: wakeNotification,
     staticRebuildWakeSource: queue.statements.length > 0 ? "web" : undefined,
-  }, args.loadWakeHost);
+  };
+
+  if (args.honoReadPath !== undefined) {
+    // #725 permits one operation-specific lookup and one noncanonical settings
+    // reread, before the single audited batch. The audit planner owns the
+    // settings query; passing it again as a caller query would double-count it.
+    const allowedSettingsReads = args.preloaded?.settings &&
+      !readCanonicalPreloadedAuditSettings(args.preloaded) ? 1 : 0;
+    const budget = planAtomicAuditMutationBudget(atomicMutation);
+    if (budget.preparationQueryCount !== allowedSettingsReads) {
+      throw new Error("slot_mutation_unexpected_audit_pre_reads");
+    }
+  }
+
+  await mutateWithAudit(args.db, atomicMutation, args.loadWakeHost);
 }

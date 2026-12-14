@@ -42,7 +42,7 @@ import {
   buildSlotReservedOpsThreadName,
 } from "../notifications/slotReservedChannel.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
-import { commitSlotMutationPlanCore, type SlotCoreBulkMutation } from "./commitSlotMutationPlan.ts";
+import { commitSlotMutationPlanCore, type SlotCoreBulkMutation, type SlotHonoReadPath } from "./commitSlotMutationPlan.ts";
 import {
   buildReservationLimitGuardStatement,
   decodeLogicalReservationCount,
@@ -267,8 +267,6 @@ function invalidStaffProjection(values: readonly unknown[]): boolean {
 
 const JST_OFFSET_SEC = 9 * 60 * 60;
 const DEFAULT_PART_GAP_SEC = 15 * 60;
-// Auth.js session + merged route-scoped ToS/CostGuard/actor + slot snapshot.
-const CALLER_PRE_READS_WITH_SESSION = 3;
 
 const SLOT_ACCOUNT_OTHER_MESSAGE =
   "この枠は現在とは別の活動名義で確保されています。Active X IDを切り替えてから操作してください。";
@@ -1013,7 +1011,7 @@ export async function reserveSlotCore(
   const xidReservationLimit = operatorOverride
     ? 0
     : normalizeSlotReservationLimit(event.max_slot_reservation_groups_per_xid);
-  let callerQueryCount = CALLER_PRE_READS_WITH_SESSION;
+  let honoReadPath: SlotHonoReadPath = "standard";
   if (xidReservationLimit > 0 && identity.snapshotXId) {
     // The prior gate's raw hint is only a count optimization. Reuse it
     // (or the existing SQL-derived count) only when the authoritative
@@ -1033,7 +1031,7 @@ export async function reserveSlotCore(
         Number.isSafeInteger(snapshot.pending_hint_count) && snapshot.pending_hint_count >= 0) {
       currentReservations = snapshot.pending_hint_count;
     } else {
-      callerQueryCount += 1;
+      honoReadPath = "pending-x-recount";
       currentReservations = await loadLogicalReservationCountForXId(db, {
         eventId: anchor.event_id,
         xIdSnapshot: identity.snapshotXId,
@@ -1100,7 +1098,7 @@ export async function reserveSlotCore(
       reason: "slot_user_reserve",
       extraStatements,
       preloaded: ctx.preloaded,
-      callerQueryCount,
+      honoReadPath,
       loadWakeHost: loadNoopWakeHost,
     });
   } catch (error) {
@@ -1184,7 +1182,7 @@ export async function releaseSlotCore(
       actorUserId: ctx.authUserId,
       reason: "slot_user_release",
       preloaded: ctx.preloaded,
-      callerQueryCount: CALLER_PRE_READS_WITH_SESSION,
+      honoReadPath: "standard",
       loadWakeHost: loadNoopWakeHost,
     });
   } catch (error) {
@@ -1416,7 +1414,7 @@ export async function extendSlotGroupCore(
 
   const edge = input.direction === "backward" ? groupRows[0]! : groupRows[groupRows.length - 1]!;
   let candidate: SlotRow | undefined;
-  let callerQueryCount = CALLER_PRE_READS_WITH_SESSION;
+  let honoReadPath: SlotHonoReadPath = "standard";
   if (edge.id === snapshot.cte_edge_id) {
     const primary = parseJsonOrThrow<SlotRow | { invalid_neighbor: 1 } | null>(
       snapshot.neighbor_json, null,
@@ -1443,7 +1441,7 @@ export async function extendSlotGroupCore(
       }
       candidate = alternate.unavailable_neighbor === 1 ? undefined : alternate.neighbor ?? undefined;
     } else {
-      callerQueryCount += 1;
+      honoReadPath = "alternate-neighbor-refetch";
       const fallback = await loadOrderedNeighborFallback(rawDb, edge, input.direction);
       if (!fallback.ok) return failOutcome(503, GENERIC_MUTATION_ERROR_MESSAGE);
       candidate = fallback.candidate;
@@ -1489,7 +1487,7 @@ export async function extendSlotGroupCore(
       actorUserId: ctx.authUserId,
       reason: "slot_user_extend",
       preloaded: ctx.preloaded,
-      callerQueryCount,
+      honoReadPath,
       loadWakeHost: loadNoopWakeHost,
     });
   } catch (error) {
@@ -1706,7 +1704,7 @@ export async function mergeSlotGroupsCore(
       actorUserId: ctx.authUserId,
       reason: "slot_user_merge",
       preloaded: ctx.preloaded,
-      callerQueryCount: CALLER_PRE_READS_WITH_SESSION,
+      honoReadPath: "standard",
       loadWakeHost: loadNoopWakeHost,
     });
   } catch (error) {

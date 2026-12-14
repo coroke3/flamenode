@@ -244,6 +244,23 @@ if (runUnderRootTsx(import.meta.url)) {
     return { sqlite, d1: atomicD1(sqlite, options) };
   }
 
+  function recordRawReadSql(d1) {
+    const prepare = d1.prepare.bind(d1);
+    d1.prepare = (sql) => {
+      const record = (statement) => {
+        const raw = statement.raw.bind(statement);
+        const bind = statement.bind.bind(statement);
+        statement.raw = (...args) => {
+          d1.stats.readSql.push(sql);
+          return raw(...args);
+        };
+        statement.bind = (...values) => record(bind(...values));
+        return statement;
+      };
+      return record(prepare(sql));
+    };
+  }
+
   const freeze = (initialId = 0) => {
     const originalNow = Date.now;
     const originalUuid = globalThis.crypto.randomUUID;
@@ -2077,6 +2094,7 @@ if (runUnderRootTsx(import.meta.url)) {
 
   async function checkSecureCookieMutationReads(auditReread) {
     const w = world();
+    recordRawReadSql(w.d1);
     if (auditReread) {
       w.sqlite.prepare("UPDATE system_settings SET audit_normal_retention_days = -1 WHERE id = 'default'").run();
     }
@@ -2117,9 +2135,10 @@ if (runUnderRootTsx(import.meta.url)) {
         const readCount = w.d1.stats.reads - beforeReads;
         const statements = w.d1.stats.readSql.slice(sqlOffset);
         assert.equal(readCount, auditReread ? 4 : 3, "request pre-reads " + operation);
-        // SQL trace covers first()/all() only. The count also includes the
-        // standalone Drizzle raw() read of noncanonical audit settings.
-        assert.equal(statements.length, 3);
+        assert.equal(statements.length, readCount);
+        if (auditReread) {
+          assert.match(statements[3], /FROM "system_settings" WHERE "system_settings"\."id" = \?/i, operation);
+        }
         assert.match(statements[0], /FROM "session" s/);
         assert.match(statements[1], /terms_reaccept_required/);
         assert.match(statements[1], /JOIN "system_settings" settings/);
@@ -2203,6 +2222,47 @@ if (runUnderRootTsx(import.meta.url)) {
 
   test("S3 #725: noncanonical audit settings add exactly one pre-read to each successful slot mutation", async () => {
     await checkSecureCookieMutationReads(true);
+  });
+
+  test("S3 #725: slot mutations reject out-of-scope Hono pre-reads before execution", async () => {
+    const { commitSlotMutationPlanCore } = await import(
+      "../../../packages/server-core/src/slots/commitSlotMutationPlan.ts"
+    );
+    const w = world();
+    try {
+      const before = state(w);
+      const row = before.slots.find((slot) => slot.id === "s20");
+      assert.ok(row);
+      for (const [honoReadPath, expectedError] of [
+        ["standard", /slot_mutation_unexpected_audit_pre_reads/],
+        ["pending-x-recount", /slot_mutation_unexpected_operation_pre_read/],
+        ["alternate-neighbor-refetch", /slot_mutation_unexpected_operation_pre_read/],
+      ]) {
+        await assert.rejects(commitSlotMutationPlanCore({
+          db: drizzle(w.d1),
+          eventId: row.event_id,
+          actorUserId: "u_owner",
+          reason: "slot_user_release",
+          mutations: [{ rows: [row], patch: { status: "reserved" }, statusGuard: "available" }],
+          honoReadPath,
+          preloaded: {
+            settings: {
+              normal_retention_days: 30,
+              restorable_retention_days: 180,
+              long_audit_retention_days: 365,
+              max_payload_bytes: 120_000,
+              compact_after_days: 30,
+            },
+          },
+          loadWakeHost: async () => { assert.fail("unexpected Queue wake"); },
+        }), expectedError);
+      }
+      assert.equal(w.d1.stats.reads, 0);
+      assert.equal(w.d1.stats.batches, 0);
+      assert.deepEqual(state(w), before);
+    } finally {
+      w.sqlite.close();
+    }
   });
 
   test("S3 #725: reuse pending count only for the exact CURRENT reservation count key", async () => {
@@ -2649,6 +2709,7 @@ if (runUnderRootTsx(import.meta.url)) {
       ]) {
         const a = world();
         const b = world();
+        recordRawReadSql(b.d1);
         const edgeId = direction === "forward" ? "tie_B" : "tie_a";
         const otherEdge = direction === "forward" ? "tie_A" : "tie_b";
         const wideId = selectedWide ? "tie_Z" : direction === "forward" ? "tie_AZ" : "tie_az";
@@ -2770,6 +2831,7 @@ if (runUnderRootTsx(import.meta.url)) {
           return stmt;
         };
         const reads = b.d1.stats.reads;
+        const sqlOffset = b.d1.stats.readSql.length;
         const batches = b.d1.stats.batches;
         const thawB = freeze();
         try {
@@ -2801,6 +2863,14 @@ if (runUnderRootTsx(import.meta.url)) {
           assert.equal(fallbackReads, selectedWide ? 1 : 0);
           const expectedReads = 3 + Number(selectedWide) + Number(auditReread && success);
           assert.equal(b.d1.stats.reads - reads, expectedReads);
+          const statements = b.d1.stats.readSql.slice(sqlOffset);
+          assert.equal(statements.length, expectedReads);
+          if (selectedWide) {
+            assert.match(statements[3], /WITH fallback_edge/);
+          }
+          if (auditReread && success) {
+            assert.match(statements[4], /FROM "system_settings" WHERE "system_settings"\."id" = \?/i);
+          }
           assert.equal(b.d1.stats.batches - batches, success ? 1 : 0);
         } finally {
           thawB();
