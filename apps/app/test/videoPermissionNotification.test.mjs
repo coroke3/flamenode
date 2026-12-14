@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   buildVideoEditPermissionGrantedNotification as build,
@@ -122,4 +123,24 @@ test("MIG-0715 U03 build env accessor is safe and fail-closed in Node tests with
     NEXT_PUBLIC_SITE_URL: undefined,
     NODE_ENV: "test",
   });
+});
+
+test("MIG-0715 U03 Vite resolveConfig smoke test injects build/serve defines and fails closed when origin is missing", async () => {
+  const { resolveConfig } = await import("vite");
+  const configFile = fileURLToPath(new URL("../vite.config.ts", import.meta.url));
+  const prev = process.env.NEXT_PUBLIC_SITE_URL;
+  try {
+    process.env.NEXT_PUBLIC_SITE_URL = "https://canonical.example";
+    const buildCfg = await resolveConfig({ configFile }, "build", "production");
+    assert.equal(buildCfg.define?.__FLAMENODE_PUBLIC_SITE_URL__, JSON.stringify("https://canonical.example"));
+    assert.equal(buildCfg.define?.__FLAMENODE_RUNTIME_MODE__, JSON.stringify("production"));
+
+    delete process.env.NEXT_PUBLIC_SITE_URL;
+    const serveCfg = await resolveConfig({ configFile }, "serve", "development");
+    assert.equal(serveCfg.define?.__FLAMENODE_PUBLIC_SITE_URL__, JSON.stringify(""));
+    assert.equal(serveCfg.define?.__FLAMENODE_RUNTIME_MODE__, JSON.stringify("development"));
+  } finally {
+    if (prev === undefined) delete process.env.NEXT_PUBLIC_SITE_URL;
+    else process.env.NEXT_PUBLIC_SITE_URL = prev;
+  }
 });

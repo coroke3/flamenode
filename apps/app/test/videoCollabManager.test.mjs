@@ -636,3 +636,122 @@ test("MIG-0715 U03: preview changes preserve pending and retired write lifecycle
     }
   } finally { globalThis.fetch = priorFetch; }
 });
+
+async function setInput(input, value) {
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
+  await act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await flush();
+}
+
+test("MIG-0715 U03: AddHiddenEditorForm validates X ID, normalizes @/case, submits PUT, and resets on cancel", async () => {
+  const priorFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, videoId: "vid 1", message: "saved" }), {
+      status: 200, headers: { "content-type": "application/json" },
+    });
+  };
+  const m = await mount();
+  try {
+    await press(button(m.container, "非公開編集者を追加"));
+    const nameInput = m.container.querySelector('input[placeholder="表示名"]');
+    const xInput = m.container.querySelector('input[placeholder="X ID (@ なし・必須)"]');
+    assert.ok(nameInput && xInput);
+
+    // Invalid X ID shows alert and keeps submit disabled.
+    await setInput(nameInput, "  非公開名  ");
+    await setInput(xInput, "bad!id");
+    assert.equal(xInput.getAttribute("aria-invalid"), "true");
+    assert.match(m.container.textContent, /X ID は英数字とアンダースコア20文字以内/);
+    assert.equal(button(m.container, "確認へ進む").disabled, true);
+
+    // Cancel clears inputs and collapses the form.
+    await press(button(m.container, "キャンセル"));
+    assert.equal(m.container.querySelector('input[placeholder="表示名"]'), null);
+
+    // Reopen, enter @-prefixed mixed-case X ID and padded name, confirm grant.
+    await press(button(m.container, "非公開編集者を追加"));
+    await setInput(m.container.querySelector('input[placeholder="表示名"]'), "  非公開名  ");
+    await setInput(m.container.querySelector('input[placeholder="X ID (@ なし・必須)"]'), "@Hidden_User");
+    assert.equal(button(m.container, "確認へ進む").disabled, false);
+    await press(button(m.container, "確認へ進む"));
+    await press(button(m.container, "付与のみ"));
+
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].url, "/api/videos/vid%201/collaborators/hidden_user");
+    assert.equal(sent[0].init.method, "PUT");
+    assert.deepEqual(JSON.parse(sent[0].init.body), {
+      display_name: "非公開名", can_edit: true, notify: false, edit_privilege_mode: "event",
+    });
+    assert.equal(m.refreshed, 1);
+  } finally {
+    await m.unmount();
+    globalThis.fetch = priorFetch;
+  }
+});
+
+test("MIG-0715 U03: PermissionDialog dismisses on Escape, backdrop click, and cancel while keeping inner clicks open", async () => {
+  const priorFetch = globalThis.fetch;
+  let writes = 0;
+  globalThis.fetch = async () => { writes++; return new Response(null, { status: 200 }); };
+  const m = await mount();
+  try {
+    // Inner dialog click keeps dialog open; backdrop click closes it.
+    await press(button(m.container, "変更"));
+    assert.ok(m.container.querySelector('[role="alertdialog"]'));
+    await act(async () => { m.container.querySelector(".vcollab-dialog").click(); });
+    await flush();
+    assert.ok(m.container.querySelector('[role="alertdialog"]'), "inner dialog click must not close");
+    await act(async () => { m.container.querySelector(".vcollab-dialogBackdrop").click(); });
+    await flush();
+    assert.equal(m.container.querySelector('[role="alertdialog"]'), null, "backdrop click closes dialog");
+
+    // Escape key closes dialog.
+    await press(button(m.container, "変更"));
+    assert.ok(m.container.querySelector('[role="alertdialog"]'));
+    await act(async () => {
+      dom.window.document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    assert.equal(m.container.querySelector('[role="alertdialog"]'), null, "Escape closes dialog");
+
+    // Cancel button closes dialog.
+    await press(button(m.container, "変更"));
+    assert.ok(m.container.querySelector('[role="alertdialog"]'));
+    await press(button(m.container, "キャンセル"));
+    assert.equal(m.container.querySelector('[role="alertdialog"]'), null, "cancel button closes dialog");
+    assert.equal(writes, 0);
+  } finally {
+    await m.unmount();
+    globalThis.fetch = priorFetch;
+  }
+});
+
+test("MIG-0715 U03: grantCandidates filters duplicates/unusable members and hidden-editor revoke shows removal copy and badges", async () => {
+  const m = await mount({
+    subjects: [
+      editor({ x_user_id: "hidden_only", display_name: "非公開担当", is_public_member: 0, has_discord_link: true }),
+    ],
+    publicMembers: [
+      { x_user_id: "@HIDDEN_ONLY", display_name: "重複候補", role: null, can_edit: 0 },
+      { x_user_id: null, display_name: "X未設定", role: null, can_edit: 0 },
+      { x_user_id: "already_on", display_name: "既存権限あり", role: null, can_edit: 1 },
+      { x_user_id: "valid_next", display_name: "有効候補", role: "撮影", can_edit: 0 },
+    ],
+  });
+  try {
+    assert.match(m.container.textContent, /非公開編集者/);
+    assert.match(m.container.textContent, /アカウント連携済み/);
+    assert.ok(button(m.container, "有効候補 @valid_next"));
+    assert.doesNotMatch(m.container.textContent, /重複候補|X未設定|既存権限あり/);
+
+    await press(button(m.container, "変更"));
+    assert.match(m.container.textContent, /非公開編集者のため、権限解除後にこの一覧から削除されます。/);
+  } finally {
+    await m.unmount();
+  }
+});

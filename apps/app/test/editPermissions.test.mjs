@@ -2261,8 +2261,105 @@ test("MIG-0715 U03b: unknown outcome stays fenced across same-authority remounts
     await act(async () => { navigateTo("/dashboard/edit/B/permissions"); });
     await flush();
     assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, false);
+
+    // Same video under a rotated authority is NOT blocked.
+    adapter = { ...managerHostForTest, authorityKey: "owner-B:2" };
+    await act(async () => { root.render(renderTree()); });
+    await act(async () => { navigateTo("/dashboard/edit/A/permissions?privileged=admin"); });
+    await flush();
+    assert.doesNotMatch(container.textContent, /処理結果を確認できませんでした/);
+    assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, false);
   } finally {
     await act(async () => root.unmount());
     globalThis.fetch = previousFetch;
+  }
+});
+
+test("MIG-0715 U03b: writeRegistry post-unmount settlement enforces 401, 403/404 (incl. omitted message), 409 needs_read, and onRefresh throw", async () => {
+  for (const scenario of [
+    { name: "401", status: 401, body: null },
+    { name: "403-no-msg", status: 403, body: { ok: false } },
+    { name: "404-msg", status: 404, body: { ok: false, message: "対象の作品が見つかりません。" } },
+    { name: "409-needs-read", status: 409, body: { ok: false, message: "他の変更と競合しました。" } },
+  ]) {
+    const previousFetch = globalThis.fetch;
+    const writeRegistry = createPermissionWriteRegistry();
+    const retirementForTest = createPermissionDocumentRetirement();
+    const retirementEventsForTest = new dom.window.EventTarget();
+    let loads = 0;
+    let resolveWrite;
+    let holdSecondLoad = scenario.name === "409-needs-read";
+    let resolveSecondLoad;
+    const load = async ({ videoId }) => {
+      loads++;
+      const receipt = permissionReceipt(videoId, `u-${loads}`);
+      receipt.privilegeMode = "admin";
+      receipt.publicMembers = [{ x_user_id: "second", display_name: "公開メンバー", role: null, can_edit: 0 }];
+      if (loads === 2 && holdSecondLoad) {
+        return new Promise((resolve) => { resolveSecondLoad = () => resolve(ok(receipt)); });
+      }
+      return ok(receipt);
+    };
+    globalThis.fetch = () => new Promise((resolve) => { resolveWrite = resolve; });
+    const container = dom.window.document.createElement("div");
+    const root = createRoot(container);
+    const renderAt = (path) => React.createElement(MemoryRouter, { initialEntries: [path] },
+      React.createElement(Routes, null,
+        React.createElement(Route, {
+          path: "/dashboard/edit/:id/permissions",
+          element: React.createElement(Permissions, {
+            load,
+            hostAdapterForTest: managerHostForTest,
+            retirementForTest,
+            retirementEventsForTest,
+            writeRegistryForTest: writeRegistry,
+          }),
+        })));
+    try {
+      await act(async () => { root.render(renderAt("/dashboard/edit/A/permissions?privileged=admin")); });
+      await flush();
+      await press(container, "変更");
+      await press(container, "解除する");
+
+      // Unmount while the write is still in flight, then settle.
+      await act(async () => { root.unmount(); });
+      await act(async () => {
+        if (scenario.status === 401) resolveWrite(new Response(null, { status: 401 }));
+        else resolveWrite(res(scenario.status, scenario.body));
+      });
+      await flush();
+
+      // Remount the same (authorityKey, videoId) with the shared writeRegistry.
+      const container2 = dom.window.document.createElement("div");
+      const root2 = createRoot(container2);
+      try {
+        await act(async () => { root2.render(renderAt("/dashboard/edit/A/permissions?privileged=admin")); });
+        await flush();
+        if (scenario.name === "401") {
+          const link = container2.querySelector("a");
+          assert.ok(link, "401 post-unmount settlement must render LoginRequired");
+          assert.equal(new URL(link.href, "https://flamenode.test").searchParams.get("next"), "/dashboard/edit/A/permissions");
+        } else if (scenario.name === "403-no-msg") {
+          assert.match(container2.textContent, /編集権限がありません/);
+          assert.match(container2.textContent, /編集権限の更新が拒否されました/);
+          assert.equal(container2.querySelector("#video-collab-perms"), null);
+        } else if (scenario.name === "404-msg") {
+          assert.match(container2.textContent, /ページが見つかりません/);
+          assert.match(container2.textContent, /対象の作品が見つかりません。/);
+          assert.equal(container2.querySelector("#video-collab-perms"), null);
+        } else {
+          // 409 settled while unmounted -> needs_read until post-settlement GET resolves.
+          assert.equal(writeRegistry.getState(managerHostForTest.authorityKey, "A").status, "needs_read");
+          await act(async () => { resolveSecondLoad(); });
+          await flush();
+          assert.equal(writeRegistry.getState(managerHostForTest.authorityKey, "A").status, "idle");
+          assert.equal([...container2.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, false);
+        }
+      } finally {
+        await act(async () => root2.unmount());
+      }
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
   }
 });

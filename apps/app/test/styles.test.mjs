@@ -177,3 +177,16 @@ test("MIG-0716 U01a: entry pages and the shared StatusPanel reference their deri
     assert.match(await read(`apps/app/src/routes/entry/${page}.tsx`), /<StatusPanel\b/);
   }
 });
+
+test("MIG-0715 U03: every vcollab class in VideoCollabPermsManager has a derived CSS definition", async () => {
+  const css = await read("apps/app/src/styles/video-collab.css");
+  const defined = new Set([...css.matchAll(/\.(vcollab-[A-Za-z_][\w-]*)/g)].map((m) => m[1]));
+  const used = new Set(), missing = [];
+  const file = "apps/app/src/components/VideoCollabPermsManager.tsx";
+  for (const [name] of (await read(file)).matchAll(/\bvcollab-[A-Za-z_][\w-]*/g)) {
+    used.add(name);
+    if (!defined.has(name)) missing.push(file + ": " + name);
+  }
+  assert.ok(used.size > 0, "VideoCollabPermsManager must reference derived vcollab styles");
+  assert.deepEqual(missing, [], "missing vcollab CSS definitions");
+});
