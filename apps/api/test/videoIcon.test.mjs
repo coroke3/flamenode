@@ -129,3 +129,89 @@ test("SA-086/089 existing media icon validates the complete bounded candidate re
   });
   assert.deepEqual(noBinding, denied);
 });
+
+test("SA-086/089 failed or unacknowledged icon PUT compensates only the fresh key", async () => {
+  // Structurally valid PNG fixture, same bounded signature/geometry as the
+  // existing route parity fixture (not a browser image-decode test).
+  const bytes = [137, 80, 78, 71, 13, 10, 26, 10];
+  const chunk = (kind, data) => {
+    bytes.push(0, 0, 0, data.length, ...Array.from(kind, (c) => c.charCodeAt(0)), ...data, 0, 0, 0, 0);
+  };
+  chunk("IHDR", [0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0]);
+  chunk("IDAT", [0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff]);
+  chunk("IEND", []);
+  const formData = new FormData();
+  formData.set("icon_file", new File([new Uint8Array(bytes)], "icon.png", { type: "image/png" }));
+  const prior = "video-icons/x_owner/v_video/prior.png";
+  const other = "video-icons/other/unrelated/keep.png";
+  const failure = { ok: false, status: 503, message: "ストレージが利用できません。" };
+  for (const existingIconUrl of [null, "/api/media/" + prior]) {
+    for (const outcome of ["success", "reject-before", "reject-after", "null-before", "null-after"]) {
+      for (const cleanup of ["ok", "reject", "reject-and-log"]) {
+        const objects = new Map([[prior, "old"], [other, "other"]]);
+        const puts = [];
+        const deletes = [];
+        const logs = [];
+        const original = console.error;
+        const bucket = {
+          async put(key, buffer, options) {
+            puts.push(key);
+            assert.match(key, /^video-icons\/x_owner\/v_video\/[a-f0-9-]+\.png$/);
+            assert.notEqual(key, prior);
+            assert.equal(buffer.byteLength, bytes.length);
+            assert.deepEqual(options, { httpMetadata: { contentType: "image/png" } });
+            if (outcome.endsWith("-before")) {
+              if (outcome === "null-before") return null;
+              throw new Error("private-put-detail");
+            }
+            objects.set(key, "fresh");
+            if (outcome === "reject-after") throw new Error("private-put-detail");
+            if (outcome === "null-after") return null;
+            return { key, size: buffer.byteLength };
+          },
+          async delete(key) {
+            deletes.push(key);
+            if (cleanup !== "ok") throw new Error("private-delete-detail");
+            objects.delete(key);
+          },
+        };
+        try {
+          console.error = (...args) => {
+            logs.push(args);
+            if (cleanup === "reject-and-log") throw new Error("private-log-detail");
+          };
+          const result = await resolveHonoVideoCreatorIcon({
+            ...base,
+            c: { env: { BUCKET: bucket } },
+            formData,
+            existingIconUrl,
+            parsed: { icon_mode: "upload", icon_url: null },
+          });
+          assert.equal(puts.length, 1);
+          const key = puts[0];
+          if (outcome === "success") {
+            assert.deepEqual(result, {
+              ok: true,
+              iconUrl: "/api/media/" + key,
+              uploadedKey: key,
+              bucket,
+              queryCount: 0,
+            });
+            assert.deepEqual(deletes, []);
+            assert.equal(objects.get(key), "fresh");
+            assert.deepEqual(logs, []);
+          } else {
+            assert.deepEqual(result, failure);
+            assert.deepEqual(deletes, [key]);
+            assert.equal(objects.has(key), outcome.endsWith("-after") && cleanup !== "ok");
+            assert.deepEqual(logs, cleanup === "ok" ? [] : [["video_icon_orphan_cleanup_failed"]]);
+          }
+          assert.equal(objects.get(prior), "old");
+          assert.equal(objects.get(other), "other");
+        } finally {
+          console.error = original;
+        }
+      }
+    }
+  }
+});

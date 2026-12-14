@@ -31,7 +31,7 @@ if (runUnderRootTsx(import.meta.url)) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { Hono } = await import("hono");
   const { createVideosRoutes } = await import("../src/routes/videos/index.ts");
-  const { NOOP_SA086_WAKE_HOST, validateFreeVideoDbReadPreflight, createFreeVideoSubmitRoutes } = await import("../src/routes/videos/submit.ts");
+  const { NOOP_SA086_WAKE_HOST, validateFreeVideoDbReadPreflight, createFreeVideoSubmitRoutes, countFreeVideoCallerQueries } = await import("../src/routes/videos/submit.ts");
   const { UnslottedEventSyncError } = await import("@flamenode/domain/video");
   const { atomicD1, SITE, SESSION_USER } = await import("./support/chapterSeed.mjs");
   const { createFreeVideo } = await import("../../../src/lib/actions/video/createFreeVideo.ts");
@@ -533,6 +533,74 @@ if (runUnderRootTsx(import.meta.url)) {
 
       // Exact row-by-row parity (videos, metadata, outbox DM + ops channel, rebuild queue, strict audits)
       assert.deepEqual(snapshotDb(wHono.sqlite), snapshotDb(wCurrent.sqlite));
+
+      // Caller budget explicitly counts the real cookie session lookup (1),
+      // post-#901 joined writeGuard (1), preflight (1), and optional lookups.
+      for (const iconReads of [0, 1]) {
+        for (const members of [false, true]) {
+          for (const software of [false, true]) {
+            assert.equal(
+              countFreeVideoCallerQueries(iconReads, members, software),
+              3 + iconReads + Number(members) + Number(software),
+            );
+          }
+        }
+      }
+
+      // Exercise the real Hono sessionMiddleware with a DB session cookie so
+      // actual pre-batch D1 reads (session + joined writeGuard + preflight)
+      // match countFreeVideoCallerQueries(0, false, false).
+      const wCookie = seedWorld();
+      try {
+        wCookie.sqlite.exec('CREATE TABLE IF NOT EXISTS "session" ("sessionToken" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "expires" INTEGER NOT NULL)');
+        insert(wCookie.sqlite, "session", {
+          sessionToken: "tok_sa086_real_cookie_budget",
+          userId: "u_owner",
+          expires: 1_900_000_000_000,
+        });
+        const beforeBatchReads = [];
+        const origBatch = wCookie.d1.batch.bind(wCookie.d1);
+        wCookie.d1.batch = async (statements) => {
+          beforeBatchReads.push(wCookie.d1.stats.reads);
+          return origBatch(statements);
+        };
+        const cookieApp = new Hono();
+        cookieApp.route("/api/videos", createVideosRoutes());
+        const thawC = freezeClockAndUuids();
+        let cookieRes;
+        try {
+          cookieRes = await cookieApp.fetch(
+            new Request(`${SITE}/api/videos/free`, {
+              method: "POST",
+              headers: {
+                Origin: SITE,
+                Cookie: "__Secure-authjs.session-token=tok_sa086_real_cookie_budget",
+              },
+              body: baseForm(),
+            }),
+            { DB: wCookie.d1, BUCKET: wCookie.bucket, NEXT_PUBLIC_SITE_URL: SITE },
+          );
+        } finally {
+          thawC();
+        }
+        assert.equal(cookieRes.status, 200);
+        assert.equal(beforeBatchReads.length, 1);
+        assert.equal(
+          beforeBatchReads[0],
+          wHono.d1.stats.reads + 1,
+          "real secure-cookie session lookup adds exactly 1 D1 read over injected session",
+        );
+        assert.equal(
+          countFreeVideoCallerQueries(0, false, false),
+          beforeBatchReads[0],
+          "actual base real-cookie caller reads must match callerQueryCount",
+        );
+        assert.equal(wCookie.d1.stats.batches, 1);
+        const totalD1 = wCookie.d1.stats.reads + wCookie.d1.stats.batchStatements;
+        assert.ok(Number.isSafeInteger(totalD1) && totalD1 <= 50, "D1 invocation ceiling");
+      } finally {
+        wCookie.sqlite.close();
+      }
     } finally {
       wCurrent.sqlite.close();
       wHono.sqlite.close();
@@ -844,6 +912,37 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal((await resBig.json()).message, "変換後の画像サイズが2MBを超えています。");
         assert.equal(w.bucket.puts.length, 0);
         assert.equal(w.d1.stats.batches, 0);
+      } finally {
+        w.sqlite.close();
+      }
+    }
+
+    // 2b. Failed or unacknowledged R2 PUT compensates only the fresh UUID key and never starts a D1 batch.
+    for (const outcome of ["reject-after", "null-after"]) {
+      const w = seedWorld();
+      const priorKey = "video-icons/x_owner/v_prior/keep.png";
+      const prior = { bytes: new Uint8Array([1, 2, 3]) };
+      w.bucket.objects.set(priorKey, prior);
+      const before = snapshotDb(w.sqlite);
+      const put = w.bucket.put.bind(w.bucket);
+      w.bucket.put = async (...args) => {
+        await put(...args);
+        if (outcome === "null-after") return null;
+        throw new Error("private-provider-detail");
+      };
+      try {
+        const fd = baseForm();
+        fd.set("icon_mode", "upload");
+        fd.set("icon_file", new File([buildPng()], "icon.png", { type: "image/png" }));
+        const res = await submitApp(w.d1, "u_owner", w.bucket)(fd);
+        assert.equal(res.status, 503);
+        assert.deepEqual(await res.json(), { ok: false, message: "ストレージが利用できません。" });
+        assert.equal(w.d1.stats.batches, 0);
+        assert.equal(w.bucket.puts.length, 1);
+        assert.deepEqual(w.bucket.deletes, [w.bucket.puts[0].key]);
+        assert.deepEqual([...w.bucket.objects.keys()], [priorKey]);
+        assert.equal(w.bucket.objects.get(priorKey), prior);
+        assert.deepEqual(snapshotDb(w.sqlite), before);
       } finally {
         w.sqlite.close();
       }

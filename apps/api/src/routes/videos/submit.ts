@@ -776,6 +776,27 @@ function memberFailureKind(error: unknown): "receipt" | "validation" | null {
 }
 
 /**
+ * Logical caller reads for the current SA-086 route stack (post-#901 joined writeGuard).
+ * Includes the real cookie session lookup (1), joined writeGuard (1), and preflight (1),
+ * plus optional icon/member/software lookups; injected test sessions conservatively
+ * reserve the session read too. Audit preparation is charged separately by mutateWithAudit.
+ */
+export function countFreeVideoCallerQueries(
+  iconQueryCount: number,
+  hasMemberXIds: boolean,
+  hasSoftware: boolean,
+): number {
+  return (
+    1 + // actual cookie session lookup (sessionMiddleware)
+    1 + // joined writeGuard (TOS/activeX + CostGuard/auditSettings, post-#901)
+    1 + // combined event/required/duplicate/question or unlinked duplicate read
+    iconQueryCount +
+    (hasMemberXIds ? 1 : 0) +
+    (hasSoftware ? 1 : 0)
+  );
+}
+
+/**
  * Mounted SA-086 route factory (`POST /api/videos/free`).
  */
 export function createFreeVideoSubmitRoutes(
@@ -890,12 +911,11 @@ export function createFreeVideoSubmitRoutes(
 
     const hasCollab = videoAfter.collaboration_type === "collab";
     const hasMemberXIds = hasCollab && memberSubmission.members.some((m) => Boolean(m.x_user_id?.trim()));
-    const callerQueryCount =
-      2 + // writeGuard (TOS/activeX + CostGuard)
-      1 + // combined event/required/duplicate/question or unlinked duplicate read
-      iconResolved.queryCount +
-      (hasMemberXIds ? 1 : 0) +
-      (softwareLabels.length > 0 ? 1 : 0);
+    const callerQueryCount = countFreeVideoCallerQueries(
+      iconResolved.queryCount,
+      hasMemberXIds,
+      softwareLabels.length > 0,
+    );
 
     let batchStarted = false;
     try {

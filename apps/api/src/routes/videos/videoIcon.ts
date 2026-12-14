@@ -158,10 +158,17 @@ export async function resolveHonoVideoCreatorIcon(args: {
 
   const key = `video-icons/${args.activeXId}/${args.videoId}/${crypto.randomUUID()}.${validated.image.ext}`;
   try {
-    await bucket.put(key, buffer, {
+    const receipt = await bucket.put(key, buffer, {
       httpMetadata: { contentType: validated.image.contentType },
     });
+    // An unconditional put must not return the precondition-failed null
+    // result. Do not hand an unacknowledged object to the D1 save plan.
+    if (receipt === null) throw new Error("video_icon_put_unacknowledged");
   } catch {
+    // The provider may have stored the bytes before the put receipt was
+    // lost. D1 has not started; compensate only this fresh UUID key.
+    // Reuse fixed-code best-effort cleanup without touching prior icons.
+    await rollbackUploadedVideoIcon(bucket, key);
     return { ok: false, status: 503, message: "ストレージが利用できません。" };
   }
   return {
