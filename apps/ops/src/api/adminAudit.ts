@@ -257,6 +257,28 @@ export async function readPinnedAuditPayload(
 /** Read a pinned group of audit payload fields concurrently and immediately
  * abort sibling in-flight fetches if any field fails or the outer signal aborts.
  */
+function combineAbortSignals(
+  parent: AbortSignal | null | undefined,
+  child: AbortSignal,
+): AbortSignal {
+  if (!parent) return child;
+  const anySignal = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (typeof anySignal === "function") {
+    return anySignal([parent, child]);
+  }
+  const combined = new AbortController();
+  const abort = () => {
+    if (!combined.signal.aborted) combined.abort();
+  };
+  if (parent.aborted || child.aborted) {
+    abort();
+  } else {
+    parent.addEventListener("abort", abort, { once: true });
+    child.addEventListener("abort", abort, { once: true });
+  }
+  return combined.signal;
+}
+
 export async function readPinnedAuditPayloadGroup<TField extends AuditPayloadField>(
   api: Pick<AuditAuditApi, "payload">,
   id: string,
@@ -265,6 +287,7 @@ export async function readPinnedAuditPayloadGroup<TField extends AuditPayloadFie
 ): Promise<OpsResult<Record<TField, string | null>>> {
   if (signal.aborted) return { status: "unavailable" };
   const groupController = new AbortController();
+  const effectiveSignal = combineAbortSignals(signal, groupController.signal);
   let settled = false;
   const retireGroup = () => {
     if (!groupController.signal.aborted) groupController.abort();
@@ -288,7 +311,7 @@ export async function readPinnedAuditPayloadGroup<TField extends AuditPayloadFie
     }
     const entries = await Promise.race([
       Promise.all(fields.map(async ({ field, expectedTotal }) => {
-        const result = await readPinnedAuditPayload(api, id, field, expectedTotal, groupController.signal);
+        const result = await readPinnedAuditPayload(api, id, field, expectedTotal, effectiveSignal);
         if (signal.aborted || result.status !== "ok") {
           retireGroup();
           throw new Error("audit_payload_group_failed");
@@ -446,7 +469,8 @@ export function createAdminAuditApi(
   const readFetch: OpsFetch = async (input, init) => {
     const callerSignal = init?.signal;
     if (callerSignal?.aborted) throw new Error("audit read aborted");
-    const controller = new AbortController();
+    const timeoutController = new AbortController();
+    const requestSignal = combineAbortSignals(callerSignal, timeoutController.signal);
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onCallerAbort: (() => void) | undefined;
@@ -468,7 +492,6 @@ export function createAdminAuditApi(
     if (callerSignal) {
       onCallerAbort = () => {
         cleanup();
-        controller.abort();
         rejectDeadline(new Error("audit read aborted"));
       };
       callerSignal.addEventListener("abort", onCallerAbort, { once: true });
@@ -476,13 +499,13 @@ export function createAdminAuditApi(
     timer = setTimeout(() => {
       timedOut = true;
       cleanup();
-      controller.abort();
+      timeoutController.abort();
       rejectDeadline(new Error("audit_read_timeout"));
     }, readDeadlineMs);
     let response: Response;
     try {
       response = await Promise.race([
-        Promise.resolve().then(() => fetchFn(input, { ...init, redirect: "error", signal: controller.signal })),
+        Promise.resolve().then(() => fetchFn(input, { ...init, redirect: "error", signal: requestSignal })),
         deadline,
       ]);
     } catch (error) {

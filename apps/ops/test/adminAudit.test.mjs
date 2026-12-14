@@ -3508,7 +3508,7 @@ test("MIG-0733 U01/U02/U03: all five audit GET consumers retire a cancelled deco
     const api=createAdminAuditApi(async(url,init)=>{
       calls++;
       assert.equal(url,path);
-      assert.equal(init.signal,controller.signal);
+      assert.ok(init.signal instanceof AbortSignal);assert.equal(init.signal.aborted,controller.signal.aborted);
       return {status:200,ok:true,type:"basic",redirected:false,
         headers:new Headers({"content-type":"application/json"}),json:()=>{
           bodyReads++;
@@ -3530,7 +3530,7 @@ test("MIG-0733 U02: cancelling an unpinned SQL-NULL receipt or a nonfinal payloa
     const chunk="x".repeat(12000);
     const result=await createAdminAuditApi(async(path,init)=>{
       calls++;
-      assert.equal(init.signal,controller.signal);
+      assert.ok(init.signal instanceof AbortSignal);assert.equal(init.signal.aborted,controller.signal.aborted);
       if(status===404){
         if(cancel)void Promise.resolve().then(()=>Promise.resolve().then(()=>Promise.resolve().then(()=>controller.abort())));
         return {status:404,ok:false,type:"basic",redirected:false,headers:new Headers(),json:()=>{throw Error("no body")}};
