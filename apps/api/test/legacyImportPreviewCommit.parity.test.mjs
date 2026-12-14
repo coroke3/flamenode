@@ -239,13 +239,11 @@ test("RH-002 preview persistence: post-preflight plan_too_large maps to HTTP 413
   const { legacyImportR2Adapter } =
     await import("../src/routes/admin/legacyImportR2Adapter.ts");
   const prepared = await fixture();
-  const a = adapters(prepared);
+  const a = adapters(prepared, {
+    storeError: new LegacyImportPreviewError("preview exceeds 512 KiB with skip snapshots", "plan_too_large"),
+  });
   const realAdapter = legacyImportR2Adapter(null);
   a.args.mapStoreError = realAdapter.mapStoreError;
-  a.args.storePreview = async () => {
-    a.calls.push("store");
-    throw new LegacyImportPreviewError("preview exceeds 512 KiB with skip snapshots", "plan_too_large");
-  };
   const response = await persistLegacyImportPreview(a.args);
   assert.equal(response.status, 413);
   assert.equal(response.body.ok, false);

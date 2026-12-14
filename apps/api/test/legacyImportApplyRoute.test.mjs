@@ -3296,7 +3296,11 @@ test("PR #478 M1: inspectLegacyImportFenceRecovery returns retain without throwi
     seedBase(sqlite);
     seedEvent(sqlite, { id: "fence-evt", title: "Fence Event", visibility_status: "public" });
     const db = drizzle(d1);
-    const before = await readLegacyImportFenceSnapshot({ db, entityType: "event", entityId: "fence-evt" });
+    const before = await readLegacyImportFenceSnapshot(db, {
+      entityType: "event",
+      entityId: "fence-evt",
+      fenceToken: "new-token",
+    });
     const step = { runDigest: "a".repeat(24), planHash: "b".repeat(64), stage: "events", index: 0 };
     const readsBefore = stats.reads;
     for (const malformed of ["{not-json", "null", "[]", '"string"', "42"]) {
@@ -3333,8 +3337,22 @@ test("PR #478 M3: system_user fresh write normalizes skipExisting snapshots iden
       createdCustomQuestions: 0, reusedCustomQuestions: 0,
     };
     const preloaded = {
-      maintenance: false,
-      costGuard: { mode: "normal", updatedAt: 1700000000, reason: null },
+      settings: {
+        normal_retention_days: 30,
+        restorable_retention_days: 90,
+        long_audit_retention_days: 365,
+        max_payload_bytes: 32768,
+        compact_after_days: 14,
+      },
+      actorSnapshotJsonById: {
+        [ADMIN.id]: JSON.stringify({
+          discord_id: null,
+          discord_name: null,
+          x_user_id: null,
+          x_name: null,
+          icon_url: null,
+        }),
+      },
     };
     for (const [strategy, token, expectedEvents, expectedVideos] of [
       ["create_only", "preview-token-m3-create-only", [], []],
