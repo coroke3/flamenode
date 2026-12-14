@@ -656,6 +656,7 @@ test("MIG-0715 U03: AddHiddenEditorForm validates X ID, normalizes @/case, submi
     });
   };
   const m = await mount();
+  dom.window.document.body.append(m.container);
   try {
     await press(button(m.container, "非公開編集者を追加"));
     const nameInput = m.container.querySelector('input[placeholder="表示名"]');
@@ -690,6 +691,7 @@ test("MIG-0715 U03: AddHiddenEditorForm validates X ID, normalizes @/case, submi
     assert.equal(m.refreshed, 1);
   } finally {
     await m.unmount();
+    m.container.remove();
     globalThis.fetch = priorFetch;
   }
 });
@@ -745,7 +747,7 @@ test("MIG-0715 U03: grantCandidates filters duplicates/unusable members and hidd
   });
   try {
     assert.match(m.container.textContent, /非公開編集者/);
-    assert.match(m.container.textContent, /アカウント連携済み/);
+    assert.match(m.container.textContent, /編集可能/);
     assert.ok(button(m.container, "有効候補 @valid_next"));
     assert.doesNotMatch(m.container.textContent, /重複候補|X未設定|既存権限あり/);
 
