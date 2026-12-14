@@ -503,17 +503,17 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   test("MIG-0638 parity: DELETE on FK-bearing table with orphaned outgoing FK matches CURRENT without false 400", async () => {
-    const { curSqlite, honoSqlite, honoD1, callCurrent, callHono } = setupPair();
+    resetAllCaches();
+    const { curSqlite, honoSqlite, honoD1, callCurrent, callHono } = createFixture();
     try {
       for (const db of [curSqlite, honoSqlite]) {
         db.exec("PRAGMA foreign_keys = OFF");
         insert(db, "slots", {
           id: "slot-orphan-del",
           event_id: "ev-missing-fk",
-          slot_order: 99,
-          start_time: "2026-10-01T00:00:00Z",
-          end_time: "2026-10-01T01:00:00Z",
-          status: "open",
+          sort_order: 99,
+          slot_label: "Orphan Slot",
+          status: "available",
         });
         db.exec("PRAGMA foreign_keys = ON");
       }

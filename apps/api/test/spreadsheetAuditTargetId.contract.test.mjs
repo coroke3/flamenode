@@ -588,7 +588,7 @@ test("Issue #674: lookup derives both historical and V1 identities from one capt
 
 test("Issue #674: empty/non-string PK inputs, noncanonical JSON escapes, forged lookup.v1, and prototype snapshot keys fail closed", () => {
   for (const badPk of [{ "": "x" }, { id: 7 }, { id: null }]) {
-    assert.throws(() => buildSpreadsheetAuditIdentityV1("video_events", badPk), /missing_primary_key/);
+    assert.throws(() => buildSpreadsheetAuditIdentityV1(badPk), /missing_primary_key/);
   }
   for (const badTable of [null, 123]) {
     assert.throws(() => buildSpreadsheetAuditHistoryLookup(badTable, { id: "x" }), /unknown_table/);
