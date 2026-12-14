@@ -44,15 +44,32 @@ test("RH-002 U02 normalization: placeholder auth identity remains deterministic"
   assert.notEqual(sharedAuthUserId("x-123"), sharedAuthUserId("x-456"));
 });
 
-test("RH-002 U02 normalization: parsed legacy source is accepted by canonical normalizer", () => {
-  const source = parseLegacyImportText("empty-legacy.csv", "id,title\nevent-one,Event One\n");
-  const plan = sharedNormalize([source], {
+test("RH-002 U02 normalization: parsed legacy event CSV produces canonical event/staff rows and rejects unknown headers", () => {
+  const validSource = parseLegacyImportText(
+    "event_members.csv",
+    "eventid,eventname,member,memberid,memberpost\nevent-one,Event One,Host User,host_x,主催\n",
+  );
+  const validPlan = sharedNormalize([validSource], {
     eventVisibility: "private",
     videoVisibility: "private",
     now: 1700000000,
   });
-  assert.equal(Array.isArray(plan.events), true);
-  assert.equal(Array.isArray(plan.videos), true);
-  assert.equal(Array.isArray(plan.errors), true);
-  assert.equal(Array.isArray(plan.warnings), true);
+  assert.equal(validPlan.errors.length, 0);
+  assert.equal(validPlan.events.length, 1);
+  assert.equal(validPlan.events[0].id, "event-one");
+  assert.equal(validPlan.events[0].title, "Event One");
+  assert.equal(validPlan.eventStaff.length, 1);
+  assert.equal(validPlan.eventStaff[0].event_id, "event-one");
+  assert.equal(validPlan.eventStaff[0].x_user_id, "host_x");
+  assert.equal(validPlan.eventStaff[0].permission_preset, "owner");
+
+  const unknownSource = parseLegacyImportText("unknown-legacy.csv", "id,title\nevent-one,Event One\n");
+  const unknownPlan = sharedNormalize([unknownSource], {
+    eventVisibility: "private",
+    videoVisibility: "private",
+    now: 1700000000,
+  });
+  assert.equal(unknownPlan.events.length, 0);
+  assert.equal(unknownPlan.videos.length, 0);
+  assert.ok(unknownPlan.errors.length > 0, "unrecognized CSV headers must emit a normalization error");
 });

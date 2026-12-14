@@ -41,7 +41,7 @@ export async function persistLegacyImportPreview(args: {
     skipExistingEventIds: string[];
     skipExistingVideoIds: string[];
   }) => Promise<LegacyImportPreviewCredential>;
-  mapStoreError: (error: unknown) => { status: 409 | 503; body: Record<string, unknown> };
+  mapStoreError: (error: unknown) => { status: 409 | 413 | 503; body: Record<string, unknown> };
 }): Promise<LegacyImportPersistedPreview> {
   const { prepared, authUserId } = args;
   const { plan, summary, strategy, fileRanges } = prepared;

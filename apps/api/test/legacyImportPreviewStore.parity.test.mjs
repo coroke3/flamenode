@@ -1085,3 +1085,97 @@ test("RH-002 CURRENT and shared R2 preview: claim generation remains bound acros
     }
   }
 });
+
+test("RH-002 Hono R2 adapter: createPreview plan_too_large maps to 413 while claim stays 409 and already_claimed clamps 423->409", async () => {
+  const { estimateLegacyImportStoredPlanBytes } =
+    await import("@flamenode/server-core/legacyImport/previewEstimate");
+  const { legacyImportR2Adapter } =
+    await import("../src/routes/admin/legacyImportR2Adapter.ts");
+  const { bucket } = bucketFixture();
+  const adapter = legacyImportR2Adapter(bucket);
+  const input = previewInput();
+  const baseEstimate = estimateLegacyImportStoredPlanBytes(input);
+  input.plan.warnings = ["x".repeat(512 * 1024 - baseEstimate + 1)];
+  assert.ok(estimateLegacyImportStoredPlanBytes(input) > 512 * 1024);
+
+  let caught;
+  await assert.rejects(async () => {
+    try {
+      await adapter.createPreview(input);
+    } catch (err) {
+      caught = err;
+      throw err;
+    }
+  }, (err) => err instanceof LegacyImportPreviewError && err.code === "plan_too_large");
+
+  const storeMapped = adapter.mapStoreError(caught);
+  assert.equal(storeMapped.status, 413);
+  assert.equal(storeMapped.body.preview_error_code, "plan_too_large");
+  assert.equal(storeMapped.body.requires_repreview, false);
+  assert.equal(storeMapped.body.retryable, false);
+
+  const applyMapped = adapter.mapPreviewError(caught);
+  assert.equal(applyMapped.status, 409);
+  assert.equal(applyMapped.body.preview_error_code, "plan_too_large");
+
+  const lockedErr = new LegacyImportPreviewError("locked", "already_claimed");
+  assert.equal(adapter.mapStoreError(lockedErr).status, 409);
+  assert.equal(adapter.mapStoreError(lockedErr).body.preview_error_code, "already_claimed");
+  assert.equal(adapter.mapPreviewError(lockedErr).status, 423);
+  assert.equal(adapter.mapPreviewError(lockedErr).body.preview_error_code, "already_claimed");
+});
+
+test("PR #478 M5: claimLegacyImportPreview rejects expired previews at boundary and resolves concurrent CAS race to 1 success + 1 claim_conflict", async () => {
+  const current = await import("../../../src/lib/import/legacy/previewStore.ts");
+  const shared = { createLegacyImportPreview, claimLegacyImportPreview, LegacyImportPreviewError };
+  const now = 1_700_000_000;
+  for (const store of [current, shared]) {
+    {
+      const { bucket, calls } = bucketFixture();
+      const input = previewInput();
+      const credential = await store.createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+      const putsBefore = calls.filter(([method]) => method === "put").length;
+      await assert.rejects(
+        () => store.claimLegacyImportPreview(
+          bucket,
+          { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash },
+          { now: credential.expiresAt, claimId: CLAIM },
+        ),
+        (err) => err instanceof store.LegacyImportPreviewError && err.code === "expired",
+      );
+      assert.equal(calls.filter(([method]) => method === "put").length, putsBefore, "expired claim performs zero puts");
+    }
+    {
+      const { bucket } = bucketFixture();
+      const input = previewInput();
+      const credential = await store.createLegacyImportPreview(bucket, input, { now, previewToken: TOKEN });
+      let arrived = 0;
+      let releaseBarrier;
+      const barrier = new Promise((resolve) => { releaseBarrier = resolve; });
+      const racedBucket = {
+        ...bucket,
+        async get(key) {
+          const obj = await bucket.get(key);
+          arrived += 1;
+          if (arrived === 2) releaseBarrier();
+          await barrier;
+          return obj;
+        },
+      };
+      const lookup = { authUserId: input.authUserId, previewToken: TOKEN, planHash: credential.planHash };
+      const results = await Promise.allSettled([
+        store.claimLegacyImportPreview(racedBucket, lookup, { now: now + 1, claimId: "a".repeat(32) }),
+        store.claimLegacyImportPreview(racedBucket, lookup, { now: now + 1, claimId: "b".repeat(32) }),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      assert.equal(fulfilled.length, 1, "exactly one concurrent claimer wins CAS");
+      assert.equal(fulfilled[0].value.attempt, 1);
+      assert.equal(rejected.length, 1, "second concurrent claimer loses CAS");
+      assert.ok(
+        rejected[0].reason instanceof store.LegacyImportPreviewError &&
+        rejected[0].reason.code === "claim_conflict",
+      );
+    }
+  }
+});

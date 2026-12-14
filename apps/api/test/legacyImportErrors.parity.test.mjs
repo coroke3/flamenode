@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import {
   legacyImportPreviewFailure,
+  legacyImportPreviewStoreFailure,
   legacyImportWriteGuardStatus,
   legacyImportCommittedProgressPending,
 } from "../src/routes/admin/legacyImportErrors.ts";
@@ -82,4 +83,36 @@ test("RH-002 U02c: CURRENT source enforces origin, auth and committed-progress H
   const formData = current.indexOf("await request.formData()");
   assert.ok(origin >= 0 && guard > origin && formData > guard);
   assert.match(current, /committed: true,\s*kind: "committed_progress_pending",\s*retryable: true,\s*requires_repreview: false/);
+});
+
+test("RH-002 U02c: preview store error mapping returns 413 for plan_too_large and clamps 423 to 409", () => {
+  const tooLarge = legacyImportPreviewStoreFailure({
+    kind: "preview_error",
+    code: "plan_too_large",
+    message: "too large",
+  });
+  assert.equal(tooLarge.status, 413);
+  assert.deepEqual(tooLarge.body, {
+    ok: false,
+    message: "too large",
+    preview_error_code: "plan_too_large",
+    requires_repreview: false,
+    retryable: false,
+  });
+
+  const clamped = legacyImportPreviewStoreFailure({
+    kind: "preview_error",
+    code: "already_claimed",
+    message: "locked",
+  });
+  assert.equal(clamped.status, 409);
+  assert.equal(clamped.body.preview_error_code, "already_claimed");
+  assert.equal(clamped.body.retryable, true);
+
+  const applyTooLarge = legacyImportPreviewFailure({
+    kind: "preview_error",
+    code: "plan_too_large",
+    message: "too large",
+  });
+  assert.equal(applyTooLarge.status, 409);
 });

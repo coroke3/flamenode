@@ -16,6 +16,10 @@ export type LegacyImportErrorResponse = {
   status: 409 | 423 | 503;
   body: LegacyImportErrorBody;
 };
+export type LegacyImportStoreErrorResponse = {
+  status: 409 | 413 | 503;
+  body: LegacyImportErrorBody;
+};
 export type LegacyPreviewErrorCode =
   | "bucket_unavailable" | "invalid_token" | "not_found" | "expired"
   | "owner_mismatch" | "hash_mismatch" | "already_claimed"
@@ -67,6 +71,16 @@ export function legacyImportPreviewFailure(input:
       ),
     },
   };
+}
+
+export function legacyImportPreviewStoreFailure(
+  input: Parameters<typeof legacyImportPreviewFailure>[0],
+): LegacyImportStoreErrorResponse {
+  const mapped = legacyImportPreviewFailure(input);
+  if (input.kind === "preview_error" && input.code === "plan_too_large") {
+    return { status: 413, body: mapped.body };
+  }
+  return { status: mapped.status === 423 ? 409 : mapped.status, body: mapped.body };
 }
 
 export function legacyImportWriteGuardStatus(reason: string): 401 | 403 | 503 {

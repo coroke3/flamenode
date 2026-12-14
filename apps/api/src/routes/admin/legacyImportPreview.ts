@@ -5,8 +5,7 @@ import {
 } from "@flamenode/server-core/legacyImport/normalize";
 import { legacyImportCpuBudgetErrors } from "@flamenode/server-core/legacyImport/cpuBudget";
 import {
-  legacyImportStringField,
-  legacyImportVisibility,
+   legacyImportVisibility,
   legacyImportStrategy,
   parseLegacyImportVideoFieldDecisions,
 } from "./legacyImportInput.ts";

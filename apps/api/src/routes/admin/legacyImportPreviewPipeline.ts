@@ -33,7 +33,7 @@ export async function runLegacyImportPreviewPipeline(args: {
     skipExistingEventIds: string[];
     skipExistingVideoIds: string[];
   }) => Promise<{ previewToken: string; planHash: string; expiresAt: number }>;
-  mapStoreError: (error: unknown) => { status: 409 | 503; body: Record<string, unknown> };
+  mapStoreError: (error: unknown) => { status: 409 | 413 | 503; body: Record<string, unknown> };
   now?: number;
 }): Promise<{ status: 200 | 400 | 409 | 413 | 422 | 503; body: Record<string, unknown> }> {
   const parsed: LegacyImportReadResult = await readLegacyImportPreviewFiles({

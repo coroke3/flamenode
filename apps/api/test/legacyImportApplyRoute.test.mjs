@@ -3289,3 +3289,361 @@ test("MIG-0645 U02at cache budget measures captured fields, never caller seriali
   assert.equal(hooks, 0);
   assert.equal(deletes, 0);
 });
+
+test("PR #478 M1: inspectLegacyImportFenceRecovery returns retain without throwing on malformed or non-object beforeEntityJson", async () => {
+  const { db: d1, sqlite, stats } = createAdminD1();
+  try {
+    seedBase(sqlite);
+    seedEvent(sqlite, { id: "fence-evt", title: "Fence Event", visibility_status: "public" });
+    const db = drizzle(d1);
+    const before = await readLegacyImportFenceSnapshot({ db, entityType: "event", entityId: "fence-evt" });
+    const step = { runDigest: "a".repeat(24), planHash: "b".repeat(64), stage: "events", index: 0 };
+    const readsBefore = stats.reads;
+    for (const malformed of ["{not-json", "null", "[]", '"string"', "42"]) {
+      const verdict = await inspectLegacyImportFenceRecovery({
+        db,
+        before,
+        beforeEntityJson: malformed,
+        step,
+        d1Outcome: "confirmed_rollback",
+      });
+      assert.equal(verdict, "retain", `malformed beforeEntityJson (${malformed}) must return retain`);
+    }
+    assert.equal(stats.reads, readsBefore, "malformed JSON returns retain before querying D1");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("PR #478 M3: system_user fresh write normalizes skipExisting snapshots identically to replay across strategies", async () => {
+  const { db: d1, sqlite, stats } = createAdminD1();
+  extendLegacyImportUserSchema(sqlite);
+  try {
+    seedBase(sqlite);
+    const serverDb = drizzle(d1);
+    const plan = normalizeLegacyFiles([], {
+      eventVisibility: "private",
+      videoVisibility: "private",
+      now: 1700000000,
+    });
+    const baseCounts = {
+      createdEvents: 0, replacedEvents: 0, skippedEvents: 0,
+      createdVideos: 0, replacedVideos: 0, skippedVideos: 0,
+      createdXUsers: 0, createdAuthUsers: 0, createdSoftwares: 0,
+      createdCustomQuestions: 0, reusedCustomQuestions: 0,
+    };
+    const preloaded = {
+      maintenance: false,
+      costGuard: { mode: "normal", updatedAt: 1700000000, reason: null },
+    };
+    for (const [strategy, token, expectedEvents, expectedVideos] of [
+      ["create_only", "preview-token-m3-create-only", [], []],
+      ["replace_imported", "preview-token-m3-replace", [], []],
+      ["skip_existing", "preview-token-m3-skip", ["evt-1", "evt-2"], ["vid-1"]],
+    ]) {
+      const input = {
+        db: serverDb,
+        preloaded,
+        callerQueryCountBeforeStep: 1,
+        plan,
+        strategy,
+        previewToken: token,
+        planHash: "c".repeat(64),
+        actorAuthUserId: ADMIN.id,
+        progress: {
+          stage: "system_user",
+          index: 0,
+          counts: { ...baseCounts },
+          skipExistingEventIds: ["evt-2", "evt-1"],
+          skipExistingVideoIds: ["vid-1"],
+        },
+        loadWakeHost: async () => null,
+      };
+      const batchesBefore = stats.batches;
+      const written = await legacyImportD1ApplyStep(input);
+      assert.equal(stats.batches, batchesBefore + 1, `${strategy}: fresh write commits one batch`);
+      assert.equal(written.progress.stage, "x_users");
+      assert.deepEqual(written.progress.skipExistingEventIds, expectedEvents);
+      assert.deepEqual(written.progress.skipExistingVideoIds, expectedVideos);
+
+      const replayed = await legacyImportD1ApplyStep(input);
+      assert.equal(stats.batches, batchesBefore + 1, `${strategy}: replay commits zero extra batches`);
+      assert.deepEqual(replayed, written, `${strategy}: replay matches fresh write`);
+
+      const targetId = runDigest(token) + ":" + input.planHash.slice(0, 24) + ":system_user:0";
+      const receiptRow = sqlite.prepare(
+        "SELECT after_json FROM audit_logs WHERE table_name = 'legacy_import_steps' AND target_id = ?",
+      ).get(targetId);
+      const receipt = JSON.parse(receiptRow.after_json);
+      assert.equal(
+        receipt.skip_event_snapshot_fingerprint,
+        legacyImportSkipSnapshotFingerprint(expectedEvents),
+      );
+      assert.equal(
+        receipt.skip_video_snapshot_fingerprint,
+        legacyImportSkipSnapshotFingerprint(expectedVideos),
+      );
+    }
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("PR #478 L1: event receipt rejects coerced non-string action and replacement rejects non-safe-integer timestamps", async () => {
+  const { bucket } = previewBucket({ failAdvanceOnce: true, failAdvanceStage: "custom_questions" });
+  const { request, sqlite, stats } = setup({ bucket, applyStep: legacyImportD1ApplyStep });
+  extendLegacyImportUserSchema(sqlite);
+  extendLegacyImportSoftwareSchema(sqlite);
+  extendLegacyImportEventSchema(sqlite);
+  const makePlan = (title) => {
+    const plan = normalizeLegacyFiles([], {
+      eventVisibility: "private",
+      videoVisibility: "private",
+      now: 1700000000,
+    });
+    plan.xUsers.push({
+      id: "l1-owner", x_name: "Owner", icon_url: null,
+      youtube_channel_url: null, other_social_links: null,
+    });
+    plan.events.push({
+      id: "l1-event", title, event_type: "event", explanation: null,
+      icon_url: null, img_url: null, visibility_status: "private",
+      start_time: 1700000000, end_time: 1700003600,
+    });
+    plan.eventStaff.push({
+      id: "l1-staff", event_id: "l1-event", x_user_id: "l1-owner",
+      display_name: "Owner", permission_preset: "owner", is_public: 0,
+      public_role_label: null,
+    });
+    return plan;
+  };
+  async function reachEvents(plan, strategy) {
+    const { form } = await createApplyCredential(bucket, ADMIN.id, plan, strategy);
+    for (const expected of ["x_users", "softwares", "events"]) {
+      const response = await request(form());
+      assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+      assert.equal((await response.json()).progress.stage, expected);
+    }
+    return form;
+  }
+  try {
+    const createForm = await reachEvents(makePlan("Original"), "create_only");
+    const first = await request(createForm());
+    assert.equal(first.status, 503);
+
+    const stepRow = sqlite.prepare(
+      "SELECT id, after_json FROM audit_logs WHERE table_name = 'legacy_import_steps' AND target_id LIKE '%:events:0'",
+    ).get();
+    assert.ok(stepRow);
+    const originalReceipt = stepRow.after_json;
+    const parsedReceipt = JSON.parse(originalReceipt);
+    sqlite.prepare("UPDATE audit_logs SET after_json = ? WHERE id = ?").run(
+      JSON.stringify({ ...parsedReceipt, outcome: { kind: "event", action: ["created"] } }),
+      stepRow.id,
+    );
+    const batchesBeforeCoerced = stats.batches;
+    const coerced = await request(createForm());
+    assert.equal(coerced.status, 409, 'array ["created"] must not coerce via String(...)');
+    assert.equal(stats.batches, batchesBeforeCoerced);
+
+    sqlite.prepare("UPDATE audit_logs SET after_json = ? WHERE id = ?").run(originalReceipt, stepRow.id);
+    const recovered = await request(createForm());
+    assert.equal(recovered.status, 200);
+
+    sqlite.prepare(
+      "UPDATE audit_logs SET created_at = 1 WHERE table_name = 'legacy_import_entity_snapshots' AND target_id = ?",
+    ).run("event:l1-event");
+
+    const originalCreatedAt = sqlite.prepare("SELECT created_at FROM events WHERE id = ?").get("l1-event").created_at;
+    const floatEventForm = await reachEvents(makePlan("Replaced"), "replace_imported");
+    sqlite.prepare("UPDATE events SET created_at = ? WHERE id = ?").run(1700000000.5, "l1-event");
+    const batchesBeforeFloatEvent = stats.batches;
+    assert.equal((await request(floatEventForm())).status, 409, "float beforeEvent.created_at must fail closed");
+    assert.equal(stats.batches, batchesBeforeFloatEvent);
+    sqlite.prepare("UPDATE events SET created_at = ? WHERE id = ?").run(originalCreatedAt, "l1-event");
+
+    const floatProofForm = await reachEvents(makePlan("Replaced"), "replace_imported");
+    sqlite.prepare(
+      "UPDATE audit_logs SET created_at = ? WHERE table_name = 'legacy_import_entity_snapshots' AND target_id = ?",
+    ).run(1.5, "event:l1-event");
+    const batchesBeforeFloatProof = stats.batches;
+    assert.equal((await request(floatProofForm())).status, 409, "float auditProof.created_at must fail closed");
+    assert.equal(stats.batches, batchesBeforeFloatProof);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("MIG-0645 M2 Hono: event staff snapshot proofs use sqlite-binary-v1, require entity_kind=event, support unversioned legacy fallback, and fail closed on legacy ties", async () => {
+  const { bucket } = previewBucket();
+  const { request, sqlite, stats } = setup({ bucket, applyStep: legacyImportD1ApplyStep });
+  extendLegacyImportUserSchema(sqlite);
+  extendLegacyImportSoftwareSchema(sqlite);
+  extendLegacyImportEventSchema(sqlite);
+
+  const eventId = "event-digest-order";
+  const makePlan = (title) => {
+    const plan = normalizeLegacyFiles([], {
+      eventVisibility: "private", videoVisibility: "private", now: 1700000000,
+    });
+    plan.xUsers.push(
+      {
+        id: "staff-owner", x_name: "Owner", icon_url: null,
+        youtube_channel_url: null, other_social_links: null,
+      },
+      {
+        id: "staff-editor", x_name: "Editor", icon_url: null,
+        youtube_channel_url: null, other_social_links: null,
+      },
+    );
+    plan.events.push({
+      id: eventId, title, event_type: "event", explanation: null,
+      icon_url: null, img_url: null, visibility_status: "private",
+      start_time: 1700000000, end_time: 1700003600,
+    });
+    plan.eventStaff.push(
+      {
+        id: "staff-a", event_id: eventId, x_user_id: "staff-editor",
+        display_name: "Editor", permission_preset: "editor", is_public: 0,
+        public_role_label: null,
+      },
+      {
+        id: "staff-B", event_id: eventId, x_user_id: "staff-owner",
+        display_name: "Owner", permission_preset: "owner", is_public: 0,
+        public_role_label: null,
+      },
+    );
+    return plan;
+  };
+  async function reachEvents(plan, strategy) {
+    const { form } = await createApplyCredential(bucket, ADMIN.id, plan, strategy);
+    for (const expected of ["x_users", "softwares", "events"]) {
+      const response = await request(form());
+      assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+      assert.equal((await response.json()).progress.stage, expected);
+    }
+    return form;
+  }
+  const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const byteCompare = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+  const byId = (rows, compare) => [...rows].sort((left, right) => compare(left.id, right.id));
+  const localeCompare = (a, b) => a.localeCompare(b);
+  const readStaffRows = () => sqlite.prepare(
+    `SELECT id, event_id, x_user_id, display_name, permission_preset,
+            custom_permission_keys_json, is_public, public_role_label,
+            approved_by_auth_user_id, approved_at, created_at, updated_at
+       FROM event_staff
+      WHERE event_id = ?
+      ORDER BY id`,
+  ).all(eventId).map((row) => ({ ...row }));
+  const readLatestProof = () => sqlite.prepare(
+    `SELECT id, after_json
+       FROM audit_logs
+      WHERE table_name = 'legacy_import_entity_snapshots' AND target_id = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1`,
+  ).get(`event:${eventId}`);
+
+  try {
+    const create = await reachEvents(makePlan("Original"), "create_only");
+    const created = await request(create());
+    assert.equal(created.status, 200, JSON.stringify(await created.clone().json()));
+    assert.equal((await created.json()).result.created.events, 1);
+
+    const savedRows = readStaffRows();
+    assert.deepEqual(savedRows, byId(savedRows, byteCompare), "SQLite ORDER BY id uses BINARY order");
+    const firstProofRow = readLatestProof();
+    const versioned = JSON.parse(firstProofRow.after_json);
+    assert.equal(versioned.entity_kind, "event");
+    assert.equal(versioned.digest_order, "sqlite-binary-v1");
+    assert.equal(versioned.staff_digest, digest(savedRows));
+
+    const historicalBinary = { ...versioned };
+    delete historicalBinary.digest_order;
+    const historicalLocale = {
+      ...historicalBinary,
+      staff_digest: digest(byId(savedRows, localeCompare)),
+    };
+    assert.notEqual(
+      historicalLocale.staff_digest,
+      historicalBinary.staff_digest,
+      "legacy localeCompare and SQLite BINARY staff order must differ",
+    );
+
+    const putProof = (proof, id = firstProofRow.id) => sqlite.prepare(
+      "UPDATE audit_logs SET after_json = ? WHERE id = ?",
+    ).run(JSON.stringify(proof), id);
+    sqlite.prepare(
+      "UPDATE audit_logs SET created_at = 1 WHERE table_name = 'legacy_import_entity_snapshots' AND target_id = ?",
+    ).run(`event:${eventId}`);
+
+    const missingKind = { ...versioned };
+    delete missingKind.entity_kind;
+    for (const invalid of [
+      { ...versioned, entity_kind: "video" },
+      { ...historicalBinary, entity_kind: "video" },
+      missingKind,
+      { ...historicalLocale, digest_order: "sqlite-binary-v1" },
+      { ...historicalBinary, digest_order: "unknown-order" },
+      { ...historicalBinary, digest_order: null },
+    ]) {
+      putProof(invalid);
+      const attempt = await reachEvents(makePlan("Rejected"), "replace_imported");
+      const batchesBefore = stats.batches;
+      const response = await request(attempt());
+      assert.equal(response.status, 409, "invalid proof must fail closed: " + JSON.stringify(invalid));
+      assert.equal(stats.batches, batchesBefore, "rejected proof never enters the write batch");
+    }
+
+    putProof(historicalLocale);
+    const replaceFromLocale = await reachEvents(makePlan("Replaced from legacy"), "replace_imported");
+    const localeReplaced = await request(replaceFromLocale());
+    assert.equal(localeReplaced.status, 200, JSON.stringify(await localeReplaced.clone().json()));
+    assert.equal((await localeReplaced.json()).result.replaced.events, 1);
+
+    const secondProofRow = readLatestProof();
+    const upgraded = JSON.parse(secondProofRow.after_json);
+    assert.equal(upgraded.entity_kind, "event");
+    assert.equal(upgraded.digest_order, "sqlite-binary-v1");
+    assert.equal(upgraded.staff_digest, digest(readStaffRows()));
+
+    const unversionedBinary = { ...upgraded };
+    delete unversionedBinary.digest_order;
+    putProof(unversionedBinary, secondProofRow.id);
+    sqlite.prepare(
+      "UPDATE audit_logs SET created_at = 2 WHERE id = ?",
+    ).run(secondProofRow.id);
+    const replaceFromBinary = await reachEvents(makePlan("Replaced from binary"), "replace_imported");
+    const binaryReplaced = await request(replaceFromBinary());
+    assert.equal(binaryReplaced.status, 200, JSON.stringify(await binaryReplaced.clone().json()));
+    assert.equal((await binaryReplaced.json()).result.replaced.events, 1);
+
+    const thirdProofRow = readLatestProof();
+    const currentRows = readStaffRows();
+    const template = currentRows.find((row) => row.id === "staff-a");
+    const tiedRows = [
+      { ...template, id: "\u00e9", x_user_id: "tied-1" },
+      { ...template, id: "e\u0301", x_user_id: "tied-2" },
+    ];
+    assert.equal(tiedRows[0].id.localeCompare(tiedRows[1].id), 0);
+    const cols = Object.keys(template);
+    const insertStaff = sqlite.prepare(
+      `INSERT INTO event_staff (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+    );
+    for (const row of tiedRows) insertStaff.run(...cols.map((col) => row[col]));
+
+    const ambiguous = JSON.parse(thirdProofRow.after_json);
+    delete ambiguous.digest_order;
+    ambiguous.staff_digest = digest(byId([...currentRows, ...tiedRows], localeCompare));
+    putProof(ambiguous, thirdProofRow.id);
+    sqlite.prepare("UPDATE audit_logs SET created_at = 3 WHERE id = ?").run(thirdProofRow.id);
+
+    const tiedAttempt = await reachEvents(makePlan("Blocked on tie"), "replace_imported");
+    const tiedBatches = stats.batches;
+    const tiedResponse = await request(tiedAttempt());
+    assert.equal(tiedResponse.status, 409, "legacy collation ties must fail closed");
+    assert.equal(stats.batches, tiedBatches, "legacy tie never enters the write batch");
+  } finally {
+    sqlite.close();
+  }
+});

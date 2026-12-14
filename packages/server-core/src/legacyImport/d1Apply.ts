@@ -191,7 +191,16 @@ export async function inspectLegacyImportFenceRecovery(input: {
       new TextEncoder().encode(beforeEntityJson).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES) {
     return "retain";
   }
-  const previous = parseJsonRecord(beforeEntityJson, LEGACY_FENCE_CONFLICT);
+  let parsedPrevious: unknown;
+  try {
+    parsedPrevious = JSON.parse(beforeEntityJson);
+  } catch {
+    return "retain";
+  }
+  if (!parsedPrevious || typeof parsedPrevious !== "object" || Array.isArray(parsedPrevious)) {
+    return "retain";
+  }
+  const previous = parsedPrevious as Record<string, unknown>;
   if (previous.id !== before.entityId ||
       typeof previous.visibility_status !== "string") return "retain";
   const targetId = step.runDigest + ":" + step.planHash.slice(0, 24) + ":" + stage + ":" + step.index;
@@ -450,6 +459,20 @@ async function videoSnapshotDigests(
   };
 }
 
+async function eventSnapshotDigests(
+  managed: Record<string, unknown>,
+  staffRows: Record<string, unknown>[],
+  mode: VideoDigestMode,
+): Promise<{ managed_digest: string; staff_digest: string } | null> {
+  const orderedStaff = orderedVideoDigestRows(staffRows, ["id"], mode);
+  if (!orderedStaff) return null;
+  const [managedDigest, staffDigest] = await Promise.all([
+    snapshotDigest(managed),
+    snapshotDigest(orderedStaff),
+  ]);
+  return { managed_digest: managedDigest, staff_digest: staffDigest };
+}
+
 function entitySnapshotTargetId(kind: "event" | "video", id: string): string {
   return `${kind}:${encodeURIComponent(id)}`;
 }
@@ -563,6 +586,7 @@ function nextEventProgress(
   }
   if (
     outcome.kind !== "event" ||
+    typeof outcome.action !== "string" ||
     !["created", "replaced", "skipped"].includes(outcome.action)
   ) {
     return fixedFailure("旧形式インポートのイベント進捗が不正です。");
@@ -1995,8 +2019,8 @@ export async function legacyImportD1ApplyStep(
     const outcome = { kind: "system_user" } as const;
     const nextProgress = nextSystemUserProgress(
       input.progress,
-      input.progress.skipExistingEventIds,
-      input.progress.skipExistingVideoIds,
+      input.strategy === "skip_existing" ? input.progress.skipExistingEventIds : [],
+      input.strategy === "skip_existing" ? input.progress.skipExistingVideoIds : [],
     );
     const markerAudit = buildMarkerAudit(nextProgress, outcome);
     const mutation = createPrincipal
@@ -2255,14 +2279,14 @@ export async function legacyImportD1ApplyStep(
       auditProof = parseJsonRecord(replacementAuditRows[0].payload, "旧形式イベント監査snapshotが不正です。");
       if (
         beforeEvent.id !== event.id ||
-        typeof beforeEvent.created_at !== "number" ||
-        !["public", "private"].includes(String(beforeEvent.visibility_status)) ||
+        !Number.isSafeInteger(beforeEvent.created_at) ||
+        (beforeEvent.visibility_status !== "public" && beforeEvent.visibility_status !== "private") ||
         beforeStaff.some((row) => row.event_id !== event.id || typeof row.id !== "string") ||
         new Set(beforeStaff.map((row) => row.id)).size !== beforeStaff.length ||
         typeof auditProof.id !== "string" ||
         auditProof.target_id !== replacementTargetId ||
         auditProof.context !== ENTITY_SNAPSHOT_AUDIT_CONTEXT ||
-        typeof auditProof.created_at !== "number" ||
+        !Number.isSafeInteger(auditProof.created_at) ||
         typeof auditProof.after_json !== "string" ||
         new TextEncoder().encode(JSON.stringify({ event: beforeEvent, staff: beforeStaff })).byteLength >
           MAX_LEGACY_IMPORT_STEP_BYTES
@@ -2270,6 +2294,10 @@ export async function legacyImportD1ApplyStep(
         return fixedFailure("旧形式イベントの既存snapshotが不正または上限超過です。");
       }
       const proof = parseJsonRecord(auditProof.after_json, "旧形式イベント監査digestが不正です。");
+      const eventMismatch = "イベントの最新状態を旧形式インポート由来と確認できないため置換できません。";
+      if (proof.entity_kind !== "event") return fixedFailure(eventMismatch);
+      const versioned = "digest_order" in proof;
+      if (versioned && proof.digest_order !== VIDEO_DIGEST_ORDER) return fixedFailure(eventMismatch);
       // CURRENT's digest includes only managed event fields, but staff is the
       // complete ordered snapshot. The D1 CAS below compares every event column.
       const managed = {
@@ -2278,12 +2306,18 @@ export async function legacyImportD1ApplyStep(
         visibility_status: beforeEvent.visibility_status, start_time: beforeEvent.start_time,
         end_time: beforeEvent.end_time, created_at: beforeEvent.created_at,
       };
-      beforeStaff.sort((left, right) => String(left.id).localeCompare(String(right.id)));
-      const [managedDigest, staffDigest] = await Promise.all([
-        snapshotDigest(managed), snapshotDigest(beforeStaff),
-      ]);
-      if (proof.managed_digest !== managedDigest || proof.staff_digest !== staffDigest) {
-        return fixedFailure("イベントの最新状態を旧形式インポート由来と確認できないため置換できません。");
+      const binaryDigests = await eventSnapshotDigests(managed, beforeStaff, "binary");
+      const matchesDigest = (candidate: { managed_digest: string; staff_digest: string } | null) =>
+        candidate !== null &&
+        proof.managed_digest === candidate.managed_digest &&
+        proof.staff_digest === candidate.staff_digest;
+      let matched = matchesDigest(binaryDigests);
+      if (!matched && !versioned) {
+        const legacyDigests = await eventSnapshotDigests(managed, beforeStaff, "legacy");
+        matched = matchesDigest(legacyDigests);
+      }
+      if (!matched) {
+        return fixedFailure(eventMismatch);
       }
       // U02ah only permits same-status replacement. The visibility-changing
       // path remains fail closed until precommit/compensation is integrated.
@@ -2299,7 +2333,7 @@ export async function legacyImportD1ApplyStep(
     }
 
     const now = Math.floor(Date.now() / 1000);
-    const nextStaff = input.plan.eventStaff
+    const rawNextStaff = input.plan.eventStaff
       .filter((row) => row.event_id === event.id)
       .map((row) => ({
         id: row.id,
@@ -2314,8 +2348,8 @@ export async function legacyImportD1ApplyStep(
         approved_at: now,
         created_at: now,
         updated_at: now,
-      }))
-      .sort((left, right) => left.id.localeCompare(right.id));
+      }));
+    const nextStaff = orderedVideoDigestRows(rawNextStaff, ["id"], "binary") ?? rawNextStaff;
     if (new Set(nextStaff.map((row) => row.id)).size !== nextStaff.length) {
       return fixedFailure("イベントスタッフIDが重複しています。");
     }
@@ -2336,10 +2370,11 @@ export async function legacyImportD1ApplyStep(
       end_time: event.end_time,
       created_at: beforeEvent?.created_at ?? now,
     };
-    const [managedDigest, staffDigest] = await Promise.all([
-      snapshotDigest(managedEvent),
-      snapshotDigest(nextStaff),
-    ]);
+    const nextDigests = await eventSnapshotDigests(managedEvent, nextStaff, "binary");
+    if (!nextDigests) {
+      return fixedFailure("イベントスタッフsnapshotの整合性計算に失敗しました。");
+    }
+    const { managed_digest: managedDigest, staff_digest: staffDigest } = nextDigests;
     const snapshotTargetId = entitySnapshotTargetId("event", event.id);
     const queueRows = [
       { target_type: "event_base", target_id: event.id, reason: "legacy_import", priority: "high" },
@@ -2500,6 +2535,7 @@ export async function legacyImportD1ApplyStep(
             entity_kind: "event",
             managed_digest: managedDigest,
             staff_digest: staffDigest,
+            digest_order: VIDEO_DIGEST_ORDER,
           },
           actor_user_id: input.actorAuthUserId,
           reason: "旧形式イベントの置換可能snapshotを確定",

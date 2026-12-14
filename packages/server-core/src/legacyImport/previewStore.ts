@@ -1,6 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 import { cancelR2BodyBestEffort } from "../r2Body.ts";
 import type { CanonicalLegacyPlan, LegacyImportStrategy } from "./normalize.ts";
+import { legacyImportPreviewLifecycleHeadroom } from "./previewEstimate.ts";
 
 // v4はCloudflare CPU hard cap適用後のplanだけを許可する。
 // v3の巨大planを新コードで再開させず、必ず範囲指定付きで再previewさせる。
@@ -354,32 +355,7 @@ function serializedBytes(value: string): number {
 // Include both claim and completion metadata, although normal states do not
 // contain both simultaneously.
 function lifecycleHeadroom(record: StoredPreview): number {
-  const { status, attempt, expiresAt, claimId, claimExpiresAt, completedAt } = record;
-  const { stage, index, counts } = record.progress;
-  const current = {
-    status, attempt, expiresAt, claimId, claimExpiresAt, completedAt,
-    progress: { stage, index, counts },
-  };
-  const maxNumber = "0".repeat(32);
-  const normalClaimId = "0".repeat(32);
-  const largest = {
-    status: "completed",
-    attempt: maxNumber,
-    expiresAt: maxNumber,
-    claimId: typeof claimId === "string" &&
-      serializedBytes(JSON.stringify(claimId)) > serializedBytes(JSON.stringify(normalClaimId))
-      ? claimId : normalClaimId,
-    claimExpiresAt: maxNumber,
-    completedAt: maxNumber,
-    progress: {
-      stage: "custom_questions",
-      index: Number.MAX_SAFE_INTEGER,
-      counts: Object.fromEntries(Object.entries(counts).map(([key, value]) => [
-        key, Number.isSafeInteger(value) && value >= 0 ? Number.MAX_SAFE_INTEGER : value,
-      ])),
-    },
-  };
-  return Math.max(0, serializedBytes(JSON.stringify(largest)) - serializedBytes(JSON.stringify(current)));
+  return legacyImportPreviewLifecycleHeadroom(record);
 }
 
 // Reserve future progress/claim growth before admitting a preview or D1 step.

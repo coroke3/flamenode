@@ -4,7 +4,7 @@ import {
   claimLegacyImportPreview,
   LegacyImportPreviewError,
 } from "@flamenode/server-core/legacyImport/previewStore";
-import { legacyImportPreviewFailure } from "./legacyImportErrors.ts";
+import { legacyImportPreviewFailure, legacyImportPreviewStoreFailure } from "./legacyImportErrors.ts";
 
 /**
  * MIG-0645 U02: actual R2 preview-store adapter for the future Hono route.
@@ -22,19 +22,18 @@ export function legacyImportR2Adapter(bucket: R2Bucket | null | undefined) {
       createLegacyImportPreview(bucket, input),
     claimPreview: (input: Parameters<typeof claimLegacyImportPreview>[1]) =>
       claimLegacyImportPreview(bucket, input),
-    mapStoreError: (cause: unknown): { status: 409 | 503; body: Record<string, unknown> } => {
-      const mapped = cause instanceof LegacyImportPreviewError
-        ? legacyImportPreviewFailure({
+    mapStoreError: (cause: unknown): { status: 409 | 413 | 503; body: Record<string, unknown> } => {
+      // A new preview maps plan_too_large to HTTP 413 and never returns
+      // the apply-only HTTP 423 status from a preview-store adapter.
+      return cause instanceof LegacyImportPreviewError
+        ? legacyImportPreviewStoreFailure({
             kind: "preview_error",
             code: cause.code,
             message: cause.message,
           })
         : !bucket
-          ? legacyImportPreviewFailure({ kind: "bindings_unavailable" })
-          : legacyImportPreviewFailure({ kind: "other", transientDb: isTransientDbError(cause) });
-      // A new preview has no active claimed state; never return the
-      // apply-only HTTP 423 status from a preview-store adapter.
-      return { status: mapped.status === 423 ? 409 : mapped.status, body: mapped.body };
+          ? legacyImportPreviewStoreFailure({ kind: "bindings_unavailable" })
+          : legacyImportPreviewStoreFailure({ kind: "other", transientDb: isTransientDbError(cause) });
     },
     mapPreviewError: (cause: unknown) => {
       if (cause instanceof LegacyImportPreviewError) {
