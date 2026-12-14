@@ -558,7 +558,7 @@ if (runTestWithTsx(import.meta.url)) {
     try {
       const calls = [];
       const members = Array.from({ length: 101 }, (_, i) => ({
-        name: "Member " + i, xUserId: null, role: "", comment: "",
+        name: "Member " + i, x_user_id: null, role: "", comment: "",
       }));
       await assert.rejects(
         () => buildReplaceVideoMembersPlan(makeDb(sqlite, calls), {
@@ -594,7 +594,7 @@ if (runTestWithTsx(import.meta.url)) {
       await assert.rejects(
         () => buildReplaceVideoMembersPlan(badCarryDb, {
           videoId: "video-1",
-          members: [{ name: "Alice", xUserId: "alice", role: "", comment: "" }],
+          members: [{ name: "Alice", x_user_id: "alice", role: "", comment: "" }],
           actorUserId: "operator-1",
         }),
         /video_member_carry_snapshot_invalid/,

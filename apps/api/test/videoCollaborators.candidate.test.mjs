@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import { createVideoCollaboratorRoutes, createDefaultVideoCollaboratorHost } from "../src/routes/videos/collaborators.ts";
+import { dbMiddleware } from "../src/middleware/db.ts";
 
 const videoId = "v1";
 const route = "/v1/collaborators";
@@ -1049,12 +1050,16 @@ test("SA-084 configuredEditUrl accepts valid HTTPS/local-preview origins and rej
         await next();
       },
     });
-    // Exercise configuredEditUrl directly by bypassing only originGuard for invalid env values.
+    // Exercise configuredEditUrl directly by bypassing originGuard for invalid env values.
     const app = new Hono();
     app.route("/api/videos", createVideoCollaboratorRoutes({
       writeGuard: async (c, next) => {
-        // Seed DB/audit context directly via dbMiddleware-compatible env
-        return defaultHost.writeGuard(c, next);
+        c.header("Cache-Control", "private, no-store");
+        c.set("user", SESSION_USER("u_admin", "admin", "x_admin"));
+        c.set("sessionState", "user");
+        c.set("auditSettings", { retentionDays: 90, enabled: true });
+        c.set("actorSnapshotJsonById", { u_admin: JSON.stringify({ id: "u_admin", role: "admin" }) });
+        await dbMiddleware(c, next);
       },
       loadWakeHost: defaultHost.loadWakeHost,
     }));
@@ -1067,7 +1072,7 @@ test("SA-084 configuredEditUrl accepts valid HTTPS/local-preview origins and rej
           intents: [{ x_user_id: "x_other", display_name: "Other", intent: "on" }],
         }),
       }, env);
-      assert.ok(res.status === 403 || res.status === 500, JSON.stringify(cfg) + " got " + res.status);
+      assert.equal(res.status, 500, JSON.stringify(cfg) + " got " + res.status);
       assert.equal((await res.json()).ok, false);
       assert.equal(d1.stats.batches, 0);
       assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0);

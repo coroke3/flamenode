@@ -349,13 +349,20 @@ async function parseDeleteBody(c: Ctx) {
   if (!hasJsonContentType(c) && Number.isFinite(declaredLength) && declaredLength > 0) {
     return { ok: false as const, response: failure(c, 400, "入力エラー") };
   }
+  const MAX_DELETE_CHUNKS = 4096;
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let chunkCount = 0;
+  const reader = request.body.getReader();
   try {
-    const reader = request.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      chunkCount++;
+      if (chunkCount > MAX_DELETE_CHUNKS) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false as const, response: failure(c, 400, "入力エラー") };
+      }
       total += value.byteLength;
       if (total > MAX_ADMIN_JSON_BODY_BYTES) {
         await reader.cancel().catch(() => undefined);
@@ -365,6 +372,8 @@ async function parseDeleteBody(c: Ctx) {
     }
   } catch {
     return { ok: false as const, response: failure(c, 400, "入力エラー") };
+  } finally {
+    reader.releaseLock();
   }
   if (total === 0) {
     return { ok: true as const, value: {} as Record<string, unknown> };
@@ -379,7 +388,7 @@ async function parseDeleteBody(c: Ctx) {
     offset += chunk.byteLength;
   }
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { ok: true as const, value: parsed as Record<string, unknown> }
       : { ok: false as const, response: failure(c, 400, "入力エラー") };
