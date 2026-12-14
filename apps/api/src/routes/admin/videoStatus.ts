@@ -188,7 +188,7 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
     }
 
     const now = monotonicVideoUpdatedAt(before.updated_at);
-    const mutationStatements: Parameters<typeof mutateWithAudit>[1]["mutationStatements"] = [
+    const mutationStatements: Parameters<typeof mutateWithAudit>[1]["mutationStatements"][number][] = [
       db.run(sql`
         UPDATE videos
         SET visibility_status = ${status}, updated_at = ${now}

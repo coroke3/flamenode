@@ -30,7 +30,11 @@ import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { onlyMutating } from "../../middleware/writeOrigin.ts";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "./body.ts";
 
-const ALLOWED_CASE_TYPES = new Set(["rights", "duplicate", "void", "x_reapply", "operator"]);
+const ALLOWED_CASE_TYPES = new Set<string>(["rights", "duplicate", "void", "x_reapply", "operator"]);
+
+function isAllowedCaseType(value: string): value is ModerationCaseRow["case_type"] {
+  return ALLOWED_CASE_TYPES.has(value);
+}
 const ALLOWED_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
 
 interface VideoRow {
@@ -87,7 +91,7 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
   if (!videoId || videoId.length > 128) {
     return c.json({ ok: false, message: "video_id が必要です。" }, 400);
   }
-  if (!ALLOWED_CASE_TYPES.has(caseType)) {
+  if (!isAllowedCaseType(caseType)) {
     return c.json({ ok: false, message: "不正な case_type です。" }, 400);
   }
   if (
@@ -156,7 +160,7 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
     const publicReasonVal = publicReason || null;
     const privateNoteVal = privateNote || null;
 
-    const mutationStatements: Parameters<typeof mutateWithAudit>[1]["mutationStatements"] = [];
+    const mutationStatements: Parameters<typeof mutateWithAudit>[1]["mutationStatements"][number][] = [];
     const expectedMutationChanges: (number | null)[] = [];
     const audits: Parameters<typeof mutateWithAudit>[1]["audits"][number][] = [];
 
