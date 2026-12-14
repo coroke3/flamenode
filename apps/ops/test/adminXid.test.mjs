@@ -792,3 +792,174 @@ test("MIG-0732 U01: incomplete staged decision receipts cannot certify success o
     }
   }
 });
+
+test("MIG-0732 U01: get and reviewLinkRequest cancel unread body on denials/invalid receipts and reject malformed content-type", async () => {
+  const cancelModes = [
+    ["resolve", () => Promise.resolve()],
+    ["sync-throw", () => { throw new Error("cancel sync error"); }],
+    ["reject", () => Promise.reject(new Error("cancel async error"))],
+    ["never-settle", () => new Promise(() => {})],
+  ];
+  const invalidMimeHeaders = [
+    {},
+    { "content-type": "" },
+    { "content-type": "text/plain" },
+    { "content-type": "application/jsonx" },
+    { "content-type": "application/json;" },
+    { "content-type": "application/json; " },
+    { "content-type": "application/json; charset=latin1" },
+    { "content-type": "application/json; charset=utf-16" },
+    { "content-type": "application/json; charset=utf-8; charset=utf-16" },
+    { "content-type": "application/json; charset=utf-8; charset=utf-8" },
+    { "content-type": "application/json; foo=bar" },
+    { "content-type": "application/json; charset=utf-8; boundary=x" },
+    { "content-type": 'application/json; charset="utf-8' },
+    { "content-type": "application/json, text/plain" },
+    { "content-type": "application/json", "content-range": "bytes 0-9/10" },
+  ];
+  const invalidReceipts = [
+    { status: 200, ok: true, redirected: true, type: "basic", headers: { "content-type": "application/json" } },
+    { status: 200, ok: true, redirected: false, type: "opaque", headers: { "content-type": "application/json" } },
+    { status: 200, ok: true, redirected: false, type: "opaqueredirect", headers: { "content-type": "application/json" } },
+    { status: 200, ok: true, redirected: false, type: "error", headers: { "content-type": "application/json" } },
+    { status: 200, ok: false, redirected: false, type: "basic", headers: { "content-type": "application/json" } },
+    { status: 201, ok: false, redirected: false, type: "basic", headers: { "content-type": "application/json" } },
+    ...invalidMimeHeaders.map(headers => ({ status: 200, ok: true, redirected: false, type: "basic", headers })),
+  ];
+  const validMimeTypes = [
+    "application/json",
+    "Application/JSON; charset=UTF-8",
+    "application/json;charset=utf-8",
+    'application/json; charset="utf-8"',
+    " application/json ; charset=UTF-8 ",
+  ];
+
+  // 1. reviewLinkRequest (approve / reject): 401/403 denials cancel unread body once without reading JSON or blocking.
+  for (const operation of ["approve", "reject"]) {
+    for (const status of [401, 403]) {
+      for (const [modeName, cancelImpl] of cancelModes) {
+        let attempts = 0, reads = 0, cancels = 0, boundThis = false;
+        const streamBody = {
+          cancel() {
+            cancels++;
+            boundThis = this === streamBody;
+            return cancelImpl();
+          },
+        };
+        const api = createXidLinkRequestsApi(async () => {
+          attempts++;
+          return {
+            status, ok: false, redirected: false, type: "basic",
+            headers: new Headers({ "content-type": "text/html" }),
+            body: streamBody,
+            json() { reads++; throw new Error("denial body must not be read"); },
+          };
+        }, true);
+        assert.deepEqual(
+          await api[operation]("request-1", "reason"),
+          { status: status === 401 ? "anonymous" : "forbidden" },
+          `${operation} ${status} ${modeName}`,
+        );
+        assert.equal(attempts, 1);
+        assert.equal(reads, 0);
+        assert.equal(cancels, 1);
+        assert.equal(boundThis, true);
+      }
+    }
+
+    // 2. reviewLinkRequest: invalid receipts and malformed/conflicting MIME parameters fail closed and cancel unread body.
+    for (const [idx, receipt] of invalidReceipts.entries()) {
+      const [modeName, cancelImpl] = cancelModes[idx % cancelModes.length];
+      let attempts = 0, reads = 0, cancels = 0;
+      const streamBody = { cancel() { cancels++; return cancelImpl(); } };
+      const api = createXidLinkRequestsApi(async () => {
+        attempts++;
+        return {
+          status: receipt.status, ok: receipt.ok, redirected: receipt.redirected, type: receipt.type,
+          headers: new Headers(receipt.headers),
+          body: streamBody,
+          json() { reads++; return Promise.resolve({ ok: true, message: "ok" }); },
+        };
+      }, true);
+      assert.deepEqual(await api[operation]("request-1", "reason"), { status: "unavailable" },
+        `${operation} invalid#${idx} ${modeName}`);
+      assert.equal(attempts, 1);
+      assert.equal(reads, 0);
+      assert.equal(cancels, 1);
+    }
+
+    // 3. reviewLinkRequest: valid MIME controls succeed without cancelling body.
+    for (const contentType of validMimeTypes) {
+      let reads = 0, cancels = 0;
+      const api = createXidLinkRequestsApi(async () => ({
+        status: 200, ok: true, redirected: false, type: "basic",
+        headers: new Headers({ "content-type": contentType }),
+        body: { cancel() { cancels++; return Promise.resolve(); } },
+        json: async () => { reads++; return { ok: true, message: "ok" }; },
+      }), true);
+      assert.deepEqual(await api[operation]("request-1", "reason"), { status: "ok", data: { ok: true, message: "ok" } });
+      assert.equal(reads, 1);
+      assert.equal(cancels, 0);
+    }
+  }
+
+  // 4. get(): 401/404/501/503 unread denials and invalid receipts cancel unread body once without reading JSON.
+  for (const [status, expectedStatus] of [[401, "anonymous"], [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
+    for (const [modeName, cancelImpl] of cancelModes) {
+      let attempts = 0, reads = 0, cancels = 0, boundThis = false;
+      const streamBody = {
+        cancel() {
+          cancels++;
+          boundThis = this === streamBody;
+          return cancelImpl();
+        },
+      };
+      const api = createXidLinkRequestsApi(async () => {
+        attempts++;
+        return {
+          status, ok: false, redirected: false, type: "basic",
+          headers: new Headers({ "content-type": "text/html" }),
+          body: streamBody,
+          json() { reads++; throw new Error("unread status body must not be read"); },
+        };
+      });
+      assert.deepEqual(await api.get(), { status: expectedStatus }, `get ${status} ${modeName}`);
+      assert.equal(attempts, 1);
+      assert.equal(reads, 0);
+      assert.equal(cancels, 1);
+      assert.equal(boundThis, true);
+    }
+  }
+
+  for (const [idx, receipt] of invalidReceipts.entries()) {
+    const [modeName, cancelImpl] = cancelModes[idx % cancelModes.length];
+    let attempts = 0, reads = 0, cancels = 0;
+    const streamBody = { cancel() { cancels++; return cancelImpl(); } };
+    const api = createXidLinkRequestsApi(async () => {
+      attempts++;
+      return {
+        status: receipt.status, ok: receipt.ok, redirected: receipt.redirected, type: receipt.type,
+        headers: new Headers(receipt.headers),
+        body: streamBody,
+        json() { reads++; return Promise.resolve(body); },
+      };
+    });
+    assert.deepEqual(await api.get(), { status: "unavailable" }, `get invalid#${idx} ${modeName}`);
+    assert.equal(attempts, 1);
+    assert.equal(reads, 0);
+    assert.equal(cancels, 1);
+  }
+
+  for (const contentType of validMimeTypes) {
+    let reads = 0, cancels = 0;
+    const api = createXidLinkRequestsApi(async () => ({
+      status: 200, ok: true, redirected: false, type: "basic",
+      headers: new Headers({ "content-type": contentType }),
+      body: { cancel() { cancels++; return Promise.resolve(); } },
+      json: async () => { reads++; return body; },
+    }));
+    assert.deepEqual(await api.get(), { status: "ok", data: body });
+    assert.equal(reads, 1);
+    assert.equal(cancels, 0);
+  }
+});

@@ -3,6 +3,26 @@ import { AdminXLinkRequestsResponseSchema, type AdminXLinkRequestsResponse } fro
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { send, type OpsWriteResult } from "./write.js";
 
+const COMPLETE_JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?[ \t]*$/i;
+
+function hasCompleteJsonReceipt(response: Response): boolean {
+  const contentType = response.headers?.get("content-type");
+  return response.headers?.get("content-range") == null &&
+    typeof contentType === "string" &&
+    COMPLETE_JSON_CONTENT_TYPE_RE.test(contentType);
+}
+
+function retireUnreadBody(response: Response): void {
+  try {
+    const cancel = response.body?.cancel;
+    if (typeof cancel === "function") {
+      Promise.resolve(cancel.call(response.body)).catch(() => {});
+    }
+  } catch {
+    // Best-effort stream cleanup must never block or override a direct receipt classification.
+  }
+}
+
 export interface LinkRequestMutationResult { ok: boolean; message?: string }
 // A canonical 503 may mean the decision committed but slot reflection is
 // pending. Keep its diagnostic without classifying it as a known rejection.
@@ -29,16 +49,27 @@ async function reviewLinkRequest(
   const directFetch: OpsFetch = async (path, init) => {
     const receipt = await fetchFn(path, { ...init, redirect: "error" });
     if (receipt.redirected || receipt.type === "opaque" || receipt.type === "opaqueredirect" ||
-        receipt.type === "error" || ![200,400,401,403,404,409,413,503].includes(receipt.status) ||
-        receipt.ok !== (receipt.status === 200)) throw new Error("unexpected X link review receipt");
+        receipt.type === "error" || !Number.isInteger(receipt.status) ||
+        ![200,400,401,403,404,409,413,503].includes(receipt.status) ||
+        receipt.ok !== (receipt.status === 200)) {
+      retireUnreadBody(receipt);
+      throw new Error("unexpected X link review receipt");
+    }
     httpStatus = receipt.status;
     // Review authority is determined by the direct denial status. Do not
     // wait for, expose, or trust a denial body (it may never settle).
-    if (httpStatus === 403) throw new Error("X link review forbidden");
-    // Direct 401 is authoritative without a body. Other decisions need
-    // complete JSON before certifying success, stale or known rejection.
-    if (httpStatus !== 401 && (receipt.headers?.get("content-range") != null ||
-        receipt.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+    if (httpStatus === 403) {
+      retireUnreadBody(receipt);
+      throw new Error("X link review forbidden");
+    }
+    // Direct 401 is authoritative without a body; send() returns anonymous unread.
+    if (httpStatus === 401) {
+      retireUnreadBody(receipt);
+      return receipt;
+    }
+    // Other decisions need complete JSON before certifying success, stale or known rejection.
+    if (!hasCompleteJsonReceipt(receipt)) {
+      retireUnreadBody(receipt);
       throw new Error("incomplete X link review receipt");
     }
     return receipt;
@@ -102,14 +133,23 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
             !Number.isInteger(receipt.status) ||
             (receipt.status !== 200 && (receipt.status < 400 || receipt.status > 599)) ||
             receipt.ok !== (receipt.status === 200)) {
+          retireUnreadBody(receipt);
           throw new Error("unexpected admin X link requests receipt");
+        }
+        if (signal?.aborted) {
+          retireUnreadBody(receipt);
+          return receipt;
         }
         // A correctly shaped body is not a complete private receipt if its
         // transport identifies a range or a non-JSON representation.
         // Direct denial statuses remain authoritative in getJson.
-        if (receipt.status === 200 && (receipt.headers?.get("content-range") != null ||
-            receipt.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+        if (receipt.status === 200 && !hasCompleteJsonReceipt(receipt)) {
+          retireUnreadBody(receipt);
           throw new Error("incomplete admin X ID read receipt");
+        }
+        // getJson reads bodies only for 200 and optional 403 metadata; retire unread bodies for 401/404/5xx.
+        if (receipt.status !== 200 && receipt.status !== 403) {
+          retireUnreadBody(receipt);
         }
         return receipt;
       }, "/api/admin-read/x-link-requests", signal);
