@@ -329,7 +329,7 @@ test("MIG-0651 SA-088: validateSlotSubmissionRequiredFields enforces union polic
   const keepForm = new FormData();
   keepForm.set("icon_mode", "keep");
   const validWithExistingIcon = validateSlotSubmissionRequiredFields(
-    ['["part", "music", "icon"]'],
+    ['["part", "music", "icon_url"]'],
     baseValues,
     keepForm,
     "Main",
@@ -341,7 +341,7 @@ test("MIG-0651 SA-088: validateSlotSubmissionRequiredFields enforces union polic
   const noneForm = new FormData();
   noneForm.set("icon_mode", "none");
   const rejectedIcon = validateSlotSubmissionRequiredFields(
-    ['["icon"]'],
+    ['["icon_url"]'],
     { ...baseValues, icon_mode: "keep" },
     noneForm,
     "Main",
