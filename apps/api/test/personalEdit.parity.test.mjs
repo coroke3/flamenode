@@ -1408,6 +1408,156 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("U01b2c scope_meta fails closed with 503 on acc_scope, question, answer, and raw-byte limits", async () => {
+    const inspectScopeCall = async (reqUrl) => {
+      const d1 = createD1(sqlite);
+      const prepare = d1.prepare;
+      let observed = null;
+      d1.prepare = (sql) => {
+        const statement = prepare(sql);
+        if (!sql.includes("'scope_meta' AS k")) return statement;
+        const bind = statement.bind;
+        return {
+          ...statement,
+          bind(...values) {
+            const bound = bind(...values);
+            return {
+              ...bound,
+              async all() {
+                const result = await bound.all();
+                observed = {
+                  scopeMeta: result.results.filter((row) => row.k === "scope_meta").map((row) => JSON.parse(row.j)),
+                  scopeEvCount: result.results.filter((row) => row.k === "scope_ev").length,
+                  scopeQCount: result.results.filter((row) => row.k === "scope_q").length,
+                  scopeAnsCount: result.results.filter((row) => row.k === "scope_ans").length,
+                };
+                return result;
+              },
+            };
+          },
+        };
+      };
+      const res = await call(reqUrl, "tok-alice", { d1 });
+      return { res, observed };
+    };
+
+    const assertScopeOverflow503 = ({ res, observed }, label) => {
+      assert.equal(res.status, 503, label);
+      assert.deepEqual(res.body, { error: "unavailable" }, label);
+      assert.equal(res.headers.get("cache-control"), "private, no-store", label);
+      assert.deepEqual(
+        { statements: res.stats.statements, batches: res.stats.batches, writes: res.stats.writes },
+        { statements: 3, batches: 0, writes: 0 },
+        label,
+      );
+      assert.ok(res.stats.maxBinds <= 4, label);
+      assert.ok(observed, `${label}: scope_meta statement observed`);
+      assert.deepEqual(observed.scopeMeta, [{ complete: 0 }], `${label}: scope_meta.complete === 0`);
+      assert.equal(observed.scopeEvCount, 0, `${label}: zero scope_ev rows`);
+      assert.equal(observed.scopeQCount, 0, `${label}: zero scope_q rows`);
+      assert.equal(observed.scopeAnsCount, 0, `${label}: zero scope_ans rows`);
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const existingAccepting = sqlite.prepare(`
+      SELECT count(*) AS cnt FROM events
+      WHERE visibility_status = 'public'
+        AND (entry_start_time IS NOT NULL OR entry_end_time IS NOT NULL)
+        AND (entry_start_time IS NULL OR entry_start_time <= ?)
+        AND (entry_end_time IS NULL OR entry_end_time > ?)
+        AND (start_time IS NULL OR end_time IS NULL OR end_time > ?)
+        AND allow_user_video_event_links = 1
+    `).get(nowSec, nowSec, nowSec).cnt;
+    assert.ok(existingAccepting < 1000, `seed accepting events (${existingAccepting}) must be < 1000`);
+
+    try {
+      // 1. Exact acc_scope boundary (1000 accepting events -> 200) vs overflow (1001 accepting events -> 503)
+      const insertAcc = sqlite.prepare(
+        "INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES (?, 'S', 'public', 1, 1, 100)",
+      );
+      sqlite.exec("BEGIN");
+      try {
+        for (let i = 0; i < 1000 - existingAccepting; i += 1) {
+          insertAcc.run(`sl_acc_${String(i).padStart(4, "0")}`);
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+
+      const boundary = await inspectScopeCall(formUrl("ed-own1"));
+      assert.equal(boundary.res.status, 200, "acc_scope=1000 boundary must succeed");
+      assert.equal(boundary.res.body.kind, "ready");
+      assert.match(boundary.res.body.optionsScope, /^[a-f0-9]{64}$/);
+      assert.deepEqual(boundary.observed.scopeMeta, [{ complete: 1 }]);
+      assert.ok(boundary.observed.scopeEvCount >= 1000);
+      assert.deepEqual(
+        { statements: boundary.res.stats.statements, batches: boundary.res.stats.batches, writes: boundary.res.stats.writes },
+        { statements: 3, batches: 0, writes: 0 },
+      );
+
+      insertAcc.run("sl_acc_overflow");
+      assertScopeOverflow503(await inspectScopeCall(formUrl("ed-own1")), "acc_scope=1001 overflow");
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_acc_%'");
+
+      // 2. scope_q_rows > 2000 -> 503 fail-closed with zero scope rows
+      const insertQ = sqlite.prepare(
+        "INSERT INTO event_custom_questions (id, event_id, question_key, label, type, required, sort_order, is_active, updated_at) VALUES (?, 'ee-open', ?, 'Q', 'text', 0, ?, 0, 100)",
+      );
+      sqlite.exec("BEGIN");
+      try {
+        for (let i = 0; i < 2001; i += 1) {
+          insertQ.run(`sl_q_${String(i).padStart(4, "0")}`, `sl_qk_${String(i).padStart(4, "0")}`, i);
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+      assertScopeOverflow503(await inspectScopeCall(formUrl("ed-own1")), "scope_q > 2000 overflow");
+      sqlite.exec("DELETE FROM event_custom_questions WHERE id LIKE 'sl_q_%'");
+
+      // 3. scope_ans_rows > 500 -> 503 fail-closed with zero scope rows
+      const insertAns = sqlite.prepare(
+        "INSERT INTO video_custom_answers (video_id, event_id, question_id, answer_text, answer_json, updated_at) VALUES ('ed-own1', 'ee-open', ?, 'A', NULL, 100)",
+      );
+      sqlite.exec("BEGIN");
+      try {
+        for (let i = 0; i < 501; i += 1) {
+          insertAns.run(`sl_ans_q_${String(i).padStart(4, "0")}`);
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+      assertScopeOverflow503(await inspectScopeCall(formUrl("ed-own1")), "scope_ans > 500 overflow");
+      sqlite.exec("DELETE FROM video_custom_answers WHERE question_id LIKE 'sl_ans_q_%'");
+
+      // 4. Total raw bytes > 512 KiB -> 503 fail-closed with zero scope rows
+      const insertBytes = sqlite.prepare(
+        "INSERT INTO events (id, title, parts_json, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES (?, 'B', ?, 'public', 1, 1, 100)",
+      );
+      const bigParts = "x".repeat(40_000);
+      sqlite.exec("BEGIN");
+      try {
+        for (let i = 0; i < 15; i += 1) {
+          insertBytes.run(`sl_bytes_${String(i).padStart(2, "0")}`, bigParts);
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+      assertScopeOverflow503(await inspectScopeCall(formUrl("ed-own1")), "scope raw bytes > 512 KiB overflow");
+    } finally {
+      sqlite.exec("DELETE FROM video_custom_answers WHERE question_id LIKE 'sl_ans_q_%'");
+      sqlite.exec("DELETE FROM event_custom_questions WHERE id LIKE 'sl_q_%'");
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_acc_%' OR id LIKE 'sl_bytes_%'");
+    }
+  });
+
   test("U01b2a read scope distinguishes effective fields inside one unchanged permission section", async () => {
     const fixtures = [
       {

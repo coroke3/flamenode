@@ -55,7 +55,7 @@ const MAX_SCOPE_RAW_BYTES = 512 * 1024;
 /**
  * Every arm is bounded: access arms 204 (video 1, vevent 100, staff 100, mine 1, pol 2) + accepting 100 + attached 100
  * + questions 200 + stage settings 200 + answers 101 + stage question / answer rows 10 + software 160 + icon 49 + channel 49
- * + two overflow receipts + scope_meta 1 + scope_ev <= 1102 + scope_q <= 2000 + scope_ans <= 500.
+ * + two overflow receipts + scope_meta 1 + scope_ev <= 1101 + scope_q <= 2000 + scope_ans <= 500.
  */
 const MAX_FORM_ROWS = 4900;
 
@@ -150,7 +150,8 @@ function formExtra() {
       scope_meta AS MATERIALIZED (
         SELECT
           CASE WHEN
-            (SELECT count(*) FROM scope_q_rows) <= ${MAX_SCOPE_QUESTIONS}
+            (SELECT count(*) FROM acc_scope) < ${MAX_SCOPE_ACCEPTING_EVENTS}
+            AND (SELECT count(*) FROM scope_q_rows) <= ${MAX_SCOPE_QUESTIONS}
             AND (SELECT count(*) FROM scope_ans_rows) <= ${MAX_SCOPE_ANSWERS}
             AND (
               coalesce((SELECT sum(
