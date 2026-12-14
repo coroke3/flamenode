@@ -10,11 +10,12 @@ if (runTestWithTsx(import.meta.url)) {
   } = await import("./memberAggregationFanOut.ts");
 
   const source = await readFile(new URL("./videoSavePlan.ts", import.meta.url), "utf8");
+  const payloadSource = await readFile(new URL("../../../packages/server-core/src/video/updatePayload.ts", import.meta.url), "utf8");
 
   test("initial YouTube attach exception reaches the update payload", () => {
-    assert.match(source, /allowInitialYoutubeAttach\?: boolean/);
+    assert.match(payloadSource, /allowInitialYoutubeAttach\?: boolean/);
     assert.match(
-      source,
+      payloadSource,
       /allowInitialYoutubeAttach\s*\|\|\s*ownerAllows\("youtube_url",\s*sections\.youtube\)\s*\|\|\s*\(privilegeMode !== "normal" && sections\.youtube\)/,
     );
   });
