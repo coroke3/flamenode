@@ -142,15 +142,17 @@ async function loadEventVideos(
   if (!eventListPayloadSupportsSort(payload, sort)) return null;
   const eventInfo = extractEventListInfo(payload);
   if (!eventInfo) return null;
+  const resultPage = pageEventBaseVideos({
+    payload,
+    sort,
+    page,
+    pageSize: limit,
+    q,
+    eventTitle: eventInfo.title,
+  });
+  if (!resultPage) return null;
   return {
-    page: pageEventBaseVideos({
-      payload,
-      sort,
-      page,
-      pageSize: limit,
-      q,
-      eventTitle: eventInfo.title,
-    }),
+    page: resultPage,
     manifestEtags: [snapshot.manifestEtag],
   };
 }
@@ -179,7 +181,12 @@ async function loadSearchVideos(
   const query = q.trim().toLowerCase();
   const grams = staticSearchQueryGrams(query);
   // CURRENT loadStaticVideoPostingPage: no gram falls through to search-index-lite.json.
-  if (manifest && manifest.generation.startsWith("videos-") && grams.length > 0) {
+  if (
+    manifestSnapshot.kind === "ok" &&
+    manifest &&
+    manifest.generation.startsWith("videos-") &&
+    grams.length > 0
+  ) {
     const postingEtags: Array<string | undefined> = [manifestSnapshot.manifestEtag];
     const directories = new Map<number, StaticSearchPostingDirectory>();
     const options: Array<{ gram: string; total: number; pages: number[] }> = [];
@@ -301,14 +308,16 @@ async function loadSearchVideos(
   if (!payload) return null;
   const poolSize = Array.isArray(payload.videos) ? payload.videos.length : 0;
   if (!shouldUseStaticCollection(strategy, poolSize)) return null;
+  const resultPage = searchStaticIndexVideos({
+    payload,
+    q,
+    sort,
+    page,
+    pageSize: limit,
+  });
+  if (!resultPage) return null;
   return {
-    page: searchStaticIndexVideos({
-      payload,
-      q,
-      sort,
-      page,
-      pageSize: limit,
-    }),
+    page: resultPage,
     manifestEtags: [liteSnapshot.manifestEtag],
   };
 }
@@ -331,8 +340,10 @@ async function loadPopularVideos(
     ? (snapshot.data as any).items.length
     : 0;
   if (!shouldUseStaticCollection(strategy, poolSize)) return null;
+  const resultPage = normalizeStaticPopularVideoPage(snapshot.data as any, page, limit);
+  if (!resultPage) return null;
   return {
-    page: normalizeStaticPopularVideoPage(snapshot.data as any, page, limit),
+    page: resultPage,
     manifestEtags: [snapshot.manifestEtag],
   };
 }
@@ -357,8 +368,10 @@ async function loadRecentVideos(
   if (!shouldUseStaticCollection(strategy, poolSize)) return null;
   const payloadForNormalize =
     sort === "old" ? sortRecentPayloadForList(payload, sort) : payload;
+  const resultPage = normalizeStaticRecentVideoPage(payloadForNormalize, page, limit);
+  if (!resultPage) return null;
   return {
-    page: normalizeStaticRecentVideoPage(payloadForNormalize, page, limit),
+    page: resultPage,
     manifestEtags: [snapshot.manifestEtag],
   };
 }
