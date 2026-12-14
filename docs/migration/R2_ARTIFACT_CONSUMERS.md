@@ -1,6 +1,6 @@
 # R2 artifact consumers — MIG-0649
 
-Last audited: 2026-10-26. This is an inventory of CURRENT/bridge R2 artifact dependencies, NOT an instruction to delete any object.
+Last audited: 2026-12-03 (MIG-0603 U02a adds one retained visibility-manifest reader). This is an inventory of CURRENT/bridge R2 artifact dependencies, NOT an instruction to delete any object.
 
 ## Artifact keys, producers, consumers and migration disposition
 
@@ -24,7 +24,7 @@ Last audited: 2026-10-26. This is an inventory of CURRENT/bridge R2 artifact dep
 | `analytics/trending.json` | workers/ga-analytics/sync.ts:21 | public trending builder; workers/ga-analytics/sync.ts (read previous count) | Keep until GA4 producer replacement; do not delete blindly | MIG-0517 / MIG-0907 |
 | `youtube/related-blocklist.v1.json` | workers/json-generator/rebuild.ts (youtube_related_blocklist target) | src/lib/publicData/staticSharedInputsLoader.ts; apps/api/src/routes/admin/staticBackfill.ts (MIG-0643, metadata-only R2.head + D1 tracked hash, UNMOUNTED); src/lib/health/artifactSlo.ts:160 | Build shared inputs; retire old reader after cutover | MIG-0509 / MIG-0907 |
 | `videos/random-pool.v1.json` | workers/json-generator/rebuild.ts (random_video_pool target) | src/lib/publicData/staticSharedInputsLoader.ts; apps/api/src/routes/admin/staticBackfill.ts (MIG-0643, metadata-only R2.head + D1 tracked hash, UNMOUNTED); src/lib/health/artifactSlo.ts:165 | Build random pool; retire old reader after cutover | MIG-0509 / MIG-0907 |
-| `visibility/blocked-entities.v1.json` | packages/server-core/src/visibility/manifestR2.ts (state writer) | packages/server-core/src/health/deepHealth.ts; packages/server-core/src/visibility/manifestR2.ts | RETAIN: visibility revocation manifest used beyond migration | MIG-0614 / MIG-0615 |
+| `visibility/blocked-entities.v1.json` | packages/server-core/src/visibility/manifestR2.ts (state writer) | packages/server-core/src/health/deepHealth.ts; packages/server-core/src/visibility/manifestR2.ts; apps/api/src/visibility/videoTransitionHost.ts (MIG-0603 U02a manifest read/CAS host) | RETAIN: visibility revocation manifest used beyond migration; host validates R2 ETag/size/text before status preflight and transition | MIG-0614 / MIG-0615 / MIG-0603 |
 | `events/<id>.json` | workers/json-generator/rebuild.ts (event detail producer) | src/lib/publicData/loader.ts:1006 | Replace with build event snapshot | MIG-0509 / MIG-0627 |
 | `events/<id>/base.v1.json` | workers/json-generator/rebuild.ts:1990 | app/api/public/events/[id]/staff/route.ts:177; apps/api/src/routes/public/eventStaff.ts (RH-028) | Build event base; retain while Hono reader requires artifact | MIG-0509 / MIG-0627 |
 | `events/<id>/slots.v1.json` | workers/json-generator/rebuild.ts:1994 | CURRENT event slots public readers | Build slot list; preserve public visibility filtering | MIG-0509 / MIG-0627 |
@@ -117,6 +117,7 @@ Conservative *bounded exception inventory* for R2 API calls whose first argument
 | `apps/api/src/visibility/auditRestoreHost.ts` | `bucket.get(key)` | 1 | MIG-0662 SA-011 unmounted host CAS adapter; shared manifestR2.ts initial read and conflict recovery for visibility/blocked-entities.v1.json, validates existing-object ETag before body read, same bounded retry loop; RETAIN |
 | `apps/api/src/visibility/auditRestoreHost.ts` | `bucket.put(key)` | 1 | MIG-0662 SA-011 unmounted host CAS adapter; only shared manifestR2.ts manifest PUT, validates outgoing ETag on every attempt and preserves no-store; RETAIN |
 | `apps/api/src/routes/admin/xidMerges.ts` | `bucket.get(key)` | 1 | MIG-0644 U02 SA-096/097 visibility manifest bucket wrapper (`readVisibilityManifestObject` / `putVisibilityManifestWithCas` on `visibility/blocked-entities.v1.json`); validates ETag/size/UTF-8 bytes before CAS, RETAIN |
+| `apps/api/src/visibility/videoTransitionHost.ts` | `bucket.get(key)` | 1 | MIG-0603 U02a Hono visibility-manifest read port; validates R2 object/ETag/size/text and cancels malformed bodies before CAS; same retained `visibility/blocked-entities.v1.json` artifact; route UNMOUNTED |
 | `apps/api/src/routes/admin/xidMerges.ts` | `bucket.put(key)` | 1 | MIG-0644 U02 SA-096/097 visibility manifest bucket wrapper (`putVisibilityManifestWithCas` conditional CAS write on `visibility/blocked-entities.v1.json`); RETAIN |
 | `src/lib/import/legacy/previewStore.ts` | `bucket.put(key)` | 5 | Persistent uploaded media or preview object; RETAIN until separately reviewed |
 | `src/lib/import/legacy/previewStore.ts` | `bucket.get(key)` | 2 | Persistent uploaded media or preview object; RETAIN until separately reviewed |

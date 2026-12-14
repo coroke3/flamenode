@@ -52,7 +52,7 @@ const SILENT_VISIBILITY_STATUSES = new Set(["limited", "private", "archived"]);
 export const VIDEO_STATUS_NOTIFICATION_PREFETCH_QUERY_COUNT = 2;
 export type VideoStatusNotificationBatch = {
   statements: BatchItem<"sqlite">[];
-  expectedChanges: number[];
+  expectedChanges: (number | null)[];
 };
 
 function notificationSpec(
@@ -139,8 +139,17 @@ export async function buildVideoStatusChangeNotificationBatch(
     next_attempt_at: null,
     last_error: null,
     event_id: args.eventId ?? null,
-    dedupe_key: spec.dedupeKey,
+    // When forceNotify bypasses an already-active dedupe row, reusing
+    // spec.dedupeKey would violate notification_outbox_active_dedupe_uniq.
+    // Leaving dedupe_key null on the forced resend lets it insert cleanly
+    // while the existing active row keeps normal deduplication intact.
+    dedupe_key: active.length > 0 && args.forceNotify ? null : spec.dedupeKey,
     created_at: Math.floor(Date.now() / 1000),
   };
-  return { statements: [db.insert(notificationOutbox).values(row)], expectedChanges: [1] };
+  return {
+    // Active dedupe partial-unique conflicts under concurrent duplicate races
+    // must be ignored rather than rolling back the entire video status batch.
+    statements: [db.insert(notificationOutbox).values(row).onConflictDoNothing()],
+    expectedChanges: [null],
+  };
 }

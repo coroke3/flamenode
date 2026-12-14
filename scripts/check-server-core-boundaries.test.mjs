@@ -27,7 +27,10 @@ const check = (rootDir) =>
       path.join(rootDir, "packages", "domain", "src"),
       path.join(rootDir, "packages", "db", "src"),
     ],
-    apiRouteDirs: [path.join(rootDir, "apps", "api", "src", "routes")],
+    apiRouteDirs: [
+      path.join(rootDir, "apps", "api", "src", "routes"),
+      path.join(rootDir, "apps", "api", "src", "visibility"),
+    ],
   });
 
 describe("check-server-core-boundaries", () => {
@@ -279,7 +282,7 @@ describe("check-server-core-boundaries", () => {
     );
   });
 
-  it("T06 detects drizzle-orm and @flamenode/db imports in apps/api routes, allows server-core and the middleware", () => {
+  it("T06 detects drizzle-orm and @flamenode/db imports in apps/api routes and visibility adapters, allows server-core and the middleware", () => {
     withFixture(
       {
         "packages/server-core/src/ok.ts": `export const ok = 1;`,
@@ -289,7 +292,12 @@ describe("check-server-core-boundaries", () => {
           `import { auditLogs } from "@flamenode/db/schema";`,
           `import { dbOk } from "@flamenode/dbx";`,
         ].join("\n"),
+        "apps/api/src/visibility/bad.ts": [
+          `import { eq } from "drizzle-orm";`,
+          `import { videos } from "@flamenode/db/schema";`,
+        ].join("\n"),
         "apps/api/src/routes/ok.ts": `import { sql } from "@flamenode/server-core/sql";\nexport const ok = sql;`,
+        "apps/api/src/visibility/ok.ts": `import { readVideoVisibilityStatus } from "@flamenode/server-core/video/visibilityStatusMutation";\nexport const ok = readVideoVisibilityStatus;`,
         "apps/api/src/middleware/db.ts": `import { drizzle } from "drizzle-orm/d1";\nexport const ok = drizzle;`,
       },
       (rootDir) => {
@@ -301,6 +309,8 @@ describe("check-server-core-boundaries", () => {
             "apps/api/src/routes/bad.ts:drizzle-orm",
             "apps/api/src/routes/bad.ts:drizzle-orm/d1",
             "apps/api/src/routes/bad.ts:@flamenode/db/schema",
+            "apps/api/src/visibility/bad.ts:drizzle-orm",
+            "apps/api/src/visibility/bad.ts:@flamenode/db/schema",
           ],
         );
       },

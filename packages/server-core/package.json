@@ -63,6 +63,7 @@
     "./visibility/eventTransition": "./src/visibility/eventTransition.ts",
     "./visibility/xUserTransition": "./src/visibility/xUserTransition.ts",
     "./moderation/openCases": "./src/moderation/openCases.ts",
+    "./moderation/adminCaseMutation": "./src/moderation/adminCaseMutation.ts",
     "./publicCache/delete": "./src/publicCache/delete.ts",
     "./xid/pendingInsert": "./src/xid/pendingInsert.ts",
     "./xid/requests": "./src/xid/requests.ts",
@@ -111,7 +112,10 @@
     "./video/youtubeDuplicate": "./src/video/youtubeDuplicate.ts",
     "./admin/healthChecks": "./src/admin/healthChecks.ts",
     "./admin/integrityChecks": "./src/admin/integrityChecks.ts",
-    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts"
+    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts",
+    "./video/reviewQueueOrder": "./src/video/reviewQueueOrder.ts",
+    "./video/visibilityStatusMutation": "./src/video/visibilityStatusMutation.ts",
+    "./video/manageStatusAccess": "./src/video/manageStatusAccess.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

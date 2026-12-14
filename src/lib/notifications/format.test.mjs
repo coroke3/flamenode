@@ -154,4 +154,16 @@ if (runTestWithTsx(import.meta.url)) {
     });
     assert.equal(r.ok, true);
   });
+
+  test("JSON.stringify が undefined を返す payload は fail-closed で NG", () => {
+    const r = validateNotificationPayload("video_approved", {
+      toJSON() {
+        return undefined;
+      },
+    });
+    assert.deepEqual(r, {
+      ok: false,
+      reason: "payload は JSON シリアライズできません",
+    });
+  });
 }
