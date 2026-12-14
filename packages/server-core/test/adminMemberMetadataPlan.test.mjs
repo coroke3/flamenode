@@ -53,27 +53,36 @@ test("MIG-0650 U03p: video metadata update scopes bound WHERE by server-read ID"
 });
 
 test("MIG-0650 SA-085: Hono metadata CAS binds audited revision and fanout snapshot", () => {
-  for (const creator of [null, "", "alice", "旧\u0000名", "😀"]) {
+  for (const [creator, primaryEventId] of [
+    [null, null],
+    ["", "ev-1"],
+    ["alice", "EV-1"],
+    ["旧\u0000名", "ev_old"],
+    ["😀", null],
+  ]) {
     const { db, calls } = capture();
     const plan = buildAdminVideoMemberMetadataPlan(db, args({
-      authorizedSnapshot: { visibilityStatus: "public", creatorXUserId: creator },
+      authorizedSnapshot: { visibilityStatus: "public", creatorXUserId: creator, primaryEventId },
     }));
     assert.deepEqual(plan.expectedChanges, [1]);
     assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0].query.params, ["video-1", 42, "individual", "public", creator]);
+    assert.deepEqual(calls[0].query.params, ["video-1", 42, "individual", "public", creator, primaryEventId]);
+    assert.match(calls[0].query.sql, /"primary_event_id" COLLATE BINARY IS \?/);
     const sqlite = new DatabaseSync(":memory:");
     try {
-      sqlite.exec("CREATE TABLE videos(id TEXT PRIMARY KEY, updated_at INTEGER, collaboration_type TEXT, visibility_status TEXT, creator_x_user_id TEXT); CREATE TABLE probe(id TEXT)");
+      sqlite.exec("CREATE TABLE videos(id TEXT PRIMARY KEY, updated_at INTEGER, collaboration_type TEXT, visibility_status TEXT, creator_x_user_id TEXT, primary_event_id TEXT); CREATE TABLE probe(id TEXT)");
       const changes = [
         null, ["updated_at", 43], ["collaboration_type", "collab"],
         ["visibility_status", "private"], ["creator_x_user_id", creator === null ? "" : null],
         ["creator_x_user_id", creator === "ALICE" ? "alice" : "ALICE"],
+        ["primary_event_id", primaryEventId === null ? "" : null],
+        ["primary_event_id", primaryEventId === "ev-1" ? "EV-1" : "ev-1"],
       ];
       for (const drift of changes) {
         sqlite.exec("DELETE FROM videos; DELETE FROM probe");
-        sqlite.prepare("INSERT INTO videos VALUES (?, ?, ?, ?, ?)").run("video-1", 42, "individual", "public", creator);
+        sqlite.prepare("INSERT INTO videos VALUES (?, ?, ?, ?, ?, ?)").run("video-1", 42, "individual", "public", creator, primaryEventId);
         if (drift) sqlite.prepare("UPDATE videos SET " + drift[0] + "=? WHERE id='video-1'").run(drift[1]);
-        const before = sqlite.prepare("SELECT *, hex(CAST(creator_x_user_id AS BLOB)) AS creator_hex FROM videos").get();
+        const before = sqlite.prepare("SELECT *, hex(CAST(creator_x_user_id AS BLOB)) AS creator_hex, hex(CAST(primary_event_id AS BLOB)) AS primary_event_hex FROM videos").get();
         sqlite.exec("BEGIN");
         sqlite.prepare("INSERT INTO probe VALUES ('member-write')").run();
         const result = sqlite.prepare("UPDATE videos SET collaboration_type=?, updated_at=? WHERE " + calls[0].query.sql)
@@ -81,7 +90,7 @@ test("MIG-0650 SA-085: Hono metadata CAS binds audited revision and fanout snaps
         assert.equal(result.changes, drift ? 0 : 1);
         if (drift) {
           sqlite.exec("ROLLBACK");
-          assert.deepEqual(sqlite.prepare("SELECT *, hex(CAST(creator_x_user_id AS BLOB)) AS creator_hex FROM videos").get(), before);
+          assert.deepEqual(sqlite.prepare("SELECT *, hex(CAST(creator_x_user_id AS BLOB)) AS creator_hex, hex(CAST(primary_event_id AS BLOB)) AS primary_event_hex FROM videos").get(), before);
           assert.equal(sqlite.prepare("SELECT count(*) AS n FROM probe").get().n, 0);
         } else {
           sqlite.exec("COMMIT");

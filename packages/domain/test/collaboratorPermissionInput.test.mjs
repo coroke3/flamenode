@@ -28,6 +28,16 @@ test("MIG-0650 shared upsert preserves CURRENT can_edit / notify defaults", () =
   );
   assert.equal(upsertSchema.parse({ ...base, can_edit: "0", notify: "1", x_user_id: "@A" }).can_edit, false);
   assert.equal(upsertSchema.parse({ ...base, x_user_id: "@A" }).x_user_id, "a");
+  assert.equal(upsertSchema.parse({ ...base, x_user_id: "" }).x_user_id, "");
+  assert.equal(upsertSchema.parse({ ...base, x_user_id: "   " }).x_user_id, "");
+  for (const invalidXId of ["@", "@@@", " @@@ "]) {
+    const parsed = upsertSchema.safeParse({ ...base, x_user_id: invalidXId });
+    assert.equal(parsed.success, false, `expected reject for ${JSON.stringify(invalidXId)}`);
+    assert.equal(
+      parsed.error.issues[0].message,
+      "X ID は英数字とアンダースコア20文字以内で入力してください。",
+    );
+  }
 });
 
 test("MIG-0650 shared canonical intent preparation rejects alias-collapsed duplicates", () => {

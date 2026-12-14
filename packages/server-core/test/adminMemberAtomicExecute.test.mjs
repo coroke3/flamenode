@@ -335,3 +335,24 @@ test("MIG-0650 U03bf actual measured 3+ read count enforces D1 50-query ceiling"
     name: "RangeError", message: "video_admin_member_atomic_execution_budget_exceeded",
   });
 });
+
+test("MIG-0650 U03bf rebindReadOnlyPlan rejects non-SQLWrapper statements before D1 batch", async () => {
+  let dbTouches = 0;
+  const noDb = new Proxy({}, {
+    get() { dbTouches++; throw new Error("non-SQLWrapper statement reached D1"); },
+  });
+  let wakes = 0;
+  const loadWakeHost = async () => { wakes++; throw new Error("unexpected wake"); };
+  const input = fixture();
+  await assert.rejects(
+    executeAdminMemberAtomicCandidate(
+      noDb,
+      input,
+      loadWakeHost,
+      { rebindReadOnlyPlan: true },
+    ),
+    { name: "RangeError", message: "video_admin_member_atomic_execution_invalid" },
+  );
+  assert.equal(dbTouches, 0);
+  assert.equal(wakes, 0);
+});

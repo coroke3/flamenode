@@ -44,7 +44,12 @@ import { sessionMiddleware } from "../../auth/session.ts";
 import { dbMiddleware } from "../../middleware/db.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { originGuardMiddleware, writeGuardMiddleware } from "../../middleware/writeOrigin.ts";
-import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
+import {
+  auditPreloaded,
+  BODY_TOO_LARGE_MESSAGE,
+  MAX_ADMIN_JSON_BODY_BYTES,
+  readAdminJsonBody,
+} from "../admin/body.ts";
 
 type Ctx = Context<AppEnv>;
 type AuthorizedVideo = NonNullable<Awaited<ReturnType<typeof loadAuthorizedPermissionVideo>>>;
@@ -66,12 +71,9 @@ export type VideoCollaboratorHost = {
 
 
 /**
- * Unmounted future host wiring: origin (without D1) -> session -> identity/TOS
- * -> CostGuard(edit_video) -> Drizzle. The active router does not import this.
+ * Default host wiring mounted by createVideosRoutes (commit c7e9717b):
+ * origin (without D1) -> session -> identity/TOS -> CostGuard(edit_video) -> Drizzle.
  * All denied requests receive no-store, including a failed origin/session.
- *
- * Exposed alongside the candidate routes so a later owner can validate and
- * mount one reviewed guard stack instead of reassembling it ad hoc.
  */
 export function createDefaultVideoCollaboratorHost(
   options: { session?: MiddlewareHandler<AppEnv> } = {},
@@ -145,7 +147,13 @@ function videoIdMatches(body: Record<string, unknown>, pathId: string): boolean 
 }
 
 function hasCompleteWriteContext(c: Ctx): boolean {
-  return Boolean(c.get("user") && c.get("db") && c.get("auditSettings") && c.get("actorSnapshotJsonById"));
+  const actor = c.get("user");
+  return Boolean(
+    actor &&
+    c.get("db") &&
+    c.get("auditSettings") &&
+    c.get("actorSnapshotJsonById")?.[actor.id],
+  );
 }
 
 /**
@@ -300,7 +308,17 @@ async function executePermissionWrite(
   }
 }
 
+const JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?[ \t]*$/i;
+
+function hasJsonContentType(c: Ctx): boolean {
+  const contentType = c.req.header("content-type");
+  return typeof contentType === "string" && JSON_CONTENT_TYPE_RE.test(contentType);
+}
+
 async function parseBody(c: Ctx) {
+  if (!hasJsonContentType(c)) {
+    return { ok: false as const, response: failure(c, 400, "入力エラー") };
+  }
   let read: Awaited<ReturnType<typeof readAdminJsonBody>>;
   try {
     read = await readAdminJsonBody(c.req.raw);
@@ -316,6 +334,58 @@ async function parseBody(c: Ctx) {
     return { ok: false as const, response: failure(c, 400, "入力エラー") };
   }
   return { ok: true as const, value: read.value };
+}
+
+async function parseDeleteBody(c: Ctx) {
+  const request = c.req.raw;
+  if (request.body === null) {
+    return { ok: true as const, value: {} as Record<string, unknown> };
+  }
+  const declared = request.headers.get("content-length");
+  const declaredLength = declared !== null ? Number(declared) : NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_ADMIN_JSON_BODY_BYTES) {
+    return { ok: false as const, response: failure(c, 413, BODY_TOO_LARGE_MESSAGE) };
+  }
+  if (!hasJsonContentType(c) && Number.isFinite(declaredLength) && declaredLength > 0) {
+    return { ok: false as const, response: failure(c, 400, "入力エラー") };
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_ADMIN_JSON_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false as const, response: failure(c, 413, BODY_TOO_LARGE_MESSAGE) };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false as const, response: failure(c, 400, "入力エラー") };
+  }
+  if (total === 0) {
+    return { ok: true as const, value: {} as Record<string, unknown> };
+  }
+  if (!hasJsonContentType(c)) {
+    return { ok: false as const, response: failure(c, 400, "入力エラー") };
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? { ok: true as const, value: parsed as Record<string, unknown> }
+      : { ok: false as const, response: failure(c, 400, "入力エラー") };
+  } catch {
+    return { ok: false as const, response: failure(c, 400, "入力エラー") };
+  }
 }
 
 /**
@@ -358,10 +428,13 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
     if (!hasCompleteWriteContext(c) || !actor || !db) {
       return failure(c, 503, "書込認証を確認できませんでした。");
     }
+    if (body.value.edit_privilege_mode !== undefined && typeof body.value.edit_privilege_mode !== "string") {
+      return failure(c, 400, "入力エラー");
+    }
     try {
       const video = await loadAuthorizedPermissionVideo(
         db, { id: actor.id, role: actor.role ?? null }, videoId,
-        typeof body.value.edit_privilege_mode === "string" ? body.value.edit_privilege_mode : "",
+        body.value.edit_privilege_mode ?? "",
       );
       if (!video) return failure(c, 404, "対象作品が見つからない、または権限がありません。");
       const subject = await resolvePermissionSubjectXUserId(
@@ -383,12 +456,9 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
     }
   });
   routes.delete("/:videoId/collaborators/:xUserId", host.writeGuard, async (c) => {
-    let bodyValue: Record<string, unknown> = {};
-    if (c.req.raw.body !== null) {
-      const body = await parseBody(c);
-      if (!body.ok) return body.response;
-      bodyValue = body.value;
-    }
+    const body = await parseDeleteBody(c);
+    if (!body.ok) return body.response;
+    const bodyValue = body.value;
     const videoId = c.req.param("videoId");
     // HTTP resource identity must not change under legacy FormData trimming.
     if (!isValidAdminVideoMemberPathId(videoId)) {
@@ -412,11 +482,11 @@ export function createVideoCollaboratorRoutes(host: VideoCollaboratorHost): Hono
     if (!hasCompleteWriteContext(c) || !actor || !db) {
       return failure(c, 503, "書込認証を確認できませんでした。");
     }
+    if (bodyValue.edit_privilege_mode !== undefined && typeof bodyValue.edit_privilege_mode !== "string") {
+      return failure(c, 400, "入力エラー");
+    }
     try {
-      const privilegeMode =
-        typeof bodyValue.edit_privilege_mode === "string"
-          ? bodyValue.edit_privilege_mode
-          : (c.req.query("edit_privilege_mode") ?? "");
+      const privilegeMode = bodyValue.edit_privilege_mode ?? (c.req.query("edit_privilege_mode") ?? "");
       const video = await loadAuthorizedPermissionVideo(
         db, { id: actor.id, role: actor.role ?? null }, parsed.videoId, privilegeMode,
       );

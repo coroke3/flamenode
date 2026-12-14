@@ -41,7 +41,7 @@ type MemberAtomicPlan = {
  */
 export type AdminMemberAuthorizedTarget = Pick<
   typeof videos.$inferSelect,
-  "id" | "collaboration_type" | "creator_x_user_id" | "updated_at"
+  "id" | "collaboration_type" | "creator_x_user_id" | "primary_event_id" | "updated_at"
 > & {
   visibility_status:
     | "draft" | "pending" | "public" | "limited"
@@ -185,6 +185,10 @@ export async function assembleAdminVideoMemberAtomicPlan(
     input.target.updated_at < 0 ||
     (input.target.creator_x_user_id !== null &&
       typeof input.target.creator_x_user_id !== "string") ||
+    (input.target.primary_event_id !== null &&
+      (typeof input.target.primary_event_id !== "string" ||
+        !input.target.primary_event_id ||
+        input.target.primary_event_id.trim() !== input.target.primary_event_id)) ||
     typeof input.actorUserId !== "string" || !input.actorUserId ||
     typeof input.isCollab !== "boolean" ||
     !Array.isArray(input.members) ||
@@ -323,6 +327,7 @@ export async function assembleAdminVideoMemberAtomicPlan(
     authorizedSnapshot: {
       visibilityStatus: input.target.visibility_status,
       creatorXUserId: input.target.creator_x_user_id,
+      primaryEventId: input.target.primary_event_id,
     },
   });
   const plan: MemberAtomicPlan = {

@@ -13,6 +13,9 @@ import { buildStaticRebuildQueueBatch } from "../src/staticRebuild/enqueue.ts";
 import {
   executeAdminMemberAtomicCandidate,
 } from "../src/video/adminMemberAtomicExecute.ts";
+import {
+  buildVideoMemberWriteMutationBatch,
+} from "../src/video/memberWriteMutationBatch.ts";
 
 const migrations = new URL("../../../migrations/", import.meta.url);
 function world() {
@@ -263,4 +266,103 @@ test("MIG-0650 U03bh failed durable Queue statement rolls back member mutation w
     assert.equal(count(w.sqlite, "audit_logs"), 0);
     assert.equal(wakeCalls, 0);
   } finally { w.sqlite.close(); }
+});
+
+test("MIG-0650 Finding #2 managed-chapter CAS rolls back on same-second label edit or extra :member: insert", async () => {
+  const seed = (sqlite) => {
+    sqlite.prepare(
+      "INSERT INTO video_members (" +
+      "id, video_id, x_user_id, name, role, comment, order_index, can_edit," +
+      "is_public_member, edit_granted_by_auth_user_id, edit_granted_at, edit_updated_at" +
+      ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run("m1", "video-1", "alice", "Alice", null, null, 0, 0, 1, null, null, null);
+    sqlite.prepare(
+      "INSERT INTO video_chapters (" +
+      "id, video_id, x_user_id, chapter_time, chapter_label, note, visibility, created_at, updated_at" +
+      ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).run("m1:member:0", "video-1", "alice", 12, "Initial", null, "public", 100, 200);
+  };
+  const memberRow = {
+    id: "m1", video_id: "video-1", x_user_id: "alice", name: "Alice",
+    role: null, comment: null, order_index: 0, can_edit: 0,
+    is_public_member: 1, edit_granted_by_auth_user_id: null,
+    edit_granted_at: null, edit_updated_at: null,
+  };
+  const existingChapter = {
+    id: "m1:member:0", video_id: "video-1", x_user_id: "alice",
+    chapter_time: 12, chapter_label: "Initial", note: null,
+    visibility: "public", created_at: 100, updated_at: 200,
+  };
+  const nextChapter = { ...existingChapter, chapter_label: "Planned", updated_at: 200 };
+
+  for (const drift of ["label-edit", "extra-insert"]) {
+    const w = world();
+    try {
+      seed(w.sqlite);
+      const mutation = buildVideoMemberWriteMutationBatch(w.db, {
+        videoId: "video-1",
+        beforeSnapshotRows: [memberRow],
+        afterSnapshotRows: [memberRow],
+        existingPublicCount: 1,
+        hiddenCarryRows: [],
+        newXUsers: [],
+        existingManagedChapters: [existingChapter],
+        nextManagedChapters: [nextChapter],
+        membersChanged: false,
+        chaptersChanged: true,
+      });
+      const targets = [{
+        targetType: "video", targetId: "video-1",
+        reason: "video_members_update", requestedByUserId: "admin-1",
+      }];
+      const queuePlan = await buildStaticRebuildQueueBatch(w.db, targets);
+      const plan = {
+        statements: [...mutation.statements, ...queuePlan.statements],
+        expectedChanges: [...mutation.expectedChanges, ...queuePlan.expectedChanges],
+        audits: [{
+          table_name: "video_chapters_set",
+          target_id: "video-1", operation: "MERGE",
+          actor_user_id: "admin-1", strict: true,
+          before: { id: "video-1", rows: [existingChapter] },
+          after: { id: "video-1", rows: [nextChapter] },
+        }],
+      };
+      if (drift === "label-edit") {
+        w.sqlite.prepare(
+          "UPDATE video_chapters SET chapter_label = 'Concurrent', updated_at = 200 WHERE id = 'm1:member:0'"
+        ).run();
+      } else {
+        w.sqlite.prepare(
+          "INSERT INTO video_chapters (" +
+          "id, video_id, x_user_id, chapter_time, chapter_label, note, visibility, created_at, updated_at" +
+          ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).run("m1:member:1", "video-1", "alice", 24, "Extra", null, "public", 200, 200);
+      }
+      let wakeCalls = 0;
+      await assert.rejects(
+        executeAdminMemberAtomicCandidate(w.db, {
+          assembly: {
+            plan, queue: queuePlan, targets, noOp: false,
+            budget: inspectVideoAtomicWritePlanBudget(plan),
+          },
+          videoId: "video-1", actorUserId: "admin-1",
+          callerQueryCount: 3, preloaded: w.preloaded,
+        }, async () => {
+          wakeCalls++; return disabledWake();
+        }),
+      );
+      assert.equal(w.stats.batches, 1);
+      assert.equal(wakeCalls, 0);
+      assert.equal(count(w.sqlite, "audit_logs"), 0);
+      assert.equal(count(w.sqlite, "static_rebuild_queue"), 0);
+      if (drift === "label-edit") {
+        assert.equal(
+          w.sqlite.prepare("SELECT chapter_label FROM video_chapters WHERE id = 'm1:member:0'").get().chapter_label,
+          "Concurrent",
+        );
+      } else {
+        assert.equal(count(w.sqlite, "video_chapters"), 2);
+      }
+    } finally { w.sqlite.close(); }
+  }
 });

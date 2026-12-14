@@ -95,3 +95,36 @@ test("SA-082 normal owner requires approved linked creator X; role alone is neve
     assert.equal(await loadAuthorizedPermissionVideo(f.db, actor, "v1", "normal"), null);
   } finally { f.sqlite.close(); }
 });
+
+test("SA-082 trims admin mode and resolves event staff video.permissions without fallback", async () => {
+  const f = fixture();
+  try {
+    const admin = { id: "admin", role: "admin" };
+    assert.equal(
+      (await loadAuthorizedPermissionVideo(f.db, admin, "v1", " admin "))?.privilegeMode,
+      "admin",
+    );
+
+    const staff = { id: "staff-1", role: "user" };
+    f.sqlite.exec(`
+      INSERT INTO videos VALUES ('v2','Event Video','ev1','bob',NULL,'private');
+      INSERT INTO x_users VALUES ('carol', 'approved');
+      INSERT INTO x_user_account_links VALUES ('staff-1', 'carol');
+      INSERT INTO event_staff VALUES ('ev1', 'carol', 'reviewer', NULL);
+    `);
+    assert.equal(await loadAuthorizedPermissionVideo(f.db, staff, "v2", "event"), null);
+    assert.equal(await loadAuthorizedPermissionVideo(f.db, staff, "v2", ""), null);
+
+    f.sqlite.exec(
+      "UPDATE event_staff SET permission_preset='manager' WHERE event_id='ev1' AND x_user_id='carol'",
+    );
+    assert.equal(
+      (await loadAuthorizedPermissionVideo(f.db, staff, "v2", "event"))?.privilegeMode,
+      "event",
+    );
+    assert.equal(
+      (await loadAuthorizedPermissionVideo(f.db, staff, "v2", ""))?.privilegeMode,
+      "event",
+    );
+  } finally { f.sqlite.close(); }
+});

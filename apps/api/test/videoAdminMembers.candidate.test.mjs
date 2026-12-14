@@ -575,6 +575,10 @@ test("MIG-0650 U03g privileged PUT only accepts application/json media type befo
     ["application/x-www-form-urlencoded", "is_collab=true"],
     ["application/vnd.api+json", JSON.stringify(valid())],
     ["multipart/form-data; boundary=abc", JSON.stringify(valid())],
+    ["application/json; charset=latin1", JSON.stringify(valid())],
+    ["application/json; charset=utf-16", JSON.stringify(valid())],
+    ["application/json; charset=utf-8; foo=bar", JSON.stringify(valid())],
+    ["application/json;", JSON.stringify(valid())],
   ];
   for (const [contentType, body] of invalid) {
     const res = await f.request(endpoint, body, {
@@ -588,11 +592,13 @@ test("MIG-0650 U03g privileged PUT only accepts application/json media type befo
     assert.equal(res.headers.get("cache-control"), "private, no-store");
   }
 
-  const accepted = await f.request(endpoint, valid(), {
-    headers: { "content-type": "application/json; charset=UTF-8" },
-  });
-  assert.equal(accepted.status, 501, "valid JSON media type still cannot write until authorized writer exists");
-  assert.deepEqual(f.stats(), { invoked: 5, prematureDb: 0 });
+  for (const contentType of ["application/json; charset=UTF-8", 'application/json; charset="utf-8"']) {
+    const accepted = await f.request(endpoint, valid(), {
+      headers: { "content-type": contentType },
+    });
+    assert.equal(accepted.status, 501, "valid JSON media type still cannot write until authorized writer exists");
+  }
+  assert.deepEqual(f.stats(), { invoked: 10, prematureDb: 0 });
 });
 
 
@@ -2288,6 +2294,8 @@ test("MIG-0650 U03cp SELECT-only D1 meter handles quoted semicolons, escaped/unc
       "SELECT `a'b`; DELETE FROM videos -- '",
       "SELECT [a'b]; DELETE FROM videos -- '",
       'SELECT "unclosed',
+      "SELECT 1\u0000; DELETE FROM videos",
+      "SELECT 'a\u0000b' AS v",
     ];
     for (const sql of forbidden) {
       assert.throws(() => meter.binding.prepare(sql), {
@@ -2752,4 +2760,64 @@ test("MIG-0650 U03 SA-085 rejects a partially consumed request before target loo
       assert.deepEqual(tables.map(s.count), before);
     } finally { s.sqlite.close(); }
   }
+});
+
+
+test("MIG-0650 SA-085 rejects custom host exposing both previewCanonicalPlan and commitCanonicalPlan", async () => {
+  let invoked = 0;
+  const res = await createVideoAdminMembersPreflightRoutes({
+    writeGuard: async (c, next) => {
+      c.set("user", { id: "u_admin", role: "admin" });
+      c.set("db", {});
+      c.set("auditSettings", {});
+      c.set("actorSnapshotJsonById", { u_admin: "{}" });
+      await next();
+    },
+    loadAuthorizedVideo: async (_c, videoId) => ({
+      id: videoId, collaboration_type: "individual", visibility_status: "public",
+      creator_x_user_id: "x_owner", youtube_video_id: null, primary_event_id: null,
+      updated_at: 1, public_member_count: 0, linked_event_ids_json: "[]",
+    }),
+    previewCanonicalPlan: async () => { invoked++; },
+    commitCanonicalPlan: async () => { invoked++; return { committed: true, pendingPublicReflection: true }; },
+  }).request(endpoint, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(valid()),
+  });
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await res.json(), {
+    ok: false,
+    message: "参加者設定の保存方法を確認できませんでした。",
+  });
+  assert.equal(invoked, 0);
+});
+
+test("MIG-0650 SA-085 private video committed save omits pendingPublicReflection and preserves youtubeVideoId/eventId", async () => {
+  const s = realGuardFixture({ enableAtomicCandidateWrite: true });
+  try {
+    s.sqlite.prepare(
+      "UPDATE videos SET visibility_status = 'private', youtube_video_id = 'yt_priv_123', primary_event_id = 'ev_priv_1' WHERE id = 'v_two'",
+    ).run();
+    const res = await s.send({
+      is_collab: ["true"],
+      members_json: JSON.stringify([{
+        name: "Owner", x_user_id: "x_owner", role: "", comment: "",
+        chapters: [{ time: "0:12", label: "Owner", note: "Checked" }],
+      }]),
+    }, SITE, "/api/videos/v_two/members");
+    assert.equal(res.status, 200, await res.clone().text());
+    const payload = await res.json();
+    assert.deepEqual(payload, {
+      ok: true,
+      message: "参加者設定を保存しました。",
+      videoId: "v_two",
+      youtubeVideoId: "yt_priv_123",
+      eventId: "ev_priv_1",
+    });
+    assert.equal("pendingPublicReflection" in payload, false);
+    assert.equal(s.d1.stats.batches, 1);
+    assert.equal(s.count("static_rebuild_queue"), 0);
+  } finally { s.sqlite.close(); }
 });

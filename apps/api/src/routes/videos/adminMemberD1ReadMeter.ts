@@ -1,5 +1,5 @@
 /**
- * MIG-0650 U03bm — UNMOUNTED SA-085 request-local D1 READ meter.
+ * MIG-0650 U03bm — SA-085 request-local D1 READ meter (used by mounted adminMembers.ts).
  *
  * A future Hono host must install binding at the very beginning of its
  * authenticated guard chain, BEFORE the actor, CostGuard, target video,
@@ -53,7 +53,8 @@ function hasUnquotedSemicolonOrComment(sql: string): boolean {
 }
 
 function assertReadOnlySql(sql: string): void {
-  if (typeof sql !== "string" || !/^\s*select\b/i.test(sql) ||
+  if (typeof sql !== "string" || sql.includes("\u0000") ||
+      !/^\s*select\b/i.test(sql) ||
       hasUnquotedSemicolonOrComment(sql) ||
       // SQLite may expose side-effect functions through SELECT, including
       // quoted function identifiers. SA-085 only runs fixed D1 lookup SQL;

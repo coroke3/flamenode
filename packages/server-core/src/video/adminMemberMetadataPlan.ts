@@ -30,6 +30,7 @@ export function buildAdminVideoMemberMetadataPlan(
     authorizedSnapshot?: {
       visibilityStatus: string;
       creatorXUserId: string | null;
+      primaryEventId: string | null;
     };
   },
 ): {
@@ -42,7 +43,7 @@ export function buildAdminVideoMemberMetadataPlan(
   }
   const { target, nextCollaborationType, now, actorUserId, authorizedSnapshot } = input;
   // The Hono candidate derives the audit and public rebuild effects from
-  // this target snapshot. A concurrent metadata/visibility/creator edit
+  // this target snapshot. A concurrent metadata/visibility/creator/primary-event edit
   // must not pass merely because UPDATE by ID still changes one row.
   // Keep the same UPDATE and existing exact changes() rollback assertion.
   // CURRENT's existing caller deliberately retains its original predicate.
@@ -54,6 +55,7 @@ export function buildAdminVideoMemberMetadataPlan(
         sql`${videos.collaboration_type} COLLATE BINARY IS ${target.collaboration_type}`,
         sql`${videos.visibility_status} COLLATE BINARY IS ${authorizedSnapshot.visibilityStatus}`,
         sql`${videos.creator_x_user_id} COLLATE BINARY IS ${authorizedSnapshot.creatorXUserId}`,
+        sql`${videos.primary_event_id} COLLATE BINARY IS ${authorizedSnapshot.primaryEventId}`,
       );
   return {
     statements: [

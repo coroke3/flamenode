@@ -30,6 +30,7 @@ import { managedChapterRowsEqual } from "./memberChapterAudit.ts";
 import {
   buildVideoChapterBulkDeleteSql,
   buildVideoChapterBulkInsertSql,
+  buildVideoManagedChapterSetGuardSql,
   managedChapterOwnerMatcher,
 } from "./memberChapterSql.ts";
 
@@ -146,8 +147,10 @@ export function buildVideoMemberWriteMutationBatch(
   // unrelated editorial chapters). When chapters change, bind every old ID
   // to the authorized public before-snapshot and every new ID to the
   // after-snapshot member whose canonical :member:<index> key it represents.
+  const beforeMemberIds = chaptersChanged
+    ? beforeSnapshotRows.map(row => row.id)
+    : [];
   if (chaptersChanged) {
-    const beforeMemberIds = beforeSnapshotRows.map(row => row.id);
     const nextChapterCountByMemberId = new Map<string, number>();
     // Reuse the full-set guard's literal owner matcher, including its legacy
     // fallback. This only validates the plan; it does not wire the guard SQL.
@@ -225,6 +228,20 @@ export function buildVideoMemberWriteMutationBatch(
 
   if (hiddenCarryRows.length > 0) {
     statements.push(db.run(buildHiddenCarryRowsGuardSql(videoId, hiddenCarryRows)));
+    expectedChanges.push(null);
+  }
+  // Guard the full managed-chapter set before any DML when chapters change.
+  // Adds 1 statement and 0 changes() assertions to the D1 batch budget.
+  if (chaptersChanged) {
+    statements.push(
+      db.run(
+        buildVideoManagedChapterSetGuardSql(
+          videoId,
+          beforeMemberIds,
+          existingManagedChapters,
+        ),
+      ),
+    );
     expectedChanges.push(null);
   }
   if (newXUsers.length > 0) {

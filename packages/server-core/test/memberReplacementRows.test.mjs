@@ -195,9 +195,9 @@ test("MIG-0650 U03d-2g: indexed X-ID and name-fallback projections retain first 
     [[member("Alice new", "@ALICE"), member("Other", "outsider"), member("Second", "OUTSIDER")],
       ["first", "vm_generated_1", "vm_generated_2"], ["hidden-granter", null, null], ["outsider"]],
     [[member("alice"), member("beta"), member("No match")],
-      ["first", "named", "vm_generated_1"], ["first-granter", "name-granter", null], []],
+      ["vm_generated_1", "named", "vm_generated_2"], [null, "name-granter", null], []],
     [[member("Alice new", "alice"), member("beta", " "), member("alice")],
-      ["first", "named", "first"], ["hidden-granter", "name-granter", "first-granter"], []],
+      ["first", "named", "vm_generated_1"], ["hidden-granter", "name-granter", null], []],
   ];
   for (const [submitted, ids, granters, pending] of inputs) {
     const members = Object.freeze(submitted.map(Object.freeze));
@@ -213,4 +213,65 @@ test("MIG-0650 U03d-2g: indexed X-ID and name-fallback projections retain first 
     assert.deepEqual([...known], ["alice"]);
     assert.deepEqual([...carry], [["alice", hidden]]);
   }
+});
+
+test("MIG-0650: X-linked member and X-less member sharing a name get distinct IDs", () => {
+  const aliceLinked = row("vm_alice", {
+    x_user_id: "alice", name: "Alice", can_edit: 1,
+    edit_granted_by_auth_user_id: "granter-1", edit_granted_at: 100, edit_updated_at: 101,
+  });
+  const result = build({
+    existingPublic: [aliceLinked],
+    existingXIds: new Set(["alice"]),
+    permissionCarryByXId: new Map([["alice", aliceLinked]]),
+    members: [member("Alice", "alice"), member("Alice", "")],
+  });
+  assert.deepEqual(result.nextMembers.map(value => value.id), ["vm_alice", "vm_generated_1"]);
+  assert.equal(result.nextMembers[0].x_user_id, "alice");
+  assert.equal(result.nextMembers[0].can_edit, 1);
+  assert.equal(result.nextMembers[1].x_user_id, null);
+  assert.equal(result.nextMembers[1].can_edit, 0);
+  assert.equal(result.nextMembers[1].edit_granted_by_auth_user_id, null);
+  assert.equal(result.nextMembers[1].edit_granted_at, null);
+  assert.equal(result.nextMembers[1].edit_updated_at, null);
+  assert.equal(result.generated, 1);
+});
+
+test("MIG-0650: duplicate X-less NFKC-equivalent names consume FIFO queue without reusing IDs", () => {
+  const existingGuest = row("vm_guest_1", {
+    x_user_id: null, name: "Guest", can_edit: 1,
+    edit_granted_by_auth_user_id: "guest-granter", edit_granted_at: 50, edit_updated_at: 51,
+  });
+  const result = build({
+    existingPublic: [existingGuest],
+    members: [member("Guest", ""), member("Ｇｕｅｓｔ", "")],
+  });
+  assert.deepEqual(result.nextMembers.map(value => value.id), ["vm_guest_1", "vm_generated_1"]);
+  assert.equal(result.nextMembers[0].can_edit, 1);
+  assert.equal(result.nextMembers[0].edit_granted_by_auth_user_id, "guest-granter");
+  assert.equal(result.nextMembers[1].can_edit, 0);
+  assert.equal(result.nextMembers[1].edit_granted_by_auth_user_id, null);
+  assert.equal(result.nextMembers[1].edit_granted_at, null);
+  assert.equal(result.nextMembers[1].edit_updated_at, null);
+  assert.equal(result.generated, 1);
+});
+
+test("MIG-0650: removing X-linked Alice while adding X-less Alice does not transfer ID or edit rights", () => {
+  const aliceLinked = row("vm_alice", {
+    x_user_id: "alice", name: "Alice", can_edit: 1,
+    edit_granted_by_auth_user_id: "admin-1", edit_granted_at: 200, edit_updated_at: 201,
+  });
+  const result = build({
+    existingPublic: [aliceLinked],
+    existingXIds: new Set(["alice"]),
+    permissionCarryByXId: new Map([["alice", aliceLinked]]),
+    members: [member("Alice", "")],
+  });
+  assert.deepEqual(result.nextMembers.map(value => value.id), ["vm_generated_1"]);
+  assert.equal(result.nextMembers[0].x_user_id, null);
+  assert.equal(result.nextMembers[0].can_edit, 0);
+  assert.equal(result.nextMembers[0].edit_granted_by_auth_user_id, null);
+  assert.equal(result.nextMembers[0].edit_granted_at, null);
+  assert.equal(result.nextMembers[0].edit_updated_at, null);
+  assert.equal(result.generated, 1);
 });

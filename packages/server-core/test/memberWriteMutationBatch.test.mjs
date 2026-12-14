@@ -133,9 +133,10 @@ test("MIG-0650 U03d-2j: chapter-only update never deletes/reinserts public membe
     nextManagedChapters: [chapter("stable:member:0", { chapter_label: "Changed" })],
     chaptersChanged: true,
   });
-  assert.deepEqual(b.expectedChanges, [null, 1, 1]);
-  assert.match(b.queries[1].sql, /DELETE FROM video_chapters/);
-  assert.match(b.queries[2].sql, /INSERT INTO video_chapters/);
+  assert.deepEqual(b.expectedChanges, [null, null, 1, 1]);
+  assert.match(b.queries[1].sql, /SELECT CASE/);
+  assert.match(b.queries[2].sql, /DELETE FROM video_chapters/);
+  assert.match(b.queries[3].sql, /INSERT INTO video_chapters/);
   assert.ok(b.queries.every(q => !/INSERT INTO video_members|DELETE FROM video_members/i.test(q.sql)));
 });
 
@@ -151,16 +152,17 @@ test("MIG-0650 U03d-2j: combined operation maintains CURRENT ordering and exact 
     nextManagedChapters: [chapter("pub_next:member:0")],
     chaptersChanged: true,
   });
-  assert.deepEqual(b.expectedChanges, [null, null, 1, 1, 1, 2, 1, 1]);
+  assert.deepEqual(b.expectedChanges, [null, null, null, 1, 1, 1, 2, 1, 1]);
   const sqlTexts = b.queries.map(q => q.sql);
   assert.match(sqlTexts[0], /SELECT CASE/);
   assert.match(sqlTexts[1], /SELECT CASE/);
-  assert.match(sqlTexts[2], /INSERT INTO x_users/);
-  assert.match(sqlTexts[3], /DELETE FROM "?video_members"?/i);
+  assert.match(sqlTexts[2], /SELECT CASE/);
+  assert.match(sqlTexts[3], /INSERT INTO x_users/);
   assert.match(sqlTexts[4], /DELETE FROM "?video_members"?/i);
-  assert.match(sqlTexts[5], /INSERT INTO video_members/);
-  assert.match(sqlTexts[6], /DELETE FROM video_chapters/);
-  assert.match(sqlTexts[7], /INSERT INTO video_chapters/);
+  assert.match(sqlTexts[5], /DELETE FROM "?video_members"?/i);
+  assert.match(sqlTexts[6], /INSERT INTO video_members/);
+  assert.match(sqlTexts[7], /DELETE FROM video_chapters/);
+  assert.match(sqlTexts[8], /INSERT INTO video_chapters/);
 });
 
 test("MIG-0650 U03d-2j: a stale CAS inside one SQLite transaction rolls back a preceding write", () => {
@@ -263,7 +265,7 @@ test("MIG-0650 U03aj fail-closes cross-video member/chapter rows before D1 plann
     membersChanged: true,
     chaptersChanged: true,
   });
-  assert.deepEqual(good.expectedChanges, [null, null, 1, 1, 1, 1, 1],
+  assert.deepEqual(good.expectedChanges, [null, null, null, 1, 1, 1, 1, 1],
     "same-video CURRENT atomic mutation ordering is preserved");
 });
 
@@ -316,7 +318,7 @@ test("MIG-0650 U03ak public replacement count must match the authorized read sna
     nextManagedChapters: [chapter("stable:member:0", { chapter_label: "New" })],
     membersChanged: false, chaptersChanged: true,
   });
-  assert.deepEqual(chapterOnly.expectedChanges, [null, 1, 1]);
+  assert.deepEqual(chapterOnly.expectedChanges, [null, null, 1, 1]);
 });
 
 
@@ -576,9 +578,10 @@ test("MIG-0650 U03aq rejects same-video but unowned managed chapter DML before a
       chapter("pub_new:member:0"), chapter("pub_new:member:1"),
     ],
   });
-  assert.deepEqual(allowed.expectedChanges, [null, 1, 1, 2, 2]);
-  assert.match(allowed.queries[3].sql, /DELETE FROM video_chapters/);
-  assert.match(allowed.queries[4].sql, /INSERT INTO video_chapters/);
+  assert.deepEqual(allowed.expectedChanges, [null, null, 1, 1, 2, 2]);
+  assert.match(allowed.queries[1].sql, /SELECT CASE/);
+  assert.match(allowed.queries[4].sql, /DELETE FROM video_chapters/);
+  assert.match(allowed.queries[5].sql, /INSERT INTO video_chapters/);
 });
 
 test("MIG-0650 U03ar pending X profiles must belong to authorized next public members", () => {
@@ -689,7 +692,7 @@ test("MIG-0650 SA-085: indexed owner validation preserves nested and legacy chap
     chapter("旧:legacy:owner:member:1", { x_user_id: "carol" }),
     chapter(" spaced :member:2", { x_user_id: "dan" })];
   const plan = build({ ...base, existingManagedChapters: old, nextManagedChapters: next });
-  assert.deepEqual(plan.expectedChanges, [null, old.length, next.length]);
+  assert.deepEqual(plan.expectedChanges, [null, null, old.length, next.length]);
   for (const invalid of [
     chapter("root:member:inner:member:29", { x_user_id: "alice" }),
     chapter("root:member:inner:member:30", { x_user_id: "bob" }),
@@ -715,6 +718,7 @@ test("MIG-0650 SA-085: indexed owner validation preserves nested and legacy chap
     nextManagedChapters: maxChapters, chaptersChanged: true,
   });
   assert.equal(max.expectedChanges[0], null);
-  assert.equal(max.expectedChanges.slice(1).reduce((sum, count) => sum + count, 0), 3000);
-  assert.ok(max.queries.slice(1).every(q => /INSERT INTO video_chapters/i.test(q.sql)));
+  assert.equal(max.expectedChanges[1], null);
+  assert.equal(max.expectedChanges.slice(2).reduce((sum, count) => sum + count, 0), 3000);
+  assert.ok(max.queries.slice(2).every(q => /INSERT INTO video_chapters/i.test(q.sql)));
 });

@@ -1,10 +1,10 @@
 /**
- * MIG-0650 U03k: SA-085-only JSON body ceiling for the UNMOUNTED Hono
- * candidate. The shared admin JSON reader remains capped at 64KiB.
+ * MIG-0650 U03k: SA-085-only JSON body ceiling for the mounted Hono
+ * route (commit c7e9717b). The shared admin JSON reader remains capped at 64KiB.
  *
  * The measured valid CURRENT 100 members × 30 chapters fixture is ~155KiB.
  * 256KiB is only a bounded intermediate compatibility policy, NOT proof that
- * all legal max-length labels/notes fit a Worker budget. Review before mount.
+ * all legal max-length labels/notes fit a Worker budget.
  */
 import type { AdminJsonBody } from "../admin/body.ts";
 

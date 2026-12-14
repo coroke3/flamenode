@@ -552,4 +552,54 @@ if (runTestWithTsx(import.meta.url)) {
       }
     } finally { sqlite.close(); }
   });
+
+  test("MIG-0650 SA-085 rejects >100 submitted members before any D1 read", async () => {
+    const sqlite = createDatabase();
+    try {
+      const calls = [];
+      const members = Array.from({ length: 101 }, (_, i) => ({
+        name: "Member " + i, xUserId: null, role: "", comment: "",
+      }));
+      await assert.rejects(
+        () => buildReplaceVideoMembersPlan(makeDb(sqlite, calls), {
+          videoId: "video-1", members, actorUserId: "operator-1",
+        }),
+        /video_member_limit_exceeded/,
+      );
+      assert.equal(calls.length, 0);
+    } finally { sqlite.close(); }
+  });
+
+  test("MIG-0650 SA-085 rejects corrupt fused chapter and carry snapshots", async () => {
+    const sqlite = createDatabase();
+    try {
+      const badFusedDb = drizzle(async () => ({
+        rows: [[9, 1, "m1", "video-1", "alice", "Alice", null, null, 0, 1, 0, null, null, null, null, null, null, null, null, null]],
+      }));
+      await assert.rejects(
+        () => buildReplaceVideoMembersPlan(badFusedDb, {
+          videoId: "video-1", members: [], actorUserId: "operator-1", fusePublicChapterRead: true,
+        }),
+        /video_member_chapter_snapshot_invalid/,
+      );
+
+      const calls = [];
+      const badCarryDb = drizzle(async (query) => {
+        calls.push(query);
+        if (/FROM\s+video_members/i.test(query) && /'carry'/i.test(query)) {
+          return { rows: [["corrupt", "m1", "video-1", "alice", "Alice", null, null, 0, 0, 0, null, null, null]] };
+        }
+        return { rows: [] };
+      });
+      await assert.rejects(
+        () => buildReplaceVideoMembersPlan(badCarryDb, {
+          videoId: "video-1",
+          members: [{ name: "Alice", xUserId: "alice", role: "", comment: "" }],
+          actorUserId: "operator-1",
+        }),
+        /video_member_carry_snapshot_invalid/,
+      );
+      assert.ok(calls.some((q) => /'carry'/i.test(q)));
+    } finally { sqlite.close(); }
+  });
 }

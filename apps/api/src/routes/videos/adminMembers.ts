@@ -33,6 +33,8 @@ import type { ValidatedMemberSubmission } from "@flamenode/domain/video/adminMem
 
 type Ctx = Context<AppEnv>;
 
+const COMPLETE_JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?[ \t]*$/i;
+
 /** Authoritative, bounded D1 snapshot required for future SA-085 CAS/audit/Queue. */
 export type AdminVideoMemberTarget = {
   id: string;
@@ -93,8 +95,9 @@ export type VideoAdminMembersPreflightHost = {
     eventIds: readonly string[];
   }) => Promise<void>;
   /**
-   * UNMOUNTED test/review-only opt-in: execute the audited D1 batch after
-   * sealing the authenticated read-meter. Never installed by default.
+   * Execute the audited D1 batch after sealing the authenticated read-meter.
+   * Installed by default on the mounted router (commit c7e9717b) unless
+   * enableCanonicalDryRun is true or enableAtomicCandidateWrite is false.
    */
   commitCanonicalPlan?: (c: Ctx, input: {
     videoId: string;
@@ -108,7 +111,7 @@ export type VideoAdminMembersPreflightHost = {
 /**
  * Required order before any request body or member data is inspected:
  * origin -> session -> admin identity/TOS -> CostGuard(edit_video) -> db.
- * This merely prepares the UNMOUNTED preflight; no host mutation port exists.
+ * Mounted by createVideosRoutes (commit c7e9717b); atomic write is enabled by default.
  */
 export function createDefaultVideoAdminMembersPreflightHost(
   options: {
@@ -128,7 +131,7 @@ export function createDefaultVideoAdminMembersPreflightHost(
   });
   // Hono's Context.env exposes provider bindings. Do NOT overwrite them on
   // the original request or mutate the shared Worker environment. Instead,
-  // scope a metered, read-only overlay to this UNMOUNTED guard invocation.
+  // scope a metered, read-only overlay to this guard invocation.
   // Direct loadAuthorizedVideo() probes outside an HTTP request retain their
   // existing test-only semantics; requests always use the guarded overlay.
   const guardedContexts = new WeakMap<Ctx, Ctx>();
@@ -377,8 +380,8 @@ export function createVideoAdminMembersPreflightRoutes(
     // This is a JSON-only privileged API. Reject form/text/suffix media types
     // before consuming the bounded body, even if the bytes happen to be JSON.
     // A charset parameter is allowed (the Ops client uses application/json).
-    const mediaType = c.req.header("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-    if (mediaType !== "application/json") {
+    const contentType = c.req.header("content-type");
+    if (typeof contentType !== "string" || !COMPLETE_JSON_CONTENT_TYPE_RE.test(contentType)) {
       return reject(c, 400, "JSON形式の入力が必要です。");
     }
     // Admin/TOS/CostGuard and media-type checks precede validation. Reject an

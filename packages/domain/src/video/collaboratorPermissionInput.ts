@@ -8,10 +8,17 @@ const optionalXIdSchema = z
   .trim()
   .max(32)
   .optional()
-  .transform((value) => normalizeXId(value ?? ""))
-  .refine((value) => !value || isCanonicalXId(value), {
-    message: "X ID は英数字とアンダースコア20文字以内で入力してください。",
-  });
+  .refine(
+    (value) => {
+      if (!value) return true;
+      const normalized = normalizeXId(value);
+      return Boolean(normalized) && isCanonicalXId(normalized);
+    },
+    {
+      message: "X ID は英数字とアンダースコア20文字以内で入力してください。",
+    },
+  )
+  .transform((value) => normalizeXId(value ?? ""));
 
 const permissionXIdSchema = z
   .string()

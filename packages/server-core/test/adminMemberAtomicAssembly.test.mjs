@@ -12,6 +12,7 @@ const target = {
   collaboration_type: "individual",
   visibility_status: "public",
   creator_x_user_id: "owner",
+  primary_event_id: "ev-1",
   updated_at: 42,
 };
 function capturedDb() {
@@ -232,6 +233,9 @@ test("MIG-0650 U03cc: direct atomic assembly validates target, members and flag 
     { target: { ...target, updated_at: null } },
     { target: { ...target, updated_at: 1.5 } },
     { target: { ...target, creator_x_user_id: 123 } },
+    { target: { ...target, primary_event_id: 123 } },
+    { target: { ...target, primary_event_id: "" } },
+    { target: { ...target, primary_event_id: " ev-1 " } },
     { actorUserId: 123 },
     { isCollab: "false" },
     { isCollab: 1 },

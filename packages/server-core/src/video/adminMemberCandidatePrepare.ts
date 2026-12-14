@@ -151,6 +151,10 @@ export async function prepareAdminVideoMemberCandidateWrite(
       .includes(target.visibility_status) ||
     !Number.isSafeInteger(target.updated_at) || target.updated_at < 0 ||
     (target.creator_x_user_id !== null && typeof target.creator_x_user_id !== "string") ||
+    (target.primary_event_id !== null &&
+      (typeof target.primary_event_id !== "string" ||
+        !target.primary_event_id ||
+        target.primary_event_id.trim() !== target.primary_event_id)) ||
     typeof actorUserId !== "string" || !actorUserId ||
     typeof isCollab !== "boolean" ||
     !Number.isSafeInteger(now) || now < 0 ||
@@ -177,6 +181,7 @@ export async function prepareAdminVideoMemberCandidateWrite(
     id: target.id,
     collaboration_type: target.collaboration_type,
     creator_x_user_id: target.creator_x_user_id,
+    primary_event_id: target.primary_event_id,
     visibility_status: target.visibility_status,
     updated_at: target.updated_at,
   };

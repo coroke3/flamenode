@@ -44,21 +44,25 @@ export function buildVideoMemberReplacementRows(input: {
   const submittedXIds = members.map((member) => normalizeXId(member.x_user_id) || null);
   const needsNameIndex = submittedXIds.includes(null);
   const existingPublicByXId = new Map<string, MemberRow>();
-  const existingPublicByName = new Map<string, MemberRow>();
+  const existingPublicByName = new Map<string, MemberRow[]>();
   for (const row of existingPublic) {
     const xId = canonicalIdentity(row.x_user_id);
-    if (xId && !existingPublicByXId.has(xId)) {
-      existingPublicByXId.set(xId, row);
-    }
-    if (needsNameIndex) {
+    if (xId) {
+      if (!existingPublicByXId.has(xId)) {
+        existingPublicByXId.set(xId, row);
+      }
+    } else if (needsNameIndex && !row.x_user_id) {
       const nameKey = row.name.trim().normalize("NFKC").toLowerCase();
-      if (nameKey && !existingPublicByName.has(nameKey)) {
-        existingPublicByName.set(nameKey, row);
+      if (nameKey) {
+        const queue = existingPublicByName.get(nameKey);
+        if (queue) queue.push(row);
+        else existingPublicByName.set(nameKey, [row]);
       }
     }
   }
 
   const existingXIds = new Set(input.existingXIds);
+  const claimedIds = new Set<string>();
   const newXUsers: NewXUserRow[] = [];
   const nextMembers: MemberRow[] = [];
   for (const [index, member] of members.entries()) {
@@ -78,11 +82,26 @@ export function buildVideoMemberReplacementRows(input: {
       existingXIds.add(xId);
     }
 
-    const previousPublic = xId
-      ? existingPublicByXId.get(xId)
-      : existingPublicByName.get(
-          member.name.trim().normalize("NFKC").toLowerCase(),
-        );
+    let previousPublic: MemberRow | undefined;
+    if (xId) {
+      const candidate = existingPublicByXId.get(xId);
+      if (candidate && !claimedIds.has(candidate.id)) {
+        previousPublic = candidate;
+        claimedIds.add(candidate.id);
+      }
+    } else {
+      const queue = existingPublicByName.get(
+        member.name.trim().normalize("NFKC").toLowerCase(),
+      );
+      while (queue && queue.length > 0) {
+        const candidate = queue.shift()!;
+        if (!claimedIds.has(candidate.id)) {
+          previousPublic = candidate;
+          claimedIds.add(candidate.id);
+          break;
+        }
+      }
+    }
     const permissionCarry = xId
       ? permissionCarryByXId.get(xId)
       : previousPublic;

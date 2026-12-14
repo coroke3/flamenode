@@ -1,6 +1,7 @@
 /**
  * MIG-0603: /api/videos router (U01 RH-030 detail; U02b SA-012..015 chapter
  * writes; RH-031/032 and the other writes are pending, see the work item).
+ * MIG-0650: SA-082..085 routes are mounted here (commit c7e9717b).
  * The public GET stays guard-free and cacheable; every chapter write goes
  * through videoWriteStack (same order as the admin routes): no-store header,
  * origin (pure, before any D1 read), session, then writeGuard with CURRENT's

@@ -26,8 +26,8 @@ export async function dbMiddleware(c: Context<AppEnv>, next: Next): Promise<void
 }
 
 /**
- * MIG-0650 U03cr: separate write-capable D1 handle for the UNMOUNTED SA-085
- * atomic candidate. Only call AFTER authenticated read-only preflight,
+ * MIG-0650 U03cr: separate write-capable D1 handle for the SA-085
+ * atomic route (mounted via commit c7e9717b). Only call AFTER authenticated read-only preflight,
  * canonical planning and read-meter sealing. Do not make it available to the
  * planning middleware or cache it across invocations.
  *
