@@ -1266,13 +1266,20 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
   }
 
   const prepared = prepareSpreadsheetImportMutationRows(ctx, rows);
-  if (prepared.errors.length > 0) return null;
+  if (prepared.errors.length > 0) {
+    publishCatalog();
+    return null;
+  }
   const fkLookup = buildSpreadsheetImportSnapshotFkLookup(ctx, foreignKeys, prepared);
-  if (!fkLookup || fkLookup.inputs.length !== normalizedRows.length) return null;
+  if (!fkLookup || fkLookup.inputs.length !== normalizedRows.length) {
+    publishCatalog();
+    return null;
+  }
   for (let rowIndex = 0; rowIndex < fkLookup.inputs.length; rowIndex++) {
     const input = fkLookup.inputs[rowIndex]!;
     if (input.pk.id !== normalizedRows[rowIndex]!.pk.id ||
         input.fingerprint !== normalizedRows[rowIndex]!.fingerprint) {
+      publishCatalog();
       return null;
     }
     for (let fkIndex = 0; fkIndex < foreignKeys.length; fkIndex++) {
@@ -1284,6 +1291,7 @@ export async function resolveSpreadsheetVideoChaptersImportUpsert(
       if (expectedIndex < 0 ||
           input.updateFkValues[fkIndex] !== rowFkValues[rowIndex]![expectedIndex] ||
           input.insertFkValues[fkIndex] !== rowFkValues[rowIndex]![expectedIndex]) {
+        publishCatalog();
         return null;
       }
     }
@@ -1631,6 +1639,7 @@ export async function resolveSpreadsheetVideoYoutubeMetadataImportUpsert(
   if (fkLookups.length !== 1 ||
       fkLookups[0]!.values.length !== requestedIds.size ||
       fkLookups[0]!.values.some(value => !requestedIds.has(value))) {
+    publishCatalog();
     return null;
   }
 
@@ -3470,8 +3479,10 @@ export function validateSpreadsheetMemberSnapshotFkReleaseLookupReceipt(
       continue;
     }
     if (lookups.length !== 1 || state.count === 2) throw new Error("invalid_snapshot");
-    const rows = state.count === 1 ? [{ value: state.found! }] : [];
-    assertSpreadsheetForeignKeyLookup(lookups[0]!, rows);
+    if (prepared.method !== "DELETE") {
+      const rows = state.count === 1 ? [{ value: state.found! }] : [];
+      assertSpreadsheetForeignKeyLookup(lookups[0]!, rows);
+    }
   }
 
   const after = prepared.method === "PATCH" ? effectiveRow : null;
@@ -5168,22 +5179,28 @@ async function handleCrudWrite(
         plan = await planSpreadsheetGuardedCrud(
           countedDb, ctx, crudBody, [], user.id, SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
         );
-        const fkRow = spreadsheetMemberForeignKeyRowFromAudit(plan.audit, foreignKeys);
-        const combined = buildSpreadsheetMemberFkReleaseLookup(foreignKeys, [fkRow], [plan.audit]);
-        if (combined) {
-          const receipt = await countedDb.prepare(combined.statement).bind(...combined.binds).all<unknown>();
-          eventIdsByVideo = validateSpreadsheetMemberFkReleaseLookupReceipt(combined, receipt).eventIdsByVideo;
-        } else {
-          await validateSpreadsheetForeignKeys(
-            countedDb, foreignKeys, [fkRow], SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
-          );
+        if (crudBody.method === "DELETE") {
           const loaded = await loadSpreadsheetVideoReleaseEvents(rawDb, [plan.audit]);
           eventIdsByVideo = loaded.eventIdsByVideo;
           videoReads = loaded.reads;
+        } else {
+          const fkRow = spreadsheetMemberForeignKeyRowFromAudit(plan.audit, foreignKeys);
+          const combined = buildSpreadsheetMemberFkReleaseLookup(foreignKeys, [fkRow], [plan.audit]);
+          if (combined) {
+            const receipt = await countedDb.prepare(combined.statement).bind(...combined.binds).all<unknown>();
+            eventIdsByVideo = validateSpreadsheetMemberFkReleaseLookupReceipt(combined, receipt).eventIdsByVideo;
+          } else {
+            await validateSpreadsheetForeignKeys(
+              countedDb, foreignKeys, [fkRow], SPREADSHEET_FK_PREFLIGHT_MAX_QUERIES,
+            );
+            const loaded = await loadSpreadsheetVideoReleaseEvents(rawDb, [plan.audit]);
+            eventIdsByVideo = loaded.eventIdsByVideo;
+            videoReads = loaded.reads;
+          }
         }
       }
     } else if (!memberMutation &&
-        (crudBody.method === "PATCH" || crudBody.method === "DELETE") &&
+        crudBody.method === "PATCH" &&
         foreignKeys.length > 0 &&
         ctx.def.table !== "videos" &&
         ctx.def.table !== "video_events") {
@@ -5296,11 +5313,15 @@ function isSpreadsheetV1CasConflict(error: unknown): boolean {
 
 export async function spreadsheetV1Admission(c: Context<AppEnv>, next: Next): Promise<void | Response> {
   const user = c.get("user");
+  const sessionUnavailable = c.get("sessionState") === "unavailable";
   let db: D1Database | undefined;
-  try {
-    db = c.env.DB;
-  } catch {
-    return writeGuardDenyResponse(c, "db_unavailable", 503);
+  // Resolve session/authentication before consulting a potentially failing D1 binding (SEC-0807-01).
+  if (!sessionUnavailable && user) {
+    try {
+      db = (c.env as { DB?: D1Database } | undefined)?.DB;
+    } catch {
+      return writeGuardDenyResponse(c, "db_unavailable", 503);
+    }
   }
 
   // Origin and flag have already passed. A failed combined read is terminal:
@@ -5310,7 +5331,7 @@ export async function spreadsheetV1Admission(c: Context<AppEnv>, next: Next): Pr
     user,
     hasDb: db !== undefined,
     originOk: true,
-    sessionUnavailable: c.get("sessionState") === "unavailable",
+    sessionUnavailable,
     loadTosState: user && db ? async () => {
       admission.snapshot = await loadTosState(db, user.id, undefined, true, true);
       return admission.snapshot;

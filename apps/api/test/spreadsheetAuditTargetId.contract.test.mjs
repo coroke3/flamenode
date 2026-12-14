@@ -585,3 +585,46 @@ test("Issue #674: lookup derives both historical and V1 identities from one capt
   assert.throws(() => buildSpreadsheetAuditHistoryLookup("", invalid), /unknown_table/);
   assert.equal(reads, 1);
 });
+
+test("Issue #674: empty/non-string PK inputs, noncanonical JSON escapes, forged lookup.v1, and prototype snapshot keys fail closed", () => {
+  for (const badPk of [{ "": "x" }, { id: 7 }, { id: null }]) {
+    assert.throws(() => buildSpreadsheetAuditIdentityV1("video_events", badPk), /missing_primary_key/);
+  }
+  for (const badTable of [null, 123]) {
+    assert.throws(() => buildSpreadsheetAuditHistoryLookup(badTable, { id: "x" }), /unknown_table/);
+  }
+  for (const badTargetId of [
+    'spk:v1:["x"]',
+    'spk:v1:[[1,"x"]]',
+    'spk:v1:[["id",7]]',
+    'spk:v1:[["__proto__","a"],["__proto__","b"]]',
+    'spk:v1:[ ["id", "x"] ]',
+    'spk:v1:[["id","\u0078"]]',
+  ]) {
+    assert.equal(parseSpreadsheetAuditIdentityV1({ context: SPREADSHEET_AUDIT_PK_V1_CONTEXT, target_id: badTargetId }), null);
+  }
+  const baseLookup = buildSpreadsheetAuditHistoryLookup("video_events", { id: "a" });
+  const forged = {
+    ...baseLookup,
+    v1: { context: SPREADSHEET_AUDIT_PK_V1_CONTEXT, target_id: "spk:v1:bad" },
+  };
+  assert.equal(classifySpreadsheetAuditHistoryCandidate(forged, {
+    context: SPREADSHEET_AUDIT_PK_V1_CONTEXT,
+    target_id: "spk:v1:bad",
+    before_json: null,
+    after_json: null,
+  }), "other");
+  assert.equal(classifySpreadsheetAuditHistoryCandidate(forged, {
+    context: "admin_spreadsheet",
+    target_id: baseLookup.legacy.target_id,
+    before_json: JSON.stringify({ id: "a" }),
+    after_json: null,
+  }), "legacy_ambiguous");
+  const protoLookup = buildSpreadsheetAuditHistoryLookup("video_events", { toString: "x" });
+  assert.equal(classifySpreadsheetAuditHistoryCandidate(protoLookup, {
+    context: "admin_spreadsheet",
+    target_id: protoLookup.legacy.target_id,
+    before_json: "{}",
+    after_json: null,
+  }), "legacy_ambiguous");
+});

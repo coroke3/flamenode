@@ -31,6 +31,7 @@ if (runUnderRootTsx(import.meta.url)) {
     createSpreadsheetWriteParityRoutes,
     invalidateSpreadsheetWriteCaches,
     resolveSpreadsheetWriteTableContext,
+    spreadsheetV1Admission,
   } = await import("../src/routes/admin/spreadsheet/write.ts");
   const { createSpreadsheetImportParityRoutes } = await import("../src/routes/admin/spreadsheet/import.ts");
   const { buildSpreadsheetAuditHistoryLookup, classifySpreadsheetAuditHistoryCandidate } =
@@ -346,6 +347,187 @@ if (runUnderRootTsx(import.meta.url)) {
       }
       assert.equal(honoSqlite.prepare("SELECT name FROM software_catalog WHERE id = 'sw-base'").get().name, "Competitor");
       assert.deepEqual(allAudits(honoSqlite), auditsBeforeRace);
+
+      // isSpreadsheetV1CasConflict cause-chain depth, cycle, primitive, and throwing-getter edge cases.
+      const casLogs = [];
+      const prevErr = console.error;
+      try {
+        console.error = (...args) => casLogs.push(args.join(" "));
+        const depth3 = new Error("l0", {
+          cause: new Error("l1", {
+            cause: new Error("l2", { cause: new Error("MALFORMED json") }),
+          }),
+        });
+        const nonStringMsgWithCause = { message: 123, cause: { message: "malformed JSON" } };
+        for (const err of [depth3, nonStringMsgWithCause]) {
+          casLogs.length = 0;
+          honoD1.batch = async () => {
+            honoD1.stats.batches += 1;
+            throw err;
+          };
+          assert.deepEqual(
+            await measure("PATCH", "/data", { ...target, expectedValue: "Competitor" }, 409, 3, 1),
+            { error: "spreadsheet_edit_conflict" },
+          );
+          assert.deepEqual(casLogs, []);
+        }
+
+        const depth4 = new Error("l0", {
+          cause: new Error("l1", {
+            cause: new Error("l2", {
+              cause: new Error("l3", { cause: new Error("malformed JSON") }),
+            }),
+          }),
+        });
+        const cycle = new Error("cycle");
+        cycle.cause = cycle;
+        const throwingMsg = Object.defineProperty({}, "message", { get() { throw new Error("boom"); } });
+        const throwingCause = Object.defineProperty({ message: "ok" }, "cause", { get() { throw new Error("boom"); } });
+        for (const err of [depth4, cycle, "malformed JSON", null, throwingMsg, throwingCause]) {
+          casLogs.length = 0;
+          honoD1.batch = async () => {
+            honoD1.stats.batches += 1;
+            throw err;
+          };
+          assert.deepEqual(
+            await measure("PATCH", "/data", { ...target, expectedValue: "Competitor" }, 500, 3, 1),
+            { error: "internal_error" },
+          );
+          assert.deepEqual(casLogs, ["[spreadsheet] WRITE_FAILED"]);
+        }
+      } finally {
+        console.error = prevErr;
+        honoD1.batch = batch;
+      }
+
+      // V1 PATCH /data non-V1 column, validCell bounds, missing row, and excluded-route origin/disabled/text-plain checks.
+      assert.deepEqual(
+        await measure("PATCH", "/data", { ...target, column: "normalized_name", expectedValue: "base" }, 501, 2, 0),
+        { error: "spreadsheet_v1_unsupported" },
+      );
+      for (const badPatch of [
+        { ...target, expectedValue: null },
+        { ...target, expectedValue: "" },
+        { ...target, value: null },
+        { ...target, value: "" },
+        { ...target, expectedValue: "Competitor", value: "a".repeat(4097) },
+        { ...target, expectedValue: "Competitor", value: "a\u0000b" },
+        { ...target, expectedValue: "Competitor", value: "a\uD800b" },
+        { ...target, primaryKey: { id: "sw-base", extra: "1" }, expectedValue: "Competitor" },
+        { ...target, primaryKey: { id: "   " }, expectedValue: "Competitor" },
+      ]) {
+        assert.deepEqual(
+          await measure("PATCH", "/data", badPatch, 400, 2, 0),
+          { error: "invalid_row" },
+        );
+      }
+      assert.deepEqual(
+        await measure("PATCH", "/data", { ...target, primaryKey: { id: "sw-missing" }, expectedValue: "Competitor" }, 404, 3, 0),
+        { error: "row_not_found" },
+      );
+      for (const [method, path] of [["POST", "/import"], ["POST", "/data"], ["DELETE", "/data"]]) {
+        const before = { ...honoD1.stats };
+        const badOrigin = await callHono(method, path, {}, {
+          targetApp: app,
+          headers: { Origin: "https://evil.invalid", "content-type": "application/json" },
+        });
+        assert.equal(badOrigin.status, 403);
+        assert.equal(honoD1.stats.reads - before.reads, 0);
+
+        const disabled = await callHono(method, path, {}, {
+          targetApp: app,
+          token: null,
+          env: { ...honoEnv, ADMIN_SPREADSHEET_ENABLED: "0" },
+        });
+        assert.equal(disabled.status, 404);
+        assert.deepEqual(disabled.body, { error: "spreadsheet_disabled" });
+        assert.equal(honoD1.stats.reads - before.reads, 0);
+
+        const textPlain = await callHono(method, path, "not-json{", {
+          targetApp: app,
+          headers: { Origin: SITE, "content-type": "text/plain" },
+        });
+        assert.equal(textPlain.status, 501);
+        assert.deepEqual(textPlain.body, { error: "spreadsheet_v1_unsupported" });
+        assert.equal(honoD1.stats.reads - before.reads, 2);
+        assert.equal(honoD1.stats.batches - before.batches, 0);
+      }
+    } finally {
+      resetAllCaches();
+      curSqlite.close();
+      honoSqlite.close();
+    }
+  });
+
+  test("MIG-0638 V1 / SEC-0807-01: spreadsheetV1Admission checks session and auth before touching DB binding", async () => {
+    const adminUser = { id: "u_root", name: "Root", role: "admin", isAdmin: true };
+    for (const { user, sessionState, status, reason } of [
+      { user: null, sessionState: "none", status: 401, reason: "unauthenticated" },
+      { user: null, sessionState: "unavailable", status: 503, reason: "database_unavailable" },
+      { user: adminUser, sessionState: "unavailable", status: 503, reason: "database_unavailable" },
+    ]) {
+      let dbAccesses = 0;
+      const env = {
+        get DB() {
+          dbAccesses += 1;
+          throw new Error("DB getter must not be called");
+        },
+      };
+      let reached = 0;
+      const testApp = new Hono();
+      testApp.use("/data", async (c, next) => {
+        c.set("user", user);
+        c.set("sessionState", sessionState);
+        await next();
+      });
+      testApp.patch("/data", spreadsheetV1Admission, (c) => {
+        reached += 1;
+        return c.json({ ok: true });
+      });
+      const res = await testApp.request(`${SITE}/data`, {
+        method: "PATCH",
+        headers: { Origin: SITE, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          table: "software_catalog",
+          primaryKey: { id: "sw-base" },
+          column: "name",
+          expectedValue: "Base",
+          value: "Next",
+        }),
+      }, env);
+      assert.equal(res.status, status);
+      assert.equal((await res.json()).reason, reason);
+      assert.equal(dbAccesses, 0);
+      assert.equal(reached, 0);
+    }
+  });
+
+  test("MIG-0638 parity: DELETE on FK-bearing table with orphaned outgoing FK matches CURRENT without false 400", async () => {
+    const { curSqlite, honoSqlite, honoD1, callCurrent, callHono } = setupPair();
+    try {
+      for (const db of [curSqlite, honoSqlite]) {
+        db.exec("PRAGMA foreign_keys = OFF");
+        insert(db, "slots", {
+          id: "slot-orphan-del",
+          event_id: "ev-missing-fk",
+          slot_order: 99,
+          start_time: "2026-10-01T00:00:00Z",
+          end_time: "2026-10-01T01:00:00Z",
+          status: "open",
+        });
+        db.exec("PRAGMA foreign_keys = ON");
+      }
+      // Warm write context cache for slots first.
+      await resolveSpreadsheetWriteTableContext(honoD1, "slots");
+      const before = { ...honoD1.stats };
+      const payload = { table: "slots", primaryKey: { id: "slot-orphan-del" } };
+      const curRes = await callCurrent(currentDataRoute, "DELETE", "/data", payload);
+      const honoRes = await callHono("DELETE", "/data", payload);
+      assert.equal(curRes.status, 200);
+      assert.equal(honoRes.status, 200);
+      assert.equal(honoD1.stats.reads - before.reads, 3, "2 middleware + 1 before-image read, 0 outgoing FK reads");
+      assert.equal(honoD1.stats.batches - before.batches, 1);
+      assert.equal(honoSqlite.prepare("SELECT COUNT(*) AS n FROM slots WHERE id = 'slot-orphan-del'").get().n, 0);
     } finally {
       resetAllCaches();
       curSqlite.close();
