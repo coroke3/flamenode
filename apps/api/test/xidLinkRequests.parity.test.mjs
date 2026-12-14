@@ -282,7 +282,7 @@ test("SA-090/091 T08 middleware carries the exact authorizing X identity and den
 
 import { notificationOutbox } from "@flamenode/db/schema";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
-import { createXIdLinkApprovalNotificationPorts, createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, createXIdLinkReviewAuthorityQuery, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
+import { createXIdLinkApprovalNotificationPorts, createXIdLinkApprovalSnapshotPorts, createXIdLinkRejectionNotificationPorts, createXIdLinkRejectionSnapshotPorts, createXIdLinkReviewAuthorityQuery, executeXIdLinkRejection, planXIdLinkRejection, resolveXIdLinkRequestAuthorizationCandidate, resolveXIdLinkReviewAuthorityReceipt } from "@flamenode/server-core/xid/linkRequestReview";
 
 // Exercise the actual shared plan and atomic audit implementation against the
 // migrated schema. These are deliberately synthetic outbox envelopes: payload
@@ -925,15 +925,17 @@ test("SA-090 U05x-B: alias approval atomically rechecks applicant link after pre
 
 test("SA-091 candidate execution replans once and reconciles ambiguous commits without duplicate side effects", async () => {
   const cases = [
-    { name: "normal", status: 200, message: "却下しました。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 1 },
+    { name: "normal (http maxAttempts=1)", maxAttempts: 1, status: 200, message: "却下しました。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 1 },
     { name: "already rejected", initial: "rejected", status: 200, message: "この申請はすでに却下済みです。", attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
     { name: "already approved", initial: "approved", status: 409, attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
     { name: "missing before attempt", initial: "missing", status: 404, attempts: 0, batches: 0, audit: 0, outbox: 0, wake: 0 },
-    { name: "changed pending snapshot", race: "changed", status: 200, message: "却下しました。", attempts: 2, batches: 2, audit: 1, outbox: 2, wake: 1 },
+    { name: "changed pending snapshot (legacy maxAttempts=2)", maxAttempts: 2, race: "changed", status: 200, message: "却下しました。", attempts: 2, batches: 2, audit: 1, outbox: 2, wake: 1 },
+    { name: "changed pending snapshot (http maxAttempts=1)", maxAttempts: 1, race: "changed", status: 503, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
     { name: "concurrent approval", race: "approved", status: 409, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
     { name: "concurrent deletion", race: "deleted", status: 404, attempts: 1, batches: 1, audit: 0, outbox: 0, wake: 0 },
-    { name: "lost committed response", fault: "after-commit", status: 200, message: "この申請はすでに却下済みです。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 0 },
-    { name: "retryable precommit error twice", fault: "before-commit", status: 503, attempts: 2, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "lost committed response (http maxAttempts=1)", maxAttempts: 1, fault: "after-commit", status: 200, message: "この申請はすでに却下済みです。", attempts: 1, batches: 1, audit: 1, outbox: 2, wake: 0 },
+    { name: "retryable precommit error twice (legacy maxAttempts=2)", maxAttempts: 2, fault: "before-commit", status: 503, attempts: 2, batches: 0, audit: 0, outbox: 0, wake: 0 },
+    { name: "retryable precommit error once (http maxAttempts=1)", maxAttempts: 1, fault: "before-commit", status: 503, attempts: 1, batches: 0, audit: 0, outbox: 0, wake: 0 },
   ];
   for (const scenario of cases) {
     const sqlite = createSqlite();
@@ -975,6 +977,7 @@ test("SA-091 candidate execution replans once and reconciles ambiguous commits w
       const outcome = await executeXIdLinkRejection(db, {
         requestId: "retry-fixture", actorUserId: "u_admin", actorXUserId: null,
         reason: "manual decision", now: () => 20,
+        ...(scenario.maxAttempts ? { maxAttempts: scenario.maxAttempts } : {}),
         buildDm: async ({ recipientUserId, type, template, dedupeKey }) => {
           labels.push(template.requestedXId);
           // Inject another writer after the selected snapshot, before the
@@ -1008,6 +1011,10 @@ test("SA-091 candidate execution replans once and reconciles ambiguous commits w
       if (scenario.message) assert.equal(outcome.body.message, scenario.message, scenario.name);
       assert.equal(labels.length, scenario.attempts, scenario.name);
       assert.equal(native.stats.batches, scenario.batches, scenario.name);
+      if (scenario.maxAttempts === 1) {
+        assert.ok(labels.length <= 1, `${scenario.name} HTTP host attempt ceiling`);
+        assert.ok(native.stats.batches <= 1, `${scenario.name} HTTP host batch ceiling`);
+      }
       // Wake callbacks are best-effort: assert the observed receipt outside.
       assert.deepEqual(wakeReceipts, scenario.wake ? [{ status: "rejected", outbox: 2 }] : [], scenario.name);
       const audits = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='retry-fixture'").all();
@@ -2663,8 +2670,10 @@ test("SA-090 decision host commits approval and durable pending work without inl
         ok: true, message: "承認は完了しました。予約枠の反映は処理待ちです。",
       });
       assert.equal(response.headers.get("cache-control"), "private, no-store");
+      const decisionReads = dispatchReadCounts[0] - readsBeforeDecision;
+      assert.ok(d1.stats.batches <= 1, `${actorUserId} S3 batch ceiling (got ${d1.stats.batches}, max 1)`);
       assert.equal(d1.stats.batches, 1);
-      t.diagnostic(`${actorUserId} standalone reads before decision batch: ${dispatchReadCounts[0] - readsBeforeDecision}`);
+      assert.ok(decisionReads <= 3, `${actorUserId} S3 pre-batch read ceiling (got ${decisionReads}, max 3)`);
       assert.deepEqual({ ...request() }, { status: "approved", slot_bind_status: "pending" });
       const committed = outbox();
       assert.equal(committed.length, 1 + enabled);
@@ -2877,5 +2886,164 @@ test("SA-090 separate continuation resumes approved work after an ambiguous atte
     t.diagnostic(`Continuation fixture maximum executed D1 logical statements per invocation: ${Math.max(...executedQueryCounts)}`);
   } finally {
     sqlite.close();
+  }
+});
+
+test("SA-090 snapshot ports enforce #716 raw overflow, outer-quote overflow, row cap and emailVerified hydration", async () => {
+  for (const [label, mutator] of [
+    ["raw >58KiB", (sqlite) => sqlite.prepare("UPDATE x_identity_requests SET restore_snapshot_json=? WHERE id='req-raw'").run("a".repeat(60 * 1024))],
+    ["embedded NUL", (sqlite) => sqlite.prepare("UPDATE x_identity_requests SET restore_snapshot_json=CAST(X'610062' AS TEXT) WHERE id='req-raw'").run()],
+    ["outer-quote expansion", (sqlite) => sqlite.prepare("UPDATE x_identity_requests SET restore_snapshot_json=? WHERE id='req-raw'").run('"'.repeat(34 * 1024))],
+  ]) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "x_identity_requests", {
+        id: "req-raw", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+        requested_x_id: "newx", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      mutator(sqlite);
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const ports = createXIdLinkApprovalSnapshotPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+      await assert.rejects(() => ports.loadRequest("req-raw"), /snapshot rejected/, label);
+      assert.equal(d1.stats.reads, 1, `${label}: single bounded read only`);
+      assert.equal(d1.stats.batches, 0, `${label}: zero batches`);
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "x_identity_requests", {
+        id: "req-cap", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+        requested_x_id: "capx", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      for (let i = 0; i < 17; i += 1) {
+        insert(sqlite, "x_identity_requests", {
+          id: `sib-${i}`, request_type: "new_link", requested_by_auth_user_id: "u_nox",
+          requested_x_id: "capx", status: "pending", requested_at: 10, updated_at: 10,
+        });
+      }
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const ports = createXIdLinkApprovalSnapshotPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+      await assert.rejects(() => ports.loadRequest("req-cap"), /row_overflow/);
+      assert.equal(d1.stats.reads, 1);
+      assert.equal(d1.stats.batches, 0);
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      const verifiedMs = 1730000000000;
+      sqlite.prepare("UPDATE user SET emailVerified=?, active_x_user_id=NULL WHERE id='u_nox'").run(verifiedMs);
+      insert(sqlite, "x_identity_requests", {
+        id: "req-ev", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+        requested_x_id: "evx", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const d1 = atomicD1(sqlite);
+      const db = drizzle(d1);
+      const ports = createXIdLinkApprovalSnapshotPorts(db, { siteUrl: "https://app.flamenode.example" }, "u_admin");
+      const req = await ports.loadRequest("req-ev");
+      assert.equal(req?.id, "req-ev");
+      const snap = ports.consumeApprovalSnapshot("req-ev");
+      assert.ok(snap.requesterUser?.emailVerified instanceof Date);
+      assert.equal(snap.requesterUser?.emailVerified.getTime(), verifiedMs);
+      assert.equal(d1.stats.reads, 1);
+      assert.equal(d1.stats.batches, 0);
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+
+test("SA-090 decision host enforces bounded pre-reads and 1 audited batch across new_link, existing_link and alias", async () => {
+  const cases = [
+    { requestType: "new_link", actorUserId: "u_admin", expectedReads: 3 },
+    { requestType: "existing_link", actorUserId: "u_admin", expectedReads: 3 },
+    { requestType: "alias", actorUserId: "u_admin", expectedReads: 3 },
+    // Staff drops from 4 -> 3 once the separate audit/logger.ts in-batch actor_x_user_id assertion lands.
+    { requestType: "new_link", actorUserId: "u_multi", expectedReads: 4 },
+    { requestType: "existing_link", actorUserId: "u_multi", expectedReads: 4 },
+    { requestType: "alias", actorUserId: "u_multi", expectedReads: 4 },
+  ];
+  for (const { requestType, actorUserId, expectedReads } of cases) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "event_staff", {
+        id: "decision-staff", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "Decision reviewer", permission_preset: "xid_reviewer",
+      });
+      insert(sqlite, "session", {
+        sessionToken: "tok_s3_approve", userId: actorUserId, expires: Date.now() + 3_600_000,
+      });
+      if (requestType === "existing_link") {
+        insert(sqlite, "x_users", { id: "existx", x_name: "Exist X", approval_status: "pending" });
+      }
+      if (requestType === "alias") {
+        insert(sqlite, "x_users", { id: "ownerx", x_name: "Owner X", approval_status: "approved" });
+        insert(sqlite, "x_user_account_links", {
+          x_user_id: "ownerx", auth_user_id: "u_nox", link_role: "owner", created_at: 1, updated_at: 1,
+        });
+      }
+      insert(sqlite, "x_identity_requests", {
+        id: "req-s3",
+        request_type: requestType,
+        requested_by_auth_user_id: "u_nox",
+        requested_x_id: requestType === "existing_link" ? "existx" : requestType === "alias" ? "aliasx" : "freshx",
+        target_x_user_id: requestType === "alias" ? "ownerx" : null,
+        status: "pending",
+        requested_at: 10,
+        updated_at: 10,
+      });
+
+      const native = atomicD1(sqlite);
+      const dispatchReadCounts = [];
+      const d1 = {
+        ...native,
+        async batch(statements) {
+          dispatchReadCounts.push(native.stats.reads);
+          return native.batch(statements);
+        },
+      };
+      const app = new Hono();
+      const site = "https://app.flamenode.example";
+      app.route("/api/xid", createXIdLinkApprovalSnapshotHostRoutes(
+        createXIdLinkRejectionCombinedGuard(),
+        {
+          loadWakeHost: async () => ({
+            readEnv: () => ({ QUEUE_DISPATCH_ENABLED: "0" }),
+            readWaitUntil: () => null,
+            readKv: () => null,
+          }),
+          now: () => 206,
+        },
+      ));
+      const res = await app.request(`${site}/api/xid/link-requests/req-s3/approve`, {
+        method: "POST",
+        headers: {
+          Origin: site,
+          "Content-Type": "application/json",
+          Cookie: "__Secure-authjs.session-token=tok_s3_approve",
+        },
+        body: "{}",
+      }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+
+      assert.equal(res.status, 200, `${actorUserId}/${requestType}`);
+      assert.equal(d1.stats.batches, 1, `${actorUserId}/${requestType}: exactly 1 audited batch`);
+      assert.equal(dispatchReadCounts[0], expectedReads, `${actorUserId}/${requestType}: pre-reads`);
+      assert.equal(native.stats.reads, expectedReads, `${actorUserId}/${requestType}: no post-batch reads`);
+    } finally {
+      sqlite.close();
+    }
   }
 });

@@ -5,6 +5,7 @@ import {
 import type { ServerCoreDb } from "@flamenode/server-core/db";
 import type { QueueWakeHost } from "@flamenode/server-core/ports";
 import {
+  createXIdLinkApprovalSnapshotPorts,
   createXIdLinkRejectionSnapshotPorts,
   createXIdLinkApprovalNotificationPorts,
   createXIdLinkReviewAuthorityQuery,
@@ -239,16 +240,23 @@ export function createXIdLinkApprovalSnapshotHostRoutes(
 ): Hono<AppEnv> {
   return createApprovalRoutes(
     guard,
-    (db, input, context) => executeXIdLinkApproval(db, {
-      ...input,
-      ...createXIdLinkApprovalNotificationPorts(db, {
+    (db, input, context) => {
+      const snapshotPorts = createXIdLinkApprovalSnapshotPorts(db, {
         siteUrl: context.env.NEXT_PUBLIC_SITE_URL,
         allowLocalPreview: context.env.FLAMENODE_LOCAL_PREVIEW === "1",
-      }, input.actorUserId),
-      loadWakeHost: () => ports.loadWakeHost(context),
-      slotBinding: "deferred",
-      ...(ports.now ? { now: ports.now } : {}),
-    }),
+      }, input.actorUserId);
+      return executeXIdLinkApproval(db, {
+        ...input,
+        loadRequest: snapshotPorts.loadRequest,
+        consumeApprovalSnapshot: snapshotPorts.consumeApprovalSnapshot,
+        buildDm: snapshotPorts.buildDm,
+        loadChannel: snapshotPorts.loadChannel,
+        loadWakeHost: () => ports.loadWakeHost(context),
+        callerQueryCount: 3,
+        slotBinding: "deferred",
+        ...(ports.now ? { now: ports.now } : {}),
+      }).finally(() => snapshotPorts.clearPending());
+    },
     xidLinkRequestReviewCandidateAuthorizationMiddleware,
   );
 }
@@ -401,6 +409,7 @@ export function createXIdLinkRejectionHostRoutes(
         allowLocalPreview: c.env.FLAMENODE_LOCAL_PREVIEW === "1",
       }, input.actorUserId),
       loadWakeHost: () => loadWakeHost(c),
+      maxAttempts: 1,
     }), xidLinkRequestReviewCandidateAuthorizationMiddleware,
   );
 }

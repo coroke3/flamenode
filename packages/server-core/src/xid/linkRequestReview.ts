@@ -18,6 +18,11 @@ import { formatOpsActorSection, overlayNotificationActorActiveX, type Notificati
 import { escapeDiscordMention, type DiscordBlock } from "../notifications/discordText.ts";
 import { assertValidWebhookPayload, sanitizeDiscordThreadName } from "../notifications/xidRequestChannel.ts";
 import { assertCondition, mutateWithAudit, planAtomicAuditMutationBudget, type AtomicAuditMutationInput } from "../audit/mutate.ts";
+import {
+  readCanonicalPreloadedActorJson,
+  readCanonicalPreloadedAuditSettings,
+  snapshotPreloadedAuditContext,
+} from "../audit/logger.ts";
 import { D1_MAX_BATCH_QUERIES, D1_MAX_BIND_PARAMETERS, D1_RESERVED_CALLER_QUERIES, planD1AuditMutationBudget } from "../audit/mutateBudget.ts";
 import { buildStaticRebuildQueueBatch, STATIC_REBUILD_BULK_UPSERT_ROWS } from "../staticRebuild/enqueue.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
@@ -489,6 +494,8 @@ export async function prepareXIdLinkApprovalMutation(
     now: number;
     buildDm: (input: XIdLinkApprovalDmInput) => Promise<ReviewNotificationStatement | null>;
     loadChannel: () => Promise<XIdLinkApprovalChannelPort>;
+    snapshot?: XIdLinkApprovalSnapshotData;
+    callerQueryCount?: number;
   },
 ): Promise<XIdLinkApprovalPreparation> {
   const { request, actorUserId, actorXUserId, now } = input;
@@ -522,17 +529,43 @@ export async function prepareXIdLinkApprovalMutation(
   let bindTargetXUserId: string | null = null;
   let publicVisibilityChanged = false;
   let requesterPostApprovalActiveX: { activeXId: string; activeXName: string | null } | null = null;
+  const { snapshot } = input;
+  const resolveSnapshotCanonical = (candidate: string | null | undefined) => {
+    const normalized = normalizeXId(candidate);
+    if (!normalized || !snapshot) return null;
+    return decideCanonicalXUserResolution({
+      candidate: normalized,
+      aliases: snapshot.aliases.filter((row) => row.lookup_id === normalized),
+      directRows: snapshot.directRows.filter((row) => row.lookup_id === normalized),
+    });
+  };
 
   if (request.request_type === "alias") {
-    const targetXUserId = await resolveApprovedCanonicalXUserId(db, request.target_x_user_id);
+    let targetXUserId: string | null;
+    if (snapshot) {
+      const targetCanonical = resolveSnapshotCanonical(request.target_x_user_id)?.value ?? null;
+      const targetRow = targetCanonical ? snapshot.xUsersById.get(targetCanonical) : undefined;
+      targetXUserId = targetCanonical && targetRow?.approval_status === "approved" ? targetCanonical : null;
+    } else {
+      targetXUserId = await resolveApprovedCanonicalXUserId(db, request.target_x_user_id);
+    }
     if (!targetXUserId) {
       return { ok: false, message: "別名申請のX IDまたは追加先が不足しています。" };
     }
     bindTargetXUserId = targetXUserId;
-    if (!(await isApprovedLinkedXUser(db, requestedAuthUserId, targetXUserId))) {
+    const isLinked = snapshot
+      ? (() => {
+          const link = snapshot.accountLinksByXId.get(targetXUserId);
+          const xRow = snapshot.xUsersById.get(targetXUserId);
+          return Boolean(link && link.auth_user_id === requestedAuthUserId && xRow?.approval_status === "approved");
+        })()
+      : await isApprovedLinkedXUser(db, requestedAuthUserId, targetXUserId);
+    if (!isLinked) {
       return { ok: false, message: "申請者は追加先 X ID に紐づいていません。" };
     }
-    const existingResolution = (await resolveCanonicalXUserResolutions(db, [submittedXUserId])).get(submittedXUserId);
+    const existingResolution = snapshot
+      ? resolveSnapshotCanonical(submittedXUserId)
+      : (await resolveCanonicalXUserResolutions(db, [submittedXUserId])).get(submittedXUserId);
     if (existingResolution?.reason !== "not_found") {
       const existingCanonical = existingResolution?.value;
       return {
@@ -567,7 +600,9 @@ export async function prepareXIdLinkApprovalMutation(
     audits.push(aliasPlan.audit);
     notificationXUserId = targetXUserId;
   } else {
-    const resolution = (await resolveCanonicalXUserResolutions(db, [submittedXUserId])).get(submittedXUserId);
+    const resolution = snapshot
+      ? resolveSnapshotCanonical(submittedXUserId)
+      : (await resolveCanonicalXUserResolutions(db, [submittedXUserId])).get(submittedXUserId);
     if (
       resolution?.reason === "invalid_alias_target" ||
       resolution?.reason === "ambiguous_alias" ||
@@ -578,19 +613,22 @@ export async function prepareXIdLinkApprovalMutation(
     const canonicalXUserId = resolution?.value ?? null;
     const effectiveXUserId = canonicalXUserId ?? submittedXUserId;
     bindTargetXUserId = effectiveXUserId;
-    const xUser = (
-      await db.select().from(xUsers).where(eq(xUsers.id, effectiveXUserId)).limit(1)
-    )[0] ?? null;
+    const xUser = snapshot
+      ? (snapshot.xUsersById.get(effectiveXUserId) ?? null)
+      : ((await db.select().from(xUsers).where(eq(xUsers.id, effectiveXUserId)).limit(1))[0] ?? null);
 
     if (request.request_type === "existing_link" && !xUser) {
       return { ok: false, message: "既存連携申請の X ID が見つからないか、統合済みで無効です。" };
     }
-    const duplicateLink = (
-      await db.select().from(xUserAccountLinks).where(and(
-        eq(xUserAccountLinks.x_user_id, effectiveXUserId),
-        eq(xUserAccountLinks.auth_user_id, requestedAuthUserId),
-      )!).limit(1)
-    )[0];
+    const duplicateLink = snapshot
+      ? (() => {
+          const link = snapshot.accountLinksByXId.get(effectiveXUserId);
+          return link && link.auth_user_id === requestedAuthUserId ? link : undefined;
+        })()
+      : (await db.select().from(xUserAccountLinks).where(and(
+          eq(xUserAccountLinks.x_user_id, effectiveXUserId),
+          eq(xUserAccountLinks.auth_user_id, requestedAuthUserId),
+        )!).limit(1))[0];
     // Skipping writes because the approved X or account link already
     // exists also skips those mutations' CAS/unique constraints. Recheck
     // the precise facts relied on, once inside the same atomic batch.
@@ -648,9 +686,9 @@ export async function prepareXIdLinkApprovalMutation(
       audits.push(linkPlan.audit);
     }
 
-    const authUser = (
-      await db.select().from(users).where(eq(users.id, requestedAuthUserId)).limit(1)
-    )[0];
+    const authUser = snapshot
+      ? (snapshot.requesterUser ?? undefined)
+      : (await db.select().from(users).where(eq(users.id, requestedAuthUserId)).limit(1))[0];
     const activeXPlan = planXIdInitialActiveSelection(db, {
       authUser: authUser ?? null,
       effectiveXUserId,
@@ -667,13 +705,15 @@ export async function prepareXIdLinkApprovalMutation(
     }
     notificationXUserId = effectiveXUserId;
 
-    const siblingPendings = await db.select().from(xIdentityRequests).where(and(
-      eq(xIdentityRequests.requested_by_auth_user_id, requestedAuthUserId),
-      eq(xIdentityRequests.requested_x_id, submittedXUserId),
-      eq(xIdentityRequests.status, "pending"),
-      ne(xIdentityRequests.id, request.id),
-      inArray(xIdentityRequests.request_type, ["new_link", "existing_link"]),
-    )!);
+    const siblingPendings = snapshot
+      ? snapshot.siblingPendings
+      : await db.select().from(xIdentityRequests).where(and(
+          eq(xIdentityRequests.requested_by_auth_user_id, requestedAuthUserId),
+          eq(xIdentityRequests.requested_x_id, submittedXUserId),
+          eq(xIdentityRequests.status, "pending"),
+          ne(xIdentityRequests.id, request.id),
+          inArray(xIdentityRequests.request_type, ["new_link", "existing_link"]),
+        )!);
     for (const sibling of siblingPendings) {
       const cancellation = planXIdSiblingCancellation({
         sibling,
@@ -806,6 +846,7 @@ export async function prepareXIdLinkApprovalMutation(
       mutationStatements: statements,
       expectedMutationChanges: expected,
       audits,
+      ...(input.callerQueryCount !== undefined ? { callerQueryCount: input.callerQueryCount } : {}),
       notificationWakeSource: notification || channelNotification ? "admin" : undefined,
       staticRebuildWakeSource: staticRebuildQueued ? "admin" : undefined,
     },
@@ -823,6 +864,9 @@ type XIdLinkApprovalDecisionInput = {
   actorUserId: string;
   actorXUserId: string | null;
   preloaded?: AtomicAuditMutationInput["preloaded"];
+  loadRequest?: (requestId: string) => Promise<XIdLinkApprovalRequestRow | null>;
+  consumeApprovalSnapshot?: (requestId: string) => XIdLinkApprovalSnapshotData;
+  callerQueryCount?: number;
   buildDm: Parameters<typeof prepareXIdLinkApprovalMutation>[1]["buildDm"];
   loadChannel: Parameters<typeof prepareXIdLinkApprovalMutation>[1]["loadChannel"];
   loadWakeHost: QueueWakeHostLoader;
@@ -921,11 +965,13 @@ export async function executeXIdLinkApproval(
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     let phase: "request-read" | "prepare" | "atomic-mutation" | "slot-bind" = "request-read";
     try {
-      const request = scopedXIdReviewReceipt(
-        await db.select().from(xIdentityRequests)
-          .where(eq(xIdentityRequests.id, input.requestId)).limit(1),
-        input.requestId,
-      );
+      const request = input.loadRequest
+        ? await input.loadRequest(input.requestId)
+        : scopedXIdReviewReceipt(
+            await db.select().from(xIdentityRequests)
+              .where(eq(xIdentityRequests.id, input.requestId)).limit(1),
+            input.requestId,
+          );
       if (request === undefined) return unavailable();
       if (request === null) return missing();
       if (!hasValidXIdApprovalStatus(request)) return unavailable();
@@ -964,6 +1010,8 @@ export async function executeXIdLinkApproval(
         now,
         buildDm: input.buildDm,
         loadChannel: input.loadChannel,
+        snapshot: input.consumeApprovalSnapshot ? input.consumeApprovalSnapshot(request.id) : undefined,
+        callerQueryCount: input.callerQueryCount,
       });
       if (!prepared.ok) {
         return { status: 409, body: { ok: false, message: prepared.message } };
@@ -1840,6 +1888,466 @@ export function createXIdLinkRejectionSnapshotPorts(
   };
 }
 
+const XID_APPROVAL_SNAPSHOT_WIRE_BYTES = XID_SLOT_BIND_PAGE_WIRE_BYTES;
+const MAX_APPROVAL_RES_ROWS = 32;
+const MAX_APPROVAL_X_USER_ROWS = 16;
+const MAX_APPROVAL_SIBLING_PENDINGS = 16;
+
+type ApprovalSnapshotStatus =
+  | "ok"
+  | "terminal"
+  | "unsafe_key"
+  | "row_overflow"
+  | "raw_overflow"
+  | "wire_overflow";
+
+export type XIdLinkApprovalSnapshotData = {
+  requestId: string;
+  aliases: Array<{
+    alias_x_id: string;
+    target_x_user_id: string | null;
+    target_approval_status: string | null;
+    lookup_id: string;
+  }>;
+  directRows: Array<{
+    id: string;
+    approval_status: string | null;
+    lookup_id: string;
+  }>;
+  xUsersById: ReadonlyMap<string, typeof xUsers.$inferSelect>;
+  accountLinksByXId: ReadonlyMap<string, typeof xUserAccountLinks.$inferSelect>;
+  requesterUser: typeof users.$inferSelect | null;
+  siblingPendings: (typeof xIdentityRequests.$inferSelect)[];
+};
+
+function rawApprovalColumnByteCostSql(tableAlias: string, cols: readonly string[], cap: number): string {
+  return cols.map((col) => {
+    const q = `${tableAlias}."${col.replaceAll('"', '""')}"`;
+    const raw = `length(CAST(${q} AS BLOB))`;
+    return `CASE typeof(${q}) WHEN 'null' THEN 4 WHEN 'text' THEN CASE WHEN ${raw} > ${cap} THEN ${cap + 1} WHEN instr(CAST(${q} AS BLOB), X'00') > 0 THEN ${cap + 1} ELSE ${raw} END WHEN 'integer' THEN CASE WHEN ${q} BETWEEN -9007199254740991 AND 9007199254740991 THEN 32 ELSE ${cap + 1} END WHEN 'real' THEN CASE WHEN ${q} BETWEEN -9007199254740991 AND 9007199254740991 AND ${q} = CAST(${q} AS INTEGER) THEN 32 ELSE ${cap + 1} END ELSE ${cap + 1} END`;
+  }).join(" + ");
+}
+
+function quotedApprovalColumnByteCostSql(tableAlias: string, cols: readonly string[], cap: number): string {
+  return cols.map((col) => {
+    const q = `${tableAlias}."${col.replaceAll('"', '""')}"`;
+    return `CASE typeof(${q}) WHEN 'null' THEN 4 WHEN 'text' THEN length(CAST(json_quote(${q}) AS BLOB)) WHEN 'integer' THEN 32 WHEN 'real' THEN 32 ELSE ${cap + 1} END`;
+  }).join(" + ");
+}
+
+function approvalAsciiKeySafeSql(expr: string, allowNull: boolean): string {
+  const check = `(typeof(${expr}) = 'text' AND length(CAST(${expr} AS BLOB)) BETWEEN 1 AND 128 AND length(${expr}) = length(CAST(${expr} AS BLOB)) AND instr(CAST(${expr} AS BLOB), X'00') = 0 AND ${expr} NOT GLOB '*[^ -~]*')`;
+  return allowNull ? `(${expr} IS NULL OR ${check})` : check;
+}
+
+function hydrateRequesterUserFromSnapshot(raw: unknown): typeof users.$inferSelect | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid approval requester user snapshot");
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawEv = obj.emailVerified;
+  if (rawEv !== null && (typeof rawEv !== "number" || !Number.isSafeInteger(rawEv))) {
+    throw new Error("Invalid emailVerified in approval snapshot");
+  }
+  return {
+    id: obj.id as string,
+    name: obj.name as string | null,
+    email: obj.email as string | null,
+    emailVerified: rawEv === null ? null : new Date(rawEv),
+    image: obj.image as string | null,
+    discord_id: obj.discord_id as string | null,
+    role: obj.role as typeof users.$inferSelect["role"],
+    can_create_events: obj.can_create_events as number,
+    is_tos_accepted: obj.is_tos_accepted as number | null,
+    accepted_terms_version_id: obj.accepted_terms_version_id as string | null,
+    terms_reaccept_required: obj.terms_reaccept_required as number | null,
+    is_banned: obj.is_banned as number | null,
+    is_notification_enabled: obj.is_notification_enabled as number | null,
+    active_x_user_id: obj.active_x_user_id as string | null,
+    onboarding_completed_at: obj.onboarding_completed_at as number | null,
+    last_guild_check: obj.last_guild_check as number | null,
+    created_at: obj.created_at as number,
+  };
+}
+
+/**
+ * Single-CTE bounded approval snapshot (#716 2-pass raw + outer json_quote 58 KiB bound).
+ * Fuses request row, canonical/alias resolution, x_users, x_user_account_links,
+ * requester user row (with emailVerified Date re-hydration), bounded sibling pending
+ * requests, and notification actor/dedupe rows into 1 D1 SELECT.
+ */
+export function createXIdLinkApprovalSnapshotPorts(
+  db: ServerCoreDb,
+  origin: RejectionNotificationOrigin,
+  actorUserId: string,
+): Pick<XIdLinkApprovalDecisionInput, "buildDm" | "loadChannel"> & {
+  loadRequest: (requestId: string) => Promise<XIdLinkApprovalRequestRow | null>;
+  consumeApprovalSnapshot: (requestId: string) => XIdLinkApprovalSnapshotData;
+  clearPending: () => void;
+} {
+  const cap = XID_APPROVAL_SNAPSHOT_WIRE_BYTES;
+  const actorLookupSafe = notificationLookupKeyIsSafe(actorUserId);
+  const reqCols = [
+    "id", "request_type", "requested_by_auth_user_id", "requested_x_id",
+    "source_x_user_id", "target_x_user_id", "parent_request_id",
+    "restore_snapshot_json", "revert_deadline_at", "status", "decision_reason",
+    "decided_by_auth_user_id", "decided_at", "slot_bind_status",
+    "slot_bind_attempt_count", "slot_bind_updated_at", "requested_at", "updated_at",
+  ] as const;
+  const xUserCols = [
+    "id", "x_name", "icon_url", "profile_text", "portfolio_contact",
+    "youtube_channel_url", "other_social_links", "creative_start_date", "approval_status",
+  ] as const;
+  const linkCols = [
+    "x_user_id", "auth_user_id", "link_role", "created_by_request_id", "created_at", "updated_at",
+  ] as const;
+  const userCols = [
+    "id", "name", "email", "emailVerified", "image", "discord_id", "role",
+    "can_create_events", "is_tos_accepted", "accepted_terms_version_id",
+    "terms_reaccept_required", "is_banned", "is_notification_enabled",
+    "active_x_user_id", "onboarding_completed_at", "last_guild_check", "created_at",
+  ] as const;
+  const jsonObj = (alias: string, cols: readonly string[]) =>
+    `json_object(${cols.map((c) => `'${c}', ${alias}."${c}"`).join(", ")})`;
+
+  let pendingApproval: XIdLinkApprovalSnapshotData | null = null;
+  let pendingNotif: { requestId: string; recipientUserId: string; actors: RejectionNotificationActorRow[] } | null = null;
+  let channelSnapshot: ReadonlyMap<string, RejectionNotificationActorRow> | null = null;
+
+  const clearPending = () => {
+    pendingApproval = null;
+    pendingNotif = null;
+    channelSnapshot = null;
+  };
+
+  return {
+    clearPending,
+    consumeApprovalSnapshot: (requestId) => {
+      const current = pendingApproval;
+      pendingApproval = null;
+      if (!current || current.requestId !== requestId) {
+        throw new Error("X ID approval snapshot receipt mismatch");
+      }
+      return current;
+    },
+    loadRequest: async (requestId) => {
+      clearPending();
+      const rawCostReq = rawApprovalColumnByteCostSql("req", reqCols, cap);
+      const quotedCostReq = quotedApprovalColumnByteCostSql("req", reqCols, cap);
+      const rawCostAliases = rawApprovalColumnByteCostSql("res_aliases", ["alias_x_id", "target_x_user_id", "target_approval_status", "lookup_id"], cap);
+      const rawCostDirect = rawApprovalColumnByteCostSql("res_direct", ["id", "approval_status", "lookup_id"], cap);
+      const rawCostXUsers = rawApprovalColumnByteCostSql("x_user_rows", xUserCols, cap);
+      const rawCostLinks = rawApprovalColumnByteCostSql("account_links", linkCols, cap);
+      const rawCostUser = rawApprovalColumnByteCostSql("requester_user", userCols, cap);
+      const rawCostSiblings = rawApprovalColumnByteCostSql("siblings", reqCols, cap);
+      const rawCostNotif = rawApprovalColumnByteCostSql("notif_actors", ["userId", "discordId", "discordName", "activeXId", "activeXName", "enabled", "activeDedupe"], cap);
+
+      const reqProjection = reqCols.map((c) =>
+        `CASE WHEN w.status IN ('ok', 'terminal') AND req._req_raw_ok = 1 THEN req."${c}" ELSE NULL END AS "${c}"`,
+      ).join(", ");
+
+      const boundedSql = sql`(
+        WITH
+        req AS MATERIALIZED (
+          SELECT
+            r.*,
+            CASE WHEN r.status = 'pending' AND r.request_type IN ('new_link', 'existing_link', 'alias') THEN 1 ELSE 0 END AS _approvable,
+            lower(trim(ltrim(trim(r.requested_x_id), '@'))) AS _norm_req_x,
+            lower(trim(ltrim(trim(r.target_x_user_id), '@'))) AS _norm_target_x,
+            CASE WHEN ${sql.raw(approvalAsciiKeySafeSql('r."id"', false))}
+              AND ${sql.raw(approvalAsciiKeySafeSql('r."requested_by_auth_user_id"', false))}
+              AND ${sql.raw(approvalAsciiKeySafeSql('r."requested_x_id"', true))}
+              AND ${sql.raw(approvalAsciiKeySafeSql('r."target_x_user_id"', true))}
+              AND ${actorLookupSafe ? 1 : 0} = 1
+            THEN 1 ELSE 0 END AS _keys_safe,
+            CASE WHEN (${sql.raw(rawApprovalColumnByteCostSql("r", reqCols, cap))}) + 1024 <= ${sql.raw(String(cap))}
+            THEN 1 ELSE 0 END AS _req_raw_ok
+          FROM ${xIdentityRequests} AS r
+          WHERE r.id = ${requestId}
+          LIMIT 1
+        ),
+        candidates(norm_id) AS MATERIALIZED (
+          SELECT _norm_req_x FROM req WHERE _approvable = 1 AND _keys_safe = 1 AND _req_raw_ok = 1 AND _norm_req_x <> ''
+          UNION
+          SELECT _norm_target_x FROM req WHERE _approvable = 1 AND _keys_safe = 1 AND _req_raw_ok = 1 AND request_type = 'alias' AND _norm_target_x <> ''
+        ),
+        res_aliases AS MATERIALIZED (
+          SELECT
+            a.alias_x_id AS alias_x_id,
+            t.id AS target_x_user_id,
+            t.approval_status AS target_approval_status,
+            lower(trim(ltrim(trim(a.alias_x_id), '@'))) AS lookup_id
+          FROM ${xUserAliases} AS a
+          LEFT JOIN ${xUsers} AS t
+            ON lower(trim(ltrim(trim(t.id), '@'))) = lower(trim(ltrim(trim(a.x_user_id), '@')))
+          WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) IN (SELECT norm_id FROM candidates)
+          LIMIT ${MAX_APPROVAL_RES_ROWS + 1}
+        ),
+        res_direct AS MATERIALIZED (
+          SELECT
+            u.id AS id,
+            u.approval_status AS approval_status,
+            lower(trim(ltrim(trim(u.id), '@'))) AS lookup_id
+          FROM ${xUsers} AS u
+          WHERE lower(trim(ltrim(trim(u.id), '@'))) IN (SELECT norm_id FROM candidates)
+          LIMIT ${MAX_APPROVAL_RES_ROWS + 1}
+        ),
+        resolved_x_ids(x_id) AS MATERIALIZED (
+          SELECT norm_id FROM candidates
+          UNION
+          SELECT target_x_user_id FROM res_aliases WHERE target_x_user_id IS NOT NULL
+          UNION
+          SELECT id FROM res_direct
+        ),
+        x_user_rows AS MATERIALIZED (
+          SELECT x.* FROM ${xUsers} AS x
+          WHERE x.id IN (SELECT x_id FROM resolved_x_ids)
+          LIMIT ${MAX_APPROVAL_X_USER_ROWS + 1}
+        ),
+        account_links AS MATERIALIZED (
+          SELECT l.* FROM ${xUserAccountLinks} AS l
+          CROSS JOIN req
+          WHERE req._approvable = 1 AND req._keys_safe = 1 AND req._req_raw_ok = 1
+            AND l.auth_user_id = req.requested_by_auth_user_id
+            AND l.x_user_id IN (SELECT x_id FROM resolved_x_ids)
+          LIMIT ${MAX_APPROVAL_X_USER_ROWS + 1}
+        ),
+        requester_user AS MATERIALIZED (
+          SELECT u.* FROM ${users} AS u
+          CROSS JOIN req
+          WHERE req._approvable = 1 AND req._keys_safe = 1 AND req._req_raw_ok = 1
+            AND req.request_type IN ('new_link', 'existing_link')
+            AND u.id = req.requested_by_auth_user_id
+          LIMIT 1
+        ),
+        siblings AS MATERIALIZED (
+          SELECT s.* FROM ${xIdentityRequests} AS s
+          CROSS JOIN req
+          WHERE req._approvable = 1 AND req._keys_safe = 1 AND req._req_raw_ok = 1
+            AND req.request_type IN ('new_link', 'existing_link')
+            AND s.requested_by_auth_user_id = req.requested_by_auth_user_id
+            AND s.requested_x_id = req._norm_req_x
+            AND s.status = 'pending'
+            AND s.id <> req.id
+            AND s.request_type IN ('new_link', 'existing_link')
+          LIMIT ${MAX_APPROVAL_SIBLING_PENDINGS + 1}
+        ),
+        notif_actors AS MATERIALIZED (
+          SELECT
+            u.id AS userId,
+            u.discord_id AS discordId,
+            u.name AS discordName,
+            u.active_x_user_id AS activeXId,
+            ax.x_name AS activeXName,
+            u.is_notification_enabled AS enabled,
+            EXISTS (
+              SELECT 1 FROM ${notificationOutbox} AS o
+              WHERE o.dedupe_key = trim('xid_approved:' || req.id, ${REJECTION_TRIM_CHARS})
+                AND o.status IN ('pending', 'processing', 'sent')
+            ) AS activeDedupe
+          FROM req
+          INNER JOIN ${users} AS u
+            ON req._approvable = 1 AND req._keys_safe = 1 AND req._req_raw_ok = 1
+            AND u.id <> ''
+            AND u.id IN (
+              req.requested_by_auth_user_id,
+              trim(req.requested_by_auth_user_id, ${REJECTION_TRIM_CHARS}),
+              ${actorUserId},
+              ${actorUserId.trim()}
+            )
+          LEFT JOIN ${xUsers} AS ax ON ax.id = u.active_x_user_id
+          LIMIT 4
+        ),
+        raw_gate AS MATERIALIZED (
+          SELECT
+            CASE
+              WHEN req._req_raw_ok = 0 THEN 'raw_overflow'
+              WHEN req._approvable = 0 THEN 'terminal'
+              WHEN req._keys_safe = 0 THEN 'unsafe_key'
+              WHEN (SELECT COUNT(*) FROM res_aliases) > ${MAX_APPROVAL_RES_ROWS}
+                OR (SELECT COUNT(*) FROM res_direct) > ${MAX_APPROVAL_RES_ROWS}
+                OR (SELECT COUNT(*) FROM x_user_rows) > ${MAX_APPROVAL_X_USER_ROWS}
+                OR (SELECT COUNT(*) FROM account_links) > ${MAX_APPROVAL_X_USER_ROWS}
+                OR (SELECT COUNT(*) FROM siblings) > ${MAX_APPROVAL_SIBLING_PENDINGS}
+                THEN 'row_overflow'
+              WHEN (
+                1024
+                + (${sql.raw(rawCostReq)})
+                + COALESCE((SELECT SUM(128 + ${sql.raw(rawCostAliases)}) FROM res_aliases), 0)
+                + COALESCE((SELECT SUM(96 + ${sql.raw(rawCostDirect)}) FROM res_direct), 0)
+                + COALESCE((SELECT SUM(256 + ${sql.raw(rawCostXUsers)}) FROM x_user_rows), 0)
+                + COALESCE((SELECT SUM(192 + ${sql.raw(rawCostLinks)}) FROM account_links), 0)
+                + COALESCE((SELECT SUM(512 + ${sql.raw(rawCostUser)}) FROM requester_user), 0)
+                + COALESCE((SELECT SUM(512 + ${sql.raw(rawCostSiblings)}) FROM siblings), 0)
+                + COALESCE((SELECT SUM(192 + ${sql.raw(rawCostNotif)}) FROM notif_actors), 0)
+              ) > ${sql.raw(String(cap))} THEN 'raw_overflow'
+              ELSE 'ok'
+            END AS status
+          FROM req
+        ),
+        payloads AS MATERIALIZED (
+          SELECT
+            g.status AS raw_status,
+            CASE WHEN g.status = 'ok' THEN (SELECT json_group_array(json_object('alias_x_id', alias_x_id, 'target_x_user_id', target_x_user_id, 'target_approval_status', target_approval_status, 'lookup_id', lookup_id)) FROM res_aliases) END AS res_aliases_json,
+            CASE WHEN g.status = 'ok' THEN (SELECT json_group_array(json_object('id', id, 'approval_status', approval_status, 'lookup_id', lookup_id)) FROM res_direct) END AS res_direct_json,
+            CASE WHEN g.status = 'ok' THEN (SELECT json_group_array(${sql.raw(jsonObj("x_user_rows", xUserCols))}) FROM x_user_rows) END AS x_users_json,
+            CASE WHEN g.status = 'ok' THEN (SELECT json_group_array(${sql.raw(jsonObj("account_links", linkCols))}) FROM account_links) END AS account_links_json,
+            CASE WHEN g.status = 'ok' THEN (SELECT ${sql.raw(jsonObj("requester_user", userCols))} FROM requester_user) END AS requester_user_json,
+            CASE WHEN g.status = 'ok' THEN (SELECT json_group_array(${sql.raw(jsonObj("siblings", reqCols))}) FROM siblings) END AS siblings_json,
+            CASE WHEN g.status = 'ok' THEN (SELECT json_group_array(json_object('userId', userId, 'discordId', discordId, 'discordName', discordName, 'activeXId', activeXId, 'activeXName', activeXName, 'enabled', enabled, 'activeDedupe', activeDedupe)) FROM notif_actors) END AS notif_actors_json
+          FROM raw_gate AS g
+        ),
+        wire_gate AS MATERIALIZED (
+          SELECT
+            CASE
+              WHEN p.raw_status = 'terminal' THEN CASE
+                WHEN (1024 + ${sql.raw(quotedCostReq)}) > ${sql.raw(String(cap))} THEN 'wire_overflow'
+                ELSE 'terminal' END
+              WHEN p.raw_status <> 'ok' THEN p.raw_status
+              WHEN (
+                1024
+                + (${sql.raw(quotedCostReq)})
+                + COALESCE(length(CAST(json_quote(p.res_aliases_json) AS BLOB)), 4)
+                + COALESCE(length(CAST(json_quote(p.res_direct_json) AS BLOB)), 4)
+                + COALESCE(length(CAST(json_quote(p.x_users_json) AS BLOB)), 4)
+                + COALESCE(length(CAST(json_quote(p.account_links_json) AS BLOB)), 4)
+                + COALESCE(length(CAST(json_quote(p.requester_user_json) AS BLOB)), 4)
+                + COALESCE(length(CAST(json_quote(p.siblings_json) AS BLOB)), 4)
+                + COALESCE(length(CAST(json_quote(p.notif_actors_json) AS BLOB)), 4)
+              ) > ${sql.raw(String(cap))} THEN 'wire_overflow'
+              ELSE 'ok'
+            END AS status
+          FROM payloads AS p
+          CROSS JOIN req
+        )
+        SELECT
+          w.status AS _snapshot_status,
+          ${sql.raw(reqProjection)},
+          CASE WHEN w.status = 'ok' THEN p.res_aliases_json ELSE NULL END AS _res_aliases_json,
+          CASE WHEN w.status = 'ok' THEN p.res_direct_json ELSE NULL END AS _res_direct_json,
+          CASE WHEN w.status = 'ok' THEN p.x_users_json ELSE NULL END AS _x_users_json,
+          CASE WHEN w.status = 'ok' THEN p.account_links_json ELSE NULL END AS _account_links_json,
+          CASE WHEN w.status = 'ok' THEN p.requester_user_json ELSE NULL END AS _requester_user_json,
+          CASE WHEN w.status = 'ok' THEN p.siblings_json ELSE NULL END AS _siblings_json,
+          CASE WHEN w.status = 'ok' THEN p.notif_actors_json ELSE NULL END AS _notif_actors_json
+        FROM req
+        CROSS JOIN payloads AS p
+        CROSS JOIN wire_gate AS w
+      ) AS bounded_approval_snapshot`;
+
+      const selectFields = {
+        _snapshot_status: sql<ApprovalSnapshotStatus>`bounded_approval_snapshot._snapshot_status`,
+        _res_aliases_json: sql<string | null>`bounded_approval_snapshot._res_aliases_json`,
+        _res_direct_json: sql<string | null>`bounded_approval_snapshot._res_direct_json`,
+        _x_users_json: sql<string | null>`bounded_approval_snapshot._x_users_json`,
+        _account_links_json: sql<string | null>`bounded_approval_snapshot._account_links_json`,
+        _requester_user_json: sql<string | null>`bounded_approval_snapshot._requester_user_json`,
+        _siblings_json: sql<string | null>`bounded_approval_snapshot._siblings_json`,
+        _notif_actors_json: sql<string | null>`bounded_approval_snapshot._notif_actors_json`,
+        ...Object.fromEntries(reqCols.map((c) => [c, sql.raw(`bounded_approval_snapshot."${c}"`)])),
+      };
+
+      const rows = await db.select(selectFields).from(boundedSql);
+      if (rows.length === 0) return null;
+      if (rows.length !== 1) throw new Error("Invalid approval snapshot row count");
+      const row = rows[0]!;
+      const status = row._snapshot_status;
+      if (status !== "ok" && status !== "terminal") {
+        throw new Error(`X ID approval snapshot rejected: ${status}`);
+      }
+      const request = Object.fromEntries(
+        reqCols.map((c) => [c, (row as Record<string, unknown>)[c]]),
+      ) as XIdLinkApprovalRequestRow;
+      if (request.id !== requestId) throw new Error("Invalid approval snapshot request id");
+
+      if (status === "ok") {
+        const aliases = JSON.parse(row._res_aliases_json ?? "[]");
+        const directRows = JSON.parse(row._res_direct_json ?? "[]");
+        const xUserList = JSON.parse(row._x_users_json ?? "[]") as (typeof xUsers.$inferSelect)[];
+        const linkList = JSON.parse(row._account_links_json ?? "[]") as (typeof xUserAccountLinks.$inferSelect)[];
+        const requesterUser = hydrateRequesterUserFromSnapshot(
+          row._requester_user_json === null ? null : JSON.parse(row._requester_user_json),
+        );
+        const siblingPendings = JSON.parse(row._siblings_json ?? "[]") as (typeof xIdentityRequests.$inferSelect)[];
+        const notifActors = JSON.parse(row._notif_actors_json ?? "[]") as RejectionNotificationActorRow[];
+
+        pendingApproval = {
+          requestId: request.id,
+          aliases,
+          directRows,
+          xUsersById: new Map(xUserList.map((u) => [u.id, u])),
+          accountLinksByXId: new Map(linkList.map((l) => [l.x_user_id, l])),
+          requesterUser,
+          siblingPendings,
+        };
+        pendingNotif = {
+          requestId: request.id,
+          recipientUserId: request.requested_by_auth_user_id,
+          actors: notifActors,
+        };
+      }
+      return request;
+    },
+    buildDm: async (input) => {
+      channelSnapshot = null;
+      const current = pendingNotif;
+      pendingNotif = null;
+      if (!current || current.requestId !== input.template.requestId ||
+          current.recipientUserId !== input.recipientUserId ||
+          (input.dedupeKey.trim() || null) !== (`xid_approved:${current.requestId}`.trim() || null)) {
+        throw new Error("X ID approval notification snapshot mismatch");
+      }
+      const payload = input.type === "x_id_alias_approved"
+        ? approvalAliasDmPayload(input.template, origin)
+        : approvalLinkDmPayload(input.template, origin);
+      const payloadJson = JSON.stringify(payload);
+      if (new TextEncoder().encode(payloadJson).byteLength > 8 * 1024) {
+        throw new Error("通知 payload が不正です: payload が 8192 バイトを超えています");
+      }
+      if (payload.content.length > 2000) {
+        throw new Error("通知 payload が不正です: payload.content は 2000 文字以内にしてください");
+      }
+      channelSnapshot = new Map(current.actors.map((r) => [r.userId, r]));
+      const recipient = channelSnapshot.get(input.recipientUserId.trim());
+      if (!recipient || recipient.enabled === 0 || recipient.activeDedupe === 1) return null;
+      return rejectionOutboxStatement(db, {
+        recipientUserId: recipient.userId, type: input.type, payloadJson,
+        deliveryRoute: "dm", dedupeKey: input.dedupeKey.trim() || null,
+      });
+    },
+    loadChannel: async () => {
+      if (!channelSnapshot) throw new Error("X ID approval notification snapshot unavailable");
+      const rows = channelSnapshot;
+      return {
+        resolveActor: async (userId) => {
+          const r = rows.get(userId);
+          return r ? {
+            userId: r.userId, discordId: r.discordId, discordName: r.discordName,
+            activeXId: r.activeXId, activeXName: r.activeXName,
+          } : null;
+        },
+        build: async (input) => {
+          if (input.actorUserId !== actorUserId) throw new Error("X ID approval notification actor mismatch");
+          const payload = {
+            ...approvalChannelPayload(input.template, origin),
+            webhook_target: input.target,
+            thread_name: sanitizeDiscordThreadName(
+              approvalThreadName(input.threadXId, input.template.requester), `[通知] ${input.target}`,
+            ),
+          };
+          assertValidWebhookPayload("discord_webhook", payload);
+          return rejectionOutboxStatement(db, {
+            recipientUserId: rows.get(actorUserId.trim())?.userId ?? null,
+            type: "discord_webhook", payloadJson: JSON.stringify(payload),
+            deliveryRoute: "channel", dedupeKey: input.dedupeKey.trim() || null,
+          });
+        },
+      };
+    },
+  };
+}
+
 export type XIdLinkRejectionOutcome = {
   status: 200 | 404 | 409 | 503;
   body: { ok: boolean; message: string };
@@ -1852,6 +2360,8 @@ type RejectionExecution = Pick<RejectionPreparation, "actorUserId" | "actorXUser
   loadRequest?: (requestId: string) => Promise<RejectionRequest | null>;
   preloaded?: AtomicAuditMutationInput["preloaded"];
   loadWakeHost: QueueWakeHostLoader;
+  /** HTTP hosts must pass 1 (no write replay); legacy CURRENT callers default to 2. */
+  maxAttempts?: 1 | 2;
   now?: () => number;
 };
 
@@ -1881,7 +2391,8 @@ export async function executeXIdLinkRejection(
   const missing = () => rejectedOutcome(404, "申請が見つかりません。");
   const unavailable = () => rejectedOutcome(503, "更新が競合したか、監査記録に失敗しました。再読み込みしてお試しください。");
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const maxAttempts = input.maxAttempts ?? 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const request = input.loadRequest
         ? await input.loadRequest(requestId)
@@ -1921,7 +2432,7 @@ export async function executeXIdLinkRejection(
           // Diagnostics cannot replace a controlled result.
         }
       }
-      if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
+      if (attempt + 1 < maxAttempts && isRetryableXIdMutationError(error)) continue;
       try { console.error("[xid-review] rejection mutation failed"); } catch {
         // Never expose a provider exception, even via diagnostic failure.
       }
@@ -2773,6 +3284,8 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
     actorXValidationQueryCount: 0 | 1;
     callerQueryCount?: number;
     preMutationAssertionCount?: number;
+    preloadedSettings?: boolean;
+    preloadedActorCount?: number;
   },
 ): { chunks: T[][]; deferred: number } {
   const accepted: T[][] = [];
@@ -2807,8 +3320,8 @@ export function planXIdSlotBindBatchBudget<T extends { event_id: string }>(
       postAuditStatementCount: 0,
       distinctActorCount: 1,
       actorXValidationQueryCount: options.actorXValidationQueryCount,
-      preloadedSettings: false,
-      preloadedActorCount: 0,
+      preloadedSettings: options.preloadedSettings ?? false,
+      preloadedActorCount: options.preloadedActorCount ?? 0,
       callerQueryCount: options.callerQueryCount ?? D1_RESERVED_CALLER_QUERIES,
     });
     if (!budget.withinLimit || budget.totalQueryCount > D1_MAX_BATCH_QUERIES) {
@@ -2895,6 +3408,8 @@ export async function prepareXIdSlotBindCandidatePage(
     actorXValidationQueryCount: 0 | 1;
     callerQueryCountBeforePage: number;
     preMutationAssertionCount: number;
+    preloadedSettings?: boolean;
+    preloadedActorCount?: number;
   },
 ): Promise<
   | { kind: "empty" }
@@ -2941,6 +3456,8 @@ export async function prepareXIdSlotBindCandidatePage(
         actorXValidationQueryCount: input.actorXValidationQueryCount,
         callerQueryCount: input.callerQueryCountBeforePage + 1,
         preMutationAssertionCount: input.preMutationAssertionCount,
+        preloadedSettings: input.preloadedSettings,
+        preloadedActorCount: input.preloadedActorCount,
       },
     );
     return chunks.length === 0 ? { kind: "deferred", reason: "budget" }
@@ -3210,6 +3727,7 @@ export type XIdSlotBindAtomicPageInput = {
   // the host's authorization, attempt marker, and any reserved recovery.
   // This unit conservatively adds its three authority reads and page SELECT.
   callerQueryCountBeforeAuthority: number;
+  preloaded?: AtomicAuditMutationInput["preloaded"];
 };
 type XIdSlotBindAtomicPageDeferred = {
   kind: "deferred";
@@ -3226,9 +3744,22 @@ const XID_SLOT_BIND_ATOMIC_PAGE_READS = XID_SLOT_BIND_AUTHORITY_READS + 1;
 const XID_SLOT_BIND_MAX_ROWS_PER_CHUNK = 3;
 const XID_SLOT_BIND_PAGE_ASSERTIONS = 3;
 
+function preloadedSlotBindCredits(
+  preloaded: AtomicAuditMutationInput["preloaded"],
+  actorUserId: string,
+) {
+  const stable = snapshotPreloadedAuditContext(preloaded, [actorUserId]);
+  return {
+    preloaded: stable,
+    preloadedSettings: readCanonicalPreloadedAuditSettings(stable) !== null,
+    preloadedActorCount: readCanonicalPreloadedActorJson(stable, actorUserId) !== null ? 1 : 0,
+  };
+}
+
 function planXIdSlotBindPageAdmission(
   callerQueryCountBeforeAuthority: number,
   actorXValidationQueryCount: 0 | 1,
+  credits: { preloadedSettings?: boolean; preloadedActorCount?: number } = {},
 ) {
   // One full slot chunk, one queue UPSERT and one generation UPDATE, each
   // with a changes assertion. Reserve the chunk's audit before seeing rows.
@@ -3237,6 +3768,8 @@ function planXIdSlotBindPageAdmission(
     preMutationAssertionCount: XID_SLOT_BIND_PAGE_ASSERTIONS,
     auditEntryCount: XID_SLOT_BIND_MAX_ROWS_PER_CHUNK, distinctActorCount: 1,
     actorXValidationQueryCount,
+    preloadedSettings: credits.preloadedSettings ?? false,
+    preloadedActorCount: credits.preloadedActorCount ?? 0,
     callerQueryCount: callerQueryCountBeforeAuthority + XID_SLOT_BIND_ATOMIC_PAGE_READS,
   });
 }
@@ -3244,11 +3777,14 @@ function planXIdSlotBindPageAdmission(
 function planXIdSlotBindCompletionAdmission(
   callerQueryCountBeforeRead: number,
   actorXValidationQueryCount: 0 | 1,
+  credits: { preloadedSettings?: boolean; preloadedActorCount?: number } = {},
 ) {
   return planD1AuditMutationBudget({
     mutationStatementCount: 1, mutationAssertionCount: 1,
     preMutationAssertionCount: 4, auditEntryCount: 1, distinctActorCount: 1,
     actorXValidationQueryCount,
+    preloadedSettings: credits.preloadedSettings ?? false,
+    preloadedActorCount: credits.preloadedActorCount ?? 0,
     callerQueryCount: callerQueryCountBeforeRead + XID_SLOT_BIND_AUTHORITY_READS + 2,
   });
 }
@@ -3280,7 +3816,10 @@ export async function prepareXIdSlotBindAtomicPage(
     return { kind: "deferred", reason: "invalid_input" };
   }
   const actorXValidationQueryCount = actorXUserId === null ? 0 : 1;
-  const pageAdmission = planXIdSlotBindPageAdmission(callerQueryCountBeforeAuthority, actorXValidationQueryCount);
+  const credits = preloadedSlotBindCredits(input.preloaded, actorUserId);
+  const pageAdmission = planXIdSlotBindPageAdmission(
+    callerQueryCountBeforeAuthority, actorXValidationQueryCount, credits,
+  );
   if (!pageAdmission.withinLimit) return { kind: "deferred", reason: "budget" };
 
   try {
@@ -3299,6 +3838,8 @@ export async function prepareXIdSlotBindAtomicPage(
       actorXValidationQueryCount,
       callerQueryCountBeforePage: callerQueryCountBeforeAuthority + XID_SLOT_BIND_AUTHORITY_READS,
       preMutationAssertionCount: XID_SLOT_BIND_PAGE_ASSERTIONS,
+      preloadedSettings: credits.preloadedSettings,
+      preloadedActorCount: credits.preloadedActorCount,
     });
     if (page.kind !== "planned") return page;
     const plan = planXIdSlotBindSnapshotPage(db, {
@@ -3319,6 +3860,7 @@ export async function prepareXIdSlotBindAtomicPage(
       expectedMutationChanges: [...plan.expectedMutationChanges, ...queue.expectedChanges],
       audits: plan.audits,
       callerQueryCount: pageAdmission.callerQueryCount,
+      ...(credits.preloaded ? { preloaded: credits.preloaded } : {}),
       staticRebuildWakeSource: "admin",
     };
     // Check the actual assembled statement/audit count as well as admission.
@@ -3377,6 +3919,7 @@ export type XIdSlotBindGuardedCompletionInput = {
   // All consumed and reserved queries outside this unit. This unit reserves
   // the fresh full request read, three authority reads and one absence probe.
   callerQueryCountBeforeRead: number;
+  preloaded?: AtomicAuditMutationInput["preloaded"];
 };
 
 type XIdSlotBindCompletionPreparation =
@@ -3499,8 +4042,9 @@ export async function prepareXIdSlotBindGuardedCompletion(
       !Number.isSafeInteger(callerQueryCountBeforeRead) || callerQueryCountBeforeRead < 0) {
     return { kind: "deferred", reason: "invalid_input" };
   }
+  const credits = preloadedSlotBindCredits(input.preloaded, actorUserId);
   const completionAdmission = planXIdSlotBindCompletionAdmission(
-    callerQueryCountBeforeRead, actorXUserId === null ? 0 : 1,
+    callerQueryCountBeforeRead, actorXUserId === null ? 0 : 1, credits,
   );
   if (!completionAdmission.withinLimit) return { kind: "deferred", reason: "budget" };
 
@@ -3575,6 +4119,7 @@ export async function prepareXIdSlotBindGuardedCompletion(
       ],
       preMutationAssertions: [marker, ...ready.preMutationAssertions, absence],
       callerQueryCount: completionAdmission.callerQueryCount,
+      ...(credits.preloaded ? { preloaded: credits.preloaded } : {}),
     };
     if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
     return { kind: "prepared", mutation };
@@ -3612,6 +4157,7 @@ export type XIdSlotBindGuardedAttemptInput = {
   now: number;
   // All other consumed/reserved logical queries in the invocation.
   callerQueryCountBeforeRead: number;
+  preloaded?: AtomicAuditMutationInput["preloaded"];
 };
 
 type XIdSlotBindGuardedAttemptPreparation =
@@ -3636,10 +4182,13 @@ export async function prepareXIdSlotBindGuardedAttempt(
     return { kind: "deferred", reason: "invalid_input" };
   }
   const callerQueryCount = callerQueryCountBeforeRead + 1;
+  const credits = preloadedSlotBindCredits(input.preloaded, actorUserId);
   if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
     mutationStatementCount: 1, mutationAssertionCount: 1,
     auditEntryCount: 1, distinctActorCount: 1,
     actorXValidationQueryCount: actorXUserId === null ? 0 : 1,
+    preloadedSettings: credits.preloadedSettings,
+    preloadedActorCount: credits.preloadedActorCount,
     callerQueryCount,
   }).withinLimit) return { kind: "deferred", reason: "budget" };
 
@@ -3673,6 +4222,7 @@ export async function prepareXIdSlotBindGuardedAttempt(
       ...plan,
       mutationStatements: [db.update(xIdentityRequests).set(update).where(stagedXIdSlotBindRequestCas(current))],
       callerQueryCount,
+      ...(credits.preloaded ? { preloaded: credits.preloaded } : {}),
     };
     if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
     return { kind: "prepared", mutation, token, request: { ...current, ...update } };
@@ -3722,20 +4272,25 @@ export type XIdSlotBindContinuationOutcome =
  */
 export async function executeXIdSlotBindContinuation(
   db: ServerCoreDb,
-  input: XIdSlotBindGuardedAttemptInput & { loadWakeHost: QueueWakeHostLoader },
+  input: XIdSlotBindGuardedAttemptInput & {
+    loadWakeHost: QueueWakeHostLoader;
+    wakeSentKinds?: AtomicAuditMutationInput["wakeSentKinds"];
+  },
 ): Promise<XIdSlotBindContinuationOutcome> {
   if (typeof input.loadWakeHost !== "function") return { kind: "deferred", reason: "invalid_input" };
-  const attempt = await prepareXIdSlotBindGuardedAttempt(db, input);
+  const credits = preloadedSlotBindCredits(input.preloaded, input.actorUserId);
+  const scopedInput = credits.preloaded ? { ...input, preloaded: credits.preloaded } : input;
+  const attempt = await prepareXIdSlotBindGuardedAttempt(db, scopedInput);
   if (attempt.kind === "already_complete") return { kind: "complete" };
   if (attempt.kind !== "prepared") return attempt;
   const callerQueryCountBeforeAuthority = planAtomicAuditMutationBudget(attempt.mutation).totalQueryCount;
   const actorXValidationQueryCount = input.actorXUserId === null ? 0 : 1;
-  const pageAdmission = planXIdSlotBindPageAdmission(callerQueryCountBeforeAuthority, actorXValidationQueryCount);
+  const pageAdmission = planXIdSlotBindPageAdmission(callerQueryCountBeforeAuthority, actorXValidationQueryCount, credits);
   // Before taking the token, reserve whichever path a fresh page can take:
   // one slot chunk or an empty probe followed by guarded completion.
   const callerQueryCountBeforeCompletion = pageAdmission.callerQueryCount;
   const completionAdmission = planXIdSlotBindCompletionAdmission(
-    callerQueryCountBeforeCompletion, actorXValidationQueryCount,
+    callerQueryCountBeforeCompletion, actorXValidationQueryCount, credits,
   );
   if (!pageAdmission.withinLimit || !completionAdmission.withinLimit) {
     return { kind: "deferred", reason: "budget" };
@@ -3746,7 +4301,7 @@ export async function executeXIdSlotBindContinuation(
     return { kind: "outcome_unknown", stage: "attempt" };
   }
   const outcome = await executeXIdSlotBindAtomicPage(db, {
-    ...input,
+    ...scopedInput,
     request: attempt.request,
     expectedToken: attempt.token,
     callerQueryCountBeforeAuthority,
@@ -3760,7 +4315,7 @@ export async function executeXIdSlotBindContinuation(
   // An empty receipt cannot complete the marker. The guarded completion
   // re-reads the marker, authority and absence and then checks them in-batch.
   const completion = await executeXIdSlotBindGuardedCompletion(db, {
-    ...input,
+    ...scopedInput,
     expectedToken: attempt.token,
     callerQueryCountBeforeRead: callerQueryCountBeforeCompletion,
   });
