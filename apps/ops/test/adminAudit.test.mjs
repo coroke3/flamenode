@@ -13,7 +13,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 import { parseAuditListQuery, auditListApiPath, auditViewHref, auditFilterHref, auditFilterOptions, auditDetailHref, auditDetailSegment } from "../.test-dist/apps/ops/src/lib/auditListQuery.js";
-import { createAdminAuditApi, readPinnedAuditPayload, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback, validAuditMutationId } from "../.test-dist/apps/ops/src/api/adminAudit.js";
+import { createAdminAuditApi, readPinnedAuditPayload, readPinnedAuditPayloadGroup, validAuditListScope, decodeStagedAuditActorSnapshotChunk, auditRestoreNeedsReadback, validAuditMutationId } from "../.test-dist/apps/ops/src/api/adminAudit.js";
 import { AuditList, AuditListContent, AuditDiff, parseChangedKeys, parseAuditActorSnapshot } from "../.test-dist/apps/ops/src/routes/admin/AuditList.js";
 import { AdminAuditDetailRoute, OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 import { createOpsApi } from "../.test-dist/apps/ops/src/api/account.js";
@@ -1024,7 +1024,8 @@ test("MIG-0733 U02/U03: detail, restore run and audit settings endpoints use val
       assert.equal(url, "/api/admin-read/audit/restore");
       assert.equal(init.cache, "no-store");
       assert.equal(init.credentials, "same-origin");
-      assert.equal(init.signal, signal);
+      assert.ok(init.signal instanceof AbortSignal);
+      assert.equal(init.signal.aborted, false);
       return new Response(JSON.stringify({ runs }), { status: 200 });
     });
     assert.deepEqual(await api.runs(signal),
@@ -1395,7 +1396,7 @@ test("MIG-0733 T04: restore confirmation mismatch never sends a request; exact J
   let count=0, last;
   const api=createAdminAuditApi(async(url,init)=>{
     count++;last={url,init};
-    return new Response(JSON.stringify({ok:true,restore_run_id:"run1"}),{status:200});
+    return new Response(JSON.stringify({ok:true,restore_run_id:"run1"}),{status:200,headers:{"content-type":"application/json"}});
   });
   for(const wrong of ["", "RESTORE other", "RESTORE aud-1 "]) {
     const result=await api.restore("aud-1","fix",wrong,false);
@@ -1416,7 +1417,7 @@ test("MIG-0733 U02: dry run body retains exact action field keys and rejects bla
   const requests=[];
   const api=createAdminAuditApi(async(url,init)=>{
     requests.push({url,body:JSON.parse(init.body)});
-    return new Response(JSON.stringify({ok:true,diff:{current:null,target:null,conflicts:["title"]}}),{status:200});
+    return new Response(JSON.stringify({ok:true,diff:{current:null,target:null,conflicts:["title"]}}),{status:200,headers:{"content-type":"application/json"}});
   });
   assert.equal((await api.dryRun("a"," ")).data.ok,false);
   assert.equal(requests.length,0);
@@ -1433,7 +1434,7 @@ test("MIG-0733 U02: dry-run validates nested diff without changing valid error e
     {...diff,target:[]},{...diff,target:1},{...diff,target:"bad"},{...diff,target:false},
     {...diff,conflicts:null},{...diff,conflicts:"title"},{...diff,conflicts:{}},
     {...diff,conflicts:false},{...diff,conflicts:["title",1]},{...diff,conflicts:[null]}];
-  const read=(body,status=200)=>createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status}))
+  const read=(body,status=200)=>createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}}))
     .dryRun("aud-1","reason");
   for(const bad of malformed)for(const ok of [true,false]){
     assert.deepEqual(await read({ok,message:"result",diff:bad}),{status:"unavailable"});
@@ -1461,7 +1462,7 @@ test("MIG-0733 U04: restore validates final producer receipts and known domain o
     {...diff,target:[]},{...diff,target:1},{...diff,target:"bad"},{...diff,target:false},
     {...diff,conflicts:null},{...diff,conflicts:"title"},{...diff,conflicts:{}},
     {...diff,conflicts:false},{...diff,conflicts:["title",1]},{...diff,conflicts:[null]}];
-  const read=(body,status=200)=>createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status}))
+  const read=(body,status=200)=>createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}}))
     .restore("aud-1","reason","RESTORE aud-1",false);
   for(const ok of [true,false]){
     for(const value of [null,0,true,[],{},"","  "]){
@@ -1504,7 +1505,7 @@ test("MIG-0733 U02: destructive restore receipts reject redirects and non-final 
     let calls=0,reads=0;
     const api=createAdminAuditApi(async(path,init)=>{
       calls++;assert.equal(path,"/api/admin/audit/restore");assert.equal(init.redirect,"error");
-      return {...meta,json:async()=>{reads++;return body;}};
+      return {...meta,headers:new Headers({"content-type":"application/json"}),json:async()=>{reads++;return body;}};
     });
     const actual=await api.restore("aud-1","reason","RESTORE aud-1",false);
     assert.equal(actual.status,expected);assert.equal(calls,1);assert.equal(reads,expected==="ok"?1:0);
@@ -1517,7 +1518,7 @@ test("MIG-0733 U02: destructive restore receipts reject redirects and non-final 
     [403,{ok:false,message:"denied"},false],[413,{ok:false,message:"large"},false],
     [500,{ok:false,message:"failure"},true],[503,{ok:false,message:"failure"},true],
   ]){
-    const actual=await createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status}))
+    const actual=await createAdminAuditApi(async()=>new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}}))
       .restore("aud-1","reason","RESTORE aud-1",false);
     assert.equal(auditRestoreNeedsReadback(actual),requires);
     if(status===200)assert.deepEqual(actual,{status:"ok",data:body});
@@ -1746,7 +1747,7 @@ test("MIG-0733 T06: shortening retention warns and saving requires five bounded 
   const api=createAdminAuditApi(async(url,init)=>{
     assert.equal(url,"/api/admin/audit/settings");
     assert.deepEqual(JSON.parse(init.body),initial);
-    return new Response(JSON.stringify({ok:true}),{status:200});
+    return new Response(JSON.stringify({ok:true}),{status:200,headers:{"content-type":"application/json"}});
   });
   assert.equal((await api.saveSettings(initial)).status,"ok");
   const html=renderToStaticMarkup(React.createElement(AuditSettingsContent,{
@@ -3247,12 +3248,12 @@ test("MIG-0733 U02: audit dry run and restore cannot normalize to another stored
     assert.equal(init.method,"POST");
     if(path==="/api/admin/audit/dry-run"){
       assert.deepEqual(body,{audit_id:body.audit_id,reason:"reason"});
-      return new Response(JSON.stringify({ok:true,diff:{current:null,target:{id:"fixture"},conflicts:[]}}),{status:200});
+      return new Response(JSON.stringify({ok:true,diff:{current:null,target:{id:"fixture"},conflicts:[]}}),{status:200,headers:{"content-type":"application/json"}});
     }
     assert.equal(path,"/api/admin/audit/restore");
     assert.equal(init.redirect,"error");
     assert.deepEqual(body,{audit_id:body.audit_id,reason:"reason",confirm_text:"RESTORE "+body.audit_id,force_overwrite:"0"});
-    return new Response(JSON.stringify({ok:true,restore_run_id:"run-1"}),{status:200});
+    return new Response(JSON.stringify({ok:true,restore_run_id:"run-1"}),{status:200,headers:{"content-type":"application/json"}});
   });
   for(const id of invalid){
     assert.equal(validAuditMutationId(id),false);
@@ -3347,7 +3348,7 @@ test("MIG-0733 U02: dry-run requires a direct final receipt and a complete succe
           assert.equal(init.cache,"no-store");
           assert.equal(init.credentials,"same-origin");
           assert.deepEqual(JSON.parse(init.body),{audit_id:"aud-1",reason:"reason"});
-          return {type,status,redirected,ok,json:async()=>{reads++;return payload}};
+          return {type,status,redirected,ok,headers:new Headers({"content-type":"application/json"}),json:async()=>{reads++;return payload}};
         });
         const direct=!redirected&&!["opaque","opaqueredirect","error"].includes(type)&&Number.isInteger(status)&&
           (status===200||(status>=400&&status<=599))&&ok===(status===200);
@@ -3378,7 +3379,7 @@ test("MIG-0733 U03: SA-009 direct final receipt must prove success or preflight 
                 assert.equal(init.credentials,"same-origin");
                 assert.equal(init.cache,"no-store");
                 assert.deepEqual(JSON.parse(init.body),settingsFixture);
-                return {status,ok,type,redirected,headers:{get:()=>range},
+                return {status,ok,type,redirected,headers:{get:(name)=>name.toLowerCase()==="content-type"?"application/json":range},
                   json:async()=>{reads++;return {ok:bodyOk,message:"fixture"}}};
               });
               const direct=!redirected&&type==="basic"&&[200,400,401,413].includes(status)&&
@@ -3447,7 +3448,7 @@ test("MIG-0733 U02/U03: range-marked audit POSTs cannot certify preview, restore
   for (const range of [null, ""]) {
     const actual = await createAdminAuditApi(async () => ({
       status: 200, ok: true, type: "basic",
-      headers: new Headers(range === null ? {} : { "Content-Range": range }),
+      headers: new Headers(range === null ? { "content-type": "application/json" } : { "content-type": "application/json", "Content-Range": range }),
       json: async () => unknown,
     })).restore("aud-1", "reason", "RESTORE aud-1", false);
     assert.deepEqual(actual, range === null ? { status: "ok", data: unknown } : { status: "unavailable" });
@@ -3574,7 +3575,7 @@ test("MIG-0733 U03b: dry-run, restore and settings retire stalled final JSON bod
         ok: true,
         type: "basic",
         redirected: false,
-        headers: { get: () => null },
+        headers: { get: (h) => h.toLowerCase() === "content-type" ? "application/json" : null },
         json() {
           bodyReads++;
           return new Promise(() => {});
@@ -3597,4 +3598,232 @@ test("MIG-0733 U03b: dry-run, restore and settings retire stalled final JSON bod
   }, 50);
   assert.deepEqual(await fast.saveSettings(patch), {status:"ok",data:{ok:true}});
   assert.equal(fastSignal.aborted, false, "a timely receipt clears the deadline");
+});
+
+
+test("MIG-0733 P2-1: payload enforces closed-set field validation and O(1) bounded width without Array.from", async () => {
+  let calls = 0;
+  const api = createAdminAuditApi(async () => {
+    calls++;
+    return new Response(JSON.stringify({ error: "not_found" }), { status: 404, headers: { "content-type": "application/json" } });
+  });
+  for (const invalidField of ["", "BEFORE", "unknown", "before/../after", "__proto__", "constructor", null, undefined, 123]) {
+    assert.deepEqual(await api.payload("aud-1", invalidField), { status: "unavailable" });
+    assert.deepEqual(await readPinnedAuditPayload(api, "aud-1", invalidField, null, new AbortController().signal), { status: "unavailable" });
+    assert.deepEqual(await readPinnedAuditPayload(api, "aud-1", invalidField, 1, new AbortController().signal), { status: "unavailable" });
+  }
+  assert.equal(calls, 0, "invalid runtime fields must not dispatch any GET");
+
+  // Verify zero Array.from calls during payload chunk width validation (including oversized malformed chunks)
+  const originalArrayFrom = Array.from;
+  let arrayFromCalls = 0;
+  Array.from = (...args) => {
+    arrayFromCalls++;
+    return originalArrayFrom(...args);
+  };
+  try {
+    const oversizedApi = createAdminAuditApi(async () =>
+      new Response(JSON.stringify({
+        field: "before",
+        offset: 0,
+        total: 1,
+        chunk: "x".repeat(200_000),
+        nextOffset: null,
+      }), { status: 200, headers: { "content-type": "application/json" } }));
+    assert.deepEqual(await oversizedApi.payload("aud-1", "before"), { status: "unavailable" });
+
+    // Valid 10,000-code-point MIG-0626 window with supplementary emoji
+    const page1 = "😀".repeat(10_000);
+    const page2 = "ok";
+    const pagedApi = createAdminAuditApi(async url => {
+      const offset = Number(new URL(url, "https://flamenode.test").searchParams.get("offset"));
+      if (offset === 0) {
+        return new Response(JSON.stringify({
+          field: "after", offset: 0, total: 10_002, chunk: page1, nextOffset: 10_000,
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        field: "after", offset: 10_000, total: 10_002, chunk: page2, nextOffset: null,
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    assert.deepEqual(await pagedApi.payload("aud-1", "after", undefined, 10_002), { status: "ok", data: page1 + page2 });
+    assert.equal(arrayFromCalls, 0, "payload width validation must not materialize Array.from");
+  } finally {
+    Array.from = originalArrayFrom;
+  }
+});
+
+test("MIG-0733 P2-2: dryRun, restore and saveSettings require JSON Content-Type before parsing", async () => {
+  const diff = { current: { title: "a" }, target: { title: "b" }, conflicts: ["title"] };
+  const ops = [
+    { name: "dryRun", invoke: api => api.dryRun("aud-1", "reason"), okBody: { ok: true, diff } },
+    { name: "restore", invoke: api => api.restore("aud-1", "reason", "RESTORE aud-1", false), okBody: { ok: true, restore_run_id: "run-1", diff } },
+    { name: "saveSettings", invoke: api => api.saveSettings(settingsFixture), okBody: { ok: true } },
+  ];
+  const badTypes = [null, "", "text/html", "text/plain; charset=utf-8", "application/problem+json", "application/json; charset=iso-8859-1"];
+  const goodTypes = ["application/json", "application/json; charset=utf-8", 'application/json; charset="UTF-8"', " APPLICATION/JSON ; CHARSET=utf-8 "];
+
+  for (const op of ops) {
+    for (const mime of badTypes) {
+      let jsonReads = 0;
+      const api = createAdminAuditApi(async () => ({
+        status: 200, ok: true, type: "basic", redirected: false,
+        headers: { get: (h) => h.toLowerCase() === "content-type" ? mime : null },
+        json: async () => { jsonReads++; return op.okBody; },
+      }));
+      const result = await op.invoke(api);
+      assert.deepEqual(result, { status: "unavailable" }, `${op.name} rejects ${String(mime)}`);
+      assert.equal(jsonReads, 0, `${op.name} must not parse body for ${String(mime)}`);
+      if (op.name === "restore") assert.equal(auditRestoreNeedsReadback(result), true);
+    }
+    for (const mime of goodTypes) {
+      const api = createAdminAuditApi(async () =>
+        new Response(JSON.stringify(op.okBody), { status: 200, headers: { "content-type": mime } }));
+      const result = await op.invoke(api);
+      assert.deepEqual(result, { status: "ok", data: op.okBody }, `${op.name} accepts ${mime}`);
+    }
+    // Direct 401 without JSON Content-Type remains anonymous without reading body
+    let reads401 = 0;
+    const unauthApi = createAdminAuditApi(async () => ({
+      status: 401, ok: false, type: "basic", redirected: false,
+      headers: { get: (h) => h.toLowerCase() === "content-type" ? "text/html" : null },
+      json: async () => { reads401++; return { ok: false }; },
+    }));
+    assert.deepEqual(await op.invoke(unauthApi), { status: "anonymous" }, `${op.name} 401 remains anonymous`);
+    assert.equal(reads401, 0);
+  }
+});
+
+test("MIG-0733 P2-3: readFetch bounds header and body wait across all 5 audit GET paths and preserves caller abort", async () => {
+  const paths = [
+    ["list", (api, signal) => api.list(parseAuditListQuery(""), signal)],
+    ["detail", (api, signal) => api.detail("aud-1", signal)],
+    ["runs", (api, signal) => api.runs(signal)],
+    ["settings", (api, signal) => api.settings(signal)],
+    ["payload", (api, signal) => api.payload("aud-1", "before", signal)],
+  ];
+  for (const [name, invoke] of paths) {
+    // 1) Stalled headers
+    let headerCalls = 0;
+    let headerSignal;
+    const stalledHeaderApi = createAdminAuditApi(async (_url, init) => {
+      headerCalls++;
+      headerSignal = init.signal;
+      return new Promise(() => {});
+    }, 50, 10);
+    assert.deepEqual(await invoke(stalledHeaderApi), { status: "unavailable" }, `${name} header timeout`);
+    assert.equal(headerCalls, 1);
+    assert.ok(headerSignal instanceof AbortSignal && headerSignal.aborted, `${name} header timeout aborts signal`);
+
+    // 2) Stalled 200 body
+    let bodySignal;
+    const stalledBodyApi = createAdminAuditApi(async (_url, init) => {
+      bodySignal = init.signal;
+      return {
+        status: 200, ok: true, type: "basic", redirected: false,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: () => new Promise(() => {}),
+      };
+    }, 50, 10);
+    assert.deepEqual(await invoke(stalledBodyApi), { status: "unavailable" }, `${name} body timeout`);
+    assert.ok(bodySignal instanceof AbortSignal && bodySignal.aborted, `${name} body timeout aborts signal`);
+
+    // 3) Caller abort propagates immediately
+    const caller = new AbortController();
+    let callerLinkedSignal;
+    const callerAbortApi = createAdminAuditApi(async (_url, init) => {
+      callerLinkedSignal = init.signal;
+      queueMicrotask(() => caller.abort());
+      return new Promise(() => {});
+    }, 50, 5_000);
+    assert.deepEqual(await invoke(callerAbortApi, caller.signal), { status: "unavailable" }, `${name} caller abort`);
+    assert.ok(callerLinkedSignal instanceof AbortSignal && callerLinkedSignal.aborted, `${name} caller abort propagates`);
+  }
+});
+
+test("MIG-0733 P2-4: readPinnedAuditPayloadGroup, AuditDetail and AuditList abort sibling fetches immediately on field failure", async () => {
+  // Unit test: sibling aborts immediately when another field fails, even if sibling ignores signal
+  const pendingUnit = [];
+  const unitApi = {
+    payload: async (_id, field, signal) => new Promise(resolve => {
+      pendingUnit.push({ field, signal, resolve });
+      if (field === "before") queueMicrotask(() => resolve({ status: "unavailable" }));
+    }),
+  };
+  const outer = new AbortController();
+  const groupResult = await readPinnedAuditPayloadGroup(unitApi, "aud-1", [
+    { field: "before", expectedTotal: 5 },
+    { field: "after", expectedTotal: 5 },
+    { field: "inverse", expectedTotal: 5 },
+  ], outer.signal);
+  assert.deepEqual(groupResult, { status: "unavailable" });
+  assert.equal(outer.signal.aborted, false, "field failure must not abort caller controller");
+  assert.equal(pendingUnit.length, 3);
+  assert.ok(pendingUnit.every(item => item.signal.aborted), "all sibling signals must abort immediately on failure");
+
+  // Mounted component test for both AuditDetailContent and AuditDiff (AuditList)
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test/admin/audit/aud-1" });
+  const globals = Object.fromEntries(["window", "document", "navigator", "HTMLElement", "Node", "MouseEvent"].map(k => [k, k === "window" ? dom.window : dom.window[k]]));
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+  const previous = new Map(Object.keys(globals).map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  let root, target;
+  try {
+    for (const [k, v] of Object.entries(globals)) Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v });
+    target = document.createElement("div");
+    document.body.append(target);
+    root = createRoot(target);
+
+    // 1) AuditDetailContent: inverse fails -> before and after immediately abort and error renders
+    const detailPending = [];
+    const detailApi = {
+      payload: async (_id, field, signal) => new Promise(resolve => {
+        detailPending.push({ field, signal, resolve });
+      }),
+    };
+    const detailFixture = {
+      row: row({ payload: { before: 4, after: 4, inverse: 4 } }),
+      payload: { before: 4, after: 4, inverse: 4 },
+      prev: null,
+      next: null,
+    };
+    await React.act(async () => root.render(React.createElement(MemoryRouter, { initialEntries: ["/admin/audit/aud-1"] },
+      React.createElement(AuditDetailContent, { id: "aud-1", state: { status: "ok", data: detailFixture }, api: detailApi, allowRestore: false }))));
+    assert.equal(detailPending.length, 3);
+    assert.ok(detailPending.every(x => !x.signal.aborted));
+    await React.act(async () => {
+      detailPending.find(x => x.field === "inverse").resolve({ status: "forbidden" });
+    });
+    assert.ok(detailPending.every(x => x.signal.aborted), "AuditDetail must abort sibling before/after when inverse fails");
+    assert.match(target.textContent, /JSONの取得に失敗しました/);
+
+    // 2) AuditDiff (AuditList): before fails -> after immediately aborts and error renders
+    const listPending = [];
+    const listApi = {
+      payload: async (_id, field, signal) => new Promise(resolve => {
+        listPending.push({ field, signal, resolve });
+      }),
+    };
+    await React.act(async () => root.render(React.createElement(AuditDiff, {
+      row: row({ payload: { before: 4, after: 4, inverse: null } }),
+      api: listApi,
+    })));
+    const openBtn = target.querySelector("button");
+    await React.act(async () => openBtn.click());
+    assert.equal(listPending.length, 2);
+    assert.ok(listPending.every(x => !x.signal.aborted));
+    await React.act(async () => {
+      listPending.find(x => x.field === "before").resolve({ status: "unavailable" });
+    });
+    assert.ok(listPending.every(x => x.signal.aborted), "AuditList AuditDiff must abort sibling after when before fails");
+    assert.match(target.textContent, /差分の取得に失敗しました/);
+  } finally {
+    if (root) await React.act(async () => root.unmount());
+    if (target) target.remove();
+    for (const [k, d] of previous.entries()) {
+      if (d === undefined) delete globalThis[k];
+      else Object.defineProperty(globalThis, k, d);
+    }
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    dom.window.close();
+  }
 });

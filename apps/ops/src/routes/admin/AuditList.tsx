@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { createAdminAuditApi, readPinnedAuditPayload, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
+import { createAdminAuditApi, readPinnedAuditPayloadGroup, type AdminAuditListResponseWithDiffSummary, type AuditActorSnapshotReceipt, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { auditDetailSegment, auditFilterHref, auditFilterOptions, auditViewHref, parseAuditListQuery, type AuditListQuery, type AuditView } from "../../lib/auditListQuery.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
@@ -390,11 +390,12 @@ export function AuditDiff({ row, api }: { row: AuditRow; api: AuditAuditApi }): 
     const finish = (result: AuditDiffResult) => {
       if (!controller.signal.aborted) setReceipt({opening,row,api,result});
     };
-    const read = (field: "before"|"after") =>
-      readPinnedAuditPayload(api,row.id,field,row.payload[field],controller.signal);
-    void Promise.all([read("before"),read("after")]).then(([before,after]) => {
-      if (before.status !== "ok" || after.status !== "ok") finish({status:"unavailable"});
-      else finish({status:"ok",before:before.data,after:after.data});
+    void readPinnedAuditPayloadGroup(api,row.id,[
+      {field:"before",expectedTotal:row.payload.before},
+      {field:"after",expectedTotal:row.payload.after},
+    ],controller.signal).then((result) => {
+      if (result.status !== "ok") finish({status:"unavailable"});
+      else finish({status:"ok",before:result.data.before,after:result.data.after});
     }).catch(() => finish({status:"unavailable"}));
     return () => controller.abort();
   }, [opening,row,api]);

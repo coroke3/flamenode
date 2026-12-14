@@ -205,6 +205,10 @@ export function decodeStagedAuditActorSnapshotChunk(
 }
 
 export type AuditPayloadField = "before" | "after" | "inverse";
+const AUDIT_PAYLOAD_FIELDS: ReadonlySet<string> = new Set<AuditPayloadField>(["before", "after", "inverse"]);
+function isAuditPayloadField(value: unknown): value is AuditPayloadField {
+  return typeof value === "string" && AUDIT_PAYLOAD_FIELDS.has(value);
+}
 export type AuditAuditApi = AuditMutations & {
   list: (query: AuditListQuery, signal?: AbortSignal) => Promise<OpsResult<AdminAuditListResponseWithDiffSummary>>;
   payload: (id: string, field: AuditPayloadField, signal?: AbortSignal, expectedTotal?: number) => Promise<OpsResult<string | null>>;
@@ -215,6 +219,16 @@ const MIG_0626_PAYLOAD_CHUNK_CHARS = 10_000;
 const MAX_PAYLOAD_CHARS = 1_000_000;
 const MAX_PAYLOAD_CHUNKS = 100;
 
+/** Bound UTF-16 length before walking code points in O(1) extra memory. */
+function hasExactCodePointCount(text: string, expected: number): boolean {
+  if (text.length < expected || text.length > expected * 2) return false;
+  let count = 0;
+  for (const _ of text) {
+    if (++count > expected) return false;
+  }
+  return count === expected;
+}
+
 /** Validate the final presenter receipt as well as the HTTP chunks.
  * The metadata counts SQLite TEXT code points, not UTF-16 code units.
  * SQL NULL is not a zero-length string. Do not parse or repair raw JSON:
@@ -224,7 +238,7 @@ export async function readPinnedAuditPayload(
   api: Pick<AuditAuditApi, "payload">, id: string, field: AuditPayloadField,
   expectedTotal: number | null, signal: AbortSignal,
 ): Promise<OpsResult<string | null>> {
-  if (signal.aborted) return { status: "unavailable" };
+  if (signal.aborted || !isAuditPayloadField(field)) return { status: "unavailable" };
   if (expectedTotal === null) return { status: "ok", data: null };
   if (!Number.isSafeInteger(expectedTotal) || expectedTotal < 0 ||
       expectedTotal > MAX_PAYLOAD_CHARS) return { status: "unavailable" };
@@ -233,17 +247,72 @@ export async function readPinnedAuditPayload(
     if (signal.aborted) return { status: "unavailable" };
     if (result.status !== "ok") return result;
     const raw = result.data;
-    // Bound the cheap UTF-16 length before walking the string. Avoid
-    // allocating Array.from(raw) for a large or untrusted injected result.
-    if (typeof raw !== "string" || raw.length < expectedTotal ||
-        raw.length > expectedTotal * 2) return { status: "unavailable" };
-    let count = 0;
-    for (const _ of raw) {
-      if (++count > expectedTotal) return { status: "unavailable" };
-    }
-    return count === expectedTotal ? { status: "ok", data: raw } : { status: "unavailable" };
+    return typeof raw === "string" && hasExactCodePointCount(raw, expectedTotal)
+      ? { status: "ok", data: raw } : { status: "unavailable" };
   } catch {
     return { status: "unavailable" };
+  }
+}
+
+/** Read a pinned group of audit payload fields concurrently and immediately
+ * abort sibling in-flight fetches if any field fails or the outer signal aborts.
+ */
+export async function readPinnedAuditPayloadGroup<TField extends AuditPayloadField>(
+  api: Pick<AuditAuditApi, "payload">,
+  id: string,
+  fields: readonly { readonly field: TField; readonly expectedTotal: number | null }[],
+  signal: AbortSignal,
+): Promise<OpsResult<Record<TField, string | null>>> {
+  if (signal.aborted) return { status: "unavailable" };
+  const groupController = new AbortController();
+  let settled = false;
+  const retireGroup = () => {
+    if (!groupController.signal.aborted) groupController.abort();
+  };
+  let resolveOuterAbort!: () => void;
+  const outerAbortPromise = new Promise<void>(resolve => {
+    resolveOuterAbort = resolve;
+  });
+  const onOuterAbort = () => {
+    retireGroup();
+    if (!settled) {
+      settled = true;
+      resolveOuterAbort();
+    }
+  };
+  signal.addEventListener("abort", onOuterAbort, { once: true });
+  try {
+    if (signal.aborted) {
+      retireGroup();
+      return { status: "unavailable" };
+    }
+    const entries = await Promise.race([
+      Promise.all(fields.map(async ({ field, expectedTotal }) => {
+        const result = await readPinnedAuditPayload(api, id, field, expectedTotal, groupController.signal);
+        if (signal.aborted || result.status !== "ok") {
+          retireGroup();
+          throw new Error("audit_payload_group_failed");
+        }
+        return [field, result.data] as const;
+      })),
+      outerAbortPromise.then(() => { throw new Error("audit_payload_group_aborted"); }),
+    ]);
+    if (signal.aborted) {
+      retireGroup();
+      return { status: "unavailable" };
+    }
+    settled = true;
+    const values = Object.create(null) as Record<TField, string | null>;
+    for (const [field, value] of entries) {
+      values[field] = value;
+    }
+    return { status: "ok", data: values };
+  } catch {
+    retireGroup();
+    settled = true;
+    return { status: "unavailable" };
+  } finally {
+    signal.removeEventListener("abort", onOuterAbort);
   }
 }
 
@@ -324,6 +393,13 @@ function validAuditRestoreHistory(data: AdminAuditRestoreResponse): boolean {
 }
 
 const AUDIT_MUTATION_BODY_DEADLINE_MS = 5_000;
+const AUDIT_READ_DEADLINE_MS = 10_000;
+const AUDIT_JSON_MEDIA_TYPE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i;
+
+function isAuditJsonMediaType(headers: { get(name: string): string | null } | undefined): boolean {
+  const mime = headers?.get("content-type");
+  return typeof mime === "string" && AUDIT_JSON_MEDIA_TYPE.test(mime);
+}
 
 /** Bound only final JSON decoding, after response headers and route-specific
  * receipt checks. An unknown write result must flow into the existing
@@ -356,15 +432,67 @@ function withAuditMutationBodyDeadline(fetchFn: OpsFetch, deadlineMs: number): O
   };
 }
 
-export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(input, init), responseBodyDeadlineMs = AUDIT_MUTATION_BODY_DEADLINE_MS): AuditAuditApi {
+export function createAdminAuditApi(
+  fetchFn: OpsFetch = (input, init) => fetch(input, init),
+  responseBodyDeadlineMs = AUDIT_MUTATION_BODY_DEADLINE_MS,
+  readDeadlineMs = AUDIT_READ_DEADLINE_MS,
+): AuditAuditApi {
   const boundedMutationFetch = withAuditMutationBodyDeadline(fetchFn, responseBodyDeadlineMs);
   // All five admin-read endpoints return complete JSON envelopes, including
   // each application-level payload chunk. HTTP partial responses are not
   // those chunks. A range-marked 404 must not become evidence of SQL NULL.
   // Keep this local to audit; direct 401/403 still retire access through getJson.
+  // Bound both header wait and 200 JSON-body decoding while preserving caller abort.
   const readFetch: OpsFetch = async (input, init) => {
-    if (init?.signal?.aborted) throw new Error("audit read aborted");
-    const response = await fetchFn(input, { ...init, redirect: "error" });
+    const callerSignal = init?.signal;
+    if (callerSignal?.aborted) throw new Error("audit read aborted");
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onCallerAbort: (() => void) | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (onCallerAbort && callerSignal) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+        onCallerAbort = undefined;
+      }
+    };
+    let rejectDeadline!: (reason: Error) => void;
+    const deadline = new Promise<never>((_, reject) => {
+      rejectDeadline = reject;
+    });
+    deadline.catch(() => {});
+    if (callerSignal) {
+      onCallerAbort = () => {
+        cleanup();
+        controller.abort();
+        rejectDeadline(new Error("audit read aborted"));
+      };
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      cleanup();
+      controller.abort();
+      rejectDeadline(new Error("audit_read_timeout"));
+    }, readDeadlineMs);
+    let response: Response;
+    try {
+      response = await Promise.race([
+        Promise.resolve().then(() => fetchFn(input, { ...init, redirect: "error", signal: controller.signal })),
+        deadline,
+      ]);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+    if (callerSignal?.aborted || timedOut) {
+      cleanup();
+      throw new Error("audit read aborted");
+    }
     if (response.redirected || response.type === "opaque" ||
         response.type === "opaqueredirect" || response.type === "error" ||
         !Number.isInteger(response.status) ||
@@ -372,9 +500,31 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
         response.ok !== (response.status === 200) ||
         ((response.status === 200 || response.status === 404) &&
           response.headers?.get("content-range") != null)) {
+      cleanup();
       throw new Error("unexpected audit API receipt");
     }
-    return response;
+    // Non-200 statuses either skip body decoding (401/404/501/5xx) or apply
+    // their own 250ms body deadline in getJson (403). Clear the timer now.
+    if (response.status !== 200) {
+      cleanup();
+      return response;
+    }
+    return new Proxy(response, {
+      get(target, property) {
+        if (property === "json") {
+          return () => {
+            if (callerSignal?.aborted || timedOut) {
+              cleanup();
+              return Promise.reject(new Error("audit read aborted"));
+            }
+            const body = Promise.resolve().then(() => target.json());
+            return Promise.race([body, deadline]).finally(cleanup);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
   };
   return {
     async detail(id,signal) {
@@ -418,7 +568,9 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
             // The producer returns a complete diff or domain error, never a
             // partial HTTP representation. A range-marked denial is not a
             // verified domain result either; direct 401 needs no body.
-            (response.status !== 401 && response.headers?.get("content-range") != null)) {
+            (response.status !== 401 && (
+              !isAuditJsonMediaType(response.headers) ||
+              response.headers?.get("content-range") != null))) {
           throw new Error("unexpected audit dry-run receipt");
         }
         return response;
@@ -449,7 +601,9 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
             response.ok !== (response.status === 200) ||
             // A partial acknowledgement cannot prove success or rollback.
             // Preserve the existing unavailable -> readback fence.
-            (response.status !== 401 && response.headers?.get("content-range") != null)) {
+            (response.status !== 401 && (
+              !isAuditJsonMediaType(response.headers) ||
+              response.headers?.get("content-range") != null))) {
           throw new Error("unexpected audit restore receipt");
         }
         return response;
@@ -480,7 +634,9 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
             response.type === "opaqueredirect" || response.type === "error" ||
             ![200, 400, 401, 413].includes(response.status) ||
             response.ok !== (response.status === 200) ||
-            (response.status !== 401 && response.headers?.get("content-range") != null)) {
+            (response.status !== 401 && (
+              !isAuditJsonMediaType(response.headers) ||
+              response.headers?.get("content-range") != null))) {
           throw new Error("unverified audit settings receipt");
         }
         status = response.status;
@@ -550,6 +706,7 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
       return { status: "ok", data: { ...parsed.data, rows } };
     },
     async payload(id, field, signal, expectedTotal) {
+      if (!isAuditPayloadField(field)) return { status: "unavailable" };
       // Detail metadata is a separate receipt. Pin its non-null code-point
       // length before the first GET; list previews may omit that expectation.
       if (expectedTotal !== undefined && (!Number.isSafeInteger(expectedTotal) ||
@@ -581,18 +738,20 @@ export function createAdminAuditApi(fetchFn: OpsFetch = (input, init) => fetch(i
             chunk.total < offset || (total !== null && total !== chunk.total)) {
           return { status: "unavailable" };
         }
-        // CURRENT uses 12,000; MIG-0626 uses 10,000. Accept only a known
-        // fixed nonfinal window and keep its width for this entire read.
-        const actual = Array.from(chunk.chunk).length;
+        // CURRENT uses 12,000; MIG-0626 uses 10,000. Derive the nonfinal window
+        // from continuation metadata and verify code-point width without Array.from.
         const remaining = chunk.total - offset;
         if (pageSize === null && chunk.nextOffset !== null) {
-          if (actual !== MIG_0626_PAYLOAD_CHUNK_CHARS && actual !== PAYLOAD_CHUNK_CHARS) return { status: "unavailable" };
-          pageSize = actual;
+          const candidateWidth = chunk.nextOffset - offset;
+          if (candidateWidth !== MIG_0626_PAYLOAD_CHUNK_CHARS && candidateWidth !== PAYLOAD_CHUNK_CHARS) {
+            return { status: "unavailable" };
+          }
+          pageSize = candidateWidth;
         }
         const size = Math.min(pageSize ?? PAYLOAD_CHUNK_CHARS, remaining);
         const end = offset + size;
         const nextOffset = end < chunk.total ? end : null;
-        if (actual !== size || chunk.nextOffset !== nextOffset) {
+        if (chunk.nextOffset !== nextOffset || !hasExactCodePointCount(chunk.chunk, size)) {
           return { status: "unavailable" };
         }
         total = chunk.total;

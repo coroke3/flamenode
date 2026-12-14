@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { AdminAuditDetailResponse } from "@flamenode/contracts";
-import { createAdminAuditApi, readPinnedAuditPayload, type AuditAuditApi } from "../../api/adminAudit.js";
+import { createAdminAuditApi, readPinnedAuditPayloadGroup, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 import { formatUnix, formatRelative } from "./adminFormat.js";
@@ -130,14 +130,15 @@ function AuditDetailBody({id,detail,api,allowRestore,restoreActivity,onRetry}:{
       if(!controller.signal.aborted)setReceipt({id,detail,api,result});
     };
     // The detail screen displays all three raw fields; list view does not.
-    const read=(field:"before"|"after"|"inverse")=>
-      readPinnedAuditPayload(api,id,field,detail.payload[field],controller.signal);
-    void Promise.all([read("before"),read("after"),read("inverse")])
-      .then(([before,after,inverse])=>{
-        if(before.status==="ok"&&after.status==="ok"&&inverse.status==="ok")
-          finish({status:"ok",value:{before:before.data,after:after.data,inverse:inverse.data}});
-        else finish({status:"error"});
-      }).catch(()=>finish({status:"error"}));
+    void readPinnedAuditPayloadGroup(api,id,[
+      {field:"before",expectedTotal:detail.payload.before},
+      {field:"after",expectedTotal:detail.payload.after},
+      {field:"inverse",expectedTotal:detail.payload.inverse},
+    ],controller.signal).then((result)=>{
+      if(result.status==="ok")
+        finish({status:"ok",value:{before:result.data.before,after:result.data.after,inverse:result.data.inverse}});
+      else finish({status:"error"});
+    }).catch(()=>finish({status:"error"}));
     return ()=>controller.abort();
   },[api,id,detail]);
   const targetLink=Object.hasOwn(TARGET_LINKS,row.table_name)
