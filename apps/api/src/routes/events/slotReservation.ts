@@ -58,6 +58,12 @@ const GENERIC_FAILURE_MESSAGE =
  * Feature-list JSON is validated and reduced to one per-feature state value
  * in SQLite, never returned in the D1 row. No persisted value is truncated;
  * invalid values are handled only at the stage that consumes them.
+ *
+ * Decoded-wire invariant (#7236278028): all projected text scalars are flat
+ * (non-nested JSON) and sum to at most 7,808 raw bytes (7,168 B actor text +
+ * 128 B operation_mode + 512 B pending_count_hint). Even under worst-case 6x
+ * ASCII control escaping (~46.8 KiB) or 3x invalid-UTF-8 U+FFFD replacement
+ * (~23.4 KiB) plus ~2 KiB of row keys/numbers, the gate row stays <64 KiB.
  */
 const SLOT_GATE_ACTOR_TEXT = [
   ['u."discord_id"', 512],
@@ -201,6 +207,7 @@ type SlotWriteGateRow = ActorSnapshotRow & AuditSettingsRow & {
 };
 
 function slotCombinedWriteGuard(feature: WriteFeatureKey): MiddlewareHandler<AppEnv> {
+  const gateSql = buildSlotWriteGateSql(feature);
   return async (c, next) => {
     const user = c.get("user");
     const sessionUnavailable = c.get("sessionState") === "unavailable";
@@ -221,7 +228,7 @@ function slotCombinedWriteGuard(feature: WriteFeatureKey): MiddlewareHandler<App
       sessionUnavailable,
       requiredRole: null,
       loadTosState: user && db ? async () => {
-        gate.row = await db.prepare(buildSlotWriteGateSql(feature)).bind(user.id).first<SlotWriteGateRow>();
+        gate.row = await db.prepare(gateSql).bind(user.id).first<SlotWriteGateRow>();
         return gate.row ? {
           is_tos_accepted: gate.row.is_tos_accepted === 1 ? 1 : 0,
           terms_reaccept_required: gate.row.terms_reaccept_required === 1 ? 1 : 0,
@@ -348,15 +355,21 @@ function mutationContext(c: Context<AppEnv>): SlotMutationContext {
   };
 }
 
+const SLOT_BODY_TEXT_DECODER = new TextDecoder();
+
 async function readSlotJsonBody(
   request: Request,
   optional: boolean,
 ): Promise<{ kind: "ok"; value: Record<string, unknown> } | { kind: "invalid" } | { kind: "too_large" }> {
   const declared = request.headers.get("content-length");
+  let declaredLength = 0;
   if (declared !== null) {
     const length = Number(declared);
     if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
       return { kind: "too_large" };
+    }
+    if (Number.isInteger(length) && length > 0) {
+      declaredLength = length;
     }
   }
   if (!request.body) {
@@ -365,7 +378,9 @@ async function readSlotJsonBody(
 
   const reader = request.body.getReader();
   // Keep only the bounded byte payload, not an unbounded list of provider chunks.
-  let bytes = new Uint8Array(0);
+  // Single-chunk requests decode directly without allocating or copying a buffer.
+  let firstChunk: Uint8Array | null = null;
+  let bytes: Uint8Array | null = null;
   let total = 0;
   let complete = false;
   try {
@@ -379,10 +394,23 @@ async function readSlotJsonBody(
       if (chunkLength === 0) continue;
       const nextTotal = total + chunkLength;
       if (nextTotal > MAX_ADMIN_JSON_BODY_BYTES) return { kind: "too_large" };
-      if (nextTotal > bytes.byteLength) {
+      if (bytes === null) {
+        if (firstChunk === null) {
+          firstChunk = value;
+          total = chunkLength;
+          continue;
+        }
+        const initialCapacity = Math.min(
+          MAX_ADMIN_JSON_BODY_BYTES,
+          Math.max(nextTotal, declaredLength, 1024),
+        );
+        bytes = new Uint8Array(initialCapacity);
+        bytes.set(firstChunk, 0);
+        firstChunk = null;
+      } else if (nextTotal > bytes.byteLength) {
         const nextCapacity = Math.min(
           MAX_ADMIN_JSON_BODY_BYTES,
-          Math.max(nextTotal, bytes.byteLength === 0 ? 1024 : bytes.byteLength * 2),
+          Math.max(nextTotal, bytes.byteLength * 2),
         );
         const nextBytes = new Uint8Array(nextCapacity);
         nextBytes.set(bytes.subarray(0, total));
@@ -403,8 +431,9 @@ async function readSlotJsonBody(
     return optional ? { kind: "ok", value: {} } : { kind: "invalid" };
   }
 
+  const payload = bytes !== null ? bytes.subarray(0, total) : firstChunk!;
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
+    const parsed: unknown = JSON.parse(SLOT_BODY_TEXT_DECODER.decode(payload));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed as Record<string, unknown> }
       : { kind: "invalid" };

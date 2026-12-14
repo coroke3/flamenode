@@ -39,6 +39,8 @@ const SLOT_HONO_FALLBACK_REASONS = {
 
 export type SlotHonoReadPath = "standard" | keyof typeof SLOT_HONO_FALLBACK_REASONS;
 
+const IMMUTABLE_SLOT_COLUMNS = ["id", "event_id", "version", "updated_at"] as const;
+
 export async function commitSlotMutationPlanCore(args: {
   db: ServerCoreDb;
   mutations: readonly SlotCoreBulkMutation[];
@@ -65,9 +67,8 @@ export async function commitSlotMutationPlanCore(args: {
   // This core is shared by CURRENT and future Hono hosts. Never trust a
   // caller-supplied plan to retarget another event or rewrite slot identity.
   // Reject before the first D1/Queue read, not merely after a failed UPDATE.
-  const immutableColumns = ["id", "event_id", "version", "updated_at"] as const;
   for (const mutation of args.mutations) {
-    if (immutableColumns.some((column) => Object.prototype.hasOwnProperty.call(mutation.patch, column))) {
+    if (IMMUTABLE_SLOT_COLUMNS.some((column) => Object.prototype.hasOwnProperty.call(mutation.patch, column))) {
       throw new Error("slot_mutation_forbidden_identity_patch");
     }
     for (const row of mutation.rows) {

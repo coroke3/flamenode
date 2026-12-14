@@ -30,11 +30,10 @@ function siteOrigin(siteUrl: string | null | undefined): string {
   return url.origin;
 }
 
-function appUrl(path: string, siteUrl: string | null | undefined): string {
+function appUrlFromOrigin(path: string, origin: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(path) || /^[/\\]{2}/.test(path)) {
     throw new Error("NOTIFICATION_PATH_MUST_BE_RELATIVE");
   }
-  const origin = siteOrigin(siteUrl);
   const target = new URL(path.startsWith("/") ? path : `/${path}`, `${origin}/`);
   if (target.origin !== origin) throw new Error("NOTIFICATION_PATH_INVALID");
   return target.href;
@@ -56,8 +55,8 @@ function buildNotificationBlocks(blocks: DiscordBlock[]): string {
   return sections.join("\n\n");
 }
 
-function linkLine(label: string, path: string, siteUrl: string | null | undefined): string {
-  return `${label}\n${appUrl(path, siteUrl)}`;
+function linkLineFromUrl(label: string, href: string): string {
+  return `${label}\n${href}`;
 }
 
 function opsThreadActorLabel(actor: NotificationActor | null): string {
@@ -87,6 +86,9 @@ export function buildChannelSlotReservedNotification(args: {
   actor: NotificationActor | null;
   siteUrl: string | null | undefined;
 }): { content: string; event_id: string; url: string } {
+  const origin = siteOrigin(args.siteUrl);
+  const manageEventUrl = appUrlFromOrigin(`/manage/events/${args.eventId}`, origin);
+  const publicEventUrl = appUrlFromOrigin(`/event/${args.eventId}`, origin);
   const eventName = escapeDiscordMention(args.eventTitle.trim() || "イベント");
   const slotsLabel = args.slotCount > 1 ? `${args.slotCount} 枠` : "1 枠";
   const reservationDisplayName = escapeDiscordMention(
@@ -105,14 +107,14 @@ export function buildChannelSlotReservedNotification(args: {
     {
       heading: "■ 確認",
       lines: [
-        linkLine("イベント管理を開く", `/manage/events/${args.eventId}`, args.siteUrl),
-        linkLine("イベントページを見る", `/event/${args.eventId}`, args.siteUrl),
+        linkLineFromUrl("イベント管理を開く", manageEventUrl),
+        linkLineFromUrl("イベントページを見る", publicEventUrl),
       ],
     },
   ]);
   return {
     content,
     event_id: args.eventId,
-    url: appUrl(`/manage/events/${args.eventId}`, args.siteUrl),
+    url: manageEventUrl,
   };
 }

@@ -823,6 +823,142 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC #716 (#7236278028): invalid UTF-8 0x80/0xFF decoded-wire inflation is rejected atomically", async () => {
+    for (const [label, badByte] of [["0x80", 0x80], ["0xFF", 0xff]]) {
+      const w = world();
+      // Every individual column stays within its SQLite raw byte limit, and the
+      // raw json_quote sum (~24.9 KiB) fits the old 58 KiB gate. However, each
+      // invalid byte decodes to 3-byte U+FFFD on the D1 wire:
+      // 4096 + 7 * (2048 + 512) = 22,016 invalid bytes -> 66,048 B (> 64 KiB).
+      const titleBuf = Buffer.alloc(4096, badByte);
+      const labelBuf = Buffer.alloc(2048, badByte);
+      const displayBuf = Buffer.alloc(512, badByte);
+      const rawInvalidBytes = titleBuf.byteLength + 7 * (labelBuf.byteLength + displayBuf.byteLength);
+      assert.ok(rawInvalidBytes < 58 * 1024, `${label}: raw SQLite bytes fit old 58KiB cap`);
+      assert.ok(rawInvalidBytes * 3 > 64 * 1024, `${label}: decoded U+FFFD wire crosses 64KiB`);
+
+      w.sqlite
+        .prepare("UPDATE events SET title = CAST(? AS TEXT), max_slots_per_video = 7 WHERE id = 'ev1'")
+        .run(titleBuf);
+      w.sqlite
+        .prepare(
+          "UPDATE slots SET slot_label = CAST(? AS TEXT), display_name = CAST(? AS TEXT) " +
+          "WHERE id IN ('s01', 's02', 's03', 's04', 's05', 's06', 's07')",
+        )
+        .run(labelBuf, displayBuf);
+
+      let firstReads = 0;
+      const prepare = w.d1.prepare.bind(w.d1);
+      w.d1.prepare = sql => {
+        const stmt = prepare(sql);
+        if (!sql.includes("AS actor_json") ||
+            !sql.includes("projected_snapshot AS MATERIALIZED")) return stmt;
+        assert.match(sql, /GLOB \('\*\[\^' \|\| char\(1\) \|\| '-' \|\| char\(127\) \|\| '\]\*'\)/,
+          `${label}: preflight must guard non-ASCII decoded-wire inflation`);
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...values) => {
+          const bound = bind(...values);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const row = await first();
+            firstReads++;
+            assert.equal(row.invalid_snapshot, 1,
+              `${label}: must reject when decoded UTF-8 wire could exceed 58KiB`);
+            for (const name of ["event_json", "anchor_json", "actor_json", "approved_x_json", "neighbors_json"]) {
+              assert.equal(row[name], null, `${label}: no partial snapshot column on rejection`);
+            }
+            assert.ok(Buffer.byteLength(JSON.stringify(row), "utf8") < 1024,
+              `${label}: fail-closed row must stay <1 KiB on wire`);
+            return row;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+
+      const initial = state(w);
+      const batchesBefore = w.d1.stats.batches;
+      const readsBefore = w.d1.stats.reads;
+      const thaw = freeze();
+      try {
+        const response = await runHono(w, "u_owner", "reserve", {
+          eventId: "ev1", slot_id: "s01", display_name: "Safe", consecutive_count: 7,
+        });
+        assert.equal(response.status, 503, label);
+        assert.equal(response.cacheControl, "private, no-store", label);
+        assert.equal(response.wakes.length, 0, label);
+        assert.equal(firstReads, 1, `${label}: inspect one actual first D1 result`);
+        assert.equal(w.d1.stats.batches, batchesBefore, `${label}: zero mutation batches`);
+        assert.ok(w.d1.stats.reads - readsBefore <= 3, `${label}: S3 three-read budget`);
+        assert.deepEqual(state(w), initial, `${label}: zero slot/audit/outbox/queue changes`);
+      } finally {
+        thaw();
+      }
+    }
+  });
+
+  test("SEC #716 (#7236278028): valid non-ASCII and fitting ASCII U+0001 positive controls return 200", async () => {
+    const cases = [
+      {
+        label: "128-emoji X ID",
+        setup(w) {
+          const emojiId = "🌀".repeat(128);
+          insert(w.sqlite, "x_users", { id: emojiId, x_name: "Emoji X", approval_status: "approved" });
+          insert(w.sqlite, "x_user_account_links", {
+            x_user_id: emojiId, auth_user_id: "u_owner", link_role: "manager", created_at: 1,
+          });
+        },
+        displayName: "Emoji OK",
+      },
+      {
+        label: "Japanese text",
+        setup(w) {
+          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("あ".repeat(1000));
+          w.sqlite.prepare("UPDATE slots SET slot_label = ? WHERE id = 's01'").run("枠".repeat(500));
+        },
+        displayName: "日本語テスト",
+      },
+      {
+        label: "legitimate U+FFFD",
+        setup(w) {
+          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run("\uFFFD".repeat(1000));
+          w.sqlite.prepare("UPDATE slots SET slot_label = ? WHERE id = 's01'").run("\uFFFD".repeat(100));
+        },
+        displayName: "FFFD\uFFFD",
+      },
+      {
+        label: "ASCII U+0001 fitting (>19.3KiB raw json_quote, <=58KiB exact)",
+        setup(w) {
+          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run(String.fromCharCode(1).repeat(4096));
+        },
+        displayName: "AsciiControlOK",
+      },
+    ];
+
+    for (const tc of cases) {
+      const w = world();
+      tc.setup(w);
+      let sawValidSnapshot = false;
+      const watched = watchReserveFirstD1Row(w, raw => {
+        assert.equal(raw.invalid_snapshot, 0, tc.label);
+        assert.ok(Buffer.byteLength(JSON.stringify(raw), "utf8") < 64 * 1024, tc.label);
+        sawValidSnapshot = true;
+      });
+      const thaw = freeze();
+      try {
+        const response = await runHono(w, "u_owner", "reserve", {
+          eventId: "ev1", slot_id: "s01", display_name: tc.displayName, consecutive_count: 1,
+        });
+        watched();
+        assert.equal(sawValidSnapshot, true, tc.label);
+        assert.equal(response.status, 200, tc.label);
+        assert.equal(response.wakes.length, 0, tc.label);
+      } finally {
+        thaw();
+      }
+    }
+  });
+
   test("SEC #716: JSON escaping inflation is suppressed before a slot array aggregate", async () => {
     const w = world();
     w.sqlite.prepare('UPDATE events SET max_slots_per_video = 20 WHERE id = ?').run("ev1");
@@ -2276,10 +2412,12 @@ if (runUnderRootTsx(import.meta.url)) {
       ["\u212aELVIN", "kelvin", true, 3],
       ["\u039f\u03a3", "\u03bf\u03c2", true, 3],
       ["\u{10400}", "\u{10428}", true, 3],
-      // A bounded advisory prefix may miss the eligible request. It must
-      // not narrow the authoritative pending set or bypass the cap.
+      // Filtering eligible request_type and non-null requested_x_id in WHERE
+      // prevents unrelated merge rows from evicting the pending hint on both
+      // cap-denied and permitted paths while keeping authoritative parity.
       ["@X_Pend", "x_pend", true, 3, 101],
-      ["\u00c4Pend", "\u00e4pend", true, 4, 101],
+      ["\u00c4Pend", "\u00e4pend", true, 3, 101],
+      ["\u00c4Pend", "\u00e4pend", false, 3, 101],
       // Optional projection omission must retain exact legacy fallback,
       // including both cap-denied and permitted paths.
       ["\u00c4Pend", "\u00e4pend", true, 4, 0, true],
@@ -2455,6 +2593,84 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("SEC #716 / S3 #725: malformed legacy requested_x_id behind 101 merge rows fails closed", async () => {
+    const fixtures = [
+      ["ASCII129", "a".repeat(129)],
+      ["short NUL", "a" + String.fromCharCode(0) + "b"],
+      ["NUL plus oversized text", String.fromCharCode(0) + "x".repeat(180_000)],
+    ];
+    for (const [label, raw] of fixtures) {
+      const w = world();
+      const thaw = freeze();
+      try {
+        w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL WHERE id = 'u_pend'").run();
+        w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run(raw);
+        for (let i = 0; i < 101; i++) {
+          insert(w.sqlite, "x_identity_requests", {
+            id: "unrelated_merge_bad_" + i, request_type: "merge",
+            requested_by_auth_user_id: "u_pend",
+            source_x_user_id: "x_owner", target_x_user_id: "x_other",
+            status: "pending", requested_at: 1000, updated_at: 1000,
+          });
+        }
+        const token = "s3-pending-hint-malformed-merge-prefix";
+        insert(w.sqlite, "session", {
+          sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+        });
+        const before = state(w);
+        const gateRows = [];
+        const prepare = w.d1.prepare.bind(w.d1);
+        w.d1.prepare = (sql) => {
+          const stmt = prepare(sql);
+          if (!sql.includes("slot_combined_write_gate")) return stmt;
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => {
+            const bound = bind(...values);
+            const first = bound.first.bind(bound);
+            bound.first = async () => {
+              const row = await first();
+              gateRows.push(row);
+              return row;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+        const watched = watchReserveFirstD1Row(w, (row) => {
+          assert.equal(row.pending_x_json, "[null]", label);
+        });
+        const reads = w.d1.stats.reads;
+        const batches = w.d1.stats.batches;
+        const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
+          method: "POST",
+          headers: {
+            Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ display_name: "Malformed behind merge", consecutive_count: 1 }),
+        }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+        const body = await response.json();
+        watched();
+        assert.equal(response.status, 503, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        assert.deepEqual(body, {
+          ok: false,
+          message: "枠の状態が変更されたか、安全な保存を完了できませんでした。画面を更新してもう一度お試しください。",
+        }, label);
+        assert.equal(gateRows.length, 1, label);
+        assert.equal(gateRows[0].slot_combined_write_gate, 1, label);
+        assert.equal(gateRows[0].pending_count_hint, null, label);
+        assert.ok(Buffer.byteLength(JSON.stringify(gateRows[0]), "utf8") < 64 * 1024, label);
+        assert.equal(w.d1.stats.reads - reads, 3, label);
+        assert.equal(w.d1.stats.batches - batches, 0, label);
+        assert.deepEqual(state(w), before, label);
+      } finally {
+        thaw();
+        w.sqlite.close();
+      }
+    }
+  });
+
   test("S3 #725: a changed pending identity never reuses a stale gate count", async () => {
     const fixtures = [
       { label: "same JS key, changed raw case", raws: ["\u00c4PEND"], key: "\u00e4pend", sqlKey: "\u00c4pend", reads: 3, hasHintCount: true },
@@ -2560,6 +2776,180 @@ if (runUnderRootTsx(import.meta.url)) {
           b.sqlite.close();
         }
       }
+    }
+  });
+
+  test("SEC #716 / S3 #725: mandatory pending_hint_count fits near 58KiB at 3 reads and fails closed over 58KiB", async () => {
+    const controls = count => String.fromCharCode(1).repeat(count);
+
+    // 1. Near-58KiB fitting case (both permitted and cap-denied):
+    //    pending_hint_count stays populated in the mandatory projection and
+    //    reserve completes in exactly 3 D1 pre-reads (no 4th recount read).
+    for (const occupied of [false, true]) {
+      const label = "near-58KiB / occupied=" + occupied;
+      const a = world();
+      const b = world();
+      try {
+        for (const w of [a, b]) {
+          w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL, name = ? WHERE id = 'u_pend'").run(controls(128));
+          w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run("\u00c4Pend");
+          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev_limit'").run(controls(4096));
+          w.sqlite.prepare("UPDATE slots SET slot_label = ?, display_name = ? WHERE id = 'lim_2'").run(controls(1800), controls(256));
+          w.sqlite.prepare("UPDATE slots SET slot_label = ?, display_name = NULL WHERE id = 'lim_3'").run(controls(1800));
+          if (occupied) {
+            w.sqlite.prepare(
+              "UPDATE slots SET status = 'reserved', reserved_by_user_id = 'u_pend', " +
+              "x_user_id = NULL, reserved_x_id_snapshot = ?, display_name = 'Legacy pending', " +
+              "version = version + 1 WHERE id = 'lim_1' AND event_id = 'ev_limit'",
+            ).run("\u00e4pend");
+          }
+        }
+        const args = { eventId: "ev_limit", slot_id: "lim_2", display_name: "Near58", consecutive_count: 2 };
+        let expected;
+        const thawA = freeze();
+        try {
+          expected = await runCurrent(a, "u_pend", "reserve", args);
+        } finally {
+          thawA();
+        }
+
+        const token = "s3-pending-hint-near-58k";
+        insert(b.sqlite, "session", {
+          sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+        });
+        let snapshotChecks = 0;
+        const prepare = b.d1.prepare.bind(b.d1);
+        b.d1.prepare = sql => {
+          const stmt = prepare(sql);
+          if (!sql.includes("AS actor_json") || !sql.includes("projected_snapshot AS MATERIALIZED")) return stmt;
+          assert.match(sql, /json_quote\(p\."pending_hint_count"\)/,
+            "pending_hint_count must be metered in mandatory snapshot_bytes");
+          assert.doesNotMatch(sql, /sz\."bytes"\s*\+\s*length\(CAST\(json_quote\(p\."pending_hint_count"\)/,
+            "pending_hint_count must not use optionalField overflow branch");
+          const bind = stmt.bind.bind(stmt);
+          stmt.bind = (...values) => {
+            assert.equal(values.length, 19, label + ": preserve 19-bind arity");
+            const bound = bind(...values);
+            const first = bound.first.bind(bound);
+            bound.first = async () => {
+              const row = await first();
+              snapshotChecks++;
+              const rowBytes = Object.entries(row)
+                .filter(([key]) => key !== "invalid_snapshot")
+                .reduce((sum, [, value]) => sum + Buffer.byteLength(JSON.stringify(value), "utf8"), 0);
+              assert.ok(rowBytes > 55 * 1024 && rowBytes <= 58 * 1024,
+                `${label}: expected near-58KiB fitting snapshot, got ${rowBytes} bytes`);
+              assert.equal(row.invalid_snapshot, 0, label);
+              assert.equal(row.single_pending_count_key, "\u00c4pend", label);
+              assert.equal(row.pending_hint_count, occupied ? 1 : 0, label);
+              return row;
+            };
+            return bound;
+          };
+          return stmt;
+        };
+
+        const readsBefore = b.d1.stats.reads;
+        const batchesBefore = b.d1.stats.batches;
+        const thawB = freeze();
+        try {
+          const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
+            method: "POST",
+            headers: {
+              Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ display_name: args.display_name, consecutive_count: 2 }),
+          }, { DB: b.d1, NEXT_PUBLIC_SITE_URL: SITE });
+          const result = await response.json();
+          assert.equal(snapshotChecks, 1, label);
+          assert.equal(expected.result.ok, !occupied, label);
+          assert.equal(response.status, occupied ? 409 : 200, label);
+          assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+          assert.deepEqual(result, expected.result, label);
+          assert.deepEqual(state(b), state(a), label + ": CURRENT parity");
+          assert.equal(b.d1.stats.reads - readsBefore, 3, label + ": must stay at 3 pre-reads");
+          assert.equal(b.d1.stats.batches - batchesBefore, occupied ? 0 : 1, label);
+        } finally {
+          thawB();
+        }
+      } finally {
+        a.sqlite.close();
+        b.sqlite.close();
+      }
+    }
+
+    // 2. Over-58KiB case: fails closed atomically with invalid_snapshot === 1,
+    //    pending_hint_count === null, HTTP 503, and 0 mutation batches.
+    const w = world();
+    try {
+      w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL, name = ? WHERE id = 'u_pend'").run(controls(512));
+      w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run("\u00c4Pend");
+      w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev_limit'").run(controls(4096));
+      w.sqlite.prepare(
+        "UPDATE slots SET slot_label = ?, display_name = ? WHERE id IN ('lim_2', 'lim_3')",
+      ).run(controls(2048), controls(512));
+
+      const token = "s3-pending-hint-over-58k";
+      insert(w.sqlite, "session", {
+        sessionToken: token, userId: "u_pend", expires: NOW_SEC * 1000 + 60000,
+      });
+
+      let firstReads = 0;
+      const prepare = w.d1.prepare.bind(w.d1);
+      w.d1.prepare = sql => {
+        const stmt = prepare(sql);
+        if (!sql.includes("AS actor_json") || !sql.includes("projected_snapshot AS MATERIALIZED")) return stmt;
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...values) => {
+          assert.equal(values.length, 19, "over-58KiB: preserve 19-bind arity");
+          const bound = bind(...values);
+          const first = bound.first.bind(bound);
+          bound.first = async () => {
+            const row = await first();
+            firstReads++;
+            assert.equal(row.invalid_snapshot, 1, "over-58KiB must set invalid_snapshot sentinel");
+            assert.equal(row.pending_hint_count, null, "over-58KiB must null mandatory pending_hint_count");
+            for (const name of [
+              "event_json", "anchor_json", "actor_json", "approved_x_json",
+              "pending_x_json", "staff_json", "neighbors_json", "replay_group_json",
+              "active_x_count", "single_pending_count_key", "pending_x_count",
+            ]) {
+              assert.equal(row[name], null, `over-58KiB must null ${name}`);
+            }
+            assert.ok(Buffer.byteLength(JSON.stringify(row), "utf8") < 1024,
+              "fail-closed row must remain tiny on the wire");
+            return row;
+          };
+          return bound;
+        };
+        return stmt;
+      };
+
+      const initial = state(w);
+      const readsBefore = w.d1.stats.reads;
+      const batchesBefore = w.d1.stats.batches;
+      const thaw = freeze();
+      try {
+        const response = await app.request(SITE + "/api/events/ev_limit/slots/lim_2/reserve", {
+          method: "POST",
+          headers: {
+            Origin: SITE, cookie: "__Secure-authjs.session-token=" + token,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ display_name: "Over58", consecutive_count: 2 }),
+        }, { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE });
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.equal(firstReads, 1);
+        assert.equal(w.d1.stats.batches, batchesBefore, "zero mutation batches on over-58KiB");
+        assert.ok(w.d1.stats.reads - readsBefore <= 3);
+        assert.deepEqual(state(w), initial, "zero slot/audit/outbox/queue changes");
+      } finally {
+        thaw();
+      }
+    } finally {
+      w.sqlite.close();
     }
   });
 

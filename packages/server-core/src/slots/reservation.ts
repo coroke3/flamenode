@@ -152,6 +152,22 @@ function invalidJsonSnapshot(snapshot: object): boolean {
 // including the *second* layer of escaping for embedded JSON strings. This
 // prevents a 37KiB SQL string-row from becoming a >64KiB D1 transport row.
 // Reject all oversized columns atomically with an explicit sentinel.
+//
+// SEC #716 (#7236278028): SQLite JSON1 json_quote preserves raw >=0x80 bytes
+// verbatim, whereas UTF-8 decoding on the D1 wire replaces each invalid byte
+// (0x80..0xFF) with 3-byte U+FFFD (EF BF BD), adding +2 bytes per invalid byte.
+// json_quote never introduces new >=0x80 bytes, so when it matches any byte
+// outside 0x01..0x7F, length(json_quote(expr)) + 2 * length(CAST(expr AS BLOB))
+// is a sound upper bound that is strictly tighter than 3 * length(json_quote)
+// (already-escaped ASCII like \\u0001 is not multiplied by 3). Pure-ASCII
+// values take the exact 1x branch.
+function decodedWireBytesSql(expr: string): string {
+  const quoted = `json_quote(${expr})`;
+  return `(CASE WHEN ${quoted} GLOB ('*[^' || char(1) || '-' || char(127) || ']*')
+    THEN length(CAST(${quoted} AS BLOB)) + 2 * COALESCE(length(CAST(${expr} AS BLOB)), 0)
+    ELSE length(CAST(${quoted} AS BLOB)) END)`;
+}
+
 function boundedFirstD1SnapshotSql(
   query: string,
   fields: readonly string[],
@@ -159,8 +175,7 @@ function boundedFirstD1SnapshotSql(
   packOptionalNeighborArray = false,
 ): string {
   const items = fields.map(field => `p."${field}"`);
-  const total = items.map(item =>
-    `length(CAST(json_quote(${item}) AS BLOB))`).join(" + ");
+  const total = items.map(item => decodedWireBytesSql(item)).join(" + ");
   const projection = fields.map((field, index) =>
     `CASE WHEN sz."bytes" > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN NULL ELSE ${items[index]} END AS "${field}"`,
   ).join(", ");
@@ -173,7 +188,7 @@ function boundedFirstD1SnapshotSql(
     : "NULL";
   const optionalProjection = optionalField === undefined ? "" :
     `, CASE WHEN sz."bytes" > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN NULL
-          WHEN sz."bytes" + length(CAST(json_quote(p."${optionalField}") AS BLOB))
+          WHEN sz."bytes" + ${decodedWireBytesSql(`p."${optionalField}"`)}
             > ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN ${overflow}
           ELSE p."${optionalField}" END AS "${optionalField}"`;
   return `WITH projected_snapshot AS MATERIALIZED (${query}),
@@ -200,7 +215,7 @@ function packOptionalNeighborArraySql(arraySql: string): string {
     SELECT CAST(key AS INTEGER) AS ordinal, json(value) AS item
     FROM json_each(${arraySql})
   ), item_costs AS MATERIALIZED (
-    SELECT ordinal, item, length(CAST(json_quote(item) AS BLOB)) - 1 AS wire_bytes
+    SELECT ordinal, item, ${decodedWireBytesSql("item")} - 1 AS wire_bytes
     FROM candidate_items
   ), ranked_items AS MATERIALIZED (
     SELECT ordinal, item,
@@ -211,7 +226,7 @@ function packOptionalNeighborArraySql(arraySql: string): string {
     SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE json_group_array(json(item)) END AS value
     FROM ranked_items WHERE prefix_bytes + 4 <= ${MAX_FIRST_D1_SNAPSHOT_BYTES} - sz."bytes"
   )
-  SELECT CASE WHEN sz."bytes" + length(CAST(json_quote(value) AS BLOB))
+  SELECT CASE WHEN sz."bytes" + ${decodedWireBytesSql("value")}
         <= ${MAX_FIRST_D1_SNAPSHOT_BYTES} THEN value ELSE NULL END FROM packed)`;
 }
 
@@ -251,11 +266,42 @@ function boundedReserveActorJsonSql(): string {
     WHERE u."id" = ? LIMIT 1)`;
 }
 
+function isInvalidLegacyIdentityValue(value: unknown): boolean {
+  if (typeof value !== "string") return true;
+  if (value.length > MAX_LEGACY_X_ID_BYTES) return true;
+  let codepoints = 0;
+  let utf8Bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const cu = value.charCodeAt(i);
+    if (cu === 0) return true;
+    codepoints += 1;
+    if (cu < 0x80) {
+      utf8Bytes += 1;
+    } else if (cu < 0x800) {
+      utf8Bytes += 2;
+    } else if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        utf8Bytes += 4;
+        i += 1;
+      } else {
+        utf8Bytes += 3;
+      }
+    } else {
+      utf8Bytes += 3;
+    }
+    if (codepoints > MAX_LEGACY_X_ID_CODEPOINTS || utf8Bytes > MAX_LEGACY_X_ID_BYTES) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function invalidArrayIdentity(values: readonly unknown[]): boolean {
-  return values.some((value) => typeof value !== "string" ||
-    value.includes(String.fromCharCode(0)) ||
-    Array.from(value).length > MAX_LEGACY_X_ID_CODEPOINTS ||
-    new TextEncoder().encode(value).byteLength > MAX_LEGACY_X_ID_BYTES);
+  for (let i = 0; i < values.length; i += 1) {
+    if (isInvalidLegacyIdentityValue(values[i])) return true;
+  }
+  return false;
 }
 
 function invalidStaffProjection(values: readonly unknown[]): boolean {
@@ -505,27 +551,53 @@ function finiteStartTime(value: number | null | undefined): number | null {
   return value != null && Number.isFinite(value) ? value : null;
 }
 
+const SLOT_ID_COLLATOR = new Intl.Collator();
+
+function compareSlotsChronologically<
+  T extends { id?: string | null; start_time: number | null; sort_order?: number | null },
+>(a: T, b: T): number {
+  // Malformed timestamps must not bypass the order/id tie-breaker via NaN.
+  const aStart = finiteStartTime(a.start_time);
+  const bStart = finiteStartTime(b.start_time);
+  const aTimed = aStart !== null;
+  const bTimed = bStart !== null;
+  if (aTimed !== bTimed) return aTimed ? -1 : 1;
+  const startDiff = (aStart ?? 0) - (bStart ?? 0);
+  if (startDiff !== 0) return startDiff;
+  const aOrder = a.sort_order != null && Number.isSafeInteger(a.sort_order)
+    ? a.sort_order
+    : 0;
+  const bOrder = b.sort_order != null && Number.isSafeInteger(b.sort_order)
+    ? b.sort_order
+    : 0;
+  const orderDiff = aOrder - bOrder;
+  if (orderDiff !== 0) return orderDiff;
+  const aId = a.id ?? "";
+  const bId = b.id ?? "";
+  return aId === bId ? 0 : SLOT_ID_COLLATOR.compare(aId, bId);
+}
+
 function sortSlotsChronologically<
   T extends { id?: string | null; start_time: number | null; sort_order?: number | null },
 >(rows: readonly T[]): T[] {
-  return [...rows].sort((a, b) => {
-    // Malformed timestamps must not bypass the order/id tie-breaker via NaN.
-    const aStart = finiteStartTime(a.start_time);
-    const bStart = finiteStartTime(b.start_time);
-    const aTimed = aStart !== null;
-    const bTimed = bStart !== null;
-    if (aTimed !== bTimed) return aTimed ? -1 : 1;
-    const startDiff = (aStart ?? 0) - (bStart ?? 0);
-    if (startDiff !== 0) return startDiff;
-    const aOrder = a.sort_order != null && Number.isSafeInteger(a.sort_order)
-      ? a.sort_order
-      : 0;
-    const bOrder = b.sort_order != null && Number.isSafeInteger(b.sort_order)
-      ? b.sort_order
-      : 0;
-    const orderDiff = aOrder - bOrder;
-    return orderDiff || (a.id ?? "").localeCompare(b.id ?? "");
-  });
+  if (rows.length <= 1) return rows.length === 0 ? [] : [rows[0]!];
+  return [...rows].sort(compareSlotsChronologically);
+}
+
+function insertSlotChronologically<
+  T extends { id?: string | null; start_time: number | null; sort_order?: number | null },
+>(sortedRows: readonly T[], item: T): T[] {
+  const result = new Array<T>(sortedRows.length + 1);
+  let idx = 0;
+  while (idx < sortedRows.length && compareSlotsChronologically(sortedRows[idx]!, item) <= 0) {
+    result[idx] = sortedRows[idx]!;
+    idx += 1;
+  }
+  result[idx] = item;
+  for (let i = idx; i < sortedRows.length; i += 1) {
+    result[i + 1] = sortedRows[i]!;
+  }
+  return result;
 }
 
 function jstDayBucket(unixSec: number | null): number | null {
@@ -666,11 +738,7 @@ function mapMutationError(error: unknown): SlotMutationOutcome {
 // SEC #716: the optional tied-edge projection may be omitted. The
 // compatibility fallback must obey the same D1 wire bounds, not select raw
 // legacy slot rows. Keep the exact SQL neighbor ordering and captured edge.
-async function loadOrderedNeighborFallback(
-  rawDb: SlotD1Like,
-  row: SlotRow,
-  direction: "forward" | "backward",
-): Promise<{ ok: true; candidate: SlotRow | undefined } | { ok: false }> {
+function buildOrderedNeighborFallbackSql(direction: "forward" | "backward"): string {
   const query = `
     WITH fallback_edge("id", "event_id", "start_time", "sort_order") AS (VALUES (?, ?, ?, ?))
     SELECT (SELECT ${slotJsonObjectSql("n")}
@@ -679,8 +747,21 @@ async function loadOrderedNeighborFallback(
       ORDER BY ${neighborOrderSql("n", direction)}
       LIMIT 1) AS neighbor_json
   `;
+  return boundedFirstD1SnapshotSql(query, ["neighbor_json"]);
+}
+
+const ORDERED_NEIGHBOR_FALLBACK_SQL: Record<"forward" | "backward", string> = {
+  forward: buildOrderedNeighborFallbackSql("forward"),
+  backward: buildOrderedNeighborFallbackSql("backward"),
+};
+
+async function loadOrderedNeighborFallback(
+  rawDb: SlotD1Like,
+  row: SlotRow,
+  direction: "forward" | "backward",
+): Promise<{ ok: true; candidate: SlotRow | undefined } | { ok: false }> {
   const snapshot = await rawDb
-    .prepare(boundedFirstD1SnapshotSql(query, ["neighbor_json"]))
+    .prepare(ORDERED_NEIGHBOR_FALLBACK_SQL[direction])
     .bind(row.id, row.event_id, row.start_time, row.sort_order)
     .first<{ neighbor_json: string | null; invalid_snapshot: number }>();
   if (!snapshot || invalidJsonSnapshot(snapshot)) return { ok: false };
@@ -731,20 +812,21 @@ function pendingReservationCountKeySql(expr: string): string {
  * This is NOT the authoritative pending_list: any qualifying raw hint may
  * be used only after the operation snapshot rechecks a matching SQL key
  * and the caller verifies the final exact JS-normalized count key.
- * Read the indexed newest pending prefix BEFORE filtering request types or
- * normalizing. Sorting an unbounded same-time tie set by id or searching
- * through arbitrary ineligible history would defeat this advisory budget.
+ * Filter eligible request types and non-null requested_x_id in WHERE
+ * (matching pending_list) while walking x_identity_requests_requested_by_idx
+ * in requested_at DESC order without an id tie-break sort, and keep the
+ * bounded LIMIT so unrelated merge rows cannot evict an eligible hint.
  */
 export function slotReservePendingCountHintSql(): string {
   const types = SLOT_RESERVATION_X_REQUEST_TYPES.map(type => `'${type}'`).join(", ");
   return `(WITH pending_hint_rows AS MATERIALIZED (
-    SELECT CASE WHEN r."request_type" IN (${types})
-      THEN CASE WHEN ${invalidLegacyXIdSql('r."requested_x_id"')}
-        THEN NULL ELSE r."requested_x_id" END
-      ELSE NULL END AS raw
+    SELECT CASE WHEN ${invalidLegacyXIdSql('r."requested_x_id"')}
+      THEN NULL ELSE r."requested_x_id" END AS raw
     FROM "x_identity_requests" r
     WHERE r."requested_by_auth_user_id" = u."id"
       AND r."status" = 'pending'
+      AND r."request_type" IN (${types})
+      AND r."requested_x_id" IS NOT NULL
     ORDER BY r."requested_at" DESC
     LIMIT ${MAX_PENDING_RESERVATION_REQUESTS + 1}
   )
@@ -768,15 +850,8 @@ type ReserveSnapshotRow = {
   pending_hint_count: number | null;
 };
 
-async function loadReserveSnapshot(
-  rawDb: SlotD1Like,
-  args: { eventId: string; slotId: string; userId: string; activeXId: string | null; neighborLimit: number; pendingCountHint?: string | null },
-): Promise<ReserveSnapshotRow | null> {
+function buildReserveSnapshotSql(): string {
   const types = SLOT_RESERVATION_X_REQUEST_TYPES;
-  const activeCountKey = normalizeXId(normalizeXId(args.activeXId));
-  const rawHint = typeof args.pendingCountHint === "string" &&
-    !invalidArrayIdentity([args.pendingCountHint]) ? args.pendingCountHint : null;
-  const hintCountKey = normalizeXId(normalizeXId(rawHint));
   const neighborRowsSql = `
         SELECT ${SLOT_COLUMNS.map((c) => `s."${c}"`).join(", ")}
         FROM "slots" s, anchor a
@@ -855,9 +930,9 @@ async function loadReserveSnapshot(
         THEN ${logicalCountSubquerySql("(SELECT id FROM ev)", "(SELECT \"xid\" FROM single_pending)")}
         ELSE 0
       END AS pending_x_count,
-      -- Retain the original mandatory key/count and wire budget. This
-      -- numeric receipt is optional: a longer JS-normalized key must not
-      -- turn an otherwise valid legacy snapshot into a wire-budget denial.
+      -- Bounded integer receipt (or NULL): json_quote() is 1-4 bytes, so
+      -- include it in the mandatory snapshot budget rather than dropping it
+      -- via optionalField near the 58KiB wire ceiling.
       CASE WHEN COALESCE((SELECT "max_slot_reservation_groups_per_xid" FROM ev), 0) > 0
           AND (SELECT xid FROM pending_hint) <> ''
           AND (SELECT xid FROM pending_hint) IS NOT (SELECT active_xid FROM pending_hint)
@@ -871,12 +946,27 @@ async function loadReserveSnapshot(
         ELSE NULL
       END AS pending_hint_count
   `;
+  return boundedFirstD1SnapshotSql(query, [
+    "event_json", "anchor_json", "actor_json", "approved_x_json",
+    "pending_x_json", "staff_json", "neighbors_json", "replay_group_json",
+    "active_x_count", "single_pending_count_key", "pending_x_count",
+    "pending_hint_count",
+  ]);
+}
+
+const RESERVE_SNAPSHOT_SQL = buildReserveSnapshotSql();
+
+async function loadReserveSnapshot(
+  rawDb: SlotD1Like,
+  args: { eventId: string; slotId: string; userId: string; activeXId: string | null; neighborLimit: number; pendingCountHint?: string | null },
+): Promise<ReserveSnapshotRow | null> {
+  const types = SLOT_RESERVATION_X_REQUEST_TYPES;
+  const activeCountKey = normalizeXId(normalizeXId(args.activeXId));
+  const rawHint = typeof args.pendingCountHint === "string" &&
+    !isInvalidLegacyIdentityValue(args.pendingCountHint) ? args.pendingCountHint : null;
+  const hintCountKey = normalizeXId(normalizeXId(rawHint));
   return rawDb
-    .prepare(boundedFirstD1SnapshotSql(query, [
-      "event_json", "anchor_json", "actor_json", "approved_x_json",
-      "pending_x_json", "staff_json", "neighbors_json", "replay_group_json",
-      "active_x_count", "single_pending_count_key", "pending_x_count",
-    ], "pending_hint_count"))
+    .prepare(RESERVE_SNAPSHOT_SQL)
     .bind(
       args.slotId,
       args.eventId,
@@ -1122,12 +1212,7 @@ export async function reserveSlotCore(
 }
 
 /** SA-066 releaseOwnSlot */
-export async function releaseSlotCore(
-  rawDb: SlotD1Like,
-  db: ServerCoreDb,
-  ctx: SlotMutationContext,
-  input: { eventId: string; slotId: string },
-): Promise<SlotMutationOutcome> {
+function buildReleaseSnapshotSql(): string {
   const releaseGroupRowsSql = `
         SELECT ${SLOT_COLUMNS.map((c) => `s."${c}"`).join(", ")}
         FROM "slots" s, anchor a
@@ -1144,8 +1229,19 @@ export async function releaseSlotCore(
       (SELECT ${slotJsonObjectSql("a")} FROM anchor a) AS anchor_json,
       ${boundedSlotArraySql(releaseGroupRowsSql, "g")} AS group_json
   `;
+  return boundedFirstD1SnapshotSql(query, ["anchor_json", "group_json"]);
+}
+
+const RELEASE_SNAPSHOT_SQL = buildReleaseSnapshotSql();
+
+export async function releaseSlotCore(
+  rawDb: SlotD1Like,
+  db: ServerCoreDb,
+  ctx: SlotMutationContext,
+  input: { eventId: string; slotId: string },
+): Promise<SlotMutationOutcome> {
   const snapshot = await rawDb
-    .prepare(boundedFirstD1SnapshotSql(query, ["anchor_json", "group_json"]))
+    .prepare(RELEASE_SNAPSHOT_SQL)
     .bind(input.slotId, input.eventId)
     .first<{ anchor_json: string | null; group_json: string | null; invalid_snapshot: number }>();
   if (!snapshot || invalidJsonSnapshot(snapshot)) {
@@ -1193,19 +1289,9 @@ export async function releaseSlotCore(
 }
 
 /** SA-067 extendOwnSlotGroup */
-export async function extendSlotGroupCore(
-  rawDb: SlotD1Like,
-  db: ServerCoreDb,
-  ctx: SlotMutationContext,
-  input: {
-    eventId: string;
-    slotId: string;
-    direction: "forward" | "backward";
-    operator_override: boolean;
-  },
-): Promise<SlotMutationOutcome> {
-  const edgeDir = input.direction === "backward" ? "ASC" : "DESC";
-  const edgeNullDir = input.direction === "backward" ? "ASC" : "DESC";
+function buildExtendSnapshotSql(direction: "forward" | "backward"): string {
+  const edgeDir = direction === "backward" ? "ASC" : "DESC";
+  const edgeNullDir = direction === "backward" ? "ASC" : "DESC";
   const query = `
     WITH anchor AS (
       SELECT ${SLOT_COLUMNS.map((c) => `"${c}"`).join(", ")}
@@ -1249,8 +1335,8 @@ export async function extendSlotGroupCore(
         SELECT ${slotJsonObjectSql("n")} AS projected_neighbor FROM (
           SELECT ${SLOT_COLUMNS.map((c) => `s."${c}"`).join(", ")}
           FROM "slots" s, cte_edge ce
-          WHERE s."event_id" = ce."event_id" AND ${neighborConditionSql("s", "ce", input.direction)}
-          ORDER BY ${neighborOrderSql("s", input.direction)}
+          WHERE s."event_id" = ce."event_id" AND ${neighborConditionSql("s", "ce", direction)}
+          ORDER BY ${neighborOrderSql("s", direction)}
           LIMIT 1
         ) n
        )) AS neighbor_json,
@@ -1266,8 +1352,8 @@ export async function extendSlotGroupCore(
                (SELECT ${slotJsonObjectSql("n")}
                   FROM "slots" n
                  WHERE n."event_id" = g."event_id"
-                   AND ${neighborConditionSql("n", "g", input.direction)}
-                 ORDER BY ${neighborOrderSql("n", input.direction)}
+                   AND ${neighborConditionSql("n", "g", direction)}
+                 ORDER BY ${neighborOrderSql("n", direction)}
                  LIMIT 1) AS neighbor_json
         FROM group_rows g CROSS JOIN cte_edge ce
         WHERE g."id" <> ce."id"
@@ -1330,11 +1416,30 @@ export async function extendSlotGroupCore(
         ELSE (SELECT json_group_array(json(item)) FROM alternate_items)
       END) AS alternate_neighbors_json
   `;
+  return boundedFirstD1SnapshotSql(query, [
+    "event_json", "anchor_json", "approved_x_json", "staff_json",
+    "group_json", "cte_edge_id", "neighbor_json",
+  ], "alternate_neighbors_json", true);
+}
+
+const EXTEND_SNAPSHOT_SQL: Record<"forward" | "backward", string> = {
+  forward: buildExtendSnapshotSql("forward"),
+  backward: buildExtendSnapshotSql("backward"),
+};
+
+export async function extendSlotGroupCore(
+  rawDb: SlotD1Like,
+  db: ServerCoreDb,
+  ctx: SlotMutationContext,
+  input: {
+    eventId: string;
+    slotId: string;
+    direction: "forward" | "backward";
+    operator_override: boolean;
+  },
+): Promise<SlotMutationOutcome> {
   const snapshot = await rawDb
-    .prepare(boundedFirstD1SnapshotSql(query, [
-      "event_json", "anchor_json", "approved_x_json", "staff_json",
-      "group_json", "cte_edge_id", "neighbor_json",
-    ], "alternate_neighbors_json", true))
+    .prepare(EXTEND_SNAPSHOT_SQL[input.direction])
     .bind(input.slotId, input.eventId, input.eventId, ctx.authUserId, input.eventId, ctx.authUserId)
     .first<{
       event_json: string | null;
@@ -1498,17 +1603,7 @@ export async function extendSlotGroupCore(
 }
 
 /** SA-068 mergeOwnSlotGroups */
-export async function mergeSlotGroupsCore(
-  rawDb: SlotD1Like,
-  db: ServerCoreDb,
-  ctx: SlotMutationContext,
-  input: {
-    eventId: string;
-    gap_slot_id: string;
-    display_name: string;
-    operator_override: boolean;
-  },
-): Promise<SlotMutationOutcome> {
+function buildMergeSnapshotSql(): string {
   const leftGroupRowsSql = `
         SELECT ${SLOT_COLUMNS.map((c) => `s."${c}"`).join(", ")}
         FROM "slots" s, left_cte l
@@ -1552,11 +1647,27 @@ export async function mergeSlotGroupsCore(
       ${boundedSlotArraySql(leftGroupRowsSql, "lg")} AS left_group_json,
       ${boundedSlotArraySql(rightGroupRowsSql, "rg")} AS right_group_json
   `;
+  return boundedFirstD1SnapshotSql(query, [
+    "event_json", "gap_json", "approved_x_json", "staff_json", "left_json",
+    "right_json", "left_group_json", "right_group_json",
+  ]);
+}
+
+const MERGE_SNAPSHOT_SQL = buildMergeSnapshotSql();
+
+export async function mergeSlotGroupsCore(
+  rawDb: SlotD1Like,
+  db: ServerCoreDb,
+  ctx: SlotMutationContext,
+  input: {
+    eventId: string;
+    gap_slot_id: string;
+    display_name: string;
+    operator_override: boolean;
+  },
+): Promise<SlotMutationOutcome> {
   const snapshot = await rawDb
-    .prepare(boundedFirstD1SnapshotSql(query, [
-      "event_json", "gap_json", "approved_x_json", "staff_json", "left_json",
-      "right_json", "left_group_json", "right_group_json",
-    ]))
+    .prepare(MERGE_SNAPSHOT_SQL)
     .bind(input.gap_slot_id, input.eventId, input.eventId, ctx.authUserId, input.eventId, ctx.authUserId)
     .first<{
       event_json: string | null;
@@ -1672,7 +1783,7 @@ export async function mergeSlotGroupsCore(
     if (reservedRows.length + 1 > maxRows) {
       return failOutcome(409, "連続枠の上限を超えるため結合できません。");
     }
-    assertAdjacentSequence(sortSlotsChronologically([...reservedRows, gap]), partGap);
+    assertAdjacentSequence(insertSlotChronologically(reservedRows, gap), partGap);
   } catch (error) {
     return mapMutationError(error);
   }
