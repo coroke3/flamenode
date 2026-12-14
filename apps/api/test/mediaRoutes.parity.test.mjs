@@ -60,6 +60,17 @@ function bindings({ allowed = 1, row = validRow, r2Fail = false, r2Missing = fal
       },
     },
     ...(bucket ? { BUCKET: {
+      async head(key) {
+        calls.heads = calls.heads ?? [];
+        calls.heads.push(key);
+        if (r2Fail) throw Error("r2 down");
+        if (r2Missing) return null;
+        return {
+          size: bytes.byteLength,
+          httpEtag: '"test-etag"',
+          httpMetadata: { contentType: "image/png" },
+        };
+      },
       async get(key) {
         calls.objects.push(key);
         if (r2Fail) throw Error("r2 down");
@@ -613,6 +624,11 @@ test("RH-023/RH-025: Hono isolates exact R2 keys and separate cache namespaces",
         }
         return args.includes(b) && !bPublic ? null : { allowed: 1 };
       } }) };
+    };
+    env.BUCKET.head = async (key) => {
+      assert.ok(key === a || key === b, "exact R2 key");
+      return { size: 1, httpEtag: key === a ? '"a"' : '"b"',
+        httpMetadata: { contentType: "image/png" } };
     };
     env.BUCKET.get = async (key) => {
       calls.objects.push(key);
@@ -1266,6 +1282,85 @@ test("RH-023/RH-025 Hono: R2 origin encoding never disappears from a served repr
         }
       }
     }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+
+test("RH-023/RH-025 Hono parity: warm-cache overwrite, deletion, and HEAD failure", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const store = new Map();
+  let deletes = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match(req) {
+          const entry = store.get(req.url);
+          return entry ? new Response(entry.body, { headers: new Headers(entry.headers) }) : null;
+        },
+        async put(req, res) {
+          store.set(req.url, { body: await res.arrayBuffer(), headers: new Headers(res.headers) });
+        },
+        async delete(req) {
+          deletes += 1;
+          return store.delete(req.url);
+        },
+      },
+    },
+  });
+  try {
+    let mode = "v1";
+    const { env, calls } = bindings({ allowed: true, row: validRow });
+    env.BUCKET.head = async (key) => {
+      calls.heads = calls.heads ?? [];
+      calls.heads.push(key);
+      if (mode === "throw") throw new Error("head down");
+      if (mode === "missing") return null;
+      const etag = mode === "v1" ? '"v1"' : '"v2"';
+      const size = mode === "v1" ? 1 : 2;
+      return { size, httpEtag: etag, httpMetadata: { contentType: "image/png" } };
+    };
+    env.BUCKET.get = async (key) => {
+      calls.objects.push(key);
+      const body = mode === "v1" ? Uint8Array.of(1) : Uint8Array.of(2, 3);
+      const etag = mode === "v1" ? '"v1"' : '"v2"';
+      return { size: body.byteLength, body, httpEtag: etag, httpMetadata: { contentType: "image/png" } };
+    };
+
+    const publicPath = validRow.creator_icon_url;
+    const slotPath = "/api/media/slot-submission-icon/" + SLOT;
+
+    for (const path of [publicPath, slotPath]) {
+      mode = "v1";
+      const warm = await request(path, env);
+      assert.equal(warm.status, 200);
+      assert.equal(warm.headers.get("etag"), '"v1"');
+      assert.deepEqual([...new Uint8Array(await warm.arrayBuffer())], [1]);
+
+      mode = "v2";
+      const overwritten = await request(path, env, { "If-None-Match": '"v1"' });
+      assert.equal(overwritten.status, 200, path);
+      assert.equal(overwritten.headers.get("etag"), '"v2"', path);
+      assert.equal(overwritten.headers.get("cache-control"), "no-store", path);
+      assert.deepEqual([...new Uint8Array(await overwritten.arrayBuffer())], [2, 3]);
+
+      mode = "throw";
+      const failed = await request(path, env, { "If-None-Match": '"v2"' });
+      assert.equal(failed.status, 503, path);
+      assert.equal(failed.headers.get("cache-control"), "no-store", path);
+      assert.equal(failed.headers.get("retry-after"), "30", path);
+
+      mode = "missing";
+      const deleted = await request(path, env, { "If-None-Match": '"v2"' });
+      assert.equal(deleted.status, 404, path);
+      assert.equal(deleted.headers.get("cache-control"), "no-store", path);
+      assert.equal(deleted.headers.get("x-content-type-options"), "nosniff", path);
+      store.clear();
+    }
+    assert.ok(deletes >= 2);
   } finally {
     if (previous) Object.defineProperty(globalThis, "caches", previous);
     else delete globalThis.caches;

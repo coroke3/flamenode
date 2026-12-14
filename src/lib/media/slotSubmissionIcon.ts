@@ -248,18 +248,48 @@ export async function serveSlotSubmissionIconRow(
         // and enforce the same streamed byte ceiling as the origin media route.
         const contentType = normalizePublicMediaContentType(hit.headers.get("content-type"));
         const etag = hit.headers.get("etag");
-        if (contentType && isValidMediaEtag(etag)) {
-          const bytes = await readCachedMediaBytes(hit.body, hit.headers.get("content-length"));
-          if (bytes) {
-            return new Response(bytes, {
-              status: 200,
-              headers: {
-                "content-type": contentType,
-                etag,
-                "cache-control": cacheControl,
-                "x-content-type-options": "nosniff",
-              },
-            });
+        if (contentType && isValidMediaEtag(etag) && typeof env.BUCKET.head === "function") {
+          let head: R2Object | null;
+          try {
+            head = await env.BUCKET.head(r2Key);
+          } catch {
+            // Provider exceptions may contain private SQL, bindings or credentials.
+            console.error("[slot-submission-icon] R2 head failed");
+            return mediaUnavailableResponse("Media storage unavailable");
+          }
+          const headContentType = normalizePublicMediaContentType(head?.httpMetadata?.contentType);
+          if (
+            !head ||
+            !isIdentityMediaContentEncoding(head.httpMetadata?.contentEncoding) ||
+            !headContentType ||
+            !isPublicMediaObjectSafe({ size: head.size, contentType: headContentType })
+          ) {
+            if (typeof cache.delete === "function") {
+              try {
+                await Promise.resolve(cache.delete(cacheKey)).catch(() => undefined);
+              } catch {
+                // cache delete failed (best effort)
+              }
+            }
+            return mediaNotFoundResponse();
+          }
+          if (
+            isValidMediaEtag(head.httpEtag) &&
+            head.httpEtag === etag &&
+            headContentType === contentType
+          ) {
+            const bytes = await readCachedMediaBytes(hit.body, hit.headers.get("content-length"));
+            if (bytes) {
+              return new Response(bytes, {
+                status: 200,
+                headers: {
+                  "content-type": contentType,
+                  etag,
+                  "cache-control": cacheControl,
+                  "x-content-type-options": "nosniff",
+                },
+              });
+            }
           }
         }
       }

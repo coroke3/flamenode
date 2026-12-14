@@ -134,13 +134,25 @@ OR (
   AND (
     EXISTS (
       SELECT 1 FROM events e
-      WHERE (e.icon_url = ?3 OR e.img_url = ?3)
+      WHERE e.icon_url = ?3
+        AND e.visibility_status = 'public'
+      LIMIT 1
+    )
+    OR EXISTS (
+      SELECT 1 FROM events e
+      WHERE e.img_url = ?3
         AND e.visibility_status = 'public'
       LIMIT 1
     )
     OR EXISTS (
       SELECT 1 FROM event_groups eg
-      WHERE (eg.icon_url = ?3 OR eg.img_url = ?3)
+      WHERE eg.icon_url = ?3
+        AND eg.visibility_status IN ('public', 'archived')
+      LIMIT 1
+    )
+    OR EXISTS (
+      SELECT 1 FROM event_groups eg
+      WHERE eg.img_url = ?3
         AND eg.visibility_status IN ('public', 'archived')
       LIMIT 1
     )
@@ -300,6 +312,8 @@ export function matchesMediaIfNoneMatch(condition: string | null | undefined, et
 async function getCachedPublicMediaResponse(
   request: Request,
   rawKey: string,
+  bucket: Pick<PublicMediaEnv["BUCKET"], "head">,
+  waitUntil?: ((promise: Promise<unknown>) => void) | null,
 ): Promise<Response | null> {
   if (!isValidPublicMediaKey(rawKey)) return null;
   const cache = getEdgeCache();
@@ -316,6 +330,49 @@ async function getCachedPublicMediaResponse(
     const contentType = normalizePublicMediaContentType(cached.headers.get("content-type"));
     const cachedEtag = cached.headers.get("etag");
     if (!contentType || !isValidMediaEtag(cachedEtag)) return null;
+
+    if (typeof bucket.head !== "function") return null;
+    let head: R2Object | null;
+    try {
+      head = await bucket.head(rawKey);
+    } catch (error) {
+      console.error(
+        "[public-media] R2 head failed",
+        safePublicErrorSummary(error),
+      );
+      return mediaUnavailableResponse("Media storage unavailable");
+    }
+
+    const headContentType = normalizePublicMediaContentType(head?.httpMetadata?.contentType);
+    if (
+      !head ||
+      !isIdentityMediaContentEncoding(head.httpMetadata?.contentEncoding) ||
+      !headContentType ||
+      !isPublicMediaObjectSafe({ size: head.size, contentType: headContentType })
+    ) {
+      try {
+        if (typeof cache.delete === "function") {
+          const deletePromise = Promise.resolve(cache.delete(cacheKey)).catch(() => undefined);
+          if (waitUntil) {
+            waitUntil(deletePromise);
+          } else {
+            await deletePromise;
+          }
+        }
+      } catch {
+        // Cache eviction is best effort; still return 404 for missing/unsafe R2 object.
+      }
+      return mediaNotFoundResponse();
+    }
+
+    if (
+      !isValidMediaEtag(head.httpEtag) ||
+      head.httpEtag !== cachedEtag ||
+      headContentType !== contentType
+    ) {
+      return null;
+    }
+
     // Validate the actual bytes and any declared length before serving or 304.
     if (!cached.body) return null;
     const cachedBytes = await readCachedMediaBytes(cached.body, cached.headers.get("content-length"));
@@ -371,7 +428,12 @@ export async function servePublicMedia(
 
   // Reuse immutable image bytes without reusing the cached ACL or public HTTP headers.
   if (request) {
-    const cached = await getCachedPublicMediaResponse(request, rawKey);
+    const cached = await getCachedPublicMediaResponse(
+      request,
+      rawKey,
+      env.BUCKET,
+      options?.waitUntil,
+    );
     if (cached) return cached;
   }
 

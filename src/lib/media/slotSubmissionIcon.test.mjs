@@ -137,8 +137,8 @@ test("slot submission icon lookup SQLはACL条件を満たす行だけ返す前�
   db.close();
 });
 
-async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = 128, contentType = "image/webp", contentEncoding }) {
-  const state = { prepares: 0, gets: 0 };
+async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = 128, contentType = "image/webp", contentEncoding, exists = true }) {
+  const state = { prepares: 0, heads: 0, gets: 0 };
   const env = {
     DB: db ? {
       prepare(sql) {
@@ -157,6 +157,10 @@ async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body
     } : null,
     BUCKET: bucket === "error"
       ? {
+          async head() {
+            state.heads += 1;
+            throw new Error("R2 unavailable");
+          },
           async get() {
             state.gets += 1;
             throw new Error("R2 unavailable");
@@ -164,8 +168,18 @@ async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body
         }
       : bucket
       ? {
+          async head() {
+            state.heads += 1;
+            if (!exists) return null;
+            return {
+              size,
+              httpEtag: etag,
+              httpMetadata: { contentType, contentEncoding },
+            };
+          },
           async get() {
             state.gets += 1;
+            if (!exists) return null;
             return {
               size,
               body,
@@ -442,7 +456,7 @@ test("RH-025: distinct stored R2 keys cannot share public slot bytes after revoc
     assert.equal(fresh.response.headers.get("etag"), '"a"');
     assert.equal(fresh.response.headers.get("cache-control"), "no-store");
     assert.deepEqual([...new Uint8Array(await fresh.response.arrayBuffer())], [1]);
-    const hit = await requestIcon({ ...options, row: a });
+    const hit = await requestIcon({ ...options, row: a, etag: '"a"' });
     assert.equal(hit.state.gets, 0);
     assert.deepEqual([...new Uint8Array(await hit.response.arrayBuffer())], [1]);
     assert.equal(store.size, 2);
@@ -539,7 +553,7 @@ test("RH-025 CURRENT provider exceptions keep fixed outage log and response rece
             };
           } }; } };
         } },
-        BUCKET: { async get() { gets++; throw failure; } },
+        BUCKET: { async head() { throw failure; }, async get() { gets++; throw failure; } },
       };
       const response = await serveSlotSubmissionIcon(env, VALID_SLOT_ID, null);
       assert.equal(response.status, 503);
@@ -668,5 +682,250 @@ test("RH-025 CURRENT: public and owner-only R2 icons refuse nonidentity encoding
   } finally {
     if (previous) Object.defineProperty(globalThis, "caches", previous);
     else delete globalThis.caches;
+  }
+});
+
+
+test("RH-025: warm-cache same-key overwrite refreshes cache and subsequent HEAD match skips GET", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const store = new Map();
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match(req) {
+          const entry = store.get(req.url);
+          return entry ? new Response(entry.body, { headers: new Headers(entry.headers) }) : null;
+        },
+        async put(req, res) {
+          store.set(req.url, { body: await res.arrayBuffer(), headers: new Headers(res.headers) });
+        },
+        async delete(req) {
+          return store.delete(req.url);
+        },
+      },
+    },
+  });
+  try {
+    const row = {
+      slot_status: "submitted",
+      reserved_by_user_id: "user-1",
+      slot_x_user_id: "x",
+      slot_visibility_mode: "public_name",
+      event_visibility_status: "public",
+      creator_icon_url: "/api/media/video-icons/x/icon.webp",
+    };
+    const v1 = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, body: Uint8Array.of(1), etag: '"v1"' });
+    assert.equal(v1.response.status, 200);
+    assert.equal(v1.response.headers.get("etag"), '"v1"');
+    assert.deepEqual([...new Uint8Array(await v1.response.arrayBuffer())], [1]);
+    assert.deepEqual([v1.state.heads, v1.state.gets], [0, 1]);
+
+    const v2 = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, body: Uint8Array.of(2, 3), etag: '"v2"' });
+    assert.equal(v2.response.status, 200);
+    assert.equal(v2.response.headers.get("etag"), '"v2"');
+    assert.equal(v2.response.headers.get("cache-control"), "no-store");
+    assert.equal(v2.response.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual([...new Uint8Array(await v2.response.arrayBuffer())], [2, 3]);
+    assert.deepEqual([v2.state.heads, v2.state.gets], [1, 1]);
+
+    const hit = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, body: Uint8Array.of(9), etag: '"v2"' });
+    assert.equal(hit.response.status, 200);
+    assert.equal(hit.response.headers.get("etag"), '"v2"');
+    assert.equal(hit.response.headers.get("cache-control"), "no-store");
+    assert.equal(hit.response.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual([...new Uint8Array(await hit.response.arrayBuffer())], [2, 3]);
+    assert.deepEqual([hit.state.heads, hit.state.gets], [1, 0]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+test("RH-025: warm-cache R2 deletion returns 404 no-store with nosniff and evicts cache", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const store = new Map();
+  let deletes = 0;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match(req) {
+          const entry = store.get(req.url);
+          return entry ? new Response(entry.body, { headers: new Headers(entry.headers) }) : null;
+        },
+        async put(req, res) {
+          store.set(req.url, { body: await res.arrayBuffer(), headers: new Headers(res.headers) });
+        },
+        async delete(req) {
+          deletes += 1;
+          return store.delete(req.url);
+        },
+      },
+    },
+  });
+  try {
+    const row = {
+      slot_status: "submitted",
+      reserved_by_user_id: "user-1",
+      slot_x_user_id: "x",
+      slot_visibility_mode: "public_name",
+      event_visibility_status: "public",
+      creator_icon_url: "/api/media/video-icons/x/icon.webp",
+    };
+    const warm = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, body: Uint8Array.of(1, 2), etag: '"v1"' });
+    assert.equal(warm.response.status, 200);
+    assert.equal(store.size, 1);
+
+    const deleted = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, exists: false });
+    assert.equal(deleted.response.status, 404);
+    assert.equal(deleted.response.headers.get("cache-control"), "no-store");
+    assert.equal(deleted.response.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual([deleted.state.heads, deleted.state.gets], [1, 0]);
+    assert.equal(deletes, 1);
+    assert.equal(store.size, 0);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+test("RH-025: BUCKET.head throw returns 503 no-store with fixed log marker and no raw error leak", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const logs = [];
+  t.mock.method(console, "error", (...args) => { logs.push(args); });
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match() {
+          return new Response(Uint8Array.of(1, 2, 3), {
+            status: 200,
+            headers: { "content-type": "image/webp", etag: '"v1"' },
+          });
+        },
+        async put(_req, res) { await res.arrayBuffer(); },
+        async delete() { return true; },
+      },
+    },
+  });
+  try {
+    const failure = new Error("fixture-secret-head-token");
+    let heads = 0;
+    let gets = 0;
+    const env = {
+      DB: {
+        prepare(sql) {
+          assert.equal(sql, SLOT_SUBMISSION_ICON_LOOKUP_SQL);
+          return {
+            bind() {
+              return {
+                async first() {
+                  return {
+                    slot_status: "submitted",
+                    reserved_by_user_id: "user-1",
+                    slot_x_user_id: "x",
+                    slot_visibility_mode: "public_name",
+                    event_visibility_status: "public",
+                    creator_icon_url: "/api/media/video-icons/x/icon.webp",
+                  };
+                },
+              };
+            },
+          };
+        },
+      },
+      BUCKET: {
+        async head() { heads += 1; throw failure; },
+        async get() { gets += 1; throw new Error("unexpected get"); },
+      },
+    };
+    const response = await serveSlotSubmissionIcon(
+      env,
+      VALID_SLOT_ID,
+      null,
+      new Request(`https://example.test/api/media/slot-submission-icon/${VALID_SLOT_ID}`),
+    );
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("retry-after"), "30");
+    assert.equal(await response.text(), "Media storage unavailable");
+    assert.deepEqual([heads, gets], [1, 0]);
+    assert.deepEqual(
+      logs.filter((args) => typeof args[0] === "string" && args[0].startsWith("[slot-submission-icon]")),
+      [["[slot-submission-icon] R2 head failed"]],
+    );
+    assert.ok(!logs.some((args) => args.length > 1 || JSON.stringify(args).includes("fixture-secret-head-token")));
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+test("RH-025: unsafe cached entry with Content-Range or Content-Encoding falls back to R2 GET", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cached;
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match() { return cached; },
+        async put(_req, res) { await res.arrayBuffer(); },
+        async delete() { return true; },
+      },
+    },
+  });
+  try {
+    const row = {
+      slot_status: "submitted",
+      reserved_by_user_id: "user-1",
+      slot_x_user_id: "x",
+      slot_visibility_mode: "public_name",
+      event_visibility_status: "public",
+      creator_icon_url: "/api/media/video-icons/x/icon.webp",
+    };
+    for (const badHeaders of [
+      { "content-type": "image/webp", etag: '"etag"', "content-range": "bytes 0-2/6" },
+      { "content-type": "image/webp", etag: '"etag"', "content-encoding": "gzip" },
+    ]) {
+      cached = new Response(Uint8Array.of(9, 9, 9), { status: 200, headers: badHeaders });
+      const { response, state } = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "image/webp");
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("content-range"), null);
+      assert.equal(response.headers.get("content-encoding"), null);
+      assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [1, 2, 3]);
+      assert.deepEqual([state.heads, state.gets], [0, 1]);
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+test("RH-025: unsafe creator_icon_url schemes return 404 no-store with 0 R2 calls", async () => {
+  for (const creator_icon_url of [
+    "javascript:alert(1)",
+    "data:image/png;base64,AA==",
+    "//evil.example/a.png",
+  ]) {
+    const { response, state } = await requestIcon({
+      slotId: VALID_SLOT_ID,
+      row: {
+        slot_status: "submitted",
+        reserved_by_user_id: "user-1",
+        slot_x_user_id: "x",
+        slot_visibility_mode: "public_name",
+        event_visibility_status: "public",
+        creator_icon_url,
+      },
+      viewer: null,
+    });
+    assert.equal(response.status, 404, creator_icon_url);
+    assert.equal(response.headers.get("cache-control"), "no-store", creator_icon_url);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff", creator_icon_url);
+    assert.equal(response.headers.get("location"), null, creator_icon_url);
+    assert.deepEqual([state.heads, state.gets], [0, 0], creator_icon_url);
   }
 });

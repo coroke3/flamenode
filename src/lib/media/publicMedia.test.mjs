@@ -94,8 +94,10 @@ async function requestMedia({
   body = new Uint8Array([1, 2, 3]),
   etag = '"etag"',
   contentEncoding,
+  exists = true,
+  headError,
 }) {
-  const state = { prepares: 0, gets: 0, bindings: null };
+  const state = { prepares: 0, gets: 0, heads: 0, bindings: null };
   const env = {
     DB: {
       prepare(sql) {
@@ -114,8 +116,19 @@ async function requestMedia({
       },
     },
     BUCKET: {
+      async head() {
+        state.heads += 1;
+        if (headError) throw headError;
+        if (!exists) return null;
+        return {
+          size,
+          httpEtag: etag,
+          httpMetadata: { contentType, contentEncoding },
+        };
+      },
       async get() {
         state.gets += 1;
+        if (!exists) return null;
         return {
           size,
           body,
@@ -436,7 +449,7 @@ test("CURRENT Cache API ignores poisoned statuses/MIME/size and strips response 
   try {
     const key = "event-icons/event/cached-security.png";
     const req = new Request("https://example.test/api/media/" + key);
-    const make = (request = req) => requestMedia({ key, allowed: true, request });
+    const make = (request = req, opts = {}) => requestMedia({ key, allowed: true, request, ...opts });
     cached = new Response(null, { status: 302, headers: { location: "https://attacker.invalid/" } });
     const redirect = await make();
     assert.equal(redirect.response.status, 200);
@@ -484,7 +497,7 @@ test("CURRENT Cache API ignores poisoned statuses/MIME/size and strips response 
         "cache-control": "public, max-age=604800",
       },
     });
-    const hit = await make();
+    const hit = await make(req, { etag: '"cached"', contentType: "image/png", size: 3 });
     assert.equal(hit.response.status, 200);
     assert.equal(hit.state.prepares, 1, "authorization occurs before each cached hit");
     assert.equal(hit.state.gets, 0);
@@ -498,7 +511,7 @@ test("CURRENT Cache API ignores poisoned statuses/MIME/size and strips response 
 
     const conditional = await make(new Request(req.url, {
       headers: { "If-None-Match": '"cached"' },
-    }));
+    }), { etag: '"cached"', contentType: "image/png", size: 3 });
     assert.equal(conditional.response.status, 304);
     assert.equal(conditional.state.prepares, 1);
     assert.equal(conditional.state.gets, 0);
@@ -566,7 +579,7 @@ test("RH-023: distinct raw keys cannot share bytes or ETags after revocation", a
     assert.equal(fresh.response.headers.get("etag"), '"a"');
     assert.equal(fresh.response.headers.get("cache-control"), "no-store");
     assert.deepEqual([...new Uint8Array(await fresh.response.arrayBuffer())], [1]);
-    const hit = await requestMedia({ key: a, allowed: true, request: request(a, '"a"') });
+    const hit = await requestMedia({ key: a, allowed: true, request: request(a, '"a"'), etag: '"a"', size: 1 });
     assert.equal(hit.response.status, 304);
     assert.equal(hit.state.gets, 0);
     assert.equal(hit.state.prepares, 1);
@@ -797,7 +810,7 @@ test("RH-023 CURRENT: malformed conditional lists never produce cached or origin
         }, { highWaterMark: 0 }), {headers:{"content-type":"image/png",etag,"content-length":"1"}});
         matches = 0;
         const req = new Request("https://example.test/api/media/"+key,{headers:{"If-None-Match":condition}});
-        const result = await requestMedia({ key, allowed, request:req });
+        const result = await requestMedia({ key, allowed, request: req, ...(accepted ? { etag, contentType: "image/png", size: 1 } : {}) });
         assert.equal(result.response.status, !allowed?404:matched?304:200, condition);
         assert.equal(result.response.headers.get("cache-control"),"no-store");
         assert.deepEqual([result.state.prepares,result.state.gets,matches],[1,allowed&&!accepted?1:0,allowed?1:0]);
@@ -912,5 +925,221 @@ test("RH-023 CURRENT: refuse encoded R2 origins before conditional response or c
   } finally {
     if (previous) Object.defineProperty(globalThis, "caches", previous);
     else delete globalThis.caches;
+  }
+});
+
+
+async function withMemoryMediaCache(fn) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const store = new Map();
+  const stats = { puts: 0, deletes: 0 };
+  Object.defineProperty(globalThis, "caches", {
+    configurable: true,
+    value: {
+      default: {
+        async match(req) {
+          const entry = store.get(req.url);
+          return entry ? new Response(entry.body, { headers: new Headers(entry.headers) }) : null;
+        },
+        async put(req, res) {
+          stats.puts += 1;
+          store.set(req.url, { body: await res.arrayBuffer(), headers: new Headers(res.headers) });
+        },
+        async delete(req) {
+          stats.deletes += 1;
+          return store.delete(req.url);
+        },
+      },
+    },
+  });
+  try {
+    await fn({ store, stats });
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+}
+
+test("RH-023: warm-cache same-key overwrite refreshes bytes and ETag instead of returning stale 304", async () => {
+  await withMemoryMediaCache(async ({ store, stats }) => {
+    const key = "event-icons/overwrite/icon.webp";
+    const req = (etag) => new Request(`https://example.test/api/media/${key}`, {
+      headers: etag ? { "If-None-Match": etag } : {},
+    });
+
+    const warm = await requestMedia({
+      key, allowed: true, request: req(), body: Uint8Array.of(1, 1), size: 2, etag: '"v1"',
+    });
+    assert.equal(warm.response.status, 200);
+    assert.deepEqual([warm.state.heads, warm.state.gets], [0, 1]);
+    assert.deepEqual([...new Uint8Array(await warm.response.arrayBuffer())], [1, 1]);
+    assert.equal(store.size, 1);
+
+    const overwritten = await requestMedia({
+      key, allowed: true, request: req('"v1"'), body: Uint8Array.of(2, 2, 2), size: 3, etag: '"v2"',
+    });
+    assert.equal(overwritten.response.status, 200);
+    assert.equal(overwritten.response.headers.get("etag"), '"v2"');
+    assert.equal(overwritten.response.headers.get("cache-control"), "no-store");
+    assert.deepEqual([overwritten.state.prepares, overwritten.state.heads, overwritten.state.gets], [1, 1, 1]);
+    assert.deepEqual([...new Uint8Array(await overwritten.response.arrayBuffer())], [2, 2, 2]);
+    assert.equal(stats.puts, 2);
+
+    const revalidated = await requestMedia({
+      key, allowed: true, request: req('"v2"'), body: Uint8Array.of(2, 2, 2), size: 3, etag: '"v2"',
+    });
+    assert.equal(revalidated.response.status, 304);
+    assert.equal(revalidated.response.body, null);
+    assert.equal(revalidated.response.headers.get("etag"), '"v2"');
+    assert.equal(revalidated.response.headers.get("cache-control"), "no-store");
+    assert.deepEqual([revalidated.state.prepares, revalidated.state.heads, revalidated.state.gets], [1, 1, 0]);
+  });
+});
+
+test("RH-023: warm-cache R2 deletion returns 404 no-store and evicts cache without extra GET", async () => {
+  await withMemoryMediaCache(async ({ store, stats }) => {
+    const key = "event-icons/deleted/icon.webp";
+    const req = (etag) => new Request(`https://example.test/api/media/${key}`, {
+      headers: etag ? { "If-None-Match": etag } : {},
+    });
+
+    for (const [index, condition] of [null, '"v1"'].entries()) {
+      const warm = await requestMedia({
+        key, allowed: true, request: req(), body: Uint8Array.of(1, 2), size: 2, etag: '"v1"',
+      });
+      assert.equal(warm.response.status, 200);
+      await warm.response.arrayBuffer();
+      assert.equal(store.size, 1);
+
+      const deleted = await requestMedia({
+        key, allowed: true, request: req(condition), exists: false,
+      });
+      assert.equal(deleted.response.status, 404);
+      assert.equal(deleted.response.headers.get("cache-control"), "no-store");
+      assert.equal(deleted.response.headers.get("x-content-type-options"), "nosniff");
+      assert.deepEqual([deleted.state.prepares, deleted.state.heads, deleted.state.gets], [1, 1, 0]);
+      assert.equal(store.size, 0);
+      assert.equal(stats.deletes, index + 1);
+    }
+  });
+});
+
+test("RH-023: warm-cache unsafe in-place overwrite returns 404 no-store and evicts cache", async () => {
+  await withMemoryMediaCache(async ({ store, stats }) => {
+    const key = "event-icons/unsafe-overwrite/icon.webp";
+    const req = (etag) => new Request(`https://example.test/api/media/${key}`, {
+      headers: etag ? { "If-None-Match": etag } : {},
+    });
+
+    const cases = [
+      { contentType: "image/svg+xml", size: 128, etag: '"v2-svg"' },
+      { contentType: "image/webp", size: MAX_PUBLIC_MEDIA_BYTES + 1, etag: '"v2-large"' },
+      { contentType: "image/webp", size: 128, contentEncoding: "gzip", etag: '"v2-gzip"' },
+    ];
+    for (const [index, unsafe] of cases.entries()) {
+      const warm = await requestMedia({
+        key, allowed: true, request: req(), body: Uint8Array.of(1, 2, 3), size: 3, etag: '"v1"',
+      });
+      assert.equal(warm.response.status, 200);
+      await warm.response.arrayBuffer();
+      assert.equal(store.size, 1);
+
+      const blocked = await requestMedia({
+        key, allowed: true, request: req('"v1"'), ...unsafe,
+      });
+      assert.equal(blocked.response.status, 404);
+      assert.equal(blocked.response.headers.get("cache-control"), "no-store");
+      assert.equal(blocked.response.headers.get("x-content-type-options"), "nosniff");
+      assert.deepEqual([blocked.state.prepares, blocked.state.heads, blocked.state.gets], [1, 1, 0]);
+      assert.equal(store.size, 0);
+      assert.equal(stats.deletes, index + 1);
+    }
+  });
+});
+
+test("RH-023: BUCKET.head failure returns 503 no-store with Retry-After 30 and never serves stale cache", async () => {
+  await withMemoryMediaCache(async ({ store }) => {
+    const key = "event-icons/head-error/icon.webp";
+    const req = (etag) => new Request(`https://example.test/api/media/${key}`, {
+      headers: etag ? { "If-None-Match": etag } : {},
+    });
+
+    const warm = await requestMedia({
+      key, allowed: true, request: req(), body: Uint8Array.of(7, 8, 9), size: 3, etag: '"v1"',
+    });
+    assert.equal(warm.response.status, 200);
+    await warm.response.arrayBuffer();
+    assert.equal(store.size, 1);
+
+    for (const condition of [null, '"v1"']) {
+      const failed = await requestMedia({
+        key,
+        allowed: true,
+        request: req(condition),
+        headError: new Error("R2 head unavailable"),
+      });
+      assert.equal(failed.response.status, 503);
+      assert.equal(failed.response.headers.get("cache-control"), "no-store");
+      assert.equal(failed.response.headers.get("retry-after"), "30");
+      assert.deepEqual([failed.state.prepares, failed.state.heads, failed.state.gets], [1, 1, 0]);
+      assert.notDeepEqual([...new Uint8Array(await failed.response.arrayBuffer())], [7, 8, 9]);
+    }
+  });
+});
+
+test("PUBLIC_MEDIA_ACCESS_SQL uses URL partial indexes without ANALYZE and documents static_artifacts precedence", () => {
+  const db = new DatabaseSync(":memory:");
+  const createTable = ["CREATE", "TABLE"].join(" ");
+  try {
+    db.exec(`
+      ${createTable} static_artifacts (object_key TEXT, target_type TEXT, deleted_at INTEGER);
+      CREATE UNIQUE INDEX static_artifacts_live_key_uniq
+        ON static_artifacts (object_key) WHERE deleted_at IS NULL;
+      ${createTable} x_users (id TEXT, icon_url TEXT, approval_status TEXT);
+      CREATE INDEX x_users_icon_url_idx ON x_users (icon_url) WHERE icon_url IS NOT NULL;
+      ${createTable} videos (creator_icon_url TEXT, visibility_status TEXT);
+      CREATE INDEX videos_creator_icon_url_idx
+        ON videos (creator_icon_url) WHERE creator_icon_url IS NOT NULL;
+      ${createTable} events (icon_url TEXT, img_url TEXT, visibility_status TEXT, start_time INTEGER);
+      CREATE INDEX events_visibility_start_idx ON events (visibility_status, start_time DESC);
+      CREATE INDEX events_icon_url_idx ON events (icon_url) WHERE icon_url IS NOT NULL;
+      CREATE INDEX events_img_url_idx ON events (img_url) WHERE img_url IS NOT NULL;
+      ${createTable} event_groups (icon_url TEXT, img_url TEXT, visibility_status TEXT, sort_order INTEGER);
+      CREATE INDEX event_groups_visibility_sort_idx ON event_groups (visibility_status, sort_order);
+      CREATE INDEX event_groups_icon_url_idx ON event_groups (icon_url) WHERE icon_url IS NOT NULL;
+      CREATE INDEX event_groups_img_url_idx ON event_groups (img_url) WHERE img_url IS NOT NULL;
+    `);
+
+    const plan = db
+      .prepare(`EXPLAIN QUERY PLAN ${PUBLIC_MEDIA_ACCESS_SQL}`)
+      .all({ 1: "event-icons/e/a.png", 2: "event-icons", 3: "/api/media/event-icons/e/a.png" })
+      .map((row) => row.detail)
+      .join("\n");
+    for (const idx of [
+      "events_icon_url_idx",
+      "events_img_url_idx",
+      "event_groups_icon_url_idx",
+      "event_groups_img_url_idx",
+    ]) {
+      assert.match(plan, new RegExp(`USING INDEX ${idx}\\b`), plan);
+    }
+    assert.doesNotMatch(plan, /events_visibility_start_idx/, plan);
+    assert.doesNotMatch(plan, /event_groups_visibility_sort_idx/, plan);
+
+    db.exec(`
+      INSERT INTO events (icon_url, img_url, visibility_status, start_time) VALUES
+        ('/api/media/event-icons/mixed/live.png', NULL, 'private', 1),
+        ('/api/media/event-icons/mixed/deleted.png', NULL, 'private', 2);
+      INSERT INTO static_artifacts (object_key, target_type, deleted_at) VALUES
+        ('event-icons/mixed/live.png', 'public_media', NULL),
+        ('event-icons/mixed/deleted.png', 'public_media', 1700000000);
+    `);
+    const lookup = db.prepare(PUBLIC_MEDIA_ACCESS_SQL);
+    const allowed = (key) =>
+      lookup.get({ 1: key, 2: "event-icons", 3: `/api/media/${key}` })?.allowed ?? null;
+    assert.equal(allowed("event-icons/mixed/live.png"), 1);
+    assert.equal(allowed("event-icons/mixed/deleted.png"), null);
+  } finally {
+    db.close();
   }
 });
