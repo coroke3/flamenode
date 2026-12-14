@@ -70,48 +70,95 @@ function validEditReceipt(data: ManageEventEditResponse): boolean {
  * Retire the consumer even if its injected fetch or body ignores AbortSignal.
  * The shared Ops mapper still owns live HTTP denial semantics.
  */
+const EVENT_FORM_READ_TIMEOUT_MS = 15_000;
+
+function isUtf8JsonContentType(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const parts = raw.split(";").map(part => part.trim().toLowerCase()).filter(Boolean);
+  if (parts[0] !== "application/json") return false;
+  for (let i = 1; i < parts.length; i++) {
+    const param = parts[i];
+    if (param.startsWith("charset=")) {
+      const charset = param.slice("charset=".length).replace(/^["']|["']$/g, "");
+      if (charset !== "utf-8" && charset !== "utf8") return false;
+    }
+  }
+  return true;
+}
+
+function cancelUnreadBody(response: Response): void {
+  try {
+    void response.body?.cancel?.().catch(() => {});
+  } catch {
+    // Best-effort cleanup for rejected/retired unread streams.
+  }
+}
+
 export async function readEventFormJson(
   fetchFn: OpsFetch,
   path: string,
   signal?: AbortSignal,
+  timeoutMs: number = EVENT_FORM_READ_TIMEOUT_MS,
 ): Promise<OpsResult<unknown>> {
   const unavailable = { status: "unavailable" } as const;
   if (signal?.aborted) return unavailable;
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort();
+  if (signal) {
+    signal.addEventListener("abort", forwardAbort, { once: true });
+  }
+  const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+    ? setTimeout(() => controller.abort(), timeoutMs)
+    : null;
+  if (timer && typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
   let onAbort: (() => void) | undefined;
-  const cancelled = signal ? new Promise<typeof unavailable>(resolve => {
+  const cancelled = new Promise<typeof unavailable>(resolve => {
     onAbort = () => resolve(unavailable);
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) resolve(unavailable);
-  }) : null;
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+    if (controller.signal.aborted) resolve(unavailable);
+  });
   try {
-    if (signal?.aborted) return unavailable;
+    if (controller.signal.aborted) return unavailable;
     const noRedirectFetch: OpsFetch = async (path, init) => {
-      const response = await fetchFn(path, { ...init, redirect: "error" });
-      if (signal?.aborted) throw new Error("Retired event form read");
+      const response = await fetchFn(path, { ...init, redirect: "error", signal: controller.signal });
+      if (controller.signal.aborted) {
+        cancelUnreadBody(response);
+        throw new Error("Retired event form read");
+      }
       if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
           response.type === "error" || !Number.isInteger(response.status) ||
           response.status < 200 || response.status > 599 ||
           response.ok !== (response.status >= 200 && response.status < 300) ||
           (response.status >= 300 && response.status < 400)) {
+        cancelUnreadBody(response);
         throw new Error("Unexpected event form redirect or opaque receipt");
       }
       // The producer emits a complete JSON representation. A 200 from a
-      // partial/range response or a non-JSON transport cannot admit a private
-      // editable snapshot. Leave direct denial statuses to the shared mapper.
+      // partial/range response or a non-JSON/non-UTF-8 transport cannot admit
+      // a private editable snapshot. Leave direct denial statuses to the shared mapper.
       if (response.status === 200) {
-        const mime = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-        if (response.ok !== true || mime !== "application/json" ||
+        if (response.ok !== true || !isUtf8JsonContentType(response.headers?.get("content-type")) ||
             response.headers.get("content-range") !== null) {
+          cancelUnreadBody(response);
           throw new Error("Incomplete event form read receipt");
         }
+      } else if (response.status === 403 &&
+                 (response.headers?.get("content-range") !== null ||
+                  !isUtf8JsonContentType(response.headers?.get("content-type")))) {
+        cancelUnreadBody(response);
+        return new Response(null, { status: 403, statusText: response.statusText });
       }
       return response;
     };
-    const pending = getJson<unknown>(noRedirectFetch, path, signal);
-    const result = cancelled ? await Promise.race([pending, cancelled]) : await pending;
-    return signal?.aborted ? unavailable : result;
+    const pending = getJson<unknown>(noRedirectFetch, path, controller.signal);
+    const result = await Promise.race([pending, cancelled]);
+    return controller.signal.aborted ? unavailable : result;
   } finally {
-    if (onAbort) signal?.removeEventListener("abort", onAbort);
+    if (timer !== null) clearTimeout(timer);
+    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+    if (signal) signal.removeEventListener("abort", forwardAbort);
   }
 }
 

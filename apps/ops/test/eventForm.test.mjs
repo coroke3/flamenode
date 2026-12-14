@@ -10,7 +10,7 @@ import { JSDOM } from "jsdom";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { MessageChannel } from "node:worker_threads";
-import { EventForm, validEventSaveReceipt } from "../.test-dist/apps/ops/src/components/event/EventForm.js";
+import { EventForm, validEventSaveReceipt, validateQuestionFormSubmit } from "../.test-dist/apps/ops/src/components/event/EventForm.js";
 import { eventFormStyles, eventFormCss } from "../.test-dist/apps/ops/src/components/event/eventFormStyles.js";
 import { editorCss, fieldCss } from "../.test-dist/apps/ops/src/components/event/eventCustomQuestionsStyles.js";
 import { youtubeTemplateEditorCss } from "../.test-dist/apps/ops/src/components/event/youtubeDescriptionTemplateEditorStyles.js";
@@ -48,9 +48,50 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
   assert.match(submitBlock, /editGenerationRef\.current !== submittedGeneration/);
   assert.match(submitBlock, /readbackRequiredRef\.current = true/);
   assert.match(submitBlock, /pendingReadbackDraftRef\.current = currentDraft/);
+  assert.match(submitBlock, /validateQuestionFormSubmit\(generalQuestions, formData\)/);
   assert.match(target, /React\.useLayoutEffect\(\(\) => \{\s*if \(!readbackRequired\) return;\s*const snapshot = pendingReadbackDraftRef\.current;\s*if \(!snapshot\) return;\s*pendingReadbackDraftRef\.current = null;\s*restoreDraft\(snapshot, false\);\s*\}, \[readbackRequired, restoreDraft\]\);/);
   assert.equal(submitBlock
     .replace("    if (mutationBlocked || busy || submitInFlightRef.current || readbackRequiredRef.current) return;", "    if (busy || submitInFlightRef.current) return;")
+    .replace(
+      `    const formData = new FormData(event.currentTarget);
+    if (mode === "edit" && initial.id) {
+      const idValues = formData.getAll("id").map((v) => String(v).trim());
+      if (idValues.length === 0 || idValues.some((v) => v !== initial.id)) {
+        setError("イベントIDが変更されたため保存できません。ページを再読み込みしてください。");
+        setSuccess(null);
+        return;
+      }
+      if (initial.updated_at != null) {
+        const revValues = formData.getAll("revision").map(String);
+        if (revValues.length === 0 || revValues.some((v) => v !== String(initial.updated_at))) {
+          setError("リビジョン情報が一致しないため保存できません。ページを再読み込みしてください。");
+          setSuccess(null);
+          return;
+        }
+      }
+    }
+    if (mode === "create" && templateId) {
+      const tplValues = formData.getAll("template_id").map(String);
+      if (tplValues.length === 0 || tplValues.some((v) => v !== templateId)) {
+        setError("テンプレート情報が一致しないため保存できません。ページを再読み込みしてください。");
+        setSuccess(null);
+        return;
+      }
+    }
+    if (canQuestions) {
+      const questionFormError = validateQuestionFormSubmit(generalQuestions, formData);
+      if (questionFormError) {
+        setError(questionFormError);
+        setSuccess(null);
+        return;
+      }
+    }
+    submitInFlightRef.current = true;
+    setError(null);
+    setSuccess(null);
+`,
+      "    submitInFlightRef.current = true;\n    setError(null);\n    setSuccess(null);\n    const formData = new FormData(event.currentTarget);\n",
+    )
     .replace("    // Bind the acknowledgement to this submission, not to newer local edits.\n    const submittedGeneration = editGenerationRef.current;\n    const submittedFingerprint = JSON.stringify(formDataToDraftValue(formData));\n", "")
     .replace("        // Inputs can change while the asynchronous save is pending. Do not\n        // clear those edits, navigate, or resubmit a stale revision/create.\n        const currentForm = formRef.current;\n        const currentDraft = currentForm ? formDataToDraftValue(new FormData(currentForm)) : null;\n        if (editGenerationRef.current !== submittedGeneration || currentDraft === null ||\n            JSON.stringify(currentDraft) !== submittedFingerprint) {\n          readbackRequiredRef.current = true;\n          setReadbackRequired(true);\n          dirtyRef.current = true;\n          setDirty(true);\n          if (currentDraft !== null) {\n            pendingReadbackDraftRef.current = currentDraft;\n            flushDraft(currentDraft);\n          }\n          setSuccess({\n            message: mode === \"create\"\n              ? `送信時点の内容でイベント「${result.eventId}」を作成しました。`\n              : \"送信時点の内容を保存しました。\",\n            pendingPublicReflection: result.pendingPublicReflection,\n          });\n          setError(\"送信後の編集内容は未保存です。再送信せず、必要な入力内容を控えてからページを再読み込みし、保存先の最新状態を確認してください。\");\n          return;\n        }\n", "")
     .replace("    // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.\n    // Capture before passing the mutable FormData to the asynchronous port.\n    const rawId = formData.getAll(\"id\").at(-1);\n    const submittedId = typeof rawId === \"string\" ? rawId.trim() : \"\";\n", "")
@@ -901,5 +942,102 @@ test("MIG-0721 U01/U05: mutating a caller-owned FormData does not alter the capt
     assert.equal(view.read(),null);
     assert.equal(view.document.querySelector(".fn-error"),null);
     assert.match(view.document.querySelector(".fn-success").textContent,/保存しました。/);
+  });
+});
+
+test("MIG-0721 Gap 5: embedded CR/LF in choice options refuses submission without latching submit lock", async () => {
+  for (const type of ["select", "radio", "checkbox"]) {
+    for (const badOption of ["A\nB", "A\rB", "A\r\nB"]) {
+      let calls = 0;
+      const question = {
+        clientId: "c1", question_key: "q1", label: "選択肢テスト",
+        description: "", type, required: false, options: [badOption], placeholder: "", enabled: true,
+      };
+      await withForm({
+        initial: { title: "Test", custom_questions: [question] },
+        createEvent: async () => { calls++; return { ok: true, eventId: "ev-1" }; },
+      }, async ({ form, submit }) => {
+        await React.act(async () => submit());
+        assert.equal(calls, 0, `${type} must block ${JSON.stringify(badOption)}`);
+        assert.equal(form.querySelector(".fn-error").textContent, "選択肢テストの選択肢に改行は含められません。");
+        assert.equal(form.querySelector('button[type="submit"]').disabled, false);
+      });
+    }
+  }
+});
+
+test("MIG-0721 Gap 5: misaligned general_custom_question_* and custom_question_* FormData columns refuse submission", async () => {
+  const generalQuestion = {
+    clientId: "c1", question_key: "q1", label: "質問A",
+    description: "", type: "select", required: false, options: ["案1", "案2"], placeholder: "", enabled: true,
+  };
+  const stageSettings = JSON.stringify({
+    stage_permissions: [{
+      id: "stage_permission_1", enabled: true, required: false,
+      label: "権利確認", description: "詳細", placeholder: "入力例",
+    }],
+  });
+  for (const selector of ['[name="general_custom_question_options"]', '[name="custom_question_label"]']) {
+    let calls = 0;
+    await withForm({
+      initial: { title: "Test", custom_questions: [generalQuestion], video_form_settings_json: stageSettings },
+      createEvent: async () => { calls++; return { ok: true, eventId: "ev-1" }; },
+    }, async ({ form, submit }) => {
+      const target = form.querySelector(selector);
+      assert.ok(target, selector);
+      target.remove();
+      await React.act(async () => submit());
+      assert.equal(calls, 0, `removing ${selector} must refuse submission`);
+      assert.match(form.querySelector(".fn-error").textContent, /送信データに不整合/);
+      assert.equal(form.querySelector('button[type="submit"]').disabled, false);
+    });
+  }
+});
+
+test("MIG-0721 Gap 2: submit preflight rejects tampered immutable edit id/revision and create template_id", async () => {
+  let calls = 0;
+  await withForm({
+    mode: "edit",
+    variant: "manage",
+    initial: { id: "event-a", updated_at: 9, title: "Title", slot_type: "count", max_slots_per_video: 3 },
+    updateEvent: async () => { calls++; return { ok: true, eventId: "event-a" }; },
+  }, async ({ form, submit }) => {
+    const revInput = form.querySelector('input[type="hidden"][name="revision"]');
+    assert.ok(revInput);
+    revInput.value = "999";
+    await React.act(async () => submit());
+    assert.equal(calls, 0);
+    assert.match(form.querySelector(".fn-error").textContent, /リビジョン情報/);
+    revInput.value = "9";
+    const idInput = form.querySelector('input[type="hidden"][name="id"]');
+    assert.ok(idInput);
+    idInput.value = "event-tampered";
+    await React.act(async () => submit());
+    assert.equal(calls, 0);
+    assert.match(form.querySelector(".fn-error").textContent, /イベントIDが変更/);
+  });
+
+  await withForm({
+    mode: "create",
+    initial: { title: "New" },
+    templateId: "tpl-1",
+    createEvent: async () => { calls++; return { ok: true, eventId: "ev-1" }; },
+  }, async ({ form, submit }) => {
+    const tplInput = form.querySelector('input[type="hidden"][name="template_id"]');
+    assert.ok(tplInput);
+    tplInput.value = "tpl-tampered";
+    await React.act(async () => submit());
+    assert.equal(calls, 0);
+    assert.match(form.querySelector(".fn-error").textContent, /テンプレート情報/);
+  });
+});
+
+test("MIG-0721 Gap 6a: EventForm id pattern escapes hyphen for HTML v-mode regex compatibility", async () => {
+  await withForm({
+    initial: { title: "Pattern" },
+    createEvent: async () => ({ ok: true, eventId: "ev-1" }),
+  }, async ({ form }) => {
+    const idInput = form.querySelector('input[name="id"]');
+    assert.equal(idInput.getAttribute("pattern"), "[A-Za-z0-9_\\-]*");
   });
 });

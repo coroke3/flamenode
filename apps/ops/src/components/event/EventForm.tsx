@@ -128,6 +128,55 @@ export function validEventSaveReceipt(
     (!submittedId || receipt.eventId === submittedId);
 }
 
+const GENERAL_CUSTOM_QUESTION_FORM_FIELDS = [
+  "general_custom_question_key",
+  "general_custom_question_enabled",
+  "general_custom_question_required",
+  "general_custom_question_type",
+  "general_custom_question_label",
+  "general_custom_question_description",
+  "general_custom_question_placeholder",
+  "general_custom_question_options",
+] as const;
+
+const STAGE_PERMISSION_QUESTION_FORM_FIELDS = [
+  "custom_question_id",
+  "custom_question_enabled",
+  "custom_question_required",
+  "custom_question_label",
+  "custom_question_description",
+  "custom_question_placeholder",
+] as const;
+
+function hasAlignedFormColumns(
+  formData: FormData,
+  fields: readonly string[],
+): boolean {
+  const expected = formData.getAll(fields[0]).length;
+  return fields.every((name) => formData.getAll(name).length === expected);
+}
+
+export function validateQuestionFormSubmit(
+  generalQuestions: readonly EventGeneralCustomQuestionDraft[],
+  formData: FormData,
+): string | null {
+  const multilineChoice = generalQuestions.find(
+    (question) =>
+      questionTypeNeedsOptions(question.type) &&
+      normalizeOptionList(question.options).some((option) => /[\r\n]/.test(option)),
+  );
+  if (multilineChoice) {
+    return `${multilineChoice.label.trim() || "カスタム質問"}の選択肢に改行は含められません。`;
+  }
+  if (
+    !hasAlignedFormColumns(formData, GENERAL_CUSTOM_QUESTION_FORM_FIELDS) ||
+    !hasAlignedFormColumns(formData, STAGE_PERMISSION_QUESTION_FORM_FIELDS)
+  ) {
+    return "質問項目の送信データに不整合があるため保存できません。ページを再読み込みしてからやり直してください。";
+  }
+  return null;
+}
+
 export interface EventFormProps {
   createEvent: (formData: FormData) => Promise<EventActionResult>;
   updateEvent: (formData: FormData) => Promise<EventActionResult>;
@@ -539,6 +588,7 @@ function EventFormInstance({
       if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement)) continue;
       const name = element.name;
       if (!name) continue;
+      if (name === "revision" || name === "template_id" || (mode === "edit" && name === "id")) continue;
       const values = takeValues(name);
       if (element instanceof HTMLInputElement && element.type === "checkbox") {
         element.checked = values.includes("1");
@@ -676,10 +726,42 @@ function EventFormInstance({
         return;
       }
     }
+    const formData = new FormData(event.currentTarget);
+    if (mode === "edit" && initial.id) {
+      const idValues = formData.getAll("id").map((v) => String(v).trim());
+      if (idValues.length === 0 || idValues.some((v) => v !== initial.id)) {
+        setError("イベントIDが変更されたため保存できません。ページを再読み込みしてください。");
+        setSuccess(null);
+        return;
+      }
+      if (initial.updated_at != null) {
+        const revValues = formData.getAll("revision").map(String);
+        if (revValues.length === 0 || revValues.some((v) => v !== String(initial.updated_at))) {
+          setError("リビジョン情報が一致しないため保存できません。ページを再読み込みしてください。");
+          setSuccess(null);
+          return;
+        }
+      }
+    }
+    if (mode === "create" && templateId) {
+      const tplValues = formData.getAll("template_id").map(String);
+      if (tplValues.length === 0 || tplValues.some((v) => v !== templateId)) {
+        setError("テンプレート情報が一致しないため保存できません。ページを再読み込みしてください。");
+        setSuccess(null);
+        return;
+      }
+    }
+    if (canQuestions) {
+      const questionFormError = validateQuestionFormSubmit(generalQuestions, formData);
+      if (questionFormError) {
+        setError(questionFormError);
+        setSuccess(null);
+        return;
+      }
+    }
     submitInFlightRef.current = true;
     setError(null);
     setSuccess(null);
-    const formData = new FormData(event.currentTarget);
     // CURRENT parseEventForm uses Object.fromEntries (last ID wins) and trims.
     // Capture before passing the mutable FormData to the asynchronous port.
     const rawId = formData.getAll("id").at(-1);
@@ -822,7 +904,7 @@ function EventFormInstance({
               defaultValue={initial.id ?? ""}
               className="fn-input"
               readOnly={mode === "edit"}
-              pattern="[A-Za-z0-9_-]*"
+              pattern={"[A-Za-z0-9_\\-]*"}
               maxLength={64}
               placeholder="空欄で自動生成"
             />
