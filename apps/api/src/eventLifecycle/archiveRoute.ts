@@ -12,7 +12,7 @@ import { Hono } from "hono";
 import { events, publicVisibilityFences } from "@flamenode/db/schema";
 import {
   mutateWithAudit,
-  planD1AuditMutationBudget,
+  planAtomicAuditMutationBudget,
 } from "@flamenode/server-core/audit/mutate";
 import {
   planEventVisibilityTransition,
@@ -23,6 +23,7 @@ import { buildEventChangeQueueBatch } from "@flamenode/server-core/staticRebuild
 import type { AppEnv } from "../env.ts";
 import { BODY_TOO_LARGE_MESSAGE, auditPreloaded, readAdminJsonBody } from "../routes/admin/body.ts";
 import { costGuardMiddleware } from "../middleware/costGuard.ts";
+import { getRequestExecutedD1Reads } from "../middleware/d1QueryMeter.ts";
 import { createEventVisibilityFenceHost } from "../visibility/eventTransitionHost.ts";
 import { runEventWriteBehindVisibilityFence } from "../visibility/eventPrecommitGuard.ts";
 import { createEventPostCommitCacheHost } from "../visibility/eventPostCommitHost.ts";
@@ -97,6 +98,15 @@ export function eventArchiveNextRevision(
   }
   const now = Math.max(wallNow, before.updated_at + 1);
   return Number.isSafeInteger(now) && now > before.updated_at ? now : null;
+}
+
+export function buildEventArchiveSuccessBody(
+  queueStatementCount: number,
+): { ok: true; pendingPublicReflection?: true } {
+  return {
+    ok: true,
+    ...(queueStatementCount > 0 ? { pendingPublicReflection: true } : {}),
+  };
 }
 
 export const eventLifecycleRoutes = new Hono<AppEnv>();
@@ -213,16 +223,18 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
       retention_class: "long_audit" as const,
       strict: true,
     };
-    // The event and fence now share one D1 invocation. The reserve is not
-    // an executed-read meter and stays conservative for guard fallbacks.
-    const callerQueryCount = D1_RESERVED_CALLER_QUERIES;
-    // All limit checks happen BEFORE an externally visible R2 manifest write.
-    const budget = planD1AuditMutationBudget({
-      mutationStatementCount: mutationStatements.length,
-      mutationAssertionCount: mutationStatements.length,
-      auditEntryCount: 1,
-      distinctActorCount: 1,
+    // Prefer the request-local executed-read meter (#954 / #901 seam), falling
+    // back to the conservative reserve when mounted without the admin meter.
+    const callerQueryCount = getRequestExecutedD1Reads(c) ?? D1_RESERVED_CALLER_QUERIES;
+    const preloaded = auditPreloaded(c);
+    // All limit checks happen BEFORE an externally visible R2 manifest write,
+    // using the exact same preload validation and query accounting as commit.
+    const budget = planAtomicAuditMutationBudget({
+      mutationStatements,
+      expectedMutationChanges,
+      audits: [audit],
       callerQueryCount,
+      preloaded,
     });
     if (!budget.withinLimit) {
       return c.json({ ok: false, message: ARCHIVE_BUDGET_FAILURE }, 409);
@@ -249,7 +261,7 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
           await mutateWithAudit(db, {
             mutationStatements,
             expectedMutationChanges,
-            preloaded: auditPreloaded(c),
+            preloaded,
             callerQueryCount,
             audits: [audit],
             // D-0603-1: Hono intentionally sends zero Queue wakes.
@@ -278,10 +290,7 @@ eventLifecycleRoutes.delete("/:eventId", costGuardMiddleware("manage_event_archi
         console.warn("[MIG-0652] EVENT_ARCHIVE_CACHE_INVALIDATION_FAILED");
       } catch { /* the D1 commit has already succeeded */ }
     }
-    return c.json({
-      ok: true,
-      ...(queue.statements.length > 0 ? { pendingPublicReflection: true } : {}),
-    }, 200);
+    return c.json(buildEventArchiveSuccessBody(queue.statements.length), 200);
   } catch {
     // No provider error is interpolated into the response or logs.
     try {

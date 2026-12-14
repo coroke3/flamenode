@@ -211,3 +211,99 @@ test("MIG-0652 U02 precommit T08: prior same-target fence token is immutable und
   assert.deepEqual(f.manifest.entities, [original]);
 });
 
+test("MIG-0652 U02 precommit T09: reusesFenceToken skips R2 PUT when matching token is already present and does not compensate on D1 failure", async () => {
+  const existing = {
+    entity_type: "event", entity_id: "e9",
+    fence_token: "vf-reused", blocked_at: 1000, reason: "event_private",
+  };
+  const f = fixture({
+    initialManifest: { schema_version: 1, revision: 4, generated_at: 1000, entities: [existing] },
+  });
+  let compensations = 0;
+  await assert.rejects(
+    runEventWriteBehindVisibilityFence({
+      eventId: "e9",
+      fenceToken: "vf-reused",
+      reason: "event_private",
+      reusesFenceToken: true,
+      visibilityHost: f.visibilityHost,
+      commit: async () => { f.calls.push("d1.commit"); throw new Error("d1_fail"); },
+      compensateOnFailure: async () => { compensations++; f.calls.push("compensate"); },
+    }),
+    /d1_fail/,
+  );
+  assert.equal(compensations, 0, "reused pre-existing R2 fence must not be compensated away on D1 failure");
+  assert.deepEqual(f.calls, ["r2.read", "r2.read", "d1.commit"]);
+  assert.deepEqual(f.manifest.entities, [existing]);
+});
+
+test("MIG-0652 U02 precommit T10: duplicate same-event manifest entries containing a foreign token fail closed", async () => {
+  const mine = {
+    entity_type: "event", entity_id: "e10",
+    fence_token: "vf-mine", blocked_at: 1000, reason: "event_private",
+  };
+  const foreign = {
+    entity_type: "event", entity_id: "e10",
+    fence_token: "vf-foreign", blocked_at: 1001, reason: "other_writer",
+  };
+  const f = fixture({
+    initialManifest: { schema_version: 1, revision: 5, generated_at: 1001, entities: [mine, foreign] },
+  });
+  let commits = 0;
+  await assert.rejects(
+    runEventWriteBehindVisibilityFence({
+      eventId: "e10",
+      fenceToken: "vf-mine",
+      reason: "event_private",
+      reusesFenceToken: true,
+      visibilityHost: f.visibilityHost,
+      commit: async () => { commits++; },
+      compensateOnFailure: async () => { f.calls.push("compensate"); },
+    }),
+    /public_visibility_fence_token_mismatch/,
+  );
+  assert.equal(commits, 0);
+  assert.deepEqual(f.calls, ["r2.read"]);
+});
+
+test("MIG-0652 U02 precommit T11: mutateOnConflict rejects foreign block added concurrently and skips D1 commit", async () => {
+  const calls = [];
+  let manifest = { schema_version: 1, revision: 1, generated_at: 1000, entities: [] };
+  const foreign = {
+    entity_type: "event", entity_id: "e11",
+    fence_token: "vf-foreign-race", blocked_at: 1002, reason: "concurrent_archive",
+  };
+  const visibilityHost = {
+    manifest: {
+      async read() {
+        calls.push("r2.read");
+        return { manifest: structuredClone(manifest), etag: "etag-1" };
+      },
+      async write(_next, options) {
+        calls.push("r2.write");
+        // Simulate concurrent foreign writer landing before CAS PUT; invoke mutateOnConflict.
+        const raced = { ...manifest, revision: 2, entities: [foreign] };
+        if (options?.mutateOnConflict) {
+          options.mutateOnConflict(structuredClone(raced));
+        }
+        throw new Error("unexpected_write");
+      },
+    },
+  };
+  let commits = 0;
+  let compensations = 0;
+  await assert.rejects(
+    runEventWriteBehindVisibilityFence({
+      eventId: "e11",
+      fenceToken: "vf-ours",
+      reason: "event_private",
+      visibilityHost,
+      commit: async () => { commits++; },
+      compensateOnFailure: async () => { compensations++; },
+    }),
+    /public_visibility_fence_token_mismatch/,
+  );
+  assert.equal(commits, 0);
+  assert.equal(compensations, 0);
+  assert.deepEqual(calls, ["r2.read", "r2.write"]);
+});

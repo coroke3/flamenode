@@ -1502,3 +1502,89 @@ test("MIG-0652 U04: a failed archive cannot remove a later R2 block that shares 
     f.sqlite.close();
   }
 });
+
+test("MIG-0652 U04 SQLite T30b: preflight budget matches commit preload accounting and returns 409 before R2 on overflow", async () => {
+  const { Hono } = await import("hono");
+  const { drizzle } = await import("drizzle-orm/d1");
+  const schema = await import("@flamenode/db/schema");
+  const { eventLifecycleRoutes } = await import("../src/eventLifecycle/archiveRoute.ts");
+  const f = setup();
+  try {
+    const direct = new Hono();
+    direct.use("*", async (c, next) => {
+      c.set("user", { id: "admin-1", role: "admin" });
+      c.set("db", drizzle(f.d1, { schema }));
+      c.set("costGuardEvaluated", true);
+      c.set("costGuardSnapshot", {
+        evaluatedFeature: "manage_event_archive",
+        unavailable: false,
+        row: { operation_mode: "normal" },
+      });
+      // Pre-seed executed reads at 40 so preflight + batch (10 statements + 2 preload misses) exceeds 50.
+      c.set("d1ExecutedReads", 40);
+      await next();
+    });
+    direct.route("/events", eventLifecycleRoutes);
+    const res = await direct.fetch(
+      new Request(`https://example.test/events/${EVENT}`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event_id: EVENT, confirm: EVENT }),
+      }),
+      { DB: f.d1, BUCKET: f.bucket.binding },
+    );
+    assert.equal(res.status, 409);
+    assert.equal(res.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await res.json(), {
+      ok: false,
+      message: "イベント非公開化の原子的処理がD1の上限を超えます。",
+    });
+    assert.deepEqual(f.timeline, [], "409 budget overflow must deny BEFORE any R2 manifest write");
+    assert.equal(f.d1.stats.batches, 0, "409 budget overflow must not start a D1 batch");
+    assert.equal(f.read("events")[0].visibility_status, "public");
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("MIG-0652 U04 SQLite: defense-in-depth 403 when db missing and redacted 500 on pre-read provider failure", async (t) => {
+  const { Hono } = await import("hono");
+  const { eventLifecycleRoutes } = await import("../src/eventLifecycle/archiveRoute.ts");
+
+  const noDbApp = new Hono();
+  noDbApp.use("*", async (c, next) => {
+    c.set("user", { id: "admin-1", role: "admin" });
+    await next();
+  });
+  noDbApp.route("/events", eventLifecycleRoutes);
+  const res403 = await noDbApp.fetch(
+    new Request(`https://example.test/events/${EVENT}`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event_id: EVENT, confirm: EVENT }),
+    }),
+  );
+  assert.equal(res403.status, 403);
+  assert.equal(res403.headers.get("cache-control"), "private, no-store");
+
+  const f = setup();
+  const origPrepare = f.d1.prepare.bind(f.d1);
+  f.d1.prepare = (sql) => {
+    if (sql.includes("public_visibility_fences")) {
+      throw new Error("SECRET_D1_PROVIDER_TOKEN_XYZ");
+    }
+    return origPrepare(sql);
+  };
+  t.mock.method(console, "error", () => {});
+  try {
+    const res500 = await f.request();
+    assert.equal(res500.status, 500);
+    assert.equal(res500.headers.get("cache-control"), "private, no-store");
+    const bodyText = await res500.text();
+    assert.ok(!bodyText.includes("SECRET_D1_PROVIDER_TOKEN_XYZ"), "provider error must be redacted");
+    assert.deepEqual(f.timeline, [], "pre-read failure must not touch R2");
+    assert.equal(f.d1.stats.batches, 0);
+  } finally {
+    f.sqlite.close();
+  }
+});

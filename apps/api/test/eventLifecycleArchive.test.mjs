@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import {
+  buildEventArchiveSuccessBody,
   eventLifecycleRoutes,
   eventArchiveNextRevision,
   validateEventArchiveRequest,
@@ -120,13 +121,16 @@ test("MIG-0652 U04 SA-024 T07: code preserves R2 block -> audited D1 -> cache or
   assert.ok(source.includes("await planEventVisibilityTransition({"),
     "the Hono archive must use the shared D1 fence planner before composing its mutation batch");
   assert.ok(source.includes(".leftJoin(publicVisibilityFences"));
-  assert.ok(source.includes("const callerQueryCount = D1_RESERVED_CALLER_QUERIES;"));
+  assert.ok(source.includes("const callerQueryCount = getRequestExecutedD1Reads(c) ?? D1_RESERVED_CALLER_QUERIES;"));
+  assert.ok(source.includes("const preloaded = auditPreloaded(c);"));
+  assert.ok(source.includes("planAtomicAuditMutationBudget({"));
   assert.equal((source.match(/      callerQueryCount,|            callerQueryCount,/g) ?? []).length, 2,
-    "both preflight planner and audited mutation must use the same caller D1 reserve");
+    "both preflight planner and audited mutation must use the same caller D1 query count");
+  assert.equal((source.match(/      preloaded,|            preloaded,/g) ?? []).length, 2,
+    "both preflight planner and audited mutation must share the exact same preloaded audit context");
   assert.ok(source.includes("runEventWriteBehindVisibilityFence({"));
   assert.ok(source.includes("compensateEventVisibilityFenceOnD1Failure(db, {"));
   assert.ok(source.includes("await mutateWithAudit(db, {"));
-  assert.ok(source.includes("preloaded: auditPreloaded(c)"));
   assert.ok(source.includes("...queue.statements"));
   assert.ok(source.includes("...queue.expectedChanges"));
   assert.ok(source.includes("await createEventPostCommitCacheHost().archive(eventId)"));
@@ -220,4 +224,10 @@ test("MIG-0652 U04 SA-024 T09: encoded legacy event IDs remain one route segment
     assert.equal(response.status, 404, "URL-normalized dot segment must be unroutable");
     assert.equal(reads, beforeReads, "body confirmation cannot supply a missing route identity");
   }
+});
+
+test("MIG-0652 U04 SA-024: buildEventArchiveSuccessBody omits pendingPublicReflection when queue is empty", () => {
+  assert.deepEqual(buildEventArchiveSuccessBody(0), { ok: true });
+  assert.deepEqual(buildEventArchiveSuccessBody(1), { ok: true, pendingPublicReflection: true });
+  assert.deepEqual(buildEventArchiveSuccessBody(3), { ok: true, pendingPublicReflection: true });
 });

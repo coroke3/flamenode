@@ -41,6 +41,8 @@ export type Variables = {
   actorSnapshotJsonById: Record<string, string>;
   /** MIG-0636: one pre-read supplies selected identity and full user CAS snapshot. */
   xidSelected: { before: Record<string, unknown>; canonicalXId: string };
+  /** Request-local executed D1 read counter (#954 / #901 seam). */
+  d1ExecutedReads?: number;
 };
 
 export type AppEnv = {

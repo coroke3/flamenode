@@ -702,7 +702,7 @@ test("MIG-0652 U03: real-cookie admin create persists exact fields, owner, audit
   const audits = sqlite.prepare("SELECT table_name, after_json FROM audit_logs").all();
   assert.equal(audits.length, 3);
   assert.deepEqual(JSON.parse(audits.find(a => a.table_name === "events").after_json), { ...row });
-  assert.equal(d1.stats.reads, 5, "session + joined terms/CostGuard + combined ID admission + linked-X resolution + exact owner");
+  assert.equal(d1.stats.reads, 3, "session + joined terms/CostGuard + fused ID/template/owner admission");
   assert.equal(d1.stats.batches, 1);
   assert.ok(d1.stats.statements <= 50);
   assert.ok(d1.stats.maxBinds <= 100);
@@ -723,7 +723,7 @@ test("MIG-0652 U03: CREATE preserves recovered admission and charges audit prelo
       sqlite.prepare("UPDATE system_settings SET audit_compact_after_days = 30.5 WHERE id = 'default'").run();
       const response = await request();
       assert.equal(response.status, 200);
-      assert.equal(d1.stats.reads, failJoined ? 8 : 6);
+      assert.equal(d1.stats.reads, failJoined ? 6 : 4);
       assert.equal(failedAttempts, failJoined ? 1 : 0);
       assert.equal(d1.stats.batches, 1);
       assert.equal(d1.stats.statements, d1.stats.reads + d1.stats.batchStatements);
@@ -751,7 +751,7 @@ test("MIG-0652 U03: template defaults inherit only when presence flags are absen
     for (const key of ["review_settings", "editable_fields", "repeat_rules"]) assert.equal(row[key], snapshot[key]);
     const questions = sqlite.prepare("SELECT question_key FROM event_custom_questions").all();
     assert.deepEqual(questions.map(q => q.question_key), explicitEmpty ? [] : ["template_0"]);
-    assert.equal(d1.stats.reads, 5, "template shares the ID admission read, audit preloads do not reread");
+    assert.equal(d1.stats.reads, 3, "template and owner share the single ID admission read, audit preloads do not reread");
     assert.equal(d1.stats.batches, 1);
   }
 });
@@ -785,7 +785,7 @@ test("MIG-0652 U03: full 18-question template/stage create remains within actual
   assert.equal(response.status, 200);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM event_custom_questions").get().n, 18);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 20);
-  assert.equal(d1.stats.reads, 5);
+  assert.equal(d1.stats.reads, 3);
   assert.equal(d1.stats.batches, 1);
   assert.equal(d1.stats.statements, d1.stats.reads + d1.stats.batchStatements);
   assert.ok(d1.stats.statements <= 50);
@@ -944,8 +944,8 @@ test("MIG-0652 U03: fused ID admission retains duplicate, owner, and tombstone d
   for (const [duplicate, status, expected, message, reads] of [
     [true, "pending", 409, /既に存在します/, 3],
     [true, "approved", 409, /既に存在します/, 3],
-    [false, "pending", 400, /承認済み/, 4],
-    [false, "approved", 503, /旧URLの公開データ削除中/, 5],
+    [false, "pending", 400, /承認済み/, 3],
+    [false, "approved", 503, /旧URLの公開データ削除中/, 3],
   ]) {
     const { sqlite, d1, request, externalCalls } = createRouteFixture({ status });
     try {
@@ -973,7 +973,7 @@ test("MIG-0652 U03: fused ID admission retains duplicate, owner, and tombstone d
     sqlite.prepare("UPDATE public_visibility_fences SET entity_id = ?").run("unrelated-event");
     const response = await request();
     assert.equal(response.status, 200);
-    assert.equal(d1.stats.reads, 5);
+    assert.equal(d1.stats.reads, 3);
     assert.equal(d1.stats.batches, 1);
     assert.equal(externalCalls(), 0);
     assert.equal(sqlite.prepare("SELECT entity_id FROM public_visibility_fences").get().entity_id, "unrelated-event");
@@ -989,8 +989,8 @@ test("MIG-0652 U03: template shares ID admission while retaining CURRENT denial 
     { template: "invalid", duplicate: false, status: "pending", result: 400, message: /テンプレートの設定データが不正/, reads: 3 },
     { template: "invalid", duplicate: true, status: "approved", result: 400, message: /テンプレートの設定データが不正/, reads: 3 },
     { template: "valid", duplicate: true, status: "pending", result: 409, message: /既に存在します/, reads: 3 },
-    { template: "valid", duplicate: false, status: "pending", result: 400, message: /承認済み/, reads: 4 },
-    { template: "valid", duplicate: false, status: "approved", result: 503, message: /旧URLの公開データ削除中/, reads: 5 },
+    { template: "valid", duplicate: false, status: "pending", result: 400, message: /承認済み/, reads: 3 },
+    { template: "valid", duplicate: false, status: "approved", result: 503, message: /旧URLの公開データ削除中/, reads: 3 },
   ]) {
     const { sqlite, d1, request, externalCalls } = createRouteFixture({ status: item.status });
     try {
@@ -2968,6 +2968,108 @@ test("MIG-0652 U03t SQLite: cap-sized full before-image deletes fit D1 bind ceil
       assert.ok(f.d1.stats.maxBinds <= 100, scenario);
     } finally {
       f.sqlite.close();
+    }
+  }
+});
+
+test("MIG-0652 U03 guards: unmounted 403, whitespace-padded LINKED_X_REQUIRED 400, malformed idState 500, plan overflow 409", async (t) => {
+  const { Hono } = await import("hono");
+  const { eventCreateRoutes } = await import("../src/eventLifecycle/createRoute.ts");
+
+  // 1. Unmounted 403 defense-in-depth when db or admin user is absent.
+  const bare = new Hono();
+  bare.route("/events", eventCreateRoutes);
+  const res403 = await bare.fetch(
+    new Request("https://example.test/events", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(CREATE_BODY),
+    }),
+  );
+  assert.equal(res403.status, 403);
+  assert.equal(res403.headers.get("cache-control"), "private, no-store");
+
+  // 2. Whitespace-padded stored x_user_id must fail exact hex byte check -> LINKED_X_REQUIRED (400).
+  {
+    const { sqlite, d1, request } = createRouteFixture();
+    try {
+      sqlite.prepare("UPDATE x_users SET id = ' ' || id || ' '").run();
+      sqlite.prepare("UPDATE x_user_account_links SET x_user_id = ' ' || x_user_id || ' '").run();
+      const res400 = await request();
+      assert.equal(res400.status, 400);
+      assert.match((await res400.json()).message, /紐付いた X 名義/);
+      assert.equal(d1.stats.reads, 3);
+      assert.equal(d1.stats.batches, 0);
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  // 3. Malformed idState (duplicate=2) fails closed with redacted 500.
+  {
+    const malformedApp = new Hono();
+    const fakeDb = {
+      async all() {
+        return [{
+          duplicate: 2, rename_tombstone: 0, template_present: 0, template_settings: null,
+          persisted_active_x_user_id: null, persisted_active_x_type: "null", persisted_active_x_hex: "",
+          linked_x_user_id: null, linked_x_user_id_type: "null", linked_x_user_id_hex: "",
+          linked_approval_status: null, linked_display_name: null,
+          linked_display_name_type: "null", linked_display_name_hex: "",
+        }];
+      },
+    };
+    malformedApp.use("*", async (c, next) => {
+      c.set("user", { id: "admin-1", role: "admin" });
+      c.set("db", fakeDb);
+      c.set("costGuardEvaluated", true);
+      c.set("costGuardSnapshot", { evaluatedFeature: "admin_event_create", unavailable: false, row: { operation_mode: "normal" } });
+      await next();
+    });
+    malformedApp.route("/events", eventCreateRoutes);
+    t.mock.method(console, "error", () => {});
+    const res500 = await malformedApp.fetch(
+      new Request("https://example.test/events", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(CREATE_BODY),
+      }),
+    );
+    assert.equal(res500.status, 500);
+    const body = await res500.json();
+    assert.equal(body.ok, false);
+    assert.ok(!body.message.includes("invalid_event_create_id_state"));
+  }
+
+  // 4. Executed-read meter overflow causes planEventCreateAtomicWrite to return 409 before D1 batch.
+  {
+    const { sqlite, d1 } = createRouteFixture();
+    const { drizzle } = await import("drizzle-orm/d1");
+    const schema = await import("@flamenode/db/schema");
+    try {
+      const overflowApp = new Hono();
+      overflowApp.use("*", async (c, next) => {
+        c.set("user", { id: "u_admin", role: "admin" });
+        c.set("db", drizzle(d1, { schema }));
+        c.set("costGuardEvaluated", true);
+        c.set("costGuardSnapshot", { evaluatedFeature: "admin_event_create", unavailable: false, row: { operation_mode: "normal" } });
+        c.set("d1ExecutedReads", 45);
+        await next();
+      });
+      overflowApp.route("/events", eventCreateRoutes);
+      const res409 = await overflowApp.fetch(
+        new Request("https://example.test/events", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(CREATE_BODY),
+        }),
+        { DB: d1 },
+      );
+      assert.equal(res409.status, 409);
+      assert.match((await res409.json()).message, /D1の上限/);
+      assert.equal(d1.stats.batches, 0);
+    } finally {
+      sqlite.close();
     }
   }
 });

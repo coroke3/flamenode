@@ -7,7 +7,7 @@
  * it is not registered in app.ts or routes/events/index.ts. Rename-tombstone
  * reuse still needs its own R2 precommit/compensation path and fails closed.
  */
-import { and, eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { events, eventTemplates, publicVisibilityFences, users, xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import {
@@ -22,7 +22,7 @@ import { parseEventTemplateSnapshot, type EventTemplateSnapshot } from "@flameno
 import { serializeRequiredVideoFieldsFromForm } from "@flamenode/domain/video";
 import { isStagePermissionQuestionKey, resolveStagePermissionFieldsFromJson } from "@flamenode/domain/video/formSettings";
 import { normalizeXId } from "@flamenode/domain/xid";
-import type { ServerCoreDb } from "@flamenode/server-core/db";
+import { getRequestExecutedD1Reads } from "../middleware/d1QueryMeter.ts";
 import { generateId } from "@flamenode/server-core/id";
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { buildEventChangeQueueBatch } from "@flamenode/server-core/staticRebuild/hooks";
@@ -47,49 +47,65 @@ function readCreateForm(body: Record<string, unknown>): FormData | null {
   return form;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ToUpperHex(value: string): string {
+  const bytes = UTF8_ENCODER.encode(value);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i]!.toString(16).padStart(2, "0").toUpperCase();
+  }
+  return hex;
+}
+
+type CreateAdmissionRow = {
+  duplicate: number;
+  rename_tombstone: number;
+  template_present: number;
+  template_settings: string | null;
+  persisted_active_x_user_id: string | null;
+  persisted_active_x_type: string;
+  persisted_active_x_hex: string;
+  linked_x_user_id: string | null;
+  linked_x_user_id_type: string;
+  linked_x_user_id_hex: string;
+  linked_approval_status: string | null;
+  linked_display_name: string | null;
+  linked_display_name_type: string;
+  linked_display_name_hex: string;
+};
+
 /**
  * CURRENT getCurrentUser resolves normalized/sole-approved linked identities,
  * then createEvent trims that raw ID and performs an exact approved-link lookup.
- * Keep that order and first-row alias behavior. No new cap or SQL lower()/trim()
- * may replace CURRENT's JavaScript normalization. Keep the final SQL lookup:
- * driver-decoded legacy strings are not proof of exact stored-ID equality.
+ * Keep that order and first-row alias behavior without SQL lower()/trim().
+ * Exact stored-ID equality is verified against SQLite typeof() + hex(CAST AS BLOB)
+ * witnesses from the fused admission read so driver-decoded legacy strings can
+ * never spoof an exact stored-byte match.
  */
-async function loadCreateOwner(db: ServerCoreDb, actorUserId: string) {
-  const rows = await db.select({
-    persistedActiveXUserId: users.active_x_user_id,
-    persistedActiveXType: sql<string>`typeof(${users.active_x_user_id})`,
-    persistedActiveXHex: sql<string>`hex(CAST(${users.active_x_user_id} AS BLOB))`,
-    xUserId: xUsers.id,
-    approvalStatus: xUsers.approval_status,
-  }).from(users)
-    .leftJoin(xUserAccountLinks, eq(xUserAccountLinks.auth_user_id, users.id))
-    .leftJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
-    .where(eq(users.id, actorUserId));
-  const persistedActiveXUserId = rows[0]?.persistedActiveXUserId ?? null;
+function resolveCreateOwnerFromAdmission(rows: readonly CreateAdmissionRow[]) {
+  const persistedActiveXUserId = rows[0]?.persisted_active_x_user_id ?? null;
   const linkedIds = new Map<string, string>();
   for (const row of rows) {
-    if (row.approvalStatus !== "approved" || row.xUserId === null) continue;
-    const normalized = normalizeXId(row.xUserId);
-    if (normalized && !linkedIds.has(normalized)) linkedIds.set(normalized, row.xUserId);
+    if (row.linked_approval_status !== "approved" || row.linked_x_user_id === null) continue;
+    const normalized = normalizeXId(row.linked_x_user_id);
+    if (normalized && !linkedIds.has(normalized)) linkedIds.set(normalized, row.linked_x_user_id);
   }
   const normalizedCurrent = normalizeXId(persistedActiveXUserId);
   const resolved = linkedIds.get(normalizedCurrent) ??
     (linkedIds.size === 1 ? linkedIds.values().next().value : null);
   const activeXUserId = resolved?.trim() || null;
   if (!activeXUserId) return { ok: false as const, message: ACTIVE_X_REQUIRED };
-  const selected = (await db.select({
-    x_user_id: xUserAccountLinks.x_user_id,
-    display_name: xUsers.x_name,
-    displayNameType: sql<string>`typeof(${xUsers.x_name})`,
-    displayNameHex: sql<string>`hex(CAST(${xUsers.x_name} AS BLOB))`,
-  }).from(xUserAccountLinks)
-    .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
-    .where(and(
-      eq(xUserAccountLinks.auth_user_id, actorUserId),
-      eq(xUserAccountLinks.x_user_id, activeXUserId),
-      eq(xUsers.approval_status, "approved"),
-    )).limit(1))[0];
-  if (!selected) {
+
+  const targetHex = utf8ToUpperHex(activeXUserId);
+  const selected = rows.find((row) =>
+    row.linked_approval_status === "approved" &&
+    row.linked_x_user_id === activeXUserId &&
+    row.linked_x_user_id_type === "text" &&
+    row.linked_x_user_id_hex === targetHex &&
+    typeof row.linked_display_name === "string"
+  );
+  if (!selected || selected.linked_x_user_id === null || selected.linked_display_name === null) {
     return { ok: false as const, message: LINKED_X_REQUIRED };
   }
   return {
@@ -97,9 +113,18 @@ async function loadCreateOwner(db: ServerCoreDb, actorUserId: string) {
     // Storage witnesses preserve NULL/type/bytes even if a driver decodes a
     // legacy NUL-containing value differently. Only decoded CURRENT fields
     // become the new owner row and audit payload.
-    persistedActiveX: { type: rows[0]!.persistedActiveXType, hex: rows[0]!.persistedActiveXHex },
-    displayName: { type: selected.displayNameType, hex: selected.displayNameHex },
-    identity: { x_user_id: selected.x_user_id, display_name: selected.display_name },
+    persistedActiveX: {
+      type: rows[0]!.persisted_active_x_type,
+      hex: rows[0]!.persisted_active_x_hex,
+    },
+    displayName: {
+      type: selected.linked_display_name_type,
+      hex: selected.linked_display_name_hex,
+    },
+    identity: {
+      x_user_id: selected.linked_x_user_id,
+      display_name: selected.linked_display_name,
+    },
   };
 }
 
@@ -154,26 +179,48 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
           FROM ${eventTemplates} WHERE ${eventTemplates.id} = ${templateId} LIMIT 1
         ) AS t ON 1 = 1`
       : sql``;
-    // The INSERT uniqueness constraint and atomic tombstone assertion
-    // still fence races after this shared read snapshot.
-    const idState = await db.get<{
-      duplicate: number; rename_tombstone: number;
-      template_present: number; template_settings: string | null;
-    }>(sql`
+    // Fuse ID admission, optional template lookup, and actor Active-X owner
+    // resolution into a single D1 read so normal CREATE uses <= 3 pre-reads
+    // (session + writeGuard + admission). The INSERT uniqueness constraint and
+    // atomic CAS/tombstone preMutationAssertion still fence races at commit.
+    const admissionRows = await db.all<CreateAdmissionRow>(sql`
       WITH event_create_id AS (
         SELECT EXISTS (SELECT 1 FROM ${events} WHERE ${events.id} = ${id} LIMIT 1) AS duplicate
-      ) SELECT duplicate,
-        CASE WHEN duplicate = 1 THEN 0 ELSE EXISTS (
-          SELECT 1 FROM ${publicVisibilityFences}
-          WHERE ${publicVisibilityFences.entity_type} = 'event'
-            AND ${publicVisibilityFences.entity_id} = ${id}
-            AND ${publicVisibilityFences.state} = 'blocked'
-            AND ${publicVisibilityFences.reason} = 'event_id_rename_old_cleanup'
-          LIMIT 1
-        ) END AS rename_tombstone,
-        ${templateProjection}
-      FROM event_create_id ${templateJoin} LIMIT 1
+      ),
+      admission_base AS (
+        SELECT duplicate,
+          CASE WHEN duplicate = 1 THEN 0 ELSE EXISTS (
+            SELECT 1 FROM ${publicVisibilityFences}
+            WHERE ${publicVisibilityFences.entity_type} = 'event'
+              AND ${publicVisibilityFences.entity_id} = ${id}
+              AND ${publicVisibilityFences.state} = 'blocked'
+              AND ${publicVisibilityFences.reason} = 'event_id_rename_old_cleanup'
+            LIMIT 1
+          ) END AS rename_tombstone,
+          ${templateProjection}
+        FROM event_create_id ${templateJoin} LIMIT 1
+      )
+      SELECT
+        admission_base.duplicate AS duplicate,
+        admission_base.rename_tombstone AS rename_tombstone,
+        admission_base.template_present AS template_present,
+        admission_base.template_settings AS template_settings,
+        ${users.active_x_user_id} AS persisted_active_x_user_id,
+        typeof(${users.active_x_user_id}) AS persisted_active_x_type,
+        hex(CAST(${users.active_x_user_id} AS BLOB)) AS persisted_active_x_hex,
+        ${xUserAccountLinks.x_user_id} AS linked_x_user_id,
+        typeof(${xUserAccountLinks.x_user_id}) AS linked_x_user_id_type,
+        hex(CAST(${xUserAccountLinks.x_user_id} AS BLOB)) AS linked_x_user_id_hex,
+        ${xUsers.approval_status} AS linked_approval_status,
+        ${xUsers.x_name} AS linked_display_name,
+        typeof(${xUsers.x_name}) AS linked_display_name_type,
+        hex(CAST(${xUsers.x_name} AS BLOB)) AS linked_display_name_hex
+      FROM admission_base
+      LEFT JOIN ${users} ON ${users.id} = ${actorUserId}
+      LEFT JOIN ${xUserAccountLinks} ON ${xUserAccountLinks.auth_user_id} = ${users.id}
+      LEFT JOIN ${xUsers} ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
     `);
+    const idState = admissionRows[0];
     if (!idState ||
         (idState.duplicate !== 0 && idState.duplicate !== 1) ||
         (idState.rename_tombstone !== 0 && idState.rename_tombstone !== 1) ||
@@ -193,7 +240,7 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
     }
     if (idState.duplicate === 1) return c.json({ ok: false, message: `ID「${id}」は既に存在します。` }, 409);
     const renameTombstone = idState.rename_tombstone === 1;
-    const owner = await loadCreateOwner(db, actorUserId);
+    const owner = resolveCreateOwnerFromAdmission(admissionRows);
     if (!owner.ok) return c.json({ ok: false, message: owner.message }, 400);
 
     const eventRow = buildEventCreateFields({
@@ -240,13 +287,9 @@ eventCreateRoutes.post("/", costGuardMiddleware("admin_event_create"), async (c)
       db, eventRow, ownerRow, questionRows: questions.questions, questionChunks: questions.chunks,
       queue, actorUserId, ownerSnapshot: owner,
       hasRenameTombstone: false, preloaded: auditPreloaded(c),
-      // Parent stack: session + one joined ToS/CostGuard read on success.
-      // Reserve two additional attempts for a failed join followed by the
-      // separate ToS and CostGuard reads. The handler then reads the combined
-      // template/ID state, linked identity, and exact approved owner.
-      // The atomic audit planner accounts separately for preload misses.
-      // This 50-statement reserve does not close the request-wide S3 budget.
-      callerQueryCount: 7,
+      // Prefer the request-local executed-read meter (#954 / #901 seam);
+      // fallback reserves session + writeGuard + 2 fallback + 1 fused admission.
+      callerQueryCount: getRequestExecutedD1Reads(c) ?? 5,
     });
     if (!plan.ok) return c.json({ ok: false, message: plan.message }, 409);
     await mutateWithAudit(db, plan);
