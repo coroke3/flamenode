@@ -822,7 +822,8 @@ test("MIG-0652 U04 SQLite T24: simultaneous first manifest creation for SAME eve
   assert.equal(denied.ok, false);
   assert.ok(!JSON.stringify(denied).includes(rival.fence_token), "do not leak the winning writer's token");
   assert.equal(f.timeline.filter((op) => op === "r2.concurrent-write").length, 1);
-  assert.ok(f.timeline.filter((op) => op === "r2.put").length >= 1, "our create-if-absent must lose the R2 CAS");
+  assert.deepEqual(f.timeline, ["r2.get", "r2.put", "r2.concurrent-write", "r2.get"],
+    "same-event ownership veto must terminate without another PUT or compensation");
   assert.ok(!f.timeline.includes("d1.batch"), "losing R2 CAS must never begin an atomic D1 write");
   assert.equal(f.d1.stats.batches, 0);
   const finalManifest = f.bucket.manifest;
@@ -1430,9 +1431,8 @@ test("MIG-0652 U04: lost R2 PUT acknowledgement compensates only the new uncommi
     assert.equal(f.read("public_visibility_fences").length, 0);
     assert.equal(f.read("audit_logs").length, 0);
     assert.equal(f.read("static_rebuild_queue").length, 0);
-    assert.deepEqual(f.timeline.slice(0, 2), ["r2.get", "r2.put"]);
-    assert.deepEqual(f.timeline.slice(-2), ["r2.get", "r2.put"], "owned block is reread before compensation");
-    assert.ok(f.timeline.filter((op) => op === "r2.put").length <= 4, "provider retries stay bounded");
+    assert.deepEqual(f.timeline, ["r2.get", "r2.put", "r2.get", "r2.put"],
+      "one attempted precommit PUT, then an ownership read and one compensation PUT");
     assert.deepEqual(f.bucket.manifest.entities, []);
   } finally {
     f.sqlite.close();

@@ -57,6 +57,10 @@ test("MIG-0652 U02 T01: absent BUCKET and unconditional writes fail closed", asy
   const r2 = fakeR2();
   const safe = createEventVisibilityFenceHost({ BUCKET: r2 });
   await assert.rejects(async () => safe.manifest.write(manifest()), /public_visibility_manifest_cas_required/);
+  await assert.rejects(
+    safe.manifest.write(manifest(), { ifMatchEtag: undefined }),
+    /public_visibility_manifest_precondition_failed/,
+  );
   assert.equal(r2.calls.length, 0);
 });
 
@@ -126,7 +130,9 @@ test("MIG-0652 U02 T06: lost CAS fails closed without reporting a successful pre
     eventId: "event1", fenceToken: "vf4",
   }, host), /public_visibility_manifest_put_failed|public_visibility_manifest_precondition_failed/);
   assert.equal(r2.saved.entities.length, 0);
-  assert.ok(r2.calls.some(x=>x.op === "put"));
+  assert.deepEqual(r2.calls.map(({ op }) => op), [
+    "get", "put", "get", "put", "get", "put", "get",
+  ], "explicit conflicts with an allowed replan retain the shared bounded retry");
 });
 
 
@@ -194,4 +200,36 @@ test("MIG-0652 U02 T08: absent and throwing R2 binding resolution is sticky per 
   await independentHost.manifest.read();
   assert.equal(independentReads, 1);
   assert.equal(independentBucket.calls.length, 1);
+});
+
+
+test("MIG-0652 U02: a stale candidate without a conflict mutator cannot replay or merge", async () => {
+  const winner = manifest([{ entity_type: "event", entity_id: "winner", fence_token: "vf-winner", blocked_at: 2 }]);
+  const candidate = manifest([{ entity_type: "event", entity_id: "stale", fence_token: "vf-stale", blocked_at: 1 }]);
+  for (const ifMatchEtag of ["stale-etag", null]) {
+    const r2 = fakeR2(winner);
+    const host = createEventVisibilityFenceHost({ BUCKET: r2 });
+    await assert.rejects(
+      host.manifest.write(candidate, { ifMatchEtag }),
+      /public_visibility_manifest_precondition_failed/,
+    );
+    assert.deepEqual(r2.calls.map(({ op }) => op), ["put"]);
+    assert.deepEqual(r2.saved, winner);
+  }
+});
+
+test("MIG-0652 U02: a malformed acknowledgement does not replay a possibly committed PUT", async () => {
+  const r2 = fakeR2();
+  const put = r2.put;
+  r2.put = async (...args) => {
+    await put(...args);
+    return undefined;
+  };
+  const host = createEventVisibilityFenceHost({ BUCKET: r2 });
+  await assert.rejects(
+    preCommitEventVisibilityTransition({ eventId: "ev", fenceToken: "vf" }, host),
+    /public_visibility_manifest_put_failed/,
+  );
+  assert.deepEqual(r2.calls.map(({ op }) => op), ["get", "put"]);
+  assert.equal(r2.saved.entities[0].fence_token, "vf");
 });
