@@ -84,6 +84,15 @@ async function resolveApproveAndNextHref(
     : "/admin/videos?status=review";
 }
 
+/** D1 surfaces `assertChanges()` (`json_extract` on invalid JSON) as malformed JSON; also handle UNIQUE conflicts. */
+function isMutationConflictError(error: unknown): boolean {
+  if (error instanceof AuditMutationError) return true;
+  if (!(error instanceof Error)) return false;
+  if (/malformed JSON|UNIQUE constraint failed/i.test(error.message)) return true;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause instanceof Error && /malformed JSON|UNIQUE constraint failed/i.test(cause.message);
+}
+
 export const adminVideoStatusRoutes = new Hono<AppEnv>();
 adminVideoStatusRoutes.use("*", onlyMutating(costGuardMiddleware("admin_video_status")));
 
@@ -282,7 +291,7 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
         audits,
       });
     } catch (error) {
-      if (error instanceof AuditMutationError) {
+      if (isMutationConflictError(error)) {
         return c.json(
           {
             ok: false,

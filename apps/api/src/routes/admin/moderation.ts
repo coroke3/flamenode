@@ -32,6 +32,15 @@ import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "./bod
 
 const ALLOWED_CASE_TYPES = new Set<string>(["rights", "duplicate", "void", "x_reapply", "operator"]);
 
+/** D1 surfaces `assertChanges()` (`json_extract` on invalid JSON) as malformed JSON; also handle UNIQUE conflicts. */
+function isMutationConflictError(error: unknown): boolean {
+  if (error instanceof AuditMutationError) return true;
+  if (!(error instanceof Error)) return false;
+  if (/malformed JSON|UNIQUE constraint failed/i.test(error.message)) return true;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause instanceof Error && /malformed JSON|UNIQUE constraint failed/i.test(cause.message);
+}
+
 function isAllowedCaseType(value: string): value is ModerationCaseRow["case_type"] {
   return ALLOWED_CASE_TYPES.has(value);
 }
@@ -229,7 +238,7 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
         audits,
       });
     } catch (error) {
-      if (error instanceof AuditMutationError) {
+      if (isMutationConflictError(error)) {
         return c.json(
           {
             ok: false,

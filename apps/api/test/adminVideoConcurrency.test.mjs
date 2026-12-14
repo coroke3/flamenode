@@ -385,6 +385,8 @@ if (runUnderRootTsx(import.meta.url)) {
     // Simulate a concurrent isolate inserting an open case for the same (video_id, case_type)
     // AFTER the preflight SELECT and BEFORE the atomic mutateWithAudit batch executes.
     let injected = false;
+    // Use av-pending-2 (no pre-seeded moderation cases) so preflight SELECT passes
+    // and the duplicate-open race is enforced at commit time via WHERE NOT EXISTS + assertChanges(1).
     const d1Raced = createControlledD1(sqlite, {
       async onBatch() {
         if (injected) return;
@@ -396,7 +398,7 @@ if (runUnderRootTsx(import.meta.url)) {
                due_at, locked_until, attempt_count, related_x_user_id,
                created_by_user_id, resolved_by_user_id, created_at, resolved_at
              ) VALUES (
-               'vmc-foreign-iso', 'av-pending-1', 'operator', 'open', 'other isolate', NULL,
+               'vmc-foreign-iso', 'av-pending-2', 'operator', 'open', 'other isolate', NULL,
                NULL, NULL, 0, NULL, 'u_root', NULL, 1700000000, NULL
              )`,
           )
@@ -407,7 +409,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const res = await postJson(
       "/api/admin/moderation/cases",
       {
-        video_id: "av-pending-1",
+        video_id: "av-pending-2",
         case_type: "operator",
         public_reason: "raced create",
         video_status: "voided",
@@ -415,6 +417,7 @@ if (runUnderRootTsx(import.meta.url)) {
       d1Raced,
     );
 
+    assert.equal(injected, true);
     assert.equal(res.status, 409);
     assert.equal(res.body.ok, false);
     assert.equal(res.body.retryable, true);
@@ -422,13 +425,13 @@ if (runUnderRootTsx(import.meta.url)) {
     // Accompanying video visibility update must have been rolled back atomically,
     // and only the foreign isolate's open case must exist.
     const videoRow = sqlite
-      .prepare("SELECT visibility_status FROM videos WHERE id = 'av-pending-1'")
+      .prepare("SELECT visibility_status FROM videos WHERE id = 'av-pending-2'")
       .get();
     assert.equal(videoRow.visibility_status, "pending");
 
     const openCases = sqlite
       .prepare(
-        "SELECT id FROM video_moderation_cases WHERE video_id = 'av-pending-1' AND case_type = 'operator' AND status = 'open'",
+        "SELECT id FROM video_moderation_cases WHERE video_id = 'av-pending-2' AND case_type = 'operator' AND status = 'open'",
       )
       .all();
     assert.deepEqual(
@@ -460,6 +463,7 @@ if (runUnderRootTsx(import.meta.url)) {
       d1Raced,
     );
 
+    assert.equal(injected, true);
     assert.equal(res.status, 409);
     assert.equal(res.body.ok, false);
     assert.equal(res.body.retryable, true);
