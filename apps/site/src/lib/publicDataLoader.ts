@@ -99,13 +99,46 @@ type SnapshotEnvelope = {
   payload: unknown;
 };
 
-const MAX_OBJECT_BYTES = 2 * 1024 * 1024;
+export const MAX_OBJECT_BYTES = 2 * 1024 * 1024;
 // CURRENT ids may start with `_` or `-`: X handles `[a-z0-9_]{1,20}`, event ids
 // `[A-Za-z0-9_-]{1,64}` (src/lib/event/eventForm.ts) and `v_<uuid>` video ids. Same leading set as
 // routeMap.ts SAFE_ID_PATTERN; `.`, `/` and backslash stay rejected so ids are never path segments.
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const HEX_256 = /^[a-f0-9]{64}$/;
 const decode = new TextDecoder("utf-8", { fatal: true });
+
+// JSON.parse validates syntax but silently retains the last duplicate member.
+// The producer writes JSON.stringify output, so duplicate names (including
+// equivalent escaped spellings) cannot be an unambiguous snapshot receipt.
+// Scan the validated text iteratively; separate objects may reuse names.
+export function parseUniqueSnapshotJson(text: string): unknown {
+  const parsed: unknown = JSON.parse(text);
+  const stack: (Set<string> | null)[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      stack.push(ch === "{" ? new Set() : null);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === '"') {
+      const start = i++;
+      let escaped = false;
+      while (text[i] !== '"') {
+        if (text[i] === "\\") { escaped = true; i++; }
+        i++;
+      }
+      let next = i + 1;
+      while (text[next] === " " || text[next] === "\t" ||
+          text[next] === "\r" || text[next] === "\n") next++;
+      if (text[next] !== ":") continue;
+      const members = stack[stack.length - 1];
+      const key = escaped ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
+      if (!members || members.has(key)) throw new Error("Ambiguous snapshot JSON member");
+      members.add(key);
+    }
+  }
+  return parsed;
+}
 
 export class SnapshotBuildError extends Error {
   readonly code: string;
@@ -142,6 +175,9 @@ function publicUrl(value: unknown): string | undefined {
   const url = value.trim();
   if (!url || url.length > 2048) return undefined;
   if (url.startsWith("/")) {
+    // Network-path references can match the synthetic base origin while
+    // still selecting a different host when rendered on the real site.
+    if (url.startsWith("//")) return undefined;
     // WHATWG URL strips embedded tabs/CR/LF, so "/\\t/evil.example" resolves
     // to "//evil.example" unless forbidden characters are rejected first.
     if (/[\\\u0000-\u0020\u007f]/.test(url)) return undefined;
@@ -257,14 +293,18 @@ async function readVerifiedPayload(
   metrics: SnapshotBuildMetrics,
   keyPattern: RegExp,
 ): Promise<unknown> {
-  const manifest = checkedManifest(options.manifest, options.generation, metrics);
+  // A readonly view does not freeze an injected caller's configuration.
+  // Pin this read's generation, manifest membership arrays and byte limit.
+  const { generation, manifest: configuredManifest, maxBytes: configuredMaxBytes } = options;
+  const manifest = checkedManifest(configuredManifest, generation, metrics);
+  const { allowedKeys, blockedKeys } = manifest;
   if (typeof key !== "string" || !keyPattern.test(key)) {
     return reject(metrics, "INVALID_KEY", "Invalid snapshot key");
   }
-  if (manifest.blockedKeys.includes(key) || !manifest.allowedKeys.includes(key)) {
+  if (blockedKeys.includes(key) || !allowedKeys.includes(key)) {
     return reject(metrics, "NOT_PUBLIC", "Snapshot denied by visibility manifest");
   }
-  const maxBytes = options.maxBytes ?? MAX_OBJECT_BYTES;
+  const maxBytes = configuredMaxBytes ?? MAX_OBJECT_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_OBJECT_BYTES) {
     return reject(metrics, "INVALID_LIMIT", "Invalid snapshot byte limit");
   }
@@ -275,15 +315,40 @@ async function readVerifiedPayload(
   } catch {
     return reject(metrics, "SOURCE_UNAVAILABLE", "Snapshot source unavailable");
   }
-  if (!bytes) return reject(metrics, "SNAPSHOT_MISSING", "Public snapshot missing");
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength > maxBytes || bytes.byteLength === 0) {
+  // Do not let an asynchronous source switch the admitted generation or
+  // policy while bytes are pending. Recheck this key's membership in-place
+  // as well, without copying or revalidating the whole inventory per read.
+  if (options.generation !== generation || options.manifest !== manifest ||
+      manifest.schemaVersion !== 1 || manifest.generation !== generation ||
+      manifest.allowedKeys !== allowedKeys || manifest.blockedKeys !== blockedKeys) {
+    return reject(metrics, "MANIFEST_UNAVAILABLE", "Snapshot admission changed during source read");
+  }
+  if (options.maxBytes !== configuredMaxBytes) {
+    return reject(metrics, "INVALID_LIMIT", "Snapshot byte limit changed during source read");
+  }
+  if (blockedKeys.includes(key) || !allowedKeys.includes(key)) {
+    return reject(metrics, "NOT_PUBLIC", "Snapshot denied by visibility manifest");
+  }
+  // Only the explicit null source sentinel denotes an optional missing object.
+  // Do not turn malformed adapter receipts into a silent sitemap omission.
+  if (bytes === null) return reject(metrics, "SNAPSHOT_MISSING", "Public snapshot missing");
+  const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  const tag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+  const byteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+  if (tag.call(bytes) !== "Uint8Array") {
     return reject(metrics, "INVALID_SIZE", "Snapshot exceeds build size limit or is invalid");
   }
-  metrics.bytes += bytes.byteLength;
+  // The decoder consumes the intrinsic byte view, not an instance's
+  // shadowable byteLength. Bind both the cap and metrics to that same view.
+  const size = byteLength.call(bytes) as number;
+  if (size > maxBytes || size === 0) {
+    return reject(metrics, "INVALID_SIZE", "Snapshot exceeds build size limit or is invalid");
+  }
+  metrics.bytes += size;
   const start = performance.now();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(decode.decode(bytes));
+    parsed = parseUniqueSnapshotJson(decode.decode(bytes));
   } catch {
     return reject(metrics, "INVALID_JSON", "Snapshot is not valid JSON/UTF-8");
   } finally {
@@ -291,12 +356,29 @@ async function readVerifiedPayload(
   }
   if (!isRecord(parsed)) return reject(metrics, "INVALID_ENVELOPE", "Snapshot envelope invalid");
   const envelope = parsed as SnapshotEnvelope;
-  if (envelope.schemaVersion !== 1 || envelope.generation !== options.generation || envelope.key !== key) {
+  if (envelope.schemaVersion !== 1 || envelope.generation !== generation || envelope.key !== key) {
     return reject(metrics, "GENERATION_MISMATCH", "Snapshot generation, schema or key mismatch");
   }
   if (envelope.visibility !== "public") return reject(metrics, "NOT_PUBLIC", "Snapshot marked nonpublic");
-  if (!HEX_256.test(envelope.sha256)) return reject(metrics, "INVALID_HASH", "Snapshot digest missing");
-  const actualHash = createHash("sha256").update(JSON.stringify(envelope.payload)).digest("hex");
+  if (typeof envelope.sha256 !== "string" || !HEX_256.test(envelope.sha256)) {
+    return reject(metrics, "INVALID_HASH", "Snapshot digest missing");
+  }
+  if (!Object.hasOwn(envelope, "payload")) {
+    return reject(metrics, "INVALID_ENVELOPE", "Snapshot payload missing");
+  }
+  let actualHash: string;
+  try {
+    // JSON.parse admits overflowed numeric literals, but JSON.stringify
+    // silently serializes Infinity as null. The producer cannot emit that
+    // representation. Reject it instead of verifying a different payload.
+    const serialized = JSON.stringify(envelope.payload, (_key, value) => {
+      if (typeof value === "number" && !Number.isFinite(value)) throw new Error("nonfinite snapshot number");
+      return value;
+    });
+    actualHash = createHash("sha256").update(serialized).digest("hex");
+  } catch {
+    return reject(metrics, "INVALID_PAYLOAD", "Snapshot payload cannot be hashed safely");
+  }
   if (actualHash !== envelope.sha256) return reject(metrics, "HASH_MISMATCH", "Snapshot digest mismatch");
   return envelope.payload;
 }
