@@ -1177,3 +1177,36 @@ test("MIG-0732 U02b: 401/403 denials and invalid receipts cancel unread body and
     assert.equal(cancels, 1);
   }
 });
+
+test("MIG-0732 U02a: get() retires unread bodies on post-fetch abort and non-200/non-403 statuses", async () => {
+  // Post-fetch abort cancels unread body without reading JSON.
+  {
+    const controller = new AbortController();
+    let reads = 0, cancels = 0;
+    const api = createXIdMergesApi(async () => {
+      controller.abort();
+      return {
+        status: 200, ok: true, redirected: false, type: "basic",
+        headers: new Headers({ "content-type": "application/json" }),
+        body: { cancel() { cancels++; return Promise.resolve(); } },
+        json: async () => { reads++; return requests; },
+      };
+    });
+    assert.deepEqual(await api.get("requests", "mg1", controller.signal), { status: "unavailable" });
+    assert.equal(reads, 0);
+    assert.equal(cancels, 1);
+  }
+  // Unread denial/error statuses cancel body.
+  for (const [status, expected] of [[401, "anonymous"], [404, "unavailable"], [501, "unavailable"], [503, "unavailable"]]) {
+    let reads = 0, cancels = 0;
+    const api = createXIdMergesApi(async () => ({
+      status, ok: false, redirected: false, type: "basic",
+      headers: new Headers({ "content-type": "application/json" }),
+      body: { cancel() { cancels++; return Promise.resolve(); } },
+      json: async () => { reads++; return { ok: false }; },
+    }));
+    assert.deepEqual(await api.get("requests", "mg1"), { status: expected }, `status ${status}`);
+    assert.equal(reads, 0, `reads ${status}`);
+    assert.equal(cancels, 1, `cancels ${status}`);
+  }
+});

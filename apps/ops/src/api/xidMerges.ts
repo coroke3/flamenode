@@ -303,9 +303,17 @@ export function createXIdMergesApi(
         // A correctly shaped body is not a complete private receipt if its
         // transport identifies a range or a non-JSON representation.
         // Direct denial statuses remain authoritative in getJson.
+        if (signal?.aborted) {
+          retireUnreadBody(receipt);
+          return receipt;
+        }
         if (receipt.status === 200 && !hasCompleteJsonReceipt(receipt)) {
           retireUnreadBody(receipt);
           throw new Error("incomplete admin X ID read receipt");
+        }
+        // getJson reads bodies only for 200 and optional 403 metadata; retire unread bodies for 401/404/5xx.
+        if (receipt.status !== 200 && receipt.status !== 403) {
+          retireUnreadBody(receipt);
         }
         return receipt;
       }, path, signal);
