@@ -3,16 +3,9 @@ import type { AdminAuditRestoreResponse } from "@flamenode/contracts";
 import { createAdminAuditApi, type AuditAuditApi } from "../../api/adminAudit.js";
 import type { OpsFetch } from "../../api/read.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { formatRelative } from "./adminFormat.js";
+import { formatRelative, formatUnix } from "./adminFormat.js";
 import { AuditDetailLink, AuditNavigationLink } from "./AuditTargetLink.js";
 
-const format = (at:number):string=>{
-  const date=new Date(at*1000);
-  if(Number.isNaN(date.getTime()))return "-";
-  return new Intl.DateTimeFormat("ja-JP",{
-    timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",
-  }).format(date);
-};
 export function AuditRestoreRuns({fetchFn=fetch}:{fetchFn?:OpsFetch}):React.ReactElement {
   // The shared read hook keys by string, not loader identity. Rotate the
   // generation before committing a different provider, including A-B-A.
@@ -48,7 +41,7 @@ export function AuditRestoreRunsContent({state,onRetry}:{
           <th>テーブル / レコード</th><th>実行者</th><th>理由</th><th>エラー</th></tr></thead>
         <tbody>{state.data.runs.slice(0,50).map(run=><tr key={run.id}>
           <td style={{whiteSpace:"nowrap",fontSize:12}}>
-            <time>{format(run.executed_at)}</time>
+            <time>{formatUnix(run.executed_at)}</time>
             <div style={{fontSize:11,color:"var(--text-muted)"}}>{formatRelative(run.executed_at)}</div>
           </td>
           <td><span className={"fn-badge "+(run.status==="success"?"fn-badge-accent":"fn-badge-danger")}>{run.status}</span></td>

@@ -117,7 +117,7 @@ export function auditHistoryHref(tableName: string, id: string): string | undefi
 export function auditPathSegment(id: string): string | null {
   // WHATWG URL removes dot segments; React Router turns a literal %2F
   // in a decoded param into a slash. Neither preserves the original ID.
-  if (!id || id === "." || id === ".." || /%2F/.test(id)) return null;
+  if (!id || id === "." || id === ".." || /[\u0000-\u001f\u007f]/.test(id) || /%2f/i.test(id)) return null;
   return auditQueryComponent(id);
 }
 

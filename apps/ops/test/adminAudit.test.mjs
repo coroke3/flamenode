@@ -1101,7 +1101,7 @@ test("MIG-0733 U01/U02/U03: unaddressable legacy audit IDs never become detail l
     {path:"/admin/audit/settings",id:"settings"},
     {path:"/admin/audit/:id",id:"detail"},
   ];
-  const invalid = ["",".","..","restore","RESTORE","settings","Settings","legacy%2Fid","\ud800","\udc00"];
+  const invalid = ["",".","..","restore","RESTORE","settings","Settings","legacy%2Fid","legacy%2fid","a\u0000b","a\nb","a\u007fb","\ud800","\udc00"];
   const valid = ["aud-1","audit/日本語","a?b#c","literal%2e","space here","😀","restore-1","a.b"];
   for (const id of valid) {
     const segment = auditDetailSegment(id);
@@ -3382,7 +3382,7 @@ test("MIG-0733 U03: SA-009 direct final receipt must prove success or preflight 
                 return {status,ok,type,redirected,headers:{get:(name)=>name.toLowerCase()==="content-type"?"application/json":range},
                   json:async()=>{reads++;return {ok:bodyOk,message:"fixture"}}};
               });
-              const direct=!redirected&&type==="basic"&&[200,400,401,413].includes(status)&&
+              const direct=!redirected&&type==="basic"&&[200,400,401,403,413].includes(status)&&
                 ok===(status===200)&&(status===401||range===null);
               const expected=!direct?"unavailable":status===401?"anonymous":
                 bodyOk===(status===200)?"ok":"unavailable";
@@ -3825,5 +3825,39 @@ test("MIG-0733 P2-4: readPinnedAuditPayloadGroup, AuditDetail and AuditList abor
     }
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     dom.window.close();
+  }
+});
+
+test("MIG-0733 U03b: dry-run, restore and settings abort stalled header waits", async () => {
+  const patch = {
+    normal_retention_days: 30,
+    restorable_retention_days: 90,
+    long_audit_retention_days: 365,
+    max_payload_bytes: 100000,
+    compact_after_days: 30,
+  };
+  const cases = [
+    ["dry-run", api => api.dryRun("aud-1", "operator reason")],
+    ["restore", api => api.restore("aud-1", "operator reason", "RESTORE aud-1", false)],
+    ["settings", api => api.saveSettings(patch)],
+  ];
+  for (const [name, invoke] of cases) {
+    let calls = 0;
+    let aborted = false;
+    const api = createAdminAuditApi((_path, init) => {
+      calls++;
+      assert.equal(init.method, "POST", name);
+      assert.equal(init.redirect, "error", name);
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        }, { once: true });
+      });
+    }, 20);
+    const result = await invoke(api);
+    assert.deepEqual(result, { status: "unavailable" }, name);
+    assert.equal(calls, 1, name);
+    assert.equal(aborted, true, name);
   }
 });

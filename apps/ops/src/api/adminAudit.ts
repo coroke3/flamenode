@@ -424,13 +424,31 @@ function isAuditJsonMediaType(headers: { get(name: string): string | null } | un
   return typeof mime === "string" && AUDIT_JSON_MEDIA_TYPE.test(mime);
 }
 
-/** Bound only final JSON decoding, after response headers and route-specific
- * receipt checks. An unknown write result must flow into the existing
- * readback fence; never retry an audit mutation automatically. */
+/** Bound both header wait and final JSON decoding while preserving caller abort.
+ * An unknown write result must flow into the existing readback fence; never
+ * retry an audit mutation automatically. */
 function withAuditMutationBodyDeadline(fetchFn: OpsFetch, deadlineMs: number): OpsFetch {
   return async (input, init) => {
+    const callerSignal = init?.signal;
     const controller = new AbortController();
-    const response = await fetchFn(input, { ...init, signal: controller.signal });
+    const requestSignal = combineAbortSignals(callerSignal, controller.signal);
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    const headerDeadline = new Promise<never>((_, reject) => {
+      headerTimer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("audit_mutation_header_timeout"));
+      }, deadlineMs);
+    });
+    headerDeadline.catch(() => {});
+    let response: Response;
+    try {
+      response = await Promise.race([
+        Promise.resolve().then(() => fetchFn(input, { ...init, signal: requestSignal })),
+        headerDeadline,
+      ]);
+    } finally {
+      if (headerTimer !== undefined) clearTimeout(headerTimer);
+    }
     return new Proxy(response, {
       get(target, property) {
         if (property === "json") {
@@ -655,7 +673,7 @@ export function createAdminAuditApi(
         const response = await boundedMutationFetch(input, { ...init, redirect: "error" });
         if (response.redirected || response.type === "opaque" ||
             response.type === "opaqueredirect" || response.type === "error" ||
-            ![200, 400, 401, 413].includes(response.status) ||
+            ![200, 400, 401, 403, 413].includes(response.status) ||
             response.ok !== (response.status === 200) ||
             (response.status !== 401 && (
               !isAuditJsonMediaType(response.headers) ||

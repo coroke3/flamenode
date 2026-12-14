@@ -258,10 +258,6 @@ function RestoreStatusLabel({ status }: {status: string}): React.ReactElement | 
     status === "expired" || status === "blocked" ? "warning" : "soft";
   return <span className={"fn-badge fn-badge-" + tone}>{label}</span>;
 }
-function AuditTarget({ row }: { row: AuditRow }): React.ReactElement {
-  return <span><strong>{row.table_name}</strong> <AuditTargetLink tableName={row.table_name}
-    recordId={row.target_id}/></span>;
-}
 type AuditActorSnapshot = {
   discord_name: string | null;
   x_user_id: string | null;

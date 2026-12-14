@@ -162,7 +162,7 @@ function AuditSettingsFormScoped({initial,api,onSaved,onSaveStart,activity,onRea
     <form onSubmit={save} style={{display:"grid",gap:12,maxWidth:480}}>
       {FIELDS.map(({key,label,min,max,unit})=><label key={key}>
         {label} ({key})
-        <div><input type="number" className="fn-input" value={values[key]} min={min} max={max}
+        <div><input type="number" className="fn-input" value={values[key]} min={min} max={max} disabled={loading}
           onChange={e=>setValues(current=>({...current,[key]:Number(e.target.value)}))}/>
           <span> {unit} ({min}〜{max})</span></div>
       </label>)}
