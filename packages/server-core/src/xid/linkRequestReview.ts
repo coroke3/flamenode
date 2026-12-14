@@ -3223,6 +3223,35 @@ type XIdSlotBindAtomicPagePreparation =
 
 const XID_SLOT_BIND_AUTHORITY_READS = 3;
 const XID_SLOT_BIND_ATOMIC_PAGE_READS = XID_SLOT_BIND_AUTHORITY_READS + 1;
+const XID_SLOT_BIND_MAX_ROWS_PER_CHUNK = 3;
+const XID_SLOT_BIND_PAGE_ASSERTIONS = 3;
+
+function planXIdSlotBindPageAdmission(
+  callerQueryCountBeforeAuthority: number,
+  actorXValidationQueryCount: 0 | 1,
+) {
+  // One full slot chunk, one queue UPSERT and one generation UPDATE, each
+  // with a changes assertion. Reserve the chunk's audit before seeing rows.
+  return planD1AuditMutationBudget({
+    mutationStatementCount: 3, mutationAssertionCount: 3,
+    preMutationAssertionCount: XID_SLOT_BIND_PAGE_ASSERTIONS,
+    auditEntryCount: XID_SLOT_BIND_MAX_ROWS_PER_CHUNK, distinctActorCount: 1,
+    actorXValidationQueryCount,
+    callerQueryCount: callerQueryCountBeforeAuthority + XID_SLOT_BIND_ATOMIC_PAGE_READS,
+  });
+}
+
+function planXIdSlotBindCompletionAdmission(
+  callerQueryCountBeforeRead: number,
+  actorXValidationQueryCount: 0 | 1,
+) {
+  return planD1AuditMutationBudget({
+    mutationStatementCount: 1, mutationAssertionCount: 1,
+    preMutationAssertionCount: 4, auditEntryCount: 1, distinctActorCount: 1,
+    actorXValidationQueryCount,
+    callerQueryCount: callerQueryCountBeforeRead + XID_SLOT_BIND_AUTHORITY_READS + 2,
+  });
+}
 
 /**
  * Staged, one-page atomic assembly. Derive all assertions, rows and queue
@@ -3251,16 +3280,8 @@ export async function prepareXIdSlotBindAtomicPage(
     return { kind: "deferred", reason: "invalid_input" };
   }
   const actorXValidationQueryCount = actorXUserId === null ? 0 : 1;
-  const preMutationAssertionCount = 3;
-  // One slot UPDATE, one queue UPSERT, one build-generation UPDATE; all
-  // three have changes assertions. Admission is deliberately conservative
-  // even if the page is empty or the authority read stops early.
-  const callerQueryCount = callerQueryCountBeforeAuthority + XID_SLOT_BIND_ATOMIC_PAGE_READS;
-  if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
-    mutationStatementCount: 3, mutationAssertionCount: 3,
-    preMutationAssertionCount, auditEntryCount: 1, distinctActorCount: 1,
-    actorXValidationQueryCount, callerQueryCount,
-  }).withinLimit) return { kind: "deferred", reason: "budget" };
+  const pageAdmission = planXIdSlotBindPageAdmission(callerQueryCountBeforeAuthority, actorXValidationQueryCount);
+  if (!pageAdmission.withinLimit) return { kind: "deferred", reason: "budget" };
 
   try {
     const ready = await prepareXIdSlotBindAuthorityWithAssertions(db, request);
@@ -3274,10 +3295,10 @@ export async function prepareXIdSlotBindAtomicPage(
     const page = await prepareXIdSlotBindCandidatePage(db, {
       requestedAuthUserId: request.requested_by_auth_user_id,
       authority: ready.authority,
-      maxRowsPerChunk: 3,
+      maxRowsPerChunk: XID_SLOT_BIND_MAX_ROWS_PER_CHUNK,
       actorXValidationQueryCount,
       callerQueryCountBeforePage: callerQueryCountBeforeAuthority + XID_SLOT_BIND_AUTHORITY_READS,
-      preMutationAssertionCount,
+      preMutationAssertionCount: XID_SLOT_BIND_PAGE_ASSERTIONS,
     });
     if (page.kind !== "planned") return page;
     const plan = planXIdSlotBindSnapshotPage(db, {
@@ -3297,7 +3318,7 @@ export async function prepareXIdSlotBindAtomicPage(
       mutationStatements: [...plan.mutationStatements, ...queue.statements],
       expectedMutationChanges: [...plan.expectedMutationChanges, ...queue.expectedChanges],
       audits: plan.audits,
-      callerQueryCount,
+      callerQueryCount: pageAdmission.callerQueryCount,
       staticRebuildWakeSource: "admin",
     };
     // Check the actual assembled statement/audit count as well as admission.
@@ -3478,13 +3499,10 @@ export async function prepareXIdSlotBindGuardedCompletion(
       !Number.isSafeInteger(callerQueryCountBeforeRead) || callerQueryCountBeforeRead < 0) {
     return { kind: "deferred", reason: "invalid_input" };
   }
-  const callerQueryCount = callerQueryCountBeforeRead + XID_SLOT_BIND_AUTHORITY_READS + 2;
-  if (callerQueryCount > D1_MAX_BATCH_QUERIES || !planD1AuditMutationBudget({
-    mutationStatementCount: 1, mutationAssertionCount: 1,
-    preMutationAssertionCount: 4, auditEntryCount: 1, distinctActorCount: 1,
-    actorXValidationQueryCount: actorXUserId === null ? 0 : 1,
-    callerQueryCount,
-  }).withinLimit) return { kind: "deferred", reason: "budget" };
+  const completionAdmission = planXIdSlotBindCompletionAdmission(
+    callerQueryCountBeforeRead, actorXUserId === null ? 0 : 1,
+  );
+  if (!completionAdmission.withinLimit) return { kind: "deferred", reason: "budget" };
 
   let current: XIdLinkApprovalRequestRow | null;
   try {
@@ -3556,7 +3574,7 @@ export async function prepareXIdSlotBindGuardedCompletion(
         db.update(xIdentityRequests).set(update).where(stagedXIdSlotBindRequestCas(current)),
       ],
       preMutationAssertions: [marker, ...ready.preMutationAssertions, absence],
-      callerQueryCount,
+      callerQueryCount: completionAdmission.callerQueryCount,
     };
     if (!planAtomicAuditMutationBudget(mutation).withinLimit) return { kind: "deferred", reason: "budget" };
     return { kind: "prepared", mutation };
@@ -3711,6 +3729,17 @@ export async function executeXIdSlotBindContinuation(
   if (attempt.kind === "already_complete") return { kind: "complete" };
   if (attempt.kind !== "prepared") return attempt;
   const callerQueryCountBeforeAuthority = planAtomicAuditMutationBudget(attempt.mutation).totalQueryCount;
+  const actorXValidationQueryCount = input.actorXUserId === null ? 0 : 1;
+  const pageAdmission = planXIdSlotBindPageAdmission(callerQueryCountBeforeAuthority, actorXValidationQueryCount);
+  // Before taking the token, reserve whichever path a fresh page can take:
+  // one slot chunk or an empty probe followed by guarded completion.
+  const callerQueryCountBeforeCompletion = pageAdmission.callerQueryCount;
+  const completionAdmission = planXIdSlotBindCompletionAdmission(
+    callerQueryCountBeforeCompletion, actorXValidationQueryCount,
+  );
+  if (!pageAdmission.withinLimit || !completionAdmission.withinLimit) {
+    return { kind: "deferred", reason: "budget" };
+  }
   try {
     await mutateWithAudit(db, attempt.mutation);
   } catch {
@@ -3733,7 +3762,7 @@ export async function executeXIdSlotBindContinuation(
   const completion = await executeXIdSlotBindGuardedCompletion(db, {
     ...input,
     expectedToken: attempt.token,
-    callerQueryCountBeforeRead: callerQueryCountBeforeAuthority + XID_SLOT_BIND_ATOMIC_PAGE_READS,
+    callerQueryCountBeforeRead: callerQueryCountBeforeCompletion,
   });
   if (completion.kind === "outcome_unknown") return { kind: "outcome_unknown", stage: "completion" };
   if (completion.kind === "committed") return { kind: "complete" };

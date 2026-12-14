@@ -2709,6 +2709,81 @@ test("SA-090 decision host commits approval and durable pending work without inl
   }
 });
 
+test("SA-090 continuation reserves both page outcomes before writing the attempt", async () => {
+  for (const { actorUserId, actorXUserId, maxCallerQueries } of [
+    { actorUserId: "u_admin", actorXUserId: null, maxCallerQueries: 24 },
+    { actorUserId: "u_multi", actorXUserId: "x_staff", maxCallerQueries: 22 },
+  ]) {
+    for (const empty of [false, true]) {
+      const sqlite = createSqlite();
+      try {
+        seedChapterWorld(sqlite);
+        insert(sqlite, "x_identity_requests", {
+          id: "budget-bind", request_type: "existing_link", requested_by_auth_user_id: "u_owner",
+          requested_x_id: "x_owner", status: "approved", slot_bind_status: "pending",
+          requested_at: 10, updated_at: 10, slot_bind_updated_at: 10,
+        });
+        if (!empty) {
+          for (let index = 0; index < 3; index++) {
+            insert(sqlite, "slots", {
+              id: "budget-slot-" + index, event_id: "ev1", reserved_by_user_id: "u_owner",
+              reserved_x_id_snapshot: "x_owner", status: "reserved",
+              sort_order: index, start_time: index, updated_at: 10, version: 1,
+            });
+          }
+        }
+        const marker = () => sqlite.prepare(
+          "SELECT slot_bind_status, slot_bind_attempt_count, slot_bind_updated_at FROM x_identity_requests WHERE id='budget-bind'",
+        ).get();
+        const auditCount = () => sqlite.prepare("SELECT count(*) AS n FROM audit_logs").get().n;
+        const initial = marker();
+        let wakeLoads = 0;
+        async function invoke(reserve) {
+          const d1 = atomicD1(sqlite);
+          const outcome = await executeXIdSlotBindContinuation(drizzle(d1), {
+            requestId: "budget-bind", actorUserId, actorXUserId, now: 20,
+            callerQueryCountBeforeRead: reserve,
+            loadWakeHost: async () => {
+              wakeLoads++;
+              return { readEnv: () => null, readWaitUntil: () => null, readKv: () => null };
+            },
+          });
+          return { outcome, reads: d1.stats.reads, batches: d1.stats.batches, statements: d1.stats.batchStatements };
+        }
+        // The one-over case can afford a page write, but not an empty page
+        // followed by the fresh guarded completion. A much larger reserve
+        // can still afford the attempt alone.
+        for (const reserve of [40, maxCallerQueries + 1]) {
+          assert.deepEqual(await invoke(reserve), {
+            outcome: { kind: "deferred", reason: "budget" }, reads: 1, batches: 0, statements: 0,
+          });
+          assert.deepEqual(marker(), initial);
+          assert.equal(auditCount(), 0);
+          assert.equal(wakeLoads, 0);
+        }
+        const admitted = await invoke(maxCallerQueries);
+        assert.equal(admitted.outcome.kind, empty ? "complete" : "progress");
+        assert.equal(admitted.batches, 2);
+        const total = maxCallerQueries + admitted.reads + admitted.statements;
+        assert.equal(total, empty ? 50 : 48);
+        assert.equal(marker().slot_bind_attempt_count, 1);
+        assert.equal(marker().slot_bind_status, empty ? "complete" : "pending");
+        assert.equal(auditCount(), empty ? 2 : 4);
+        if (empty) {
+          // A terminal marker is still observable without reserving another
+          // page or reopening the work.
+          assert.deepEqual(await invoke(40), {
+            outcome: { kind: "complete" }, reads: 1, batches: 0, statements: 0,
+          });
+          assert.equal(auditCount(), 2);
+        }
+      } finally {
+        sqlite.close();
+      }
+    }
+  }
+});
+
 test("SA-090 separate continuation resumes approved work after an ambiguous attempt, page and completion", async (t) => {
   const sqlite = createSqlite();
   try {
