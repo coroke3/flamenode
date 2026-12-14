@@ -638,10 +638,10 @@ test("MIG-0715 U03: preview changes preserve pending and retired write lifecycle
 });
 
 async function setInput(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value").set;
+  const propsKey = Object.keys(input).find((k) => k.startsWith("__reactProps$"));
+  assert.ok(propsKey, "expected React props on controlled input");
   await act(async () => {
-    setter.call(input, value);
-    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    input[propsKey].onChange({ target: { value } });
   });
   await flush();
 }
