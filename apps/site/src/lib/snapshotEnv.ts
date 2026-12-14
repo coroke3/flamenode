@@ -133,7 +133,9 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
         if (!isInsideSnapshotRoot(pinnedRoot.realRoot, actualFile) || !fs.statSync(actualFile).isFile()) {
           return null;
         }
-        return readBoundedSnapshotFile(actualFile);
+        const bytes = readBoundedSnapshotFile(actualFile);
+        assertSnapshotRootUnchanged(root, pinnedRoot);
+        return bytes;
       },
     },
     options: { manifest, generation },

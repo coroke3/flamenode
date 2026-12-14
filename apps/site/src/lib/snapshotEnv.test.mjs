@@ -325,3 +325,55 @@ test("snapshot manifest rejects duplicate policy members before any snapshot acc
     assert.deepEqual(access.options.manifest.allowedKeys, []);
   });
 });
+
+test("snapshot adapter fails closed when physical root swaps or vanishes during bounded file read", async t => {
+  await fixture(async ({ temp, root, access }) => {
+    const key = "snapshot/video/public.json";
+    const actualFile = fs.realpathSync(path.join(root, key));
+    const altRoot = path.join(temp, "public-swapped");
+    const displaced = path.join(temp, "public-displaced");
+    fs.mkdirSync(path.join(altRoot, "snapshot", "video"), { recursive: true });
+    fs.writeFileSync(path.join(altRoot, "snapshot", "video", "public.json"), '{"ok":"swapped"}');
+
+    // Case 1: same-path in-place root swap right before openSync (after pre-read root check).
+    const open = fs.openSync;
+    let swapped = false;
+    const openSpy = t.mock.method(fs, "openSync", (file, flags, ...args) => {
+      if (file === actualFile && !swapped) {
+        fs.renameSync(root, displaced);
+        fs.renameSync(altRoot, root);
+        swapped = true;
+      }
+      return open(file, flags, ...args);
+    });
+    try {
+      await assert.rejects(() => access.source.read(key), /Snapshot root changed during build/);
+      assert.equal(swapped, true);
+    } finally {
+      openSpy.mock.restore();
+      if (fs.existsSync(root) && !fs.existsSync(altRoot)) fs.renameSync(root, altRoot);
+      if (fs.existsSync(displaced) && !fs.existsSync(root)) fs.renameSync(displaced, root);
+    }
+
+    // Case 2: physical root moved away during readSync before bytes are returned.
+    const read = fs.readSync;
+    let moved = false;
+    const readSpy = t.mock.method(fs, "readSync", (...args) => {
+      const count = read(...args);
+      if (!moved) {
+        fs.renameSync(root, displaced);
+        moved = true;
+      }
+      return count;
+    });
+    try {
+      await assert.rejects(() => access.source.read(key), /Snapshot root is unreadable/);
+      assert.equal(moved, true);
+    } finally {
+      readSpy.mock.restore();
+      if (fs.existsSync(displaced) && !fs.existsSync(root)) fs.renameSync(displaced, root);
+    }
+
+    assert.equal(new TextDecoder().decode(await access.source.read(key)), '{"ok":true}');
+  });
+});
