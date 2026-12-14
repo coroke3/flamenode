@@ -5,11 +5,18 @@ import { seed } from "./support/adminReadSeed.mjs";
 
 if (runUnderRootTsx(import.meta.url)) {
   const { app } = await import("../src/app.ts");
+  const { AuditMutationError } = await import("@flamenode/server-core/audit/mutate");
   const {
     beginAdminVideoOperation,
     hasInFlightAdminVideoOperation,
     waitForAdminVideoOperations,
   } = await import("../src/lib/adminVideoOperationBarrier.ts");
+  const { isMutationConflictError: isModerationConflictError } = await import(
+    "../src/routes/admin/moderation.ts"
+  );
+  const { isMutationConflictError: isVideoStatusConflictError } = await import(
+    "../src/routes/admin/videoStatus.ts"
+  );
 
   const SECRET = "test-secret-mig-0729-concurrency";
   const SITE = "https://example.test";
@@ -590,5 +597,128 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(fallbackRes.body.ok, true);
     assert.equal(fallbackRes.body.nextHref, "/admin/videos?status=review&event=a-open");
     assert.equal(fallbackRes.body.pendingPublicReflection, true);
+  });
+
+  test("isMutationConflictError maps genuine conflicts to true and excludes non-conflict AuditMutationError", () => {
+    for (const isConflict of [isModerationConflictError, isVideoStatusConflictError]) {
+      assert.equal(isConflict(new Error("D1_ERROR: malformed JSON")), true);
+      assert.equal(
+        isConflict(new Error("UNIQUE constraint failed: video_moderation_cases.id")),
+        true,
+      );
+      assert.equal(
+        isConflict(new AuditMutationError("UNIQUE constraint failed: video_moderation_cases.id")),
+        true,
+      );
+      assert.equal(
+        isConflict(Object.assign(new AuditMutationError("cas conflict"), { status: 409 })),
+        true,
+      );
+      assert.equal(
+        isConflict(Object.assign(new AuditMutationError("cas conflict"), { code: "CONFLICT" })),
+        true,
+      );
+      assert.equal(
+        isConflict(Object.assign(new AuditMutationError("cas conflict"), { reason: "conflict" })),
+        true,
+      );
+      assert.equal(
+        isConflict(
+          Object.assign(new AuditMutationError("wrapped batch failure"), {
+            cause: new Error("D1_ERROR: malformed JSON"),
+          }),
+        ),
+        true,
+      );
+
+      assert.equal(
+        isConflict(
+          new AuditMutationError("D1 statement 1 のbind数 101 が上限 100 を超えます。"),
+        ),
+        false,
+      );
+      assert.equal(
+        isConflict(
+          new AuditMutationError(
+            "監査前処理と D1 batch の query 数が上限を超えるため拒否しました（caller0 + 前処理2 + batch50/50）。",
+          ),
+        ),
+        false,
+      );
+      assert.equal(
+        isConflict(
+          new AuditMutationError("テーブル「videos」の監査ログを作成できません。"),
+        ),
+        false,
+      );
+      assert.equal(
+        isConflict(new AuditMutationError("原子的監査 mutation に本体 SQL がありません。")),
+        false,
+      );
+      assert.equal(isConflict(new Error("simulated D1 failure")), false);
+      assert.equal(isConflict(null), false);
+      assert.equal(isConflict("malformed JSON"), false);
+    }
+  });
+
+  test("non-conflict AuditMutationError returns 500 while conflict AuditMutationError returns 409 on status and moderation routes", async () => {
+    const sqlite = createSqlite();
+    seed(sqlite);
+
+    const d1BindLimit = createControlledD1(sqlite, {
+      async onBatch() {
+        throw new AuditMutationError("D1 statement 1 のbind数 101 が上限 100 を超えます。");
+      },
+    });
+    const statusNonConflict = await postJson(
+      "/api/admin/videos/av-pending-1/status",
+      { video_id: "av-pending-1", status: "public", reason: "bind limit check" },
+      d1BindLimit,
+    );
+    assert.equal(statusNonConflict.status, 500);
+    assert.equal(statusNonConflict.body.ok, false);
+
+    const d1BudgetLimit = createControlledD1(sqlite, {
+      async onBatch() {
+        throw new AuditMutationError(
+          "監査前処理と D1 batch の query 数が上限を超えるため拒否しました（caller0 + 前処理2 + batch50/50）。",
+        );
+      },
+    });
+    const moderationNonConflict = await postJson(
+      "/api/admin/moderation/cases",
+      { video_id: "av-pending-2", case_type: "operator", public_reason: "budget limit check" },
+      d1BudgetLimit,
+    );
+    assert.equal(moderationNonConflict.status, 500);
+    assert.equal(moderationNonConflict.body.ok, false);
+
+    const d1ConflictUnique = createControlledD1(sqlite, {
+      async onBatch() {
+        throw new AuditMutationError("UNIQUE constraint failed: videos.id");
+      },
+    });
+    const statusConflict = await postJson(
+      "/api/admin/videos/av-pending-1/status",
+      { video_id: "av-pending-1", status: "public", reason: "unique conflict" },
+      d1ConflictUnique,
+    );
+    assert.equal(statusConflict.status, 409);
+    assert.equal(statusConflict.body.ok, false);
+    assert.equal(statusConflict.body.retryable, true);
+
+    const d1ConflictStatus = createControlledD1(sqlite, {
+      async onBatch() {
+        throw Object.assign(new AuditMutationError("concurrent update"), { status: 409 });
+      },
+    });
+    const moderationConflict = await postJson(
+      "/api/admin/moderation/cases",
+      { video_id: "av-pending-2", case_type: "operator", public_reason: "status 409 conflict" },
+      d1ConflictStatus,
+    );
+    assert.equal(moderationConflict.status, 409);
+    assert.equal(moderationConflict.body.ok, false);
+    assert.equal(moderationConflict.body.retryable, true);
   });
 }

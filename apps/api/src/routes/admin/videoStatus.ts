@@ -5,7 +5,7 @@ import {
   validateAdminVideoStatusInput,
   validateVideoPublicEligibility,
 } from "@flamenode/domain/video";
-import { AuditMutationError, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
+import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { generateId } from "@flamenode/server-core/id";
 import {
   buildInsertOpenModerationCaseStatement,
@@ -84,13 +84,33 @@ async function resolveApproveAndNextHref(
     : "/admin/videos?status=review";
 }
 
-/** D1 surfaces `assertChanges()` (`json_extract` on invalid JSON) as malformed JSON; also handle UNIQUE conflicts. */
-function isMutationConflictError(error: unknown): boolean {
-  if (error instanceof AuditMutationError) return true;
+const MUTATION_CONFLICT_MESSAGE_RE = /malformed JSON|UNIQUE constraint failed/i;
+const MUTATION_CONFLICT_CODES = new Set(["CONFLICT", "MUTATION_CONFLICT", "SQLITE_CONSTRAINT_UNIQUE"]);
+
+function hasConflictMetadata(error: Error): boolean {
+  const meta = error as { status?: unknown; code?: unknown; reason?: unknown };
+  if (meta.status === 409) return true;
+  if (typeof meta.code === "string" && MUTATION_CONFLICT_CODES.has(meta.code.toUpperCase())) return true;
+  if (typeof meta.reason === "string" && meta.reason.toLowerCase() === "conflict") return true;
+  return false;
+}
+
+/**
+ * Narrow 409 Conflict classification to genuine commit-time concurrency/CAS/uniqueness conflicts:
+ * - D1 `assertChanges()` (`json_extract` on invalid JSON -> `malformed JSON`) or `UNIQUE constraint failed`
+ *   on the error or its `cause` (including conflict-wrapped `AuditMutationError`), or
+ * - explicit conflict metadata (`status: 409`, `code: "CONFLICT" | "MUTATION_CONFLICT" | "SQLITE_CONSTRAINT_UNIQUE"`, `reason: "conflict"`).
+ * Non-conflict `AuditMutationError`s (e.g. D1 bind-limit / query-budget / audit-preparation failures)
+ * return false so routes surface HTTP 500 instead of misclassifying them as 409 Conflict.
+ */
+export function isMutationConflictError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  if (/malformed JSON|UNIQUE constraint failed/i.test(error.message)) return true;
+  if (hasConflictMetadata(error) || MUTATION_CONFLICT_MESSAGE_RE.test(error.message)) return true;
   const cause = (error as { cause?: unknown }).cause;
-  return cause instanceof Error && /malformed JSON|UNIQUE constraint failed/i.test(cause.message);
+  return (
+    cause instanceof Error &&
+    (hasConflictMetadata(cause) || MUTATION_CONFLICT_MESSAGE_RE.test(cause.message))
+  );
 }
 
 export const adminVideoStatusRoutes = new Hono<AppEnv>();

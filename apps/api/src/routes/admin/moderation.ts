@@ -15,7 +15,7 @@ import {
  *   cache invalidation / notification outbox via `videoTransitionHost.ts` (Queue wake suppressed per D-13-41).
  *   Until then, `pendingPublicReflection: true` signals that post-commit public reflection is pending `#523`.
  */
-import { AuditMutationError, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
+import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { generateId } from "@flamenode/server-core/id";
 import {
   buildInsertOpenModerationCaseStatement,
@@ -32,13 +32,33 @@ import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "./bod
 
 const ALLOWED_CASE_TYPES = new Set<string>(["rights", "duplicate", "void", "x_reapply", "operator"]);
 
-/** D1 surfaces `assertChanges()` (`json_extract` on invalid JSON) as malformed JSON; also handle UNIQUE conflicts. */
-function isMutationConflictError(error: unknown): boolean {
-  if (error instanceof AuditMutationError) return true;
+const MUTATION_CONFLICT_MESSAGE_RE = /malformed JSON|UNIQUE constraint failed/i;
+const MUTATION_CONFLICT_CODES = new Set(["CONFLICT", "MUTATION_CONFLICT", "SQLITE_CONSTRAINT_UNIQUE"]);
+
+function hasConflictMetadata(error: Error): boolean {
+  const meta = error as { status?: unknown; code?: unknown; reason?: unknown };
+  if (meta.status === 409) return true;
+  if (typeof meta.code === "string" && MUTATION_CONFLICT_CODES.has(meta.code.toUpperCase())) return true;
+  if (typeof meta.reason === "string" && meta.reason.toLowerCase() === "conflict") return true;
+  return false;
+}
+
+/**
+ * Narrow 409 Conflict classification to genuine commit-time concurrency/CAS/uniqueness conflicts:
+ * - D1 `assertChanges()` (`json_extract` on invalid JSON -> `malformed JSON`) or `UNIQUE constraint failed`
+ *   on the error or its `cause` (including conflict-wrapped `AuditMutationError`), or
+ * - explicit conflict metadata (`status: 409`, `code: "CONFLICT" | "MUTATION_CONFLICT" | "SQLITE_CONSTRAINT_UNIQUE"`, `reason: "conflict"`).
+ * Non-conflict `AuditMutationError`s (e.g. D1 bind-limit / query-budget / audit-preparation failures)
+ * return false so routes surface HTTP 500 instead of misclassifying them as 409 Conflict.
+ */
+export function isMutationConflictError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  if (/malformed JSON|UNIQUE constraint failed/i.test(error.message)) return true;
+  if (hasConflictMetadata(error) || MUTATION_CONFLICT_MESSAGE_RE.test(error.message)) return true;
   const cause = (error as { cause?: unknown }).cause;
-  return cause instanceof Error && /malformed JSON|UNIQUE constraint failed/i.test(cause.message);
+  return (
+    cause instanceof Error &&
+    (hasConflictMetadata(cause) || MUTATION_CONFLICT_MESSAGE_RE.test(cause.message))
+  );
 }
 
 function isAllowedCaseType(value: string): value is ModerationCaseRow["case_type"] {
