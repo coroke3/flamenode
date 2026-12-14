@@ -1888,7 +1888,7 @@ export function createXIdLinkRejectionSnapshotPorts(
   };
 }
 
-const XID_APPROVAL_SNAPSHOT_WIRE_BYTES = XID_SLOT_BIND_PAGE_WIRE_BYTES;
+const XID_APPROVAL_SNAPSHOT_WIRE_BYTES = 58 * 1024;
 const MAX_APPROVAL_RES_ROWS = 32;
 const MAX_APPROVAL_X_USER_ROWS = 16;
 const MAX_APPROVAL_SIBLING_PENDINGS = 16;
@@ -3182,7 +3182,7 @@ export function buildXIdSlotBindCandidateQuery(
  * SELECT, order and limit; do not filter a malformed selected row or
  * accidentally turn an over-budget page into an authoritative empty page.
  */
-const XID_SLOT_BIND_PAGE_WIRE_BYTES = 58 * 1024;
+const XID_SLOT_BIND_PAGE_WIRE_BYTES = XID_APPROVAL_SNAPSHOT_WIRE_BYTES;
 function buildStagedXIdSlotBindCandidateQuery(
   db: ServerCoreDb,
   args: XIdSlotBindCandidateScope,
