@@ -217,9 +217,12 @@ export const EditPermissionsResponseSchema = z.discriminatedUnion("kind", [
  * Paging contract: `readScope` is computed from the authenticated user, resolved active X ID, video ID / updated_at, access flags
  * and ordered attached/primary event IDs already loaded by the edit read. Every continuation page must present the same token; a
  * missing, repeated or changed token is 409 `read_scope_changed` with private/no-store headers. This is a deterministic drift guard.
- * The first page also returns `optionsSnapshotAt`, a server-selected Unix-second timestamp used for every accepting-event time
- * predicate; the SPA reuses it unchanged on continuation pages. This prevents time-window membership from shifting between OFFSET
- * pages, but does not freeze mutable event/question/answer rows or claim an atomic D1 snapshot. `attachedOptionsTruncated` is authoritative
+ * The first page also returns `optionsSnapshotAt` (a server-selected Unix-second timestamp used for every accepting-event time
+ * predicate) and `optionsScope` (a SHA-256 fingerprint binding `readScope`, `optionsSnapshotAt`, `attachedOptionsTruncated`,
+ * all reachable accepting and attached events, their custom/stage questions, and the video's custom answers). Every continuation
+ * page (`offset > 0`) must present matching `readScope`, `optionsSnapshotAt`, and `optionsScope`; any mid-traversal mutation
+ * across events, questions, answers, visibility, or cutoff returns 409 `read_scope_changed` with `Cache-Control: private, no-store`
+ * so the SPA discards partial traversal state. `attachedOptionsTruncated` is authoritative
  * on every page; it is true when a 101st attached event exists. The API still returns at most 100 attached options, only on page zero.
  * The SPA must reject the entire traversal if any page reports overflow.
  * `stagePermissionAnswers`, `softwareSuggestions`, `iconCandidates` and `channelCandidates` are authoritative on the FIRST page
@@ -235,6 +238,8 @@ export const EditFormOptionsResponseSchema = z.discriminatedUnion("kind", [
     readScope: z.string().regex(/^[a-f0-9]{64}$/),
     /** Server-selected Unix-second accepting-event time anchor from page zero; reused by all continuation pages. */
     optionsSnapshotAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    /** SHA-256 coherence fingerprint covering readScope, optionsSnapshotAt, reachable/attached events, questions, and answers. */
+    optionsScope: z.string().regex(/^[a-f0-9]{64}$/),
     /** True on any page when the attached-event sentinel found more than 100 attached events. */
     attachedOptionsTruncated: z.boolean(),
     eventOptions: z.array(SlottedEventOptionSchema),

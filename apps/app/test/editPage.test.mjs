@@ -9,6 +9,7 @@ const { flushSync } = await import("react-dom");
 const { createRoot } = await import("react-dom/client");
 const READ_SCOPE = "a".repeat(64);
 const OPTIONS_SNAPSHOT_AT = 1_700_000_000;
+const OPTIONS_SCOPE = "c".repeat(64);
 const NO_ATTACHMENTS = { eventIds: [], events: [] };
 const { MemoryRouter } = await import("react-router-dom");
 
@@ -57,7 +58,7 @@ const editPage = (over = {}) => ({
   permissionSummary: null, collabTruncated: false, ...over,
 });
 const options = (over = {}) => ({
-  kind: "ready", readScope: READ_SCOPE, optionsSnapshotAt: OPTIONS_SNAPSHOT_AT, attachedOptionsTruncated: false, eventOptions: [], truncated: false, nextOffset: null, customAnswers: {},
+  kind: "ready", readScope: READ_SCOPE, optionsSnapshotAt: OPTIONS_SNAPSHOT_AT, optionsScope: OPTIONS_SCOPE, attachedOptionsTruncated: false, eventOptions: [], truncated: false, nextOffset: null, customAnswers: {},
   customAnswersTruncated: false, stagePermissionAnswers: null, softwareSuggestions: [], iconCandidates: [],
   channelCandidates: [], ...over,
 });
@@ -274,8 +275,8 @@ test("options aggregate cursors 0, 1 and 101 in order, including an empty page a
   });
   assert.deepEqual(calls, [
     ["/api/personal/edit/video-1/form-options?privileged=event", signal],
-    [`/api/personal/edit/video-1/form-options?privileged=event&offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`, signal],
-    [`/api/personal/edit/video-1/form-options?privileged=event&offset=101&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`, signal],
+    [`/api/personal/edit/video-1/form-options?privileged=event&offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`, signal],
+    [`/api/personal/edit/video-1/form-options?privileged=event&offset=101&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`, signal],
   ]);
 });
 
@@ -398,7 +399,7 @@ test("form-options traversal binds every page to the edit-page scope and rejects
   assert.deepEqual(await changedContinuation.getFormOptions("video-1", "normal", READ_SCOPE, signal, NO_ATTACHMENTS), { status: "unavailable" });
   assert.deepEqual(paths, [
     "/api/personal/edit/video-1/form-options",
-    `/api/personal/edit/video-1/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`,
+    `/api/personal/edit/video-1/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`,
   ]);
 });
 
@@ -413,7 +414,35 @@ test("options continuation rejects a changed accepting-time anchor", async () =>
   assert.deepEqual(await api.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS), { status: "unavailable" });
   assert.deepEqual(paths, [
     "/api/personal/edit/video-1/form-options",
-    "/api/personal/edit/video-1/form-options?offset=1&readScope=" + READ_SCOPE + "&optionsSnapshotAt=" + OPTIONS_SNAPSHOT_AT,
+    "/api/personal/edit/video-1/form-options?offset=1&readScope=" + READ_SCOPE + "&optionsSnapshotAt=" + OPTIONS_SNAPSHOT_AT + "&optionsScope=" + OPTIONS_SCOPE,
+  ]);
+});
+
+test("options continuation rejects a changed optionsScope or 409 read_scope_changed and discards partial traversal", async () => {
+  const changedPaths = [];
+  const changedApi = createVideoEditApi(async (path) => {
+    changedPaths.push(path);
+    return json(offsetOf(path) === 0
+      ? options({ eventOptions: [eventOption("first")], truncated: true, nextOffset: 1 })
+      : options({ eventOptions: [eventOption("second")], optionsScope: "d".repeat(64) }));
+  });
+  assert.deepEqual(await changedApi.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS), { status: "unavailable" });
+  assert.deepEqual(changedPaths, [
+    "/api/personal/edit/video-1/form-options",
+    `/api/personal/edit/video-1/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`,
+  ]);
+
+  const conflictPaths = [];
+  const conflictApi = createVideoEditApi(async (path) => {
+    conflictPaths.push(path);
+    return offsetOf(path) === 0
+      ? json(options({ eventOptions: [eventOption("first")], truncated: true, nextOffset: 1 }))
+      : json({ error: "read_scope_changed" }, 409);
+  });
+  assert.deepEqual(await conflictApi.getFormOptions("video-1", "normal", READ_SCOPE, new AbortController().signal, NO_ATTACHMENTS), { status: "unavailable" });
+  assert.deepEqual(conflictPaths, [
+    "/api/personal/edit/video-1/form-options",
+    `/api/personal/edit/video-1/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`,
   ]);
 });
 
@@ -468,7 +497,7 @@ test("edit pages keep the same requested mode through options continuation befor
   const { container, render } = await mountEdit(t, api, { search: "?privileged=event&ignored=1" });
   assert.deepEqual(calls.map(([path]) => path), [
     "/api/personal/edit/video-1?privileged=event", "/api/personal/edit/video-1/form-options?privileged=event",
-    `/api/personal/edit/video-1/form-options?privileged=event&offset=100&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`,
+    `/api/personal/edit/video-1/form-options?privileged=event&offset=100&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`,
   ]);
   assert.ok(calls.every(([, signal]) => signal === calls[0][1]));
   assert.equal(container.querySelector("h1").textContent, "既存作品");
@@ -510,6 +539,7 @@ test("a failing options continuation suppresses private data and preserves disti
     [() => json({ error: "not_found" }, 404), /ページが見つかりません/],
     [() => json({}, 404), /画面の表示中に問題が発生しました/],
     [() => json({ kind: "no_access" }), /画面の表示中に問題が発生しました/],
+    [() => json({ error: "read_scope_changed" }, 409), /画面の表示中に問題が発生しました/],
     [() => json({ error: "unavailable" }, 503), /画面の表示中に問題が発生しました/],
     [() => json(options({ customAnswersTruncated: true, truncated: true, nextOffset: 2 })), /画面の表示中に問題が発生しました/],
     [() => json(options({ stagePermissionAnswers: '{"version":1,"answers":[{"id":"stage_permission","label":"Stage","value":"yes"}]}', truncated: true, nextOffset: 2 })), /画面の表示中に問題が発生しました/],
@@ -769,7 +799,7 @@ test("identity, video, mode and client changes hide snapshots and stop stale rea
   assert.equal(calls.length, 5, "the next options request waits for the first response");
   await resolve(4, options({ truncated: true, nextOffset: 1 }));
   loading();
-  assert.equal(calls[5].path, `/api/personal/edit/video-2/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`);
+  assert.equal(calls[5].path, `/api/personal/edit/video-2/form-options?offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`);
   await render({ search: "?privileged=event" }, () => {
     loading();
     assert.equal(calls[5].signal.aborted, true, "abort before the mode commit's passive effects");
@@ -785,7 +815,7 @@ test("identity, video, mode and client changes hide snapshots and stop stale rea
   assert.equal(calls[7].signal.aborted, true);
   await resolve(8, second);
   await resolve(9, options({ truncated: true, nextOffset: 1 }));
-  assert.equal(calls[10].path, `/api/personal/edit/video-2/form-options?privileged=event&offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}`);
+  assert.equal(calls[10].path, `/api/personal/edit/video-2/form-options?privileged=event&offset=1&readScope=${READ_SCOPE}&optionsSnapshotAt=${OPTIONS_SNAPSHOT_AT}&optionsScope=${OPTIONS_SCOPE}`);
   await render({ api: createVideoEditApi(() => new Promise(() => {})) }, () => {
     loading();
     assert.equal(calls[10].signal.aborted, true, "abort before the client commit's passive effects");

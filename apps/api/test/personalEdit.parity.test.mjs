@@ -60,6 +60,7 @@ if (runUnderRootTsx(import.meta.url)) {
     if (copy && typeof copy === "object" && !Array.isArray(copy)) {
       delete copy.readScope;
       delete copy.optionsSnapshotAt;
+      delete copy.optionsScope;
       delete copy.attachedOptionsTruncated;
     }
     return copy;
@@ -757,12 +758,13 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
   // ---------------- U02b: GET /api/personal/edit/:id/form-options ----------------
-  const formUrl = (id, mode, offset, readScope, optionsSnapshotAt) => {
+  const formUrl = (id, mode, offset, readScope, optionsSnapshotAt, optionsScope) => {
     const query = [
       mode === undefined ? null : `privileged=${mode}`,
       offset === undefined ? null : `offset=${offset}`,
       readScope === undefined ? null : `readScope=${encodeURIComponent(readScope)}`,
       optionsSnapshotAt === undefined || optionsSnapshotAt === null ? null : `optionsSnapshotAt=${optionsSnapshotAt}`,
+      optionsScope === undefined ? null : `optionsScope=${encodeURIComponent(optionsScope)}`,
     ].filter(Boolean).join("&");
     return `/api/personal/edit/${encodeURIComponent(id)}/form-options${query ? `?${query}` : ""}`;
   };
@@ -895,7 +897,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(first.body.nextOffset, 100);
       assert.equal(first.body.eventOptions[0].id, "ee1");
       assert.equal(first.body.eventOptions.length, 101);
-      const second = await call(formUrl("ed-own1", undefined, 100, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
+      const second = await call(formUrl("ed-own1", undefined, 100, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
       assert.equal(second.body.truncated, false);
       assert.equal(second.body.nextOffset, null);
       assert.equal(second.body.eventOptions.length, 33);
@@ -903,10 +905,10 @@ if (runUnderRootTsx(import.meta.url)) {
       const seen = [...first.body.eventOptions, ...second.body.eventOptions].map((o) => o.id);
       assert.equal(new Set(seen).size, seen.length);
       assert.equal(seen.length, 134);
-      const clamped = await call(formUrl("ed-own1", undefined, 99999, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
+      const clamped = await call(formUrl("ed-own1", undefined, 99999, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
       assert.equal(clamped.status, 200);
       assert.equal(clamped.body.eventOptions.length, 0);
-      const edge = await call(formUrl("ed-own1", undefined, 900, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
+      const edge = await call(formUrl("ed-own1", undefined, 900, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
       assert.equal(edge.status, 200);
       assert.deepEqual([edge.body.eventOptions.length, edge.body.truncated, edge.body.nextOffset], [0, false, null]);
       for (const r of [first, second]) EditFormOptionsResponseSchema.parse(r.body);
@@ -933,7 +935,7 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(first.body.nextOffset, 100);
 
       Date.now = () => laterAt * 1000;
-      const second = await call(formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
+      const second = await call(formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
       assert.equal(second.status, 200);
       assert.equal(second.body.optionsSnapshotAt, snapshotAt);
       assert.equal(second.body.truncated, false);
@@ -1046,7 +1048,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const kept = first.body.eventOptions.filter((o) => o.id.startsWith("zb")).length;
       assert.ok(kept > 0 && kept < 6);
       assert.equal(first.body.nextOffset, first.body.eventOptions.length - 1, "ee1 (attached only) is not counted");
-      const rest = await call(formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt), "tok-alice");
+      const rest = await call(formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
       assert.equal(rest.status, 200);
       const all = [...first.body.eventOptions, ...rest.body.eventOptions].filter((o) => o.id.startsWith("zb")).map((o) => o.id);
       assert.deepEqual([...new Set(all)], ["zb0", "zb1", "zb2", "zb3", "zb4", "zb5"]);
@@ -1069,7 +1071,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const pages = [];
       let offset = 0;
       for (let guard = 0; guard < 20; guard += 1) {
-        const r = await call(formUrl("ed-own2", undefined, offset, pages[0]?.readScope, pages[0]?.optionsSnapshotAt), "tok-alice");
+        const r = await call(formUrl("ed-own2", undefined, offset, pages[0]?.readScope, pages[0]?.optionsSnapshotAt, pages[0]?.optionsScope), "tok-alice");
         assert.equal(r.status, 200, `offset ${offset}`);
         assert.ok(Buffer.byteLength(r.text) <= 64 * 1024);
         pages.push(r.body);
@@ -1120,7 +1122,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(missing.headers.get("cache-control"), "private, no-store");
 
     const scope = first.body.readScope;
-    const valid = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt), "tok-alice");
+    const valid = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
     assert.equal(valid.status, 200);
     assert.equal(valid.body.readScope, scope);
     assert.equal(valid.body.optionsSnapshotAt, first.body.optionsSnapshotAt);
@@ -1130,7 +1132,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.deepEqual(missingSnapshot.body, { error: "read_scope_changed" });
     assert.equal(missingSnapshot.headers.get("cache-control"), "private, no-store");
 
-    const duplicate = await call(`${formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt)}&readScope=${scope}`, "tok-alice");
+    const duplicate = await call(`${formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt, first.body.optionsScope)}&readScope=${scope}`, "tok-alice");
     assert.equal(duplicate.status, 409, "duplicate continuation scope is ambiguous and fails closed");
     const eventPage = await call(url("ed-staff", "", "event"), "tok-frank");
     const eventOptions = await call(formUrl("ed-staff", "event"), "tok-frank");
@@ -1149,7 +1151,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const scope = first.body.readScope;
       try {
         mutate();
-        const next = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt), "tok-alice");
+        const next = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
         assert.equal(next.status, 409, label);
         assert.deepEqual(next.body, { error: "read_scope_changed" }, label);
         assert.equal(next.headers.get("cache-control"), "private, no-store", label);
@@ -1192,7 +1194,7 @@ if (runUnderRootTsx(import.meta.url)) {
           orig.updated_at,
           `${label} keeps updated_at unchanged`,
         );
-        const cont = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt), "tok-alice");
+        const cont = await call(formUrl("ed-own1", undefined, 100, scope, first.body.optionsSnapshotAt, first.body.optionsScope), "tok-alice");
         assert.equal(cont.status, 409, label);
         assert.deepEqual(cont.body, { error: "read_scope_changed" }, label);
         assert.equal(cont.headers.get("cache-control"), "private, no-store", label);
@@ -1216,7 +1218,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const base = await call(formUrl("ed-own1"), "tok-alice");
     assert.equal(base.status, 200);
     const future = await call(
-      formUrl("ed-own1", undefined, 100, base.body.readScope, base.body.optionsSnapshotAt + 60),
+      formUrl("ed-own1", undefined, 100, base.body.readScope, base.body.optionsSnapshotAt + 60, base.body.optionsScope),
       "tok-alice",
     );
     assert.equal(future.status, 409, "future optionsSnapshotAt");
@@ -1227,6 +1229,183 @@ if (runUnderRootTsx(import.meta.url)) {
     const pageAfter = await call(url("ed-own1", ""), "tok-alice");
     const optsAfter = await call(formUrl("ed-own1"), "tok-alice");
     assert.equal(pageAfter.body.readScope, optsAfter.body.readScope);
+  });
+
+  test("U01b2c mutable event/question/answer coherence fails closed with 409 across page and byte boundaries", async () => {
+    const assertConflict = (res, label) => {
+      assert.equal(res.status, 409, label);
+      assert.deepEqual(res.body, { error: "read_scope_changed" }, label);
+      assert.equal(res.headers.get("cache-control"), "private, no-store", label);
+      assert.deepEqual(
+        { statements: res.stats.statements, batches: res.stats.batches, writes: res.stats.writes },
+        { statements: 3, batches: 0, writes: 0 },
+        label,
+      );
+      assert.ok(res.stats.maxBinds <= 4, label);
+    };
+
+    for (let i = 0; i < 105; i += 1) {
+      sqlite.prepare(
+        "INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES (?, ?, 'public', 1, 1, 100)",
+      ).run(`mc_ev_${String(i).padStart(3, "0")}`, `Coherence ${i}`);
+    }
+    sqlite.prepare(
+      "INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES ('mc_ev_other', 'Other Closed', 'private', 0, NULL, 100)",
+    ).run();
+    sqlite.prepare(
+      "INSERT INTO event_custom_questions (id, event_id, question_key, label, type, required, sort_order, is_active, updated_at) VALUES ('mc_q1', 'mc_ev_102', 'mc_key_1', 'Question 1', 'text', 0, 1, 1, 100)",
+    ).run();
+    sqlite.prepare(
+      "INSERT INTO event_custom_questions (id, event_id, question_key, label, type, required, sort_order, is_active, updated_at) VALUES ('mc_q_outside', 'mc_ev_other', 'mc_key_out', 'Outside Q', 'text', 0, 1, 1, 100)",
+    ).run();
+    sqlite.prepare(
+      "INSERT INTO video_custom_answers (video_id, event_id, question_id, answer_text, answer_json, updated_at) VALUES ('ed-own1', 'mc_ev_102', 'mc_q1', 'initial answer', NULL, 100)",
+    ).run();
+
+    const checkMutation = async (label, mutate, restore) => {
+      const first = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(first.status, 200, `${label}: page 0`);
+      assert.equal(first.body.truncated, true, `${label}: page 0 truncated`);
+      assert.match(first.body.optionsScope, /^[a-f0-9]{64}$/, `${label}: optionsScope format`);
+      const contUrl = formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope);
+      const ok = await call(contUrl, "tok-alice");
+      assert.equal(ok.status, 200, `${label}: stable continuation`);
+      assert.equal(ok.body.optionsScope, first.body.optionsScope, `${label}: stable optionsScope`);
+      try {
+        mutate();
+        const stale = await call(contUrl, "tok-alice");
+        assertConflict(stale, label);
+      } finally {
+        restore();
+      }
+    };
+
+    try {
+      const base = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(base.status, 200);
+      assertConflict(
+        await call(formUrl("ed-own1", undefined, base.body.nextOffset, base.body.readScope, base.body.optionsSnapshotAt), "tok-alice"),
+        "missing optionsScope",
+      );
+      assertConflict(
+        await call(formUrl("ed-own1", undefined, base.body.nextOffset, base.body.readScope, base.body.optionsSnapshotAt, "0".repeat(64)), "tok-alice"),
+        "mismatched optionsScope",
+      );
+      assertConflict(
+        await call(`${formUrl("ed-own1", undefined, base.body.nextOffset, base.body.readScope, base.body.optionsSnapshotAt, base.body.optionsScope)}&optionsScope=${base.body.optionsScope}`, "tok-alice"),
+        "duplicate optionsScope",
+      );
+      assertConflict(
+        await call(formUrl("ed-own1", undefined, base.body.nextOffset, base.body.readScope, base.body.optionsSnapshotAt - 1, base.body.optionsScope), "tok-alice"),
+        "tampered past optionsSnapshotAt",
+      );
+
+      await checkMutation(
+        "unattached eligible event insert",
+        () => sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES ('mc_ev_new', 'New Eligible', 'public', 1, 1, 100)").run(),
+        () => sqlite.prepare("DELETE FROM events WHERE id = 'mc_ev_new'").run(),
+      );
+      await checkMutation(
+        "unattached eligible event update without updated_at bump",
+        () => sqlite.prepare("UPDATE events SET title = 'Edited Title', parts_json = '[\"A\"]' WHERE id = 'mc_ev_102'").run(),
+        () => sqlite.prepare("UPDATE events SET title = 'Coherence 102', parts_json = NULL WHERE id = 'mc_ev_102'").run(),
+      );
+      await checkMutation(
+        "unattached eligible event withdrawn to private",
+        () => sqlite.prepare("UPDATE events SET visibility_status = 'private' WHERE id = 'mc_ev_102'").run(),
+        () => sqlite.prepare("UPDATE events SET visibility_status = 'public' WHERE id = 'mc_ev_102'").run(),
+      );
+      await checkMutation(
+        "unattached eligible event links disabled",
+        () => sqlite.prepare("UPDATE events SET allow_user_video_event_links = 0 WHERE id = 'mc_ev_102'").run(),
+        () => sqlite.prepare("UPDATE events SET allow_user_video_event_links = 1 WHERE id = 'mc_ev_102'").run(),
+      );
+      await checkMutation(
+        "unattached eligible event delete",
+        () => sqlite.prepare("DELETE FROM events WHERE id = 'mc_ev_104'").run(),
+        () => sqlite.prepare("INSERT INTO events (id, title, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES ('mc_ev_104', 'Coherence 104', 'public', 1, 1, 100)").run(),
+      );
+
+      await checkMutation(
+        "question deactivation (is_active 1->0)",
+        () => sqlite.prepare("UPDATE event_custom_questions SET is_active = 0 WHERE id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE event_custom_questions SET is_active = 1 WHERE id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "question label/options edit",
+        () => sqlite.prepare("UPDATE event_custom_questions SET label = 'Changed Label' WHERE id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE event_custom_questions SET label = 'Question 1' WHERE id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "question move between eligible events (old -> new event_id)",
+        () => sqlite.prepare("UPDATE event_custom_questions SET event_id = 'mc_ev_001' WHERE id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE event_custom_questions SET event_id = 'mc_ev_102' WHERE id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "question move out of eligible event to private event",
+        () => sqlite.prepare("UPDATE event_custom_questions SET event_id = 'mc_ev_other' WHERE id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE event_custom_questions SET event_id = 'mc_ev_102' WHERE id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "question move into eligible event from private event",
+        () => sqlite.prepare("UPDATE event_custom_questions SET event_id = 'mc_ev_103' WHERE id = 'mc_q_outside'").run(),
+        () => sqlite.prepare("UPDATE event_custom_questions SET event_id = 'mc_ev_other' WHERE id = 'mc_q_outside'").run(),
+      );
+
+      await checkMutation(
+        "answer text edit",
+        () => sqlite.prepare("UPDATE video_custom_answers SET answer_text = 'mutated answer' WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE video_custom_answers SET answer_text = 'initial answer' WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "answer json edit",
+        () => sqlite.prepare("UPDATE video_custom_answers SET answer_json = '[\"optA\"]' WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE video_custom_answers SET answer_json = NULL WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "answer delete",
+        () => sqlite.prepare("DELETE FROM video_custom_answers WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+        () => sqlite.prepare("INSERT INTO video_custom_answers (video_id, event_id, question_id, answer_text, answer_json, updated_at) VALUES ('ed-own1', 'mc_ev_102', 'mc_q1', 'initial answer', NULL, 100)").run(),
+      );
+      await checkMutation(
+        "answer move to another event_id",
+        () => sqlite.prepare("UPDATE video_custom_answers SET event_id = 'mc_ev_001' WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE video_custom_answers SET event_id = 'mc_ev_102' WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_001' AND question_id = 'mc_q1'").run(),
+      );
+      await checkMutation(
+        "answer move to another video_id",
+        () => sqlite.prepare("UPDATE video_custom_answers SET video_id = 'ed-own2' WHERE video_id = 'ed-own1' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+        () => sqlite.prepare("UPDATE video_custom_answers SET video_id = 'ed-own1' WHERE video_id = 'ed-own2' AND event_id = 'mc_ev_102' AND question_id = 'mc_q1'").run(),
+      );
+
+      sqlite.prepare("UPDATE events SET parts_json = ? WHERE id IN ('mc_ev_000', 'mc_ev_001', 'mc_ev_002', 'mc_ev_003', 'mc_ev_004')").run("x".repeat(20_000));
+      const byteFirst = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(byteFirst.status, 200);
+      assert.equal(byteFirst.body.truncated, true);
+      assert.ok(byteFirst.body.nextOffset > 0 && byteFirst.body.nextOffset < 100, "byte-cut split mid-page");
+      sqlite.prepare("UPDATE events SET visibility_status = 'private' WHERE id = 'mc_ev_004'").run();
+      assertConflict(
+        await call(formUrl("ed-own1", undefined, byteFirst.body.nextOffset, byteFirst.body.readScope, byteFirst.body.optionsSnapshotAt, byteFirst.body.optionsScope), "tok-alice"),
+        "byte-cut boundary private withdrawal",
+      );
+      const restartPages = [];
+      let restartOffset = 0;
+      for (let guard = 0; guard < 10; guard += 1) {
+        const r = await call(formUrl("ed-own1", undefined, restartOffset, restartPages[0]?.readScope, restartPages[0]?.optionsSnapshotAt, restartPages[0]?.optionsScope), "tok-alice");
+        assert.equal(r.status, 200, `restart offset ${restartOffset}`);
+        restartPages.push(r.body);
+        if (!r.body.truncated) break;
+        restartOffset = r.body.nextOffset;
+      }
+      assert.equal(restartPages.at(-1).truncated, false);
+      const restartedIds = restartPages.flatMap((page) => page.eventOptions.map((opt) => opt.id));
+      assert.equal(restartedIds.includes("mc_ev_004"), false, "newly private event must not be delivered after restart");
+      assert.equal(new Set(restartedIds).size, restartedIds.length, "restarted traversal has no duplicates");
+    } finally {
+      sqlite.exec("DELETE FROM video_custom_answers WHERE question_id IN ('mc_q1', 'mc_q_outside')");
+      sqlite.exec("DELETE FROM event_custom_questions WHERE id IN ('mc_q1', 'mc_q_outside')");
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'mc_ev_%'");
+    }
   });
 
   test("U01b2a read scope distinguishes effective fields inside one unchanged permission section", async () => {
@@ -1246,7 +1425,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const original = fixture.get();
       const page = () => call(url(fixture.videoId, ""), "tok-alice");
       const first = () => call(formUrl(fixture.videoId), "tok-alice");
-      const next = snapshot => call(formUrl(fixture.videoId, undefined, 100, snapshot.readScope, snapshot.optionsSnapshotAt), "tok-alice");
+      const next = snapshot => call(formUrl(fixture.videoId, undefined, 100, snapshot.readScope, snapshot.optionsSnapshotAt, snapshot.optionsScope), "tok-alice");
       try {
         fixture.set("title,music");
         const before = await page();
@@ -1315,27 +1494,24 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(exactly100.body.truncated, true);
       assert.ok(exactly100.body.nextOffset > 0);
       const continuation = formUrl("ed-own1", undefined, exactly100.body.nextOffset,
-        exactly100.body.readScope, exactly100.body.optionsSnapshotAt);
+        exactly100.body.readScope, exactly100.body.optionsSnapshotAt, exactly100.body.optionsScope);
       const later = await call(continuation, "tok-alice");
       assert.equal(later.status, 200);
       assert.equal(later.body.attachedOptionsTruncated, false);
       assert.equal(later.body.readScope, exactly100.body.readScope);
+      assert.equal(later.body.optionsScope, exactly100.body.optionsScope);
 
       assert.equal(later.body.eventOptions.some((option) => ids.includes(option.id)), false);
       // Synthetic legacy boundary: add an attachment sorted past the first 100 loaded IDs.
-      // Do not update the video version; the capped scope alone cannot detect this drift.
+      // Even without a video updated_at bump, optionsScope detects the new attachment and fails closed with 409.
       const version = sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at;
       sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('ed-own1', ?)").run(ids[100]);
       assert.equal(sqlite.prepare("SELECT updated_at FROM videos WHERE id = 'ed-own1'").get().updated_at, version);
       const overflowLater = await call(continuation, "tok-alice");
-      assert.equal(overflowLater.status, 200);
-      assert.equal(overflowLater.body.readScope, exactly100.body.readScope);
-      assert.equal(overflowLater.body.attachedOptionsTruncated, true);
-      assert.deepEqual(overflowLater.body.eventOptions, later.body.eventOptions);
-      assert.equal(overflowLater.body.eventOptions.some((option) => ids.includes(option.id)), false);
+      assert.equal(overflowLater.status, 409);
+      assert.deepEqual(overflowLater.body, { error: "read_scope_changed" });
       assert.equal(overflowLater.headers.get("cache-control"), "private, no-store");
       assert.ok(overflowLater.stats.statements <= 3);
-      EditFormOptionsResponseSchema.parse(overflowLater.body);
       const moreThan100 = await call(formUrl("ed-own1"), "tok-alice");
       assert.equal(moreThan100.status, 200);
       assert.equal(moreThan100.body.attachedOptionsTruncated, true);
@@ -1415,10 +1591,18 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(first.body.nextOffset, 100);
       assert.equal(first.body.eventOptions.some((row) => row.id === event), false);
       readOnly(first);
-      const next = formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt);
+      const next = formUrl("ed-own1", undefined, first.body.nextOffset, first.body.readScope, first.body.optionsSnapshotAt, first.body.optionsScope);
       denied(await call(next, "tok-alice"));
       removeLast.run();
-      complete(await call(next, "tok-alice"));
+      // Deleting a stage question mid-traversal invalidates the stale continuation with 409; restarting from page 0 succeeds.
+      const staleAfterDelete = await call(next, "tok-alice");
+      assert.equal(staleAfterDelete.status, 409);
+      assert.deepEqual(staleAfterDelete.body, { error: "read_scope_changed" });
+      assert.equal(staleAfterDelete.headers.get("cache-control"), "private, no-store");
+      const retryFirst = await call(request, "tok-alice");
+      assert.equal(retryFirst.status, 200);
+      const retryNext = formUrl("ed-own1", undefined, retryFirst.body.nextOffset, retryFirst.body.readScope, retryFirst.body.optionsSnapshotAt, retryFirst.body.optionsScope);
+      complete(await call(retryNext, "tok-alice"));
 
       // A missing, duplicate or invalid scalar receipt cannot be treated as a complete list.
       for (const fault of ["missing", "duplicate", "string", "invalid", "null"]) {
@@ -1452,7 +1636,7 @@ if (runUnderRootTsx(import.meta.url)) {
             },
           };
         };
-        denied(await call(next, "tok-alice", { d1 }));
+        denied(await call(retryNext, "tok-alice", { d1 }));
         assert.equal(intercepted, 1, fault);
       }
     } finally {

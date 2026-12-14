@@ -9,7 +9,7 @@ import type { ApiResult } from "./personal.js";
 
 type PrivilegeMode = EditAccess["privilegeMode"];
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
-type EditReadScope = { videoId: string; mode: PrivilegeMode; signal: AbortSignal; optionsSnapshotAt?: number };
+type EditReadScope = { videoId: string; mode: PrivilegeMode; signal: AbortSignal; optionsSnapshotAt?: number; optionsScope?: string };
 type OptionsPage = Extract<EditFormOptionsResponse, { kind: "ready" }>;
 type TraversedFormOptions = OptionsPage & { truncated: false; nextOffset: null; customAnswersTruncated: false; attachedOptionsTruncated: false };
 type CustomAnswer = OptionsPage["customAnswers"][string];
@@ -35,7 +35,7 @@ async function read<T>(
   request: EditReadScope & { formOptionsOffset?: number; readScope?: string },
   parse: (value: unknown) => { success: true; data: T } | { success: false },
 ): Promise<VideoEditResult<T>> {
-  const { videoId, mode, formOptionsOffset, readScope, optionsSnapshotAt, signal } = request;
+  const { videoId, mode, formOptionsOffset, readScope, optionsSnapshotAt, optionsScope, signal } = request;
   // encodeURIComponent leaves dot segments intact, so the browser would resolve those outside the video route.
   if (signal.aborted || !videoId || videoId === "." || videoId === "..") return UNAVAILABLE;
   try {
@@ -46,6 +46,7 @@ async function read<T>(
       query.set("offset", String(formOptionsOffset));
       if (readScope) query.set("readScope", readScope);
       if (optionsSnapshotAt !== undefined) query.set("optionsSnapshotAt", String(optionsSnapshotAt));
+      if (optionsScope) query.set("optionsScope", optionsScope);
     }
     const suffix = formOptionsOffset === undefined ? "" : "/form-options";
     const search = query.size > 0 ? `?${query}` : "";
@@ -251,6 +252,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
   const customAnswers = new Map<string, CustomAnswer>();
   let firstPage: OptionsPage | undefined;
   let optionsSnapshotAt: number | undefined;
+  let optionsScope: string | undefined;
   let offset = 0;
 
   while (!scope.signal.aborted) {
@@ -259,6 +261,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
       formOptionsOffset: offset,
       readScope: offset === 0 ? undefined : scope.readScope,
       optionsSnapshotAt: offset === 0 ? undefined : optionsSnapshotAt,
+      optionsScope: offset === 0 ? undefined : optionsScope,
     }, EditFormOptionsResponseSchema.safeParse);
     if (scope.signal.aborted) return UNAVAILABLE;
     if (result.status !== "ok") return result;
@@ -267,6 +270,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
         !validEditCustomAnswers(page.customAnswers, true) || !validEditStageAnswers(page.stagePermissionAnswers) ||
         page.readScope !== scope.readScope ||
         (firstPage !== undefined && (page.optionsSnapshotAt !== firstPage.optionsSnapshotAt ||
+          page.optionsScope !== firstPage.optionsScope ||
           page.stagePermissionAnswers !== firstPage.stagePermissionAnswers))) return UNAVAILABLE;
 
     // All existing attached events belong in the page-zero prefix. Compare sets:
@@ -288,6 +292,7 @@ async function readFormOptions(fetchFn: FetchLike, scope: EditReadScope & { read
     // drift before accumulating; this is not a writer-complete generation or atomic snapshot.
     firstPage ??= page;
     optionsSnapshotAt ??= page.optionsSnapshotAt;
+    optionsScope ??= page.optionsScope;
     for (const event of page.eventOptions) {
       if (eventOptions.has(event.id)) return UNAVAILABLE;
       eventOptions.set(event.id, event);
