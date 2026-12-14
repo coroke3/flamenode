@@ -996,7 +996,7 @@ test("MIG-0645 U02u Hono: real system_user D1 receipt survives R2 CAS failure an
     assert.equal(failed.requires_repreview, false);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "system_user");
-    assert.equal(stats.reads, 2, "two parent guard reads plus one combined receipt/principal read");
+    assert.equal(stats.reads, 2, "one joined parent guard read plus one combined receipt/principal read");
     assert.equal(stats.batches, 1, "principal and durable marker commit in one audited D1 batch");
 
     const auditRow = sqlite.prepare("SELECT id, target_id, after_json, actor_user_id FROM audit_logs WHERE table_name = 'legacy_import_steps'").get();
@@ -1071,7 +1071,7 @@ test("MIG-0645 U02u Hono: real system_user D1 receipt survives R2 CAS failure an
     assert.equal(record().progress.stage, "x_users");
     assert.equal(getD1ApplyCalls(), unsafeMarkers.length + 3);
     assert.equal(stats.batches, 1);
-    assert.equal(stats.reads, 2 * (unsafeMarkers.length + 3), "every request stays within three pre-reads");
+    assert.equal(stats.reads, 2 * (unsafeMarkers.length + 3), "every fake-session request uses two pre-reads");
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 2);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'legacy_import_steps'").get().n, 1);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE table_name = 'user'").get().n, 1);
@@ -1225,7 +1225,7 @@ test("MIG-0645 U02x Hono: x_users mutation, rebuild queue and receipt commit ato
     assert.equal(recovered.progress.stage, "softwares");
     assert.equal(recovered.result.created.xUsers, 1);
     assert.equal(record().progress.stage, "softwares");
-    assert.equal(stats.reads, 6, "each stage/replay request uses three pre-reads");
+    assert.equal(stats.reads, 6, "each fake-session stage/replay request uses two pre-reads");
     assert.equal(stats.batches, 2, "replaying the durable receipt never duplicates the D1 batch");
     assert.equal(getD1ApplyCalls(), 3);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM x_users").get().n, 2);
@@ -1338,7 +1338,7 @@ test("MIG-0645 U02ac Hono: software catalog mutation, audit receipt and R2 CAS r
     assert.equal(pending.result.created.softwares, 1);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "softwares");
-    assert.equal(stats.reads, 6, "three pre-reads per request, including the combined software snapshot");
+    assert.equal(stats.reads, 6, "two pre-reads per fake-session request, including the combined software snapshot");
     assert.equal(stats.batches, 3, "system user, empty X stage and software data+audit+receipt batches");
 
     const existing = sqlite.prepare(
@@ -1541,7 +1541,7 @@ test("MIG-0645 U02ad Hono: event, owner staff, rebuild targets and audit receipt
     ]);
     assert.equal(record().status, "ready");
     assert.equal(record().progress.stage, "events");
-    assert.equal(stats.reads, 8, "four requests use three pre-reads each, including the combined event snapshot");
+    assert.equal(stats.reads, 8, "four fake-session requests use two pre-reads each, including the combined event snapshot");
     assert.equal(stats.batches, 4, "system user, X users, empty software marker and event/staff/queue/audit batches");
 
     const savedEvent = sqlite.prepare(
@@ -1890,7 +1890,7 @@ function extendLegacyImportVideoCreateSchema(sqlite) {
   `);
 }
 
-test("MIG-0645 U02ba: real Auth.js session exposes four pre-reads; S3 three-read ceiling remains blocked", async () => {
+test("MIG-0645 U02ba: real Auth.js session uses three pre-reads after #901 joined guard (fixture characterization only)", async () => {
   const { bucket } = previewBucket();
   const { request, sqlite, d1Budget } = setup({
     bucket, captureD1Budget: true, realSession: true, applyStep: legacyImportD1ApplyStep,
@@ -1904,10 +1904,10 @@ test("MIG-0645 U02ba: real Auth.js session exposes four pre-reads; S3 three-read
   const response = await request(form());
   assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
   assert.equal((await response.json()).progress.stage, "x_users");
-  // One real Auth.js session SELECT + write identity/ToS + CostGuard + apply-stage
-  // snapshot. This is a characterization of the current path, NOT S3 compliance.
+  // One real Auth.js session SELECT + one joined write identity/ToS/CostGuard
+  // SELECT (#901) + one apply-stage snapshot. Fixture characterization only;
+  // real Workerd/D1/R2 and quiet CPU <8ms acceptance remain blocked.
   d1Budget.assertSince(mark, "real Auth.js session and first apply stage", 3, 1);
-  assert.ok(4 > 3, "the actual session path exceeds ZERO_1102's three pre-read ceiling");
 });
 
 test("MIG-0645 U02 real metered prior queries are charged to the atomic step budget", async () => {
@@ -2674,7 +2674,7 @@ test("MIG-0645 U02al Hono: new video rows, provenance, queue and receipt are ato
       const response = await request(replacement.form());
       assert.equal(response.status, 409, label + ": " + JSON.stringify(await response.clone().json()));
       d1Budget.assertSince(mark, label, 2, 0);
-      assert.equal(stats.reads - reads, 2, label + ": one stage read plus two preloads");
+      assert.equal(stats.reads - reads, 2, label + ": one stage read plus one joined guard preload");
       assert.equal(stats.batches, beforeRejectedBatches, label + ": no batch");
       assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n,
         beforeRejectedAudits + extraProofRows, label + ": no new audit or receipt");
@@ -3148,7 +3148,7 @@ test("MIG-0645 U02bc: real-session guard denials leave the same ready preview un
     const accepted = await request(form());
     assert.equal(accepted.status, 200, JSON.stringify(await accepted.clone().json()));
     assert.equal((await accepted.json()).progress.stage, "x_users");
-    d1Budget.assertSince(mark, "authorized recovery (current four-read characterization)", 3, 1);
+    d1Budget.assertSince(mark, "authorized recovery (current three-read characterization)", 3, 1);
     assert.equal(getD1ApplyCalls(), 1);
     assert.ok(calls.get > 0 && calls.put > 0);
     assert.equal(fixture.record().progress.stage, "x_users");
