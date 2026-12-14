@@ -11,6 +11,15 @@ import test from "node:test";
 import { assertSitemapBuildSources } from "./sitemapBuildSource.ts";
 
 const DIST_ROOT = fileURLToPath(new URL("../../dist/", import.meta.url));
+const STATIC_WEBSITE_ROUTES = new Set([
+  "/",
+  "/recommend",
+  "/list",
+  "/event",
+  "/user",
+  "/about",
+  "/rules",
+]);
 
 function decodeMarkup(value) {
   return value.replace(/&amp;/g, "&")
@@ -39,6 +48,17 @@ function openGraphType(html) {
   const [tag] = typeTags;
   if (!tag) return null;
   return decodeMarkup(tag.match(/\bcontent\s*=\s*(["'])(.*?)\1/i)?.[2] ?? "");
+}
+
+function expectedOpenGraphTypeForSitemapPath(pathname) {
+  const segments = pathname.split("/").filter(Boolean);
+  if (segments.length === 0) return "website";
+  const normalized = "/" + segments.join("/");
+  if (STATIC_WEBSITE_ROUTES.has(normalized)) return "website";
+  if (segments.length === 2 && segments[0] === "event") return "website";
+  if (segments.length === 2 && segments[0] === "user") return "profile";
+  if (segments.length === 1) return "video.other";
+  assert.fail("unexpected sitemap route shape: " + pathname);
 }
 
 function htmlFileForUrl(url) {
@@ -84,7 +104,10 @@ test("MIG-0627 U02a: built sitemap video canonicals equal physically emitted Ast
     const canonical = new URL(canonicalHref(html, url.pathname), origin);
     assert.equal(canonical.href, url.href,
       "sitemap location must resolve to a physically emitted page with the same canonical URL");
-    if (openGraphType(html) === "video.other") sitemapVideoCanonicals.add(canonical.href);
+    const expectedOgType = expectedOpenGraphTypeForSitemapPath(url.pathname);
+    assert.equal(openGraphType(html), expectedOgType,
+      url.pathname + " must emit og:type=" + expectedOgType);
+    if (expectedOgType === "video.other") sitemapVideoCanonicals.add(canonical.href);
   }
 
   const emittedVideoCanonicals = new Set();
@@ -115,6 +138,23 @@ test("MIG-0627 U02a: built sitemap metadata helpers reject duplicate canonical a
   assert.throws(() => openGraphType(type + type.replace("video.other", "website")), /must not repeat og:type/);
 });
 
+test("MIG-0627 U02a: sitemap route-type og:type contract classifies valid routes and rejects unexpected shapes", () => {
+  for (const route of ["/", "/recommend", "/list", "/event", "/user", "/about", "/rules", "/event/evt-1"]) {
+    assert.equal(expectedOpenGraphTypeForSitemapPath(route), "website", route);
+  }
+  assert.equal(expectedOpenGraphTypeForSitemapPath("/user/alice"), "profile");
+  assert.equal(expectedOpenGraphTypeForSitemapPath("/dQw4w9WgXcQ"), "video.other");
+  assert.equal(expectedOpenGraphTypeForSitemapPath("/v_001"), "video.other");
+  for (const invalid of [
+    "/event/evt-1/slots",
+    "/event/evt-1/release",
+    "/user/alice/portfolio",
+    "/unknown/nested",
+    "/a/b/c",
+  ]) {
+    assert.throws(() => expectedOpenGraphTypeForSitemapPath(invalid), /unexpected sitemap route shape/);
+  }
+});
 
 test("MIG-0627 U02a: sitemap composition refuses mixed fixture/snapshot source modes", () => {
   assert.doesNotThrow(() => assertSitemapBuildSources("fixture", [

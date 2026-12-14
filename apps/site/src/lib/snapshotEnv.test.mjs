@@ -70,6 +70,64 @@ test("snapshot adapter rejects symlinked files/directories that point outside ro
     assert.equal(new TextDecoder().decode(bytes), '{"ok":true}');
   }));
 
+test("snapshot adapter fails closed instead of returning null when physical root moves, swaps or vanishes", () =>
+  fixture(async ({ temp, root }) => {
+    const manifestFile = path.join(temp, "manifest.json");
+    assert.throws(() => snapshotAccessFromEnv({
+      FLAMENODE_SNAPSHOT_DIR: path.join(temp, "missing-root"),
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    }), /Snapshot root is unreadable/);
+    assert.throws(() => snapshotAccessFromEnv({
+      FLAMENODE_SNAPSHOT_DIR: path.join(temp, "secret.json"),
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    }), /Snapshot root is not a directory/);
+
+    const altRoot = path.join(temp, "public-next");
+    fs.mkdirSync(path.join(altRoot, "snapshot", "video"), { recursive: true });
+    fs.writeFileSync(path.join(altRoot, "snapshot", "video", "public.json"), '{"ok":"moved"}');
+
+    // Case 1: configured root symlink retargeted to a different physical directory.
+    const symlinkRoot = path.join(temp, "current-root");
+    fs.symlinkSync(root, symlinkRoot, "dir");
+    const symlinkAccess = snapshotAccessFromEnv({
+      FLAMENODE_SNAPSHOT_DIR: symlinkRoot,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    });
+    assert.ok(symlinkAccess);
+    assert.equal(new TextDecoder().decode(await symlinkAccess.source.read("snapshot/video/public.json")), '{"ok":true}');
+    fs.rmSync(symlinkRoot);
+    fs.symlinkSync(altRoot, symlinkRoot, "dir");
+    await assert.rejects(() => symlinkAccess.source.read("snapshot/video/public.json"), /Snapshot root changed during build/);
+    await assert.rejects(() => symlinkAccess.source.read("snapshot/video/missing.json"), /Snapshot root changed during build/);
+
+    // Case 2: real directory replaced in-place with a different directory (same path, new inode).
+    const directAccess = snapshotAccessFromEnv({
+      FLAMENODE_SNAPSHOT_DIR: root,
+      FLAMENODE_SNAPSHOT_MANIFEST_FILE: manifestFile,
+      FLAMENODE_SNAPSHOT_GENERATION: "generation-1",
+    });
+    assert.ok(directAccess);
+    const displaced = path.join(temp, "public-displaced");
+    fs.renameSync(root, displaced);
+    try {
+      // Case 3: configured root moved away completely must not degrade to optional omission.
+      await assert.rejects(() => directAccess.source.read("snapshot/video/public.json"), /Snapshot root is unreadable/);
+      await assert.rejects(() => directAccess.source.read("snapshot/video/missing.json"), /Snapshot root is unreadable/);
+
+      fs.renameSync(altRoot, root);
+      await assert.rejects(() => directAccess.source.read("snapshot/video/public.json"), /Snapshot root changed during build/);
+      await assert.rejects(() => directAccess.source.read("snapshot/video/missing.json"), /Snapshot root changed during build/);
+    } finally {
+      if (fs.existsSync(root) && !fs.existsSync(altRoot)) fs.renameSync(root, altRoot);
+      if (fs.existsSync(displaced) && !fs.existsSync(root)) fs.renameSync(displaced, root);
+    }
+    assert.equal(new TextDecoder().decode(await directAccess.source.read("snapshot/video/public.json")), '{"ok":true}');
+    assert.equal(await directAccess.source.read("snapshot/video/missing.json"), null);
+  }));
+
 test("snapshot adapter bounds actual file reads and never admits a truncated oversize object", async t => {
   await fixture(async ({ root, access }) => {
     const key = "snapshot/video/bounded.json";

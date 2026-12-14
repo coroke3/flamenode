@@ -13,11 +13,35 @@ export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 
 export type SnapshotAccess = Readonly<{ source: SnapshotSource; options: SnapshotLoadOptions }>;
 
+type SnapshotRootIdentity = Readonly<{ realRoot: string; dev: number; ino: number }>;
+
 /** A snapshot key must resolve to a file inside the configured root, not an ancestor or sibling. */
 function isInsideSnapshotRoot(root: string, file: string): boolean {
   const relative = path.relative(root, file);
   return Boolean(relative) && relative !== ".." &&
     !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function resolveSnapshotRoot(root: string): SnapshotRootIdentity {
+  let realRoot: string;
+  let stat: fs.Stats;
+  try {
+    realRoot = fs.realpathSync(root);
+    stat = fs.statSync(realRoot);
+  } catch {
+    throw new Error("Snapshot root is unreadable");
+  }
+  if (!stat.isDirectory()) throw new Error("Snapshot root is not a directory");
+  return { realRoot, dev: stat.dev, ino: stat.ino };
+}
+
+function assertSnapshotRootUnchanged(root: string, expected: SnapshotRootIdentity): void {
+  const current = resolveSnapshotRoot(root);
+  if (current.realRoot !== expected.realRoot ||
+    current.dev !== expected.dev ||
+    current.ino !== expected.ino) {
+    throw new Error("Snapshot root changed during build");
+  }
 }
 
 // Read no more than the selected byte limit plus one actual byte. That
@@ -76,7 +100,8 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
     throw new Error("Snapshot env incomplete: set FLAMENODE_SNAPSHOT_DIR, _MANIFEST_FILE and _GENERATION together");
   }
   const root = path.resolve(dir);
-  let realRoot: string | null = null;
+  const manifest = readSnapshotManifest(manifestFile);
+  const pinnedRoot = resolveSnapshotRoot(root);
   return {
     source: {
       async read(key) {
@@ -84,18 +109,33 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
         // this filesystem adapter must not allow a malformed key or symlink to escape the root.
         if (!key || path.isAbsolute(key) || key.includes("\\") || key.includes("\0")) return null;
         const file = path.resolve(root, key);
-        if (!isInsideSnapshotRoot(root, file) || !fs.existsSync(file)) return null;
+        if (!isInsideSnapshotRoot(root, file)) return null;
+
+        // Verify the configured root has not moved, been replaced, or vanished
+        // before treating an absent or escaped target as an optional omission.
+        assertSnapshotRootUnchanged(root, pinnedRoot);
+        if (!fs.existsSync(file)) {
+          assertSnapshotRootUnchanged(root, pinnedRoot);
+          return null;
+        }
 
         // Resolve symlinks before reading: a snapshot entry must never dereference a file
         // outside the snapshot root, even if its lexically normalized path looks safe.
-        realRoot ??= fs.realpathSync(root);
-        const actualFile = fs.realpathSync(file);
-        if (!isInsideSnapshotRoot(realRoot, actualFile) || !fs.statSync(actualFile).isFile()) {
+        let actualFile: string;
+        try {
+          actualFile = fs.realpathSync(file);
+        } catch (error) {
+          assertSnapshotRootUnchanged(root, pinnedRoot);
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+          throw error;
+        }
+        assertSnapshotRootUnchanged(root, pinnedRoot);
+        if (!isInsideSnapshotRoot(pinnedRoot.realRoot, actualFile) || !fs.statSync(actualFile).isFile()) {
           return null;
         }
         return readBoundedSnapshotFile(actualFile);
       },
     },
-    options: { manifest: readSnapshotManifest(manifestFile), generation },
+    options: { manifest, generation },
   };
 }
