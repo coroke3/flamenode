@@ -3147,4 +3147,64 @@ test("U03a SA-088: stage/general question policy changes fail the same audited b
       globalThis.__wakeEnv = previousWake;
     }
   });
+  test("T02b SA-086: MAX_ATOMIC_VIDEO_SOFTWARES boundary rejects 5-distinct and 21-distinct inputs with 400 and accepts 6 raw deduped to 4", async () => {
+    // 1. 5 distinct software labels (> MAX_ATOMIC_VIDEO_SOFTWARES = 4) -> 400, 0 batches
+    {
+      const w = seedWorld();
+      const before = snapshotDb(w.sqlite);
+      try {
+        const fd = baseForm();
+        fd.set("used_software", "AE, Blender, AviUtl, Premiere, Resolve");
+        const res = await submitApp(w.d1, "u_owner", w.bucket)(fd);
+        assert.equal(res.status, 400);
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(await res.json(), { ok: false, message: "使用ソフトは最大4件です。" });
+        assert.equal(w.d1.stats.batches, 0);
+        assert.deepEqual(snapshotDb(w.sqlite), before);
+      } finally {
+        w.sqlite.close();
+      }
+    }
+
+    // 2. 21 distinct software labels (exceeds SOFTWARE_LABEL_MAX_ITEMS=20 and MAX_ATOMIC_VIDEO_SOFTWARES=4) -> 400, 0 batches
+    {
+      const w = seedWorld();
+      const before = snapshotDb(w.sqlite);
+      try {
+        const fd = baseForm();
+        fd.set(
+          "used_software",
+          Array.from({ length: 21 }, (_, i) => `s${i + 1}`).join(","),
+        );
+        const res = await submitApp(w.d1, "u_owner", w.bucket)(fd);
+        assert.equal(res.status, 400);
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(await res.json(), { ok: false, message: "使用ソフトは最大4件です。" });
+        assert.equal(w.d1.stats.batches, 0);
+        assert.deepEqual(snapshotDb(w.sqlite), before);
+      } finally {
+        w.sqlite.close();
+      }
+    }
+
+    // 3. 6 raw entries with NFKC/case/whitespace duplicates collapsing to 4 distinct labels -> 200 and 4 video_softwares rows
+    {
+      const w = seedWorld();
+      try {
+        const fd = baseForm();
+        fd.set("used_software", "AE, ａｅ,  ae , Blender, AviUtl, Premiere");
+        const res = await submitApp(w.d1, "u_owner", w.bucket)(fd);
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.ok, true);
+        const linkedSoftwares = w.sqlite
+          .prepare("SELECT software_id FROM video_softwares WHERE video_id = ?")
+          .all(body.videoId);
+        assert.equal(linkedSoftwares.length, 4);
+      } finally {
+        w.sqlite.close();
+      }
+    }
+  });
+
 }

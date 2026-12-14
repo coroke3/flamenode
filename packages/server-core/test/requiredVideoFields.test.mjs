@@ -8,6 +8,9 @@ import { unslottedEventEligibilityWhere } from "@flamenode/server-core/video/uns
 import {
   loadUnionRequiredVideoFields,
   loadEligibleUnslottedVideoRequiredFields,
+  resolveSlotPartFromReceipt,
+  validateSlotSubmissionRequiredFields,
+  resolveSlotSubmissionEventSelection,
 } from "@flamenode/server-core/video/requiredVideoFields";
 import {
   loadUnionRequiredVideoFields as legacyLoad,
@@ -244,4 +247,209 @@ test("MIG-0651 SA-086: fused event projection rejects foreign or incomplete elig
   assert.equal(reads - start, 1);
   assert.equal(getters, 0);
   assert.equal(writes, 0);
+});
+
+test("MIG-0651 SA-088: resolveSlotPartFromReceipt maps anchor slot to configured part using gap minutes", () => {
+  const receipt = {
+    anchor: { id: "slot_3" },
+    partResolution: {
+      rows: [
+        { id: "slot_1", start_time: 1_000 },
+        { id: "slot_2", start_time: 1_300 },
+        { id: "slot_3", start_time: 3_000 },
+      ],
+    },
+  };
+
+  // No configured parts -> null
+  assert.equal(resolveSlotPartFromReceipt(receipt, null), null);
+  assert.equal(resolveSlotPartFromReceipt(receipt, { parts_json: null, slot_part_gap_minutes: 15 }), null);
+  assert.equal(resolveSlotPartFromReceipt(receipt, { parts_json: "[]", slot_part_gap_minutes: 15 }), null);
+
+  // Default 15-minute gap (900s): slot_1 & slot_2 in Part 1, slot_3 (gap 1700s) in Part 2
+  assert.equal(
+    resolveSlotPartFromReceipt(receipt, {
+      parts_json: JSON.stringify(["Opening", "Main"]),
+      slot_part_gap_minutes: null,
+    }),
+    "Main",
+  );
+
+  // Custom 30-minute gap (1800s): all 3 slots stay in Part 1
+  assert.equal(
+    resolveSlotPartFromReceipt(receipt, {
+      parts_json: JSON.stringify(["Opening", "Main"]),
+      slot_part_gap_minutes: 30,
+    }),
+    "Opening",
+  );
+
+  // Part index beyond configured list -> null
+  assert.equal(
+    resolveSlotPartFromReceipt(receipt, {
+      parts_json: JSON.stringify(["OpeningOnly"]),
+      slot_part_gap_minutes: 15,
+    }),
+    null,
+  );
+});
+
+test("MIG-0651 SA-088: validateSlotSubmissionRequiredFields enforces union policy, canonical part, and icon rules", () => {
+  const baseValues = {
+    youtube_url: "https://youtu.be/dQw4w9WgXcQ",
+    title: "Slot Video",
+    display_name: "Creator",
+    music: "Track A",
+    credit: "",
+    part: "ClientSuppliedFakePart",
+    icon_mode: "none",
+  };
+
+  // Canonical slotPart (null) overrides client-supplied form part
+  const missingPart = validateSlotSubmissionRequiredFields(
+    ['["part"]'],
+    baseValues,
+    new FormData(),
+    null,
+    null,
+  );
+  assert.equal(missingPart.ok, false);
+
+  // Multi-event union checks non-anchor required field ("credit")
+  const missingUnionCredit = validateSlotSubmissionRequiredFields(
+    ['["music"]', '["credit"]'],
+    baseValues,
+    new FormData(),
+    "Main",
+    null,
+  );
+  assert.equal(missingUnionCredit.ok, false);
+
+  // Existing icon satisfies required "icon" when icon_mode is "keep"
+  const keepForm = new FormData();
+  keepForm.set("icon_mode", "keep");
+  const validWithExistingIcon = validateSlotSubmissionRequiredFields(
+    ['["part", "music", "icon"]'],
+    baseValues,
+    keepForm,
+    "Main",
+    "/api/media/video-icons/existing.png",
+  );
+  assert.deepEqual(validWithExistingIcon, { ok: true });
+
+  // Raw formData icon_mode="none" rejects required "icon" even when existingIconUrl is set
+  const noneForm = new FormData();
+  noneForm.set("icon_mode", "none");
+  const rejectedIcon = validateSlotSubmissionRequiredFields(
+    ['["icon"]'],
+    { ...baseValues, icon_mode: "keep" },
+    noneForm,
+    "Main",
+    "/api/media/video-icons/existing.png",
+  );
+  assert.equal(rejectedIcon.ok, false);
+});
+
+test("MIG-0651 SA-088: resolveSlotSubmissionEventSelection enforces atomic limits, staff read cap, modifiability, and admin bypass", () => {
+  // 1. Existing links > MAX_ATOMIC_VIDEO_EVENTS (4) throws
+  assert.throws(
+    () =>
+      resolveSlotSubmissionEventSelection(
+        { current: ["e1", "e2", "e3", "e4", "e5"], eventPolicies: [], staffPolicies: [] },
+        [],
+        "e1",
+        false,
+      ),
+    /video_event_existing_atomic_limit_exceeded/,
+  );
+
+  // 2. Non-admin universe > 4 throws; admin bypasses universe cap and returns unique([anchor, ...requested])
+  const wideReceipt = {
+    current: ["e1", "e2"],
+    eventPolicies: [],
+    staffPolicies: [],
+  };
+  assert.throws(
+    () => resolveSlotSubmissionEventSelection(wideReceipt, ["e3", "e4", "e5"], "e1", false),
+    /video_event_atomic_limit_exceeded/,
+  );
+  assert.deepEqual(
+    resolveSlotSubmissionEventSelection(wideReceipt, [" e3 ", "e4", "e5", "e3"], "e1", true),
+    ["e1", "e3", "e4", "e5"],
+  );
+
+  // 3. Staff row cap (> candidateIds.length * 4) throws even when allow=1
+  const overStaffReceipt = {
+    current: ["e1"],
+    eventPolicies: [{ id: "e1", allow: 1 }],
+    staffPolicies: Array.from({ length: 5 }, (_, i) => ({
+      event_id: "e1",
+      x_user_id: `x_${i}`,
+      permission_preset: "manager",
+      custom_permission_keys_json: null,
+    })),
+  };
+  assert.throws(
+    () => resolveSlotSubmissionEventSelection(overStaffReceipt, ["e1"], "e1", false),
+    /editable_event_staff_read_limit_exceeded/,
+  );
+
+  // 4. Preserves unmodifiable current links, drops unrequested modifiable links, adds modifiable requested links (allow or staff), ignores unmodifiable requested links
+  const receipt = {
+    current: ["e_locked", "e_drop"],
+    eventPolicies: [
+      { id: "e_anchor", allow: 0 },
+      { id: "e_locked", allow: 0 },
+      { id: "e_drop", allow: 1 },
+      { id: "e_add_allow", allow: 1 },
+      { id: "e_add_staff", allow: 0 },
+      { id: "e_denied", allow: 0 },
+    ],
+    staffPolicies: [
+      {
+        event_id: "e_add_staff",
+        x_user_id: "x_owner",
+        permission_preset: "manager",
+        custom_permission_keys_json: null,
+      },
+    ],
+  };
+  // Use 4-event universe: anchor=e_anchor, current=[e_locked, e_drop], requested=[e_add_allow]
+  assert.deepEqual(
+    resolveSlotSubmissionEventSelection(
+      {
+        current: ["e_locked", "e_drop"],
+        eventPolicies: [
+          { id: "e_anchor", allow: 0 },
+          { id: "e_locked", allow: 0 },
+          { id: "e_drop", allow: 1 },
+          { id: "e_add_allow", allow: 1 },
+        ],
+        staffPolicies: [],
+      },
+      ["e_add_allow"],
+      "e_anchor",
+      false,
+    ),
+    ["e_anchor", "e_locked", "e_add_allow"],
+  );
+
+  // Staff-modifiable requested event is added while unmodifiable requested event is ignored
+  assert.deepEqual(
+    resolveSlotSubmissionEventSelection(
+      {
+        current: ["e_anchor"],
+        eventPolicies: [
+          { id: "e_anchor", allow: 0 },
+          { id: "e_add_staff", allow: 0 },
+          { id: "e_denied", allow: 0 },
+        ],
+        staffPolicies: receipt.staffPolicies,
+      },
+      ["e_add_staff", "e_denied"],
+      "e_anchor",
+      false,
+    ),
+    ["e_anchor", "e_add_staff"],
+  );
 });
