@@ -460,7 +460,7 @@ test("T04 privacy: cache entries cannot inject redirects, cookies, MIME or stale
     cached = new Response(bytes, {
       status: 200,
       headers: {
-        "content-type": "image/png", etag: '"cached-img"',
+        "content-type": "image/png", etag: '"test-etag"',
         "set-cookie": "session=should-not-forward",
         location: "https://attacker.invalid",
         "content-disposition": "attachment; filename=bad.html",
@@ -799,7 +799,7 @@ test("RH-023/RH-025 Hono: fragmented Cache API receipts keep ACL and byte cap wi
           },
           cancel() { cancels++; return new Promise(() => {}); },
         }, { highWaterMark: 0 });
-        cached = new Response(stream, { headers: { "content-type": "image/png", etag: '"cached"' } });
+        cached = new Response(stream, { headers: { "content-type": "image/png", etag: '"test-etag"' } });
         matches = 0;
         const { env, calls } = bindings();
         const response = await request(path, env);
@@ -1013,6 +1013,7 @@ test("RH-023/RH-025 Hono: contradictory cache length never serves bytes or a cac
           if (length !== null) headers["content-length"] = length;
           cached = new Response(payload, { headers });
           const { env, calls } = bindings();
+          env.BUCKET.head = async () => ({ size: bytes.byteLength, httpEtag: '"cached-length"', httpMetadata: { contentType: "image/png" } });
           const response = await request(path, env, conditional ? { "If-None-Match": '"cached-length"' } : {});
           assert.equal(response.status, accepted && conditional ? 304 : 200);
           assert.equal(response.headers.get("cache-control"), "no-store");
@@ -1066,6 +1067,7 @@ test("RH-023/RH-025 Hono: reject partial or encoded cached representations befor
               cancel(){cancels++;return new Promise(()=>{});},
             },{highWaterMark:0}),{headers:{"content-type":"image/png",etag:'"cached-representation"',"content-length":"4",...metadata}});
             const {env,calls}=bindings(revoked?(publicMedia?{allowed:0}:{row:{...validRow,event_visibility_status:"private"}}):{});
+            if(env.BUCKET)env.BUCKET.head=async()=>({size:bytes.byteLength,httpEtag:'"cached-representation"',httpMetadata:{contentType:"image/png"}});
             const response=await request(path,env,conditional?{"If-None-Match":conditional}:{});
             const cached304=!revoked&&accepted&&conditional!==null;
             const origin304=!revoked&&!accepted&&conditional==="*";
@@ -1123,6 +1125,7 @@ test("RH-023/RH-025 Hono: strict cache entity-tags and complete conditional list
             cancel(){cancels++;},
           },{highWaterMark:0}),{headers:{"content-type":"image/png",etag,"content-length":"1"}});
           const {env,calls}=bindings(revoked?(isPublic?{allowed:0}:{row:{...validRow,event_visibility_status:"private"}}):{});
+          if(env.BUCKET)env.BUCKET.head=async()=>({size:bytes.byteLength,httpEtag:etag,httpMetadata:{contentType:"image/png"}});
           const result=await request(path,env,{"If-None-Match":condition});
           const notModified=!revoked&&isPublic&&matched;
           assert.equal(result.status,revoked?404:notModified?304:200);
