@@ -5,6 +5,11 @@ import { seed } from "./support/adminReadSeed.mjs";
 
 if (runUnderRootTsx(import.meta.url)) {
   const { app } = await import("../src/app.ts");
+  const {
+    beginAdminVideoOperation,
+    hasInFlightAdminVideoOperation,
+    waitForAdminVideoOperations,
+  } = await import("../src/lib/adminVideoOperationBarrier.ts");
 
   const SECRET = "test-secret-mig-0729-concurrency";
   const SITE = "https://example.test";
@@ -371,5 +376,206 @@ if (runUnderRootTsx(import.meta.url)) {
       "https://evil.example",
     );
     assert.equal(crossOriginRes.status, 403);
+  });
+
+  test("cross-isolate duplicate open case race fails closed with 409 and rolls back video status", async () => {
+    const sqlite = createSqlite();
+    seed(sqlite);
+
+    // Simulate a concurrent isolate inserting an open case for the same (video_id, case_type)
+    // AFTER the preflight SELECT and BEFORE the atomic mutateWithAudit batch executes.
+    let injected = false;
+    const d1Raced = createControlledD1(sqlite, {
+      async onBatch() {
+        if (injected) return;
+        injected = true;
+        sqlite
+          .prepare(
+            `INSERT INTO video_moderation_cases (
+               id, video_id, case_type, status, public_reason, private_note,
+               due_at, locked_until, attempt_count, related_x_user_id,
+               created_by_user_id, resolved_by_user_id, created_at, resolved_at
+             ) VALUES (
+               'vmc-foreign-iso', 'av-pending-1', 'operator', 'open', 'other isolate', NULL,
+               NULL, NULL, 0, NULL, 'u_root', NULL, 1700000000, NULL
+             )`,
+          )
+          .run();
+      },
+    });
+
+    const res = await postJson(
+      "/api/admin/moderation/cases",
+      {
+        video_id: "av-pending-1",
+        case_type: "operator",
+        public_reason: "raced create",
+        video_status: "voided",
+      },
+      d1Raced,
+    );
+
+    assert.equal(res.status, 409);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.retryable, true);
+
+    // Accompanying video visibility update must have been rolled back atomically,
+    // and only the foreign isolate's open case must exist.
+    const videoRow = sqlite
+      .prepare("SELECT visibility_status FROM videos WHERE id = 'av-pending-1'")
+      .get();
+    assert.equal(videoRow.visibility_status, "pending");
+
+    const openCases = sqlite
+      .prepare(
+        "SELECT id FROM video_moderation_cases WHERE video_id = 'av-pending-1' AND case_type = 'operator' AND status = 'open'",
+      )
+      .all();
+    assert.deepEqual(
+      openCases.map((r) => r.id),
+      ["vmc-foreign-iso"],
+    );
+  });
+
+  test("cross-isolate stale updated_at CAS race on videoStatus fails closed with 409", async () => {
+    const sqlite = createSqlite();
+    seed(sqlite);
+
+    let injected = false;
+    const d1Raced = createControlledD1(sqlite, {
+      async onBatch() {
+        if (injected) return;
+        injected = true;
+        sqlite
+          .prepare(
+            "UPDATE videos SET visibility_status = 'private', updated_at = updated_at + 10 WHERE id = 'av-pending-1'",
+          )
+          .run();
+      },
+    });
+
+    const res = await postJson(
+      "/api/admin/videos/av-pending-1/status",
+      { video_id: "av-pending-1", status: "public", reason: "stale cas" },
+      d1Raced,
+    );
+
+    assert.equal(res.status, 409);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.retryable, true);
+
+    const videoRow = sqlite
+      .prepare("SELECT visibility_status FROM videos WHERE id = 'av-pending-1'")
+      .get();
+    assert.equal(videoRow.visibility_status, "private");
+  });
+
+  test("barrier waitForAdminVideoOperations times out without releasing in-flight write lock", async () => {
+    const op = beginAdminVideoOperation("av-timeout-unit", "status");
+    assert.equal(op.ok, true);
+    try {
+      const waitRes = await waitForAdminVideoOperations("av-timeout-unit", { timeoutMs: 25 });
+      assert.deepEqual(waitRes, { ok: false, reason: "timeout" });
+      assert.equal(hasInFlightAdminVideoOperation("av-timeout-unit"), true);
+    } finally {
+      op.release();
+    }
+    assert.equal(hasInFlightAdminVideoOperation("av-timeout-unit"), false);
+  });
+
+  test("voided restore requires valid open void case_id and resolves it atomically", async () => {
+    const sqlite = createSqlite();
+    seed(sqlite);
+    const d1 = createControlledD1(sqlite);
+
+    // 1. Transition av-private -> voided (creates an open 'void' case).
+    const voidRes = await postJson(
+      "/api/admin/videos/av-private/status",
+      { video_id: "av-private", status: "voided", reason: "invalid submission" },
+      d1,
+    );
+    assert.equal(voidRes.status, 200);
+    assert.equal(voidRes.body.ok, true);
+
+    const createdCase = sqlite
+      .prepare(
+        "SELECT id, status FROM video_moderation_cases WHERE video_id = 'av-private' AND case_type = 'void' AND status = 'open'",
+      )
+      .get();
+    assert.ok(createdCase?.id);
+
+    // 2. Attempting to restore without case_id must fail with 400.
+    const missingCaseRes = await postJson(
+      "/api/admin/videos/av-private/status",
+      { video_id: "av-private", status: "private", reason: "restore without case" },
+      d1,
+    );
+    assert.equal(missingCaseRes.status, 400);
+    assert.equal(missingCaseRes.body.ok, false);
+
+    // 3. Restoring with valid case_id succeeds and marks the open void case resolved.
+    const restoreRes = await postJson(
+      "/api/admin/videos/av-private/status",
+      {
+        video_id: "av-private",
+        status: "private",
+        reason: "restored after check",
+        case_id: createdCase.id,
+      },
+      d1,
+    );
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.body.ok, true);
+
+    const resolvedCase = sqlite
+      .prepare("SELECT status, resolved_by_user_id FROM video_moderation_cases WHERE id = ?")
+      .get(createdCase.id);
+    assert.equal(resolvedCase.status, "resolved");
+    assert.equal(resolvedCase.resolved_by_user_id, "u_root");
+  });
+
+  test("approve with and_next resolves nextHref for next pending video and falls back to review list", async () => {
+    const sqlite = createSqlite();
+    seed(sqlite);
+    const d1 = createControlledD1(sqlite);
+
+    // Link av-pending-2 to a-open so a-open has two pending videos (av-pending-1, av-pending-2).
+    sqlite
+      .prepare("INSERT INTO video_events (video_id, event_id) VALUES ('av-pending-2', 'a-open')")
+      .run();
+
+    // 1. Approving av-pending-1 with and_next in a-open navigates to av-pending-2.
+    const nextRes = await postJson(
+      "/api/admin/videos/av-pending-1/status",
+      {
+        video_id: "av-pending-1",
+        status: "public",
+        reason: "approved",
+        and_next: true,
+        review_event_id: "a-open",
+      },
+      d1,
+    );
+    assert.equal(nextRes.status, 200);
+    assert.equal(nextRes.body.ok, true);
+    assert.equal(nextRes.body.nextHref, "/admin/videos/av-pending-2?event=a-open");
+    assert.equal(nextRes.body.pendingPublicReflection, true);
+
+    // 2. Approving av-pending-2 (last pending video in a-open) falls back to event review list.
+    const fallbackRes = await postJson(
+      "/api/admin/videos/av-pending-2/status",
+      {
+        video_id: "av-pending-2",
+        status: "public",
+        reason: "approved",
+        and_next: "1",
+        review_event_id: "a-open",
+      },
+      d1,
+    );
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.body.ok, true);
+    assert.equal(fallbackRes.body.nextHref, "/admin/videos?status=review&event=a-open");
+    assert.equal(fallbackRes.body.pendingPublicReflection, true);
   });
 }

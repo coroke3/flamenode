@@ -2,12 +2,22 @@
  * Per-video server-side concurrency barrier for admin video status and
  * moderation-case mutations and detail reads.
  *
- * Ensures that:
- * 1. At most one write operation is in-flight for a given videoId at a time
- *    (concurrent writes fail closed with 409 Conflict).
- * 2. Detail GET reads wait until any in-flight write for that videoId reaches
- *    a terminal server outcome before querying D1, preventing stale pre-write
- *    snapshots from being returned after a client timeout.
+ * Scope and consistency contract (Policy A — isolate-local best-effort layer):
+ * - Because `inFlightOperations` is a module-scoped `Map` in the Worker isolate,
+ *   this barrier coalesces bursts and fails fast (409 `operation_in_progress`)
+ *   within a single isolate, and holds same-isolate detail GET reads until the
+ *   in-flight write settles (503 `unavailable` on abort/timeout).
+ * - It does NOT claim cross-isolate mutual exclusion across Cloudflare Workers
+ *   isolates. Authoritative cross-isolate correctness is enforced at the D1
+ *   layer via:
+ *   1. Optimistic CAS on `videos (id, visibility_status, updated_at)` in
+ *      `admin/videoStatus.ts` and `admin/moderation.ts`.
+ *   2. Commit-time conditional `INSERT ... SELECT ... WHERE NOT EXISTS (...
+ *      status = 'open')` via `@flamenode/server-core/moderation/openCases`
+ *      (`buildInsertOpenModerationCaseStatement`) with `expectedChanges: [1]`
+ *      inside `mutateWithAudit`, rejecting cross-isolate duplicate open cases
+ *      with 409 Conflict and atomic rollback even without a partial unique index.
+ *   3. Client/server GET readback reconciliation after unverified timeouts.
  */
 
 export type AdminVideoOperationKind = "status" | "moderation_case";

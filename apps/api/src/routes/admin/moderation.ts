@@ -3,8 +3,24 @@ import {
   planVideoVisibilityFence,
   validateVideoPublicEligibility,
 } from "@flamenode/domain/video";
+/**
+ * MIG-0729 / SA-043: Hono admin moderation case write route (`POST /api/admin/moderation/cases`).
+ *
+ * Integration boundary with PR #523 (MIG-0603):
+ * - Commit-time duplicate-open protection uses the shared `@flamenode/server-core/moderation/openCases`
+ *   primitive (`buildInsertOpenModerationCaseStatement`, `WHERE NOT EXISTS` + `expectedChanges: [1]`),
+ *   matching `#523`'s `planAdminModerationCreate`.
+ * - Once `#523` merges to `main`, this route will delegate preflight/planning to
+ *   `@flamenode/server-core/moderation/adminCaseMutation` and connect post-commit R2 manifest CAS /
+ *   cache invalidation / notification outbox via `videoTransitionHost.ts` (Queue wake suppressed per D-13-41).
+ *   Until then, `pendingPublicReflection: true` signals that post-commit public reflection is pending `#523`.
+ */
 import { AuditMutationError, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { generateId } from "@flamenode/server-core/id";
+import {
+  buildInsertOpenModerationCaseStatement,
+  type ModerationCaseRow,
+} from "@flamenode/server-core/moderation/openCases";
 import { sql } from "@flamenode/server-core/sql";
 import { Hono } from "hono";
 import type { AppEnv } from "../../env.ts";
@@ -140,7 +156,7 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
     const publicReasonVal = publicReason || null;
     const privateNoteVal = privateNote || null;
 
-    const mutationStatements = [];
+    const mutationStatements: Parameters<typeof mutateWithAudit>[1]["mutationStatements"] = [];
     const expectedMutationChanges: (number | null)[] = [];
     const audits: Parameters<typeof mutateWithAudit>[1]["audits"][number][] = [];
 
@@ -170,41 +186,30 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
       });
     }
 
-    mutationStatements.push(
-      db.run(sql`
-        INSERT INTO video_moderation_cases (
-          id, video_id, case_type, status, public_reason, private_note,
-          due_at, locked_until, attempt_count, related_x_user_id,
-          created_by_user_id, resolved_by_user_id, created_at, resolved_at
-        ) VALUES (
-          ${id}, ${videoId}, ${caseType}, 'open', ${publicReasonVal}, ${privateNoteVal},
-          ${dueAt}, ${null}, ${0}, ${relatedXUserId},
-          ${userId}, ${null}, ${now}, ${null}
-        )
-      `),
-    );
+    const caseAfter: ModerationCaseRow = {
+      id,
+      video_id: videoId,
+      case_type: caseType,
+      status: "open",
+      public_reason: publicReasonVal,
+      private_note: privateNoteVal,
+      due_at: dueAt,
+      locked_until: null,
+      attempt_count: 0,
+      related_x_user_id: relatedXUserId,
+      created_by_user_id: userId,
+      resolved_by_user_id: null,
+      created_at: now,
+      resolved_at: null,
+    };
+    mutationStatements.push(buildInsertOpenModerationCaseStatement(db, caseAfter));
     expectedMutationChanges.push(1);
     audits.push({
       table_name: "video_moderation_cases",
       target_id: id,
       operation: "CREATE",
       before: null,
-      after: {
-        id,
-        video_id: videoId,
-        case_type: caseType,
-        status: "open",
-        public_reason: publicReasonVal,
-        private_note: privateNoteVal,
-        due_at: dueAt,
-        locked_until: null,
-        attempt_count: 0,
-        related_x_user_id: relatedXUserId,
-        created_by_user_id: userId,
-        resolved_by_user_id: null,
-        created_at: now,
-        resolved_at: null,
-      },
+      after: { ...caseAfter },
       actor_user_id: userId,
       retention_class: "long_audit",
       context: "admin_moderation_create",

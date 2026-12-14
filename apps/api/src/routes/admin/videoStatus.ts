@@ -7,6 +7,10 @@ import {
 } from "@flamenode/domain/video";
 import { AuditMutationError, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { generateId } from "@flamenode/server-core/id";
+import {
+  buildInsertOpenModerationCaseStatement,
+  type ModerationCaseRow,
+} from "@flamenode/server-core/moderation/openCases";
 import { sql } from "@flamenode/server-core/sql";
 import { Hono } from "hono";
 import type { AppEnv } from "../../env.ts";
@@ -184,7 +188,7 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
     }
 
     const now = monotonicVideoUpdatedAt(before.updated_at);
-    const mutationStatements = [
+    const mutationStatements: Parameters<typeof mutateWithAudit>[1]["mutationStatements"] = [
       db.run(sql`
         UPDATE videos
         SET visibility_status = ${status}, updated_at = ${now}
@@ -212,41 +216,30 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
       const caseType = resolveVoidCaseType(voidReasonCategory);
       const privateNote = voidReasonCategory || null;
       const publicReason = reason || null;
-      mutationStatements.push(
-        db.run(sql`
-          INSERT INTO video_moderation_cases (
-            id, video_id, case_type, status, public_reason, private_note,
-            due_at, locked_until, attempt_count, related_x_user_id,
-            created_by_user_id, resolved_by_user_id, created_at, resolved_at
-          ) VALUES (
-            ${newCaseId}, ${videoId}, ${caseType}, 'open', ${publicReason}, ${privateNote},
-            ${null}, ${null}, ${0}, ${null},
-            ${userId}, ${null}, ${now}, ${null}
-          )
-        `),
-      );
+      const caseAfter: ModerationCaseRow = {
+        id: newCaseId,
+        video_id: videoId,
+        case_type: caseType,
+        status: "open",
+        public_reason: publicReason,
+        private_note: privateNote,
+        due_at: null,
+        locked_until: null,
+        attempt_count: 0,
+        related_x_user_id: null,
+        created_by_user_id: userId,
+        resolved_by_user_id: null,
+        created_at: now,
+        resolved_at: null,
+      };
+      mutationStatements.push(buildInsertOpenModerationCaseStatement(db, caseAfter));
       expectedMutationChanges.push(1);
       audits.push({
         table_name: "video_moderation_cases",
         target_id: newCaseId,
         operation: "CREATE",
         before: null,
-        after: {
-          id: newCaseId,
-          video_id: videoId,
-          case_type: caseType,
-          status: "open",
-          public_reason: publicReason,
-          private_note: privateNote,
-          due_at: null,
-          locked_until: null,
-          attempt_count: 0,
-          related_x_user_id: null,
-          created_by_user_id: userId,
-          resolved_by_user_id: null,
-          created_at: now,
-          resolved_at: null,
-        },
+        after: { ...caseAfter },
         actor_user_id: userId,
         retention_class: "long_audit",
         context: "admin_video_status",
@@ -309,6 +302,10 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
       );
     }
 
+    // Provisional contract: post-commit R2 manifest CAS, public cache invalidation,
+    // notification outbox, and static rebuild hooks integrate with PR #523
+    // (`videoStatusMutationHost.ts` / `videoTransitionHost.ts`) once #523 lands on main
+    // (Queue wake remains suppressed per D-13-41).
     const fence = planVideoVisibilityFence(before.visibility_status, status);
     const nextHref =
       andNext && status === "public"
