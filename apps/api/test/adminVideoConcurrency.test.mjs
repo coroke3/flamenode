@@ -39,7 +39,16 @@ if (runUnderRootTsx(import.meta.url)) {
         if (hooks.onBatch) {
           await hooks.onBatch(statements);
         }
-        return base.batch(statements);
+        // Emulate Cloudflare D1 atomic batch semantics (all-or-nothing rollback on failure).
+        sqlite.exec("BEGIN");
+        try {
+          const results = await base.batch(statements);
+          sqlite.exec("COMMIT");
+          return results;
+        } catch (error) {
+          sqlite.exec("ROLLBACK");
+          throw error;
+        }
       },
       async exec(sqlText) {
         return base.exec(sqlText);
