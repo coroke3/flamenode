@@ -2267,6 +2267,56 @@ test("MIG-0650 U03co SELECT-only D1 meter rejects side-effect function calls bef
   }
 });
 
+test("MIG-0650 U03cp SELECT-only D1 meter handles quoted semicolons, escaped/unclosed quotes, and rejects SQL comments", async () => {
+  const { createAdminMemberD1ReadMeter } =
+    await import("../src/routes/videos/adminMemberD1ReadMeter.ts");
+  const s = realGuardFixture();
+  try {
+    const meter = createAdminMemberD1ReadMeter(s.d1);
+    const beforeReads = s.d1.stats.reads;
+    const forbidden = [
+      "SELECT 'unclosed",
+      "SELECT 'it''s unclosed",
+      "SELECT 'it''s'; DELETE FROM videos",
+      "SELECT 1 -- '\n; DELETE FROM videos -- '",
+      "SELECT 1 -- '",
+      "SELECT 1 -- trailing comment",
+      "SELECT 1 /* ' */ ; DELETE FROM videos /* ' */",
+      "SELECT 1 /* ' */",
+      "SELECT 1 /* unclosed comment",
+      'SELECT "a\'b"; DELETE FROM videos -- \'',
+      "SELECT `a'b`; DELETE FROM videos -- '",
+      "SELECT [a'b]; DELETE FROM videos -- '",
+      'SELECT "unclosed',
+    ];
+    for (const sql of forbidden) {
+      assert.throws(() => meter.binding.prepare(sql), {
+        name: "RangeError",
+        message: "video_admin_member_d1_read_meter_mutation_forbidden",
+      }, sql);
+    }
+    assert.equal(s.d1.stats.reads, beforeReads, "forbidden queries must never reach D1");
+
+    const quotedSemi = await meter.binding.prepare("SELECT 'a;b' AS v").first();
+    assert.equal(quotedSemi.v, "a;b");
+    const escapedQuotes = await meter.binding.prepare("SELECT 'it''s;ok' AS v").first();
+    assert.equal(escapedQuotes.v, "it's;ok");
+    const lineCommentLiteral = await meter.binding.prepare("SELECT '-- not a comment; literal' AS v").first();
+    assert.equal(lineCommentLiteral.v, "-- not a comment; literal");
+    const blockCommentLiteral = await meter.binding.prepare("SELECT '/* not a comment */; literal' AS v").first();
+    assert.equal(blockCommentLiteral.v, "/* not a comment */; literal");
+    const quotedIdent = await meter.binding.prepare('SELECT "id" FROM "videos" WHERE "id" = ?')
+      .bind("v_two").all();
+    assert.deepEqual(quotedIdent.results.map((row) => row.id), ["v_two"]);
+
+    assert.equal(s.d1.stats.reads, beforeReads + 5);
+    assert.equal(meter.readCount(), 5);
+    assert.equal(s.d1.stats.batches, 0);
+  } finally {
+    s.sqlite.close();
+  }
+});
+
 
 test("MIG-0650 U03cr opt-in unmounted Hono SA-085 no-op returns CURRENT receipt without any D1 batch", async () => {
   const s = realGuardFixture({ enableAtomicCandidateWrite: true });

@@ -22,31 +22,39 @@ const OVER_BUDGET = "video_admin_member_d1_read_limit_exceeded";
  * D1 supports INSERT...RETURNING through all/first/raw as well as run().
  *
  * All CURRENT SA-085 guard + canonical planner reads are SELECT statements.
- * Reject semicolons (even a final one), leading SQL comments and CTEs rather
- * than attempting to parse arbitrary multi-statement or write-capable SQL.
+ * Reject semicolons (even a final one), SQL line/block comments outside
+ * quotes, unclosed quotes/identifiers and CTEs rather than attempting to parse
+ * arbitrary multi-statement or write-capable SQL.
  * This is deliberately narrower than generic SQLite syntax.
  */
-function hasUnquotedSemicolon(sql: string): boolean {
-  let inSingle = false;
+function hasUnquotedSemicolonOrComment(sql: string): boolean {
+  let quote: "'" | '"' | "`" | "[" | null = null;
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i];
-    if (inSingle) {
-      if (ch === "'") {
-        if (sql[i + 1] === "'") i++;
-        else inSingle = false;
+    if (quote !== null) {
+      if (quote === "[") {
+        if (ch === "]") quote = null;
+      } else if (ch === quote) {
+        if (sql[i + 1] === quote) i++;
+        else quote = null;
       }
-    } else if (ch === "'") {
-      inSingle = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
+      quote = ch;
     } else if (ch === ";") {
+      return true;
+    } else if ((ch === "-" && sql[i + 1] === "-") ||
+               (ch === "/" && sql[i + 1] === "*")) {
       return true;
     }
   }
-  return inSingle;
+  return quote !== null;
 }
 
 function assertReadOnlySql(sql: string): void {
   if (typeof sql !== "string" || !/^\s*select\b/i.test(sql) ||
-      hasUnquotedSemicolon(sql) ||
+      hasUnquotedSemicolonOrComment(sql) ||
       // SQLite may expose side-effect functions through SELECT, including
       // quoted function identifiers. SA-085 only runs fixed D1 lookup SQL;
       // reject these names even inside literals/comments rather than trying
