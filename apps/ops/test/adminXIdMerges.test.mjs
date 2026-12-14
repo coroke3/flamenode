@@ -1038,3 +1038,142 @@ test("MIG-0732 U02b: CURRENT merge/revert actions are present but disabled until
   assertDisabledControls(expiredHtml, [], ["却下"]);
   assert.doesNotMatch(expiredHtml, /placeholder="REVERT"/);
 });
+
+test("MIG-0732 U02b: 401/403 denials and invalid receipts cancel unread body and reject malformed content-type", async () => {
+  const actions = [
+    ["createRequest", api => api.createRequest("alice", "bob"), "mg-created"],
+    ["approveRequest", api => api.approveRequest("mg1"), "mg1"],
+    ["rejectRequest", api => api.rejectRequest("mg1"), "mg1"],
+    ["executeRequest", api => api.executeRequest("mg1", "MERGE"), "mg1"],
+    ["approveRevert", api => api.approveRevert("rv1", "REVERT"), "rv1"],
+    ["rejectRevert", api => api.rejectRevert("rv1"), "rv1"],
+  ];
+  const cancelModes = [
+    ["resolve", () => Promise.resolve()],
+    ["sync-throw", () => { throw new Error("cancel sync error"); }],
+    ["reject", () => Promise.reject(new Error("cancel async error"))],
+    ["never-settle", () => new Promise(() => {})],
+  ];
+
+  // 1. Direct 401/403 denials retire unread body exactly once without reading JSON or blocking.
+  for (const [actionName, invoke] of actions) {
+    for (const status of [401, 403]) {
+      for (const [modeName, cancelImpl] of cancelModes) {
+        let attempts = 0, reads = 0, cancels = 0, boundThis = false;
+        const body = {
+          cancel() {
+            cancels++;
+            boundThis = this === body;
+            return cancelImpl();
+          },
+        };
+        const api = createXIdMergesApi(async () => {
+          attempts++;
+          return {
+            status, ok: false, redirected: false, type: "basic",
+            headers: new Headers({ "content-type": "text/html" }),
+            body,
+            json() { reads++; throw new Error("denial body must not be read"); },
+          };
+        }, true);
+        const outcome = await invoke(api);
+        assert.deepEqual(outcome, { status: status === 401 ? "anonymous" : "forbidden" },
+          `${actionName} ${status} ${modeName}`);
+        assert.equal(attempts, 1);
+        assert.equal(reads, 0);
+        assert.equal(cancels, 1);
+        assert.equal(boundThis, true);
+      }
+    }
+  }
+
+  // 2. Invalid receipts and malformed/conflicting MIME parameters fail closed and cancel unread body.
+  const invalidMimeHeaders = [
+    {},
+    { "content-type": "" },
+    { "content-type": "text/plain" },
+    { "content-type": "application/jsonx" },
+    { "content-type": "application/json;" },
+    { "content-type": "application/json; " },
+    { "content-type": "application/json; charset=latin1" },
+    { "content-type": "application/json; charset=utf-16" },
+    { "content-type": "application/json; charset=utf-8; charset=utf-16" },
+    { "content-type": "application/json; charset=utf-8; charset=utf-8" },
+    { "content-type": "application/json; foo=bar" },
+    { "content-type": "application/json; charset=utf-8; boundary=x" },
+    { "content-type": 'application/json; charset="utf-8' },
+    { "content-type": "application/json, text/plain" },
+    { "content-type": "application/json", "content-range": "bytes 0-9/10" },
+  ];
+  const invalidReceipts = [
+    { status: 200, ok: true, redirected: true, type: "basic", headers: { "content-type": "application/json" } },
+    { status: 200, ok: true, redirected: false, type: "opaque", headers: { "content-type": "application/json" } },
+    { status: 200, ok: true, redirected: false, type: "opaqueredirect", headers: { "content-type": "application/json" } },
+    { status: 200, ok: true, redirected: false, type: "error", headers: { "content-type": "application/json" } },
+    { status: 200, ok: false, redirected: false, type: "basic", headers: { "content-type": "application/json" } },
+    { status: 201, ok: false, redirected: false, type: "basic", headers: { "content-type": "application/json" } },
+    ...invalidMimeHeaders.map(headers => ({ status: 200, ok: true, redirected: false, type: "basic", headers })),
+  ];
+
+  for (const [actionName, invoke, id] of actions) {
+    for (const [idx, receipt] of invalidReceipts.entries()) {
+      const [modeName, cancelImpl] = cancelModes[idx % cancelModes.length];
+      let attempts = 0, reads = 0, cancels = 0;
+      const body = { cancel() { cancels++; return cancelImpl(); } };
+      const api = createXIdMergesApi(async () => {
+        attempts++;
+        return {
+          status: receipt.status, ok: receipt.ok, redirected: receipt.redirected, type: receipt.type,
+          headers: new Headers(receipt.headers),
+          body,
+          json() { reads++; return Promise.resolve({ ok: true, id }); },
+        };
+      }, true);
+      assert.deepEqual(await invoke(api), { status: "unavailable" }, `${actionName} invalid#${idx} ${modeName}`);
+      assert.equal(attempts, 1);
+      assert.equal(reads, 0);
+      assert.equal(cancels, 1);
+    }
+  }
+
+  // 3. Valid complete JSON MIME controls succeed without cancelling body.
+  for (const contentType of [
+    "application/json",
+    "Application/JSON; charset=UTF-8",
+    "application/json;charset=utf-8",
+    'application/json; charset="utf-8"',
+    " application/json ; charset=UTF-8 ",
+  ]) {
+    for (const [actionName, invoke, id] of actions) {
+      let reads = 0, cancels = 0;
+      const api = createXIdMergesApi(async () => ({
+        status: 200, ok: true, redirected: false, type: "basic",
+        headers: new Headers({ "content-type": contentType }),
+        body: { cancel() { cancels++; return Promise.resolve(); } },
+        json: async () => { reads++; return { ok: true, id, message: "ok" }; },
+      }), true);
+      assert.deepEqual(await invoke(api), { status: "ok", data: { ok: true, id, message: "ok" } },
+        `${actionName} valid ${contentType}`);
+      assert.equal(reads, 1);
+      assert.equal(cancels, 0);
+    }
+  }
+
+  // 4. GET path also rejects malformed MIME parameters and cancels unread body.
+  for (const headers of [
+    { "content-type": "application/json;" },
+    { "content-type": "application/json; charset=latin1" },
+    { "content-type": "application/json; charset=utf-8; foo=bar" },
+  ]) {
+    let reads = 0, cancels = 0;
+    const api = createXIdMergesApi(async () => ({
+      status: 200, ok: true, redirected: false, type: "basic",
+      headers: new Headers(headers),
+      body: { cancel() { cancels++; return Promise.resolve(); } },
+      json: async () => { reads++; return requests; },
+    }));
+    assert.deepEqual(await api.get("requests", "mg1"), { status: "unavailable" });
+    assert.equal(reads, 0);
+    assert.equal(cancels, 1);
+  }
+});

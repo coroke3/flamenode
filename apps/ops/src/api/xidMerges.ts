@@ -162,6 +162,25 @@ export type XIdMergeMutationOutcome =
 
 const X_ID_MERGE_MUTATION_BODY_DEADLINE_MS = 5_000;
 const X_ID_MERGE_MUTATION_STATUSES = new Set([200, 400, 401, 403, 404, 409, 413, 503]);
+const COMPLETE_JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?[ \t]*$/i;
+
+function hasCompleteJsonReceipt(response: Response): boolean {
+  const contentType = response.headers?.get("content-type");
+  return response.headers?.get("content-range") == null &&
+    typeof contentType === "string" &&
+    COMPLETE_JSON_CONTENT_TYPE_RE.test(contentType);
+}
+
+function retireUnreadBody(response: Response): void {
+  try {
+    const cancel = response.body?.cancel;
+    if (typeof cancel === "function") {
+      Promise.resolve(cancel.call(response.body)).catch(() => {});
+    }
+  } catch {
+    // Best-effort stream cleanup must never block or override a direct receipt classification.
+  }
+}
 
 /** Generated request IDs are path identities. Never let URL decoding or
  * browser path normalization silently address a different merge row.
@@ -220,14 +239,21 @@ async function postXIdMergeMutation(
         response.type === "opaqueredirect" || response.type === "error" ||
         !Number.isInteger(status) || !X_ID_MERGE_MUTATION_STATUSES.has(status) ||
         response.ok !== (status === 200)) {
+      retireUnreadBody(response);
       return { status: "unavailable" };
     }
     // Parent admin middleware owns authentication/authorization. A direct
     // denial status is authoritative; never wait for or parse its body.
-    if (status === 401) return { status: "anonymous" };
-    if (status === 403) return { status: "forbidden" };
-    if (response.headers?.get("content-range") != null ||
-        response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+    if (status === 401) {
+      retireUnreadBody(response);
+      return { status: "anonymous" };
+    }
+    if (status === 403) {
+      retireUnreadBody(response);
+      return { status: "forbidden" };
+    }
+    if (!hasCompleteJsonReceipt(response)) {
+      retireUnreadBody(response);
       return { status: "unavailable" };
     }
     const parsed = AdminXIdMergeResultSchema.safeParse(
@@ -271,13 +297,14 @@ export function createXIdMergesApi(
             !Number.isInteger(receipt.status) ||
             (receipt.status !== 200 && (receipt.status < 400 || receipt.status > 599)) ||
             receipt.ok !== (receipt.status === 200)) {
+          retireUnreadBody(receipt);
           throw new Error("unexpected admin X ID merge receipt");
         }
         // A correctly shaped body is not a complete private receipt if its
         // transport identifies a range or a non-JSON representation.
         // Direct denial statuses remain authoritative in getJson.
-        if (receipt.status === 200 && (receipt.headers?.get("content-range") != null ||
-            receipt.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
+        if (receipt.status === 200 && !hasCompleteJsonReceipt(receipt)) {
+          retireUnreadBody(receipt);
           throw new Error("incomplete admin X ID read receipt");
         }
         return receipt;
