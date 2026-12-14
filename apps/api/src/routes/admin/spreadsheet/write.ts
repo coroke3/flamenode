@@ -5278,7 +5278,23 @@ export function spreadsheetV1Unsupported(c: Context<AppEnv>): Response {
   return c.json({ error: "spreadsheet_v1_unsupported" }, 501, PRIVATE_HEADERS);
 }
 
-async function spreadsheetV1Admission(c: Context<AppEnv>, next: Next): Promise<void | Response> {
+function isSpreadsheetV1CasConflict(error: unknown): boolean {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 4 && current && typeof current === "object" && !seen.has(current); depth++) {
+    seen.add(current);
+    try {
+      const message = (current as { message?: unknown }).message;
+      if (typeof message === "string" && /malformed JSON/i.test(message)) return true;
+      current = (current as { cause?: unknown }).cause;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function spreadsheetV1Admission(c: Context<AppEnv>, next: Next): Promise<void | Response> {
   const user = c.get("user");
   let db: D1Database | undefined;
   try {
@@ -5371,7 +5387,14 @@ async function handleSpreadsheetV1Patch(c: Context<AppEnv>): Promise<Response> {
       preloaded: auditPreloaded(c),
       auditIdentityV1: true,
     });
-    await mutateWithAudit(drizzle, atomic, NOOP_WAKE_HOST);
+    try {
+      await mutateWithAudit(drizzle, atomic, NOOP_WAKE_HOST);
+    } catch (error) {
+      if (isSpreadsheetV1CasConflict(error)) {
+        return c.json({ error: "spreadsheet_edit_conflict" }, 409, PRIVATE_HEADERS);
+      }
+      throw error;
+    }
     return c.json(AdminSpreadsheetMutationResponseSchema.parse({
       ok: true,
       pendingPublicReflection: false,
@@ -5384,14 +5407,9 @@ async function handleSpreadsheetV1Patch(c: Context<AppEnv>): Promise<Response> {
 export function createSpreadsheetWriteRoutes(): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   applySpreadsheetWriteAvailability(routes, "/data");
-  routes.patch(
-    "/data",
-    sessionMiddleware() as unknown as MiddlewareHandler<AppEnv>,
-    spreadsheetV1Admission,
-    dbMiddleware,
-    handleSpreadsheetV1Patch,
-  );
-  routes.post("/data", spreadsheetV1Unsupported);
-  routes.delete("/data", spreadsheetV1Unsupported);
+  const session = sessionMiddleware() as unknown as MiddlewareHandler<AppEnv>;
+  routes.patch("/data", session, spreadsheetV1Admission, dbMiddleware, handleSpreadsheetV1Patch);
+  routes.post("/data", session, spreadsheetV1Admission, spreadsheetV1Unsupported);
+  routes.delete("/data", session, spreadsheetV1Admission, spreadsheetV1Unsupported);
   return routes;
 }

@@ -26,6 +26,7 @@ import type { ServerCoreDb } from "@flamenode/server-core/db";
 import { sql } from "@flamenode/server-core/sql";
 import { buildStaticRebuildQueueBatch } from "@flamenode/server-core/staticRebuild/enqueue";
 import type { EnqueueStaticRebuildInput } from "@flamenode/server-core/staticRebuild/types";
+import { sessionMiddleware } from "../../../auth/session.ts";
 import type { AppEnv } from "../../../env.ts";
 import { auditPreloaded } from "../body.ts";
 import { getSpreadsheetDb } from "./catalog.ts";
@@ -46,6 +47,7 @@ import { isSpreadsheetColumnEditable, isValidSqliteTableName } from "./registry.
 import {
   applySpreadsheetWriteAvailability,
   applySpreadsheetWriteMiddleware,
+  spreadsheetV1Admission,
   spreadsheetV1Unsupported,
   countingRawDb,
   deriveSpreadsheetQueueTargets,
@@ -648,6 +650,11 @@ export function createSpreadsheetImportParityRoutes(
 export function createSpreadsheetImportRoutes(): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   applySpreadsheetWriteAvailability(routes, "/import");
-  routes.post("/import", spreadsheetV1Unsupported);
+  routes.post(
+    "/import",
+    sessionMiddleware() as unknown as MiddlewareHandler<AppEnv>,
+    spreadsheetV1Admission,
+    spreadsheetV1Unsupported,
+  );
   return routes;
 }

@@ -242,14 +242,15 @@ if (runUnderRootTsx(import.meta.url)) {
   test("MIG-0638 V1: 3 reads and 1 batch, edit-start CAS, audit identity, and excluded routes", async () => {
     resetAllCaches();
     const { curSqlite, honoSqlite, honoD1, honoEnv, callHono } = createFixture();
-    const send = (method, path, body, env = honoEnv) => callHono(method, path, body, { targetApp: app, env });
+    const send = (method, path, body, env = honoEnv, token = "root") =>
+      callHono(method, path, body, { targetApp: app, env, token });
     const target = {
       table: "software_catalog", primaryKey: { id: "sw-base" }, column: "name",
       expectedValue: "Base Soft", value: "Changed",
     };
-    async function measure(method, path, body, status, reads, batches, env) {
+    async function measure(method, path, body, status, reads, batches, env = honoEnv, token = "root") {
       const before = { ...honoD1.stats };
-      const response = await send(method, path, body, env);
+      const response = await send(method, path, body, env, token);
       assert.equal(response.status, status, response.text);
       assert.equal(honoD1.stats.reads - before.reads, reads);
       assert.equal(honoD1.stats.writes - before.writes, 0);
@@ -262,7 +263,13 @@ if (runUnderRootTsx(import.meta.url)) {
     try {
       await measure("PATCH", "/data", target, 404, 0, 0, { ...honoEnv, ADMIN_SPREADSHEET_ENABLED: undefined });
       for (const [method, path] of [["POST", "/data"], ["DELETE", "/data"], ["POST", "/import"]]) {
-        assert.deepEqual(await measure(method, path, target, 501, 0, 0), { error: "spreadsheet_v1_unsupported" });
+        const unauth = await measure(method, path, target, 401, 0, 0, honoEnv, null);
+        assert.equal(unauth.ok, false);
+        assert.equal(unauth.reason, "unauthenticated");
+        const banned = await measure(method, path, target, 403, 2, 0, honoEnv, "badmin");
+        assert.equal(banned.ok, false);
+        assert.equal(banned.reason, "banned");
+        assert.deepEqual(await measure(method, path, target, 501, 2, 0), { error: "spreadsheet_v1_unsupported" });
       }
       await measure("PATCH", "/data", { ...target, table: "video_members" }, 501, 2, 0);
       await measure("PATCH", "/data", { ...target, expectedValue: undefined }, 428, 2, 0);
@@ -313,10 +320,26 @@ if (runUnderRootTsx(import.meta.url)) {
         honoSqlite.exec("UPDATE software_catalog SET name='Competitor' WHERE id='sw-base'");
         return batch(statements);
       };
+      const errorLogs = [];
       const previousError = console.error;
       try {
-        console.error = () => {};
-        await measure("PATCH", "/data", { ...target, expectedValue: "雪" }, 500, 3, 1);
+        console.error = (...args) => errorLogs.push(args.join(" "));
+        assert.deepEqual(
+          await measure("PATCH", "/data", { ...target, expectedValue: "雪" }, 409, 3, 1),
+          { error: "spreadsheet_edit_conflict" },
+        );
+        assert.deepEqual(errorLogs, []);
+
+        // Non-CAS provider batch errors must remain 500 internal_error with fixed log marker.
+        honoD1.batch = async () => {
+          honoD1.stats.batches += 1;
+          throw new Error("provider batch outage");
+        };
+        assert.deepEqual(
+          await measure("PATCH", "/data", { ...target, expectedValue: "Competitor" }, 500, 3, 1),
+          { error: "internal_error" },
+        );
+        assert.deepEqual(errorLogs, ["[spreadsheet] WRITE_FAILED"]);
       } finally {
         console.error = previousError;
         honoD1.batch = batch;
