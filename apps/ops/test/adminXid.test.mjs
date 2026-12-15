@@ -150,7 +150,7 @@ test("MIG-0732 U01: mutations fail closed by default; enabled client preserves r
   }
 });
 test("MIG-0732 U01: staged review transport requires closed final receipts and exact row addresses", async () => {
-  for (const id of ["", " ", " request", "request ", ".", "..", "%2e", "a%2Fb", "a\u0000b", "\ud800"]) {
+  for (const id of ["", " ", " request", "request ", ".", "..", "%2e", "a%2Fb", "a\u0000b", "\ud800", "a".repeat(129)]) {
     let calls = 0;
     const api = createXidLinkRequestsApi(async () => { calls++; return json(200,{ok:true}); },true);
     assert.equal(linkRequestMutationSegment(id),null);
@@ -158,7 +158,7 @@ test("MIG-0732 U01: staged review transport requires closed final receipts and e
     assert.equal((await api.reject(id,"")).data.ok,false);
     assert.equal(calls,0);
   }
-  for (const id of ["request-1","a/b","日本語","x?y#z","100%","a.b"]) {
+  for (const id of ["request-1","a/b","日本語","x?y#z","100%","a.b","a".repeat(128)]) {
     assert.equal(linkRequestMutationSegment(id),encodeURIComponent(id));
   }
   const success={ok:true,message:"承認しました。"},denied={ok:false,message:"競合"};

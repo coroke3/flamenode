@@ -35,7 +35,7 @@ export function linkRequestMutationSegment(id: string): string | null {
   // Hono trims the path parameter. Do not silently address a different row.
   // Reject dot segments and ambiguous pre-encoded legacy IDs.
   if (!id || id !== id.trim() || id.length > 128 || id === "." || id === ".." ||
-      /[\/\\\u0000-\u001f\u007f]/.test(id) || /%[0-9a-f]{2}/i.test(id)) return null;
+      /[\u0000-\u001f\u007f]/.test(id) || /%[0-9a-f]{2}/i.test(id)) return null;
   try { return encodeURIComponent(id); }
   catch { return null; }
 }

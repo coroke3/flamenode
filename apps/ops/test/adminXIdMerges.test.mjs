@@ -1197,7 +1197,7 @@ test("MIG-0732 U02a: get() retires unread bodies on post-fetch abort and non-200
     assert.equal(cancels, 1);
   }
   // Unread denial/error statuses cancel body.
-  for (const [status, expected] of [[401, "anonymous"], [404, "unavailable"], [501, "unavailable"], [503, "unavailable"]]) {
+  for (const [status, expected] of [[401, "anonymous"], [404, "notFound"], [501, "unsupported"], [503, "unavailable"]]) {
     let reads = 0, cancels = 0;
     const api = createXIdMergesApi(async () => ({
       status, ok: false, redirected: false, type: "basic",
