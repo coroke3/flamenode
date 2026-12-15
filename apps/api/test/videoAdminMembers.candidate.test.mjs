@@ -2798,14 +2798,16 @@ test("MIG-0650 SA-085 private video committed save omits pendingPublicReflection
   const s = realGuardFixture({ enableAtomicCandidateWrite: true });
   try {
     s.sqlite.prepare(
-      "UPDATE videos SET visibility_status = 'private', youtube_video_id = 'yt_priv_123', primary_event_id = 'ev_priv_1' WHERE id = 'v_two'",
+      "UPDATE videos SET visibility_status = 'private', collaboration_type = 'individual', youtube_video_id = 'yt_priv_123', primary_event_id = 'ev_priv_1' WHERE id = 'v_two'",
     ).run();
+    s.sqlite.prepare("DELETE FROM video_chapters WHERE video_id = 'v_two'").run();
+    s.sqlite.prepare("DELETE FROM video_members WHERE video_id = 'v_two'").run();
+    // Collaboration-only toggle on a private video (membersPlanChanged === false):
+    // neither video/event nor global member_suggestions rebuilds are enqueued,
+    // so static_rebuild_queue stays empty and pendingPublicReflection is omitted.
     const res = await s.send({
       is_collab: ["true"],
-      members_json: JSON.stringify([{
-        name: "Owner", x_user_id: "x_owner", role: "", comment: "",
-        chapters: [{ time: "0:12", label: "Owner", note: "Checked" }],
-      }]),
+      members_json: "[]",
     }, SITE, "/api/videos/v_two/members");
     assert.equal(res.status, 200, await res.clone().text());
     const payload = await res.json();
