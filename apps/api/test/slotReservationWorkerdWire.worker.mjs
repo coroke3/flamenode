@@ -178,7 +178,7 @@ function buildProbeApp(rawDb, records, sessionUserId) {
   const wrappedDb = wrapD1ForWireCapture(rawDb, records);
   const app = new Hono();
   app.use("*", async (c, next) => {
-    c.env = { ...c.env, DB: wrappedDb, APP_ORIGIN: BASE_ORIGIN, SITE_URL: BASE_ORIGIN };
+    c.env = { ...c.env, DB: wrappedDb, APP_ORIGIN: BASE_ORIGIN, NEXT_PUBLIC_SITE_URL: BASE_ORIGIN };
     await next();
   });
   const routes = createSlotReservationRoutes({
@@ -203,7 +203,7 @@ async function invokeSlotRoute(rawDb, { sessionUserId, sessionToken, path, body 
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const response = await app.fetch(request, { DB: rawDb, APP_ORIGIN: BASE_ORIGIN, SITE_URL: BASE_ORIGIN });
+  const response = await app.fetch(request, { DB: rawDb, APP_ORIGIN: BASE_ORIGIN, NEXT_PUBLIC_SITE_URL: BASE_ORIGIN });
   const text = await response.text();
   let json = null;
   try {
@@ -247,7 +247,7 @@ async function runScenario(db, name) {
     await exec(
       db,
       `UPDATE "events"
-       SET "title" = CAST(zeroblob(0) AS TEXT) || CAST(X'${"80".repeat(4000)}' AS TEXT)
+       SET "title" = CAST(zeroblob(0) AS TEXT) || CAST(X'${"80".repeat(20000)}' AS TEXT)
        WHERE "id" = ?`,
       [eventId],
     );

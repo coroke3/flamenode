@@ -169,7 +169,7 @@ ${migrate.stderr}`,
       assert.equal(
         malformedSnapshotRow?.invalidSnapshot ?? malformedSnapshotRow?.invalid_snapshot,
         1,
-        `expected invalidSnapshot sentinel = 1, got ${JSON.stringify(malformedSnapshotRow)}`,
+        `expected invalidSnapshot sentinel = 1, got ${JSON.stringify(malformedSnapshotRow)} (status=${malformed.status}, body=${JSON.stringify(malformed.body)}, records=${JSON.stringify(malformed.records.map((r) => ({ shape: r.shape, method: r.method, bytes: r.decodedWireBytes })))})`,
       );
     } finally {
       await stopTree(child);
