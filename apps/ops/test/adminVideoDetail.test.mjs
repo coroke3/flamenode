@@ -374,6 +374,8 @@ test("MIG-0729 T03: only same-video open void-transition case can unlock voided 
   assert.equal(selectOpenVoidCaseId([other, voidCase]), "void");
   assert.equal(selectOpenVoidCaseId([other, duplicateCase]), "dup");
   assert.equal(selectOpenVoidCaseId([other, rightsCase]), "rights");
+  assert.equal(selectOpenVoidCaseId([rightsCase, voidCase]), "void");
+  assert.equal(selectOpenVoidCaseId([duplicateCase, voidCase]), "void");
   assert.equal(selectOpenVoidCaseId([other]), null,
     "an unrelated operator case cannot satisfy the server's void-case precondition");
   assert.equal(selectOpenVoidCaseId([{ ...voidCase, status: "closed" }]), null);
@@ -429,6 +431,7 @@ test("MIG-0729 T03: unrelated case cannot unlock voided, an open void case can",
         data: {
           ...base,
           moderationCases: [
+            { id: "operator-1", case_type: "operator", status: "open" },
             { id: "rights-1", case_type: "rights", status: "open" },
             { id: "void-1", case_type: "void", status: "open" },
           ],
@@ -440,6 +443,22 @@ test("MIG-0729 T03: unrelated case cannot unlock voided, an open void case can",
     assert.equal(apply.disabled, false, "matching open void case enables un-void");
     assert.match(dom.window.document.body.textContent,
       /voided解除に case_id=void-1 を送信します/);
+    await React.act(async () => {
+      root.render(React.createElement(StatusControls, {
+        data: {
+          ...base,
+          moderationCases: [
+            { id: "operator-1", case_type: "operator", status: "open" },
+            { id: "dup-1", case_type: "duplicate", status: "open" },
+          ],
+          openVoidCaseId: "dup-1",
+        },
+        eventId: null, onRefresh: () => {}, actions,
+      }));
+    });
+    assert.equal(apply.disabled, false, "open duplicate void-transition case enables un-void");
+    assert.match(dom.window.document.body.textContent,
+      /voided解除に case_id=dup-1 を送信します/);
   } finally {
     await React.act(async () => { root.unmount(); });
     dom.window.close();

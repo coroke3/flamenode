@@ -68,11 +68,12 @@ export function adminVideoBackHref(event: string | null): string {
  */
 export function selectOpenVoidCaseId(cases: readonly AdminVideoModerationCase[]): string | null {
   return (
+    cases.find((item) => item.status === "open" && item.case_type === "void")?.id ??
     cases.find(
       (item) =>
-        item.status === "open" &&
-        (item.case_type === "void" || item.case_type === "duplicate" || item.case_type === "rights"),
-    )?.id ?? null
+        item.status === "open" && (item.case_type === "duplicate" || item.case_type === "rights"),
+    )?.id ??
+    null
   );
 }
 
