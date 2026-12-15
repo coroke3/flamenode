@@ -27,8 +27,8 @@ function classifySqlShape(sql) {
     return "merge";
   }
   if (sql.includes("cte_edge_id") || sql.includes("extend_slot_group")) return "extend";
-  if (sql.includes("release_slot") || sql.includes("group_members_json")) return "release";
-  if (sql.includes("pending_x_ids_json") || sql.includes("approved_x_ids_json")) return "reserve";
+  if (sql.includes("release_slot") || sql.includes("group_json")) return "release";
+  if (sql.includes("pending_x_json") || sql.includes("approved_x_json") || sql.includes("actor_json")) return "reserve";
   return "other";
 }
 
@@ -246,15 +246,10 @@ async function runScenario(db, name) {
     // stays below 58 KiB while Workerd UTF-8 decoding expands each byte 3x to U+FFFD (~60 KiB+).
     await exec(
       db,
-      `INSERT INTO "event_staff" ("id", "event_id", "x_user_id", "display_name")
-       VALUES ('staff-bad-utf8', ?, ?, 'Staff')`,
-      [eventId, xId],
-    );
-    await exec(
-      db,
-      `UPDATE "event_staff"
-       SET "display_name" = CAST(zeroblob(0) AS TEXT) || CAST(X'${"80".repeat(20000)}' AS TEXT)
-       WHERE "id" = 'staff-bad-utf8'`,
+      `UPDATE "events"
+       SET "title" = CAST(zeroblob(0) AS TEXT) || CAST(X'${"80".repeat(4000)}' AS TEXT)
+       WHERE "id" = ?`,
+      [eventId],
     );
     return invokeSlotRoute(db, {
       sessionUserId: userId,
