@@ -7,6 +7,7 @@ import { dom, flush, ok } from "./helpers.mjs";
 
 const { getEditPermissions, encodeCollaboratorVideoId, validEditPermissionsReceipt } = await import("../.test-dist/apps/app/src/api/videoCollaborators.js");
 const { Permissions, permissionsReadScopeKey, createPermissionDocumentRetirement, permissionDocumentRetirementFor, createPermissionWriteRegistry } = await import("../.test-dist/apps/app/src/routes/dashboard/edit/Permissions.js");
+const { VideoCollabPermsManager } = await import("../.test-dist/apps/app/src/components/VideoCollabPermsManager.js");
 const { ACTIVE_X_CHANGED_EVENT } = await import("../.test-dist/apps/app/src/lib/activeXSwitchEvents.js");
 const { notificationUrlEnvFromBuild } = await import("../.test-dist/apps/app/src/lib/videoPermissionNotification.js");
 const managerHostForTest = {
@@ -2275,7 +2276,7 @@ test("MIG-0715 U03b: unknown outcome stays fenced across same-authority remounts
   }
 });
 
-test("MIG-0715 U03b: writeRegistry post-unmount settlement enforces 401, 403/404 (incl. omitted message), 409 needs_read, and onRefresh throw", async () => {
+test("MIG-0715 U03b: writeRegistry post-unmount settlement enforces 401, 403/404 (incl. omitted message), and 409 needs_read", async () => {
   for (const scenario of [
     { name: "401", status: 401, body: null },
     { name: "403-no-msg", status: 403, body: { ok: false } },
@@ -2371,5 +2372,43 @@ test("MIG-0715 U03b: writeRegistry post-unmount settlement enforces 401, 403/404
     } finally {
       globalThis.fetch = previousFetch;
     }
+  }
+});
+
+test("MIG-0715 U03b: VideoCollabPermsManager settles writeRegistry to unknown and locks controls when mounted onRefresh throws", async () => {
+  const previousFetch = globalThis.fetch;
+  const writeRegistry = createPermissionWriteRegistry();
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests++;
+    return res(200, { ok: true, videoId: "A", message: "反映しました。" });
+  };
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(React.createElement(VideoCollabPermsManager, {
+        videoId: "A",
+        videoTitle: "作品A",
+        subjects: [{ x_user_id: "collab", user_id: null, display_name: "共同作者", can_edit: 1, is_public_member: 1, has_discord_link: false }],
+        publicMembers: [],
+        editPrivilegeMode: "admin",
+        authorityKey: managerHostForTest.authorityKey,
+        notificationUrlEnv: managerHostForTest.notificationUrlEnv,
+        writeRegistry,
+        onRefresh: () => { throw new Error("refresh failed"); },
+      }));
+    });
+    await flush();
+    await press(container, "変更");
+    await press(container, "解除する");
+    assert.equal(requests, 1);
+    assert.equal(writeRegistry.getState(managerHostForTest.authorityKey, "A").status, "unknown");
+    assert.match(container.textContent, /反映しました。/);
+    assert.match(container.textContent, /一覧を更新できなかったため/);
+    assert.equal([...container.querySelectorAll("button")].find((b) => b.textContent.includes("変更")).disabled, true);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
   }
 });
