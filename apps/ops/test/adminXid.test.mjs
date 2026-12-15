@@ -150,7 +150,7 @@ test("MIG-0732 U01: mutations fail closed by default; enabled client preserves r
   }
 });
 test("MIG-0732 U01: staged review transport requires closed final receipts and exact row addresses", async () => {
-  for (const id of ["", " ", " request", "request ", ".", "..", "%2e", "a%2Fb", "a\u0000b", "\ud800", "a".repeat(129)]) {
+  for (const id of ["", " ", " request", "request ", ".", "..", "%2e", "a%2Fb", "a%5Cb", "a%5cb", "a\u0000b", "\ud800", "a".repeat(129)]) {
     let calls = 0;
     const api = createXidLinkRequestsApi(async () => { calls++; return json(200,{ok:true}); },true);
     assert.equal(linkRequestMutationSegment(id),null);
@@ -158,8 +158,21 @@ test("MIG-0732 U01: staged review transport requires closed final receipts and e
     assert.equal((await api.reject(id,"")).data.ok,false);
     assert.equal(calls,0);
   }
-  for (const id of ["request-1","a/b","日本語","x?y#z","100%","a.b","a".repeat(128)]) {
+  for (const id of ["request-1","a/b","a\\b","日本語","x?y#z","100%","a.b","a".repeat(128)]) {
     assert.equal(linkRequestMutationSegment(id),encodeURIComponent(id));
+  }
+  {
+    const paths = [];
+    const api = createXidLinkRequestsApi(async (path, init) => {
+      paths.push([path, init.method, init.body]);
+      return json(200, { ok: true, message: "ok" });
+    }, true);
+    assert.equal((await api.approve("a\\b")).status, "ok");
+    assert.equal((await api.reject("a\\b", "理由")).status, "ok");
+    assert.deepEqual(paths, [
+      ["/api/xid/link-requests/a%5Cb/approve", "POST", "{}"],
+      ["/api/xid/link-requests/a%5Cb/reject", "POST", JSON.stringify({ reason: "理由" })],
+    ]);
   }
   const success={ok:true,message:"承認しました。"},denied={ok:false,message:"競合"};
   const reflection={ok:false,message:"承認は完了しましたが、予約枠の反映は再試行待ちです。"};
@@ -961,5 +974,50 @@ test("MIG-0732 U01: get and reviewLinkRequest cancel unread body on denials/inva
     assert.deepEqual(await api.get(), { status: "ok", data: body });
     assert.equal(reads, 1);
     assert.equal(cancels, 0);
+  }
+});
+
+test("MIG-0732 U01: XLinkRequestTable encodes literal backslash row IDs and disables pre-encoded %5Cb IDs end-to-end", async () => {
+  const dom = new JSDOM("<!doctype html><div id='root'></div>", { url: "https://flamenode.test/admin/x-link-requests" });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "IS_REACT_ACT_ENVIRONMENT", "ResizeObserver"];
+  const previous = Object.fromEntries(keys.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  class ResizeObserver { observe() {} unobserve() {} disconnect() {} }
+  let root;
+  try {
+    for (const k of keys) {
+      Object.defineProperty(globalThis, k, {
+        configurable: true, writable: true,
+        value: k === "ResizeObserver" ? ResizeObserver : k === "IS_REACT_ACT_ENVIRONMENT" ? true : k === "window" ? dom.window : dom.window[k],
+      });
+    }
+    const target = document.getElementById("root");
+    root = createRoot(target);
+    const calls = [];
+    const api = createXidLinkRequestsApi(async (path, init) => {
+      calls.push([path, init.method, init.body]);
+      return json(200, { ok: true, message: "承認しました。" });
+    }, true);
+    const rows = [
+      { ...pending, id: "a\\b" },
+      { ...pending, id: "a%5Cb" },
+    ];
+    await React.act(async () => {
+      root.render(React.createElement(XLinkRequestTable, { rows, api, onChanged: () => {}, allowMutations: true }));
+    });
+    const approveButtons = [...target.querySelectorAll("button")].filter(b => b.textContent === "承認");
+    assert.equal(approveButtons.length, 2);
+    assert.equal(approveButtons[0].disabled, false);
+    assert.equal(approveButtons[1].disabled, true);
+    await React.act(async () => { approveButtons[1].click(); });
+    assert.equal(calls.length, 0);
+    await React.act(async () => { approveButtons[0].click(); });
+    assert.deepEqual(calls, [["/api/xid/link-requests/a%5Cb/approve", "POST", "{}"]]);
+  } finally {
+    if (root) await React.act(async () => root.unmount());
+    dom.window.close();
+    for (const k of keys) {
+      if (previous[k]) Object.defineProperty(globalThis, k, previous[k]);
+      else delete globalThis[k];
+    }
   }
 });

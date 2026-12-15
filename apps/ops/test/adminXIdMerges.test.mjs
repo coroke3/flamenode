@@ -6,7 +6,7 @@ import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot } from "react-dom/client";
 import { JSDOM, VirtualConsole } from "jsdom";
-import { createXIdMergesApi, xMergeReadPath, xMergeQueryFromSearchParams } from "../.test-dist/apps/ops/src/api/xidMerges.js";
+import { createXIdMergesApi, xMergeMutationSegment, xMergeReadPath, xMergeQueryFromSearchParams } from "../.test-dist/apps/ops/src/api/xidMerges.js";
 import { AdminXIdMerges, AdminXIdMergesContent, formatMergeTime, mergeStatusTone, isMergeRevertExpired } from "../.test-dist/apps/ops/src/routes/admin/AdminXIdMerges.js";
 import { useApiResult } from "../.test-dist/apps/ops/src/routes/useApiResult.js";
 
@@ -383,6 +383,8 @@ test("MIG-0732 U02a: server-issued IDs retain exact link identity or render a no
     ["..", true, true, false],
     ["a%2Fb", true, true, false],
     ["a%2fb", true, true, false],
+    ["a\\b", true, true, true],
+    ["a%5Cb", true, true, true],
     ["a%252Fb", true, true, true],
     ["a\u0000b", true, true, false],
     ["a\u007fb", true, true, false],
@@ -936,8 +938,13 @@ test("MIG-0732 U02b: typed SA-092..097 write paths preserve CURRENT bodies and e
 test("MIG-0732 U02b: malformed IDs and non-final mutation receipts fail closed without replay", async () => {
   let calls = 0;
   const api = createXIdMergesApi(async () => { calls++; return json(200, { ok: true, id: "mg1" }); }, true);
-  for (const id of ["", " mg1 ", ".", "..", "a/b", "a\\\\b", "a%2Fb", "a\\u0000b", "a".repeat(129), "\\ud800"]) {
+  for (const id of ["", " mg1 ", ".", "..", "a/b", "a\\b", "a\\\\b", "a%2Fb", "a%5Cb", "a%5cb", "a\u0000b", "a".repeat(129), "\ud800"]) {
+    assert.equal(xMergeMutationSegment(id), null, JSON.stringify(id));
     assert.equal((await api.approveRequest(id)).status, "rejected", JSON.stringify(id));
+    assert.equal((await api.rejectRequest(id)).status, "rejected", JSON.stringify(id));
+    assert.equal((await api.executeRequest(id, "MERGE")).status, "rejected", JSON.stringify(id));
+    assert.equal((await api.approveRevert(id, "REVERT")).status, "rejected", JSON.stringify(id));
+    assert.equal((await api.rejectRevert(id)).status, "rejected", JSON.stringify(id));
   }
   assert.equal(calls, 0);
   for (const [status, expected] of [[400, "rejected"], [404, "stale"], [409, "stale"], [413, "rejected"], [503, "unavailable"]]) {
