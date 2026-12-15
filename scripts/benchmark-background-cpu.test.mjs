@@ -4043,7 +4043,7 @@ test("MIG-0610: persisted exact D1-count jobs require matching minima and maxima
       const row = report.jobs[0], receipt = row.summary.kinds[kind];
       assert.equal(row.validMeasure, false);
       assert.equal(receipt.minD1Statements, value === 0 ? 0 : value === 2 ? 1 : null);
-      assert.equal(receipt.maxD1Statements, value === 2 ? 2 : 1);
+      assert.equal(receipt.maxD1Statements, value === 0 ? 1 : value === 2 ? 2 : null);
       assert.equal(receipt.unexpectedStatus, 1);
       check(report, "INVALID", "INVALID");
     }
