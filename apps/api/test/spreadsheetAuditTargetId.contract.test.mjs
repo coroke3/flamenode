@@ -599,7 +599,7 @@ test("Issue #674: empty/non-string PK inputs, noncanonical JSON escapes, forged 
     'spk:v1:[["id",7]]',
     'spk:v1:[["__proto__","a"],["__proto__","b"]]',
     'spk:v1:[ ["id", "x"] ]',
-    'spk:v1:[["id","\u0078"]]',
+    'spk:v1:[["id","\\u0078"]]',
   ]) {
     assert.equal(parseSpreadsheetAuditIdentityV1({ context: SPREADSHEET_AUDIT_PK_V1_CONTEXT, target_id: badTargetId }), null);
   }
