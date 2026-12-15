@@ -3293,6 +3293,14 @@ test("MIG-0645 U02at cache budget measures captured fields, never caller seriali
 test("PR #478 M1: inspectLegacyImportFenceRecovery returns retain without throwing on malformed or non-object beforeEntityJson", async () => {
   const { db: d1, sqlite, stats } = createAdminD1();
   try {
+    sqlite.exec(`
+      CREATE TABLE public_visibility_fences (
+        entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, fence_token TEXT NOT NULL,
+        state TEXT NOT NULL, reason TEXT, requirements_json TEXT, blocked_at INTEGER,
+        release_requested_at INTEGER, requested_by_auth_user_id TEXT, updated_at INTEGER NOT NULL,
+        PRIMARY KEY(entity_type, entity_id)
+      );
+    `);
     seedBase(sqlite);
     seedEvent(sqlite, { id: "fence-evt", title: "Fence Event", visibility_status: "public" });
     const db = drizzle(d1);
