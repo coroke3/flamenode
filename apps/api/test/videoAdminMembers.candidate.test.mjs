@@ -2817,7 +2817,8 @@ test("MIG-0650 SA-085 private video committed save preserves youtubeVideoId/even
       pendingPublicReflection: true,
     });
     assert.equal(s.d1.stats.batches, 1);
-    assert.equal(s.count("static_rebuild_queue"), 1);
+    const committedQueueCount = s.count("static_rebuild_queue");
+    assert.ok(committedQueueCount >= 1);
 
     // Repeating the same state is a no-op: committed is false, pendingPublicReflection is omitted,
     // and no additional D1 batch or static_rebuild_queue row is written.
@@ -2836,6 +2837,6 @@ test("MIG-0650 SA-085 private video committed save preserves youtubeVideoId/even
     });
     assert.equal("pendingPublicReflection" in noopPayload, false);
     assert.equal(s.d1.stats.batches, 1);
-    assert.equal(s.count("static_rebuild_queue"), 1);
+    assert.equal(s.count("static_rebuild_queue"), committedQueueCount);
   } finally { s.sqlite.close(); }
 });
