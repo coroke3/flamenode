@@ -111,7 +111,25 @@ test("管理X ID lifecycleは通知を含むatomic batch、merge状態はCAS付�
   assert.match(admin, /buildNotificationOutboxStatement/);
   assert.match(admin, /notification\.statement/);
   assert.match(admin, /xid_approved:/);
-  assert.match(admin, /xid_rejected:/);
+  const reviewCore = read("../../../packages/server-core/src/xid/linkRequestReview.ts");
+  const rejectionHost = admin.slice(
+    admin.indexOf("async function rejectXIdLinkRequestOnce("),
+    admin.indexOf("export async function rejectXIdLinkRequest("),
+  );
+  const rejection = reviewCore.match(/export async function prepareXIdLinkRejectionMutation\([^]*?\n\}/)?.[0] ?? "";
+  // SA-091 metadata now belongs to the shared plan. Verify the exact keys there
+  // and the CURRENT host's forwarding of both notification envelopes.
+  assert.match(rejection, /type: "x_id_rejected"/);
+  assert.match(rejection, /dedupeKey: \x60xid_rejected:\$\{request\.id\}\x60/);
+  assert.match(rejection, /dedupeKey: \x60xid_reject_webhook:\$\{request\.id\}\x60/);
+  assert.match(rejection, /if \(notification\) notificationStatements\.push\(notification\.statement\)/);
+  assert.match(rejection, /if \(channelNotification\) notificationStatements\.push\(channelNotification\.statement\)/);
+  assert.match(rejection, /planXIdLinkRejection\(db, \{[\s\S]*?notificationStatements,/);
+  assert.match(rejection, /notificationWakeSource: notification \|\| channelNotification \? "admin" : undefined/);
+  assert.match(rejectionHost, /const mutation = await prepareXIdLinkRejectionMutation\(db, \{/);
+  assert.match(rejectionHost, /buildDm: async \(\{ recipientUserId, type, template, dedupeKey \}\)[\s\S]*?return buildNotificationOutboxStatement\(db, \{\s*recipientUserId,\s*type,\s*payload: buildXIdRejectedNotification\(template\),\s*dedupeKey,\s*\}\)/);
+  assert.match(rejectionHost, /build: \(\{ target, threadXId, actorUserId, template, dedupeKey \}\) =>\s*buildOpsChannelWebhookStatement\(db, \{\s*target,\s*threadName: buildXIdRejectThreadName\(threadXId, template\.requester\),\s*actorUserId,\s*payload: buildChannelXIdRejectedNotification\(template\),\s*dedupeKey,\s*\}\)/);
+  assert.match(rejectionHost, /await mutateWithAudit\(db, mutation\);\s*await runXIdAdminPostCommit/);
   assert.match(admin, /buildOpsChannelWebhookStatement/);
   assert.match(admin, /resolveNotificationActor/);
   assert.match(admin, /buildChannelXIdApprovedNotification/);
@@ -120,7 +138,6 @@ test("管理X ID lifecycleは通知を含むatomic batch、merge状態はCAS付�
   assert.match(admin, /buildXIdRejectThreadName/);
   assert.match(admin, /buildChannelXIdRejectedNotification/);
   assert.doesNotMatch(admin, /type: "discord_webhook"/);
-  assert.match(admin, /xid_reject_webhook:/);
   assert.match(admin, /channelNotification\.statement/);
   assert.match(admin, /notification \|\| channelNotification \? "admin" : undefined/);
   assert.match(admin, /where\(eq\(xUsers\.id, effectiveXUserId\)\)/);
