@@ -162,15 +162,15 @@ async function seedEvent(db, eventId, title = "Wire Event") {
   );
 }
 
-async function seedSlot(db, { id, eventId, status = "available", userId = null, xUserId = null, groupId = null, startAt, endAt, displayName = null, sortOrder = 0 }) {
+async function seedSlot(db, { id, eventId, status = "available", userId = null, xUserId = null, groupId = null, startAt, displayName = null, sortOrder = 0 }) {
   await exec(
     db,
     `INSERT INTO "slots" (
        "id", "event_id", "status", "x_user_id", "reserved_by_user_id",
-       "reserved_x_id_snapshot", "reservation_group_id", "start_time", "end_time",
+       "reserved_x_id_snapshot", "reservation_group_id", "start_time",
        "display_name", "sort_order", "version"
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-    [id, eventId, status, xUserId, userId, xUserId, groupId, startAt, endAt, displayName, sortOrder],
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+    [id, eventId, status, xUserId, userId, xUserId, groupId, startAt, displayName, sortOrder],
   );
 }
 
