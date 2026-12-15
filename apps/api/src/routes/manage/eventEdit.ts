@@ -13,6 +13,7 @@ import type { ManageLinkedX } from "./events.ts";
 // beyond those permissions, which is the same condition.
 // D1 (S2, <= 3 statements incl. the session lookup): staff snapshot (admins skip it), then ONE statement.
 // More than 18 general custom questions fail like CURRENT (video_custom_question_read_limit_exceeded -> 503).
+// Stage settings are also bounded: detect overflow, never expose a silently truncated editable snapshot.
 const MAX_VIDEO_CUSTOM_QUESTIONS_READ = 18;
 const MAX_STAGE_FORM_QUESTIONS = 100;
 const MAX_LINKED_X = 100;
@@ -81,6 +82,16 @@ const parseQuestionType = (value: unknown): QuestionType =>
 
 type EventRow = Record<(typeof EVENT_COLUMNS)[number], string | number | null>;
 
+// SQLite's json_group_array returns [] for zero rows. A missing or non-array
+// receipt is not proof that the event has no questions. Editing from such a
+// snapshot could unintentionally drop existing questions on a later save.
+function readQuestionRows<T>(value: unknown, max: number, overflowError: string): T[] {
+  const rows = parseJsonColumn<T[] | null>(value, null);
+  if (!Array.isArray(rows)) throw new Error("event_edit_question_receipt_invalid");
+  if (rows.length > max) throw new Error(overflowError);
+  return rows;
+}
+
 export const manageEventEditRoutes = new Hono<AppEnv>().get("/", async (c) => {
   const user = c.get("user");
   if (!user) return c.json({ error: "Unauthorized" }, 401);
@@ -125,7 +136,7 @@ export const manageEventEditRoutes = new Hono<AppEnv>().get("/", async (c) => {
       eventId,
       eventId,
       eventId,
-      MAX_STAGE_FORM_QUESTIONS,
+      MAX_STAGE_FORM_QUESTIONS + 1,
       eventId,
       MAX_VIDEO_CUSTOM_QUESTIONS_READ + 1,
       user.id,
@@ -141,7 +152,7 @@ export const manageEventEditRoutes = new Hono<AppEnv>().get("/", async (c) => {
   const event = parseJsonColumn<EventRow | null>(row?.event, null);
   if (!row || !event) return c.json({ error: "Not Found" }, 404);
 
-  const general = parseJsonColumn<
+  const general = readQuestionRows<
     {
       id: string;
       question_key: string;
@@ -152,10 +163,9 @@ export const manageEventEditRoutes = new Hono<AppEnv>().get("/", async (c) => {
       options_json: string | null;
       placeholder: string | null;
       is_active: number;
-    }[]
-  >(row.general_questions, []);
-  if (general.length > MAX_VIDEO_CUSTOM_QUESTIONS_READ) throw new Error("video_custom_question_read_limit_exceeded");
-  const stage = parseJsonColumn<
+    }
+  >(row.general_questions, MAX_VIDEO_CUSTOM_QUESTIONS_READ, "video_custom_question_read_limit_exceeded");
+  const stage = readQuestionRows<
     {
       question_key: string;
       label: string;
@@ -163,10 +173,12 @@ export const manageEventEditRoutes = new Hono<AppEnv>().get("/", async (c) => {
       placeholder: string | null;
       required: number;
       is_active: number;
-    }[]
-  >(row.stage_questions, []);
+    }
+  >(row.stage_questions, MAX_STAGE_FORM_QUESTIONS, "event_stage_question_read_limit_exceeded");
 
   const body: ManageEventEditResponse = {
+    // CURRENT EventForm uses the authenticated user ID, not the Active X ID.
+    draftAuthUserId: user.id,
     isAdmin: snapshot.isAdmin,
     pendingCount: Number(row.pending_count ?? 0),
     activeXUserId: resolveActiveXUserId(user.active_x_user_id, parseJsonColumn<ManageLinkedX[]>(row.linked, [])),
