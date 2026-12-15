@@ -102,28 +102,30 @@ export async function readEventFormJson(
 ): Promise<OpsResult<unknown>> {
   const unavailable = { status: "unavailable" } as const;
   if (signal?.aborted) return unavailable;
-  const controller = new AbortController();
-  const forwardAbort = () => controller.abort();
-  if (signal) {
-    signal.addEventListener("abort", forwardAbort, { once: true });
-  }
-  const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
-    ? setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = timeoutMs > 0 && Number.isFinite(timeoutMs)
+    ? new Promise<typeof unavailable>(resolve => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(unavailable);
+        }, timeoutMs);
+        if (timer && typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") {
+          timer.unref();
+        }
+      })
     : null;
-  if (timer && typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") {
-    timer.unref();
-  }
   let onAbort: (() => void) | undefined;
-  const cancelled = new Promise<typeof unavailable>(resolve => {
+  const cancelled = signal ? new Promise<typeof unavailable>(resolve => {
     onAbort = () => resolve(unavailable);
-    controller.signal.addEventListener("abort", onAbort, { once: true });
-    if (controller.signal.aborted) resolve(unavailable);
-  });
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) resolve(unavailable);
+  }) : null;
   try {
-    if (controller.signal.aborted) return unavailable;
+    if (signal?.aborted) return unavailable;
     const noRedirectFetch: OpsFetch = async (path, init) => {
-      const response = await fetchFn(path, { ...init, redirect: "error", signal: controller.signal });
-      if (controller.signal.aborted) {
+      const response = await fetchFn(path, { ...init, redirect: "error" });
+      if (signal?.aborted || timedOut) {
         cancelUnreadBody(response);
         throw new Error("Retired event form read");
       }
@@ -132,7 +134,6 @@ export async function readEventFormJson(
           response.status < 200 || response.status > 599 ||
           response.ok !== (response.status >= 200 && response.status < 300) ||
           (response.status >= 300 && response.status < 400)) {
-        cancelUnreadBody(response);
         throw new Error("Unexpected event form redirect or opaque receipt");
       }
       // The producer emits a complete JSON representation. A 200 from a
@@ -152,13 +153,15 @@ export async function readEventFormJson(
       }
       return response;
     };
-    const pending = getJson<unknown>(noRedirectFetch, path, controller.signal);
-    const result = await Promise.race([pending, cancelled]);
-    return controller.signal.aborted ? unavailable : result;
+    const pending = getJson<unknown>(noRedirectFetch, path, signal);
+    const racers: Promise<OpsResult<unknown>>[] = [pending];
+    if (cancelled) racers.push(cancelled);
+    if (timeoutPromise) racers.push(timeoutPromise);
+    const result = racers.length > 1 ? await Promise.race(racers) : await pending;
+    return signal?.aborted || timedOut ? unavailable : result;
   } finally {
     if (timer !== null) clearTimeout(timer);
-    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
-    if (signal) signal.removeEventListener("abort", forwardAbort);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 

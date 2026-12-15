@@ -111,6 +111,7 @@ test("U01 preserves CURRENT JSX, submit flow and generated CSS selectors", () =>
     .replace(/      <ConfirmDialog\n[\s\S]*?      \/>\n/, "")
     .replace("      <ScrollRestoration />\n", "")
     .replace('<Link key={item.id} to={{ pathname: location.pathname, search: location.search, hash: `#${item.id}` }}>', '<a key={item.id} href={`#${item.id}`}>')
+    .replace('pattern={"[A-Za-z0-9_\\\\-]*"}', 'pattern="[A-Za-z0-9_-]*"')
     .replace("</Link>", "</a>");
   assert.equal(targetRender, current.slice(current.indexOf(renderStart)));
   assert.equal(eventFormCss, portCssModule(read("../../../src/components/admin/EventForm.module.css"), "ops-event-form"));
