@@ -3382,7 +3382,7 @@ test("MIG-0733 U03: SA-009 direct final receipt must prove success or preflight 
                 return {status,ok,type,redirected,headers:{get:(name)=>name.toLowerCase()==="content-type"?"application/json":range},
                   json:async()=>{reads++;return {ok:bodyOk,message:"fixture"}}};
               });
-              const direct=!redirected&&type==="basic"&&[200,400,401,403,413].includes(status)&&
+              const direct=!redirected&&type==="basic"&&[200,400,401,413].includes(status)&&
                 ok===(status===200)&&(status===401||range===null);
               const expected=!direct?"unavailable":status===401?"anonymous":
                 bodyOk===(status===200)?"ok":"unavailable";

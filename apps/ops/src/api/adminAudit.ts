@@ -673,7 +673,7 @@ export function createAdminAuditApi(
         const response = await boundedMutationFetch(input, { ...init, redirect: "error" });
         if (response.redirected || response.type === "opaque" ||
             response.type === "opaqueredirect" || response.type === "error" ||
-            ![200, 400, 401, 403, 413].includes(response.status) ||
+            ![200, 400, 401, 413].includes(response.status) ||
             response.ok !== (response.status === 200) ||
             (response.status !== 401 && (
               !isAuditJsonMediaType(response.headers) ||
