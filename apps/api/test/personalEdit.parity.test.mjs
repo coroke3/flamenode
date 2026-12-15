@@ -1551,10 +1551,94 @@ if (runUnderRootTsx(import.meta.url)) {
         throw err;
       }
       assertScopeOverflow503(await inspectScopeCall(formUrl("ed-own1")), "scope raw bytes > 512 KiB overflow");
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_bytes_%'");
+
+      // 5. Single-row <512 KiB raw / >64 KiB JSON-escaped overflow -> scope_meta.complete = 0, zero scope_* rows, 503
+      const escapedOverflow = '"'.repeat(40_000);
+      assert.ok(Buffer.byteLength(escapedOverflow, "utf8") < 64 * 1024, "raw payload stays under 64 KiB and 512 KiB");
+      assert.ok(Buffer.byteLength(JSON.stringify(escapedOverflow), "utf8") > 64 * 1024, "JSON-escaped payload exceeds 64 KiB");
+      insertBytes.run("sl_esc_00", escapedOverflow);
+      assertScopeOverflow503(
+        await inspectScopeCall(formUrl("ed-own1")),
+        "single-row <512 KiB raw / >64 KiB JSON-escaped overflow",
+      );
     } finally {
       sqlite.exec("DELETE FROM video_custom_answers WHERE question_id LIKE 'sl_ans_q_%'");
       sqlite.exec("DELETE FROM event_custom_questions WHERE id LIKE 'sl_q_%'");
-      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_acc_%' OR id LIKE 'sl_bytes_%'");
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_acc_%' OR id LIKE 'sl_bytes_%' OR id LIKE 'sl_esc_%'");
+    }
+  });
+
+  test("U01b2c deferred non-access parsing preserves 200 no_access for no_access and switch_only callers under >64 KiB event JSON or scope_meta overflow", async () => {
+    const switchCandidates = [["ed-staff", "tok-frank"], ["ed-staff2", "tok-alice"], ["ed-multi", "tok-frank"]];
+    let switchCase = null;
+    for (const [videoId, token] of switchCandidates) {
+      const baseline = await call(url(videoId, ""), token);
+      if (baseline.status === 200 && baseline.body.kind === "switch_only") {
+        switchCase = { videoId, token };
+        break;
+      }
+    }
+    assert.ok(switchCase, "the fixture must contain a switch-only edit page");
+
+    const assertNoAccess200 = (res, label) => {
+      assert.equal(res.status, 200, label);
+      assert.deepEqual(res.body, { kind: "no_access" }, label);
+      assert.equal(res.headers.get("cache-control"), "private, no-store", label);
+      assert.deepEqual(
+        { statements: res.stats.statements, batches: res.stats.batches, writes: res.stats.writes },
+        { statements: 3, batches: 0, writes: 0 },
+        label,
+      );
+      assert.ok(res.stats.maxBinds <= 4, label);
+    };
+
+    const insertEv = sqlite.prepare(
+      "INSERT INTO events (id, title, parts_json, visibility_status, allow_user_video_event_links, entry_start_time, updated_at) VALUES (?, 'U', ?, 'public', 1, 1, 100)",
+    );
+
+    try {
+      // A. Unrelated public accepting event with >64 KiB serialized JSON column (JSON-escaped quotes)
+      insertEv.run("sl_def_esc_00", '"'.repeat(40_000));
+
+      const authBigJson = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(authBigJson.status, 503, "authorized caller fails closed on >64 KiB serialized event JSON");
+      assert.deepEqual(authBigJson.body, { error: "unavailable" });
+      assert.equal(authBigJson.headers.get("cache-control"), "private, no-store");
+
+      assertNoAccess200(await call(formUrl("ed-none"), "tok-bob"), "no_access caller under >64 KiB event JSON");
+      assertNoAccess200(
+        await call(formUrl(switchCase.videoId), switchCase.token),
+        "switch_only caller under >64 KiB event JSON",
+      );
+
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_def_%'");
+
+      // B. scope_meta limit exceeded (>512 KiB aggregate serialized JSON bytes across unrelated public accepting events)
+      const chunk = "x".repeat(40_000);
+      sqlite.exec("BEGIN");
+      try {
+        for (let i = 0; i < 15; i += 1) {
+          insertEv.run(`sl_def_bytes_${String(i).padStart(2, "0")}`, chunk);
+        }
+        sqlite.exec("COMMIT");
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+
+      const authScopeLimit = await call(formUrl("ed-own1"), "tok-alice");
+      assert.equal(authScopeLimit.status, 503, "authorized caller fails closed on scope_meta overflow");
+      assert.deepEqual(authScopeLimit.body, { error: "unavailable" });
+      assert.equal(authScopeLimit.headers.get("cache-control"), "private, no-store");
+
+      assertNoAccess200(await call(formUrl("ed-none"), "tok-bob"), "no_access caller under scope_meta overflow");
+      assertNoAccess200(
+        await call(formUrl(switchCase.videoId), switchCase.token),
+        "switch_only caller under scope_meta overflow",
+      );
+    } finally {
+      sqlite.exec("DELETE FROM events WHERE id LIKE 'sl_def_%'");
     }
   });
 

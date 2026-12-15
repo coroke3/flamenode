@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { EditFormOptionsResponse, SlottedEventOption } from "@flamenode/contracts";
 import type { AppEnv } from "../../../env.ts";
-import { approvedXIdsOf, loadPersonalContext } from "../context.ts";
+import { approvedXIdsOf, loadPersonalContext, MAX_JSON_COLUMN_BYTES } from "../context.ts";
 import { channelCandidatesOf, iconCandidatesOf, softwareSuggestionsOf } from "../entry/formData.ts";
 import {
   groupCustomQuestions,
@@ -27,7 +27,7 @@ import {
 } from "../entry/rows.ts";
 import { candidateArms, customQuestionArm, MAX_STAGE_QUESTIONS_PER_EVENT, softwareArms, stageQuestionArm } from "../entry/sql.ts";
 import { buildAccessContext, decideEditPage, editReadScopeOf, normalizePrivilegeMode, pageEventIds } from "./access.ts";
-import { approvedIdsJson, editDataOf, editStatementSql, parseDataRows, type VideoAccessRow } from "./data.ts";
+import { approvedIdsJson, editDataOf, editStatementSql, FORM_ACCESS_ARMS, parseDataRows, type VideoAccessRow } from "./data.ts";
 
 // CURRENT: app/(auth)/dashboard/edit/[id]/page.tsx (the part that feeds VideoForm besides the video's own values):
 // acceptingEntriesWhere events + attached events with their stage settings and active custom questions, the video's custom
@@ -50,10 +50,10 @@ const MAX_SCOPE_ACCEPTING_EVENTS = MAX_ENTRY_OFFSET + ENTRY_PAGE_ROWS + 1;
 const MAX_SCOPE_QUESTIONS = 2000;
 /** Max video_custom_answers rows of the video covered by optionsScope. */
 const MAX_SCOPE_ANSWERS = 500;
-/** Total raw UTF-8 byte budget of scope_ev + scope_q + scope_ans columns serialized inside SQLite before failing closed. */
+/** Total serialized JSON UTF-8 byte budget of scope_ev + scope_q + scope_ans rows inside SQLite before failing closed. */
 const MAX_SCOPE_RAW_BYTES = 512 * 1024;
 /**
- * Every arm is bounded: access arms 204 (video 1, vevent 100, staff 100, mine 1, pol 2) + accepting 100 + attached 100
+ * Every arm is bounded: access arms 109 (video 1, vevent 100, staff 4, staff_meta 1, mine 1, pol 2) + accepting 100 + attached 100
  * + questions 200 + stage settings 200 + answers 101 + stage question / answer rows 10 + software 160 + icon 49 + channel 49
  * + two overflow receipts + scope_meta 1 + scope_ev <= 1101 + scope_q <= 2000 + scope_ans <= 500.
  */
@@ -128,57 +128,58 @@ function formExtra() {
       opt AS (SELECT id FROM acc UNION SELECT id FROM att),
       all_opt AS MATERIALIZED (SELECT id FROM acc_scope UNION SELECT id FROM att_probe),
       scope_ev_rows AS MATERIALIZED (
-        SELECT id, title, parts_json, youtube_description_template, required_video_fields_json,
-          visibility_status, allow_user_video_event_links,
-          entry_start_time, entry_end_time, start_time, end_time, updated_at
-        FROM events
-        WHERE EXISTS (SELECT 1 FROM v) AND id IN (SELECT id FROM all_opt)
-        ORDER BY id),
+        SELECT j, length(CAST(j AS BLOB)) AS row_bytes FROM (
+          SELECT json_object(
+            'id', id, 'title', title, 'parts_json', parts_json,
+            'youtube_description_template', youtube_description_template,
+            'required_video_fields_json', required_video_fields_json,
+            'visibility_status', visibility_status,
+            'allow_user_video_event_links', allow_user_video_event_links,
+            'entry_start_time', entry_start_time, 'entry_end_time', entry_end_time,
+            'start_time', start_time, 'end_time', end_time, 'updated_at', updated_at
+          ) AS j
+          FROM events
+          WHERE EXISTS (SELECT 1 FROM v) AND id IN (SELECT id FROM all_opt)
+          ORDER BY id
+        )),
       scope_q_rows AS MATERIALIZED (
-        SELECT id, event_id, question_key, label, description, type, required,
-          options_json, placeholder, max_length, sort_order, is_active, visibility, updated_at
-        FROM event_custom_questions
-        WHERE EXISTS (SELECT 1 FROM v) AND event_id IN (SELECT id FROM all_opt)
-        ORDER BY event_id, id
-        LIMIT ${MAX_SCOPE_QUESTIONS + 1}),
+        SELECT j, length(CAST(j AS BLOB)) AS row_bytes FROM (
+          SELECT json_object(
+            'id', id, 'event_id', event_id, 'question_key', question_key, 'label', label,
+            'description', description, 'type', type, 'required', required,
+            'options_json', options_json, 'placeholder', placeholder,
+            'max_length', max_length, 'sort_order', sort_order,
+            'is_active', is_active, 'visibility', visibility, 'updated_at', updated_at
+          ) AS j
+          FROM event_custom_questions
+          WHERE EXISTS (SELECT 1 FROM v) AND event_id IN (SELECT id FROM all_opt)
+          ORDER BY event_id, id
+          LIMIT ${MAX_SCOPE_QUESTIONS + 1}
+        )),
       scope_ans_rows AS MATERIALIZED (
-        SELECT event_id, question_id, answer_text, answer_json, updated_at
-        FROM video_custom_answers
-        WHERE EXISTS (SELECT 1 FROM v) AND video_id = ?1
-        ORDER BY event_id, question_id
-        LIMIT ${MAX_SCOPE_ANSWERS + 1}),
+        SELECT j, length(CAST(j AS BLOB)) AS row_bytes FROM (
+          SELECT json_object(
+            'event_id', event_id, 'question_id', question_id,
+            'answer_text', answer_text, 'answer_json', answer_json, 'updated_at', updated_at
+          ) AS j
+          FROM video_custom_answers
+          WHERE EXISTS (SELECT 1 FROM v) AND video_id = ?1
+          ORDER BY event_id, question_id
+          LIMIT ${MAX_SCOPE_ANSWERS + 1}
+        )),
       scope_meta AS MATERIALIZED (
         SELECT
           CASE WHEN
             (SELECT count(*) FROM acc_scope) < ${MAX_SCOPE_ACCEPTING_EVENTS}
             AND (SELECT count(*) FROM scope_q_rows) <= ${MAX_SCOPE_QUESTIONS}
             AND (SELECT count(*) FROM scope_ans_rows) <= ${MAX_SCOPE_ANSWERS}
+            AND coalesce((SELECT max(row_bytes) FROM scope_ev_rows), 0) <= ${MAX_JSON_COLUMN_BYTES}
+            AND coalesce((SELECT max(row_bytes) FROM scope_q_rows), 0) <= ${MAX_JSON_COLUMN_BYTES}
+            AND coalesce((SELECT max(row_bytes) FROM scope_ans_rows), 0) <= ${MAX_JSON_COLUMN_BYTES}
             AND (
-              coalesce((SELECT sum(
-                length(CAST(coalesce(id, '') AS BLOB))
-                + length(CAST(coalesce(title, '') AS BLOB))
-                + length(CAST(coalesce(parts_json, '') AS BLOB))
-                + length(CAST(coalesce(youtube_description_template, '') AS BLOB))
-                + length(CAST(coalesce(required_video_fields_json, '') AS BLOB))
-                + 128
-              ) FROM scope_ev_rows), 0)
-              + coalesce((SELECT sum(
-                length(CAST(coalesce(id, '') AS BLOB))
-                + length(CAST(coalesce(event_id, '') AS BLOB))
-                + length(CAST(coalesce(question_key, '') AS BLOB))
-                + length(CAST(coalesce(label, '') AS BLOB))
-                + length(CAST(coalesce(description, '') AS BLOB))
-                + length(CAST(coalesce(options_json, '') AS BLOB))
-                + length(CAST(coalesce(placeholder, '') AS BLOB))
-                + 96
-              ) FROM scope_q_rows), 0)
-              + coalesce((SELECT sum(
-                length(CAST(coalesce(event_id, '') AS BLOB))
-                + length(CAST(coalesce(question_id, '') AS BLOB))
-                + length(CAST(coalesce(answer_text, '') AS BLOB))
-                + length(CAST(coalesce(answer_json, '') AS BLOB))
-                + 64
-              ) FROM scope_ans_rows), 0)
+              coalesce((SELECT sum(row_bytes) FROM scope_ev_rows), 0)
+              + coalesce((SELECT sum(row_bytes) FROM scope_q_rows), 0)
+              + coalesce((SELECT sum(row_bytes) FROM scope_ans_rows), 0)
             ) <= ${MAX_SCOPE_RAW_BYTES}
           THEN 1 ELSE 0 END AS complete),
       stq AS (
@@ -188,9 +189,9 @@ function formExtra() {
         LIMIT ${MAX_STAGE_ANSWER_ROWS + 1})`,
     arms: [
       `SELECT 'scope_meta' AS k, json_object('complete', complete) AS j FROM scope_meta`,
-      `SELECT 'scope_ev' AS k, json_object('id', q.id, 'title', q.title, 'parts_json', q.parts_json, 'youtube_description_template', q.youtube_description_template, 'required_video_fields_json', q.required_video_fields_json, 'visibility_status', q.visibility_status, 'allow_user_video_event_links', q.allow_user_video_event_links, 'entry_start_time', q.entry_start_time, 'entry_end_time', q.entry_end_time, 'start_time', q.start_time, 'end_time', q.end_time, 'updated_at', q.updated_at) AS j FROM scope_ev_rows q WHERE (SELECT complete FROM scope_meta) = 1`,
-      `SELECT 'scope_q' AS k, json_object('id', q.id, 'event_id', q.event_id, 'question_key', q.question_key, 'label', q.label, 'description', q.description, 'type', q.type, 'required', q.required, 'options_json', q.options_json, 'placeholder', q.placeholder, 'max_length', q.max_length, 'sort_order', q.sort_order, 'is_active', q.is_active, 'visibility', q.visibility, 'updated_at', q.updated_at) AS j FROM scope_q_rows q WHERE (SELECT complete FROM scope_meta) = 1`,
-      `SELECT 'scope_ans' AS k, json_object('event_id', q.event_id, 'question_id', q.question_id, 'answer_text', q.answer_text, 'answer_json', q.answer_json, 'updated_at', q.updated_at) AS j FROM scope_ans_rows q WHERE (SELECT complete FROM scope_meta) = 1`,
+      `SELECT 'scope_ev' AS k, q.j AS j FROM scope_ev_rows q WHERE (SELECT complete FROM scope_meta) = 1`,
+      `SELECT 'scope_q' AS k, q.j AS j FROM scope_q_rows q WHERE (SELECT complete FROM scope_meta) = 1`,
+      `SELECT 'scope_ans' AS k, q.j AS j FROM scope_ans_rows q WHERE (SELECT complete FROM scope_meta) = 1`,
       `SELECT 'acc' AS k, json_patch(${optionObject("acc")}, json_object('is_att', acc.is_att)) AS j FROM acc`,
       `SELECT 'att' AS k, ${optionObject("att")} AS j FROM att`,
       `SELECT 'att_overflow' AS k, json_object('truncated', EXISTS (SELECT 1 FROM att_probe LIMIT 1 OFFSET ${MAX_FORM_ATTACHED_EVENTS})) AS j`,
@@ -346,8 +347,8 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
     .prepare(editStatementSql("form", formExtra()))
     .bind(id, approvedIdsJson(approvedXIds), now, offset)
     .all<{ k: string; j: string | null }>();
-  const arms = parseDataRows(results, MAX_FORM_ROWS);
-  const data = editDataOf(arms);
+  const accessArms = parseDataRows(results, MAX_FORM_ROWS, (k) => FORM_ACCESS_ARMS.has(k));
+  const data = editDataOf(accessArms);
   const video = data.video as VideoAccessRow | null;
   if (!video) return c.json({ error: "not_found" }, 404);
 
@@ -363,6 +364,8 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
   if (!decision.hasAnyEditCapability || decision.canShowPrivilegeSwitchOnly) {
     return c.json({ kind: "no_access" } satisfies EditFormOptionsResponse);
   }
+
+  const arms = parseDataRows(results, MAX_FORM_ROWS, (k) => !FORM_ACCESS_ARMS.has(k));
 
   const eventIds = pageEventIds(video, data.videoEventIds);
   const readScope = await editReadScopeOf({

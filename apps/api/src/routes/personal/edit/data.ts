@@ -152,7 +152,7 @@ export interface EditData {
  */
 export type EditScope = "edit" | "permissions" | "form";
 
-const FORM_ACCESS_ARMS = new Set(["video", "vevent", "staff", "staff_meta", "mine", "pol_event", "pol_sys"]);
+export const FORM_ACCESS_ARMS: ReadonlySet<string> = new Set(["video", "vevent", "staff", "staff_meta", "mine", "pol_event", "pol_sys"]);
 
 /** Form-only statement parts (see ./formOptions.ts): extra CTEs, appended after `appr`, and extra UNION ALL arms. */
 export interface EditStatementExtra {
@@ -324,11 +324,16 @@ export function approvedIdsJson(ids: readonly string[]): string {
   return JSON.stringify(Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean))));
 }
 
-/** Parses the `(k, j)` rows of a data statement: every `j` is ONE json_object <= 64 KiB; the row count is bounded by the caller. */
-export function parseDataRows(results: ReadonlyArray<{ k: string; j: string | null }>, maxRows: number): ArmRows {
+/** Parses the `(k, j)` rows of a data statement: every selected `j` is ONE json_object <= 64 KiB; total row count is bounded by `maxRows`. */
+export function parseDataRows(
+  results: ReadonlyArray<{ k: string; j: string | null }>,
+  maxRows: number,
+  includeArm?: (arm: string) => boolean,
+): ArmRows {
   if (results.length > maxRows) throw new Error("edit_rows_exceeded");
   const arms: ArmRows = new Map();
   for (const row of results) {
+    if (includeArm && !includeArm(row.k)) continue;
     if (!isJsonColumnWithinBytes(row.j)) throw new Error("json_column_invalid");
     const list = arms.get(row.k) ?? [];
     list.push(JSON.parse(row.j) as Record<string, unknown>);
