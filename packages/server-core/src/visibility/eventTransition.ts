@@ -5,7 +5,7 @@ import { planEventVisibilityFence } from "@flamenode/domain/event";
 import type { ServerCoreDb } from "../db.ts";
 import { generateId } from "../id.ts";
 import { logStuckPublicVisibilityFenceCandidate } from "./compensationLog.ts";
-import { getPublicVisibilityFence } from "./fenceStore.ts";
+import { getPublicVisibilityFence, type PublicVisibilityFenceRow } from "./fenceStore.ts";
 import { buildPublicVisibilityFenceUpsertStatement } from "./fenceTransition.ts";
 import type { VisibilityFenceHost } from "./manifestHost.ts";
 import {
@@ -78,6 +78,8 @@ export async function planEventVisibilityTransition(input: {
   actorUserId: string;
   reason?: string | null;
   now: number;
+  /** A fence read atomically with the event before-image, or null for an observed absence. */
+  observedFence?: Pick<PublicVisibilityFenceRow, "fence_token" | "state"> | null;
 }): Promise<EventVisibilityTransitionPlan> {
   const fence = planEventVisibilityFence(input);
   if (!fence) {
@@ -92,7 +94,9 @@ export async function planEventVisibilityTransition(input: {
   // Existing blocked/release_pending D1 fence already owns the R2 manifest
   // token. Reuse it or the precommit's foreign-token protection would also
   // reject a legitimate private -> public transition after a prior block.
-  const existing = await getPublicVisibilityFence(input.db, "event", input.eventId);
+  const existing = input.observedFence === undefined
+    ? await getPublicVisibilityFence(input.db, "event", input.eventId)
+    : input.observedFence;
   const reusableToken = existing &&
     (existing.state === "blocked" || existing.state === "release_pending")
     ? existing.fence_token : null;

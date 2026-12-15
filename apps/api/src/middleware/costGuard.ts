@@ -17,6 +17,7 @@ import type { Context, Next } from "hono";
 import { mapAuditSettings, type AuditSettingsRow } from "@flamenode/server-core/audit/settings";
 import type { AuditLogSettings } from "@flamenode/server-core/audit/types";
 import { MAX_SINGLE_ROW_LIMIT } from "../lib/limits.ts";
+import { wrapD1ForReadMeter } from "./d1QueryMeter.ts";
 import { writeGuardDenyResponse } from "./writeOrigin.ts";
 
 // Keep joined and standalone admission receipts small without changing CostGuard's
@@ -352,7 +353,7 @@ export function costGuardMiddleware(feature: WriteFeatureKey) {
     const result = snapshot
       ? evaluateCostGuardSnapshot(snapshot, feature)
       : db
-        ? await evaluateCostGuardWithSettings(db, feature)
+        ? await evaluateCostGuardWithSettings(wrapD1ForReadMeter(c, db), feature)
         : { denied: "cost_guard_blocked" as const };
     if (result.denied) {
       return writeGuardDenyResponse(c, result.denied, 503);

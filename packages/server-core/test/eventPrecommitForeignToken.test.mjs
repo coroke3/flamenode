@@ -1211,3 +1211,38 @@ test("Issue #659: D1 fence CAS rejects raced row deletion, token/state changes a
     }
   }
 });
+
+test("MIG-0652: planEventVisibilityTransition uses caller-supplied observedFence without an extra D1 read", async () => {
+  const { db, calls } = planningDb({ state: "blocked", fence_token: "vf_unused_db_read" });
+  const plan = await planEventVisibilityTransition({
+    db,
+    eventId: "event-observed",
+    previousStatus: "public",
+    nextStatus: "private",
+    actorUserId: "actor",
+    reason: "event_private",
+    now: 1760000200,
+    observedFence: { state: "blocked", fence_token: "vf_observed_joined" },
+  });
+  assert.equal(calls.selects, 0, "observedFence eliminates the redundant D1 fence SELECT");
+  assert.equal(plan.fenceToken, "vf_observed_joined", "active observed token is reused");
+  assert.equal(calls.upserts.length, 1);
+  assert.equal(calls.upserts[0].kind, "guarded-update");
+  assert.deepEqual(plan.expectedMutationChanges, [1]);
+
+  const { db: dbNull, calls: callsNull } = planningDb({ state: "blocked", fence_token: "vf_unused_db_read" });
+  const planNull = await planEventVisibilityTransition({
+    db: dbNull,
+    eventId: "event-observed-null",
+    previousStatus: "public",
+    nextStatus: "private",
+    actorUserId: "actor",
+    reason: "event_private",
+    now: 1760000200,
+    observedFence: null,
+  });
+  assert.equal(callsNull.selects, 0, "explicit null observedFence also skips D1 SELECT");
+  assert.equal(callsNull.upserts.length, 1);
+  assert.equal(callsNull.upserts[0].kind, "insert-only");
+  assert.match(planNull.fenceToken, /^vf_/);
+});
