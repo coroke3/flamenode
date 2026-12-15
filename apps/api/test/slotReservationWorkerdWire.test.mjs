@@ -68,8 +68,7 @@ test(
         'database_id = "00000000-0000-0000-0000-000000000000"',
         'migrations_dir = "../../../../migrations"',
         "",
-      ].join("
-"),
+      ].join("\n"),
     );
 
     const migrate = spawnSync(
