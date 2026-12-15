@@ -2224,7 +2224,7 @@ const videoOverlayArtifact = json({
 const prep = (normal, limit, invalid = normal) => ({ normal: { r2Objects: normal }, limit: { r2Objects: limit }, invalid: { r2Objects: invalid } });
 
 // Explicit diagnostic variant, not another mounted method or part of the default
-// 161-scenario inventory. Positive fence/race behavior requires the attested
+// 163-scenario inventory. Positive fence/race behavior requires the attested
 // #719/#723 runtime candidate; this harness branch does not supply those fixes.
 function buildEventPlaylistScenario() {
   const videoId = "bench-playlist-video", eventId = "bench-playlist-event";
@@ -4182,7 +4182,10 @@ async function handleRequest(request, env, ctx) {
     }
     if (url.pathname === "/__bench/cache-delete") {
       // Calibration only: n sequential Cache API deletes (what SA-007/008 do 8 times after commit).
-      const n = Number(url.searchParams.get("n") ?? 0);
+      const rawN = url.searchParams.get("n") ?? "0";
+      if (!/^(?:0|[1-9]\d*)$/.test(rawN)) return new Response("invalid cache-delete count", { status: 400 });
+      const n = Number(rawN);
+      if (!Number.isSafeInteger(n) || n > 1000) return new Response("invalid cache-delete count", { status: 400 });
       for (let i = 0; i < n; i += 1) await caches.default.delete(new Request(url.origin + "/__bench/k" + i));
       return new Response("ok");
     }
@@ -4212,8 +4215,10 @@ async function handleRequest(request, env, ctx) {
     }
     if (url.pathname === "/__bench/r2") {
       const key = url.searchParams.get("key") ?? STATS_KEY;
+      if (!key) return new Response("invalid r2 key", { status: 400 });
       if (request.method === "PUT") await env.BUCKET.put(key, await request.text());
-      else await env.BUCKET.delete(key);
+      else if (request.method === "DELETE") await env.BUCKET.delete(key);
+      else return new Response("Method Not Allowed", { status: 405, headers: { Allow: "PUT, DELETE" } });
       return new Response("ok");
     }
     if (url.pathname === "/__bench/script") {

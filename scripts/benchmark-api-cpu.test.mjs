@@ -350,7 +350,7 @@ test("MIG-0639 / #918 native KV diagnostic transport: seed, exact read receipt, 
   assert.equal(wrong.mismatch, true);
   assert.equal((await probe(request(banner, "GET", undefined, { "x-bench-script": "cold" }), env, 12, dispatch)).status, 400);
   assert.equal((await probe(request(receiptPath + 12), env, 13, dispatch)).status, 409);
-  assert.ok(!workerSource("default").includes("nativeKvProbe"), "default 161-scenario worker remains uninstrumented");
+  assert.ok(!workerSource("default").includes("nativeKvProbe"), "default 163-scenario worker remains uninstrumented");
   const enabled = workerSource("kv", null, { operationModeKv: true });
   assert.match(enabled, /resetOperationModeCachesForTests/);
   assert.match(enabled, /nativeKvProbe\(request, env, ordinal,/);
@@ -8986,4 +8986,49 @@ test("MIG-0639: inspector attach separates discovery and handshake deadlines, ru
       return true;
     },
   );
+});
+
+test("MIG-0639: /__bench/cache-delete and /__bench/r2 enforce bounded integer counts and explicit methods", async () => {
+  const originalCaches = globalThis.caches;
+  const deleted = [];
+  const puts = [];
+  const r2Deletes = [];
+  globalThis.caches = {
+    default: {
+      async delete(req) {
+        deleted.push(new URL(req.url).pathname);
+        return true;
+      },
+    },
+  };
+  try {
+    const worker = await loadReplayWorker("ctrl-guards", null, 'return new Response("app");');
+    const BUCKET = {
+      async put(key, body) { puts.push([key, body]); },
+      async delete(key) { r2Deletes.push(key); },
+    };
+    for (const badN of ["-1", "1.5", "abc", "1001", ""]) {
+      const res = await worker.fetch(new Request(`http://bench.local/__bench/cache-delete?n=${encodeURIComponent(badN)}`), { BUCKET }, {});
+      assert.equal(res.status, 400, `cache-delete bad n=${JSON.stringify(badN)}`);
+    }
+    const okDel = await worker.fetch(new Request("http://bench.local/__bench/cache-delete?n=2"), { BUCKET }, {});
+    assert.equal(okDel.status, 200);
+    assert.deepEqual(deleted, ["/__bench/k0", "/__bench/k1"]);
+
+    const emptyKey = await worker.fetch(new Request("http://bench.local/__bench/r2?key=", { method: "PUT", body: "x" }), { BUCKET }, {});
+    assert.equal(emptyKey.status, 400);
+    for (const badMethod of ["GET", "POST", "PATCH"]) {
+      const res = await worker.fetch(new Request("http://bench.local/__bench/r2?key=k1", { method: badMethod }), { BUCKET }, {});
+      assert.equal(res.status, 405, badMethod);
+      assert.equal(res.headers.get("allow"), "PUT, DELETE");
+    }
+    const okPut = await worker.fetch(new Request("http://bench.local/__bench/r2?key=k1", { method: "PUT", body: "v1" }), { BUCKET }, {});
+    assert.equal(okPut.status, 200);
+    const okR2Del = await worker.fetch(new Request("http://bench.local/__bench/r2?key=k1", { method: "DELETE" }), { BUCKET }, {});
+    assert.equal(okR2Del.status, 200);
+    assert.deepEqual(puts, [["k1", "v1"]]);
+    assert.deepEqual(r2Deletes, ["k1"]);
+  } finally {
+    globalThis.caches = originalCaches;
+  }
 });
