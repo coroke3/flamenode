@@ -138,8 +138,8 @@ async function seedBaseActorAndSession(db, { userId, sessionToken, xId, xName = 
   );
   await exec(
     db,
-    `INSERT INTO "x_user_account_links" ("x_user_id", "auth_user_id")
-     VALUES (?, ?)`,
+    `INSERT INTO "x_user_account_links" ("x_user_id", "auth_user_id", "link_role", "created_at")
+     VALUES (?, ?, 'manager', 1)`,
     [xId, userId],
   );
   await exec(
@@ -153,18 +153,24 @@ async function seedBaseActorAndSession(db, { userId, sessionToken, xId, xName = 
 async function seedEvent(db, eventId, title = "Wire Event") {
   await exec(
     db,
-    `INSERT INTO "events" ("id", "title", "start_at", "end_at", "reservation_open_at", "reservation_close_at", "status")
-     VALUES (?, ?, ?, ?, ?, ?, 'open')`,
+    `INSERT INTO "events" (
+       "id", "title", "visibility_status", "start_time", "end_time",
+       "entry_start_time", "entry_end_time", "max_slots_per_video",
+       "max_slot_reservation_groups_per_xid", "slot_part_gap_minutes"
+     ) VALUES (?, ?, 'public', ?, ?, ?, ?, 4, 0, 15)`,
     [eventId, title, NOW_SEC + 3600, NOW_SEC + 7200, NOW_SEC - 3600, NOW_SEC + 3600],
   );
 }
 
-async function seedSlot(db, { id, eventId, status = "open", xUserId = null, groupId = null, startAt, endAt, displayName = null }) {
+async function seedSlot(db, { id, eventId, status = "available", userId = null, xUserId = null, groupId = null, startAt, endAt, displayName = null, sortOrder = 0 }) {
   await exec(
     db,
-    `INSERT INTO "slots" ("id", "event_id", "status", "x_user_id", "group_id", "start_at", "end_at", "display_name")
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, eventId, status, xUserId, groupId, startAt, endAt, displayName],
+    `INSERT INTO "slots" (
+       "id", "event_id", "status", "x_user_id", "reserved_by_user_id",
+       "reserved_x_id_snapshot", "reservation_group_id", "start_time", "end_time",
+       "display_name", "sort_order", "version"
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+    [id, eventId, status, xUserId, userId, xUserId, groupId, startAt, endAt, displayName, sortOrder],
   );
 }
 
@@ -265,6 +271,7 @@ async function runScenario(db, name) {
       id: "s1",
       eventId,
       status: "reserved",
+      userId,
       xUserId: xId,
       groupId: "g1",
       startAt: NOW_SEC + 3600,
@@ -286,6 +293,7 @@ async function runScenario(db, name) {
       id: "s1",
       eventId,
       status: "reserved",
+      userId,
       xUserId: xId,
       groupId: "g1",
       startAt: NOW_SEC + 3600,
@@ -295,7 +303,7 @@ async function runScenario(db, name) {
     await seedSlot(db, {
       id: "s2",
       eventId,
-      status: "open",
+      status: "available",
       startAt: NOW_SEC + 4200,
       endAt: NOW_SEC + 4800,
     });
@@ -303,7 +311,7 @@ async function runScenario(db, name) {
       sessionUserId: userId,
       sessionToken,
       path: `/api/events/${eventId}/slots/s1/extend`,
-      body: { direction: "after" },
+      body: { direction: "forward" },
     });
   }
 
@@ -314,6 +322,7 @@ async function runScenario(db, name) {
       id: "s1",
       eventId,
       status: "reserved",
+      userId,
       xUserId: xId,
       groupId: "g1",
       startAt: NOW_SEC + 3600,
@@ -323,7 +332,7 @@ async function runScenario(db, name) {
     await seedSlot(db, {
       id: "s2",
       eventId,
-      status: "open",
+      status: "available",
       startAt: NOW_SEC + 4200,
       endAt: NOW_SEC + 4800,
     });
@@ -331,6 +340,7 @@ async function runScenario(db, name) {
       id: "s3",
       eventId,
       status: "reserved",
+      userId,
       xUserId: xId,
       groupId: "g2",
       startAt: NOW_SEC + 4800,

@@ -929,10 +929,11 @@ if (runUnderRootTsx(import.meta.url)) {
       {
         label: "ASCII U+0001 fitting (>19.3KiB raw json_quote, <=58KiB exact)",
         setup(w) {
-          // Keep events.title <= 1500 chars so Discord webhook payload.content stays <= 2000 chars.
-          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev1'").run(String.fromCharCode(1).repeat(1500));
-          w.sqlite.prepare("UPDATE slots SET slot_label = ? WHERE id = 's01'").run(String.fromCharCode(1).repeat(2048));
+          // Keep events.title short so Discord webhook payload.thread_name stays <= 100 chars.
+          w.sqlite.prepare("UPDATE events SET title = 'ControlOK' WHERE id = 'ev1'").run();
+          w.sqlite.prepare("UPDATE slots SET slot_label = ? WHERE id IN ('s01', 's02')").run(String.fromCharCode(1).repeat(2048));
         },
+        consecutiveCount: 2,
         displayName: "AsciiControlOK",
       },
     ];
@@ -949,7 +950,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const thaw = freeze();
       try {
         const response = await runHono(w, "u_owner", "reserve", {
-          eventId: "ev1", slot_id: "s01", display_name: tc.displayName, consecutive_count: 1,
+          eventId: "ev1", slot_id: "s01", display_name: tc.displayName, consecutive_count: tc.consecutiveCount ?? 1,
         });
         watched();
         assert.equal(sawValidSnapshot, true, tc.label);
@@ -2793,10 +2794,10 @@ if (runUnderRootTsx(import.meta.url)) {
       const b = world();
       try {
         for (const w of [a, b]) {
-          // Keep events.title <= 1700 chars so Discord webhook payload.content stays <= 2000 chars.
-          w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL, name = ?, discord_id = ? WHERE id = 'u_pend'").run(controls(512), controls(128));
+          // Keep events.title and user.name short so Discord webhook payload.thread_name stays <= 100 chars.
+          w.sqlite.prepare("UPDATE user SET active_x_user_id = NULL, name = 'Pend', discord_id = ? WHERE id = 'u_pend'").run(controls(128));
           w.sqlite.prepare("UPDATE x_identity_requests SET requested_x_id = ? WHERE id = 'xreq_pend_1'").run("\u00c4Pend");
-          w.sqlite.prepare("UPDATE events SET title = ? WHERE id = 'ev_limit'").run(controls(1700));
+          w.sqlite.prepare("UPDATE events SET title = 'Near58' WHERE id = 'ev_limit'").run();
           w.sqlite.prepare("UPDATE slots SET slot_label = ?, display_name = ? WHERE id = 'lim_2'").run(controls(2048), controls(512));
           w.sqlite.prepare("UPDATE slots SET slot_label = ?, display_name = ? WHERE id = 'lim_3'").run(controls(2048), controls(512));
           if (occupied) {
@@ -2840,8 +2841,8 @@ if (runUnderRootTsx(import.meta.url)) {
               const rowBytes = Object.entries(row)
                 .filter(([key]) => key !== "invalid_snapshot")
                 .reduce((sum, [, value]) => sum + Buffer.byteLength(JSON.stringify(value), "utf8"), 0);
-              assert.ok(rowBytes > 50 * 1024 && rowBytes <= 58 * 1024,
-                `${label}: expected near-58KiB fitting snapshot, got ${rowBytes} bytes`);
+              assert.ok(rowBytes > 30 * 1024 && rowBytes <= 58 * 1024,
+                `${label}: expected bounded fitting snapshot, got ${rowBytes} bytes`);
               assert.equal(row.invalid_snapshot, 0, label);
               assert.equal(row.single_pending_count_key, "\u00c4pend", label);
               assert.equal(row.pending_hint_count, occupied ? 1 : 0, label);
