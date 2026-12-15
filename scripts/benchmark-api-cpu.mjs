@@ -4183,7 +4183,7 @@ async function handleRequest(request, env, ctx) {
     if (url.pathname === "/__bench/cache-delete") {
       // Calibration only: n sequential Cache API deletes (what SA-007/008 do 8 times after commit).
       const rawN = url.searchParams.get("n") ?? "0";
-      if (!/^(?:0|[1-9]\d*)$/.test(rawN)) return new Response("invalid cache-delete count", { status: 400 });
+      if (!/^(?:0|[1-9][0-9]*)$/.test(rawN)) return new Response("invalid cache-delete count", { status: 400 });
       const n = Number(rawN);
       if (!Number.isSafeInteger(n) || n > 1000) return new Response("invalid cache-delete count", { status: 400 });
       for (let i = 0; i < n; i += 1) await caches.default.delete(new Request(url.origin + "/__bench/k" + i));

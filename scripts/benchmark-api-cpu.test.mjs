@@ -9007,13 +9007,16 @@ test("MIG-0639: /__bench/cache-delete and /__bench/r2 enforce bounded integer co
       async put(key, body) { puts.push([key, body]); },
       async delete(key) { r2Deletes.push(key); },
     };
-    for (const badN of ["-1", "1.5", "abc", "1001", ""]) {
+    for (const badN of ["-1", "1.5", "abc", "2d", "01", "1001", ""]) {
       const res = await worker.fetch(new Request(`http://bench.local/__bench/cache-delete?n=${encodeURIComponent(badN)}`), { BUCKET }, {});
       assert.equal(res.status, 400, `cache-delete bad n=${JSON.stringify(badN)}`);
     }
     const okDel = await worker.fetch(new Request("http://bench.local/__bench/cache-delete?n=2"), { BUCKET }, {});
     assert.equal(okDel.status, 200);
-    assert.deepEqual(deleted, ["/__bench/k0", "/__bench/k1"]);
+    const okDel10 = await worker.fetch(new Request("http://bench.local/__bench/cache-delete?n=10"), { BUCKET }, {});
+    assert.equal(okDel10.status, 200);
+    assert.equal(deleted.length, 12);
+    assert.deepEqual(deleted.slice(0, 2), ["/__bench/k0", "/__bench/k1"]);
 
     const emptyKey = await worker.fetch(new Request("http://bench.local/__bench/r2?key=", { method: "PUT", body: "x" }), { BUCKET }, {});
     assert.equal(emptyKey.status, 400);
