@@ -2794,7 +2794,7 @@ test("MIG-0650 SA-085 rejects custom host exposing both previewCanonicalPlan and
   assert.equal(invoked, 0);
 });
 
-test("MIG-0650 SA-085 private video committed save omits pendingPublicReflection and preserves youtubeVideoId/eventId", async () => {
+test("MIG-0650 SA-085 private video committed save preserves youtubeVideoId/eventId and no-op omits pendingPublicReflection", async () => {
   const s = realGuardFixture({ enableAtomicCandidateWrite: true });
   try {
     s.sqlite.prepare(
@@ -2802,9 +2802,6 @@ test("MIG-0650 SA-085 private video committed save omits pendingPublicReflection
     ).run();
     s.sqlite.prepare("DELETE FROM video_chapters WHERE video_id = 'v_two'").run();
     s.sqlite.prepare("DELETE FROM video_members WHERE video_id = 'v_two'").run();
-    // Collaboration-only toggle on a private video (membersPlanChanged === false):
-    // neither video/event nor global member_suggestions rebuilds are enqueued,
-    // so static_rebuild_queue stays empty and pendingPublicReflection is omitted.
     const res = await s.send({
       is_collab: ["true"],
       members_json: "[]",
@@ -2817,9 +2814,28 @@ test("MIG-0650 SA-085 private video committed save omits pendingPublicReflection
       videoId: "v_two",
       youtubeVideoId: "yt_priv_123",
       eventId: "ev_priv_1",
+      pendingPublicReflection: true,
     });
-    assert.equal("pendingPublicReflection" in payload, false);
     assert.equal(s.d1.stats.batches, 1);
-    assert.equal(s.count("static_rebuild_queue"), 0);
+    assert.equal(s.count("static_rebuild_queue"), 1);
+
+    // Repeating the same state is a no-op: committed is false, pendingPublicReflection is omitted,
+    // and no additional D1 batch or static_rebuild_queue row is written.
+    const noopRes = await s.send({
+      is_collab: ["true"],
+      members_json: "[]",
+    }, SITE, "/api/videos/v_two/members");
+    assert.equal(noopRes.status, 200, await noopRes.clone().text());
+    const noopPayload = await noopRes.json();
+    assert.deepEqual(noopPayload, {
+      ok: true,
+      message: "参加者設定に変更はありません。",
+      videoId: "v_two",
+      youtubeVideoId: "yt_priv_123",
+      eventId: "ev_priv_1",
+    });
+    assert.equal("pendingPublicReflection" in noopPayload, false);
+    assert.equal(s.d1.stats.batches, 1);
+    assert.equal(s.count("static_rebuild_queue"), 1);
   } finally { s.sqlite.close(); }
 });
