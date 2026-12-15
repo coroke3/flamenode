@@ -353,8 +353,9 @@ async function parseDeleteBody(c: Ctx) {
   const chunks: Uint8Array[] = [];
   let total = 0;
   let chunkCount = 0;
-  const reader = request.body.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    reader = request.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -373,7 +374,7 @@ async function parseDeleteBody(c: Ctx) {
   } catch {
     return { ok: false as const, response: failure(c, 400, "入力エラー") };
   } finally {
-    reader.releaseLock();
+    reader?.releaseLock();
   }
   if (total === 0) {
     return { ok: true as const, value: {} as Record<string, unknown> };
