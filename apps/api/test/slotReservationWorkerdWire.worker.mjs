@@ -27,8 +27,8 @@ function classifySqlShape(sql) {
     return "merge";
   }
   if (sql.includes("cte_edge_id") || sql.includes("extend_slot_group")) return "extend";
-  if (sql.includes("release_slot") || sql.includes("group_json")) return "release";
   if (sql.includes("pending_x_json") || sql.includes("approved_x_json") || sql.includes("actor_json")) return "reserve";
+  if (sql.includes("release_slot") || sql.includes("group_json")) return "release";
   return "other";
 }
 
