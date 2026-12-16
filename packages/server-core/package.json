@@ -111,7 +111,10 @@
     "./video/youtubeDuplicate": "./src/video/youtubeDuplicate.ts",
     "./admin/healthChecks": "./src/admin/healthChecks.ts",
     "./admin/integrityChecks": "./src/admin/integrityChecks.ts",
-    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts"
+    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts",
+    "./slots/versionedPredicate": "./src/slots/versionedPredicate.ts",
+    "./slots/commitSlotMutationPlan": "./src/slots/commitSlotMutationPlan.ts",
+    "./slots/reservation": "./src/slots/reservation.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
