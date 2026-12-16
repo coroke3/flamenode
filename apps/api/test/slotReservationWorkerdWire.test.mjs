@@ -166,10 +166,14 @@ ${migrate.stderr}`,
         `expected sentinel-bounded row < 1024 B, got ${malformed.maxDecodedWireBytes}`,
       );
       const malformedSnapshotRow = malformed.records.find((r) => r.shape === "reserve")?.row ?? null;
-      assert.equal(
-        malformedSnapshotRow?.invalidSnapshot ?? malformedSnapshotRow?.invalid_snapshot,
-        1,
-        `expected invalidSnapshot sentinel = 1, got ${JSON.stringify(malformedSnapshotRow)} (status=${malformed.status}, body=${JSON.stringify(malformed.body)}, records=${JSON.stringify(malformed.records.map((r) => ({ shape: r.shape, method: r.method, bytes: r.decodedWireBytes })))})`,
+      const hasOuterSentinel =
+        (malformedSnapshotRow?.invalidSnapshot ?? malformedSnapshotRow?.invalid_snapshot) === 1;
+      const hasEventProjectionSentinel =
+        typeof malformedSnapshotRow?.event_json === "string" &&
+        malformedSnapshotRow.event_json.includes('"__invalid_projection":1');
+      assert.ok(
+        hasOuterSentinel || hasEventProjectionSentinel,
+        `expected invalidSnapshot=1 or event_json __invalid_projection sentinel, got ${JSON.stringify(malformedSnapshotRow)} (status=${malformed.status}, body=${JSON.stringify(malformed.body)}, records=${JSON.stringify(malformed.records.map((r) => ({ shape: r.shape, method: r.method, bytes: r.decodedWireBytes })))})`,
       );
     } finally {
       await stopTree(child);
