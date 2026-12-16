@@ -67,8 +67,12 @@ export function createD1(sqlite) {
         stats.maxBinds = Math.max(stats.maxBinds, params.length);
         const prepared = sqlite.prepare(sql);
         prepared.setReturnArrays(true);
-        const rows = prepared.all(...params);
-        return options.columnNames ? [prepared.columns().map((column) => column.name), ...rows] : rows;
+        try {
+          const rows = prepared.all(...params);
+          return options.columnNames ? [prepared.columns().map((column) => column.name), ...rows] : rows;
+        } finally {
+          prepared.setReturnArrays(false);
+        }
       },
     };
     self.__sql = sql;
