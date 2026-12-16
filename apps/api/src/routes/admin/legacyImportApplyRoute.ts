@@ -46,6 +46,8 @@ import {
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { onlyMutating } from "../../middleware/writeOrigin.ts";
 import { runLegacyImportApplyPipeline } from "./legacyImportApplyPipeline.ts";
+import { legacyImportD1PreflightAdapter } from "./legacyImportD1PreflightAdapter.ts";
+import { runLegacyImportPreviewPipeline } from "./legacyImportPreviewPipeline.ts";
 import { legacyImportR2Adapter } from "./legacyImportR2Adapter.ts";
 
 type PipelineStep = Parameters<typeof runLegacyImportApplyPipeline<LegacyImportApplyProgress>>[0]["applyStep"];
@@ -319,6 +321,88 @@ export function createLegacyImportApplyRoutes(applyStep: AtomicD1Step) {
     // same request binding. Never resolve BUCKET again after claiming.
     const bucket = c.env.BUCKET;
     const r2 = legacyImportR2Adapter(bucket);
+    const response = await runLegacyImportApplyPipeline<LegacyImportApplyProgress>({
+      formData,
+      authUserId: user.id,
+      claimPreview: r2.claimPreview,
+      applyStep: (input) => applyStep({
+        ...input,
+        db,
+        preloaded: {
+          settings: c.get("auditSettings"),
+          actorSnapshotJsonById: c.get("actorSnapshotJsonById"),
+        },
+        eventEffects: createLegacyImportEventEffects(bucket),
+        loadWakeHost: async () => ({
+          readEnv: () => c.env as unknown as EnvValues,
+          readWaitUntil: () => {
+            try {
+              const executionCtx = (c as unknown as {
+                executionCtx?: { waitUntil?: (promise: Promise<unknown>) => void };
+              }).executionCtx;
+              const waitUntil = executionCtx?.waitUntil;
+              return typeof waitUntil === "function" ? waitUntil.bind(executionCtx) : null;
+            } catch {
+              return null;
+            }
+          },
+          readKv: () => c.env.KV ?? null,
+        }),
+      }),
+      mapPreviewError: r2.mapPreviewError,
+      isTransientApplyFailure: (cause) =>
+        isTransientDbError(cause) ||
+        (cause instanceof LegacyImportPreviewError && (
+          cause.code === "already_claimed" ||
+          cause.code === "bucket_unavailable" ||
+          cause.code === "claim_conflict"
+        )),
+    });
+    return c.json(response.body, response.status);
+  });
+  return router;
+}
+
+/**
+ * MIG-0645 U02: unmounted single-path POST dispatcher matching CURRENT
+ * `app/api/admin/import/legacy/route.ts` (`mode === "apply" ? "apply" : "preview"`).
+ * Remains unmounted in `apps/api/src/routes/admin/index.ts` until acceptance.
+ */
+export function createLegacyImportRoutes(applyStep: AtomicD1Step) {
+  const router = new Hono<AppEnv>();
+  router.use("*", onlyMutating(costGuardMiddleware("admin_legacy_import")));
+  router.onError((_cause, c) => {
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ ok: false, message: "旧形式インポートを処理できませんでした。" }, 503);
+  });
+  router.post("/", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const user = c.get("user");
+    const db = c.get("db");
+    if (!user || user.role !== "admin" || !db) {
+      return c.json({ ok: false, message: "forbidden" }, 403);
+    }
+    const formData = await c.req.raw.formData().catch(() => null);
+    if (!formData) {
+      return c.json({ ok: false, message: "multipart/form-data を読み取れませんでした。" }, 400);
+    }
+    const bucket = c.env.BUCKET;
+    const r2 = legacyImportR2Adapter(bucket);
+    if (formData.get("mode") !== "apply") {
+      const files = formData.getAll("files").filter((value): value is File =>
+        typeof value !== "string" && typeof value.text === "function" &&
+        typeof value.size === "number");
+      const d1 = legacyImportD1PreflightAdapter(db);
+      const response = await runLegacyImportPreviewPipeline({
+        formData,
+        files,
+        authUserId: user.id,
+        preflight: d1.preflight,
+        createPreview: r2.createPreview,
+        mapStoreError: r2.mapStoreError,
+      });
+      return c.json(response.body, response.status);
+    }
     const response = await runLegacyImportApplyPipeline<LegacyImportApplyProgress>({
       formData,
       authUserId: user.id,

@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Hono } from "hono";
-import { sql } from "drizzle-orm";
+import { getTableColumns, sql } from "drizzle-orm";
+import { events } from "@flamenode/domain/db/schema";
 import { drizzle } from "drizzle-orm/d1";
 import { normalizeLegacyFiles } from "@flamenode/server-core/legacyImport/normalize";
 import { createLegacyImportPreview } from "@flamenode/server-core/legacyImport/previewStore";
@@ -15,6 +16,7 @@ import {
 import { createAdminRoutes } from "../src/routes/admin/index.ts";
 import {
   createLegacyImportApplyRoutes,
+  createLegacyImportRoutes,
   createLegacyImportEventEffects,
   precommitLegacyImportVisibilityFence,
   planLegacyImportVideoCacheInvalidation,
@@ -3669,6 +3671,300 @@ test("MIG-0645 M2 Hono: event staff snapshot proofs use sqlite-binary-v1, requir
     const tiedResponse = await request(tiedAttempt());
     assert.equal(tiedResponse.status, 409, "legacy collation ties must fail closed");
     assert.equal(stats.batches, tiedBatches, "legacy tie never enters the write batch");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("PR #478 P2-1: TARGET->CURRENT handback succeeds for identical-order staff IDs and fails closed on divergent mixed-case IDs", async () => {
+  const { bucket } = previewBucket();
+  const { request, sqlite } = setup({ bucket, applyStep: legacyImportD1ApplyStep });
+  extendLegacyImportUserSchema(sqlite);
+  extendLegacyImportSoftwareSchema(sqlite);
+  extendLegacyImportEventSchema(sqlite);
+
+  const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const localeCompare = (a, b) => a.localeCompare(b);
+  const currentEventMatchesAuditSnapshot = (staffRows, rawAfterJson) => {
+    const after = JSON.parse(rawAfterJson);
+    const currentStaffDigest = digest([...staffRows].sort((l, r) => localeCompare(l.id, r.id)));
+    return after.staff_digest === currentStaffDigest;
+  };
+  const readStaff = (eventId) => sqlite.prepare(
+    `SELECT id, event_id, x_user_id, display_name, permission_preset,
+            custom_permission_keys_json, is_public, public_role_label,
+            approved_by_auth_user_id, approved_at, created_at, updated_at
+       FROM event_staff WHERE event_id = ? ORDER BY id`,
+  ).all(eventId).map((row) => ({ ...row }));
+  const readProofJson = (eventId) => sqlite.prepare(
+    `SELECT after_json FROM audit_logs
+      WHERE table_name = 'legacy_import_entity_snapshots' AND target_id = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+  ).get(`event:${eventId}`).after_json;
+
+  try {
+    const safePlan = normalizeLegacyFiles([], {
+      eventVisibility: "private", videoVisibility: "private", now: 1700000000,
+    });
+    safePlan.xUsers.push(
+      { id: "safe-owner", x_name: "Owner", icon_url: null, youtube_channel_url: null, other_social_links: null },
+      { id: "safe-editor", x_name: "Editor", icon_url: null, youtube_channel_url: null, other_social_links: null },
+    );
+    safePlan.events.push({
+      id: "handback-safe", title: "Safe", event_type: "event", explanation: null,
+      icon_url: null, img_url: null, visibility_status: "private",
+      start_time: 1700000000, end_time: 1700003600,
+    });
+    safePlan.eventStaff.push(
+      { id: "staff-a", event_id: "handback-safe", x_user_id: "safe-owner", display_name: "Owner", permission_preset: "owner", is_public: 0, public_role_label: null },
+      { id: "staff-b", event_id: "handback-safe", x_user_id: "safe-editor", display_name: "Editor", permission_preset: "editor", is_public: 0, public_role_label: null },
+    );
+    const safeCred = await createApplyCredential(bucket, ADMIN.id, safePlan, "create_only");
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal((await request(safeCred.form())).status, 200);
+    }
+    const safeProof = readProofJson("handback-safe");
+    assert.equal(JSON.parse(safeProof).digest_order, "sqlite-binary-v1");
+    assert.equal(currentEventMatchesAuditSnapshot(readStaff("handback-safe"), safeProof), true,
+      "same-order staff IDs remain valid for CURRENT handback");
+
+    const divPlan = normalizeLegacyFiles([], {
+      eventVisibility: "private", videoVisibility: "private", now: 1700000000,
+    });
+    divPlan.xUsers.push(
+      { id: "div-owner", x_name: "Owner", icon_url: null, youtube_channel_url: null, other_social_links: null },
+      { id: "div-editor", x_name: "Editor", icon_url: null, youtube_channel_url: null, other_social_links: null },
+    );
+    divPlan.events.push({
+      id: "handback-div", title: "Divergent", event_type: "event", explanation: null,
+      icon_url: null, img_url: null, visibility_status: "private",
+      start_time: 1700000000, end_time: 1700003600,
+    });
+    divPlan.eventStaff.push(
+      { id: "staff-a", event_id: "handback-div", x_user_id: "div-editor", display_name: "Editor", permission_preset: "editor", is_public: 0, public_role_label: null },
+      { id: "staff-B", event_id: "handback-div", x_user_id: "div-owner", display_name: "Owner", permission_preset: "owner", is_public: 0, public_role_label: null },
+    );
+    const divCred = await createApplyCredential(bucket, ADMIN.id, divPlan, "create_only");
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal((await request(divCred.form())).status, 200);
+    }
+    const divProof = readProofJson("handback-div");
+    assert.equal(JSON.parse(divProof).digest_order, "sqlite-binary-v1");
+    assert.equal(currentEventMatchesAuditSnapshot(readStaff("handback-div"), divProof), false,
+      "mixed-case divergent staff IDs fail closed in CURRENT without data loss");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("PR #478 P2-2: single-path createLegacyImportRoutes dispatches default preview (even with credentials), enforces real-session denial, and executes guarded apply while stock router stays unmounted", async () => {
+  const { bucket } = previewBucket();
+  const { db, sqlite, stats } = createAdminD1();
+  seedBase(sqlite, { role: "admin", settings: "normal" });
+  extendLegacyImportUserSchema(sqlite);
+  extendLegacyImportSoftwareSchema(sqlite);
+  extendLegacyImportEventSchema(sqlite);
+
+  try {
+    const stockApp = new Hono();
+    stockApp.route("/api/admin", createAdminRoutes({
+      session: async (c, next) => {
+        c.set("user", ADMIN);
+        c.set("sessionState", "user");
+        await next();
+      },
+    }));
+    const stockRes = await stockApp.request("/api/admin/import/legacy", {
+      method: "POST",
+      headers: { Origin: SITE },
+      body: new FormData(),
+    }, { DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE });
+    assert.equal(stockRes.status, 404, "stock admin router must not mount /import/legacy");
+
+    const makeSinglePathApp = (sessionOverride) => {
+      const app = new Hono();
+      const admin = createAdminRoutes(sessionOverride ? { session: sessionOverride } : {});
+      admin.route("/import/legacy", createLegacyImportRoutes(legacyImportD1ApplyStep));
+      app.route("/api/admin", admin);
+      return app;
+    };
+
+    const unauthApp = makeSinglePathApp();
+    const unauthRes = await unauthApp.request(SITE + "/api/admin/import/legacy", {
+      method: "POST",
+      headers: { Origin: SITE },
+      body: new FormData(),
+    }, { DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE });
+    assert.equal(unauthRes.status, 401);
+
+    const nonAdminApp = makeSinglePathApp(async (c, next) => {
+      c.set("user", { ...ADMIN, role: "user" });
+      c.set("sessionState", "user");
+      await next();
+    });
+    const nonAdminRes = await nonAdminApp.request("/api/admin/import/legacy", {
+      method: "POST",
+      headers: { Origin: SITE },
+      body: new FormData(),
+    }, { DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE });
+    assert.equal(nonAdminRes.status, 403);
+
+    const adminApp = makeSinglePathApp(async (c, next) => {
+      c.set("user", ADMIN);
+      c.set("sessionState", "user");
+      await next();
+    });
+    const previewForm = new FormData();
+    previewForm.set("strategy", "create_only");
+    previewForm.set("event_visibility", "private");
+    previewForm.set("video_visibility", "private");
+    previewForm.set("preview_token", "0".repeat(32));
+    previewForm.set("plan_hash", "0".repeat(64));
+    previewForm.append(
+      "files",
+      new File(
+        ["eventid,eventname,member,memberid,memberpost\nevt-single,Single Path Event,Host,host_x,主催\n"],
+        "event_members.csv",
+        { type: "text/csv" },
+      ),
+    );
+    const batchesBeforePreview = stats.batches;
+    const previewRes = await adminApp.request("/api/admin/import/legacy", {
+      method: "POST",
+      headers: { Origin: SITE },
+      body: previewForm,
+    }, { DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE });
+    assert.equal(previewRes.status, 200, JSON.stringify(await previewRes.clone().json()));
+    const previewJson = await previewRes.json();
+    assert.equal(previewJson.ok, true);
+    assert.equal(previewJson.mode, "preview");
+    assert.match(previewJson.preview_token, /^[a-f0-9]{32}$/);
+    assert.match(previewJson.plan_hash, /^[a-f0-9]{64}$/);
+    assert.equal(stats.batches, batchesBeforePreview, "default preview mode never runs D1 apply");
+
+    const applyForm = new FormData();
+    applyForm.set("mode", "apply");
+    applyForm.set("preview_token", previewJson.preview_token);
+    applyForm.set("plan_hash", previewJson.plan_hash);
+    const applyRes = await adminApp.request("/api/admin/import/legacy", {
+      method: "POST",
+      headers: { Origin: SITE },
+      body: applyForm,
+    }, { DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE });
+    assert.equal(applyRes.status, 200, JSON.stringify(await applyRes.clone().json()));
+    const applyJson = await applyRes.json();
+    assert.equal(applyJson.ok, true);
+    assert.equal(applyJson.mode, "apply");
+    assert.equal(applyJson.progress.stage, "x_users");
+    assert.equal(stats.batches, batchesBeforePreview + 1, "mode=apply executes guarded D1 step");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("PR #478 P2-3: inspectLegacyImportFenceRecovery enforces event-specific matching, drift, fence, and receipt controls", async () => {
+  const { bucket } = previewBucket();
+  const { db: d1, request, sqlite, stats } = setup({ bucket, applyStep: legacyImportD1ApplyStep });
+  extendLegacyImportUserSchema(sqlite);
+  extendLegacyImportSoftwareSchema(sqlite);
+  extendLegacyImportEventSchema(sqlite);
+  sqlite.exec(`
+    CREATE TABLE public_visibility_fences (
+      entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, fence_token TEXT NOT NULL,
+      state TEXT NOT NULL, reason TEXT, requirements_json TEXT, blocked_at INTEGER,
+      release_requested_at INTEGER, requested_by_auth_user_id TEXT, updated_at INTEGER NOT NULL,
+      PRIMARY KEY(entity_type, entity_id)
+    );
+  `);
+
+  const plan = normalizeLegacyFiles([], {
+    eventVisibility: "private", videoVisibility: "private", now: 1700000000,
+  });
+  plan.xUsers.push({
+    id: "evt-rec-owner", x_name: "Owner", icon_url: null,
+    youtube_channel_url: null, other_social_links: null,
+  });
+  plan.events.push({
+    id: "evt-rec-1", title: "Recovery Event", event_type: "event", explanation: null,
+    icon_url: null, img_url: null, visibility_status: "private",
+    start_time: 1700000000, end_time: 1700003600,
+  });
+  plan.eventStaff.push({
+    id: "evt-rec-staff", event_id: "evt-rec-1", x_user_id: "evt-rec-owner",
+    display_name: "Owner", permission_preset: "owner", is_public: 0, public_role_label: null,
+  });
+
+  try {
+    const { form } = await createApplyCredential(bucket, ADMIN.id, plan, "create_only");
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal((await request(form())).status, 200);
+    }
+
+    const serverDb = drizzle(d1);
+    const eventColumns = getTableColumns(events);
+    const jsonFields = Object.entries(eventColumns).map(([key, col]) =>
+      `'${key.replaceAll("'", "''")}', "events"."${col.name.replaceAll('"', '""')}"`,
+    ).join(", ");
+    const beforeEntityRow = await serverDb.all(sql`
+      SELECT ${sql.raw(`json_object(${jsonFields})`)} AS payload FROM events WHERE id = 'evt-rec-1'
+    `);
+    const beforeEntityJson = beforeEntityRow[0].payload;
+    const rollbackIdentity = { entityType: "event", entityId: "evt-rec-1", fenceToken: "evt-rollback-token" };
+    const fenceBefore = await readLegacyImportFenceSnapshot(serverDb, rollbackIdentity);
+    const recoveryStep = { runDigest: "a".repeat(24), planHash: "b".repeat(64), stage: "events", index: 0 };
+    const recoveryInput = {
+      db: serverDb,
+      before: fenceBefore,
+      beforeEntityJson,
+      step: recoveryStep,
+      d1Outcome: "confirmed_rollback",
+    };
+
+    const readsBefore = stats.reads;
+    const batchesBefore = stats.batches;
+    assert.equal(await inspectLegacyImportFenceRecovery({ ...recoveryInput, d1Outcome: "unknown" }), "retain");
+    assert.equal(stats.reads, readsBefore, "unknown outcome returns retain without D1 read");
+
+    assert.equal(await inspectLegacyImportFenceRecovery(recoveryInput), "rollback_candidate");
+    assert.equal(stats.reads - readsBefore, 1, "all three event recovery checks share one D1 snapshot");
+
+    sqlite.prepare("UPDATE events SET title = 'Drifted Title' WHERE id = 'evt-rec-1'").run();
+    assert.equal(await inspectLegacyImportFenceRecovery(recoveryInput), "retain", "event drift blocks release");
+    sqlite.prepare("UPDATE events SET title = 'Recovery Event' WHERE id = 'evt-rec-1'").run();
+
+    const missingBefore = await readLegacyImportFenceSnapshot(serverDb, { ...rollbackIdentity, entityId: "missing-evt" });
+    const missingEntity = JSON.stringify({ ...JSON.parse(beforeEntityJson), id: "missing-evt" });
+    assert.equal(await inspectLegacyImportFenceRecovery({
+      ...recoveryInput, before: missingBefore, beforeEntityJson: missingEntity,
+    }), "retain", "missing event row blocks release");
+
+    sqlite.prepare(`
+      INSERT INTO public_visibility_fences (entity_type, entity_id, fence_token, state, updated_at)
+      VALUES ('event', 'evt-rec-1', ?, 'blocked', 1)
+    `).run(rollbackIdentity.fenceToken);
+    assert.equal(await inspectLegacyImportFenceRecovery(recoveryInput), "retain", "competing fence blocks release");
+    const activeBefore = await readLegacyImportFenceSnapshot(serverDb, rollbackIdentity);
+    const activeReads = stats.reads;
+    assert.equal(await inspectLegacyImportFenceRecovery({ ...recoveryInput, before: activeBefore }), "retain");
+    assert.equal(stats.reads, activeReads, "pre-existing active fence token never triggers D1 read");
+    sqlite.prepare("DELETE FROM public_visibility_fences WHERE entity_type = 'event' AND entity_id = 'evt-rec-1'").run();
+
+    const existingAudit = sqlite.prepare("SELECT * FROM audit_logs WHERE table_name = 'legacy_import_steps' LIMIT 1").get();
+    const auditCols = Object.keys(existingAudit);
+    const quote = (col) => `"${col}"`;
+    const recoveryTarget = recoveryStep.runDigest + ":" + recoveryStep.planHash.slice(0, 24) + ":events:0";
+    sqlite.prepare(
+      "INSERT INTO audit_logs (" + auditCols.map(quote).join(", ") + ") SELECT " +
+      auditCols.map((c) => (c === "id" ? "?" : quote(c))).join(", ") +
+      " FROM audit_logs WHERE id = ?",
+    ).run("evt-recovery-receipt", existingAudit.id);
+    sqlite.prepare("UPDATE audit_logs SET target_id = ?, context = ? WHERE id = ?")
+      .run(recoveryTarget, "unexpected-context", "evt-recovery-receipt");
+    assert.equal(await inspectLegacyImportFenceRecovery(recoveryInput), "retain", "ambiguous event receipt blocks release");
+    sqlite.prepare("DELETE FROM audit_logs WHERE id = 'evt-recovery-receipt'").run();
+
+    assert.equal(await inspectLegacyImportFenceRecovery(recoveryInput), "rollback_candidate");
+    assert.equal(stats.batches, batchesBefore, "event recovery inspection never mutates D1");
   } finally {
     sqlite.close();
   }
