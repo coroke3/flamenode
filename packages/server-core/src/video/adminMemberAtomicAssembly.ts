@@ -169,6 +169,7 @@ export async function assembleAdminVideoMemberAtomicPlan(
     members: ReadonlyArray<{ x_user_id: string }>;
     isCollab: boolean;
     eventIds: readonly string[];
+    linkedEventIds?: readonly string[];
     actorUserId: string;
     now: number;
   },
@@ -219,6 +220,10 @@ export async function assembleAdminVideoMemberAtomicPlan(
       typeof id !== "string" || !id || id.trim() !== id
     ) ||
     new Set(input.eventIds).size !== input.eventIds.length ||
+    (input.linkedEventIds !== undefined && (!Array.isArray(input.linkedEventIds) ||
+      input.linkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS ||
+      Array.from(input.linkedEventIds).some(id => typeof id !== "string" || !id || id.trim() !== id) ||
+      new Set(input.linkedEventIds).size !== input.linkedEventIds.length)) ||
     input.membersPlan.statements.length !== input.membersPlan.expectedChanges.length ||
     Array.from(input.membersPlan.expectedChanges).some(
       n => n !== null && (!Number.isSafeInteger(n) || n < 0),
@@ -328,6 +333,7 @@ export async function assembleAdminVideoMemberAtomicPlan(
       visibilityStatus: input.target.visibility_status,
       creatorXUserId: input.target.creator_x_user_id,
       primaryEventId: input.target.primary_event_id,
+      ...(input.linkedEventIds !== undefined ? { linkedEventIds: input.linkedEventIds } : {}),
     },
   });
   const plan: MemberAtomicPlan = {

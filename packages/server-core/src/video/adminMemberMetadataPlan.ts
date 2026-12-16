@@ -11,6 +11,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import { videos } from "@flamenode/db/schema";
 import type { ServerCoreDb } from "../db.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
+import { MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS } from "../staticRebuild/hooks.ts";
 
 type VideoMetadata = Pick<
   typeof videos.$inferSelect,
@@ -31,6 +32,7 @@ export function buildAdminVideoMemberMetadataPlan(
       visibilityStatus: string;
       creatorXUserId: string | null;
       primaryEventId: string | null;
+      linkedEventIds?: readonly string[];
     };
   },
 ): {
@@ -42,6 +44,12 @@ export function buildAdminVideoMemberMetadataPlan(
     return { statements: [], expectedChanges: [], audits: [] };
   }
   const { target, nextCollaborationType, now, actorUserId, authorizedSnapshot } = input;
+  const linkedEventIds = authorizedSnapshot?.linkedEventIds;
+  if (linkedEventIds !== undefined && (
+    !Array.isArray(linkedEventIds) || linkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS ||
+    Array.from(linkedEventIds).some(id => typeof id !== "string" || !id || id.trim() !== id) ||
+    new Set(linkedEventIds).size !== linkedEventIds.length
+  )) throw new RangeError("video_admin_member_metadata_invalid_linked_events");
   // The Hono candidate derives the audit and public rebuild effects from
   // this target snapshot. A concurrent metadata/visibility/creator/primary-event edit
   // must not pass merely because UPDATE by ID still changes one row.
@@ -56,6 +64,11 @@ export function buildAdminVideoMemberMetadataPlan(
         sql`${videos.visibility_status} COLLATE BINARY IS ${authorizedSnapshot.visibilityStatus}`,
         sql`${videos.creator_x_user_id} COLLATE BINARY IS ${authorizedSnapshot.creatorXUserId}`,
         sql`${videos.primary_event_id} COLLATE BINARY IS ${authorizedSnapshot.primaryEventId}`,
+        ...(linkedEventIds === undefined ? [] : [sql`(
+          (SELECT COUNT(*) FROM (SELECT 1 FROM video_events WHERE video_id = ${target.id} LIMIT ${linkedEventIds.length + 1})) = ${linkedEventIds.length}
+          AND NOT EXISTS (SELECT 1 FROM json_each(${JSON.stringify(linkedEventIds)}) AS e
+            WHERE NOT EXISTS (SELECT 1 FROM video_events WHERE video_id = ${target.id} AND event_id = e.value COLLATE BINARY))
+        )`]),
       );
   return {
     statements: [

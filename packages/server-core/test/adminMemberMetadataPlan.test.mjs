@@ -137,3 +137,35 @@ test("MIG-0650 U03p: Next imports the shared metadata planner, no duplicate loca
   assert.match(next, /appendVideoAtomicWritePlan\(plan, metadataPlan\)/);
   assert.doesNotMatch(next, /reason: "参加者設定から合作区分を同期"/);
 });
+
+test("MIG-0650 SA-085: Hono metadata CAS fences video_events linked-event set against concurrent drift", () => {
+  for (const invalid of [["ev-1", "ev-1"], [" ev-1"], [""], ["e1","e2","e3","e4","e5","e6","e7","e8","e9"]]) {
+    const { db } = capture();
+    assert.throws(() => buildAdminVideoMemberMetadataPlan(db, args({
+      authorizedSnapshot: { visibilityStatus: "public", creatorXUserId: "alice", primaryEventId: "ev-p", linkedEventIds: invalid },
+    })), RangeError);
+  }
+  const { db, calls } = capture();
+  const plan = buildAdminVideoMemberMetadataPlan(db, args({
+    authorizedSnapshot: { visibilityStatus: "public", creatorXUserId: "alice", primaryEventId: "ev-p", linkedEventIds: ["ev-1", "ev-2"] },
+  }));
+  assert.deepEqual(plan.expectedChanges, [1]);
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec("CREATE TABLE videos(id TEXT PRIMARY KEY, updated_at INTEGER, collaboration_type TEXT, visibility_status TEXT, creator_x_user_id TEXT, primary_event_id TEXT); CREATE TABLE video_events(video_id TEXT, event_id TEXT); CREATE TABLE probe(id TEXT)");
+    for (const drift of ["none", "extra", "delete", "case"]) {
+      sqlite.exec("DELETE FROM videos; DELETE FROM video_events; DELETE FROM probe");
+      sqlite.prepare("INSERT INTO videos VALUES (?, ?, ?, ?, ?, ?)").run("video-1", 42, "individual", "public", "alice", "ev-p");
+      sqlite.prepare("INSERT INTO video_events VALUES (?, ?), (?, ?)").run("video-1", "ev-1", "video-1", "ev-2");
+      if (drift === "extra") sqlite.prepare("INSERT INTO video_events VALUES ('video-1', 'ev-3')").run();
+      if (drift === "delete") sqlite.prepare("DELETE FROM video_events WHERE video_id = 'video-1' AND event_id = 'ev-2'").run();
+      if (drift === "case") sqlite.prepare("UPDATE video_events SET event_id = 'EV-1' WHERE video_id = 'video-1' AND event_id = 'ev-1'").run();
+      sqlite.exec("BEGIN");
+      sqlite.prepare("INSERT INTO probe VALUES ('member-write')").run();
+      const result = sqlite.prepare("UPDATE videos SET collaboration_type=?, updated_at=? WHERE " + calls[0].query.sql).run("collab", 12345, ...calls[0].query.params);
+      assert.equal(result.changes, drift === "none" ? 1 : 0);
+      if (drift === "none") { sqlite.exec("COMMIT"); assert.equal(sqlite.prepare("SELECT count(*) AS n FROM probe").get().n, 1); }
+      else { sqlite.exec("ROLLBACK"); assert.equal(sqlite.prepare("SELECT count(*) AS n FROM probe").get().n, 0); }
+    }
+  } finally { sqlite.close(); }
+});

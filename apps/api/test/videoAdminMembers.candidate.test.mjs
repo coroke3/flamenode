@@ -2817,8 +2817,11 @@ test("MIG-0650 SA-085 private video committed save preserves youtubeVideoId/even
       pendingPublicReflection: true,
     });
     assert.equal(s.d1.stats.batches, 1);
-    const committedQueueCount = s.count("static_rebuild_queue");
-    assert.ok(committedQueueCount >= 1);
+    assert.equal(s.count("static_rebuild_queue"), 3);
+    assert.deepEqual(
+      s.sqlite.prepare("SELECT target_type, target_id FROM static_rebuild_queue ORDER BY target_type, target_id").all().map(({ target_type, target_id }) => ({ target_type, target_id })),
+      [{ target_type: "event_release", target_id: "ev2" }, { target_type: "event_release", target_id: "ev_priv_1" }, { target_type: "video", target_id: "v_two" }],
+    );
 
     // Repeating the same state is a no-op: committed is false, pendingPublicReflection is omitted,
     // and no additional D1 batch or static_rebuild_queue row is written.
@@ -2837,6 +2840,27 @@ test("MIG-0650 SA-085 private video committed save preserves youtubeVideoId/even
     });
     assert.equal("pendingPublicReflection" in noopPayload, false);
     assert.equal(s.d1.stats.batches, 1);
-    assert.equal(s.count("static_rebuild_queue"), committedQueueCount);
+    assert.equal(s.count("static_rebuild_queue"), 3);
+  } finally { s.sqlite.close(); }
+});
+
+test("MIG-0650 SA-085 concurrent video_events link-change interleaving rolls back atomic batch and enqueues nothing", async () => {
+  let interleaved = false;
+  const s = realGuardFixture({
+    enableAtomicCandidateWrite: true,
+    beforeAtomicBatch: sqlite => {
+      if (!interleaved) { interleaved = true; sqlite.prepare("INSERT INTO video_events (video_id, event_id) VALUES ('v_two', 'ev1')").run(); }
+    },
+  });
+  try {
+    s.sqlite.prepare("DELETE FROM video_chapters WHERE video_id = 'v_two'").run();
+    s.sqlite.prepare("DELETE FROM video_members WHERE video_id = 'v_two'").run();
+    const res = await s.send({ is_collab: ["true"], members_json: "[]" }, SITE, "/api/videos/v_two/members");
+    assert.equal(res.status, 503, await res.clone().text());
+    assert.equal(interleaved, true);
+    assert.equal(s.d1.stats.batches, 1);
+    assert.equal(s.count("static_rebuild_queue"), 0);
+    assert.equal(s.count("audit_logs"), 0);
+    assert.equal(s.sqlite.prepare("SELECT collaboration_type FROM videos WHERE id = 'v_two'").get().collaboration_type, "individual");
   } finally { s.sqlite.close(); }
 });

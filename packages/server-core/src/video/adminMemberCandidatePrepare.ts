@@ -41,6 +41,7 @@ export type AdminMemberCandidatePrepareInput = {
   isCollab: boolean;
   /** Derived from the authorized video/linked-events SELECT, never the body. */
   eventIds: readonly string[];
+  linkedEventIds?: readonly string[];
   now: number;
   /** Values verified by the Hono write guard in this request. */
   preloaded: PreloadedAuditContext;
@@ -142,7 +143,7 @@ export async function prepareAdminVideoMemberCandidateWrite(
   db: ServerCoreDb,
   input: AdminMemberCandidatePrepareInput,
 ): Promise<AdminMemberCandidatePrepared> {
-  const { target, videoId, actorUserId, validated, isCollab, eventIds, now, preloaded } = input;
+  const { target, videoId, actorUserId, validated, isCollab, eventIds, linkedEventIds, now, preloaded } = input;
   if (
     !target || typeof videoId !== "string" || !videoId ||
     target.id !== videoId ||
@@ -166,6 +167,10 @@ export async function prepareAdminVideoMemberCandidateWrite(
       typeof id !== "string" || !id || id.trim() !== id
     ) ||
     new Set(eventIds).size !== eventIds.length ||
+    (linkedEventIds !== undefined && (!Array.isArray(linkedEventIds) ||
+      linkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS ||
+      Array.from(linkedEventIds).some(id => typeof id !== "string" || !id || id.trim() !== id) ||
+      new Set(linkedEventIds).size !== linkedEventIds.length)) ||
     !preloaded?.settings ||
     !isValidPreloadedActorSnapshotJson(preloaded.actorSnapshotJsonById?.[actorUserId]) ||
     typeof input.readMeasuredCallerQueries !== "function"
@@ -201,6 +206,7 @@ export async function prepareAdminVideoMemberCandidateWrite(
     ])),
   };
   const capturedEventIds = [...eventIds];
+  const capturedLinkedEventIds = linkedEventIds !== undefined ? [...linkedEventIds] : undefined;
   const readMeasuredCallerQueries = input.readMeasuredCallerQueries;
 
   // A future Hono caller must pass ONLY validateVideoMemberSubmission output.
@@ -219,6 +225,7 @@ export async function prepareAdminVideoMemberCandidateWrite(
     members: captured.members,
     isCollab,
     eventIds: capturedEventIds,
+    ...(capturedLinkedEventIds !== undefined ? { linkedEventIds: capturedLinkedEventIds } : {}),
     actorUserId,
     now,
   });

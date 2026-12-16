@@ -182,6 +182,7 @@ export function createDefaultVideoAdminMembersPreflightHost(
         validated: ValidatedMemberSubmission;
         isCollab: boolean;
         eventIds: readonly string[];
+        linkedEventIds: readonly string[];
       }) => {
         const meter = activeMeters.get(c);
         const actor = c.get("user");
@@ -202,6 +203,7 @@ export function createDefaultVideoAdminMembersPreflightHost(
           validated: input.validated,
           isCollab: input.isCollab,
           eventIds: input.eventIds,
+          linkedEventIds: input.linkedEventIds,
           now: Math.floor(Date.now() / 1000),
           preloaded: { settings, actorSnapshotJsonById: snapshots },
           readMeasuredCallerQueries: () => meter.readCount(),
@@ -229,6 +231,7 @@ export function createDefaultVideoAdminMembersPreflightHost(
         validated: ValidatedMemberSubmission;
         isCollab: boolean;
         eventIds: readonly string[];
+        linkedEventIds: readonly string[];
       }) => {
         const meter = activeMeters.get(c);
         const actor = c.get("user");
@@ -251,6 +254,7 @@ export function createDefaultVideoAdminMembersPreflightHost(
           validated: input.validated,
           isCollab: input.isCollab,
           eventIds: input.eventIds,
+          linkedEventIds: input.linkedEventIds,
           now: Math.floor(Date.now() / 1000),
           preloaded: { settings, actorSnapshotJsonById: snapshots },
           readMeasuredCallerQueries: () => meter.readCount(),
@@ -482,6 +486,7 @@ export function createVideoAdminMembersPreflightRoutes(
         await host.previewCanonicalPlan(c, {
           videoId, target, validated: members.value,
           isCollab, eventIds: rebuildEventIds,
+          linkedEventIds: linkedEventIds as string[],
         });
       } catch {
         return reject(c, 503, "参加者設定の検証に失敗しました。");
@@ -492,6 +497,7 @@ export function createVideoAdminMembersPreflightRoutes(
         const saved = await host.commitCanonicalPlan(c, {
           videoId, target, validated: members.value,
           isCollab, eventIds: rebuildEventIds,
+          linkedEventIds: linkedEventIds as string[],
         });
         return c.json<VideoAdminMembersResult>({
           ok: true,
