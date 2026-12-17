@@ -29,7 +29,7 @@ export type AdminJsonBody =
   | { kind: "invalid" }
   | { kind: "too_large" };
 
-export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody> {
+export async function readAdminJsonBody(request: Request, { allowEmpty = false } = {}): Promise<AdminJsonBody> {
   const declared = request.headers.get("content-length");
   if (declared !== null) {
     const length = Number(declared);
@@ -37,7 +37,7 @@ export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody
       return { kind: "too_large" };
     }
   }
-  if (!request.body) return { kind: "invalid" };
+  if (!request.body) return allowEmpty ? { kind: "ok", value: {} } : { kind: "invalid" };
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -52,6 +52,7 @@ export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody
     }
     chunks.push(value);
   }
+  if (allowEmpty && total === 0) return { kind: "ok", value: {} };
   const bytes = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
