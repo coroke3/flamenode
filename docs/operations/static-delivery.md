@@ -163,20 +163,33 @@ live API は `resolvePublicOperationMode`（env / isolate 30秒 / KV 複製、�
 
 正本定数: `src/lib/publicData/publicJsonCacheTtl.ts`（web）、`workers/shared/staticR2CacheControl.ts`（R2 PUT）。
 
-公開メディア (`/api/media/{key}`) はkeyを検証してからCache APIを確認し、hitならCloudflare
-binding取得・D1 ACL照合・R2読取へ進まず返す。miss時だけD1の公開ACLを確認し、安全なMIME /
-サイズのR2 objectを返す。成功レスポンスのCache API keyは実際のzone hostとcanonical path
-（query stringを除外）を使い、既存の `max-age=86400` / `s-maxage=604800` を維持する。
-Workers Cache API はPoP単位で、`stale-while-revalidate` 指令を `cache.put` / `cache.match`
-では処理しない。isolate内ACL cacheはbooleanと期限だけを保持し、D1 bindingやPromiseを持たない。
-positive 10分 / negative 1分を維持し、D1 quota errorはretryせず503でfail-closedする。
-日次Free row-read quota到達後はUTC 00:00のresetまでD1 query自体が失敗するため、retryでは
-回復しない。Web・Cron横断のrow-read量はD1 Dashboard/Analyticsで確認し、`meta.rows_read`と
-併せて大きいquery/full scanを特定する（上限・usage計測は[Cloudflare D1 pricing]
-(https://developers.cloudflare.com/d1/platform/pricing/)と[limits]
-(https://developers.cloudflare.com/d1/platform/limits/)を正本とする）。公開解除後に以前の公開画像が
-共有cacheに最大7日残る既存性質は変えない。公開枠アイコンは各リクエストでslot / event ACLを
-再確認した後にR2 Cache APIを使う。about statsもqueryを除いたcanonical keyでR2結果を5分保存する。
+公開メディア (`/api/media/{key}`) はkey検証後、**Cache APIの前に毎回D1の公開ACLを照合**する。
+公開権限が取り消された場合は既存のCache API 200/304が残っていても404を返し、D1障害時は503でfail-closedする。
+成功したリクエストだけ、実際のzone hostと版付き内部パス（RH-023/RH-025を区別し、認可したR2 raw keyのUTF-16単位を固定幅hexに変換、query除外）をkeyとするCache APIから
+画像byteを再利用する。旧path-based cacheは再利用しない。内部Cache API用のstorage copyには `s-maxage=604800` を設定するが、
+HTTP 200/304/公開枠アイコンの公開レスポンスは必ず `Cache-Control: no-store` とする。
+RH-023公開メディアの404も全経路（不正URL・D1公開ACL拒否・R2欠損・安全性検証失敗）で
+`Cache-Control: no-store` と `X-Content-Type-Options: nosniff` を付ける。
+非公開→再公開やR2アップロード直後に古い404がブラウザ/CDNに残ることを防ぐためであり、
+**D1 ACLの失効チェックや200/304のCache API処理は変えない**。
+従来のisolate内ACL cache（positive 10分 / negative 1分）は廃止。画像リクエスト1件につき
+D1 readが最低1回必要となる。内部Cache API HIT時は毎回R2 `HEAD` で実オブジェクトの存在・ETag・MIME/size/encodingを再検証し、同一keyの上書き・削除によるstale配信を防ぐ（再検証に一致した場合のみR2 `GET` を省略し、欠損・不一致・不正メタデータ時はfail-closedまたは再取得する）。D1 free枠・レイテンシへの影響は導入前に計測・承認する。
+
+**マージ前必須ゲート（旧共有HTTPキャッシュのロールアウト統制）**: `main` へのマージで `flamenode-web` がCloudflare Workers Buildsにより自動デプロイされる（`DEPLOY.md:10`）ため、既存の旧 `public, s-maxage=604800` 共有キャッシュ対策は任意ではなく**マージ前必須ゲート**とする。本番切替前に以下のいずれかを完了すること:
+- **Option A（別途認可された本番Cloudflare purge）**: 人間による別途の明示認可のうえ、RH-023（`/api/media/*`）およびRH-025（`/api/media/slot-submission-icon/*`、共有キャッシュ済みの `302` リダイレクトを含む）を対象に本番Cloudflareキャッシュpurgeを実施する。
+- **Option B（8日間・`691,200s` の自然失効検証）**: 旧共有キャッシュの残存上限である8日間（`691,200s`）の期限切れを検証するまで切替完了としない。
+
+加えて、旧 `public` レスポンスを保持するブラウザキャッシュの排出（drain）に**48時間（`172,800s`）**を要するため、この48時間経過前は即時失効（immediate revocation）を完了済みとして主張しない。マージ前に非本番環境で次の**4リクエスト共有キャッシュ検証**を実施すること:
+1. 公開状態で初回取得し、`200`・`Cache-Control: no-store` で返り、共有キャッシュに保存されないことを確認する。
+2. 公開状態で2回目を取得し、共有キャッシュからの再配信（`Age` 付与等）が起きず、毎回D1 ACL照合および条件付きETag/R2 `HEAD` 検証を経由することを確認する。
+3. 公開権限を取り消した直後に同一URLへ再リクエストし、直前の `200` が残らず即座に `404`・`Cache-Control: no-store` になることを確認する。
+4. 再公開（または同一keyのR2上書き）後に再リクエストし、直前の `404` が共有キャッシュに残らず最新オブジェクトの `200`・`Cache-Control: no-store` が返ることを確認する。
+`static_artifacts` の `public_media` 行は現行SQLで明示的な公開許可として扱うため、
+その公開権限の取消は行の無効化が必要となる。公開枠アイコンも各リクエストのslot/event ACL後に
+内部byte cacheを使い、共有HTTP cacheには保存させない。
+D1 quota errorはretryせず503でfail-closedする。日次Free row-read quota到達後はUTC 00:00のresetまで
+D1 query自体が失敗するため、Web・Cron横断のrow-read量はD1 Dashboard/Analyticsと
+`meta.rows_read`で監視する。about statsのcanonical keyによる5分Cacheは別実装として維持する。
 
 YouTube thumbnail proxyはR2を使わない。Worker FreeのCPU上限を抑えるため、IDとsizeを
 allowlist検証後にCache APIを参照し、upstream bodyはsize別に96KiB〜1MiBで制限する。

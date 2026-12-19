@@ -3,7 +3,6 @@
   getEnv,
 } from "@/lib/cloudflare";
 import {
-  getCachedPublicMediaResponse,
   isValidPublicMediaKey,
   servePublicMedia,
 } from "@/lib/media/publicMedia";
@@ -20,19 +19,25 @@ export async function GET(
   const { key } = await params;
   const rawKey = key?.join("/") ?? "";
 
-  if (!isValidPublicMediaKey(rawKey)) return new Response("Not found", { status: 404 });
-
-  const cached = await getCachedPublicMediaResponse(request, rawKey);
-  if (cached) return cached;
+  if (!isValidPublicMediaKey(rawKey)) {
+    return new Response("Not found", {
+      status: 404,
+      headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+    });
+  }
 
   let env: ReturnType<typeof getEnv>;
   try {
     env = getEnv();
   } catch (error) {
     if (!(error instanceof CloudflareBindingsUnavailableError)) throw error;
-    console.error("[public-media] runtime bindings unavailable", {
-      missing: error.missing,
-    });
+    try {
+      console.error("[public-media] runtime bindings unavailable", {
+        missing: error.missing,
+      });
+    } catch {
+      // Diagnostics must not replace the fixed binding-outage response.
+    }
     return new Response("Storage temporarily unavailable", {
       status: 503,
       headers: UNAVAILABLE_HEADERS,
@@ -44,5 +49,14 @@ export async function GET(
       headers: UNAVAILABLE_HEADERS,
     });
   }
-  return servePublicMedia(env, rawKey, request, { skipEdgeCacheLookup: true });
+  try {
+    return await servePublicMedia(env, rawKey, request);
+  } catch {
+    // Keep provider errors and request identifiers out of diagnostics.
+    try { console.error("[public-media] media read failed"); } catch {}
+    return new Response("Storage temporarily unavailable", {
+      status: 503,
+      headers: UNAVAILABLE_HEADERS,
+    });
+  }
 }
