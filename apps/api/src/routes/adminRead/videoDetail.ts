@@ -5,6 +5,7 @@ import type { AppEnv } from "../../env.ts";
 import { stagePermissionJson, reviewSummarySql, type StageQuestion } from "../../lib/videoReviewSummaries.ts";
 import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
 import { adminReadJsonBody } from "./jsonBody.ts";
+import { waitForAdminVideoOperations } from "../../lib/adminVideoOperationBarrier.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/page.tsx + src/lib/admin/videoReviewDetail.ts (fetchVideoReviewDetail)
 // + src/lib/admin/videoReviewAnswer.ts (formatVideoReviewAnswer) + videoModerationCases query.
@@ -70,6 +71,10 @@ interface RawVideoRow {
 export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) => {
   const videoId = c.req.param("id");
   const eventParam = c.req.query("event")?.trim() || null;
+  const barrier = await waitForAdminVideoOperations(videoId, { signal: c.req.raw.signal });
+  if (!barrier.ok) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   const db = c.env.DB;
 
   const summary = reviewSummarySql("v.id");
