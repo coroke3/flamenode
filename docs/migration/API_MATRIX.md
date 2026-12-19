@@ -667,3 +667,25 @@ Guard and D1 budget:
 Differential parity: `apps/api/test/adminXidMerges.parity.test.mjs` (`9/9` PASS: 6 U01 transport/inventory tests + 3 U02/U03 SQLite/Hono vs real CURRENT `src/lib/actions/xid-merge-admin.ts` differential suites `T01`..`T04`, incl. R2 manifest fence, `D-0603-1` `wake=0`, and `#376` >100 X references).
 - `DOCUMENTED DIFFERENCE D-0603-1`: CURRENT sends `>= 1` static-rebuild Queue wake on merge/revert; Hono sends `0` wakes (`static_rebuild_queue` D1 rows are identical).
 - CPU: not measured in Linux `workerd` (`ZERO_1102.md` S3 < 8ms / S3 pre-read gate `#724` documented on `work-items/MIG-0644.md`; pending Linux `workerd` measurement + independent review + Lead approval).
+
+## MIG-0638 — Admin spreadsheet writes & import (RH-004..008)
+
+Implementation: PR #519. The Draft Hono app keeps the spreadsheet surface behind `ADMIN_SPREADSHEET_ENABLED`, default off. RH-004 V1 permits only `software_catalog.name` PATCH with the #488 edit-start expected value. Broader writes remain isolated to CURRENT parity fixtures. The V1 route uses private/no-store response headers.
+
+Guard and D1 budget (`S2` / `S3`):
+- V1 S3: Origin/flag (0 D1) → session (1) → joined ToS/actor/CostGuard/settings (1) → indexed live catalog/full-row snapshot (1) on cold or warm cache → one audited batch. Invalid admission or audit receipts stop without reload. V1 body limit 64 KiB, no FK/release reads for the supported column.
+- `GET /export?page=` (`RH-007`, `F-1`): `S2` read budget (`<= 3` D1 statements incl. session/adminReadGuard), paginated at `100` rows/page (`MAX_SPREADSHEET_EXPORT_ROWS`, `offset = (page - 1) * 100`).
+- `F-5`: `read.ts` `failure()` and `write.ts` `spreadsheetWriteFailure()` emit fixed-marker `console.error("[spreadsheet] READ_FAILED")` / `console.error("[spreadsheet] WRITE_FAILED")` (without raw provider `error.message`) for unexpected internal errors while keeping the HTTP 500 body fixed to `{ error: "internal_error" }`.
+
+| RH | CURRENT | Target (Hono) | Invariants & Effects | State |
+| --- | --- | --- | --- | --- |
+| RH-004 | `app/api/admin/spreadsheet/data/route.ts#PATCH` | `PATCH /api/admin/spreadsheet/data` | V1 supports `software_catalog.name` only, requires `expectedValue` from edit start, rejects stale values, uses full-row batch CAS, and writes the `#674` versioned audit target | IN_PROGRESS (MIG-0638 PR#519; activation gates open) |
+| RH-005 | `app/api/admin/spreadsheet/data/route.ts#POST` | `POST /api/admin/spreadsheet/data` | `editable` table enforcement, required/default/FK preflight, `INSERT` + restorable `CREATE` audit + `static_rebuild_queue` in one `mutateWithAudit` batch | V1 EXCLUDED (MIG-0638 PR#519; existing behavior retained in parity fixtures) |
+| RH-006 | `app/api/admin/spreadsheet/data/route.ts#DELETE` | `DELETE /api/admin/spreadsheet/data` | `editable` table + `supportsPhysicalDelete` check (`visibility_status` tables blocked with `physical_delete_requires_visibility_status`); full-row CAS + FK + restorable `DELETE` audit + `static_rebuild_queue` | V1 EXCLUDED (MIG-0638 PR#519; existing behavior retained in parity fixtures) |
+| RH-007 | `app/api/admin/spreadsheet/export/route.ts#GET` | `GET /api/admin/spreadsheet/export` | `S2` (`<= 3` D1 reads); `F-1` `?page=` pagination (`100` rows/page) + `F-5` internal error logging (`[spreadsheet] READ_FAILED`) | IN_PROGRESS (MIG-0638 PR#519; cutover pending) |
+| RH-008 | `app/api/admin/spreadsheet/import/route.ts#POST` | `POST /api/admin/spreadsheet/import` | `dryRun=true`: HMAC-signed preview token (`SPREADSHEET_IMPORT_PREVIEW_SECRET` >= 32 chars, `503 preview_unavailable` if missing) + `spreadsheet_import_runs` nonce insert (`AdminSpreadsheetImportDryRunResponseSchema`). Apply: verifies HMAC/expiry/actor/mode/payload/schema before D1 writes, atomic single-use nonce `UPDATE ... WHERE consumed_at IS NULL`, `insert`/`upsert` row mutations + strict per-row audits + coalesced `static_rebuild_queue` in one `mutateWithAudit` batch (`AdminSpreadsheetImportApplyResponseSchema`); partial failure rolls back all rows, audits, queue, and nonce | V1 EXCLUDED (MIG-0638 PR#519; existing behavior retained in parity fixtures) |
+
+Differential parity: `apps/api/test/spreadsheetWrite.parity.test.mjs` compares broad CURRENT writes/import through explicit parity factories and verifies the bounded V1 route on the Draft app separately.
+- `DOCUMENTED DIFFERENCE D-0603-1`: CURRENT sends `1` static-rebuild Queue wake per write; Hono sends `0` wakes (`static_rebuild_queue` D1 rows are identical).
+- `DOCUMENTED DIFFERENCE SP-5`: broader parity-harness limits include the 8 MiB body cap, preview secret and catalog cache. V1 has a 64 KiB body cap and serves no preview/apply. The atomic D1 100-bind/50-logical-statement ceilings remain.
+- CPU: not measured in Linux `workerd` (`ZERO_1102.md` S2 < 7ms / S3 < 8ms pending quiet Linux `workerd` run + independent review + Lead approval).
