@@ -85,7 +85,11 @@ export function isValidPublicMediaKey(rawKey: string): boolean {
 export function normalizePublicMediaContentType(
   contentType: string | null | undefined,
 ): string | null {
-  const normalized = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  // R2 metadata is a raw string, not necessarily a normalized HTTP field.
+  // Reject control characters rather than relabeling them as a safe image.
+  if (typeof contentType !== "string" || /[\x00-\x08\x0a-\x1f\x7f]/.test(contentType)) return null;
+  // Parameters remain ignored as before; only HTTP SP/HTAB are OWS.
+  const normalized = contentType.split(";", 1)[0]?.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase() ?? "";
   return ALLOWED_PUBLIC_MEDIA_TYPES.has(normalized) ? normalized : null;
 }
 
@@ -211,6 +215,20 @@ export function discardUnusedCacheResponseBody(response: Response | null | undef
   }
 }
 
+/** Store an internal byte copy without retaining an unused tee branch on failure. */
+export async function putPublicMediaCacheCopy(cache: Cache, key: Request, response: Response): Promise<void> {
+  let cacheCopy: Response | undefined;
+  try {
+    cacheCopy = response.clone();
+    cacheCopy.headers.set("cache-control", PUBLIC_MEDIA_INTERNAL_CACHE_CONTROL);
+    await cache.put(key, cacheCopy);
+  } catch {
+    // A failed put may leave its clone unconsumed. Do not cancel the client
+    // response, a consumed/locked copy, or await cancellation of a tee sibling.
+    discardUnusedCacheResponseBody(cacheCopy);
+  }
+}
+
 /** Read an untrusted Cache API body with bounded retained byte storage.
  * A cap on bytes alone does not bound the number of transport chunks.
  * Copy each admitted chunk immediately, and never wait for cancellation.
@@ -226,26 +244,42 @@ export async function readCachedMediaBytes(body: ReadableStream<Uint8Array>, len
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PUBLIC_MEDIA_BYTES) return null;
   }
   const reader = body.getReader();
+  // Count actual byte-view slots, not shadowable adapter properties.
+  const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  const tag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+  const length = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+  const offset = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteOffset")!.get!;
+  const storage = Object.getOwnPropertyDescriptor(typedArrayPrototype, "buffer")!.get!;
   let buffer = new Uint8Array(0);
   let totalBytes = 0;
   let chunks = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const receipt = await reader.read();
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+        throw new TypeError("invalid cache body receipt");
+      }
+      const { done, value } = receipt;
+      if (typeof done !== "boolean" || (done && value !== undefined)) {
+        throw new TypeError("invalid cache body receipt");
+      }
       if (done) break;
       // Count empty chunks too. Exact-cap bodies still require an EOF receipt.
       if (++chunks > MAX_CACHED_MEDIA_CHUNKS) throw new Error("cache body exceeds chunk budget");
-      if (!(value instanceof Uint8Array)) throw new TypeError("invalid cache body chunk");
-      const nextBytes = totalBytes + value.byteLength;
+      if (tag.call(value) !== "Uint8Array") throw new TypeError("invalid cache body chunk");
+      const size = length.call(value) as number;
+      const nextBytes = totalBytes + size;
       if (nextBytes > limit) throw new Error("cache body exceeds admitted length");
-      if (value.byteLength === 0) continue;
+      // A plain view preserves offsets and rejects detached backing storage.
+      const chunk = new Uint8Array(storage.call(value) as ArrayBufferLike, offset.call(value) as number, size);
+      if (size === 0) continue;
       if (nextBytes > buffer.length) {
         const grown = new Uint8Array(Math.min(limit,
           Math.max(4096, buffer.length * 2, nextBytes)));
         grown.set(buffer.subarray(0, totalBytes));
         buffer = grown;
       }
-      buffer.set(value, totalBytes);
+      buffer.set(chunk, totalBytes);
       totalBytes = nextBytes;
     }
     if (lengthHeader !== null && totalBytes !== limit) return null;
@@ -272,7 +306,8 @@ export function isCompleteCachedMediaRepresentation(headers: Headers): boolean {
  */
 export function isIdentityMediaContentEncoding(encoding: unknown): boolean {
   return encoding == null ||
-    (typeof encoding === "string" && encoding.trim().toLowerCase() === "identity");
+    // HTTP optional whitespace is SP/HTAB, not CR/LF or Unicode whitespace.
+    (typeof encoding === "string" && encoding.replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase() === "identity");
 }
 
 // RFC entity-tags contain an opaque quoted string, which may itself contain
@@ -376,7 +411,7 @@ async function getCachedPublicMediaResponse(
     // Validate the actual bytes and any declared length before serving or 304.
     if (!cached.body) return null;
     const cachedBytes = await readCachedMediaBytes(cached.body, cached.headers.get("content-length"));
-    if (!cachedBytes) return null;
+    if (!cachedBytes || cachedBytes.byteLength !== head.size) return null;
     const safeHeaders = new Headers({
       "content-type": contentType,
       "etag": cachedEtag,
@@ -466,10 +501,13 @@ export async function servePublicMedia(
 
     const headers = new Headers();
     headers.set("content-type", contentType);
-    headers.set("etag", obj.httpEtag);
+    // Validate the provider value before Headers can trim a malformed tag.
+    const etag = obj.httpEtag;
+    if (!isValidMediaEtag(etag)) throw new TypeError("Invalid R2 entity-tag");
+    headers.set("etag", etag);
     headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
     headers.set("x-content-type-options", "nosniff");
-    if (matchesMediaIfNoneMatch(ifNoneMatch, obj.httpEtag)) {
+    if (matchesMediaIfNoneMatch(ifNoneMatch, etag)) {
       // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。
       // 304ではR2 bodyをResponseへ渡さないため、明示的に接続資源を解放する。
       void cancelR2BodyBestEffort(obj).catch(() => undefined);
@@ -486,9 +524,7 @@ export async function servePublicMedia(
   if (cache && cacheKey) {
     try {
       const waitUntil = options?.waitUntil;
-      const cacheCopy = response.clone();
-      cacheCopy.headers.set("cache-control", PUBLIC_MEDIA_INTERNAL_CACHE_CONTROL);
-      const putPromise = cache.put(cacheKey, cacheCopy).catch(() => undefined);
+      const putPromise = putPublicMediaCacheCopy(cache, cacheKey, response);
       if (waitUntil) {
         waitUntil(putPromise);
       } else {

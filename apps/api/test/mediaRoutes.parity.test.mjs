@@ -8,6 +8,10 @@ import { app } from "../src/app.ts";
 import {
   clearPublicMediaAccessCacheForTest,
   PUBLIC_MEDIA_CACHE_CONTROL,
+  readCachedMediaBytes,
+  putPublicMediaCacheCopy,
+  normalizePublicMediaContentType,
+  isPublicMediaObjectSafe,
 } from "../src/routes/media/publicMedia.ts";
 import { createManageXIconUrl } from "../src/routes/media/manageXIcon.ts";
 
@@ -23,7 +27,7 @@ const validRow = {
   creator_icon_url: "/api/media/video-icons/owner/icon.png",
 };
 
-function bindings({ allowed = 1, row = validRow, r2Fail = false, r2Missing = false, d1Fail = false, sessionUser = null, bucket = true } = {}) {
+function bindings({ objectBytes = bytes, allowed = 1, row = validRow, r2Fail = false, r2Missing = false, d1Fail = false, sessionUser = null, bucket = true } = {}) {
   const calls = { queries: [], objects: [], session: 0 };
   const env = {
     AUTH_SECRET: SIGNING_SECRET,
@@ -66,7 +70,7 @@ function bindings({ allowed = 1, row = validRow, r2Fail = false, r2Missing = fal
         if (r2Fail) throw Error("r2 down");
         if (r2Missing) return null;
         return {
-          size: bytes.byteLength,
+          size: objectBytes.byteLength,
           httpEtag: '"test-etag"',
           httpMetadata: { contentType: "image/png" },
         };
@@ -76,8 +80,8 @@ function bindings({ allowed = 1, row = validRow, r2Fail = false, r2Missing = fal
         if (r2Fail) throw Error("r2 down");
         if (r2Missing) return null;
         return {
-          size: bytes.byteLength,
-          body: bytes,
+          size: objectBytes.byteLength,
+          body: objectBytes,
           httpEtag: '"test-etag"',
           httpMetadata: { contentType: "image/png" },
         };
@@ -105,6 +109,25 @@ test("T01 public image: valid artifact, byte payload, type/TTL, 304 etag", async
   assert.deepEqual(calls.objects, ["video-icons/owner/icon.png"]);
   const conditional = await request(key, env, { "If-None-Match": '"test-etag"' });
   assert.equal(conditional.status, 304);
+});
+
+test("RH-023/RH-024/RH-025: media MIME normalization admits only HTTP OWS and valid image tokens", () => {
+  for (const [raw, expected] of [
+    ["image/png", "image/png"], ["\tIMAGE/JPEG \t; charset=binary", "image/jpeg"],
+    ["image/webp; x=opaque", "image/webp"], [" image/png\t", "image/png"],
+  ]) {
+    assert.equal(normalizePublicMediaContentType(raw), expected);
+    assert.equal(isPublicMediaObjectSafe({ size: 1, contentType: raw }), true);
+  }
+  for (const raw of [
+    ...["\u00a0", "\u2003", "\ufeff", "\u2028", "\v", "\f", "\r", "\n"].flatMap(ws => [ws + "image/png", "image/png" + ws + "; x=y"]),
+    "image/png; x=\r\nvalue", "image/png; x=\0value", "image/png; x=\x7fvalue",
+    "image /png", "image/png, image/jpeg", "text/html", "image/svg+xml",
+    "", null, undefined, 7, { split: () => ["image/png"] },
+  ]) {
+    assert.equal(normalizePublicMediaContentType(raw), null);
+    assert.equal(isPublicMediaObjectSafe({ size: 1, contentType: raw }), false);
+  }
 });
 
 test("T01 invalid external/traversal key rejects before touching D1/R2", async () => {
@@ -685,6 +708,7 @@ test("RH-023 Hono: rejected Cache API bodies are cancelled without delaying R2 f
     const invalid = [
       { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png\u00a0; x=y", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "bogus" } },
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-length": "5242881" } },
@@ -734,6 +758,7 @@ test("RH-025 Hono: rejected Cache API bodies are cancelled without delaying R2 f
     const invalid = [
       { status: 302, headers: { "content-type": "image/png", etag: '"old"' } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png\u00a0; x=y", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
     ];
     for (const init of invalid) {
@@ -779,13 +804,19 @@ test("RH-023/RH-025 Hono: fragmented Cache API receipts keep ACL and byte cap wi
   const image = Uint8Array.from({ length: 16385 }, (_, i) => (i * 37 + 11) & 255);
   try {
     for (const path of ["/api/media/video-icons/owner/icon.png", `/api/media/slot-submission-icon/${SLOT}`]) {
-      for (const mode of ["fragmented", "fragment-limit", "overflow", "invalid", "read-error"]) {
+      for (const mode of ["fragmented", "size-mismatch", "fragment-limit", "overflow", "invalid", "read-error"]) {
         let offset = 0, blank = false, cancels = 0, fragments = 0;
         const stream = new ReadableStream({
           pull(controller) {
             if (mode === "overflow") { controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1)); return; }
             if (mode === "invalid") { controller.enqueue("not bytes"); return; }
             if (mode === "read-error") { controller.error(new Error("synthetic read failure")); return; }
+            if (mode === "size-mismatch") {
+              controller.enqueue(image.subarray(0, 4));
+              controller.enqueue(image.subarray(4));
+              controller.close();
+              return;
+            }
             if (mode === "fragment-limit") {
               // Valid image bytes, but one more non-EOF fragment than the cache work bound.
               if (fragments === 65_537) { controller.close(); return; }
@@ -801,11 +832,14 @@ test("RH-023/RH-025 Hono: fragmented Cache API receipts keep ACL and byte cap wi
         }, { highWaterMark: 0 });
         cached = new Response(stream, { headers: { "content-type": "image/png", etag: '"test-etag"' } });
         matches = 0;
-        const { env, calls } = bindings();
+        // For size-mismatch the same fragmented cache entry faces a four-byte origin.
+        const objectBytes = mode === "fragmented" || mode === "fragment-limit" ? image : bytes;
+        const { env, calls } = bindings({ objectBytes });
         const response = await request(path, env);
         assert.equal(response.status, 200);
         assert.equal(response.headers.get("cache-control"), "no-store");
-        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), mode === "fragmented" ? image : bytes);
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), objectBytes);
+        assert.equal(calls.heads.length, 1);
         assert.deepEqual([calls.queries.length, calls.objects.length, matches], [1, mode === "fragmented" ? 0 : 1, 1]);
         assert.equal(cached.body.locked, false);
         assert.equal(cancels, mode === "overflow" || mode === "invalid" || mode === "fragment-limit" ? 1 : 0);
@@ -1006,14 +1040,16 @@ test("RH-023/RH-025 Hono: contradictory cache length never serves bytes or a cac
   try {
     for (const path of ["/api/media/video-icons/owner/icon.png", `/api/media/slot-submission-icon/${SLOT}`]) {
       const publicMedia = path.startsWith("/api/media/video-icons/");
-      for (const [length, accepted] of [[null, true], ["4", true], ["3", false],
-        ["5", false], ["0", false], ["bogus", false], ["5242881", false]]) {
+      for (const [length, accepted, headSize = payload.byteLength] of [
+        [null, true], ["4", true], ["3", false], ["5", false], ["0", false], ["bogus", false], ["5242881", false],
+        [null, false, 3], [null, false, 5], ["4", false, 3], ["4", false, 5],
+      ]) {
         for (const conditional of publicMedia ? [false, true] : [false]) {
           const headers = { "content-type": "image/png", etag: '"cached-length"' };
           if (length !== null) headers["content-length"] = length;
           cached = new Response(payload, { headers });
           const { env, calls } = bindings();
-          env.BUCKET.head = async () => ({ size: bytes.byteLength, httpEtag: '"cached-length"', httpMetadata: { contentType: "image/png" } });
+          env.BUCKET.head = async () => ({ size: headSize, httpEtag: '"cached-length"', httpMetadata: { contentType: "image/png" } });
           const response = await request(path, env, conditional ? { "If-None-Match": '"cached-length"' } : {});
           assert.equal(response.status, accepted && conditional ? 304 : 200);
           assert.equal(response.headers.get("cache-control"), "no-store");
@@ -1032,6 +1068,107 @@ test("RH-023/RH-025 Hono: contradictory cache length never serves bytes or a cac
   }
 });
 
+
+test("RH-023/RH-025: failed cache writes dispose only the unused byte copy", { timeout: 3000 }, async () => {
+  const key = new Request("https://example.test/internal-cache-key");
+  for (const failure of ["throw", "reject", "late-reject", "header", "locked", "used", "clone"]) {
+    const client = new Response("image", { headers: { "cache-control": "no-store" } });
+    let cancels = 0, clones = 0, puts = 0, rejectWrite, lock;
+    const receipts = [];
+    // Independent native streams isolate cleanup scheduling from the host's tee implementation.
+    const copy = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("image")); },
+      cancel() { cancels++; return new Promise(() => {}); },
+    }));
+    if (failure === "header") Object.defineProperty(copy.headers, "set", { value() { throw Error("header"); } });
+    Object.defineProperty(client, "clone", { value() {
+      clones++;
+      if (failure === "clone") throw Error("clone");
+      return copy;
+    } });
+    const cache = { put(actualKey, actualCopy) {
+      puts++;
+      receipts.push([actualKey, actualCopy, actualCopy.headers.get("cache-control")]);
+      if (failure === "throw") throw Error("put");
+      if (failure === "late-reject") return new Promise((_resolve, reject) => { rejectWrite = reject; });
+      if (failure === "locked") lock = copy.body.getReader();
+      if (failure === "used") return (async () => {
+        const reader = copy.body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw Error("put");
+      })();
+      return Promise.reject(Error("put"));
+    } };
+    const pending = putPublicMediaCacheCopy(cache, key, client);
+    if (failure === "late-reject") {
+      assert.equal(cancels, 0);
+      rejectWrite(Error("late put"));
+    }
+    await pending;
+    assert.equal(clones, 1, failure);
+    assert.equal(puts, ["header", "clone"].includes(failure) ? 0 : 1, failure);
+    assert.deepEqual(receipts, puts ? [[key, copy, "public, max-age=0, s-maxage=604800"]] : [], failure);
+    assert.equal(cancels, ["locked", "used", "clone"].includes(failure) ? 0 : 1, failure);
+    assert.equal(client.headers.get("cache-control"), "no-store", failure);
+    assert.equal(await client.text(), "image", failure);
+    if (lock) { lock.releaseLock(); void copy.body.cancel(); }
+    if (failure === "clone" || failure === "used") void copy.body.cancel();
+  }
+  // A real successful clone stays independent of the client response headers.
+  const client = new Response("image", { headers: { "cache-control": "no-store" } });
+  const receipts = [];
+  await putPublicMediaCacheCopy({ async put(actualKey, copy) {
+    receipts.push([actualKey, copy.headers.get("cache-control"), await copy.text()]);
+  } }, key, client);
+  assert.deepEqual(receipts, [[key, "public, max-age=0, s-maxage=604800", "image"]]);
+  assert.equal(client.headers.get("cache-control"), "no-store");
+  assert.equal(await client.text(), "image");
+});
+
+test("RH-023/RH-025: cache reader requires exact EOF and actual native byte views", async () => {
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  const prefix = { done: false, value: bytes };
+  const eof = { done: true, value: undefined };
+  function transport(receipts) {
+    let reads = 0, cancels = 0, releases = 0;
+    const body = { getReader() { return {
+      async read() { if (reads >= receipts.length) throw Error("extra read"); return receipts[reads++]; },
+      cancel() { cancels++; return new Promise(() => {}); },
+      releaseLock() { releases++; },
+    }; } };
+    return { body, counts: () => [reads, cancels, releases] };
+  }
+  for (const invalid of [
+    { done: "true" }, { done: 1 }, { done: true, value: Uint8Array.of(9) },
+    { done: true, value: null }, null, undefined, Object.assign([], { done: true }),
+    { done: false, value: new Uint16Array([9]) }, { value: Uint8Array.of(9) },
+  ]) {
+    const { body, counts } = transport([prefix, invalid, eof]);
+    assert.equal(await readCachedMediaBytes(body, "4"), null);
+    assert.deepEqual(counts(), [2, 1, 1]);
+  }
+  for (const claimed of [0, 1]) {
+    const extra = Uint8Array.of(8, 9);
+    Object.defineProperty(extra, "byteLength", { value: claimed });
+    const { body, counts } = transport([prefix, { done: false, value: extra }, eof]);
+    assert.equal(await readCachedMediaBytes(body, "4"), null);
+    assert.deepEqual(counts(), [2, 1, 1]);
+  }
+  const extra = Uint8Array.of(8, 9);
+  Object.defineProperty(extra, "byteLength", { value: 0 });
+  const { body, counts } = transport([prefix, { done: false, value: extra }, eof]);
+  assert.deepEqual(await readCachedMediaBytes(body), Uint8Array.of(1, 2, 3, 4, 8, 9));
+  assert.deepEqual(counts(), [3, 0, 1]);
+  for (const view of [Uint8Array.of(9, 1, 2, 3, 4, 9).subarray(1, 5), Uint8Array.of(1, 2, 3, 4)]) {
+    for (const property of ["byteLength", "byteOffset", "buffer"]) {
+      Object.defineProperty(view, property, { get() { throw Error("shadowed view property"); } });
+    }
+    const { body, counts } = transport([{ done: false, value: view }, eof]);
+    assert.deepEqual(await readCachedMediaBytes(body, "4"), bytes);
+    assert.deepEqual(counts(), [2, 0, 1]);
+  }
+});
 
 test("RH-023/RH-025 Hono: reject partial or encoded cached representations before reading bytes", async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
@@ -1125,7 +1262,7 @@ test("RH-023/RH-025 Hono: strict cache entity-tags and complete conditional list
             cancel(){cancels++;},
           },{highWaterMark:0}),{headers:{"content-type":"image/png",etag,"content-length":"1"}});
           const {env,calls}=bindings(revoked?(isPublic?{allowed:0}:{row:{...validRow,event_visibility_status:"private"}}):{});
-          if(env.BUCKET)env.BUCKET.head=async()=>({size:bytes.byteLength,httpEtag:etag,httpMetadata:{contentType:"image/png"}});
+          if(env.BUCKET)env.BUCKET.head=async()=>({size:payload.byteLength,httpEtag:etag,httpMetadata:{contentType:"image/png"}});
           const result=await request(path,env,{"If-None-Match":condition});
           const notModified=!revoked&&isPublic&&matched;
           assert.equal(result.status,revoked?404:notModified?304:200);
@@ -1163,18 +1300,20 @@ test("RH-023/RH-025 Hono: unsafe R2 objects and conditional 304 do not wait for 
     return { body, get cancels() { return cancels; } };
   };
   const publicPath = "/api/media/video-icons/owner/icon.png";
-  const unsafe = bindings();
-  const unsafeBody = pendingBody();
-  unsafe.env.BUCKET.get = async key => {
-    unsafe.calls.objects.push(key);
-    return { size: bytes.byteLength, body: unsafeBody.body, httpEtag: '"pending-etag"',
-      httpMetadata: { contentType: "image/svg+xml" } };
-  };
-  const unsafeResponse = await request(publicPath, unsafe.env);
-  assert.equal(unsafeResponse.status, 404);
-  assert.equal(unsafeResponse.headers.get("cache-control"), "no-store");
-  assert.equal(unsafeBody.cancels, 1);
-  assert.deepEqual([unsafe.calls.queries.length, unsafe.calls.objects.length], [1, 1]);
+  for (const contentType of ["image/svg+xml", "image/png\u00a0; x=y", "image/png; x=\r\nvalue"]) {
+    const unsafe = bindings();
+    const unsafeBody = pendingBody();
+    unsafe.env.BUCKET.get = async key => {
+      unsafe.calls.objects.push(key);
+      return { size: bytes.byteLength, body: unsafeBody.body, httpEtag: '"pending-etag"',
+        httpMetadata: { contentType } };
+    };
+    const unsafeResponse = await request(publicPath, unsafe.env, { "If-None-Match": '"pending-etag"' });
+    assert.equal(unsafeResponse.status, 404);
+    assert.equal(unsafeResponse.headers.get("cache-control"), "no-store");
+    assert.equal(unsafeBody.cancels, 1);
+    assert.deepEqual([unsafe.calls.queries.length, unsafe.calls.objects.length], [1, 1]);
+  }
 
   const conditional = bindings();
   const conditionalBody = pendingBody();
@@ -1204,6 +1343,43 @@ test("RH-023/RH-025 Hono: unsafe R2 objects and conditional 304 do not wait for 
 });
 
 
+test("RH-023/RH-025 Hono: reject malformed raw R2 entity-tags before 200, 304 or cache storage", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let puts = 0;
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { default: {
+    async match() {}, async put() { puts++; },
+  } } });
+  try {
+    for (const lane of ["public", "slot-public", "slot-private"]) {
+      const isPrivate = lane === "slot-private";
+      const path = lane === "public" ? validRow.creator_icon_url : "/api/media/slot-submission-icon/" + SLOT;
+      for (const httpEtag of [' "tag" ', '"tag"\r\n', '"a","b"', '*', 'unquoted', undefined, null, 1]) {
+        const { env, calls } = bindings({
+          row: isPrivate ? { ...validRow, slot_visibility_mode: "anonymous" } : validRow,
+          sessionUser: { id: "u_owner", xId: "x_owner" },
+        });
+        let cancels = 0;
+        env.BUCKET.get = async key => {
+          calls.objects.push(key);
+          return { size: 4, httpEtag, httpMetadata: { contentType: "image/png" },
+            body: new ReadableStream({ cancel() { cancels++; } }, { highWaterMark: 0 }) };
+        };
+        const response = await request(path, env, isPrivate
+          ? { cookie: "__Secure-authjs.session-token=test-session" } : { "If-None-Match": "*" });
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(response.headers.get("retry-after"), "30");
+        assert.equal(response.headers.get("etag"), null);
+        assert.deepEqual([calls.objects.length, cancels, puts], [1, 1, 0]);
+      }
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
 test("RH-023/RH-025 Hono: R2 origin encoding never disappears from a served representation", { timeout: 10000 }, async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
   let matches = 0;
@@ -1218,6 +1394,9 @@ test("RH-023/RH-025 Hono: R2 origin encoding never disappears from a served repr
   try {
     const encodings = [
       [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+      [" \tIdEnTiTy\t ", true], ["\nidentity", false], ["identity\r\n", false],
+      ["\videntity", false], ["identity\f", false], ["\u00a0identity", false],
+      ["identity\u2003", false], ["\ufeffidentity", false],
       ["", false], ["gzip", false], ["br", false], ["deflate", false],
       ["identity, identity", false], ["identity, gzip", false],
       [0, false], [false, false], [{}, false], [["identity"], false],
@@ -1364,6 +1543,60 @@ test("RH-023/RH-025 Hono parity: warm-cache overwrite, deletion, and HEAD failur
       store.clear();
     }
     assert.ok(deletes >= 2);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "caches", previous);
+    else delete globalThis.caches;
+  }
+});
+
+test("RH-024 Hono: signed R2 encoding and conditional admission preserve no-D1/no-cache access", { timeout: 10000 }, async () => {
+  const key = "xicons/u/icon.png";
+  const signed = await createManageXIconUrl(key, SIGNING_SECRET);
+  assert.ok(signed);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  let cacheCalls = 0;
+  Object.defineProperty(globalThis, "caches", { configurable: true, value: { default: {
+    async match() { cacheCalls++; }, async put() { cacheCalls++; },
+  } } });
+  try {
+    for (const [contentEncoding, valid] of [
+      [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+      [" \tIdEnTiTy\t ", true], ["\nidentity", false], ["identity\r\n", false],
+      ["\videntity", false], ["identity\f", false], ["\u00a0identity", false],
+      ["identity\u2003", false], ["\ufeffidentity", false],
+      ["", false], ["gzip", false], ["br", false], ["deflate", false],
+      ["identity, identity", false], ["identity, gzip", false],
+      [0, false], [false, false], [{}, false], [["identity"], false],
+    ]) {
+      for (const condition of [null, '"test-etag"', "*", 'W/"test-etag", broken']) {
+        const { env, calls } = bindings();
+        let reads = 0, cancels = 0;
+        env.BUCKET.get = async actual => {
+          calls.objects.push(actual);
+          return {
+            size: bytes.byteLength, httpEtag: '"test-etag"',
+            httpMetadata: { contentType: "image/png", contentEncoding },
+            body: new ReadableStream({
+              pull(controller) { reads++; controller.enqueue(bytes); controller.close(); },
+              cancel() { cancels++; return new Promise(() => {}); },
+            }, { highWaterMark: 0 }),
+          };
+        };
+        const response = await request(signed, env, condition ? { "If-None-Match": condition } : {});
+        const status = !valid ? 404 : condition === "*" || condition === '"test-etag"' ? 304 : 200;
+        assert.equal(response.status, status);
+        assert.equal(response.headers.get("content-encoding"), null);
+        assert.equal(response.headers.get("etag"), status === 404 ? null : '"test-etag"');
+        if (status === 200) assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+        else if (status === 304) assert.equal(response.body, null);
+        assert.deepEqual(calls.objects, [key]);
+        assert.equal(calls.queries.length, 0);
+        assert.equal(calls.session, 0);
+        assert.equal(reads, status === 200 ? 1 : 0);
+        assert.equal(cancels, status === 200 ? 0 : 1);
+      }
+    }
+    assert.equal(cacheCalls, 0);
   } finally {
     if (previous) Object.defineProperty(globalThis, "caches", previous);
     else delete globalThis.caches;

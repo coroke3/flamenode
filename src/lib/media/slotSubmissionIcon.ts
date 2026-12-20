@@ -9,6 +9,7 @@ import {
   getPublicMediaNamespace,
   getMediaByteCacheKey,
   discardUnusedCacheResponseBody,
+  putPublicMediaCacheCopy,
   isPublicMediaObjectSafe,
   readCachedMediaBytes,
   isCompleteCachedMediaRepresentation,
@@ -37,7 +38,7 @@ async function cachePublicResponse(
   key: Request,
   response: Response,
 ): Promise<void> {
-  const write = cache.put(key, response).catch(() => undefined);
+  const write = putPublicMediaCacheCopy(cache, key, response);
   try {
     const context = getCloudflareContext() as {
       ctx?: { waitUntil?: (promise: Promise<unknown>) => void };
@@ -279,7 +280,7 @@ export async function serveSlotSubmissionIconRow(
             headContentType === contentType
           ) {
             const bytes = await readCachedMediaBytes(hit.body, hit.headers.get("content-length"));
-            if (bytes) {
+            if (bytes && bytes.byteLength === head.size) {
               return new Response(bytes, {
                 status: 200,
                 headers: {
@@ -327,7 +328,10 @@ export async function serveSlotSubmissionIconRow(
 
     const headers = new Headers();
     headers.set("content-type", contentType);
-    headers.set("etag", obj.httpEtag);
+    // Validate the provider value before Headers can trim a malformed tag.
+    const etag = obj.httpEtag;
+    if (!isValidMediaEtag(etag)) throw new TypeError("Invalid R2 entity-tag");
+    headers.set("etag", etag);
     headers.set("cache-control", cacheControl);
     headers.set("x-content-type-options", "nosniff");
     response = new Response(obj.body, { headers });
@@ -339,9 +343,7 @@ export async function serveSlotSubmissionIconRow(
   }
   if (cache && cacheKey) {
     try {
-      const cacheCopy = response.clone();
-      cacheCopy.headers.set("cache-control", "public, max-age=0, s-maxage=604800");
-      await cachePublicResponse(cache, cacheKey, cacheCopy);
+      await cachePublicResponse(cache, cacheKey, response);
     } catch {
       // cache put failed (best effort)
     }

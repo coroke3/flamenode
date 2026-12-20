@@ -137,7 +137,7 @@ test("slot submission icon lookup SQLはACL条件を満たす行だけ返す前�
   db.close();
 });
 
-async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = 128, contentType = "image/webp", contentEncoding, exists = true }) {
+async function requestIcon({ slotId, row, viewer, bucket = true, db = true, body = new Uint8Array([1, 2, 3]), etag = '"etag"', size = body.byteLength ?? 128, contentType = "image/webp", contentEncoding, exists = true }) {
   const state = { prepares: 0, heads: 0, gets: 0 };
   const env = {
     DB: db ? {
@@ -331,6 +331,19 @@ test("public slot iconはD1 ACLを再確認した後にR2 Cache hitを使う", a
       [`https://example.test/_flamenode_internal/media-cache-v2/slot/${Buffer.from("video-icons/x/icon.webp", "utf16le").swap16().toString("hex")}`],
     );
 
+    // Missing or self-consistent Content-Length cannot override the current R2 HEAD.
+    const [cacheKey] = store.keys();
+    for (const length of [2, 4]) {
+      const headers = new Headers({ "content-type": "image/webp", etag: '"etag"' });
+      if (length === 4) headers.set("content-length", String(length));
+      store.set(cacheKey, { body: new Uint8Array(length), headers });
+      const { response, state } = await requestIcon(options);
+      assert.deepEqual([state.prepares, state.heads, state.gets], [1, 1, 1]);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(new Uint8Array(await response.arrayBuffer()), Uint8Array.of(1, 2, 3));
+    }
+
     // Poisoned legacy cache metadata must not escape; invalid MIME falls back to R2.
     store.set(`https://example.test/_flamenode_internal/media-cache-v2/slot/${Buffer.from("video-icons/x/icon.webp", "utf16le").swap16().toString("hex")}`, {
       body: new Uint8Array([9, 9, 9]).buffer,
@@ -456,7 +469,7 @@ test("RH-025: distinct stored R2 keys cannot share public slot bytes after revoc
     assert.equal(fresh.response.headers.get("etag"), '"a"');
     assert.equal(fresh.response.headers.get("cache-control"), "no-store");
     assert.deepEqual([...new Uint8Array(await fresh.response.arrayBuffer())], [1]);
-    const hit = await requestIcon({ ...options, row: a, etag: '"a"' });
+    const hit = await requestIcon({ ...options, row: a, body: Uint8Array.of(1), etag: '"a"' });
     assert.equal(hit.state.gets, 0);
     assert.deepEqual([...new Uint8Array(await hit.response.arrayBuffer())], [1]);
     assert.equal(store.size, 2);
@@ -574,7 +587,9 @@ test("RH-025 CURRENT: failed response construction releases the unused R2 body",
   Object.defineProperty(globalThis, "caches", { configurable: true, value: undefined });
   try {
     for (const mode of ["public_name", "anonymous"]) {
-      for (const cancellation of ["normal", "throw", "reject", "pending"]) {
+      for (const [cancellation, etag] of [
+        ["normal", '"bad\netag"'], ["throw", '"tag"\r\n'], ["reject", ' "tag" '], ["pending", '*'],
+      ]) {
         let cancels = 0;
         const body = new ReadableStream({
           start(controller) { controller.enqueue(Uint8Array.of(1, 2, 3)); },
@@ -586,7 +601,7 @@ test("RH-025 CURRENT: failed response construction releases the unused R2 body",
           },
         });
         await assert.rejects(requestIcon({
-          slotId: VALID_SLOT_ID, body, etag: '"bad\netag"',
+          slotId: VALID_SLOT_ID, body, etag,
           row: { slot_status: "submitted", reserved_by_user_id: "user-1", slot_x_user_id: "x",
             slot_visibility_mode: mode, event_visibility_status: "public",
             creator_icon_url: "/api/media/video-icons/x/icon.webp" },
@@ -636,6 +651,9 @@ test("RH-025 CURRENT: public and owner-only R2 icons refuse nonidentity encoding
     for (const mode of ["public_name", "anonymous"]) {
       for (const [contentEncoding, valid] of [
         [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+      [" \tIdEnTiTy\t ", true], ["\nidentity", false], ["identity\r\n", false],
+      ["\videntity", false], ["identity\f", false], ["\u00a0identity", false],
+      ["identity\u2003", false], ["\ufeffidentity", false],
         ["", false], ["gzip", false], ["br", false], ["deflate", false],
         ["identity, identity", false], ["identity, gzip", false],
         [0, false], [false, false], [{}, false], [["identity"], false],
@@ -729,7 +747,7 @@ test("RH-025: warm-cache same-key overwrite refreshes cache and subsequent HEAD 
     assert.deepEqual([...new Uint8Array(await v2.response.arrayBuffer())], [2, 3]);
     assert.deepEqual([v2.state.heads, v2.state.gets], [1, 1]);
 
-    const hit = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, body: Uint8Array.of(9), etag: '"v2"' });
+    const hit = await requestIcon({ slotId: VALID_SLOT_ID, row, viewer: null, body: Uint8Array.of(2, 3), etag: '"v2"' });
     assert.equal(hit.response.status, 200);
     assert.equal(hit.response.headers.get("etag"), '"v2"');
     assert.equal(hit.response.headers.get("cache-control"), "no-store");

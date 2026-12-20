@@ -13,6 +13,7 @@ import {
   servePublicMedia,
   getMediaByteCacheKey,
   readCachedMediaBytes,
+  putPublicMediaCacheCopy,
   isValidMediaEtag,
   matchesMediaIfNoneMatch,
   MAX_CACHED_MEDIA_CHUNKS,
@@ -40,6 +41,25 @@ test("public media objectはMIMEと5MiB上限をfail-closedで検査する", () 
   );
   assert.equal(isPublicMediaObjectSafe({ size: 100, contentType: "image/svg+xml" }), false);
   assert.equal(isPublicMediaObjectSafe({ size: 100, contentType: null }), false);
+});
+
+test("RH-023/RH-024/RH-025: media MIME normalization admits only HTTP OWS and valid image tokens", () => {
+  for (const [raw, expected] of [
+    ["image/png", "image/png"], ["\tIMAGE/JPEG \t; charset=binary", "image/jpeg"],
+    ["image/webp; x=opaque", "image/webp"], [" image/png\t", "image/png"],
+  ]) {
+    assert.equal(normalizePublicMediaContentType(raw), expected);
+    assert.equal(isPublicMediaObjectSafe({ size: 1, contentType: raw }), true);
+  }
+  for (const raw of [
+    ...["\u00a0", "\u2003", "\ufeff", "\u2028", "\v", "\f", "\r", "\n"].flatMap(ws => [ws + "image/png", "image/png" + ws + "; x=y"]),
+    "image/png; x=\r\nvalue", "image/png; x=\0value", "image/png; x=\x7fvalue",
+    "image /png", "image/png, image/jpeg", "text/html", "image/svg+xml",
+    "", null, undefined, 7, { split: () => ["image/png"] },
+  ]) {
+    assert.equal(normalizePublicMediaContentType(raw), null);
+    assert.equal(isPublicMediaObjectSafe({ size: 1, contentType: raw }), false);
+  }
 });
 
 test("公開可否が変わる画像をブラウザ/CDNは保持しない", () => {
@@ -89,9 +109,9 @@ async function requestMedia({
   key,
   allowed,
   contentType = "image/webp",
-  size = 128,
   request,
   body = new Uint8Array([1, 2, 3]),
+  size = body.byteLength ?? 128,
   etag = '"etag"',
   contentEncoding,
   exists = true,
@@ -612,6 +632,7 @@ test("RH-023 CURRENT: rejected Cache API bodies are cancelled without delaying R
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "identity, gzip" } },
       { status: 200, headers: { "content-type": "image/png", etag: '"old"', "content-encoding": "" } },
       { status: 200, headers: { "content-type": "text/html", etag: '"old"' } },
+      { status: 200, headers: { "content-type": "image/png\u00a0; x=y", etag: '"old"' } },
       { status: 200, headers: { "content-type": "image/png" } },
       { status: 200, headers: { "content-type": "image/png", etag: "unquoted" } },
       { status: 200, headers: { "content-type": "image/png", etag: '"first", "second"' } },
@@ -650,7 +671,9 @@ test("RH-023 CURRENT: rejected Cache API bodies are cancelled without delaying R
 });
 
 test("RH-023 CURRENT: failed response construction releases the unused R2 body", { timeout: 10000 }, async () => {
-  for (const cancellation of ["normal", "throw", "reject", "pending"]) {
+  for (const [cancellation, etag] of [
+    ["normal", '"bad\netag"'], ["throw", '"tag"\r\n'], ["reject", ' "tag" '], ["pending", '*'],
+  ]) {
     let cancels = 0;
     const body = new ReadableStream({
       start(controller) { controller.enqueue(Uint8Array.of(1, 2, 3)); },
@@ -661,7 +684,7 @@ test("RH-023 CURRENT: failed response construction releases the unused R2 body",
         if (cancellation === "pending") return new Promise(() => {});
       },
     });
-    await assert.rejects(requestMedia({ key: "video-icons/user/icon.webp", allowed: true, body, etag: '"bad\netag"' }), TypeError);
+    await assert.rejects(requestMedia({ key: "video-icons/user/icon.webp", allowed: true, body, etag }), TypeError);
     assert.equal(cancels, 1, cancellation);
   }
 });
@@ -749,6 +772,107 @@ test("RH-023/RH-025: cache reader rejects fragment amplification before reusing 
     };}};
     assert.equal(await readCachedMediaBytes(body), null);
     assert.deepEqual([reads,cancels,releases],[MAX_CACHED_MEDIA_CHUNKS+1,1,1]);
+  }
+});
+
+test("RH-023/RH-025: failed cache writes dispose only the unused byte copy", { timeout: 3000 }, async () => {
+  const key = new Request("https://example.test/internal-cache-key");
+  for (const failure of ["throw", "reject", "late-reject", "header", "locked", "used", "clone"]) {
+    const client = new Response("image", { headers: { "cache-control": "no-store" } });
+    let cancels = 0, clones = 0, puts = 0, rejectWrite, lock;
+    const receipts = [];
+    // Independent native streams isolate cleanup scheduling from the host's tee implementation.
+    const copy = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode("image")); },
+      cancel() { cancels++; return new Promise(() => {}); },
+    }));
+    if (failure === "header") Object.defineProperty(copy.headers, "set", { value() { throw Error("header"); } });
+    Object.defineProperty(client, "clone", { value() {
+      clones++;
+      if (failure === "clone") throw Error("clone");
+      return copy;
+    } });
+    const cache = { put(actualKey, actualCopy) {
+      puts++;
+      receipts.push([actualKey, actualCopy, actualCopy.headers.get("cache-control")]);
+      if (failure === "throw") throw Error("put");
+      if (failure === "late-reject") return new Promise((_resolve, reject) => { rejectWrite = reject; });
+      if (failure === "locked") lock = copy.body.getReader();
+      if (failure === "used") return (async () => {
+        const reader = copy.body.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw Error("put");
+      })();
+      return Promise.reject(Error("put"));
+    } };
+    const pending = putPublicMediaCacheCopy(cache, key, client);
+    if (failure === "late-reject") {
+      assert.equal(cancels, 0);
+      rejectWrite(Error("late put"));
+    }
+    await pending;
+    assert.equal(clones, 1, failure);
+    assert.equal(puts, ["header", "clone"].includes(failure) ? 0 : 1, failure);
+    assert.deepEqual(receipts, puts ? [[key, copy, "public, max-age=0, s-maxage=604800"]] : [], failure);
+    assert.equal(cancels, ["locked", "used", "clone"].includes(failure) ? 0 : 1, failure);
+    assert.equal(client.headers.get("cache-control"), "no-store", failure);
+    assert.equal(await client.text(), "image", failure);
+    if (lock) { lock.releaseLock(); void copy.body.cancel(); }
+    if (failure === "clone" || failure === "used") void copy.body.cancel();
+  }
+  // A real successful clone stays independent of the client response headers.
+  const client = new Response("image", { headers: { "cache-control": "no-store" } });
+  const receipts = [];
+  await putPublicMediaCacheCopy({ async put(actualKey, copy) {
+    receipts.push([actualKey, copy.headers.get("cache-control"), await copy.text()]);
+  } }, key, client);
+  assert.deepEqual(receipts, [[key, "public, max-age=0, s-maxage=604800", "image"]]);
+  assert.equal(client.headers.get("cache-control"), "no-store");
+  assert.equal(await client.text(), "image");
+});
+
+test("RH-023/RH-025: cache reader requires exact EOF and actual native byte views", async () => {
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  const prefix = { done: false, value: bytes };
+  const eof = { done: true, value: undefined };
+  function transport(receipts) {
+    let reads = 0, cancels = 0, releases = 0;
+    const body = { getReader() { return {
+      async read() { if (reads >= receipts.length) throw Error("extra read"); return receipts[reads++]; },
+      cancel() { cancels++; return new Promise(() => {}); },
+      releaseLock() { releases++; },
+    }; } };
+    return { body, counts: () => [reads, cancels, releases] };
+  }
+  for (const invalid of [
+    { done: "true" }, { done: 1 }, { done: true, value: Uint8Array.of(9) },
+    { done: true, value: null }, null, undefined, Object.assign([], { done: true }),
+    { done: false, value: new Uint16Array([9]) }, { value: Uint8Array.of(9) },
+  ]) {
+    const { body, counts } = transport([prefix, invalid, eof]);
+    assert.equal(await readCachedMediaBytes(body, "4"), null);
+    assert.deepEqual(counts(), [2, 1, 1]);
+  }
+  for (const claimed of [0, 1]) {
+    const extra = Uint8Array.of(8, 9);
+    Object.defineProperty(extra, "byteLength", { value: claimed });
+    const { body, counts } = transport([prefix, { done: false, value: extra }, eof]);
+    assert.equal(await readCachedMediaBytes(body, "4"), null);
+    assert.deepEqual(counts(), [2, 1, 1]);
+  }
+  const extra = Uint8Array.of(8, 9);
+  Object.defineProperty(extra, "byteLength", { value: 0 });
+  const { body, counts } = transport([prefix, { done: false, value: extra }, eof]);
+  assert.deepEqual(await readCachedMediaBytes(body), Uint8Array.of(1, 2, 3, 4, 8, 9));
+  assert.deepEqual(counts(), [3, 0, 1]);
+  for (const view of [Uint8Array.of(9, 1, 2, 3, 4, 9).subarray(1, 5), Uint8Array.of(1, 2, 3, 4)]) {
+    for (const property of ["byteLength", "byteOffset", "buffer"]) {
+      Object.defineProperty(view, property, { get() { throw Error("shadowed view property"); } });
+    }
+    const { body, counts } = transport([{ done: false, value: view }, eof]);
+    assert.deepEqual(await readCachedMediaBytes(body, "4"), bytes);
+    assert.deepEqual(counts(), [2, 0, 1]);
   }
 });
 
@@ -848,6 +972,8 @@ test("RH-023 CURRENT: unsafe R2 objects and conditional 304 do not wait for pend
   const key = "event-icons/pending-cancel/icon.png";
   for (const unsafe of [
     { contentType: "image/svg+xml", size: 128 },
+    { contentType: "image/png\u00a0; x=y", size: 128 },
+    { contentType: "image/png; x=\r\nvalue", size: 128 },
     { contentType: "image/png", size: MAX_PUBLIC_MEDIA_BYTES + 1 },
   ]) {
     const pending = pendingBody();
@@ -885,6 +1011,9 @@ test("RH-023 CURRENT: refuse encoded R2 origins before conditional response or c
   try {
     for (const [contentEncoding, valid] of [
       [undefined, true], [null, true], ["identity", true], [" IDENTITY ", true],
+      [" \tIdEnTiTy\t ", true], ["\nidentity", false], ["identity\r\n", false],
+      ["\videntity", false], ["identity\f", false], ["\u00a0identity", false],
+      ["identity\u2003", false], ["\ufeffidentity", false],
       ["", false], ["gzip", false], ["br", false], ["deflate", false],
       ["identity, identity", false], ["identity, gzip", false],
       [0, false], [false, false], [{}, false], [["identity"], false],
@@ -959,6 +1088,29 @@ async function withMemoryMediaCache(fn) {
     else delete globalThis.caches;
   }
 }
+
+test("RH-023: matching ETag cannot authorize a cache body of a different size, even for 304", async () => {
+  await withMemoryMediaCache(async ({ store }) => {
+    const key = "event-icons/size/icon.webp";
+    const url = `https://example.test/api/media/${key}`;
+    const cacheKey = getMediaByteCacheKey(new Request(url), key, "public");
+    const body = Uint8Array.of(1, 2, 3);
+    for (const length of [2, 4]) {
+      for (const conditional of [false, true]) {
+        const headers = new Headers({ "content-type": "image/webp", etag: '"etag"' });
+        if (conditional) headers.set("content-length", String(length));
+        store.set(cacheKey.url, { body: new Uint8Array(length), headers });
+        const request = new Request(url, { headers: conditional ? { "If-None-Match": '"etag"' } : {} });
+        const { response, state } = await requestMedia({ key, request, allowed: true, body });
+        // Even a legitimate 304 must be decided by GET after the cache mismatch.
+        assert.deepEqual([state.prepares, state.heads, state.gets], [1, 1, 1]);
+        assert.equal(response.status, conditional ? 304 : 200);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), conditional ? new Uint8Array() : body);
+      }
+    }
+  });
+});
 
 test("RH-023: warm-cache same-key overwrite refreshes bytes and ETag instead of returning stale 304", async () => {
   await withMemoryMediaCache(async ({ store, stats }) => {

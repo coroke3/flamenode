@@ -2,8 +2,10 @@
 import type { Bindings } from "../../env.ts";
 import { cancelR2BodyBestEffort } from "@flamenode/server-core/r2Body";
 import {
+  isIdentityMediaContentEncoding,
   isPublicMediaObjectSafe,
-  MAX_PUBLIC_MEDIA_BYTES,
+  matchesMediaIfNoneMatch,
+  isValidMediaEtag,
   normalizePublicMediaContentType,
 } from "./publicMedia.ts";
 
@@ -250,15 +252,6 @@ function hasSingleQueryValue(params: URLSearchParams, name: string): boolean {
   return params.getAll(name).length === 1;
 }
 
-function isIfNoneMatch(request: Request | undefined, etag: string): boolean {
-  const value = request?.headers.get("If-None-Match");
-  if (!value) return false;
-  return value.split(",").some((candidate) => {
-    const normalized = candidate.trim();
-    return normalized === "*" || normalized.replace(/^W\//, "") === etag;
-  });
-}
-
 /** 署名検証後に R2 だけを読む Manage icon response。D1 / R2 LIST は行わない。 */
 export async function serveManageXIcon(
   env: ManageXIconEnv,
@@ -315,34 +308,41 @@ export async function serveManageXIcon(
   }
   if (!object) return new Response("Not found", { status: 404 });
 
-  const contentType = normalizePublicMediaContentType(object.httpMetadata?.contentType);
-  if (
-    !contentType ||
-    !isPublicMediaObjectSafe({ size: object.size, contentType }) ||
-    object.size > MAX_PUBLIC_MEDIA_BYTES
-  ) {
-    await cancelR2BodyBestEffort(object);
+  try {
+    // This route neither decodes stored representations nor forwards
+    // Content-Encoding. Reject incompatible bytes before any 200 or 304.
+    if (!isIdentityMediaContentEncoding(object.httpMetadata?.contentEncoding)) {
+      void cancelR2BodyBestEffort(object).catch(() => undefined);
+      return new Response("Not found", { status: 404 });
+    }
+    const contentType = normalizePublicMediaContentType(object.httpMetadata?.contentType);
+    if (
+      !contentType ||
+      !isPublicMediaObjectSafe({ size: object.size, contentType })
+    ) {
+      void cancelR2BodyBestEffort(object).catch(() => undefined);
+      return new Response("Not found", { status: 404 });
+    }
+
+    const maxAge = Math.max(0, Math.min(MANAGE_X_ICON_TTL_SECONDS, expiresAt - now));
+    const headers = new Headers();
+    headers.set("content-type", contentType);
+    // Validate the provider value before Headers can trim a malformed tag.
+    const etag = object.httpEtag;
+    if (!isValidMediaEtag(etag)) throw new TypeError("Invalid R2 entity-tag");
+    headers.set("etag", etag);
+    headers.set("cache-control", `${CACHE_CONTROL_PREFIX}${maxAge}, must-revalidate`);
+    headers.set("x-content-type-options", "nosniff");
+    if (matchesMediaIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
+      const response = new Response(null, { status: 304, headers });
+      void cancelR2BodyBestEffort(object).catch(() => undefined);
+      return response;
+    }
+    return new Response(object.body, { headers });
+  } catch {
+    // Unusable provider metadata or response construction must not expose
+    // internal failures or retain the unused body on this signed route.
+    void cancelR2BodyBestEffort(object).catch(() => undefined);
     return new Response("Not found", { status: 404 });
   }
-
-  const maxAge = Math.max(0, Math.min(MANAGE_X_ICON_TTL_SECONDS, expiresAt - now));
-  const headers = new Headers();
-  headers.set("content-type", contentType);
-  headers.set("etag", object.httpEtag);
-  headers.set("cache-control", `${CACHE_CONTROL_PREFIX}${maxAge}, must-revalidate`);
-  headers.set("x-content-type-options", "nosniff");
-  if (isIfNoneMatch(request, object.httpEtag)) {
-    await cancelR2BodyBestEffort(object);
-    return new Response(null, { status: 304, headers });
-  }
-  return new Response(object.body as BodyInit, { headers });
 }
-
-// Cloudflare's R2ObjectBody type is global, but keeping this alias local makes
-// the helper easy to exercise with small test doubles.
-type R2ObjectBody = {
-  size: number;
-  body: unknown;
-  httpEtag: string;
-  httpMetadata?: { contentType?: string | null };
-};
