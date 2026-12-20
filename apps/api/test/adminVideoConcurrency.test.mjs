@@ -503,6 +503,26 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(hasInFlightAdminVideoOperation("av-timeout-unit"), false);
   });
 
+  test("barrier waitForAdminVideoOperations times out immediately on negative/-Infinity timeoutMs while preserving Infinity", async () => {
+    const op = beginAdminVideoOperation("av-neg-timeout-unit", "status");
+    assert.equal(op.ok, true);
+    try {
+      assert.deepEqual(
+        await waitForAdminVideoOperations("av-neg-timeout-unit", { timeoutMs: -1 }),
+        { ok: false, reason: "timeout" },
+      );
+      assert.deepEqual(
+        await waitForAdminVideoOperations("av-neg-timeout-unit", { timeoutMs: -Infinity }),
+        { ok: false, reason: "timeout" },
+      );
+      const infWait = waitForAdminVideoOperations("av-neg-timeout-unit", { timeoutMs: Infinity });
+      op.release();
+      assert.deepEqual(await infWait, { ok: true });
+    } finally {
+      op.release();
+    }
+  });
+
   test("voided restore requires valid open void case_id and resolves it atomically", async () => {
     const sqlite = createSqlite();
     seed(sqlite);

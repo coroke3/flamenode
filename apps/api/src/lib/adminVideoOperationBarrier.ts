@@ -78,7 +78,12 @@ export async function waitForAdminVideoOperations(
 ): Promise<WaitForAdminVideoOperationsResult> {
   const signal = options?.signal;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_ADMIN_VIDEO_BARRIER_WAIT_MS;
-  const deadline = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? Date.now() + timeoutMs : null;
+  const deadline =
+    timeoutMs === Infinity
+      ? null
+      : Number.isNaN(timeoutMs)
+        ? Date.now() + DEFAULT_ADMIN_VIDEO_BARRIER_WAIT_MS
+        : Date.now() + Math.max(0, timeoutMs);
 
   while (true) {
     if (signal?.aborted) {
