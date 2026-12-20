@@ -2000,4 +2000,67 @@ if (runUnderRootTsx(import.meta.url)) {
     console.log("[MIG-0630] D1 usage per request", JSON.stringify(summary));
     assert.ok(Object.values(summary).every((s) => s.max_binds <= 100 && s.max_statements <= 3 && s.max_batches === 0 && s.writes === 0));
   });
+
+  test("MIG-0717: editReadScopeOf is deterministic across sectionEventSources key insertion orders", async () => {
+    const { editReadScopeOf } = await import("../src/routes/personal/edit/access.ts");
+    const baseAccess = {
+      privilegeMode: "event",
+      ownership: { isCreatorOwner: false, isCollaboratorOwner: false, isOwner: false },
+      canOfferAdminMode: false,
+      canOfferEventMode: true,
+      membershipHint: null,
+      sections: {
+        identity: true,
+        basics: true,
+        youtube: true,
+        credits: false,
+        descriptions: false,
+        members: false,
+        memberChapters: false,
+        primaryEvent: false,
+        visibility: false,
+        permissions: false,
+      },
+      eventId: "ev-1",
+      canEditAnySection: true,
+    };
+    const common = {
+      userId: "u-1",
+      activeXId: "x-1",
+      video: {
+        id: "v-1",
+        updated_at: 1700000000,
+        visibility_status: "public",
+        youtube_video_id: "yt1",
+        scheduling_type: "scheduled",
+        source_type: "manual",
+        primary_event_id: "ev-1",
+        creator_x_user_id: "x-creator",
+      },
+      eventIds: ["ev-1", "ev-2"],
+      generalFields: new Set(["title", "explanation"]),
+      allowInitialYoutubeAttach: false,
+    };
+    const scopeA = await editReadScopeOf({
+      ...common,
+      access: {
+        ...baseAccess,
+        sectionEventSources: {
+          youtube: { eventId: "ev-2", title: "Event 2" },
+          basics: { eventId: "ev-1", title: "Event 1" },
+        },
+      },
+    });
+    const scopeB = await editReadScopeOf({
+      ...common,
+      access: {
+        ...baseAccess,
+        sectionEventSources: {
+          basics: { eventId: "ev-1", title: "Event 1" },
+          youtube: { eventId: "ev-2", title: "Event 2" },
+        },
+      },
+    });
+    assert.equal(scopeA, scopeB);
+  });
 }

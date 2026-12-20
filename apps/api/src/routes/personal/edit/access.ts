@@ -92,7 +92,9 @@ export async function editReadScopeOf(args: {
       access.sections.permissions,
     ],
     sectionEventSources: access.sectionEventSources
-      ? Object.entries(access.sectionEventSources).map(([section, source]) => [section, source.eventId])
+      ? Object.entries(access.sectionEventSources)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([section, source]) => [section, source.eventId])
       : null,
     eventId: access.eventId,
     canEditAnySection: access.canEditAnySection,
