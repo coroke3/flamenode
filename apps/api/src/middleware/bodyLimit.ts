@@ -41,6 +41,23 @@ export function limitXIdActionBody(action: XIdWriteAction): MiddlewareHandler<Ap
   return limitRequestBodyBytes(XID_ACTION_BODY_LIMITS[action]);
 }
 
+const MAX_EMPTY_BODY_LIMIT_CHUNKS = 1024;
+
+function cancelStreamSafely(
+  target:
+    | ReadableStream<Uint8Array>
+    | ReadableStreamDefaultReader<Uint8Array>
+    | null
+    | undefined,
+): void {
+  if (!target) return;
+  try {
+    void target.cancel().catch(() => undefined);
+  } catch {
+    // Stream may already be locked, closed, or errored.
+  }
+}
+
 function limitRequestBodyBytes(maxBytes: number): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const deny = (reason: "body_too_large" | "invalid_body_length" | "body_unreadable", status: 400 | 413) => {
@@ -53,14 +70,17 @@ function limitRequestBodyBytes(maxBytes: number): MiddlewareHandler<AppEnv> {
     const declaredLength = c.req.header("content-length");
     if (declaredLength !== undefined) {
       if (!/^(0|[1-9][0-9]*)$/.test(declaredLength)) {
+        cancelStreamSafely(c.req.raw.body);
         return deny("invalid_body_length", 400);
       }
       if (Number(declaredLength) > maxBytes) {
+        cancelStreamSafely(c.req.raw.body);
         return deny("body_too_large", 413);
       }
     }
 
     let readBytes = 0;
+    let emptyChunks = 0;
     // A previous middleware may have consumed the request body. Request.clone()
     // then throws synchronously; fail closed with the normal sanitized response.
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -74,16 +94,32 @@ function limitRequestBodyBytes(maxBytes: number): MiddlewareHandler<AppEnv> {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (!(value instanceof Uint8Array)) {
+            cancelStreamSafely(reader);
+            cancelStreamSafely(c.req.raw.body);
+            return deny("body_unreadable", 400);
+          }
+          if (value.byteLength === 0) {
+            emptyChunks += 1;
+            if (emptyChunks > MAX_EMPTY_BODY_LIMIT_CHUNKS) {
+              cancelStreamSafely(reader);
+              cancelStreamSafely(c.req.raw.body);
+              return deny("body_unreadable", 400);
+            }
+            continue;
+          }
           readBytes += value.byteLength;
           if (readBytes > maxBytes) {
-            // Do not await cancellation of one tee branch: the other branch
-            // remains unread until middleware returns.
-            void reader.cancel().catch(() => undefined);
+            // Do not await cancellation of tee branches; cancel both so the
+            // underlying source is released rather than kept open.
+            cancelStreamSafely(reader);
+            cancelStreamSafely(c.req.raw.body);
             return deny("body_too_large", 413);
           }
         }
       } catch {
-        void reader.cancel().catch(() => undefined);
+        cancelStreamSafely(reader);
+        cancelStreamSafely(c.req.raw.body);
         return deny("body_unreadable", 400);
       } finally {
         reader.releaseLock();

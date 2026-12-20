@@ -240,3 +240,78 @@ test("MIG-0651 T06: streamed request without Content-Length is bounded by actual
   assert.equal(tooLarge.headers.get("cache-control"), "private, no-store");
   assert.deepEqual(await tooLarge.json(), { ok: false, reason: "body_too_large" });
 });
+test("MIG-0651: Content-Length fast-path denials cancel the underlying request body stream", async () => {
+  const app = testApp("SA-098");
+  for (const [header, expectedStatus, expectedReason] of [
+    [String(DEFAULT_XID_WRITE_LIMIT_BYTES + 1), 413, "body_too_large"],
+    ["01", 400, "invalid_body_length"],
+  ]) {
+    let canceled = false;
+    const body = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const request = new Request("http://localhost/xid", {
+      method: "POST",
+      headers: { "Content-Length": header },
+      body,
+      duplex: "half",
+    });
+    const response = await app.fetch(request);
+    assert.equal(response.status, expectedStatus);
+    assert.deepEqual(await response.json(), { ok: false, reason: expectedReason });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(canceled, true, `expected stream cancel for Content-Length=${header}`);
+  }
+});
+
+test("MIG-0651: streamed oversize denial cancels both tee branches and underlying source", async () => {
+  const app = testApp("SA-098");
+  let canceled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(32 * 1024));
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  const request = new Request("http://localhost/xid", {
+    method: "POST",
+    body,
+    duplex: "half",
+  });
+  const response = await app.fetch(request);
+  assert.equal(response.status, 413);
+  assert.deepEqual(await response.json(), { ok: false, reason: "body_too_large" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(canceled, true);
+});
+
+test("MIG-0651: excessive zero-byte stream chunks fail closed with 400 body_unreadable", async () => {
+  const app = testApp("SA-098");
+  let canceled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(0));
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  const request = new Request("http://localhost/xid", {
+    method: "POST",
+    body,
+    duplex: "half",
+  });
+  const response = await app.fetch(request);
+  assert.equal(response.status, 400);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await response.json(), { ok: false, reason: "body_unreadable" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(canceled, true);
+});
