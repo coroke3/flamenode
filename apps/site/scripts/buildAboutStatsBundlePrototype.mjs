@@ -67,7 +67,11 @@ export async function buildAboutStatsBundlePrototype(args, options = {}) {
       throw new Error("about-stats bundle: missing producer manifest");
     }
     const frozenManifest = JSON.parse(manifestJson);
-    producerReceipt = selectAboutStatsProducerReceipt({ manifest: frozenManifest });
+    producerReceipt = selectAboutStatsProducerReceipt({
+      manifest: frozenManifest,
+      report: result?.report,
+      snapshots: result?.snapshots,
+    });
     manifestBytes = Buffer.from(manifestJson, "utf8");
     // Neither substituted payload nor a changed admission manifest may reach Astro.
     verify();
