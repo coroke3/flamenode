@@ -4499,4 +4499,73 @@ if (runUnderRootTsx(import.meta.url)) {
       }
     }
   });
+
+  test("MIG-0657: readSlotJsonBody rejects invalid UTF-8, >1024 empty chunks, and cancels oversized content-length bodies", async () => {
+    const w = world();
+    const sessionToken = "slot-body-hardening";
+    insert(w.sqlite, "session", {
+      sessionToken, userId: "u_owner",
+      expires: NOW_SEC * 1000 + 60000,
+    });
+    const thaw = freeze();
+    try {
+      const baseHeaders = {
+        Origin: SITE,
+        cookie: "__Secure-authjs.session-token=" + sessionToken,
+        "content-type": "application/json",
+      };
+
+      // 1. Invalid UTF-8 rejected with 400 (no silent U+FFFD)
+      const badUtf8 = new Uint8Array([0x7b, 0x22, 0x64, 0x69, 0x73, 0x70, 0x6c, 0x61, 0x79, 0x5f, 0x6e, 0x61, 0x6d, 0x65, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]);
+      const resUtf8 = await app.request(
+        new Request(SITE + "/api/events/ev1/slots/s20/reserve", { method: "POST", headers: baseHeaders, body: badUtf8 }),
+        undefined,
+        { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE },
+      );
+      assert.equal(resUtf8.status, 400);
+
+      // 2. >1024 empty chunks rejected with 400 and lock released
+      let emitted = 0;
+      const emptyStream = new ReadableStream({
+        pull(c) {
+          if (emitted++ <= 1024) c.enqueue(new Uint8Array(0));
+          else c.close();
+        },
+      });
+      const resEmpty = await app.request(
+        new Request(SITE + "/api/events/ev1/slots/s20/reserve", { method: "POST", duplex: "half", headers: baseHeaders, body: emptyStream }),
+        undefined,
+        { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE },
+      );
+      assert.equal(resEmpty.status, 400);
+      assert.equal(emptyStream.locked, false);
+
+      // 3. Oversized content-length cancels body without blocking on pending cancel()
+      let cancelled = false;
+      let resolveCancel = () => {};
+      const largeStream = new ReadableStream({
+        pull() {},
+        cancel() {
+          cancelled = true;
+          return new Promise((r) => { resolveCancel = r; });
+        },
+      });
+      const resLarge = await app.request(
+        new Request(SITE + "/api/events/ev1/slots/s20/reserve", {
+          method: "POST",
+          duplex: "half",
+          headers: { ...baseHeaders, "content-length": "70000" },
+          body: largeStream,
+        }),
+        undefined,
+        { DB: w.d1, NEXT_PUBLIC_SITE_URL: SITE },
+      );
+      assert.equal(resLarge.status, 413);
+      assert.equal(cancelled, true);
+      resolveCancel();
+    } finally {
+      thaw();
+      w.sqlite.close();
+    }
+  });
 }

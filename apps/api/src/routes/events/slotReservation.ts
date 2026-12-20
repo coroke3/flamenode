@@ -355,7 +355,8 @@ function mutationContext(c: Context<AppEnv>): SlotMutationContext {
   };
 }
 
-const SLOT_BODY_TEXT_DECODER = new TextDecoder();
+const SLOT_BODY_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+const MAX_EMPTY_SLOT_BODY_CHUNKS = 1024;
 
 async function readSlotJsonBody(
   request: Request,
@@ -366,6 +367,9 @@ async function readSlotJsonBody(
   if (declared !== null) {
     const length = Number(declared);
     if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+      if (request.body && !request.bodyUsed) {
+        try { void request.body.cancel().catch(() => undefined); } catch { /* best effort */ }
+      }
       return { kind: "too_large" };
     }
     if (Number.isInteger(length) && length > 0) {
@@ -382,6 +386,7 @@ async function readSlotJsonBody(
   let firstChunk: Uint8Array | null = null;
   let bytes: Uint8Array | null = null;
   let total = 0;
+  let emptyChunks = 0;
   let complete = false;
   try {
     for (;;) {
@@ -390,8 +395,16 @@ async function readSlotJsonBody(
         complete = true;
         break;
       }
+      if (!(value instanceof Uint8Array)) {
+        return { kind: "invalid" };
+      }
       const chunkLength = value.byteLength;
-      if (chunkLength === 0) continue;
+      if (chunkLength === 0) {
+        if (++emptyChunks > MAX_EMPTY_SLOT_BODY_CHUNKS) {
+          return { kind: "invalid" };
+        }
+        continue;
+      }
       const nextTotal = total + chunkLength;
       if (nextTotal > MAX_ADMIN_JSON_BODY_BYTES) return { kind: "too_large" };
       if (bytes === null) {
