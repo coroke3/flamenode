@@ -26,6 +26,7 @@ export const SPREADSHEET_SCHEMA_TABLES: readonly string[] = [
   "public_page_renders",
   "public_visibility_fences",
   "session",
+  "slot_chunk_receipts",
   "slot_reservation_groups",
   "slots",
   "software_aliases",

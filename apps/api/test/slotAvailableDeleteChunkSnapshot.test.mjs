@@ -1,6 +1,7 @@
 // MIG-0656 U02c-6a: SA-059 bounded, unmounted deletion-read regression.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
   SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,
@@ -24,6 +25,7 @@ const makeSlot = (id, update = {}) => ({
 });
 function database(rows) {
   const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../../../migrations/0067_slot_chunk_receipts.sql", import.meta.url), "utf8"));
   db.exec([
     "CREATE TABLE events(id TEXT PRIMARY KEY);",
     "CREATE TABLE event_staff(event_id TEXT, x_user_id TEXT, permission_preset TEXT, custom_permission_keys_json TEXT);",
@@ -45,7 +47,7 @@ function database(rows) {
 }
 function snapshot(db, { eventId="ev", userId="staff" }={}) {
   return db.prepare(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL)
-    .get(eventId, eventId, userId, eventId);
+    .get(eventId, eventId, userId, eventId, "hash", "operation", 0);
 }
 test("SA-059: one bound D1 query scans at most 4 available rows, emits 3 and hasMore", () => {
   const rows = Array.from({ length: 11 }, (_, i) => makeSlot("s" + String(i).padStart(2,"0")));
@@ -107,11 +109,11 @@ test("SA-059: malformed rows, duplicate identifiers and oversized JSON fail clos
   ]) assert.deepEqual(selectAvailableDeleteChunk("ev",{rows_json:input}).ok,false);
   assert.equal(selectAvailableDeleteChunk(" ev ",{rows_json:"[]"}).ok,false);
 });
-test("SA-059: no route is mounted, and selection has no mutation side effects", async () => {
+test("SA-059: the snapshot helper is read-only and not directly mounted", async () => {
   const {readFile}=await import("node:fs/promises");
   const index=await readFile(new URL("../src/routes/manage/index.ts",import.meta.url),"utf8");
   assert.doesNotMatch(index,/slotAvailableDeleteChunkSnapshot/);
-  assert.equal((SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL.match(/\?/g)||[]).length,4);
+  assert.equal((SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL.match(/\?/g)||[]).length,7);
   assert.match(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,/ORDER BY s\.id ASC LIMIT 4/);
   assert.match(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,/AS cost_guard_json/);
   assert.doesNotMatch(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL,/\bUPDATE\b|\bDELETE\b|\bINSERT\b/i);

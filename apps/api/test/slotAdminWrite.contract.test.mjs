@@ -141,22 +141,22 @@ test("MIG-0656 M3: SlotBatchIdsBodySchema bounds raw array size and 64-char trim
 });
 
 test("SA-058/059: malformed or out-of-sequence receipts stop before another POST", () => {
-  const first = {ok:true,offset:0,total:6,createdThisChunk:3,
+  const first = {ok:true,operationId:"op",offset:0,total:6,createdThisChunk:3,
     completionVerified:false,pendingPublicReflection:true};
   for (const next of [first, {...first,offset:3,total:7}, {...first,offset:3,createdThisChunk:2},
-    {...first,offset:3,completionVerified:true}, {ok:false}, null]) {
-    const operation = slotBatchOperation({action:"generateSlotsBatch",eventId:"ev",body:{mode:"count",count:6}});
+    {...first,offset:3,completionVerified:false}, {...first,offset:3,operationId:"other",completionVerified:true}, {ok:false}, null]) {
+    const operation = slotBatchOperation({operationId:"op",action:"generateSlotsBatch",eventId:"ev",body:{mode:"count",count:6}});
     assert.equal(operation.next().done,false);
     assert.equal(operation.next(first).done,false);
     assert.deepEqual(operation.next(next), {done:true,value:{
       ok:false,confirmed:3,completionVerified:false,pendingPublicReflection:true,
     }});
   }
-  const empty = {ok:true,deletedThisChunk:0,completionVerified:true,
+  const empty = {ok:true,operationId:"op",offset:0,deletedThisChunk:0,completionVerified:true,
     moreAtSnapshot:false,pendingPublicReflection:false};
-  for (const bad of [{...empty,moreAtSnapshot:true},{...empty,completionVerified:false},
+  for (const bad of [{...empty,offset:1},{...empty,operationId:"other"},{...empty,moreAtSnapshot:true},{...empty,completionVerified:false},
     {...empty,deletedThisChunk:1},{...empty,pendingPublicReflection:true},null]) {
-    const operation = slotBatchOperation({action:"deleteAvailableSlots",eventId:"ev"});
+    const operation = slotBatchOperation({operationId:"op",action:"deleteAvailableSlots",eventId:"ev"});
     assert.equal(operation.next().done,false);
     assert.deepEqual(operation.next(bad), {done:true,value:{
       ok:false,confirmed:0,completionVerified:false,pendingPublicReflection:false,

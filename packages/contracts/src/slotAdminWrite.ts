@@ -117,7 +117,9 @@ type SlotBatchResult =
   | { ok: true; created: number; completionVerified: true; pendingPublicReflection: boolean }
   | { ok: false; confirmed: number; completionVerified: false; pendingPublicReflection: boolean };
 
-const generationReceipt = z.object({
+export const SlotOperationIdSchema = z.string().regex(SLOT_ID_PATTERN);
+export const SlotGenerationReceiptSchema = z.object({
+  operationId: SlotOperationIdSchema,
   ok: z.literal(true),
   offset: z.number().int().min(0).max(99),
   total: slotCount,
@@ -125,7 +127,9 @@ const generationReceipt = z.object({
   completionVerified: z.boolean(),
   pendingPublicReflection: z.boolean(),
 });
-const deletionReceipt = z.object({
+export const SlotDeletionReceiptSchema = z.object({
+  operationId: SlotOperationIdSchema,
+  offset: z.number().int().nonnegative().safe(),
   ok: z.literal(true),
   deletedThisChunk: z.number().int().min(0).max(3),
   moreAtSnapshot: z.boolean(),
@@ -134,19 +138,21 @@ const deletionReceipt = z.object({
 });
 
 /**
- * One uninterrupted CURRENT operation. Yield one POST at a time to the
- * authenticated caller. Supply only its direct 200 JSON receipt, or null
- * on failure/unknown outcome. No dispatch, replay or persistent resume here.
- * Drop the iterator on cancellation or a change of user/event.
+ * Allocate a fresh UUID per user intent and retain it before the first POST.
+ * On an unknown outcome pass null to stop. To resume, restart with the same
+ * input and ID. Replaying from zero reconstructs confirmed progress and queue
+ * state from the original receipts before requesting any unfinished chunk.
  */
-export function* slotBatchOperation(input:
-  | { action: "generateSlotsBatch"; eventId: string; body: unknown }
-  | { action: "deleteAvailableSlots"; eventId: string }
-): Generator<SlotBatchRequest, SlotBatchResult, unknown> {
+export function* slotBatchOperation(input: { eventId: string; operationId: string } & (
+  | { action: "generateSlotsBatch"; body: unknown }
+  | { action: "deleteAvailableSlots" }
+)): Generator<SlotBatchRequest, SlotBatchResult, unknown> {
   let confirmed = 0;
   let pendingPublicReflection = false;
   const stop = () => ({ ok: false, confirmed, completionVerified: false, pendingPublicReflection } as const);
-  const eventId = input.eventId;
+  const { eventId, operationId } = input;
+  if (!SlotOperationIdSchema.safeParse(operationId).success) return stop();
+  const query = () => `?operationId=${operationId}&offset=${confirmed}`;
   if (typeof eventId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(eventId)) return stop();
   const base = `/api/manage/events/${eventId}/slots`;
   if (input.action === "generateSlotsBatch") {
@@ -155,23 +161,24 @@ export function* slotBatchOperation(input:
     const body = Object.freeze(parsed.data);
     let total = body.mode === "count" ? body.count : undefined;
     do {
-      const receipt = generationReceipt.safeParse(yield {
-        path: `${base}/generate-chunk?offset=${confirmed}`, body,
+      const receipt = SlotGenerationReceiptSchema.safeParse(yield {
+        path: `${base}/generate-chunk${query()}`, body,
       });
       if (!receipt.success) return stop();
       const chunk = receipt.data;
       total ??= chunk.total;
-      if (chunk.offset !== confirmed || chunk.total !== total ||
+      if (chunk.operationId !== operationId || chunk.offset !== confirmed || chunk.total !== total ||
           chunk.createdThisChunk !== Math.min(3, total - confirmed) ||
-          chunk.completionVerified !== (total <= 3)) return stop();
+          chunk.completionVerified !== (confirmed + chunk.createdThisChunk === total)) return stop();
       confirmed += chunk.createdThisChunk;
       pendingPublicReflection ||= chunk.pendingPublicReflection;
     } while (confirmed < total);
   } else if (input.action === "deleteAvailableSlots") {
     for (;;) {
-      const receipt = deletionReceipt.safeParse(yield { path: `${base}/delete-available-chunk` });
+      const receipt = SlotDeletionReceiptSchema.safeParse(yield { path: `${base}/delete-available-chunk${query()}` });
       if (!receipt.success) return stop();
       const chunk = receipt.data;
+      if (chunk.operationId !== operationId || chunk.offset !== confirmed) return stop();
       if (chunk.deletedThisChunk === 0) {
         if (!chunk.completionVerified || chunk.moreAtSnapshot || chunk.pendingPublicReflection) return stop();
         break;

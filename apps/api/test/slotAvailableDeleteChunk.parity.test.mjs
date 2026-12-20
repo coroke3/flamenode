@@ -28,6 +28,7 @@ function setup({ids=["a","b","c","d","e","f"],actor=ADMIN,staff=false,
   const {db,sqlite,stats}=createAdminD1({onFirst});
   seedBase(sqlite,{settings:mode});
   seedEvent(sqlite);
+  sqlite.exec(readFileSync(new URL("../../../migrations/0067_slot_chunk_receipts.sql", import.meta.url), "utf8"));
   sqlite.exec([
     "CREATE TABLE event_staff(event_id TEXT,x_user_id TEXT,permission_preset TEXT,custom_permission_keys_json TEXT);",
     'CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY,"userId" TEXT,"expires" INTEGER);',
@@ -61,8 +62,8 @@ function setup({ids=["a","b","c","d","e","f"],actor=ADMIN,staff=false,
     await next();
   });
   app.route("/api/manage/events/:id/slots",slotAvailableDeleteChunkRoutes);
-  const post=(event="ev-1")=>app.request(
-    ORIGIN+"/api/manage/events/"+event+"/slots/delete-available-chunk",
+  const post=(event="ev-1",query="?operationId=del&offset=0")=>app.request(
+    ORIGIN+"/api/manage/events/"+event+"/slots/delete-available-chunk"+query,
     {method:"POST",headers:{Origin:ORIGIN,
       Cookie:cookieToken?"__Secure-authjs.session-token="+cookieToken:""}},
     {DB:db,NEXT_PUBLIC_SITE_URL:ORIGIN},
@@ -80,17 +81,17 @@ test("SA-059: positive chunks stay provisional until a verified empty request",a
     assert.equal(first.status,200,await first.clone().text());
     assert.equal(first.headers.get("Cache-Control"),"private, no-store");
     assert.deepEqual(await first.json(),{
-      ok:true,deletedThisChunk:3,moreAtSnapshot:true,
+      ok:true,operationId:"del",offset:0,deletedThisChunk:3,moreAtSnapshot:true,
       completionVerified:false,pendingPublicReflection:true,
     });
     assert.deepEqual(s.idsLeft(),["d","e","f"]);
     assert.equal(s.count("audit_logs"),3);
     assert.equal(s.count("static_rebuild_queue"),3);
     assert.equal(s.stats.batches,1);
-    const second=await s.post();
+    const second=await s.post("ev-1","?operationId=del&offset=3");
     assert.equal(second.status,200,await second.clone().text());
     assert.deepEqual(await second.json(),{
-      ok:true,deletedThisChunk:3,moreAtSnapshot:false,
+      ok:true,operationId:"del",offset:3,deletedThisChunk:3,moreAtSnapshot:false,
       completionVerified:false,pendingPublicReflection:true,
     });
     assert.deepEqual(s.idsLeft(),[]);
@@ -99,9 +100,9 @@ test("SA-059: positive chunks stay provisional until a verified empty request",a
     // Queue dedupe is allowed, but the second mutation must not enqueue
     // more than the same three distinct projection targets.
     assert.equal(s.count("static_rebuild_queue"),3);
-    const repeated=await s.post();
+    const repeated=await s.post("ev-1","?operationId=del&offset=6");
     assert.equal(repeated.status,200,await repeated.clone().text());
-    assert.deepEqual(await repeated.json(), emptyReceipt);
+    assert.deepEqual(await repeated.json(), {...emptyReceipt,offset:6});
     assert.equal(s.count("audit_logs"),6);
     assert.equal(s.stats.batches,3);
     for(const a of s.sqlite.prepare("SELECT * FROM audit_logs").all()){
@@ -220,7 +221,7 @@ test("SA-059 U03q: revoking staff or X approval between chunks stops continuatio
     assert.equal(s.count("audit_logs"),3);
     assert.equal(s.stats.batches,1);
     s.sqlite.prepare("UPDATE x_users SET approval_status='approved' WHERE id='x1'").run();
-    const continued=await s.post();
+    const continued=await s.post("ev-1","?operationId=del&offset=3");
     assert.equal(continued.status,200,await continued.clone().text());
     assert.deepEqual(s.idsLeft(),[]);
     assert.equal(s.count("audit_logs"),6);
@@ -475,6 +476,7 @@ test("SA-059 U03o: static rebuild queue write failure rolls back DELETE and audi
     assert.equal(res.headers.get("Cache-Control"),"private, no-store");
     assert.deepEqual(s.idsLeft(),["a","b","c","d","e","f"]);
     assert.equal(s.count("audit_logs"),0);
+    assert.equal(s.count("slot_chunk_receipts"),0);
     assert.equal(s.stats.batches,1,"failed Queue INSERT must abort one D1 batch");
   }finally{s.sqlite.close();}
 });
@@ -487,7 +489,7 @@ test("SA-059 U03o: mixed reserved/submitted slots are never deleted",async()=>{
     const res=await s.post();
     assert.equal(res.status,200,await res.clone().text());
     assert.deepEqual(await res.json(),{
-      ok:true,deletedThisChunk:2,moreAtSnapshot:false,
+      ok:true,operationId:"del",offset:0,deletedThisChunk:2,moreAtSnapshot:false,
       completionVerified:false,pendingPublicReflection:true,
     });
     assert.deepEqual(s.idsLeft(),["reserved","submitted"]);
@@ -496,9 +498,9 @@ test("SA-059 U03o: mixed reserved/submitted slots are never deleted",async()=>{
     assert.equal(s.count("audit_logs"),2);
     assert.equal(s.count("static_rebuild_queue"),3);
     assert.equal(s.stats.batches,1);
-    const again=await s.post();
+    const again=await s.post("ev-1","?operationId=del&offset=2");
     assert.equal(again.status,200,await again.clone().text());
-    assert.deepEqual(await again.json(), emptyReceipt);
+    assert.deepEqual(await again.json(), {...emptyReceipt,offset:2});
     assert.deepEqual(s.idsLeft(),["reserved","submitted"]);
     assert.equal(s.stats.batches,2);
   }finally{s.sqlite.close();}
@@ -517,7 +519,7 @@ test("SA-059 U03n: read-time 3-row sentinel is not a completion proof under conc
     const res=await s.post();
     assert.equal(res.status,200,await res.clone().text());
     assert.deepEqual(await res.json(),{
-      ok:true,deletedThisChunk:1,moreAtSnapshot:false,
+      ok:true,operationId:"del",offset:0,deletedThisChunk:1,moreAtSnapshot:false,
       completionVerified:false,pendingPublicReflection:true,
     });
     assert.deepEqual(s.idsLeft(),["b"],"a concurrently arrived slot remains");
@@ -578,21 +580,22 @@ test("MIG-0656 U04s: SA-059 refuses absent parent Auth.js, missing cookie and fo
   }
 });
 
-const emptyReceipt = {ok:true,deletedThisChunk:0,moreAtSnapshot:false,
+const emptyReceipt = {ok:true,operationId:"del",offset:0,deletedThisChunk:0,moreAtSnapshot:false,
   completionVerified:true,pendingPublicReflection:false};
 
 async function clear(s) {
-  const operation = slotBatchOperation({action:"deleteAvailableSlots",eventId:"ev-1"});
+  const operation = slotBatchOperation({operationId:"del",action:"deleteAvailableSlots",eventId:"ev-1"});
   let step = operation.next();
   while (!step.done) {
-    assert.deepEqual(step.value,{path:"/api/manage/events/ev-1/slots/delete-available-chunk"});
-    const response = await s.post();
+    const url = new URL(step.value.path, ORIGIN);
+    assert.equal(url.pathname, "/api/manage/events/ev-1/slots/delete-available-chunk");
+    const response = await s.post("ev-1", url.search);
     step = operation.next(response.ok ? await response.json() : null);
   }
   return step.value;
 }
 
-test("SA-059: no targets is a verified zero with no audit, mutation or queue", async () => {
+test("SA-059: no targets is a verified zero with no audit, slot mutation or queue", async () => {
   const s = setup({ids:[]});
   try {
     s.add(row("reserved","reserved"));
@@ -647,5 +650,116 @@ test("SA-059: losing permission after three deletes stops the operation without 
     assert.deepEqual(s.idsLeft(),["d","e","f"]);
     assert.equal(s.count("audit_logs"),3);
     assert.equal(s.stats.batches,1);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: resending a lost delete response returns the first receipt and preserves the next three", async () => {
+  const s = setup();
+  try {
+    const operation = slotBatchOperation({action:"deleteAvailableSlots", eventId:"ev-1", operationId:"del"});
+    const {search} = new URL(operation.next().value.path, ORIGIN);
+    const lost = await s.post("ev-1", search);
+    assert.equal(lost.status, 200);
+    assert.equal(operation.next(null).value.confirmed, 0);
+    assert.deepEqual(s.idsLeft(), ["d","e","f"]);
+    const changes = () => s.sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const before = changes();
+    const replay = await s.post("ev-1", search);
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), await lost.json());
+    assert.deepEqual(s.idsLeft(), ["d","e","f"]);
+    assert.equal(changes(), before, "even deduplicated queue entries must not be updated");
+    assert.equal(s.count("audit_logs"), 3);
+    assert.equal(s.count("slot_chunk_receipts"), 1);
+
+    assert.equal((await s.post("ev-1", "?operationId=del&offset=6")).status, 409);
+    assert.deepEqual(s.idsLeft(), ["d","e","f"]);
+    assert.equal((await clear(s)).created, 6, "explicit resume advances only after replay");
+    assert.equal(s.count("audit_logs"), 6);
+    assert.equal(s.count("slot_chunk_receipts"), 3);
+    s.add(row("late"));
+    const terminal = changes();
+    assert.equal((await clear(s)).created, 6);
+    assert.equal(changes(), terminal);
+    assert.equal((await s.post("ev-1", "?operationId=del&offset=7")).status, 409);
+    assert.deepEqual(s.idsLeft(), ["late"]);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: a lost empty receipt seals the operation even if a slot arrives later", async () => {
+  const s = setup({ids:[]});
+  try {
+    assert.equal((await s.post()).status, 200);
+    s.add(row("late"));
+    assert.deepEqual(await (await s.post()).json(), emptyReceipt);
+    assert.deepEqual(s.idsLeft(), ["late"]);
+    assert.equal(s.count("audit_logs"), 0);
+    assert.equal(s.count("static_rebuild_queue"), 0);
+    assert.equal((await s.post("ev-1","?operationId=fresh")).status, 200);
+    assert.deepEqual(s.idsLeft(), []);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: missing, ambiguous or invalid cursors cannot start a destructive operation", async () => {
+  const s = setup();
+  try {
+    for (const query of ["", "?operationId=", "?operationId=a&operationId=b", "?operationId=x%20y",
+      "?operationId=del&offset=0&offset=3", "?operationId=del&offset=-1", "?operationId=del&offset=03"]) {
+      assert.equal((await s.post("ev-1", query)).status, 400, query);
+    }
+    assert.equal((await s.post("ev-1", "?operationId=del&offset=3")).status, 409);
+    assert.equal(s.count("slot_chunk_receipts"), 0);
+    assert.equal(s.count("audit_logs"), 0);
+    assert.equal(s.count("slots"), 6);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: a replay and continuation cannot switch authorized actor or event", async () => {
+  const actor = {...ADMIN};
+  const s = setup({actor});
+  try {
+    assert.equal((await s.post()).status, 200);
+    seedEvent(s.sqlite, {id:"other"});
+    s.add({...row("foreign"),event_id:"other"});
+    assert.equal((await s.post("other")).status, 409);
+    assert.equal((await s.post("other","?operationId=del&offset=3")).status, 409);
+    actor.id = "admin-2";
+    s.sqlite.exec(`INSERT INTO "user" (id,name,role,is_banned,is_tos_accepted) VALUES ('admin-2','Admin','admin',0,1);
+      UPDATE "session" SET "userId"='admin-2'`);
+    assert.equal((await s.post()).status, 409);
+    assert.equal((await s.post("ev-1","?operationId=del&offset=3")).status, 409);
+    assert.deepEqual(s.idsLeft(), ["d","e","f","foreign"]);
+    assert.equal(s.count("audit_logs"), 3);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: replay is independent of later malformed targets and rechecks the live session", async () => {
+  let revoke = false;
+  const s = setup({onFirst(sql, sqlite) {
+    if (revoke && sql.includes("AS rows_json")) sqlite.exec('DELETE FROM "session"');
+  }});
+  try {
+    const first = await (await s.post()).json();
+    s.sqlite.exec("UPDATE slots SET slot_label = X'ff' WHERE id = 'd'");
+    assert.deepEqual(await (await s.post()).json(), first);
+    revoke = true;
+    assert.equal((await s.post()).status, 409);
+    assert.deepEqual(s.idsLeft(), ["d","e","f"]);
+    assert.equal(s.count("audit_logs"), 3);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: simultaneous submissions of one offset can commit only once", async () => {
+  const s = setup();
+  try {
+    const responses = await Promise.all([s.post(), s.post()]);
+    assert.ok(responses.some(r => r.status === 200));
+    // A request that read before the other commit may lose the batch CAS.
+    assert.ok(responses.every(r => r.status === 200 || r.status === 409));
+    const receipt = await responses.find(r => r.status === 200).json();
+    assert.deepEqual(await (await s.post()).json(), receipt);
+    assert.equal(s.count("slot_chunk_receipts"), 1);
+    assert.equal(s.count("audit_logs"), 3);
+    assert.deepEqual(s.idsLeft(), ["d","e","f"]);
   } finally { s.sqlite.close(); }
 });

@@ -210,9 +210,9 @@ const isMain =
 if (isMain) {
   try {
     const result = validateDbSchema(process.cwd());
-    if (result.tableCount !== 48 || result.columnCount !== 485) {
+    if (result.tableCount !== 49 || result.columnCount !== 491) {
       throw new Error(
-        `正本件数不一致: expected=48 tables/485 columns actual=${result.tableCount} tables/${result.columnCount} columns`,
+        `正本件数不一致: expected=49 tables/491 columns actual=${result.tableCount} tables/${result.columnCount} columns`,
       );
     }
     console.log(

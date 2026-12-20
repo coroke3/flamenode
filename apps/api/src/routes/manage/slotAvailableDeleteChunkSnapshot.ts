@@ -1,11 +1,8 @@
 /**
- * MIG-0656 U02c-6a: SA-059 available-slot deletion candidate snapshot.
- * READ-ONLY / UNMOUNTED. CURRENT deletes all available slots in successive
- * MAX_ATOMIC_SLOT_ROWS (3) chunks, but the Hono S3 budget permits <=3
- * pre-reads and ONE D1 batch per invocation. This module plans ONE chunk
- * only: a later approved HTTP protocol must preserve all-row UX semantics
- * without silently treating the first 3 slots as the complete operation.
+ * SA-059 reads at most three targets and one sentinel on a fresh request.
+ * Use SQLite's lazy CASE so replay never depends on newly available rows.
  */
+import { SLOT_RECEIPT_SELECT } from "./slotChunkOperation.ts";
 import { isCompleteSlotAuditRow, type SlotLabelWriteRow } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT } from "./slotChunkCostGuard.ts";
 
@@ -32,16 +29,19 @@ export const SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL = [
   " AND x.approval_status = 'approved' ORDER BY es.x_user_id ASC LIMIT 101",
   ") staff) AS staff_json,",
   SLOT_CHUNK_COST_GUARD_SELECT + ",",
+  "receipt_json, CASE WHEN receipt_json IS NULL THEN",
   "(SELECT json_group_array(json_object(" + FIELDS + ")) FROM (",
   " SELECT s.* FROM slots s WHERE s.event_id = ? AND s.status = 'available'",
   " ORDER BY s.id ASC LIMIT " + (ALL_AVAILABLE_DELETE_MAX_ROWS + 1),
-  ") s) AS rows_json",
+  ") s) END AS rows_json",
+  `FROM (SELECT ${SLOT_RECEIPT_SELECT})`,
 ].join("\n");
 
 export type AvailableDeleteChunkRead = {
   exists_id: string | null;
   staff_json: string | null;
   cost_guard_json: string | null;
+  receipt_json: string | null;
   rows_json: string | null;
 };
 export type AvailableDeleteChunkSelection =

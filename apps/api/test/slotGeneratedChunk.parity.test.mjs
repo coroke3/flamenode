@@ -23,6 +23,7 @@ function setup({actor=ADMIN,staff=false,mode="normal",onFirst,
   const {db,sqlite,stats}=createAdminD1({onFirst});
   seedBase(sqlite,{settings:mode});
   seedEvent(sqlite);
+  sqlite.exec(readFileSync(new URL("../../../migrations/0067_slot_chunk_receipts.sql", import.meta.url), "utf8"));
   sqlite.exec([
     "CREATE TABLE event_staff(event_id TEXT,x_user_id TEXT,permission_preset TEXT,custom_permission_keys_json TEXT);",
     'CREATE TABLE "session" ("sessionToken" TEXT PRIMARY KEY,"userId" TEXT,"expires" INTEGER);',
@@ -53,7 +54,7 @@ function setup({actor=ADMIN,staff=false,mode="normal",onFirst,
     await next();
   });
   app.route("/api/manage/events/:id/slots",slotGeneratedChunkRoutes);
-  const post=(body=countInput(),event="ev-1",query="")=>app.request(
+  const post=(body=countInput(),event="ev-1",query="?operationId=gen")=>app.request(
     ORIGIN+"/api/manage/events/"+event+"/slots/generate-chunk"+query,
     {method:"POST",headers:{Origin:ORIGIN,"Content-Type":"application/json",
       Cookie:cookieToken?"__Secure-authjs.session-token="+cookieToken:""},
@@ -74,7 +75,7 @@ test("SA-058 U03p: bounded 3-slot count generation is audited and queued atomica
     assert.equal(res.status,200,await res.clone().text());
     assert.equal(res.headers.get("Cache-Control"),"private, no-store");
     assert.deepEqual(await res.json(),{
-      ok:true,createdThisChunk:3,completionVerified:true,pendingPublicReflection:true,
+      ok:true,operationId:"gen",offset:0,total:3,createdThisChunk:3,completionVerified:true,pendingPublicReflection:true,
     });
     assert.equal(s.stats.batches,1);
     assert.ok(s.stats.reads<=2);
@@ -157,18 +158,18 @@ test("SA-058 U03p: time mode 2-slot insert and repeated count chunk fail closed"
     const done=await s.post(time);
     assert.equal(done.status,200,await done.clone().text());
     assert.deepEqual(await done.json(),{
-      ok:true,createdThisChunk:2,completionVerified:true,pendingPublicReflection:true,
+      ok:true,operationId:"gen",offset:0,total:2,createdThisChunk:2,completionVerified:true,pendingPublicReflection:true,
     });
     assert.equal(s.n("slots"),2);
     assert.equal(s.slots()[1].start_time-s.slots()[0].start_time,300);
     assert.equal(s.slots()[0].slot_label,null);
-    const again=await s.post(time);
+    const again=await s.post(time,"ev-1","?operationId=new-time");
     assert.equal(again.status,409,await again.clone().text());
     assert.equal(s.n("slots"),2);
     assert.equal(s.n("audit_logs"),2);
     assert.equal(s.stats.batches,2,"retry can attempt a batch but cannot commit");
     // A separate non-overlapping chunk is allowed, not a resume-token claim.
-    const count=await s.post(countInput(2,10));
+    const count=await s.post(countInput(2,10),"ev-1","?operationId=new-count");
     assert.equal(count.status,200,await count.clone().text());
     assert.equal(s.n("slots"),4);
     assert.equal(s.n("audit_logs"),4);
@@ -243,7 +244,7 @@ test("SA-058 U03q: staff privilege and approved-X revocation between chunks fail
     assert.equal(s.stats.batches,1);
     // Staff preset can change independently of the active auth session.
     s.sqlite.prepare("UPDATE event_staff SET permission_preset='reviewer' WHERE event_id='ev-1'").run();
-    const denied=await s.post(countInput(2,3));
+    const denied=await s.post(countInput(2,3),"ev-1","?operationId=next");
     assert.equal(denied.status,404,await denied.clone().text());
     assert.equal(denied.headers.get("Cache-Control"),"private, no-store");
     assert.equal(s.stats.batches,1);
@@ -252,14 +253,14 @@ test("SA-058 U03q: staff privilege and approved-X revocation between chunks fail
     // Reinstating the preset must not bypass approved X account linkage.
     s.sqlite.prepare("UPDATE event_staff SET permission_preset='slot_manager' WHERE event_id='ev-1'").run();
     s.sqlite.prepare("UPDATE x_users SET approval_status='pending' WHERE id='x1'").run();
-    const unapproved=await s.post(countInput(2,3));
+    const unapproved=await s.post(countInput(2,3),"ev-1","?operationId=next");
     assert.equal(unapproved.status,404,await unapproved.clone().text());
     assert.equal(s.stats.batches,1);
     assert.equal(s.n("slots"),2);
     assert.equal(s.n("audit_logs"),2);
     // This is a fresh authorized request, NOT idempotent resume of the first.
     s.sqlite.prepare("UPDATE x_users SET approval_status='approved' WHERE id='x1'").run();
-    const next=await s.post(countInput(2,3));
+    const next=await s.post(countInput(2,3),"ev-1","?operationId=next");
     assert.equal(next.status,200,await next.clone().text());
     assert.equal(s.n("slots"),4);
     assert.equal(s.n("audit_logs"),4);
@@ -560,11 +561,11 @@ test("SA-058: escaped JSON surrogate labels preserve CURRENT bytes and strict au
 });
 
 async function generate(s, body, afterCommit) {
-  const operation = slotBatchOperation({ action: "generateSlotsBatch", eventId: "ev-1", body });
+  const operation = slotBatchOperation({ operationId: "gen", action: "generateSlotsBatch", eventId: "ev-1", body });
   let step = operation.next();
   while (!step.done) {
     const { path, body: request } = step.value;
-    assert.match(path, /^\/api\/manage\/events\/ev-1\/slots\/generate-chunk\?offset=\d+$/);
+    assert.match(path, /^\/api\/manage\/events\/ev-1\/slots\/generate-chunk\?operationId=gen&offset=\d+$/);
     const response = await s.post(request, "ev-1", new URL(path, ORIGIN).search);
     const receipt = await response.json();
     if (response.ok) afterCommit?.(receipt);
@@ -626,9 +627,9 @@ test("SA-058: invalid offsets and unconfirmed prefixes cannot skip to a later ch
   const s = setup();
   try {
     for (const offset of ["", "-1", "1", "3.0", "6", "0&offset=3"]) {
-      assert.equal((await s.post(countInput(4),"ev-1","?offset="+offset)).status, 400);
+      assert.equal((await s.post(countInput(4),"ev-1","?operationId=gen&offset="+offset)).status, 400);
     }
-    assert.equal((await s.post(countInput(4),"ev-1","?offset=3")).status, 409);
+    assert.equal((await s.post(countInput(4),"ev-1","?operationId=gen&offset=3")).status, 409);
     assert.equal(s.n("slots"), 0);
     assert.equal(s.n("audit_logs"), 0);
     assert.equal(s.n("static_rebuild_queue"), 0);
@@ -638,7 +639,7 @@ test("SA-058: invalid offsets and unconfirmed prefixes cannot skip to a later ch
 test("SA-058: a lost receipt stops the operation without retry or inferred success", async () => {
   const s = setup();
   try {
-    const operation = slotBatchOperation({action:"generateSlotsBatch",eventId:"ev-1",body:countInput(6)});
+    const operation = slotBatchOperation({operationId:"gen",action:"generateSlotsBatch",eventId:"ev-1",body:countInput(6)});
     const first = operation.next();
     const response = await s.post(first.value.body,"ev-1",new URL(first.value.path,ORIGIN).search);
     const next = operation.next(await response.json());
@@ -652,5 +653,59 @@ test("SA-058: a lost receipt stops the operation without retry or inferred succe
     assert.equal(s.stats.batches,2);
     assert.equal(s.n("slots"),6);
     assert.equal(s.n("audit_logs"),6);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-058: resume after losing a committed response and replay the completed operation without writes", async () => {
+  const s = setup();
+  try {
+    const body = countInput(7);
+    const operation = slotBatchOperation({action:"generateSlotsBatch", eventId:"ev-1", operationId:"gen", body});
+    const {path} = operation.next().value;
+    const first = await s.post(body, "ev-1", new URL(path, ORIGIN).search);
+    assert.equal(first.status, 200);
+    assert.equal(operation.next(null).value.confirmed, 0);
+    const initial = s.slots();
+    assert.equal(initial.length, 3);
+
+    const expected = {ok:true,created:7,completionVerified:true,pendingPublicReflection:true};
+    assert.deepEqual(await generate(s, body), expected);
+    assert.deepEqual(s.slots().slice(0, 3), initial);
+    assert.equal(s.n("slots"), 7);
+    assert.equal(s.n("audit_logs"), 7);
+    assert.equal(s.n("slot_chunk_receipts"), 3);
+
+    const changes = () => s.sqlite.prepare("SELECT total_changes() AS n").get().n;
+    const before = changes();
+    assert.deepEqual(await generate(s, body), expected);
+    assert.equal(changes(), before, "no slot, receipt, audit or queue writes during replay");
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-058: matching values from another operation cannot prove a prefix or authorize a changed plan", async () => {
+  const s = setup();
+  try {
+    assert.equal((await s.post(countInput(3))).status, 200);
+    for (const query of ["?operationId=other&offset=3", "?operationId=gen&offset=3", "?operationId=gen&offset=0"]) {
+      assert.equal((await s.post(countInput(6), "ev-1", query)).status, 409);
+    }
+    assert.equal(s.n("slots"), 3);
+    assert.equal(s.n("audit_logs"), 3);
+    assert.equal(s.n("slot_chunk_receipts"), 1);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-058: a failed audit rolls back the receipt and the same operation can resume", async () => {
+  const s = setup();
+  try {
+    const body = countInput(5);
+    assert.equal((await s.post(body, "ev-1", "?operationId=gen&offset=0")).status, 200);
+    s.sqlite.exec("CREATE TRIGGER fail BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'audit unavailable'); END");
+    assert.equal((await generate(s, body)).confirmed, 3);
+    assert.equal(s.n("slot_chunk_receipts"), 1);
+    s.sqlite.exec("DROP TRIGGER fail");
+    assert.equal((await generate(s, body)).created, 5);
+    assert.equal(s.n("audit_logs"), 5);
+    assert.equal(s.n("slot_chunk_receipts"), 2);
   } finally { s.sqlite.close(); }
 });

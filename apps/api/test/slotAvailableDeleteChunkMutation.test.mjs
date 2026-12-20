@@ -2,6 +2,7 @@
 // No HTTP endpoint is mounted; this is NOT the all-available deletion protocol.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import {
@@ -31,6 +32,7 @@ const slot = (id, patch = {}) => ({
 });
 function setup(rows) {
   const db=new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../../../migrations/0067_slot_chunk_receipts.sql", import.meta.url), "utf8"));
   db.exec([
     "CREATE TABLE events(id TEXT PRIMARY KEY);",
     "INSERT INTO events VALUES('ev');",
@@ -51,7 +53,7 @@ function setup(rows) {
 }
 function read(db) {
   const result=db.prepare(SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL)
-    .get("ev","ev","actor","ev");
+    .get("ev","ev","actor","ev","hash","operation",0);
   return selectAvailableDeleteChunk("ev",result);
 }
 function count(db,eventId="ev",status="available") {

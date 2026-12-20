@@ -107,7 +107,7 @@ const EXPECTED_HANDLER_STATUS_WITHOUT_SLOTS_TABLE = new Map([
   ["POST /api/manage/events/ev-1/slots/batch-delete", 400],
   ["POST /api/manage/events/ev-1/slots/batch-release", 400],
   ["POST /api/manage/events/ev-1/slots/generate-chunk", 400],
-  ["POST /api/manage/events/ev-1/slots/delete-available-chunk", 503],
+  ["POST /api/manage/events/ev-1/slots/delete-available-chunk", 400],
   ["PATCH /api/manage/events/ev-1/slots/labels", 400],
   ["DELETE /api/manage/events/ev-1/slots/a", 503],
   ["POST /api/manage/events/ev-1/slots/a/release", 503],
@@ -231,7 +231,7 @@ test("MIG-0656: all five empty-body routes reject malformed or oversized input b
         assert.equal(h.stats.reads - before, 2, "session and admission reads only");
       }
       for (const body of [undefined, "", " { } "]) {
-        const response = await h.request(method, path, { body });
+        const response = await h.request(method, path + (path.endsWith("-chunk") ? "?operationId=op" : ""), { body });
         assert.equal(response.status, 503, "accepted empty body reaches the missing target table");
       }
     }
@@ -298,9 +298,9 @@ test("MIG-0656 main reconciliation: preserve MIG-0654 staff write routes, dual c
 
 test("MIG-0656: SA-058 through SA-064 scoped read failures keep fixed private responses even if diagnostics fail", async () => {
   const cases = [
-    ["POST", "/generate-chunk", { mode: "count", count: 1, start_index: 1 },
+    ["POST", "/generate-chunk?operationId=op", { mode: "count", count: 1, start_index: 1 },
       SLOT_GENERATE_CHUNK_SCOPE_SQL, "枠の生成", "[MIG-0656] SA-058 generated chunk failed"],
-    ["POST", "/delete-available-chunk", undefined,
+    ["POST", "/delete-available-chunk?operationId=op", undefined,
       SLOT_AVAILABLE_DELETE_CHUNK_SNAPSHOT_SQL, "空き枠の削除", "[MIG-0656] SA-059 one-chunk deletion failed"],
     ["DELETE", "/a", undefined,
       SLOT_BATCH_WRITE_SNAPSHOT_SQL, "枠の削除", "[MIG-0656] slot batch available delete failed"],

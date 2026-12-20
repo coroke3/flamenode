@@ -55,6 +55,7 @@ function setup({kind="force-release",count=2,actor=ADMIN,staff=false,
   });
   seedBase(sqlite,{settings:mode});
   seedEvent(sqlite);
+  sqlite.exec(readFileSync(new URL("../../../migrations/0067_slot_chunk_receipts.sql", import.meta.url), "utf8"));
   sqlite.exec([
     'ALTER TABLE "user" ADD COLUMN is_notification_enabled INTEGER DEFAULT 1;',
     'INSERT INTO "user" (id,name,role,is_banned,is_tos_accepted,is_notification_enabled)',
@@ -142,8 +143,8 @@ test("MIG-0656: all nine mounted slot writes use three pre-reads and one audited
   const campaigns = [
     ["POST", "/s0/force-release-submitted", "submitted", {}],
     ["POST", "/s0/release-video-keep-reservation", "submitted"],
-    ["POST", "/generate-chunk", null, { mode: "count", count: 1, start_index: 5 }],
-    ["POST", "/delete-available-chunk", "available"],
+    ["POST", "/generate-chunk?operationId=gen", null, { mode: "count", count: 1, start_index: 5 }],
+    ["POST", "/delete-available-chunk?operationId=del", "available"],
     ["POST", "/s0/release", "reserved"],
     ["DELETE", "/s0", "available"],
     ["POST", "/batch-delete", "available", { slot_ids: ["s0"] }],
@@ -180,7 +181,7 @@ test("SA-058/059: complete both operations through the real parent with one batc
       {action:"generateSlotsBatch", body:{mode:"count",count:7}},
       {action:"deleteAvailableSlots"},
     ]) {
-      const operation = slotBatchOperation({...input, eventId:"ev-1"});
+      const operation = slotBatchOperation({...input, operationId:input.action, eventId:"ev-1"});
       let step = operation.next();
       while (!step.done) {
         const {path, body} = step.value;
@@ -903,4 +904,25 @@ test("MIG-0656 Gap: valid submitted group with BLOB in videos returns 503 with z
       s.sqlite.close();
     }
   }
+});
+
+test("SA-058/059: the same ID cannot switch actions through the authenticated parent", async () => {
+  const s = setup({realParent:true, count:0});
+  try {
+    const path = "/generate-chunk?operationId=once&offset=0";
+    const body = {mode:"count", count:3};
+    const first = await s.request("POST", path, body);
+    assert.equal(first.status, 200);
+    const {reads, batches} = s.stats;
+    const replay = await s.request("POST", path, body);
+    assert.deepEqual(await replay.json(), await first.json());
+    assert.equal(s.stats.reads - reads, 3);
+    assert.equal(s.stats.batches - batches, 1);
+    for (const offset of [0,3]) {
+      const response = await s.request("POST", "/delete-available-chunk?operationId=once&offset="+offset);
+      assert.equal(response.status, 409);
+    }
+    assert.equal(s.countRows("slots"), 3);
+    assert.deepEqual(countEffects(s), {audits:3,outbox:0,queue:3});
+  } finally { s.sqlite.close(); }
 });
