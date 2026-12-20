@@ -75,11 +75,16 @@ function notificationSiteOrigin(
   ) {
     throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN");
   }
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
   if (
     env.NODE_ENV === "production" &&
-    (url.hostname === "localhost" ||
-      url.hostname === "127.0.0.1" ||
-      url.hostname === "[::1]")
+    (host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "0.0.0.0" ||
+      host === "[::]" ||
+      host === "[::1]" ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+      /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/i.test(host))
   ) {
     throw new Error("NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN");
   }

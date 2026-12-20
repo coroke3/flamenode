@@ -86,6 +86,17 @@ test("MIG-0715 U03 forbids production loopback and permits CURRENT development o
   }
 });
 
+test("MIG-0715 U03 forbids production loopback variants and unspecified hosts while allowing public domains", () => {
+  for (const host of ["localhost.", "foo.localhost", "127.0.0.2", "0.0.0.0", "[::]", "[::ffff:127.0.0.1]"]) {
+    const origin = `https://${host}`;
+    assert.throws(() => build(args, { ...production, NEXT_PUBLIC_SITE_URL: origin }), { message: "NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN" });
+  }
+  for (const host of ["mylocalhost.example", "127.canonical.example"]) {
+    const origin = `https://${host}`;
+    assert.equal(build(args, { ...production, NEXT_PUBLIC_SITE_URL: origin }).url, `${origin}/dashboard/edit/v1`);
+  }
+});
+
 
 test("MIG-0715 U03 Personal build maps only the configured public origin and explicit runtime mode", () => {
   const viteConfig = readFileSync(new URL("../vite.config.ts", import.meta.url), "utf8");
