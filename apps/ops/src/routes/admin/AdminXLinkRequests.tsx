@@ -21,7 +21,8 @@ export function AdminXLinkRequests(): React.ReactElement {
   const api = React.useMemo(() => createXidLinkRequestsApi((input, init) => fetch(input, init)), []);
   const [refreshKey, setRefreshKey] = React.useState(0);
   const read = React.useCallback((signal: AbortSignal) => api.get(signal), [api]);
-  const result = useApiResult(read, READ_PATH, refreshKey);
+  // Mutation readback must retire the previous receipt, even if the new GET fails.
+  const result = useApiResult(read, JSON.stringify([READ_PATH, refreshKey]));
   React.useEffect(() => {
     if (result.status === "anonymous") window.location.assign("/entry");
     if (result.status === "forbidden") window.location.assign("/dashboard");
