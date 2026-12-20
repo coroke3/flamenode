@@ -86,8 +86,23 @@ function parseDueAt(raw: unknown): number | null | "invalid" {
     const n = Number(trimmed);
     return Number.isSafeInteger(n) && n >= 0 ? n : "invalid";
   }
-  const naiveLocal = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(trimmed);
-  const parsedMs = Date.parse(naiveLocal ? `${trimmed}+09:00` : trimmed);
+  const naiveMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  if (naiveMatch) {
+    const [, y, m, d, hh, mm, ss = "00"] = naiveMatch;
+    const [year, month, day, hour, minute, second] = [y, m, d, hh, mm, ss].map(Number);
+    const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day ||
+      check.getUTCHours() !== hour ||
+      check.getUTCMinutes() !== minute ||
+      check.getUTCSeconds() !== second
+    ) {
+      return "invalid";
+    }
+  }
+  const parsedMs = Date.parse(naiveMatch ? `${trimmed}+09:00` : trimmed);
   if (!Number.isFinite(parsedMs) || parsedMs < 0) return "invalid";
   return Math.floor(parsedMs / 1000);
 }
