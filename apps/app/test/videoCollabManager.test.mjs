@@ -757,3 +757,27 @@ test("MIG-0715 U03: grantCandidates filters duplicates/unusable members and hidd
     await m.unmount();
   }
 });
+
+test("MIG-0715 U03: AddHiddenEditorForm does not truncate @-prefixed 20-char or overlong X IDs", async () => {
+  const m = await mount();
+  dom.window.document.body.append(m.container);
+  try {
+    await press(button(m.container, "非公開編集者を追加"));
+    const xInput = m.container.querySelector('input[placeholder="X ID (@ なし・必須)"]');
+    assert.ok(xInput);
+    assert.equal(xInput.hasAttribute("maxlength"), false, "X ID input must not silently truncate pasted handles");
+    assert.equal(xInput.getAttribute("pattern"), "@?[A-Za-z0-9_]{1,20}");
+
+    await setInput(m.container.querySelector('input[placeholder="表示名"]'), "長名ユーザー");
+    await setInput(xInput, "@ABCDEFGHIJ0123456789");
+    assert.equal(xInput.value, "@ABCDEFGHIJ0123456789");
+    assert.equal(button(m.container, "確認へ進む").disabled, false);
+
+    await setInput(xInput, "abcdefghij0123456789x");
+    assert.equal(xInput.getAttribute("aria-invalid"), "true");
+    assert.equal(button(m.container, "確認へ進む").disabled, true);
+  } finally {
+    await m.unmount();
+    m.container.remove();
+  }
+});

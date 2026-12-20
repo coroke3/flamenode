@@ -979,8 +979,7 @@ function AddHiddenEditorForm({
           placeholder="X ID (@ なし・必須)"
           value={xUserId}
           onChange={(e) => setXUserId(e.target.value)}
-          pattern="[A-Za-z0-9_]{1,20}"
-          maxLength={20}
+          pattern="@?[A-Za-z0-9_]{1,20}"
           aria-invalid={showXIdError || undefined}
           required
         />
