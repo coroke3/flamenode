@@ -1715,6 +1715,10 @@ test("MIG-0733 U02/U03: out-of-range audit dates retain all read-only views and 
       assert.match(html,/aud-1/);
       assert.match(html,/href="\/admin\/audit\/aud-1"[^>]*>-<\/a>/,
         view+" invalid timestamp remains a linked CURRENT fallback");
+      if(view==="timeline"){
+        assert.doesNotMatch(html,/Invalid Date/);
+        assert.match(html,/<h3[^>]*>-<\/h3>/);
+      }
     }
     const detailState=await api.detail("aud-1");
     assert.equal(detailState.status,"ok");

@@ -195,14 +195,17 @@ function AuditResults({ query, data, api, routedLinks }: {
 function groupRowsByJstDay(rows: AuditRow[]): [string, AuditRow[]][] {
   const groups = new Map<string, AuditRow[]>();
   for (const row of rows) {
-    const day = new Date(row.created_at * 1000)
-      .toLocaleDateString("ja-JP", {
-        timeZone: "Asia/Tokyo",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-      })
-      .replaceAll("/", "-");
+    const date = new Date(row.created_at * 1000);
+    const day = Number.isFinite(date.getTime())
+      ? date
+          .toLocaleDateString("ja-JP", {
+            timeZone: "Asia/Tokyo",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          })
+          .replaceAll("/", "-")
+      : "-";
     const items = groups.get(day) ?? [];
     items.push(row);
     groups.set(day, items);
