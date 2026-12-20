@@ -5397,6 +5397,12 @@ async function handleSpreadsheetV1Patch(c: Context<AppEnv>): Promise<Response> {
     if (current.before.name !== expected) {
       return c.json({ error: "spreadsheet_edit_conflict" }, 409, PRIVATE_HEADERS);
     }
+    if (body.value === expected) {
+      return c.json(AdminSpreadsheetMutationResponseSchema.parse({
+        ok: true,
+        pendingPublicReflection: false,
+      }), 200, PRIVATE_HEADERS);
+    }
     const plan = buildSpreadsheetGuardedCrudPlanFromSnapshot(
       current.ctx, current.prepared, current.before, actorId,
     );

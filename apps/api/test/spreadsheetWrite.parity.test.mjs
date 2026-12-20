@@ -425,6 +425,10 @@ if (runUnderRootTsx(import.meta.url)) {
         await measure("PATCH", "/data", { ...target, primaryKey: { id: "sw-missing" }, expectedValue: "Competitor" }, 404, 3, 0),
         { error: "row_not_found" },
       );
+      assert.deepEqual(
+        await measure("PATCH", "/data", { ...target, expectedValue: "Competitor", value: "Competitor" }, 200, 3, 0),
+        { ok: true, pendingPublicReflection: false },
+      );
       for (const [method, path] of [["POST", "/import"], ["POST", "/data"], ["DELETE", "/data"]]) {
         const before = { ...honoD1.stats };
         const badOrigin = await callHono(method, path, {}, {
