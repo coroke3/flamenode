@@ -22,6 +22,9 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
   if (declared !== null) {
     const length = Number(declared);
     if (Number.isFinite(length) && length > MAX_ADMIN_VIDEO_MEMBERS_JSON_BODY_BYTES) {
+      if (request.body && !request.bodyUsed) {
+        try { void request.body.cancel().catch(() => undefined); } catch { /* best effort */ }
+      }
       return { kind: "too_large" };
     }
   }

@@ -2864,3 +2864,29 @@ test("MIG-0650 SA-085 concurrent video_events link-change interleaving rolls bac
     assert.equal(s.sqlite.prepare("SELECT collaboration_type FROM videos WHERE id = 'v_two'").get().collaboration_type, "individual");
   } finally { s.sqlite.close(); }
 });
+
+test("MIG-0650: readAdminVideoMembersJsonBody cancels request.body on oversized content-length", async () => {
+  const {
+    MAX_ADMIN_VIDEO_MEMBERS_JSON_BODY_BYTES,
+    readAdminVideoMembersJsonBody,
+  } = await import("../src/routes/videos/adminMembersBody.ts");
+  let canceled = false;
+  const body = new ReadableStream({
+    cancel() {
+      canceled = true;
+    },
+  });
+  const request = new Request("https://example.test/admin/videos/members", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(MAX_ADMIN_VIDEO_MEMBERS_JSON_BODY_BYTES + 1),
+    },
+    body,
+    duplex: "half",
+  });
+  const result = await readAdminVideoMembersJsonBody(request);
+  assert.deepEqual(result, { kind: "too_large" });
+  await Promise.resolve();
+  assert.equal(canceled, true);
+});
