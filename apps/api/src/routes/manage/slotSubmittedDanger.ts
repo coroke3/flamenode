@@ -64,11 +64,6 @@ async function submittedDanger(c: Context<AppEnv>, kind: SubmittedDangerKind) {
   if (staff?.eventId !== eventId) return c.json({ ok: false, message: WRITE_FAILED }, 503);
   try {
     if (!canUpdateEventLabels(user.role, staff.staffJson)) return c.json({ ok: false, message: "Not Found" }, 404);
-  } catch {
-    return c.json({ ok: false, message: "Not Found" }, 404);
-  }
-
-  try {
     const first = await c.env.DB.prepare(SLOT_SUBMITTED_DANGER_SNAPSHOT_SQL)
       .bind(eventId, slotId, eventId)
       .first<SubmittedDangerRead>();
