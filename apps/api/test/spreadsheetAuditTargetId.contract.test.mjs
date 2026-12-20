@@ -609,12 +609,14 @@ test("Issue #674: empty/non-string PK inputs, noncanonical JSON escapes, forged 
     v1: { context: SPREADSHEET_AUDIT_PK_V1_CONTEXT, target_id: "spk:v1:bad" },
   };
   assert.equal(classifySpreadsheetAuditHistoryCandidate(forged, {
+    table_name: forged.table_name,
     context: SPREADSHEET_AUDIT_PK_V1_CONTEXT,
     target_id: "spk:v1:bad",
     before_json: null,
     after_json: null,
   }), "other");
   assert.equal(classifySpreadsheetAuditHistoryCandidate(forged, {
+    table_name: forged.table_name,
     context: "admin_spreadsheet",
     target_id: baseLookup.legacy.target_id,
     before_json: JSON.stringify({ id: "a" }),
@@ -622,6 +624,7 @@ test("Issue #674: empty/non-string PK inputs, noncanonical JSON escapes, forged 
   }), "legacy_ambiguous");
   const protoLookup = buildSpreadsheetAuditHistoryLookup("video_events", { toString: "x" });
   assert.equal(classifySpreadsheetAuditHistoryCandidate(protoLookup, {
+    table_name: protoLookup.table_name,
     context: "admin_spreadsheet",
     target_id: protoLookup.legacy.target_id,
     before_json: "{}",
