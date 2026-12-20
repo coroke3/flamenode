@@ -118,3 +118,37 @@ test("RH-002 U02 input boundary: CURRENT origin and guard precede multipart pars
   const multipart = current.indexOf("await request.formData()");
   assert.ok(origin >= 0 && guard > origin && multipart > guard);
 });
+
+test("MIG-0645: validateLegacyImportFileEnvelope and validateLegacyImportSelectedRows reject NaN/negative/non-integer values", () => {
+  for (const badSize of [Number.NaN, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, 1.5]) {
+    assert.deepEqual(validateLegacyImportFileEnvelope([{ name: "bad.csv", size: badSize }]), {
+      status: 400,
+      message: "bad.csv: ファイルサイズが不正です。",
+    });
+  }
+  // NaN or negative size must not poison or offset totalBytes past the 4MB cap
+  assert.equal(
+    validateLegacyImportFileEnvelope([
+      { name: "bad.csv", size: Number.NaN },
+      { name: "a.csv", size: 2 * 1024 * 1024 },
+      { name: "b.csv", size: 2 * 1024 * 1024 },
+      { name: "c.csv", size: 2 * 1024 * 1024 },
+    ])?.status,
+    400,
+  );
+  assert.equal(
+    validateLegacyImportFileEnvelope([
+      { name: "a.csv", size: 2 * 1024 * 1024 },
+      { name: "b.csv", size: 2 * 1024 * 1024 },
+      { name: "offset.csv", size: -2 * 1024 * 1024 },
+      { name: "c.csv", size: 2 * 1024 * 1024 },
+    ])?.status,
+    400,
+  );
+  for (const badCount of [Number.NaN, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, 1.5]) {
+    assert.deepEqual(validateLegacyImportSelectedRows(badCount), {
+      status: 400,
+      message: "選択行数が不正です。",
+    });
+  }
+});

@@ -45,6 +45,9 @@ export function validateLegacyImportFileEnvelope(
   }
   let totalBytes = 0;
   for (const file of files) {
+    if (!Number.isSafeInteger(file.size) || file.size < 0) {
+      return { status: 400, message: `${file.name}: ファイルサイズが不正です。` };
+    }
     if (file.size > LEGACY_IMPORT_MAX_FILE_BYTES) {
       return { status: 400, message: `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` };
     }
@@ -57,6 +60,9 @@ export function validateLegacyImportFileEnvelope(
 }
 
 export function validateLegacyImportSelectedRows(rowCount: number): LegacyImportInputError | null {
+  if (!Number.isSafeInteger(rowCount) || rowCount < 0) {
+    return { status: 400, message: "選択行数が不正です。" };
+  }
   if (rowCount > MAX_LEGACY_IMPORT_SELECTED_ROWS) {
     return {
       status: 413,
