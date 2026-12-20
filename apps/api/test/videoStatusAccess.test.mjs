@@ -3016,3 +3016,54 @@ test("MIG-0603 commit-time session expiry uses millisecond precision and rejects
     sqlite.close();
   }
 });
+
+test("MIG-0603 commit-time CostGuard exception rejects non-numeric cost_guard_exception_until values", async () => {
+  const sqlite = createSqlite();
+  try {
+    seed(sqlite);
+    sqlite.exec('UPDATE "user" SET is_tos_accepted=1');
+    enableStatusCostGuard(sqlite);
+    sqlite.exec(
+      "UPDATE system_settings SET operation_mode='maintenance', cost_guard_exception_features_json='[\"manage_video_status\",\"admin_video_status\"]' WHERE id='default'",
+    );
+    const d1 = createVideoStatusD1(sqlite);
+    const db = drizzle(d1, { schema });
+    const runBatch = async (user, eventId, token, feature) => {
+      const guard = planManageVideoStatusCommitAssertion(
+        db, user, eventId, "v1", token, feature, ["evA"],
+      );
+      const update = db.run(sql`UPDATE videos SET visibility_status = 'public' WHERE id = 'v1'`);
+      return db.batch([guard, update].map((stmt) => preparedStatusTestBatchItem(db, stmt)));
+    };
+
+    for (const [label, sqlUpdate] of [
+      ["text digits with suffix", "UPDATE system_settings SET cost_guard_exception_until = '9999999999s' WHERE id='default'"],
+      ["empty text", "UPDATE system_settings SET cost_guard_exception_until = '' WHERE id='default'"],
+      ["text non-numeric", "UPDATE system_settings SET cost_guard_exception_until = 'forever' WHERE id='default'"],
+      ["blob value", "UPDATE system_settings SET cost_guard_exception_until = X'39393939' WHERE id='default'"],
+    ]) {
+      sqlite.exec(sqlUpdate);
+      await assert.rejects(
+        runBatch({ id: "u_mgr", role: "user" }, "evA", "tok-mgr", "manage_video_status"),
+        /malformed JSON|not-valid-json/,
+        `manage_video_status must reject non-numeric cost_guard_exception_until (${label})`,
+      );
+      await assert.rejects(
+        runBatch({ id: "u_admin", role: "admin" }, null, "tok-admin", "admin_video_status"),
+        /malformed JSON|not-valid-json/,
+        `admin_video_status must reject non-numeric cost_guard_exception_until (${label})`,
+      );
+    }
+
+    // Valid future integer epoch allows commit during maintenance exception.
+    const futureSec = Math.floor(Date.now() / 1000) + 300;
+    sqlite.prepare("UPDATE system_settings SET cost_guard_exception_until = ? WHERE id='default'").run(futureSec);
+    await runBatch({ id: "u_mgr", role: "user" }, "evA", "tok-mgr", "manage_video_status");
+    assert.equal(
+      sqlite.prepare("SELECT visibility_status FROM videos WHERE id='v1'").get().visibility_status,
+      "public",
+    );
+  } finally {
+    sqlite.close();
+  }
+});

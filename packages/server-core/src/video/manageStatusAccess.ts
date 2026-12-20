@@ -777,7 +777,8 @@ export function planManageVideoStatusCommitAssertion(
     WHERE ${systemSettings.id} = 'default'
       AND ${exception.valid} = 1
       AND (
-        (${systemSettings.cost_guard_exception_until} > unixepoch('now')
+        (typeof(${systemSettings.cost_guard_exception_until}) IN ('integer', 'real')
+          AND ${systemSettings.cost_guard_exception_until} > unixepoch('now')
           AND ${exception.contains})
         OR (
           ${inArray(systemSettings.operation_mode, ["normal", "economy"])}
