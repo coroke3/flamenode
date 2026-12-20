@@ -1368,3 +1368,13 @@ test("requireAuth rejects unauthenticated requests with 401", async () => {
   assert.equal(response.status, 401);
   assert.equal(response.body.error, "Unauthorized");
 });
+
+test("Issue #979: authjs imports @flamenode/server-core/notifications/opsOutbox cleanly under Node ESM", async () => {
+  const [opsOutbox, authjs] = await Promise.all([
+    import("@flamenode/server-core/notifications/opsOutbox"),
+    import("../src/auth/authjs.ts"),
+  ]);
+
+  assert.equal(typeof opsOutbox.buildOpsChannelWebhookStatement, "function");
+  assert.equal(typeof authjs.buildUnmountedAuthConfig, "function");
+});
