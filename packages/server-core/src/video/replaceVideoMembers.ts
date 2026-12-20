@@ -133,12 +133,43 @@ function managedChapterOwnerPredicate(memberIds: string[]) {
 
 
 /** Staged Hono-only read fusion. The same bounded public snapshot feeds the
- * managed chapter lookup. ASCII ID eligibility is decided from the actual
+ * managed chapter lookup and, when submitted X IDs exist, the carry-row and
+ * x_users existence snapshot. ASCII ID eligibility is decided from the actual
  * SQLite rows, before any chapter rows are transferred; legacy IDs retain
  * the existing separate JS-derived predicate. CURRENT does not opt in.
  * No change to the member/chapter CAS, audit, or batch construction.
  */
-async function readFusedPublicMemberChapterSnapshot(db: ServerCoreDb, videoId: string) {
+async function readFusedPublicMemberChapterSnapshot(
+  db: ServerCoreDb,
+  videoId: string,
+  carryLookup?: { lookupXIds: string[]; xIds: string[] },
+) {
+  const includeCarry = (carryLookup?.lookupXIds.length ?? 0) > 0;
+  const carryArms = includeCarry
+    ? sql`
+    UNION ALL
+    SELECT 2, bounds.eligible, cm.id, cm.video_id, cm.x_user_id,
+      cm.name, cm.role, cm.comment, cm.order_index, cm.can_edit, cm.is_public_member,
+      cm.edit_granted_by_auth_user_id, cm.edit_granted_at, cm.edit_updated_at,
+      NULL, NULL, NULL, NULL, NULL, NULL
+    FROM bounds CROSS JOIN (
+      SELECT id, video_id, x_user_id, name, role, comment, order_index, can_edit,
+        is_public_member, edit_granted_by_auth_user_id, edit_granted_at, edit_updated_at
+      FROM video_members WHERE video_id = ${videoId} AND lower(${videoMembers.x_user_id}) IN (
+        SELECT lower(CAST(value AS TEXT)) FROM json_each(${JSON.stringify(carryLookup!.lookupXIds)})
+      ) LIMIT ${MAX_VIDEO_MEMBERS * 2 + 1}
+    ) AS cm
+    WHERE bounds.member_count <= ${MAX_VIDEO_MEMBERS}
+    UNION ALL
+    SELECT 3, bounds.eligible, ${xUsers.id}, NULL, NULL,
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+      NULL, NULL, NULL, NULL, NULL, NULL
+    FROM bounds CROSS JOIN x_users
+    WHERE bounds.member_count <= ${MAX_VIDEO_MEMBERS}
+      AND lower(${xUsers.id}) IN (
+        SELECT lower(CAST(value AS TEXT)) FROM json_each(${JSON.stringify(carryLookup!.xIds)})
+      )`
+    : sql``;
   // Each arm returns its own complete schema projection; unused fields are
   // NULL and must not be included in the other arm's typed row.
   const rows = await db.select({
@@ -202,13 +233,15 @@ async function readFusedPublicMemberChapterSnapshot(db: ServerCoreDb, videoId: s
           AND CAST(substr(c.id, 1, instr(c.id, ':legacy:') - 1) AS TEXT)
             IN (SELECT id FROM public_members)
           AND instr(c.id, substr(c.id, 1, instr(c.id, ':legacy:') - 1) || ':legacy:') = 1)
-      )
+      )${carryArms}
   ) AS "receipt"`).orderBy(
     sql`"receipt"."kind"`, sql`"receipt"."order_index"`,
     sql`"receipt"."chapter_time"`, sql`"receipt"."id"`,
   );
   const members: (typeof videoMembers.$inferSelect)[] = [];
   const chapters: (typeof videoChapters.$inferSelect)[] = [];
+  const carryRows: (typeof videoMembers.$inferSelect)[] = [];
+  const existingXIds = new Set<string>();
   let eligible: number | undefined;
   for (const row of rows) {
     const { kind, eligible: flag, chapter_time, chapter_label, note,
@@ -223,6 +256,8 @@ async function readFusedPublicMemberChapterSnapshot(db: ServerCoreDb, videoId: s
       id: member.id, video_id: member.video_id, x_user_id: member.x_user_id,
       chapter_time, chapter_label, note, visibility, created_at, updated_at,
     });
+    else if (kind === 2 && includeCarry) carryRows.push(member);
+    else if (kind === 3 && includeCarry) existingXIds.add(normalizeXId(member.id));
     else throw new Error("video_member_chapter_snapshot_invalid");
   }
   // Keep the original 101st-public-row refusal and do not return chapters
@@ -230,7 +265,10 @@ async function readFusedPublicMemberChapterSnapshot(db: ServerCoreDb, videoId: s
   if (members.length > MAX_VIDEO_MEMBERS) {
     throw new Error("video_member_existing_limit_exceeded");
   }
-  return { members, chapters: eligible === 0 ? null : chapters };
+  if (carryRows.length > MAX_VIDEO_MEMBERS * 2) {
+    throw new Error("video_member_carry_limit_exceeded");
+  }
+  return { members, chapters: eligible === 0 ? null : chapters, carryRows, existingXIds };
 }
 
 export async function buildReplaceVideoMembersPlan(
@@ -256,8 +294,27 @@ export async function buildReplaceVideoMembersPlan(
       : "";
   };
 
+  const xIds = Array.from(
+    new Set(
+      members
+        .map((member) => normalizeXId(member.x_user_id))
+        .filter(Boolean),
+    ),
+  );
+  const xIdSet = new Set(xIds);
+  const identityLookupXIds = canonicalized.lookupXIds.length > 0
+    ? canonicalized.lookupXIds
+    : xIds;
+
   const fused = args.fusePublicChapterRead === true
-    ? await readFusedPublicMemberChapterSnapshot(db, args.videoId) : null;
+    ? await readFusedPublicMemberChapterSnapshot(
+        db,
+        args.videoId,
+        identityLookupXIds.length > 0
+          ? { lookupXIds: identityLookupXIds, xIds }
+          : undefined,
+      )
+    : null;
   const existing = fused?.members ?? await db
     .select()
     .from(videoMembers)
@@ -287,21 +344,11 @@ export async function buildReplaceVideoMembersPlan(
         .orderBy(asc(videoChapters.chapter_time), asc(videoChapters.id))
     : []);
 
-  const xIds = Array.from(
-    new Set(
-      members
-        .map((member) => normalizeXId(member.x_user_id))
-        .filter(Boolean),
-    ),
-  );
-  const xIdSet = new Set(xIds);
-  const identityLookupXIds = canonicalized.lookupXIds.length > 0
-    ? canonicalized.lookupXIds
-    : xIds;
-
-  const { carryRows, existingXIds } = identityLookupXIds.length > 0
-    ? await readMemberCarrySnapshot(db, args.videoId, identityLookupXIds, xIds)
-    : { carryRows: [], existingXIds: new Set<string>() };
+  const { carryRows, existingXIds } = fused
+    ? { carryRows: fused.carryRows, existingXIds: fused.existingXIds }
+    : identityLookupXIds.length > 0
+      ? await readMemberCarrySnapshot(db, args.videoId, identityLookupXIds, xIds)
+      : { carryRows: [], existingXIds: new Set<string>() };
 
   const { hiddenCarryRows, permissionCarryByXId } =
     selectVideoMemberPermissionCarry(carryRows, xIdSet, canonicalIdentity);

@@ -189,10 +189,10 @@ if (runTestWithTsx(import.meta.url)) {
     assert.deepEqual(fused.audits, plan.audits);
     assert.deepEqual(fused.expectedChanges, plan.expectedChanges);
     assert.deepEqual(fused.statements.map(queryOf), plan.statements.map(queryOf));
-    assert.equal(fusedCalls.length, calls.length - 1);
+    assert.equal(fusedCalls.length, calls.length - 2);
     const fusedRead = fusedCalls.filter(call => /WITH public_members AS MATERIALIZED/i.test(call.query));
     assert.equal(fusedRead.length, 1);
-    assert.equal(fusedRead[0].params.length, 4);
+    assert.equal(fusedRead[0].params.length, 10);
     assert.ok(fusedCalls.every(call => /^\s*select\b/i.test(call.query) && call.params.length <= 100));
     assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, beforePlanning);
     const baseline = await loadMemberSubmissionBaseline(db, "video-1");
@@ -600,6 +600,73 @@ if (runTestWithTsx(import.meta.url)) {
         /video_member_carry_snapshot_invalid/,
       );
       assert.ok(calls.some((q) => /'carry'/i.test(q)));
+
+      for (const unexpectedKind of [2, 3]) {
+        const unexpectedCarryDb = drizzle(async () => ({
+          rows: [[unexpectedKind, 1, "m1", "video-1", "alice", "Alice", null, null, 0, 1, 0, null, null, null, null, null, null, null, null, null]],
+        }));
+        await assert.rejects(
+          () => buildReplaceVideoMembersPlan(unexpectedCarryDb, {
+            videoId: "video-1", members: [], actorUserId: "operator-1", fusePublicChapterRead: true,
+          }),
+          /video_member_chapter_snapshot_invalid/,
+        );
+      }
+    } finally { sqlite.close(); }
+  });
+
+  test("MIG-0650 U03 S3: fused public/chapter/carry/identity preserves 201-row carry sentinel and legacy fallback", async (t) => {
+    t.mock.method(crypto, "randomUUID", () => "00000000-0000-4000-8000-000000000001");
+    const sqlite = createDatabase();
+    try {
+      // 1) 201 hidden carry rows must reject in 1 fused query after canonicalization (no separate carry read)
+      sqlite.exec("DELETE FROM video_members; DELETE FROM video_chapters;");
+      const insertHidden = sqlite.prepare(
+        "INSERT INTO video_members (id, video_id, x_user_id, name, order_index, can_edit, is_public_member) VALUES (?, 'video-1', 'x_0', 'Member', ?, 1, 0)",
+      );
+      for (let i = 0; i < 201; i++) insertHidden.run("hidden-" + i, i);
+      const overflowCalls = [];
+      const beforeOverflow = sqlite.prepare("SELECT total_changes() AS n").get().n;
+      await assert.rejects(buildReplaceVideoMembersPlan(makeDb(sqlite, overflowCalls), {
+        videoId: "video-1",
+        members: [{ name: "Member", x_user_id: "x_0", role: "", comment: "", chapters: [] }],
+        actorUserId: "operator-1",
+        fusePublicChapterRead: true,
+      }), /video_member_carry_limit_exceeded/);
+      assert.equal(overflowCalls.length, 2, "canonicalization + single fused snapshot");
+      assert.equal(overflowCalls.filter(c => /WITH public_members AS MATERIALIZED/i.test(c.query)).length, 1);
+      assert.equal(overflowCalls.filter(c => /'carry'/i.test(c.query)).length, 0);
+      assert.equal(sqlite.prepare("SELECT total_changes() AS n").get().n, beforeOverflow);
+
+      // 2) Legacy non-ASCII member ID falls back ONLY for chapters, still reusing fused carry/identity
+      sqlite.exec("DELETE FROM video_members; DELETE FROM video_chapters;");
+      sqlite.prepare(
+        "INSERT INTO video_members (id, video_id, x_user_id, name, order_index, can_edit, is_public_member) VALUES ('日本-0', 'video-1', 'x_0', 'Member 0', 0, 0, 1)",
+      ).run();
+      sqlite.prepare(
+        "INSERT INTO video_members (id, video_id, x_user_id, name, order_index, can_edit, is_public_member) VALUES ('hidden-carry', 'video-1', 'x_1', 'Hidden 1', -1, 1, 0)",
+      ).run();
+      sqlite.prepare(
+        "INSERT INTO video_chapters (id, video_id, x_user_id, chapter_time, chapter_label, note, visibility, created_at, updated_at) VALUES ('日本-0:legacy:0', 'video-1', 'x_0', 5, 'Legacy', 'note', 'public', 1, 2)",
+      ).run();
+      const args = {
+        videoId: "video-1",
+        members: [
+          { name: "Member 0", x_user_id: "x_0", role: "", comment: "", chapters: [] },
+          { name: "Hidden 1", x_user_id: "x_1", role: "", comment: "", chapters: [] },
+        ],
+        actorUserId: "operator-1",
+      };
+      const oldCalls = [], fusedCalls = [];
+      const expected = await buildReplaceVideoMembersPlan(makeDb(sqlite, oldCalls), args);
+      const actual = await buildReplaceVideoMembersPlan(makeDb(sqlite, fusedCalls), {
+        ...args, fusePublicChapterRead: true,
+      });
+      assert.deepEqual(actual.audits, expected.audits);
+      assert.deepEqual(actual.expectedChanges, expected.expectedChanges);
+      assert.deepEqual(actual.statements.map(queryOf), expected.statements.map(queryOf));
+      assert.equal(fusedCalls.length, oldCalls.length - 1, "legacy chapter fallback still saves carry/identity read");
+      assert.equal(fusedCalls.filter(c => /'carry'/i.test(c.query)).length, 0);
     } finally { sqlite.close(); }
   });
 }
