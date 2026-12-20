@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Hono } from "hono";
 import { getTableColumns, sql } from "drizzle-orm";
-import { events } from "@flamenode/domain/db/schema";
+import { events } from "@flamenode/db/schema";
 import { drizzle } from "drizzle-orm/d1";
 import { normalizeLegacyFiles } from "@flamenode/server-core/legacyImport/normalize";
 import { createLegacyImportPreview } from "@flamenode/server-core/legacyImport/previewStore";
@@ -286,7 +286,7 @@ function setup({ user = ADMIN, role = "admin", settings = "normal", bucket, appl
       },
       Object.defineProperties({ DB: db, BUCKET: bucket, NEXT_PUBLIC_SITE_URL: SITE, ...bindings }, bindingDescriptors),
     );
-  return { request, sqlite, stats, d1Budget, getD1ApplyCalls: () => d1ApplyCalls };
+  return { request, db, sqlite, stats, d1Budget, getD1ApplyCalls: () => d1ApplyCalls };
 }
 
 test("MIG-0645 U02 apply Hono: cross-origin rejects before D1, multipart or R2", async () => {
@@ -3716,8 +3716,8 @@ test("PR #478 P2-1: TARGET->CURRENT handback succeeds for identical-order staff 
       start_time: 1700000000, end_time: 1700003600,
     });
     safePlan.eventStaff.push(
-      { id: "staff-a", event_id: "handback-safe", x_user_id: "safe-owner", display_name: "Owner", permission_preset: "owner", is_public: 0, public_role_label: null },
-      { id: "staff-b", event_id: "handback-safe", x_user_id: "safe-editor", display_name: "Editor", permission_preset: "editor", is_public: 0, public_role_label: null },
+      { id: "safe-staff-a", event_id: "handback-safe", x_user_id: "safe-owner", display_name: "Owner", permission_preset: "owner", is_public: 0, public_role_label: null },
+      { id: "safe-staff-b", event_id: "handback-safe", x_user_id: "safe-editor", display_name: "Editor", permission_preset: "editor", is_public: 0, public_role_label: null },
     );
     const safeCred = await createApplyCredential(bucket, ADMIN.id, safePlan, "create_only");
     for (let i = 0; i < 4; i += 1) {
