@@ -139,14 +139,76 @@ export function parseOpenPrSnapshot(prs,limit=100){
   }
   return parseOwnedTasks(prs);
 }
+export function parseGitHubRepoSlug(remoteUrl){
+  if(typeof remoteUrl!=="string")return null;
+  const trimmed=remoteUrl.trim();
+  const match=/^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(trimmed);
+  return match?match[1]:null;
+}
+export function mapGitHubApiPullRequests(apiPrs,limit=100){
+  if(!Array.isArray(apiPrs)||!Number.isSafeInteger(limit)||limit<1){
+    throw new Error("Invalid open PR owner snapshot or page limit");
+  }
+  const normalized=apiPrs.map((pr)=>
+    pr&&typeof pr==="object"&&!Array.isArray(pr)
+      ?{number:pr.number,headRefName:pr.head?.ref}
+      :{},
+  );
+  return parseOpenPrSnapshot(normalized,limit);
+}
+function readGitHubToken(root){
+  const envToken=(process.env.GITHUB_TOKEN||process.env.GH_TOKEN||"").trim();
+  if(envToken)return envToken;
+  try{
+    const out=execFileSync("git",["credential","fill"],{
+      cwd:root,
+      env:{...process.env,GIT_TERMINAL_PROMPT:"0"},
+      input:"protocol=https\nhost=github.com\n\n",
+      encoding:"utf8",
+      timeout:5000,
+      stdio:["pipe","pipe","ignore"],
+    });
+    const line=out.split("\n").find((x)=>x.startsWith("password="));
+    const token=line?line.slice("password=".length).trim():"";
+    return token||null;
+  }catch{return null;}
+}
 export function readOpenPrOwners(root=ROOT){
   let prs;
+  let fromRestApi=false;
   try{
     const out=execFileSync("gh",["pr","list","--state","open","--limit","100","--json","number,headRefName"],{cwd:root,encoding:"utf8",timeout:15000,stdio:["ignore","pipe","ignore"]});
     prs=JSON.parse(out);
-  }catch{return {owned:new Map(),live:false};}
-  // A real owner collision must surface as an error, not masquerade as an unavailable gh CLI.
-  return {owned:parseOpenPrSnapshot(prs),live:true};
+  }catch{
+    let slug=null;
+    try{
+      const remoteUrl=execFileSync("git",["config","--get","remote.origin.url"],{cwd:root,encoding:"utf8",timeout:5000,stdio:["ignore","pipe","ignore"]});
+      slug=parseGitHubRepoSlug(remoteUrl);
+    }catch{return {owned:new Map(),live:false};}
+    if(!slug)return {owned:new Map(),live:false};
+    const token=readGitHubToken(root);
+    try{
+      const fetchScript=[
+        "const slug=process.argv[1];",
+        "const headers={Accept:'application/vnd.github+json','User-Agent':'flamenode-migration-context'};",
+        "if(process.env.MIGRATION_GH_TOKEN)headers.Authorization='Bearer '+process.env.MIGRATION_GH_TOKEN;",
+        "const res=await fetch('https://api.github.com/repos/'+slug+'/pulls?state=open&per_page=100',{headers,signal:AbortSignal.timeout(12000)});",
+        "if(!res.ok)process.exit(1);",
+        "process.stdout.write(await res.text());",
+      ].join("");
+      const out=execFileSync(process.execPath,["--input-type=module","-e",fetchScript,slug],{
+        cwd:root,
+        env:token?{...process.env,MIGRATION_GH_TOKEN:token}:process.env,
+        encoding:"utf8",
+        timeout:15000,
+        stdio:["ignore","pipe","ignore"],
+      });
+      prs=JSON.parse(out);
+      fromRestApi=true;
+    }catch{return {owned:new Map(),live:false};}
+  }
+  // A real owner collision or fetch-limit truncation must surface as an error, not masquerade as an unavailable CLI/API.
+  return {owned:fromRestApi?mapGitHubApiPullRequests(prs,100):parseOpenPrSnapshot(prs),live:true};
 }
 
 // Phase 4 Gate prerequisites on the 1102 measurement track, in an order that respects STATUS dependencies (tested).
