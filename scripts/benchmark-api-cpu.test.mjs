@@ -9035,3 +9035,31 @@ test("MIG-0639: /__bench/cache-delete and /__bench/r2 enforce bounded integer co
     globalThis.caches = originalCaches;
   }
 });
+
+test("MIG-0639: attachBenchmarkInspector clamps retry discovery timeout to remaining handshake deadline", async () => {
+  let clock = 0;
+  const discoverTimeouts = [];
+  await assert.rejects(
+    () => attachBenchmarkInspector({
+      inspectorPort: 9239,
+      discoveryTimeoutMs: 5_000,
+      discoveryDeadlineMs: 1_000,
+      handshakeTimeoutMs: 1_000,
+      handshakeDeadlineMs: 1_200,
+      retryDelayMs: 50,
+      now: () => clock,
+      sleepFn: async (ms) => { clock += ms; },
+      discover: async (_port, timeoutMs) => {
+        discoverTimeouts.push(timeoutMs);
+        return { url: "ws://127.0.0.1:9239/devtools/page/w1", discoveryJson: '[{"id":"w1"}]' };
+      },
+      createSocket: () => ({ readyState: 0, on() {}, terminate() {} }),
+      waitOpen: async (_sock, timeoutMs) => {
+        clock += timeoutMs;
+        throw new Error("inspector WebSocket open timed out");
+      },
+    }),
+    /could not attach to the workerd inspector \(handshake\)/,
+  );
+  assert.deepEqual(discoverTimeouts, [1_000, 150]);
+});

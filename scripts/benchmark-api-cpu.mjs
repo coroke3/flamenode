@@ -4589,8 +4589,11 @@ export async function attachBenchmarkInspector(options) {
     let session = null;
     try {
       if (handshakeAttempts > 1) {
+        const refreshRemaining = handshakeDeadline - now();
+        if (refreshRemaining <= 0) break;
+        const refreshTimeout = Math.max(1, Math.min(discoveryTimeoutMs, refreshRemaining));
         try {
-          const refreshed = await discover(inspectorPort, discoveryTimeoutMs);
+          const refreshed = await discover(inspectorPort, refreshTimeout);
           if (typeof refreshed === "string") {
             url = refreshed;
           } else {
@@ -4602,6 +4605,7 @@ export async function attachBenchmarkInspector(options) {
             lastDiscoveryJson = refreshError.discoveryJson;
           }
         }
+        assertWorkerRunning();
       }
       const remaining = handshakeDeadline - now();
       if (remaining <= 0) break;
