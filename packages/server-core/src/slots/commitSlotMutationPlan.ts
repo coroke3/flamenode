@@ -41,6 +41,21 @@ export type SlotHonoReadPath = "standard" | keyof typeof SLOT_HONO_FALLBACK_REAS
 
 const IMMUTABLE_SLOT_COLUMNS = ["id", "event_id", "version", "updated_at"] as const;
 
+const SLOT_PRE_BATCH_INVARIANT_ERRORS = new Set([
+  "slot_mutation_unexpected_operation_pre_read",
+  "slot_mutation_forbidden_identity_patch",
+  "slot_mutation_cross_event",
+  "slot_mutation_unexpected_audit_pre_reads",
+]);
+
+export function isSlotPreBatchInvariantError(error: unknown): boolean {
+  try {
+    return error instanceof Error && SLOT_PRE_BATCH_INVARIANT_ERRORS.has(error.message);
+  } catch {
+    return false;
+  }
+}
+
 export async function commitSlotMutationPlanCore(args: {
   db: ServerCoreDb;
   mutations: readonly SlotCoreBulkMutation[];

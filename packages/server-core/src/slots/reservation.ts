@@ -42,7 +42,12 @@ import {
   buildSlotReservedOpsThreadName,
 } from "../notifications/slotReservedChannel.ts";
 import type { QueueWakeHostLoader } from "../ports.ts";
-import { commitSlotMutationPlanCore, type SlotCoreBulkMutation, type SlotHonoReadPath } from "./commitSlotMutationPlan.ts";
+import {
+  commitSlotMutationPlanCore,
+  isSlotPreBatchInvariantError,
+  type SlotCoreBulkMutation,
+  type SlotHonoReadPath,
+} from "./commitSlotMutationPlan.ts";
 import {
   buildReservationLimitGuardStatement,
   decodeLogicalReservationCount,
@@ -1192,6 +1197,9 @@ export async function reserveSlotCore(
       loadWakeHost: loadNoopWakeHost,
     });
   } catch (error) {
+    if (isSlotPreBatchInvariantError(error)) {
+      return failOutcome(503, GENERIC_MUTATION_ERROR_MESSAGE);
+    }
     if (xidReservationLimit > 0 && identity.snapshotXId) {
       try {
         const currentReservations = await loadLogicalReservationCountForXId(db, {
