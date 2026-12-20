@@ -644,6 +644,10 @@ function EventFormInstance({
     const formData = new FormData(formRef.current);
     // Controlled permission edits render before the hidden input commits.
     formData.set("user_video_edit_permission_keys_json", permissionKeysJson);
+    // Controlled template button edits (presets, inserts, clear) render before the textarea commits.
+    if (formData.has("youtube_description_template")) {
+      formData.set("youtube_description_template", youtubeDescriptionTemplate);
+    }
     return formDataToDraftValue(formData);
   }, [
     preview,

@@ -1042,3 +1042,27 @@ test("MIG-0721 Gap 6a: EventForm id pattern escapes hyphen for HTML v-mode regex
     assert.equal(idInput.getAttribute("pattern"), "[A-Za-z0-9_\\-]*");
   });
 });
+
+test("YouTube description template preset and clear persist the updated draft value", async () => {
+  await withEventForm({
+    props: { initial: { ...initial, youtube_description_template: "old template" } },
+  }, async ({ document, click, flush, saved, guarded }) => {
+    const originalConfirm = document.defaultView.confirm;
+    document.defaultView.confirm = () => true;
+    try {
+      await click("シンプル");
+      assert.equal(guarded(), true);
+      await flush();
+      const expectedPreset = document.querySelector('[name="youtube_description_template"]').value;
+      assert.notEqual(expectedPreset, "old template");
+      assert.equal(saved().youtube_description_template, expectedPreset);
+
+      await click("クリア");
+      await flush();
+      assert.equal(document.querySelector('[name="youtube_description_template"]').value, "");
+      assert.equal(saved().youtube_description_template, "");
+    } finally {
+      document.defaultView.confirm = originalConfirm;
+    }
+  });
+});
