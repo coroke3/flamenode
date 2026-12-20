@@ -6,6 +6,8 @@ import type { PreloadedAuditContext } from "@flamenode/server-core/audit/logger"
  * Content-Length cannot bypass it).
  */
 export const MAX_ADMIN_JSON_BODY_BYTES = 65536;
+export const MAX_EMPTY_ADMIN_JSON_BODY_CHUNKS = 1024;
+const ADMIN_JSON_BODY_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 /**
  * Audit reads the guards already did (settings: CostGuard's system_settings
@@ -34,23 +36,56 @@ export async function readAdminJsonBody(request: Request, { allowEmpty = false }
   if (declared !== null) {
     const length = Number(declared);
     if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+      if (request.body && !request.bodyUsed) {
+        try { void request.body.cancel().catch(() => undefined); } catch { /* best effort */ }
+      }
       return { kind: "too_large" };
     }
   }
+  if (request.bodyUsed) return { kind: "invalid" };
   if (!request.body) return allowEmpty ? { kind: "ok", value: {} } : { kind: "invalid" };
 
-  const reader = request.body.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = request.body.getReader();
+  } catch {
+    return { kind: "invalid" };
+  }
+
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_ADMIN_JSON_BODY_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      return { kind: "too_large" };
+  let emptyChunks = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      if (!(value instanceof Uint8Array)) {
+        return { kind: "invalid" };
+      }
+      if (value.byteLength === 0) {
+        emptyChunks += 1;
+        if (emptyChunks > MAX_EMPTY_ADMIN_JSON_BODY_CHUNKS) {
+          return { kind: "invalid" };
+        }
+        continue;
+      }
+      total += value.byteLength;
+      if (total > MAX_ADMIN_JSON_BODY_BYTES) {
+        return { kind: "too_large" };
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch {
+    return { kind: "invalid" };
+  } finally {
+    if (!complete) {
+      try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+    }
+    reader.releaseLock();
   }
   if (allowEmpty && total === 0) return { kind: "ok", value: {} };
   const bytes = new Uint8Array(total);
@@ -60,7 +95,7 @@ export async function readAdminJsonBody(request: Request, { allowEmpty = false }
     offset += chunk.byteLength;
   }
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const parsed: unknown = JSON.parse(ADMIN_JSON_BODY_DECODER.decode(bytes));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed as Record<string, unknown> }
       : { kind: "invalid" };

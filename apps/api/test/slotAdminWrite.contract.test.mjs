@@ -1,3 +1,8 @@
+import {
+  MAX_ADMIN_JSON_BODY_BYTES,
+  MAX_EMPTY_ADMIN_JSON_BODY_CHUNKS,
+  readAdminJsonBody,
+} from "../src/routes/admin/body.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -162,4 +167,71 @@ test("SA-058/059: malformed or out-of-sequence receipts stop before another POST
       ok:false,confirmed:0,completionVerified:false,pendingPublicReflection:false,
     }});
   }
+});
+
+test("MIG-0656: readAdminJsonBody enforces fatal UTF-8, empty-chunk cap, non-blocking cancel, and lock release", async () => {
+  // 1. Invalid UTF-8 rejected instead of U+FFFD replacement
+  const invalidUtf8 = new Uint8Array([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]);
+  const badUtf8Req = new Request("http://localhost/admin/test", { method: "POST", body: invalidUtf8 });
+  assert.deepEqual(await readAdminJsonBody(badUtf8Req), { kind: "invalid" });
+
+  // 2. Empty-chunk DoS rejected and reader lock released
+  let emitted = 0;
+  const emptyStream = new ReadableStream({
+    pull(controller) {
+      if (emitted++ <= MAX_EMPTY_ADMIN_JSON_BODY_CHUNKS) {
+        controller.enqueue(new Uint8Array(0));
+      } else {
+        controller.close();
+      }
+    },
+  });
+  const emptyReq = new Request("http://localhost/admin/test", { method: "POST", duplex: "half", body: emptyStream });
+  assert.deepEqual(await readAdminJsonBody(emptyReq), { kind: "invalid" });
+  assert.equal(emptyStream.locked, false);
+
+  // 3. Oversized content-length cancels body without blocking on pending cancel()
+  let fastPathCancelled = false;
+  let resolveFastCancel = () => {};
+  const fastStream = new ReadableStream({
+    pull() {},
+    cancel() {
+      fastPathCancelled = true;
+      return new Promise((r) => { resolveFastCancel = r; });
+    },
+  });
+  const fastReq = new Request("http://localhost/admin/test", {
+    method: "POST",
+    duplex: "half",
+    body: fastStream,
+    headers: { "content-length": String(MAX_ADMIN_JSON_BODY_BYTES + 1) },
+  });
+  assert.deepEqual(await readAdminJsonBody(fastReq), { kind: "too_large" });
+  assert.equal(fastPathCancelled, true);
+  resolveFastCancel();
+
+  // 4. Stream overflow does not block on pending cancel() and releases lock
+  let resolveOverflowCancel = () => {};
+  const overflowStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(MAX_ADMIN_JSON_BODY_BYTES + 1));
+    },
+    cancel() {
+      return new Promise((r) => { resolveOverflowCancel = r; });
+    },
+  });
+  const overflowReq = new Request("http://localhost/admin/test", { method: "POST", duplex: "half", body: overflowStream });
+  assert.deepEqual(await readAdminJsonBody(overflowReq), { kind: "too_large" });
+  assert.equal(overflowStream.locked, false);
+  resolveOverflowCancel();
+
+  // 5. Errored stream returns invalid and releases lock
+  const errStream = new ReadableStream({
+    start(controller) {
+      controller.error(new Error("aborted"));
+    },
+  });
+  const errReq = new Request("http://localhost/admin/test", { method: "POST", duplex: "half", body: errStream });
+  assert.deepEqual(await readAdminJsonBody(errReq), { kind: "invalid" });
+  assert.equal(errStream.locked, false);
 });
