@@ -1,17 +1,15 @@
 /**
  * MIG-0656 U03p: SA-058 bounded Hono generated-slot chunk, mounted by
  * manage/index.ts behind Origin -> Auth.js session -> TOS/writeGuard -> DB.
- * This endpoint performs one chunk only; it is not the entire 100-row
- * operation or an approved resume-token/idempotent retry protocol. The handler
- * enforces CostGuard and scoped event.slots permission after the parent guard.
- * One preread plus one strict-audited D1 batch that revalidates the scope,
- * then executes the collision
- * assertion, <=3 INSERTs and static projections; no direct Queue wake.
+ * One audited INSERT batch per POST. The caller holds the original plan
+ * throughout a live sequence. An offset selects rows, never proves progress
+ * or authorizes a retry. No direct Queue wake.
  */
 import { Hono } from "hono";
 import { SlotGenerateBodySchema } from "@flamenode/contracts";
 import { generateId } from "@flamenode/server-core/id";
-import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
+import { sql } from "@flamenode/server-core/sql";
+import { assertCondition, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { buildSlotChangeQueueBatch } from "@flamenode/server-core/staticRebuild/hooks";
 import type { AppEnv } from "../../env.ts";
 import { extractSessionToken } from "../../auth/session.ts";
@@ -19,7 +17,7 @@ import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
 import { canUpdateEventLabels, buildSlotChunkScopeAssertion, buildSlotChunkSessionAssertion } from "./slotWriteScopedRead.ts";
 import { SLOT_CHUNK_COST_GUARD_SELECT, verifySlotChunkCostGuard, buildSlotChunkCostGuardAssertion } from "./slotChunkCostGuard.ts";
-import { planValidatedGeneratedSlots, materializeGeneratedSlotRows } from "./slotWritePlanning.ts";
+import { planValidatedGeneratedSlots, materializeGeneratedSlotRows, type GeneratedSlotCandidate } from "./slotWritePlanning.ts";
 import { buildGeneratedSlotChunkAtomicPlan, MAX_GENERATE_SLOT_CHUNK_ROWS } from "./slotGeneratedChunkMutation.ts";
 import { isWriteConflict } from "../events/templates.ts";
 import { writeGuardDenyResponse } from "../../middleware/writeOrigin.ts";
@@ -50,6 +48,29 @@ SELECT
 
 type ScopeRead = { exists_id: string | null; staff_json: string | null; cost_guard_json: string | null };
 
+// CURRENT checks for conflicts across the *entire* plan before inserting.
+// Subsequent requests must still see the prior planned rows. Compare the
+// actual values, not a caller-supplied count. Neither check replaces the
+// per-chunk collision assertion under concurrent writes.
+function generationPlanAssertion(
+  eventId: string, mode: "time" | "count", candidates: GeneratedSlotCandidate[], offset: number,
+) {
+  if (offset === 0) {
+    const key = mode === "time" ? sql`start_time` : sql`sort_order`;
+    const keys = candidates.map(row => mode === "time" ? row.start_time : row.sort_order);
+    return assertCondition(sql`NOT EXISTS (
+      SELECT 1 FROM slots WHERE event_id = ${eventId}
+        AND ${key} IN (SELECT value FROM json_each(${JSON.stringify(keys)}))
+    )`);
+  }
+  const prefix = JSON.stringify(candidates.slice(0, offset));
+  return assertCondition(sql`NOT EXISTS (
+    SELECT json_extract(value, '$.sort_order'), json_extract(value, '$.start_time'),
+           json_extract(value, '$.slot_label') FROM json_each(${prefix})
+    EXCEPT SELECT sort_order, start_time, slot_label FROM slots WHERE event_id = ${eventId}
+  )`);
+}
+
 export const slotGeneratedChunkRoutes = new Hono<AppEnv>();
 slotGeneratedChunkRoutes.post("/generate-chunk", costGuardMiddleware("manage_slot_create"), async (c) => {
   c.header("Cache-Control", NO_STORE);
@@ -68,7 +89,16 @@ slotGeneratedChunkRoutes.post("/generate-chunk", costGuardMiddleware("manage_slo
   if (!parsed.success) return c.json({ ok: false, message: "入力エラー" }, 400);
   const generated = planValidatedGeneratedSlots(parsed.data);
   if (!generated.ok) return c.json({ ok: false, message: generated.message }, 400);
-  if (generated.candidates.length > MAX_GENERATE_SLOT_CHUNK_ROWS) {
+  const total = generated.candidates.length;
+  const offsets = c.req.queries("offset") ?? [];
+  if (offsets.length > 1 || (offsets.length && !/^(0|[1-9][0-9]?)$/.test(offsets[0]))) {
+    return c.json({ ok: false, message: "入力エラー" }, 400);
+  }
+  const offset = Number(offsets[0] ?? 0);
+  if (offset >= total || offset % MAX_GENERATE_SLOT_CHUNK_ROWS !== 0) {
+    return c.json({ ok: false, message: "入力エラー" }, 400);
+  }
+  if (!offsets.length && total > MAX_GENERATE_SLOT_CHUNK_ROWS) {
     // Do NOT silently insert the first three of an up-to-100 row request.
     return c.json({ ok: false, message: "1リクエストで生成できる枠は3件までです。" }, 409);
   }
@@ -93,7 +123,7 @@ slotGeneratedChunkRoutes.post("/generate-chunk", costGuardMiddleware("manage_slo
     if (!guard.approved) return writeGuardDenyResponse(c, guard.reason, 503);
     const now = Math.floor(Date.now() / 1000);
     const rows = materializeGeneratedSlotRows(
-      eventId, generated.candidates, now, () => generateId("slot"),
+      eventId, generated.candidates.slice(offset, offset + MAX_GENERATE_SLOT_CHUNK_ROWS), now, () => generateId("slot"),
     );
     const plan = buildGeneratedSlotChunkAtomicPlan({
       eventId, mode: parsed.data.mode, rows,
@@ -106,6 +136,9 @@ slotGeneratedChunkRoutes.post("/generate-chunk", costGuardMiddleware("manage_slo
         db.run(buildSlotChunkSessionAssertion(user.id, sessionToken)),
         db.run(buildSlotChunkScopeAssertion({ eventId, actorUserId: user.id, actorRole: user.role, staffJson: scope.staff_json })),
         db.run(buildSlotChunkCostGuardAssertion(guard)),
+        ...(total > MAX_GENERATE_SLOT_CHUNK_ROWS
+          ? [db.run(generationPlanAssertion(eventId, parsed.data.mode, generated.candidates, offset))]
+          : []),
         ...plan.preMutationAssertions.map((item) => db.run(item)),
       ],
       mutationStatements: [db.run(plan.mutationStatement), ...queue.statements],
@@ -123,8 +156,9 @@ slotGeneratedChunkRoutes.post("/generate-chunk", costGuardMiddleware("manage_slo
     });
     return c.json({
       ok: true, createdThisChunk: plan.processedCount,
-      // No request/operation ID is recorded; never declare 100-row completion.
-      completionVerified: false,
+      ...(offsets.length ? { offset, total } : {}),
+      // Only the caller has all committed receipts for a multi-request plan.
+      completionVerified: total <= MAX_GENERATE_SLOT_CHUNK_ROWS,
       pendingPublicReflection: queue.statements.length > 0,
     }, 200);
   } catch (error) {

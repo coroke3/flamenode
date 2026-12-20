@@ -1,3 +1,4 @@
+import { slotBatchOperation } from "@flamenode/contracts";
 import { canonicalSlotAuditSnapshotJson } from "./helpers/slotAuditSnapshot.mjs";
 // MIG-0656 U03n SA-059 one-chunk Hono+SQLite D1, TEST-ONLY mounted.
 import test from "node:test";
@@ -59,7 +60,6 @@ function setup({ids=["a","b","c","d","e","f"],actor=ADMIN,staff=false,
     });
     await next();
   });
-  // The production parent manage/index.ts must NOT attach this route.
   app.route("/api/manage/events/:id/slots",slotAvailableDeleteChunkRoutes);
   const post=(event="ev-1")=>app.request(
     ORIGIN+"/api/manage/events/"+event+"/slots/delete-available-chunk",
@@ -73,7 +73,7 @@ function setup({ids=["a","b","c","d","e","f"],actor=ADMIN,staff=false,
   return {sqlite,stats,post,slot,add,idsLeft,count};
 }
 
-test("SA-059 U03n: each authorized POST deletes only three rows; never asserts whole-event completion",async()=>{
+test("SA-059: positive chunks stay provisional until a verified empty request",async()=>{
   const s=setup();
   try{
     const first=await s.post();
@@ -100,9 +100,10 @@ test("SA-059 U03n: each authorized POST deletes only three rows; never asserts w
     // more than the same three distinct projection targets.
     assert.equal(s.count("static_rebuild_queue"),3);
     const repeated=await s.post();
-    assert.equal(repeated.status,409,await repeated.clone().text());
+    assert.equal(repeated.status,200,await repeated.clone().text());
+    assert.deepEqual(await repeated.json(), emptyReceipt);
     assert.equal(s.count("audit_logs"),6);
-    assert.equal(s.stats.batches,2);
+    assert.equal(s.stats.batches,3);
     for(const a of s.sqlite.prepare("SELECT * FROM audit_logs").all()){
       assert.equal(a.operation,"DELETE");
       assert.equal(a.table_name,"slots");
@@ -496,9 +497,10 @@ test("SA-059 U03o: mixed reserved/submitted slots are never deleted",async()=>{
     assert.equal(s.count("static_rebuild_queue"),3);
     assert.equal(s.stats.batches,1);
     const again=await s.post();
-    assert.equal(again.status,409,await again.clone().text());
+    assert.equal(again.status,200,await again.clone().text());
+    assert.deepEqual(await again.json(), emptyReceipt);
     assert.deepEqual(s.idsLeft(),["reserved","submitted"]);
-    assert.equal(s.stats.batches,1);
+    assert.equal(s.stats.batches,2);
   }finally{s.sqlite.close();}
 });
 
@@ -574,4 +576,76 @@ test("MIG-0656 U04s: SA-059 refuses absent parent Auth.js, missing cookie and fo
       assert.ok(s.stats.reads<=2,"no extra D1 preread");
     }finally{s.sqlite.close();}
   }
+});
+
+const emptyReceipt = {ok:true,deletedThisChunk:0,moreAtSnapshot:false,
+  completionVerified:true,pendingPublicReflection:false};
+
+async function clear(s) {
+  const operation = slotBatchOperation({action:"deleteAvailableSlots",eventId:"ev-1"});
+  let step = operation.next();
+  while (!step.done) {
+    assert.deepEqual(step.value,{path:"/api/manage/events/ev-1/slots/delete-available-chunk"});
+    const response = await s.post();
+    step = operation.next(response.ok ? await response.json() : null);
+  }
+  return step.value;
+}
+
+test("SA-059: no targets is a verified zero with no audit, mutation or queue", async () => {
+  const s = setup({ids:[]});
+  try {
+    s.add(row("reserved","reserved"));
+    s.add({...row("foreign"),event_id:"other"});
+    assert.deepEqual(await clear(s),{ok:true,created:0,completionVerified:true,pendingPublicReflection:false});
+    assert.deepEqual(s.idsLeft(),["foreign","reserved"]);
+    assert.equal(s.count("audit_logs"),0);
+    assert.equal(s.count("static_rebuild_queue"),0);
+    assert.equal(s.stats.batches,1);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: count the whole operation including an arrival after the last nonempty read", async () => {
+  let reads = 0;
+  const s = setup({ids:["a","b","c","d"],onFirst:(sql,sqlite)=>{
+    if (sql.includes("AS rows_json") && ++reads === 2) s.add(row("e"));
+  }});
+  try {
+    assert.deepEqual(await clear(s),{ok:true,created:5,completionVerified:true,pendingPublicReflection:true});
+    assert.equal(reads,4);
+    assert.equal(s.stats.batches,4);
+    assert.equal(s.count("audit_logs"),5);
+    assert.equal(s.count("static_rebuild_queue"),3);
+    assert.deepEqual(s.idsLeft(),[]);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-059: an empty snapshot alone cannot certify completion after insert or session loss", async () => {
+  for (const change of ["insert","logout"]) {
+    const s = setup({ids:[],onFirst:(sql,sqlite)=>{
+      if (!sql.includes("AS rows_json")) return;
+      if (change === "insert") s.add(row("late"));
+      else sqlite.exec('DELETE FROM "session"');
+    }});
+    try {
+      const response = await s.post();
+      assert.equal(response.status,409);
+      assert.equal((await response.json()).ok,false);
+      assert.equal(s.count("audit_logs"),0);
+      assert.equal(s.count("static_rebuild_queue"),0);
+      assert.equal(s.stats.batches,1);
+      assert.deepEqual(s.idsLeft(),change === "insert" ? ["late"] : []);
+    } finally { s.sqlite.close(); }
+  }
+});
+
+test("SA-059: losing permission after three deletes stops the operation without claiming completion", async () => {
+  const s = setup({actor:VIEWER,staff:true});
+  try {
+    s.sqlite.exec("CREATE TRIGGER revoke AFTER DELETE ON slots BEGIN DELETE FROM event_staff; END");
+    assert.deepEqual(await clear(s), {ok:false,confirmed:3,completionVerified:false,pendingPublicReflection:true});
+    assert.deepEqual(s.idsLeft(),["d","e","f"]);
+    assert.equal(s.count("audit_logs"),3);
+    assert.equal(s.stats.batches,1);
+  } finally { s.sqlite.close(); }
 });

@@ -1,3 +1,4 @@
+import { slotBatchOperation } from "@flamenode/contracts";
 import { canonicalSlotAuditSnapshotJson } from "./helpers/slotAuditSnapshot.mjs";
 // MIG-0656 U03p: SA-058 one-chunk Hono + SQLite D1 parity, TEST-ONLY mounted.
 import test from "node:test";
@@ -52,8 +53,8 @@ function setup({actor=ADMIN,staff=false,mode="normal",onFirst,
     await next();
   });
   app.route("/api/manage/events/:id/slots",slotGeneratedChunkRoutes);
-  const post=(body=countInput(),event="ev-1")=>app.request(
-    ORIGIN+"/api/manage/events/"+event+"/slots/generate-chunk",
+  const post=(body=countInput(),event="ev-1",query="")=>app.request(
+    ORIGIN+"/api/manage/events/"+event+"/slots/generate-chunk"+query,
     {method:"POST",headers:{Origin:ORIGIN,"Content-Type":"application/json",
       Cookie:cookieToken?"__Secure-authjs.session-token="+cookieToken:""},
       body:JSON.stringify(body)},
@@ -73,7 +74,7 @@ test("SA-058 U03p: bounded 3-slot count generation is audited and queued atomica
     assert.equal(res.status,200,await res.clone().text());
     assert.equal(res.headers.get("Cache-Control"),"private, no-store");
     assert.deepEqual(await res.json(),{
-      ok:true,createdThisChunk:3,completionVerified:false,pendingPublicReflection:true,
+      ok:true,createdThisChunk:3,completionVerified:true,pendingPublicReflection:true,
     });
     assert.equal(s.stats.batches,1);
     assert.ok(s.stats.reads<=2);
@@ -156,7 +157,7 @@ test("SA-058 U03p: time mode 2-slot insert and repeated count chunk fail closed"
     const done=await s.post(time);
     assert.equal(done.status,200,await done.clone().text());
     assert.deepEqual(await done.json(),{
-      ok:true,createdThisChunk:2,completionVerified:false,pendingPublicReflection:true,
+      ok:true,createdThisChunk:2,completionVerified:true,pendingPublicReflection:true,
     });
     assert.equal(s.n("slots"),2);
     assert.equal(s.slots()[1].start_time-s.slots()[0].start_time,300);
@@ -193,7 +194,7 @@ test("SA-058 U03p: count replay with fresh IDs and pre-read concurrent collision
     assert.equal(s.stats.batches,1);
   }finally{s.sqlite.close();}
 });
-test("SA-058 U03p: invalid inputs, >3 and tenant/status checks have no write effects",async()=>{
+test("SA-058: invalid input, legacy calls without multi-chunk opt-in and missing events have no effects",async()=>{
   const s=setup();
   try{
     for(const [body,event,status] of [
@@ -556,4 +557,100 @@ test("SA-058: escaped JSON surrogate labels preserve CURRENT bytes and strict au
       assert.equal(s.n("static_rebuild_queue"),3);
     } finally {s.sqlite.close();}
   }
+});
+
+async function generate(s, body, afterCommit) {
+  const operation = slotBatchOperation({ action: "generateSlotsBatch", eventId: "ev-1", body });
+  let step = operation.next();
+  while (!step.done) {
+    const { path, body: request } = step.value;
+    assert.match(path, /^\/api\/manage\/events\/ev-1\/slots\/generate-chunk\?offset=\d+$/);
+    const response = await s.post(request, "ev-1", new URL(path, ORIGIN).search);
+    const receipt = await response.json();
+    if (response.ok) afterCommit?.(receipt);
+    step = operation.next(response.ok ? receipt : null);
+  }
+  return step.value;
+}
+
+test("SA-058: one count plan through 100 and time across chunks preserve order and confirmed totals", async () => {
+  const time = {mode:"time",start_at:"1970-01-01T09:00",end_at:"1970-01-01T09:22",interval_minutes:5};
+  for (const [body, total] of [[countInput(4),4],[{...countInput(100,9999),label_prefix:"枠"},100],[time,4]]) {
+    const s = setup();
+    try {
+      const result = await generate(s, body);
+      assert.deepEqual(result, {ok:true,created:total,completionVerified:true,pendingPublicReflection:true});
+      assert.equal(s.stats.batches, Math.ceil(total/3));
+      assert.equal(s.n("audit_logs"), total);
+      assert.equal(s.n("static_rebuild_queue"), 3);
+      assert.equal(s.n("slots"), total);
+      for (const [index, slot] of s.slots().entries()) {
+        const order = body.mode === "time" ? index : body.start_index + index;
+        assert.equal(slot.sort_order, order);
+        assert.equal(slot.start_time, body.mode === "time" ? index*300 : null);
+        assert.equal(slot.slot_label, body.mode === "time" ? null : (body.label_prefix ?? "No.")+order);
+      }
+    } finally { s.sqlite.close(); }
+  }
+});
+
+test("SA-058: a conflict in the last chunk prevents even the first audit, slot and queue commit", async () => {
+  for (const body of [countInput(4),{mode:"time",start_at:"1970-01-01T09:00",end_at:"1970-01-01T09:20"}]) {
+    const s = setup();
+    try {
+      s.sqlite.exec("INSERT INTO slots(id,event_id,sort_order,start_time,status) VALUES ('old','ev-1',4,900,'reserved')");
+      const result = await generate(s, body);
+      assert.equal(result.ok, false);
+      assert.equal(result.confirmed, 0);
+      assert.equal(s.n("slots"), 1);
+      assert.equal(s.n("audit_logs"), 0);
+      assert.equal(s.n("static_rebuild_queue"), 0);
+    } finally { s.sqlite.close(); }
+  }
+});
+
+test("SA-058: later audit failure stops at confirmed progress without replaying any chunk", async () => {
+  const s = setup();
+  try {
+    const result = await generate(s, countInput(8), () => {
+      s.sqlite.exec("CREATE TRIGGER fail BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT,'audit unavailable'); END");
+    });
+    assert.deepEqual(result, {ok:false,confirmed:3,completionVerified:false,pendingPublicReflection:true});
+    assert.equal(s.stats.batches, 2);
+    assert.equal(s.n("slots"), 3);
+    assert.equal(s.n("audit_logs"), 3);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-058: invalid offsets and unconfirmed prefixes cannot skip to a later chunk", async () => {
+  const s = setup();
+  try {
+    for (const offset of ["", "-1", "1", "3.0", "6", "0&offset=3"]) {
+      assert.equal((await s.post(countInput(4),"ev-1","?offset="+offset)).status, 400);
+    }
+    assert.equal((await s.post(countInput(4),"ev-1","?offset=3")).status, 409);
+    assert.equal(s.n("slots"), 0);
+    assert.equal(s.n("audit_logs"), 0);
+    assert.equal(s.n("static_rebuild_queue"), 0);
+  } finally { s.sqlite.close(); }
+});
+
+test("SA-058: a lost receipt stops the operation without retry or inferred success", async () => {
+  const s = setup();
+  try {
+    const operation = slotBatchOperation({action:"generateSlotsBatch",eventId:"ev-1",body:countInput(6)});
+    const first = operation.next();
+    const response = await s.post(first.value.body,"ev-1",new URL(first.value.path,ORIGIN).search);
+    const next = operation.next(await response.json());
+    const last = await s.post(next.value.body,"ev-1",new URL(next.value.path,ORIGIN).search);
+    assert.equal(last.status,200);
+    // The second batch committed, but the caller did not receive its body.
+    assert.deepEqual(operation.next(null),{done:true,value:{
+      ok:false,confirmed:3,completionVerified:false,pendingPublicReflection:true,
+    }});
+    assert.equal(operation.next(await last.json()).done,true);
+    assert.equal(s.stats.batches,2);
+    assert.equal(s.n("slots"),6);
+    assert.equal(s.n("audit_logs"),6);
+  } finally { s.sqlite.close(); }
 });

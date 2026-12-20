@@ -1,14 +1,14 @@
 import { z } from "zod";
 
 /**
- * MIG-0656 (SA-056..064): JSON boundary for the future Hono manage slot writes.
+ * MIG-0656 (SA-056..064): JSON boundary for Hono manage slot writes.
  * The eventId/slotId is supplied by the route and must be checked against the
  * authorized event before touching D1. These schemas do NOT grant permission.
  *
  * CURRENT: src/lib/actions/slot-admin.ts and slot-admin-danger.ts (FormData).
  * Unlike FormData's z.coerce.number(), JSON counts are actual numbers; bool,
  * null and numeric strings must not silently become counts.
- * No route is mounted in this unit.
+ * This module only describes requests and consumes receipts.
  */
 const slotCount = z.number().int().min(1).max(100);
 const slotInterval = z.number().int().min(1).max(1440);
@@ -111,3 +111,78 @@ export const SlotAdminWriteBodySchemas = {
   forceReleaseSubmittedSlot: SlotNoBodySchema,
   releaseSubmittedVideoKeepReservation: SlotNoBodySchema,
 } as const;
+
+type SlotBatchRequest = { path: string; body?: Readonly<SlotGenerateBody> };
+type SlotBatchResult =
+  | { ok: true; created: number; completionVerified: true; pendingPublicReflection: boolean }
+  | { ok: false; confirmed: number; completionVerified: false; pendingPublicReflection: boolean };
+
+const generationReceipt = z.object({
+  ok: z.literal(true),
+  offset: z.number().int().min(0).max(99),
+  total: slotCount,
+  createdThisChunk: z.number().int().min(1).max(3),
+  completionVerified: z.boolean(),
+  pendingPublicReflection: z.boolean(),
+});
+const deletionReceipt = z.object({
+  ok: z.literal(true),
+  deletedThisChunk: z.number().int().min(0).max(3),
+  moreAtSnapshot: z.boolean(),
+  completionVerified: z.boolean(),
+  pendingPublicReflection: z.boolean(),
+});
+
+/**
+ * One uninterrupted CURRENT operation. Yield one POST at a time to the
+ * authenticated caller. Supply only its direct 200 JSON receipt, or null
+ * on failure/unknown outcome. No dispatch, replay or persistent resume here.
+ * Drop the iterator on cancellation or a change of user/event.
+ */
+export function* slotBatchOperation(input:
+  | { action: "generateSlotsBatch"; eventId: string; body: unknown }
+  | { action: "deleteAvailableSlots"; eventId: string }
+): Generator<SlotBatchRequest, SlotBatchResult, unknown> {
+  let confirmed = 0;
+  let pendingPublicReflection = false;
+  const stop = () => ({ ok: false, confirmed, completionVerified: false, pendingPublicReflection } as const);
+  const eventId = input.eventId;
+  if (typeof eventId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(eventId)) return stop();
+  const base = `/api/manage/events/${eventId}/slots`;
+  if (input.action === "generateSlotsBatch") {
+    const parsed = SlotGenerateBodySchema.safeParse(input.body);
+    if (!parsed.success) return stop();
+    const body = Object.freeze(parsed.data);
+    let total = body.mode === "count" ? body.count : undefined;
+    do {
+      const receipt = generationReceipt.safeParse(yield {
+        path: `${base}/generate-chunk?offset=${confirmed}`, body,
+      });
+      if (!receipt.success) return stop();
+      const chunk = receipt.data;
+      total ??= chunk.total;
+      if (chunk.offset !== confirmed || chunk.total !== total ||
+          chunk.createdThisChunk !== Math.min(3, total - confirmed) ||
+          chunk.completionVerified !== (total <= 3)) return stop();
+      confirmed += chunk.createdThisChunk;
+      pendingPublicReflection ||= chunk.pendingPublicReflection;
+    } while (confirmed < total);
+  } else if (input.action === "deleteAvailableSlots") {
+    for (;;) {
+      const receipt = deletionReceipt.safeParse(yield { path: `${base}/delete-available-chunk` });
+      if (!receipt.success) return stop();
+      const chunk = receipt.data;
+      if (chunk.deletedThisChunk === 0) {
+        if (!chunk.completionVerified || chunk.moreAtSnapshot || chunk.pendingPublicReflection) return stop();
+        break;
+      }
+      if (chunk.completionVerified || (chunk.moreAtSnapshot && chunk.deletedThisChunk !== 3)) return stop();
+      confirmed += chunk.deletedThisChunk;
+      pendingPublicReflection ||= chunk.pendingPublicReflection;
+    }
+  } else {
+    return stop();
+  }
+  // CURRENT reports the deletion total under the historical name "created".
+  return { ok: true, created: confirmed, completionVerified: true, pendingPublicReflection };
+}

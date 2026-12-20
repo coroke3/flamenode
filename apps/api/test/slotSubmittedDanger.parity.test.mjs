@@ -1,3 +1,4 @@
+import { slotBatchOperation } from "@flamenode/contracts";
 import { canonicalSlotAuditSnapshotJson } from "./helpers/slotAuditSnapshot.mjs";
 // MIG-0656 U03f: real Hono candidate + SQLite D1 batch, still UNMOUNTED.
 import test from "node:test";
@@ -170,6 +171,33 @@ test("MIG-0656: all nine mounted slot writes use three pre-reads and one audited
       s.sqlite.close();
     }
   }
+});
+
+test("SA-058/059: complete both operations through the real parent with one batch per POST", async () => {
+  const s = setup({realParent:true, count:0});
+  try {
+    for (const input of [
+      {action:"generateSlotsBatch", body:{mode:"count",count:7}},
+      {action:"deleteAvailableSlots"},
+    ]) {
+      const operation = slotBatchOperation({...input, eventId:"ev-1"});
+      let step = operation.next();
+      while (!step.done) {
+        const {path, body} = step.value;
+        const {reads, batches} = s.stats;
+        const response = await s.request("POST", path.replace("/api/manage/events/ev-1/slots",""), body);
+        assert.equal(response.status, 200, await response.clone().text());
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        assert.equal(s.stats.reads - reads, 3);
+        assert.equal(s.stats.batches - batches, 1);
+        step = operation.next(await response.json());
+      }
+      assert.deepEqual(step.value, {ok:true,created:7,completionVerified:true,pendingPublicReflection:true});
+    }
+    assert.equal(s.stats.batches, 7);
+    assert.equal(s.countRows("slots"), 0);
+    assert.deepEqual(countEffects(s), {audits:14,outbox:0,queue:3});
+  } finally { s.sqlite.close(); }
 });
 
 test("SA-056 U03f: 20 submitted slots -> available, complete video strict audit, one DM, three queues, one batch",async()=>{

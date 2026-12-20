@@ -3,7 +3,7 @@
  * manage/index.ts behind the D-15-10 Origin -> Auth.js -> TOS/writeGuard -> DB
  * parent stack; this handler then applies CostGuard and event.slots permission.
  *
- * This is intentionally NOT the all-available-slots API or a retry protocol.
+ * An authorized empty read, rechecked in a read-only batch, ends a live sequence.
  * A caller must never infer all-event completion from moreAtSnapshot=false.
  *
  * One scoped D1 preread and one atomic mutateWithAudit D1 batch with
@@ -11,7 +11,8 @@
  * happen in a read phase or outside the strict audit/Queue transaction.
  */
 import { Hono } from "hono";
-import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
+import { sql } from "@flamenode/server-core/sql";
+import { asBatchRunnable, assertCondition, mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { buildSlotChangeQueueBatch } from "@flamenode/server-core/staticRebuild/hooks";
 import type { AppEnv } from "../../env.ts";
 import { extractSessionToken } from "../../auth/session.ts";
@@ -68,9 +69,24 @@ slotAvailableDeleteChunkRoutes.post("/delete-available-chunk", costGuardMiddlewa
     if (!selection.ok) {
       return c.json({ ok: false, message: selection.message }, 409);
     }
+    const sessionCheck = buildSlotChunkSessionAssertion(user.id, sessionToken);
+    const checks = [
+      buildSlotChunkScopeAssertion({ eventId, actorUserId: user.id, actorRole: user.role, staffJson: read.staff_json }),
+      buildSlotChunkCostGuardAssertion(guard),
+    ];
     if (selection.rows.length === 0) {
-      // Never return an "all deleted" success from a read-time empty snapshot.
-      return c.json({ ok: false, message: "この時点で削除対象の空き枠はありません。" }, 409);
+      // CURRENT stops on an empty SELECT. Recheck both authority and absence
+      // at one point in time, without issuing DML, audits or rebuild intents.
+      if (read.rows_json === null) return c.json({ ok: false, message: WRITE_FAILED }, 503);
+      const empty = assertCondition(sql`NOT EXISTS (
+        SELECT 1 FROM slots WHERE event_id = ${eventId} AND status = 'available'
+      )`);
+      const check = (statement: typeof empty) => asBatchRunnable(db, db.run(statement));
+      await db.batch([check(sessionCheck), ...checks.map(check), check(empty)]);
+      return c.json({
+        ok: true, deletedThisChunk: 0, moreAtSnapshot: false,
+        completionVerified: true, pendingPublicReflection: false,
+      }, 200);
     }
     const plan = buildAvailableDeleteChunkAtomicPlan({ eventId, selection });
     const queue = await buildSlotChangeQueueBatch(db, {
@@ -78,9 +94,8 @@ slotAvailableDeleteChunkRoutes.post("/delete-available-chunk", costGuardMiddlewa
     });
     await mutateWithAudit(db, {
       preMutationAssertions: [
-        db.run(buildSlotChunkSessionAssertion(user.id, sessionToken)),
-        db.run(buildSlotChunkScopeAssertion({ eventId, actorUserId: user.id, actorRole: user.role, staffJson: read.staff_json })),
-        db.run(buildSlotChunkCostGuardAssertion(guard)),
+        db.run(sessionCheck),
+        ...checks.map(statement => db.run(statement)),
         ...plan.preMutationAssertions.map((statement) => db.run(statement)),
       ],
       mutationStatements: [db.run(plan.mutationStatement), ...queue.statements],

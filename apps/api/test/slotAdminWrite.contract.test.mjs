@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   SlotGenerateBodySchema,
+  slotBatchOperation,
   SlotBatchIdsBodySchema,
   SlotBatchLabelsBodySchema,
   SlotNoBodySchema,
@@ -137,4 +138,28 @@ test("MIG-0656 M3: SlotBatchIdsBodySchema bounds raw array size and 64-char trim
   const overMaxRaw = Array.from({ length: 101 }, () => "a");
   assert.equal(SlotBatchIdsBodySchema.safeParse({ slot_ids: overMaxRaw }).success, false);
   assert.equal(SlotBatchLabelsBodySchema.safeParse({ slot_ids: overMaxRaw, label: "ok" }).success, false);
+});
+
+test("SA-058/059: malformed or out-of-sequence receipts stop before another POST", () => {
+  const first = {ok:true,offset:0,total:6,createdThisChunk:3,
+    completionVerified:false,pendingPublicReflection:true};
+  for (const next of [first, {...first,offset:3,total:7}, {...first,offset:3,createdThisChunk:2},
+    {...first,offset:3,completionVerified:true}, {ok:false}, null]) {
+    const operation = slotBatchOperation({action:"generateSlotsBatch",eventId:"ev",body:{mode:"count",count:6}});
+    assert.equal(operation.next().done,false);
+    assert.equal(operation.next(first).done,false);
+    assert.deepEqual(operation.next(next), {done:true,value:{
+      ok:false,confirmed:3,completionVerified:false,pendingPublicReflection:true,
+    }});
+  }
+  const empty = {ok:true,deletedThisChunk:0,completionVerified:true,
+    moreAtSnapshot:false,pendingPublicReflection:false};
+  for (const bad of [{...empty,moreAtSnapshot:true},{...empty,completionVerified:false},
+    {...empty,deletedThisChunk:1},{...empty,pendingPublicReflection:true},null]) {
+    const operation = slotBatchOperation({action:"deleteAvailableSlots",eventId:"ev"});
+    assert.equal(operation.next().done,false);
+    assert.deepEqual(operation.next(bad), {done:true,value:{
+      ok:false,confirmed:0,completionVerified:false,pendingPublicReflection:false,
+    }});
+  }
 });
