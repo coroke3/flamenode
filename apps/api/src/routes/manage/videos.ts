@@ -13,6 +13,12 @@ import { canEditEvent, loadManageSnapshot, manageGate } from "./access.ts";
 // CURRENT lists up to 200 rows; S2 caps a response at 100, so rows 101..200 are read with ?offset= (0..100, clamped).
 const MAX_QUEUE_ROWS = 100;
 const MAX_QUEUE_OFFSET = 100;
+const MAX_QUEUE_WINDOW = MAX_QUEUE_ROWS + MAX_QUEUE_OFFSET;
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 // CURRENT VIDEO_VISIBILITY_GROUPS / normalizeVideoVisibilityFilter / videoVisibilityFilterLabel.
 const GROUPS = [
@@ -69,6 +75,12 @@ export const manageVideosRoutes = new Hono<AppEnv>().get("/", async (c) => {
       `SELECT e.id AS id, e.title AS title, e.accent_color AS accent_color,
          (SELECT COUNT(*) FROM video_events pe INNER JOIN videos pv ON pv.id = pe.video_id
            WHERE pe.event_id = ? AND pv.visibility_status = 'pending') AS pending_count,
+         (SELECT json_group_array(json_array(rev.id, rev.created_at, rev.visibility_status)) FROM (
+            SELECT rv.id AS id, rv.created_at AS created_at, rv.visibility_status AS visibility_status
+            FROM videos rv INNER JOIN video_events rve ON rve.video_id = rv.id
+            WHERE rve.event_id = ?${status ? " AND rv.visibility_status = ?" : ""}
+            ORDER BY rv.created_at DESC, rv.id DESC
+            LIMIT ?) rev) AS revision_entries,
          (SELECT json_group_array(json_object('id', q.id, 'title', q.title, 'source_type', q.source_type,
               'youtube_video_id', q.youtube_video_id, 'display_name', q.display_name, 'visibility_status', q.visibility_status,
               'created_at', q.created_at, 'stage_questions', json(q.stage_questions), 'required_missing', q.required_missing)) FROM (
@@ -81,14 +93,34 @@ export const manageVideosRoutes = new Hono<AppEnv>().get("/", async (c) => {
             LIMIT ? OFFSET ?) q) AS queue
        FROM events e WHERE e.id = ? LIMIT 1`,
     )
-    .bind(eventId, ...summary.params, eventId, ...(status ? [status] : []), MAX_QUEUE_ROWS, offset, eventId)
-    .first<{ id: string; title: string; accent_color: string | null; pending_count: number; queue: string | null }>();
+    .bind(
+      eventId,
+      eventId,
+      ...(status ? [status] : []),
+      MAX_QUEUE_WINDOW,
+      ...summary.params,
+      eventId,
+      ...(status ? [status] : []),
+      MAX_QUEUE_ROWS,
+      offset,
+      eventId,
+    )
+    .first<{
+      id: string;
+      title: string;
+      accent_color: string | null;
+      pending_count: number;
+      revision_entries: string | null;
+      queue: string | null;
+    }>();
   if (!row) return c.json({ error: "Not Found" }, 404);
 
   const rows: ManageVideoQueueRow[] = parseJsonColumn<RawRow[]>(row.queue, []).map((r) => {
     const { stage_questions, required_missing, ...rest } = r;
     return { ...rest, ...finishReviewSummary({ stage_questions, required_missing }) };
   });
+  const revisionEntries = parseJsonColumn<Array<[string, number, string]>>(row.revision_entries, []);
+  const listRevision = await sha256Hex(JSON.stringify(revisionEntries));
   const body: ManageVideosResponse = {
     isAdmin: snapshot.isAdmin,
     event: { id: row.id, title: row.title, accent_color: row.accent_color },
@@ -99,6 +131,7 @@ export const manageVideosRoutes = new Hono<AppEnv>().get("/", async (c) => {
     isReviewFilter: groupForFilter(statusFilter) === "review",
     offset,
     pageSize: MAX_QUEUE_ROWS,
+    listRevision,
     rows,
   };
   return c.json(body);

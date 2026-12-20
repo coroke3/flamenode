@@ -1046,6 +1046,11 @@ if (runUnderRootTsx(import.meta.url)) {
       const summary = summaries.get(row.id);
       return { ...row, stage_permission_summary: summary?.stage_permission_summary ?? "—", required_unanswered_count: summary?.required_unanswered_count ?? 0 };
     });
+    const revisionDigest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(JSON.stringify(baseRows.map((r) => [r.id, r.created_at, r.visibility_status]))),
+    );
+    const listRevision = Array.from(new Uint8Array(revisionDigest), (b) => b.toString(16).padStart(2, "0")).join("");
     return {
       isAdmin: snapshot.isAdmin,
       event: { id: ev.id, title: ev.title, accent_color: ev.accent_color },
@@ -1056,6 +1061,7 @@ if (runUnderRootTsx(import.meta.url)) {
       isReviewFilter: (statusFilter ? labels.videoVisibilityGroupForFilter(statusFilter) : null) === "review",
       offset,
       pageSize: 100,
+      listRevision,
       rows: rows.slice(offset, offset + 100),
     };
   }
@@ -1089,6 +1095,35 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal((await call("/api/manage/events/evB/videos", "tok-owner")).status, 404);
     const stage5 = await call("/api/manage/events/evStage5/videos?status=all", "tok-admin");
     assert.equal(stage5.status, 503, "more than 4 stage questions -> video_stage_answer_read_limit_exceeded (CURRENT throws)");
+  });
+
+  test("T-videos-revision: same-count concurrent swap across page boundary changes listRevision", async () => {
+    const swapSqlite = createSqlite();
+    seed(swapSqlite);
+    // Raise evQueue pending count above 100 (from 90 to 102) while leaving vq116 public for the older swap.
+    swapSqlite.prepare("UPDATE videos SET visibility_status = 'pending' WHERE id IN ('vq000','vq004','vq008','vq012','vq016','vq020','vq024','vq028','vq032','vq036','vq040','vq044')").run();
+    const callSwap = async (path) => {
+      const d1 = createD1(swapSqlite);
+      const res = await app.request(path, { method: "GET", headers: cookie("tok-admin") }, { DB: d1, AUTH_SECRET: "test-secret" });
+      assert.equal(d1.stats.writes, 0);
+      assert.ok(d1.stats.statements <= 3);
+      return { status: res.status, body: await res.json() };
+    };
+    const p1Before = await callSwap("/api/manage/events/evQueue/videos?status=review&offset=0");
+    const p2Before = await callSwap("/api/manage/events/evQueue/videos?status=review&offset=100");
+    assert.equal(p1Before.status, 200);
+    assert.equal(p2Before.status, 200);
+    assert.equal(p1Before.body.pendingCount, 102);
+    assert.equal(p1Before.body.rows.length, 100);
+    assert.equal(p2Before.body.rows.length, 2);
+    assert.equal(p1Before.body.listRevision, p2Before.body.listRevision);
+    // Swap one pending video on page 1 to public and one older public video (vq116) to pending: pendingCount stays 102.
+    swapSqlite.prepare("UPDATE videos SET visibility_status = 'public' WHERE id = 'vq000'").run();
+    swapSqlite.prepare("UPDATE videos SET visibility_status = 'pending' WHERE id = 'vq116'").run();
+    const p2After = await callSwap("/api/manage/events/evQueue/videos?status=review&offset=100");
+    assert.equal(p2After.status, 200);
+    assert.equal(p2After.body.pendingCount, p1Before.body.pendingCount);
+    assert.notEqual(p2After.body.listRevision, p1Before.body.listRevision);
   });
 
   // app/(manage)/manage/events/[id]/videos/[videoId]/page.tsx
