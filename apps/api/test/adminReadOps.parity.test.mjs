@@ -2842,6 +2842,28 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("S2 integrity: audit payload fails closed with 503 on non-TEXT or NUL-containing payload columns", async () => {
+    const id = "a-payload-non-text-or-nul";
+    ins("audit_logs", {
+      id, table_name: "corrupt", target_id: "payload-guard", operation: "UPDATE",
+      actor_user_id: "u_carol", created_at: T0 + 9001,
+      before_json: Buffer.from("secret-blob"),
+      after_json: "prefix\u0000suffix",
+      inverse_patch_json: Buffer.from([0xff, 0xfe, 0x00]),
+    });
+    try {
+      for (const field of ["before", "after", "inverse"]) {
+        const res = await call("/api/admin-read/audit/" + id + "/payload/" + field + "?offset=0", ADMIN);
+        assert.equal(res.status, 503, field);
+        assert.deepEqual(res.body, { error: "unavailable" }, field);
+        assert.equal(res.stats.statements, 2, field);
+        assert.equal(res.stats.writes, 0, field);
+      }
+    } finally {
+      sqlite.prepare("DELETE FROM audit_logs WHERE id = ?").run(id);
+    }
+  });
+
   test("S2 budget: audit payload out-of-range offsets cannot wrap the SQLite substr start", async () => {
     const id = "a-payload-offset-bound";
     const values = { before: "abcdef", after: "あ🚀z".repeat(4_001), inverse: "" };

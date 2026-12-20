@@ -2178,12 +2178,19 @@ adminAuditRoutes.get("/:id/payload/:field", async (c) => {
   const offset = Number.isSafeInteger(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
   const column = PAYLOAD_COLUMNS[field];
   const row = await c.env.DB.prepare(
-    "SELECT length(" + column + ") AS total, substr(" + column + ", ?, ?) AS chunk FROM audit_logs WHERE id = ? LIMIT 1",
+    "SELECT typeof(" + column + ") AS storage_type," +
+    " CASE WHEN typeof(" + column + ") = 'text' THEN CASE WHEN instr(CAST(" + column + " AS BLOB), X'00') > 0 THEN 1 ELSE 0 END ELSE NULL END AS invalid_text," +
+    " CASE WHEN typeof(" + column + ") = 'text' AND instr(CAST(" + column + " AS BLOB), X'00') = 0 THEN length(" + column + ") ELSE NULL END AS total," +
+    " substr(CASE WHEN typeof(" + column + ") = 'text' AND instr(CAST(" + column + " AS BLOB), X'00') = 0 THEN " + column + " ELSE '' END, ?, ?) AS chunk" +
+    " FROM audit_logs WHERE id = ? LIMIT 1",
   )
     .bind(Math.min(offset, MAX_PAYLOAD_SQL_START - 1) + 1, PAYLOAD_CHUNK_CHARS, c.req.param("id"))
-    .first<{ total: number | null; chunk: string | null }>();
+    .first<{ storage_type: string; invalid_text: number | null; total: number | null; chunk: string | null }>();
   // Unknown id and SQL NULL payload both mean "nothing to show" (CURRENT renders "(null)").
-  if (!row || row.total == null) return c.json(NOT_FOUND, 404);
+  if (!row || row.storage_type === "null") return c.json(NOT_FOUND, 404);
+  if (row.storage_type !== "text" || row.invalid_text !== 0 || row.total == null) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   const body: AdminAuditPayloadChunkResponse = {
     field,
     total: row.total,
