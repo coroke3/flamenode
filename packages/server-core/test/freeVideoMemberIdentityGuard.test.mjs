@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
+import { normalizeXId } from "@flamenode/domain/xid";
 import { createSqlite, insert } from "../../../apps/api/test/support/personalHarness.mjs";
 import { buildFreeVideoMemberIdentityGuardSql } from "../src/video/freeVideoMemberIdentityGuard.ts";
 import { D1_MAX_BIND_PARAMETERS } from "../src/audit/mutateBudget.ts";
@@ -56,6 +57,28 @@ test("MIG-0651 identity CAS: normalization-only collision cannot create a second
     }
     insert(db, "x_users", {id:"existing", x_name:"Exact canonical", approval_status:"approved"});
     assertGuard(db, rows, false, "even exact PK races invalidate the strict pending CREATE audit");
+  } finally { db.close(); }
+});
+
+test("MIG-0651 identity CAS: legacy spellings veto only matching pending profiles", () => {
+  const db = createSqlite();
+  try {
+    const pending = identity("skye", "skye", true);
+    const whitespace = Array.from({ length: 0x10000 }, (_, i) => String.fromCharCode(i))
+      .filter(ch => ch.trim() === "");
+    const spellings = [
+      ...whitespace.flatMap(ch => [ch + "@@SKYE", "Skye" + ch]),
+      "sKye", "\t@SKYE\uFEFF", "sKyes", "skye\tother", "\u3000@sky", "skye\u200b",
+    ];
+    for (const id of spellings) {
+      const allowed = normalizeXId(id) !== "skye";
+      insert(db, "x_users", { id, x_name: "Legacy", approval_status: "approved" });
+      assertGuard(db, pending, allowed, "direct " + JSON.stringify(id));
+      db.prepare("DELETE FROM x_users WHERE id=?").run(id);
+      insert(db, "x_user_aliases", { alias_x_id: id, x_user_id: "target" });
+      assertGuard(db, pending, allowed, "alias " + JSON.stringify(id));
+      db.prepare("DELETE FROM x_user_aliases WHERE alias_x_id=?").run(id);
+    }
   } finally { db.close(); }
 });
 

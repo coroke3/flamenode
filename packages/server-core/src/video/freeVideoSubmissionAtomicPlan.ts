@@ -78,9 +78,8 @@ export function buildFreeVideoSubmissionAtomicPlan(
   // Recheck the authenticated Active X on the SAME D1 batch as creation.
   // This prevents a concurrent ban, active-X switch, link revocation or
   // approval downgrade from committing with a stale request-time guard.
-  // This batch-time assertion also mirrors CURRENT's TOS gate; a request
-  // that passed an earlier guard must fail if consent is revoked or the user
-  // is required to re-accept a newer terms version before commit.
+  // Keep the explicit reaccept veto, but publication alone need not change
+  // the user row. Repeat writeOrigin's latest-major check in this statement.
   const activeXAssertion = db.run(sql`
     SELECT CASE WHEN EXISTS (
       SELECT 1 FROM ${users}
@@ -94,6 +93,27 @@ export function buildFreeVideoSubmissionAtomicPlan(
         AND COALESCE(${users.is_banned}, 0) = 0
         AND ${users.is_tos_accepted} = 1
         AND COALESCE(${users.terms_reaccept_required}, 0) <> 1
+        AND NOT EXISTS (
+          SELECT 1 FROM (
+            SELECT id, published_at FROM terms_versions
+            WHERE severity = 'major' AND published_at IS NOT NULL
+            ORDER BY published_at DESC, updated_at DESC LIMIT 1
+          ) required_major
+          WHERE required_major.published_at <> 0
+            AND NOT EXISTS (
+              SELECT 1 FROM terms_versions accepted
+              WHERE accepted.id = ${users.accepted_terms_version_id}
+                AND accepted.published_at IS NOT NULL
+                AND (accepted.id = required_major.id OR accepted.published_at > required_major.published_at)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM user_tos_consents consent
+              JOIN terms_versions agreed ON agreed.id = consent.terms_version_id
+              WHERE consent.user_id = ${users.id}
+                AND agreed.published_at IS NOT NULL
+                AND (agreed.id = required_major.id OR agreed.published_at > required_major.published_at)
+            )
+        )
         AND ${xUsers.approval_status} = 'approved'
     )
     -- CURRENT rejects a YouTube ID used by any non-voided video.

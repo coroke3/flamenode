@@ -883,6 +883,94 @@ if (runUnderRootTsx(import.meta.url)) {
     }
   });
 
+  test("T04 SA-086: recheck the latest published major terms inside the audited batch", async () => {
+    for (const { scenario, published = 200, severity = "major", mirror, consent, consentUser = "u_owner", allowed } of [
+      { scenario: "new major", allowed: false },
+      { scenario: "same timestamp, newer revision", published: 100, allowed: false },
+      { scenario: "accepted mirror", mirror: "new", allowed: true },
+      { scenario: "consent history", consent: "new", allowed: true },
+      { scenario: "later minor consent", consent: "later", allowed: true },
+      { scenario: "other user's consent", consentUser: "u_notos", consent: "new", allowed: false },
+      { scenario: "unpublished major", published: null, allowed: true },
+      { scenario: "minor only", severity: "minor", allowed: true },
+    ]) {
+      const w = seedWorld();
+      const wakes = [];
+      const publish = (id, severity, published_at, updated_at) => insert(w.sqlite, "terms_versions", {
+        id, version_label: id, body_markdown: id, created_by_user_id: "u_owner",
+        status: published_at === null ? "draft" : "published", severity, published_at, updated_at,
+      });
+      try {
+        publish("old", "major", 100, 100);
+        w.sqlite.exec("UPDATE user SET accepted_terms_version_id='old' WHERE id='u_owner'");
+        const before = snapshotDb(w.sqlite);
+        const batch = w.d1.batch.bind(w.d1);
+        w.d1.batch = async statements => {
+          // Publishing does not flip the stored terms_reaccept_required flag.
+          publish("new", severity, published, 200);
+          if (mirror) {
+            w.sqlite.prepare("UPDATE user SET accepted_terms_version_id=? WHERE id='u_owner'").run(mirror);
+          }
+          if (consent) {
+            if (consent === "later") publish("later", "minor", 300, 300);
+            insert(w.sqlite, "user_tos_consents", {
+              id: "consent", user_id: consentUser, consent_context: "post", consented_at: 400,
+              terms_version_id: consent,
+            });
+          }
+          return batch(statements);
+        };
+        const form = baseForm();
+        form.set("icon_mode", "upload");
+        form.set("icon_file", new File([buildPng()], "icon.png", { type: "image/png" }));
+        const res = await submitApp(w.d1, "u_owner", w.bucket, wakes)(form);
+        assert.equal(w.d1.stats.batches, 1, scenario);
+        assert.equal(res.status, allowed ? 200 : 409, scenario);
+        if (allowed) {
+          assert.equal(snapshotDb(w.sqlite).videos.length, 1, scenario);
+        } else {
+          assert.deepEqual(snapshotDb(w.sqlite), before, scenario);
+          assert.deepEqual(wakes, [], scenario);
+          assert.deepEqual(w.bucket.deletes, [w.bucket.puts[0].key], scenario);
+          assert.equal(w.bucket.objects.size, 0, scenario);
+        }
+      } finally { w.sqlite.close(); }
+    }
+  });
+
+  test("T04 SA-086: a pending profile cannot shadow a legacy X ID or alias", async () => {
+    for (const [stored, alias, concurrent] of [
+      ["\t@@SKYE", false, false],
+      ["SKYE\r\n", true, false],
+      ["\u00a0@SKYE\u3000", true, true],
+      ["sKye", false, true],
+    ]) {
+      const w = seedWorld();
+      const wakes = [];
+      const seed = () => alias
+        ? insert(w.sqlite, "x_user_aliases", { alias_x_id: stored, x_user_id: "x_canon" })
+        : insert(w.sqlite, "x_users", { id: stored, x_name: "Existing", approval_status: "approved" });
+      try {
+        if (!concurrent) seed();
+        const batch = w.d1.batch.bind(w.d1);
+        let before;
+        w.d1.batch = async statements => {
+          if (concurrent) seed();
+          before = snapshotDb(w.sqlite);
+          return batch(statements);
+        };
+        const form = baseForm();
+        form.set("is_collab", "on");
+        form.set("members_json", JSON.stringify([{ name: "Collaborator", x_user_id: "skye" }]));
+        const res = await submitApp(w.d1, "u_owner", w.bucket, wakes)(form);
+        assert.equal(res.status, 409, JSON.stringify(stored));
+        assert.equal(w.d1.stats.batches, 1);
+        assert.deepEqual(snapshotDb(w.sqlite), before);
+        assert.deepEqual(wakes, []);
+      } finally { w.sqlite.close(); }
+    }
+  });
+
   test("T04: R2 compensation delete when D1 batch fails (YouTube race), plus fail-closed missing BUCKET and invalid image", async () => {
     // 1. Missing BUCKET binding -> 503, 0 D1 batches
     {
