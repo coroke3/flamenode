@@ -237,7 +237,7 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
       : arms.map(([, sql]) => sql);
   return `WITH v AS (SELECT ${selectedVideoColumns.join(", ")} FROM videos WHERE id = ?1 LIMIT 1),
       ev AS (SELECT event_id FROM video_events WHERE video_id = ?1
-             UNION SELECT primary_event_id FROM v WHERE primary_event_id IS NOT NULL),
+             UNION SELECT primary_event_id FROM v WHERE primary_event_id IS NOT NULL AND primary_event_id <> ''),
       staff_attached_ev AS (
         SELECT event_id FROM video_events WHERE video_id = ?1
           AND event_id IS NOT (SELECT primary_event_id FROM v)
