@@ -250,7 +250,7 @@ test("MIG-0650 U03 S3: canonical submitted receipts cost one SELECT across resol
   }
 });
 
-test("MIG-0650 U03 S3: submitted alias snapshot does not fold away inverse reads", async () => {
+test("MIG-0650 U03 S3: bounded ASCII inverse aliases fold into the single submitted SELECT", async () => {
   const f = fixture();
   try {
     f.sqlite.exec(
@@ -263,6 +263,16 @@ test("MIG-0650 U03 S3: submitted alias snapshot does not fold away inverse reads
     f.queries.length = 0;
     const canonical = await canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]);
     assert.deepEqual([...canonical.lookupXIds].sort(), ["new_name", "old_a", "old_b"]);
-    assert.equal(f.queries.length, 3, "initial tagged read plus two existing inverse resolver reads");
+    assert.equal(f.queries.length, 1, "bounded ASCII inverse aliases resolve in the single tagged SELECT");
+    assert.match(f.queries[0], /^select\b/i);
+
+    // >80 inverse aliases safely fall back to chunked resolveCanonicalXUserResolutions
+    f.sqlite.exec("DELETE FROM x_user_aliases;");
+    const ins = f.sqlite.prepare("INSERT INTO x_user_aliases VALUES ('new_name', ?)");
+    for (let i = 0; i < 81; i++) ins.run("old_" + i);
+    f.queries.length = 0;
+    const large = await canonicalizeVideoMemberInputs(f.db, [member("Canonical", "new_name")]);
+    assert.equal(large.lookupXIds.length, 82);
+    assert.equal(f.queries.length, 5, "1 tagged read + 2 chunks x 2 inverse resolver reads");
   } finally { f.sqlite.close(); }
 });

@@ -37,15 +37,21 @@ function isUnsafeXUserResolution(
   );
 }
 
+function sqliteAsciiNormalizedXId(raw: string): string {
+  return raw.replace(/^ +| +$/g, "").replace(/^@+/, "").replace(/^ +| +$/g, "").toLowerCase();
+}
+
 /** Keep the existing 80-ID resolver groups: raw SQL and JS normalization can differ.
- * Tag each group's rows and the original submitted-edge read in one SELECT.
- * The inverse resolver remains separate; this is not full S3 acceptance.
+ * Tag each group's rows, submitted-edge rows, and bounded ASCII inverse-alias
+ * resolver rows in one SELECT. Non-ASCII or >80 inverse sets fall back to
+ * resolveCanonicalXUserResolutions so SQL/JS normalization semantics stay exact.
  */
 async function readSubmittedIdentitySnapshot(db: ServerCoreDb, candidates: readonly string[]) {
   const chunks: string[][] = [];
   for (let offset = 0; offset < candidates.length; offset += 80) {
     chunks.push(candidates.slice(offset, offset + 80));
   }
+  const submitted = JSON.stringify(candidates);
   const arms: SQL[] = [];
   for (const [index, chunk] of chunks.entries()) {
     const ids = sql`(SELECT CAST(value AS TEXT) FROM json_each(${JSON.stringify(chunk)}))`;
@@ -58,31 +64,72 @@ async function readSubmittedIdentitySnapshot(db: ServerCoreDb, candidates: reado
       ON lower(trim(ltrim(trim(u.id), '@'))) = lower(trim(ltrim(trim(a.x_user_id), '@')))
       WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) IN ${ids}`);
   }
-  const submitted = JSON.stringify(candidates);
   arms.push(sql`SELECT 'edge' AS kind, NULL AS chunk_index,
-    a.alias_x_id AS raw_id, a.x_user_id AS target_id, NULL AS approval_status
-    FROM x_user_aliases a
-    WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) IN (
-      SELECT lower(trim(ltrim(trim(CAST(value AS TEXT)), '@'))) FROM json_each(${submitted})
-    ) OR lower(trim(ltrim(trim(a.x_user_id), '@'))) IN (
-      SELECT lower(trim(ltrim(trim(CAST(value AS TEXT)), '@'))) FROM json_each(${submitted})
-    )`);
+    e.raw_id AS raw_id, e.target_id AS target_id, NULL AS approval_status
+    FROM edges e`);
+  arms.push(sql`SELECT 'inv_direct' AS kind, NULL AS chunk_index,
+    u.id AS raw_id, NULL AS target_id, u.approval_status AS approval_status
+    FROM x_users u
+    WHERE (SELECT COUNT(*) FROM inv_ids) BETWEEN 1 AND 80
+      AND lower(trim(ltrim(trim(u.id), '@'))) IN (SELECT xid FROM inv_ids)`);
+  arms.push(sql`SELECT 'inv_alias' AS kind, NULL AS chunk_index,
+    a.alias_x_id AS raw_id, u.id AS target_id, u.approval_status AS approval_status
+    FROM x_user_aliases a LEFT JOIN x_users u
+    ON lower(trim(ltrim(trim(u.id), '@'))) = lower(trim(ltrim(trim(a.x_user_id), '@')))
+    WHERE (SELECT COUNT(*) FROM inv_ids) BETWEEN 1 AND 80
+      AND lower(trim(ltrim(trim(a.alias_x_id), '@'))) IN (SELECT xid FROM inv_ids)`);
   const rows = await db.select({
-    kind: sql<"direct" | "alias" | "edge">`"receipt"."kind"`,
+    kind: sql<"direct" | "alias" | "edge" | "inv_direct" | "inv_alias">`"receipt"."kind"`,
     chunk_index: sql<number | null>`"receipt"."chunk_index"`,
     raw_id: sql<string>`"receipt"."raw_id"`,
     target_id: sql<string | null>`"receipt"."target_id"`,
     approval_status: sql<string | null>`"receipt"."approval_status"`,
-  }).from(sql`(${sql.join(arms, sql` UNION ALL `)}) AS "receipt"`);
+  }).from(sql`(
+    WITH edges AS MATERIALIZED (
+      SELECT a.alias_x_id AS raw_id, a.x_user_id AS target_id
+      FROM x_user_aliases a
+      WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) IN (
+        SELECT lower(trim(ltrim(trim(CAST(value AS TEXT)), '@'))) FROM json_each(${submitted})
+      ) OR lower(trim(ltrim(trim(a.x_user_id), '@'))) IN (
+        SELECT lower(trim(ltrim(trim(CAST(value AS TEXT)), '@'))) FROM json_each(${submitted})
+      )
+    ), inv_ids AS MATERIALIZED (
+      SELECT DISTINCT lower(trim(ltrim(trim(e.raw_id), '@'))) AS xid
+      FROM edges e
+      WHERE typeof(e.raw_id) = 'text'
+        AND length(CAST(e.raw_id AS BLOB)) = length(e.raw_id)
+        AND e.raw_id NOT GLOB '*[^ -~]*'
+        AND lower(trim(ltrim(trim(e.raw_id), '@'))) != ''
+        AND lower(trim(ltrim(trim(e.raw_id), '@'))) NOT IN (
+          SELECT CAST(value AS TEXT) FROM json_each(${submitted})
+        )
+      LIMIT 81
+    )
+    ${sql.join(arms, sql` UNION ALL `)}
+  ) AS "receipt"`);
   // Separate raw edge receipts from per-chunk lifecycle resolution inputs.
   const groups = chunks.map((): {
     directRows: CanonicalDirectResolutionRow[];
     aliases: CanonicalAliasResolutionRow[];
   } => ({ directRows: [], aliases: [] }));
   const aliases: { alias_x_id: string; x_user_id: string | null }[] = [];
+  const inverseDirectRows: CanonicalDirectResolutionRow[] = [];
+  const inverseAliasRows: CanonicalAliasResolutionRow[] = [];
   for (const row of rows) {
     if (row.kind === "edge") {
       aliases.push({ alias_x_id: row.raw_id, x_user_id: row.target_id });
+      continue;
+    }
+    if (row.kind === "inv_direct") {
+      inverseDirectRows.push({ id: row.raw_id, approval_status: row.approval_status });
+      continue;
+    }
+    if (row.kind === "inv_alias") {
+      inverseAliasRows.push({
+        alias_x_id: row.raw_id,
+        target_x_user_id: row.target_id,
+        target_approval_status: row.approval_status,
+      });
       continue;
     }
     const group = row.chunk_index === null ? undefined : groups[row.chunk_index];
@@ -100,7 +147,7 @@ async function readSubmittedIdentitySnapshot(db: ServerCoreDb, candidates: reado
       resolutions.set(candidate, decideCanonicalXUserResolution({ candidate, ...groups[index]! }));
     }
   }
-  return { resolutions, aliases };
+  return { resolutions, aliases, inverseDirectRows, inverseAliasRows };
 }
 
 /**
@@ -161,9 +208,34 @@ export async function canonicalizeVideoMemberInputs(
         .filter((alias) => !resolutions.has(alias)),
     ),
   );
+  const canUseFusedInverse =
+    snapshot !== null &&
+    inverseAliasCandidates.length > 0 &&
+    inverseAliasCandidates.length <= 80 &&
+    inverseAliasCandidates.every(isCanonicalXId) &&
+    aliases.every((row) => {
+      const alias = normalizeXId(row.alias_x_id);
+      if (!alias || resolutions.has(alias)) return true;
+      return (
+        typeof row.alias_x_id === "string" &&
+        !/[^ -~]/.test(row.alias_x_id) &&
+        sqliteAsciiNormalizedXId(row.alias_x_id) === alias
+      );
+    });
   const inverseAliasResolutions = inverseAliasCandidates.length === 0
-    ? new Map()
-    : await resolveCanonicalXUserResolutions(db, inverseAliasCandidates);
+    ? new Map<string, CanonicalXUserResolution>()
+    : canUseFusedInverse
+      ? new Map(
+          inverseAliasCandidates.map((candidate) => [
+            candidate,
+            decideCanonicalXUserResolution({
+              candidate,
+              directRows: snapshot.inverseDirectRows,
+              aliases: snapshot.inverseAliasRows,
+            }),
+          ]),
+        )
+      : await resolveCanonicalXUserResolutions(db, inverseAliasCandidates);
 
   const canonicalByXId = new Map<string, string>();
   for (const candidate of candidates) {
