@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { xUserAccountLinks, xUsers } from "@flamenode/db/schema";
 import type { ServerCoreDb } from "../db.ts";
 
@@ -64,6 +64,14 @@ export async function isApprovedLinkedXUser(
   return Boolean(row);
 }
 
+function approvedOwnerLinkConditions(xUserId: string) {
+  return and(
+    eq(xUserAccountLinks.x_user_id, xUserId),
+    eq(xUserAccountLinks.link_role, "owner"),
+    eq(xUsers.approval_status, "approved"),
+  )!;
+}
+
 /** event owner operability: approved かつ owner role link が1件以上ある X ID。 */
 export async function countOwnerRoleLinksForXUser(
   db: ServerCoreDb,
@@ -74,11 +82,21 @@ export async function countOwnerRoleLinksForXUser(
     .from(xUserAccountLinks)
     .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
     .where(
-      and(
-        eq(xUserAccountLinks.x_user_id, xUserId),
-        eq(xUserAccountLinks.link_role, "owner"),
-        eq(xUsers.approval_status, "approved"),
-      )!,
+      approvedOwnerLinkConditions(xUserId),
     );
   return rows.length;
+}
+
+/** Bounded existence check for callers that need no link count or actor IDs. */
+export async function hasOwnerRoleLinkForXUser(
+  db: ServerCoreDb,
+  xUserId: string,
+): Promise<boolean> {
+  const rows = await db
+    .select({ eligible: sql<number>`1` })
+    .from(xUserAccountLinks)
+    .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
+    .where(approvedOwnerLinkConditions(xUserId))
+    .limit(1);
+  return rows.length !== 0;
 }

@@ -3,7 +3,8 @@ import type { AdminVideoDetailResponse, AdminVideoModerationCase } from "@flamen
 import { formatChapterTime } from "@flamenode/domain/video";
 import type { AppEnv } from "../../env.ts";
 import { stagePermissionJson, reviewSummarySql, type StageQuestion } from "../../lib/videoReviewSummaries.ts";
-import { MAX_JSON_COLUMN_BYTES, parseJsonColumn } from "../personal/context.ts";
+import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
+import { adminReadJsonBody } from "./jsonBody.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/page.tsx + src/lib/admin/videoReviewDetail.ts (fetchVideoReviewDetail)
 // + src/lib/admin/videoReviewAnswer.ts (formatVideoReviewAnswer) + videoModerationCases query.
@@ -14,8 +15,10 @@ const MODERATION_CASES_LIMIT = 20;
 
 /** Work Order U01: a surface over 100 rows or 64 KiB is reported as `truncated` instead of failing the page. */
 function parseSurface<T>(value: unknown): { items: T[]; truncated: boolean } {
-  if (typeof value === "string" && value.length > MAX_JSON_COLUMN_BYTES) return { items: [], truncated: true };
-  const items = parseJsonColumn<T[]>(value, []) ?? [];
+  if (value == null) return { items: [], truncated: false };
+  if (typeof value !== "string") throw new Error("json_column_invalid");
+  if (!isJsonColumnWithinBytes(value)) return { items: [], truncated: true };
+  const items = (JSON.parse(value) as T[] | null) ?? [];
   return { items: items.slice(0, MAX_DETAIL_ROWS), truncated: items.length > MAX_DETAIL_ROWS };
 }
 
@@ -150,13 +153,24 @@ export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) =
 
   const truncated = [eventIds, questions, members, chapters, software].some((surface) => surface.truncated);
 
-  const chaptersByXUserId = new Map<string, string[]>();
+  const chaptersByXUserId = new Map<string, { labels: string[]; joined?: string }>();
   for (const chapter of chapters.items) {
     if (!chapter.x_user_id) continue;
-    const labels = chaptersByXUserId.get(chapter.x_user_id) ?? [];
-    labels.push(`${formatChapterTime(chapter.chapter_time)} ${chapter.chapter_label}`);
-    chaptersByXUserId.set(chapter.x_user_id, labels);
+    let group = chaptersByXUserId.get(chapter.x_user_id);
+    if (!group) {
+      group = { labels: [] };
+      chaptersByXUserId.set(chapter.x_user_id, group);
+    }
+    group.labels.push(`${formatChapterTime(chapter.chapter_time)} ${chapter.chapter_label}`);
   }
+  // CURRENT repeats the same chapter text for members sharing an X ID.
+  // Cache only requested strings; keep every member and every response byte.
+  const chapterText = (xUserId: string | null): string | null => {
+    if (!xUserId) return null;
+    const group = chaptersByXUserId.get(xUserId);
+    if (!group) return null;
+    return (group.joined ??= group.labels.join(", "));
+  };
 
   const openCaseCount = moderationCases.filter((item) => item.status === "open").length;
   const openVoidCaseId =
@@ -192,7 +206,7 @@ export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) =
         role: member.role,
         x_user_id: member.x_user_id,
         is_public_member: member.is_public_member === 1,
-        chapters: member.x_user_id ? (chaptersByXUserId.get(member.x_user_id)?.join(", ") ?? null) : null,
+        chapters: chapterText(member.x_user_id),
       })),
     },
     moderationCases,
@@ -202,5 +216,5 @@ export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) =
     truncated,
   };
 
-  return c.json(body);
+  return c.body(adminReadJsonBody(body), 200, { "Content-Type": "application/json; charset=UTF-8" });
 });

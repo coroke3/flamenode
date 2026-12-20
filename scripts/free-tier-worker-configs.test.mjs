@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget, checkQueueTopology } from "./free-tier-worker-configs.mjs";
+import { parseCronExpressions, parseQueueConsumerBlocks, readWorkerConfigs, checkQueueConsumerBudget, checkQueueTopology, checkStaticAssetsBypassWorker } from "./free-tier-worker-configs.mjs";
 import { WORKER_TARGETS } from "./new-worker-dry-run.mjs";
 
 function withFixture(run) {
@@ -13,6 +13,11 @@ function withFixture(run) {
     fs.mkdirSync(path.join(root, "workers", "unconfigured"));
     fs.writeFileSync(path.join(root, "wrangler.toml"), 'name = "legacy-web"\n');
     fs.writeFileSync(path.join(root, "workers", "current", "wrangler.toml"), 'name = "current"\n');
+    for (const name of ["content-jobs", "fast-jobs", "sync-jobs"]) {
+      const dir = path.join(root, "workers", name);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, "wrangler.toml"), `name = "${name}"\n`);
+    }
     for (const target of WORKER_TARGETS) {
       const configPath = path.join(root, target.config);
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -26,13 +31,44 @@ function withFixture(run) {
   }
 }
 
+test("static asset bypass must be an explicit boolean in the assets table", () => {
+  for (const valid of [
+    "[assets]\nrun_worker_first = false",
+    "  [ assets ] # comment\n  run_worker_first = false # bypass",
+    "[assets]\nrun_worker_first = false\n[vars]\nrun_worker_first = true",
+    "name = \"example\"\n[assets]\nbinding = \"ASSETS\"\nrun_worker_first = false\n[vars]\nrun_worker_first = false",
+  ]) assert.doesNotThrow(() => checkStaticAssetsBypassWorker(valid));
+
+  for (const invalid of [
+    "[assets]\nrun_worker_first = true\n[vars]\nrun_worker_first = false",
+    "[assets]\nbinding = \"ASSETS\"\n[vars]\nrun_worker_first = false",
+    "[assets]\nrun_worker_first = \"false\"",
+    "[assets]\nrun_worker_first = [\"/*\"]\n[vars]\nrun_worker_first = false",
+    "run_worker_first = false\n[assets]\nbinding = \"ASSETS\"",
+    "[vars]\nrun_worker_first = false",
+    "[assets]\n# run_worker_first = false",
+  ]) assert.throws(() => checkStaticAssetsBypassWorker(invalid), /must be explicitly false/);
+
+  assert.throws(() => checkStaticAssetsBypassWorker(
+    "[assets]\nrun_worker_first = true\nrun_worker_first = false",
+  ), /Duplicate Wrangler key/);
+  assert.throws(() => checkStaticAssetsBypassWorker(
+    "[assets]\nrun_worker_first = true\n[assets]\nrun_worker_first = false",
+  ), /Duplicate Wrangler table/);
+});
+
 test("free-tier audit includes CURRENT and all TARGET Worker configs", () => {
   withFixture((root) => {
     const configs = readWorkerConfigs(root);
     const paths = configs.map(({ filePath }) => path.relative(root, filePath).split(path.sep).join("/"));
-    assert.deepEqual(paths, ["wrangler.toml", "workers/current/wrangler.toml", ...WORKER_TARGETS.map((target) => target.config), "apps/ops/wrangler.toml"]);
+    assert.deepEqual(paths, [
+      "wrangler.toml", "workers/content-jobs/wrangler.toml", "workers/current/wrangler.toml",
+      "workers/fast-jobs/wrangler.toml", "workers/sync-jobs/wrangler.toml",
+      ...WORKER_TARGETS.map((target) => target.config), "apps/ops/wrangler.toml",
+    ]);
     assert.deepEqual(configs.map(({ text }) => text.trim()), [
-      'name = "legacy-web"', 'name = "current"', 'name = "site"', 'name = "api"', 'name = "app"', 'name = "ops"',
+      'name = "legacy-web"', 'name = "content-jobs"', 'name = "current"',
+      'name = "fast-jobs"', 'name = "sync-jobs"', 'name = "site"', 'name = "api"', 'name = "app"', 'name = "ops"',
     ]);
   });
 });
@@ -75,6 +111,67 @@ test("missing legacy and Ops templates cannot silently shrink the audited set", 
       assert.throws(() => readWorkerConfigs(root), /ENOENT/);
     });
   }
+});
+
+test("CURRENT Worker templates cannot disappear from the Free Tier audit", () => {
+  for (const name of ["content-jobs", "fast-jobs", "sync-jobs"]) {
+    withFixture(root => {
+      fs.unlinkSync(path.join(root, "workers", name, "wrangler.toml"));
+      assert.throws(() => readWorkerConfigs(root), /ENOENT/);
+    });
+    withFixture(root => {
+      fs.rmSync(path.join(root, "workers", name), { recursive: true });
+      assert.throws(() => readWorkerConfigs(root), /ENOENT/);
+    });
+  }
+});
+
+test("Worker audit rejects nonregular configs and invalid UTF-8", () => {
+  const paths = [
+    "wrangler.toml", "workers/content-jobs/wrangler.toml", "workers/fast-jobs/wrangler.toml",
+    "workers/sync-jobs/wrangler.toml", "workers/current/wrangler.toml",
+    ...WORKER_TARGETS.map(target => target.config), "apps/ops/wrangler.toml",
+  ];
+  for (const relative of paths) {
+    withFixture(root => {
+      fs.writeFileSync(path.join(root, relative), Buffer.from([0xc3, 0x28]));
+      assert.throws(() => readWorkerConfigs(root), /encoded data/);
+    });
+    withFixture(root => {
+      const file = path.join(root, relative);
+      fs.unlinkSync(file);
+      fs.mkdirSync(file);
+      assert.throws(() => readWorkerConfigs(root), /regular file/);
+    });
+  }
+});
+
+test("Worker audit refuses symbolic config files and parent directories", { skip: process.platform === "win32" }, () => {
+  for (const relative of [
+    "wrangler.toml", "workers/fast-jobs/wrangler.toml", "workers/current/wrangler.toml",
+    "apps/api/wrangler.toml", "apps/ops/wrangler.toml",
+  ]) {
+    withFixture(root => {
+      const file = path.join(root, relative);
+      const saved = path.join(root, "saved-config.toml");
+      fs.renameSync(file, saved);
+      fs.symlinkSync(saved, file);
+      assert.throws(() => readWorkerConfigs(root), /regular file/);
+    });
+  }
+  for (const relative of ["workers", "workers/content-jobs", "apps", "apps/api"]) {
+    withFixture(root => {
+      const dir = path.join(root, relative);
+      const saved = path.join(root, "saved-directory");
+      fs.renameSync(dir, saved);
+      fs.symlinkSync(saved, dir, "dir");
+      assert.throws(() => readWorkerConfigs(root), /real directory|Symbolic Worker entry/);
+    });
+  }
+  withFixture(root => {
+    fs.symlinkSync("missing.toml", path.join(root, "workers", "unconfigured", "wrangler.toml"));
+    assert.throws(() => readWorkerConfigs(root), /regular file/);
+  });
 });
 
 const boundedConsumer = [

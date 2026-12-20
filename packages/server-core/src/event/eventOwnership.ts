@@ -1,12 +1,14 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ServerCoreDb } from "../db.ts";
 import { eventStaff } from "@flamenode/db/schema";
 import {
   countOwnerRoleLinksForXUser,
   getApprovedLinkedXUserIds,
+  hasOwnerRoleLinkForXUser,
 } from "../auth/approvedX.ts";
-import { mutateWithAudit } from "../audit/mutate.ts";
+import { assertCondition, mutateWithAudit } from "../audit/mutate.ts";
+import type { PreloadedAuditContext } from "../audit/logger.ts";
 import type { WriteAuditLogInput } from "../audit/types.ts";
 import { generateId } from "../id.ts";
 import {
@@ -243,6 +245,84 @@ export async function validateEventStaffUniqueness(args: {
   });
 }
 
+/**
+ * One-statement coherent actor admission. Actor link_role is intentionally
+ * unrestricted (CURRENT semantics); operability separately requires an
+ * approved canonical owner identity and an owner-role anchor.
+ *
+ * CURRENT compares provider-decoded X IDs exactly. The actual local
+ * Workerd/D1 probe retains raw NUL and suffix bytes (unlike node:sqlite's
+ * prefix decoder). Never turn a distinct legacy identity into owner authority
+ * by stripping a NUL suffix. Keep the canonical owner and its anchor on exact
+ * TEXT equality; the separate self-confirmation/final self-link fence remains
+ * unchanged. Remote-provider and other malformed identity parity stay gated.
+ */
+function actorMayAssignOwnerSql(args: {
+  eventId: string;
+  actorUserId: string;
+}): SQL {
+  return sql`EXISTS (
+    SELECT 1
+    FROM event_staff AS actor_owner
+    INNER JOIN x_users AS actor_xu
+      ON actor_xu.id COLLATE BINARY = actor_owner.x_user_id COLLATE BINARY
+    WHERE actor_owner.event_id = ${args.eventId}
+      AND actor_owner.permission_preset = 'owner'
+      AND typeof(actor_owner.x_user_id) = 'text'
+      AND instr(actor_owner.x_user_id, char(0)) = 0
+      AND typeof(actor_xu.id) = 'text'
+      AND instr(actor_xu.id, char(0)) = 0
+      AND actor_xu.approval_status = 'approved'
+      AND EXISTS (
+        SELECT 1
+        FROM x_user_account_links AS operable_owner_link
+        WHERE operable_owner_link.x_user_id COLLATE BINARY = actor_xu.id COLLATE BINARY
+          AND typeof(operable_owner_link.x_user_id) = 'text'
+          AND instr(operable_owner_link.x_user_id, char(0)) = 0
+          AND typeof(operable_owner_link.link_role) = 'text'
+          AND operable_owner_link.link_role = 'owner'
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM x_user_account_links AS actor_link
+        INNER JOIN x_users AS linked_actor_xu
+          ON linked_actor_xu.id COLLATE BINARY = actor_link.x_user_id COLLATE BINARY
+        WHERE actor_link.auth_user_id COLLATE BINARY = ${args.actorUserId} COLLATE BINARY
+          AND typeof(actor_link.auth_user_id) = 'text'
+          AND instr(actor_link.auth_user_id, char(0)) = 0
+          AND typeof(actor_link.x_user_id) = 'text'
+          AND typeof(linked_actor_xu.id) = 'text'
+          AND linked_actor_xu.approval_status = 'approved'
+          AND instr(actor_link.x_user_id, char(0)) = 0
+          AND CAST(actor_link.x_user_id AS BLOB) = CAST(actor_owner.x_user_id AS BLOB)
+      )
+  )`;
+}
+
+/**
+ * Match CURRENT's exact approved-link membership for the transfer source at
+ * the atomic mutation boundary. Workerd D1 returns complete NUL-containing
+ * TEXT values; never strip a NUL suffix and turn a distinct legacy identity
+ * into self authority. Raw non-round-trippable identities fail closed.
+ */
+export function actorSourceSelfLinkSql(args: {
+  actorUserId: string;
+  sourceXUserId: string;
+}): SQL {
+  return sql`EXISTS (
+    SELECT 1
+    FROM x_user_account_links AS self_link
+    INNER JOIN x_users AS self_xu
+      ON typeof(self_xu.id) = 'text'
+      AND typeof(self_link.x_user_id) = 'text'
+      AND CAST(self_xu.id AS BLOB) = CAST(self_link.x_user_id AS BLOB)
+    WHERE typeof(self_link.auth_user_id) = 'text'
+      AND CAST(self_link.auth_user_id AS BLOB) = CAST(${args.actorUserId} AS BLOB)
+      AND CAST(self_link.x_user_id AS BLOB) = CAST(${args.sourceXUserId} AS BLOB)
+      AND self_xu.approval_status = 'approved'
+  )`;
+}
+
 export async function assertActorMayAssignOwner(args: {
   db: ServerCoreDb;
   eventId: string;
@@ -250,17 +330,14 @@ export async function assertActorMayAssignOwner(args: {
   isSiteAdmin: boolean;
 }): Promise<void> {
   if (args.isSiteAdmin) return;
-  const [owners, linkedXIds] = await Promise.all([
-    getEventOwners(args.db, args.eventId),
-    getApprovedXIdsForUser(args.db, args.actorUserId),
-  ]);
-  const isOwner = owners.some((owner) =>
-    isActorTargetingSelf({
-      target: asOwnershipRow(owner),
-      linkedXIds,
-    }),
-  );
-  if (!isOwner) {
+  const rows = await ownershipPreparationRead(() => args.db
+    .select({
+      eligible: sql<number>`CASE WHEN ${actorMayAssignOwnerSql(args)} THEN 1 ELSE 0 END`,
+    })
+    .from(eventStaff)
+    .where(eq(eventStaff.event_id, args.eventId))
+    .limit(1));
+  if (rows[0]?.eligible !== 1) {
     throw new Error("代表権限を付与できるのはイベント代表者または管理者だけです。");
   }
 }
@@ -795,30 +872,215 @@ export async function buildReplaceEventStaffWithProtection(args: {
   return { afterRows, mutationStatements, expectedMutationChanges, audits };
 }
 
+// SEC-933 transfer-only candidate: compare the audited before-image in the
+// same atomic batch, before either row is modified. Raw TEXT byte equality
+// prevents a decoded or collation-equal value from standing in for a different
+// stored snapshot. Non-round-trippable legacy values fail closed.
+function transferSnapshotMatches(row: EventStaffRow): SQL {
+  const textMatch = (column: SQLWrapper, value: unknown): SQL =>
+    value === null ? sql`${column} IS NULL` :
+      typeof value === "string"
+        ? sql`typeof(${column}) = 'text' AND CAST(${column} AS BLOB) = CAST(${value} AS BLOB)`
+        : sql`0 = 1`;
+  const integerMatch = (column: SQLWrapper, value: unknown): SQL =>
+    value === null ? sql`${column} IS NULL` :
+      typeof value === "number" && Number.isSafeInteger(value)
+        ? sql`typeof(${column}) = 'integer' AND ${column} IS ${value}`
+        : sql`0 = 1`;
+  return sql`(${sql.join([
+    textMatch(eventStaff.id, row.id),
+    textMatch(eventStaff.event_id, row.event_id),
+    textMatch(eventStaff.x_user_id, row.x_user_id),
+    textMatch(eventStaff.display_name, row.display_name),
+    textMatch(eventStaff.permission_preset, row.permission_preset),
+    textMatch(eventStaff.custom_permission_keys_json, row.custom_permission_keys_json),
+    integerMatch(eventStaff.is_public, row.is_public),
+    textMatch(eventStaff.public_role_label, row.public_role_label),
+    textMatch(eventStaff.approved_by_auth_user_id, row.approved_by_auth_user_id),
+    integerMatch(eventStaff.approved_at, row.approved_at),
+    integerMatch(eventStaff.created_at, row.created_at),
+    integerMatch(eventStaff.updated_at, row.updated_at),
+  ], sql` AND `)})`;
+}
+
+export type OwnershipTransferPreparation = {
+  eventId: string;
+  fromStaffId: string;
+  toStaffId: string;
+  actorUserId: string;
+  isSiteAdmin: boolean;
+  actorEligible: boolean;
+  from: EventStaffRow | null;
+  to: EventStaffRow | null;
+};
+
+type OwnershipTransferPreparationQueryRow = {
+  kind: "source" | "target" | "flags";
+  x_user_id: string | null;
+  event_id: string | null;
+  id: string | null;
+  display_name: string | null;
+  permission_preset: string | null;
+  custom_permission_keys_json: string | null;
+  is_public: number | null;
+  public_role_label: string | null;
+  approved_by_auth_user_id: string | null;
+  approved_at: number | null;
+  created_at: number | null;
+  updated_at: number | null;
+  actor_eligible: number | null;
+};
+
+/**
+ * One request-local preflight statement returns actor eligibility and the
+ * exact source/target before-images. The decoded self-link lookup deliberately
+ * follows transfer-input validation; target operability follows self-confirmation.
+ * The final audited batch still rechecks every mutable authorization and snapshot.
+ */
+export async function prepareOwnershipTransfer(args: {
+  db: ServerCoreDb;
+  eventId: string;
+  fromStaffId: string;
+  toStaffId: string;
+  actorUserId: string;
+  isSiteAdmin: boolean;
+}): Promise<OwnershipTransferPreparation> {
+  const actorEligibilitySql = args.isSiteAdmin
+    ? sql.raw("1 = 1")
+    : actorMayAssignOwnerSql(args);
+  const rows = await ownershipPreparationRead(async () => {
+    const result = await args.db.all(sql`
+      WITH
+        source_row AS (
+          SELECT * FROM "event_staff"
+          WHERE "event_id" = ${args.eventId}
+            AND "id" = ${args.fromStaffId}
+          LIMIT 1
+        ),
+        target_row AS (
+          SELECT * FROM "event_staff"
+          WHERE "event_id" = ${args.eventId}
+            AND "id" = ${args.toStaffId}
+          LIMIT 1
+        ),
+        transfer_flags AS (
+          SELECT
+            CASE WHEN ${actorEligibilitySql}
+              THEN 1 ELSE 0 END AS actor_eligible
+        )
+      SELECT
+        'source' AS kind, "x_user_id", "event_id", "id", "display_name",
+        "permission_preset", "custom_permission_keys_json", "is_public",
+        "public_role_label", "approved_by_auth_user_id", "approved_at",
+        "created_at", "updated_at", NULL AS "actor_eligible"
+      FROM source_row
+      UNION ALL
+      SELECT
+        'target' AS kind, "x_user_id", "event_id", "id", "display_name",
+        "permission_preset", "custom_permission_keys_json", "is_public",
+        "public_role_label", "approved_by_auth_user_id", "approved_at",
+        "created_at", "updated_at", NULL AS "actor_eligible"
+      FROM target_row
+      UNION ALL
+      SELECT
+        'flags' AS kind, NULL AS "x_user_id", NULL AS "event_id", NULL AS "id",
+        NULL AS "display_name", NULL AS "permission_preset",
+        NULL AS "custom_permission_keys_json", NULL AS "is_public",
+        NULL AS "public_role_label", NULL AS "approved_by_auth_user_id",
+        NULL AS "approved_at", NULL AS "created_at", NULL AS "updated_at",
+        actor_eligible
+      FROM transfer_flags
+    `);
+    return result as unknown as OwnershipTransferPreparationQueryRow[];
+  });
+
+  const toStaffRow = (row: OwnershipTransferPreparationQueryRow): EventStaffRow => ({
+    id: row.id as EventStaffRow["id"],
+    event_id: row.event_id as EventStaffRow["event_id"],
+    x_user_id: row.x_user_id as EventStaffRow["x_user_id"],
+    display_name: row.display_name as EventStaffRow["display_name"],
+    permission_preset: row.permission_preset as EventStaffRow["permission_preset"],
+    custom_permission_keys_json: row.custom_permission_keys_json as EventStaffRow["custom_permission_keys_json"],
+    is_public: row.is_public as EventStaffRow["is_public"],
+    public_role_label: row.public_role_label as EventStaffRow["public_role_label"],
+    approved_by_auth_user_id: row.approved_by_auth_user_id as EventStaffRow["approved_by_auth_user_id"],
+    approved_at: row.approved_at as EventStaffRow["approved_at"],
+    created_at: row.created_at as EventStaffRow["created_at"],
+    updated_at: row.updated_at as EventStaffRow["updated_at"],
+  });
+  const flags = rows.find((row) => row.kind === "flags");
+  if (!flags) throw new Error("ownership_transfer_preparation_missing_flags");
+  const source = rows.find((row) => row.kind === "source");
+  const target = rows.find((row) => row.kind === "target");
+  return {
+    eventId: args.eventId,
+    fromStaffId: args.fromStaffId,
+    toStaffId: args.toStaffId,
+    actorUserId: args.actorUserId,
+    isSiteAdmin: args.isSiteAdmin,
+    actorEligible: flags.actor_eligible === 1,
+    from: source ? toStaffRow(source) : null,
+    to: target ? toStaffRow(target) : null,
+  };
+}
 export async function transferEventOwnership(args: {
   db: ServerCoreDb;
   eventId: string;
   fromStaffId: string;
   toStaffId: string;
   actorUserId: string;
+  isSiteAdmin: boolean;
   reason: string;
   confirmText: string;
   selfConfirmText?: string | null;
+  /** Same-request audit receipts; omitted/invalid values retain strict D1 fallback. */
+  preloaded?: PreloadedAuditContext;
+  /** Same-request result of prepareOwnershipTransfer; never reuse across requests. */
+  preparation?: OwnershipTransferPreparation;
   context?: string | null;
   now?: number;
 }): Promise<{ transferRunId: string }> {
-  const rows = await ownershipPreparationRead(() => args.db
-    .select()
-    .from(eventStaff)
-    .where(
-      and(
-        eq(eventStaff.event_id, args.eventId),
-        inArray(eventStaff.id, [args.fromStaffId, args.toStaffId]),
-      )!,
-    ));
-  const from = rows.find((row) => row.id === args.fromStaffId) ?? null;
-  const to = rows.find((row) => row.id === args.toStaffId) ?? null;
+  let from: EventStaffRow | null;
+  let to: EventStaffRow | null;
+  if (args.preparation) {
+    const prepared = args.preparation;
+    if (
+      prepared.eventId !== args.eventId ||
+      prepared.fromStaffId !== args.fromStaffId ||
+      prepared.toStaffId !== args.toStaffId ||
+      prepared.actorUserId !== args.actorUserId ||
+      prepared.isSiteAdmin !== args.isSiteAdmin
+    ) {
+      throw new Error("ownership_transfer_preparation_mismatch");
+    }
+    if (!prepared.actorEligible) {
+      throw new Error("代表権限を付与できるのはイベント代表者または管理者だけです。");
+    }
+    from = prepared.from;
+    to = prepared.to;
+  } else {
+    // Direct core callers retain the strict legacy actor-admission and staff
+    // reads. The subsequent self-link and target checks stay after validation.
+    await assertActorMayAssignOwner({
+      db: args.db, eventId: args.eventId, actorUserId: args.actorUserId,
+      isSiteAdmin: args.isSiteAdmin,
+    });
+    const rows = await ownershipPreparationRead(() => args.db
+      .select()
+      .from(eventStaff)
+      .where(
+        and(
+          eq(eventStaff.event_id, args.eventId),
+          inArray(eventStaff.id, [args.fromStaffId, args.toStaffId]),
+        )!,
+      ));
+    from = rows.find((row) => row.id === args.fromStaffId) ?? null;
+    to = rows.find((row) => row.id === args.toStaffId) ?? null;
+  }
 
+  // Preserve CURRENT's observable precedence: validate transfer input before
+  // resolving decoded self membership, then validate self confirmation before
+  // checking target owner operability.
   assertOwnershipTransferInput({
     eventId: args.eventId,
     from: from ? asOwnershipRow(from) : null,
@@ -854,61 +1116,93 @@ export async function transferEventOwnership(args: {
     custom_permission_keys_json: null,
     updated_at: now,
   };
+
+  // This read follows transfer-input and self-confirmation validation.
+  // The final atomic batch independently rechecks target operability.
+  const targetOperable = await ownershipPreparationRead(() =>
+    hasOwnerRoleLinkForXUser(args.db, afterTo.x_user_id));
+  if (!targetOperable) throw new Error(OPERABLE_OWNER_ERROR);
   const context = args.context ?? `ownership-transfer:${transferRunId}`;
+  const actorEligibility = args.isSiteAdmin
+    ? sql`1 = 1`
+    : actorMayAssignOwnerSql(args);
 
-  await assertOperableOwnerX(args.db, afterTo.x_user_id);
+  // The bounded target check already ran after self-confirmation; the
+  // final atomic batch independently rechecks target operability.
 
-  await mutateWithAudit(args.db, {
-    mutationStatements: [args.db.run(sql`
-      UPDATE event_staff
-      SET permission_preset = CASE
-            WHEN id = ${args.toStaffId} THEN 'owner'
-            WHEN id = ${args.fromStaffId} THEN 'manager'
-            ELSE permission_preset
-          END,
-          custom_permission_keys_json = CASE
-            WHEN id IN (${args.toStaffId}, ${args.fromStaffId}) THEN NULL
-            ELSE custom_permission_keys_json
-          END,
-          updated_at = ${now}
-      WHERE event_id = ${args.eventId}
-        AND id IN (${args.fromStaffId}, ${args.toStaffId})
-        AND (SELECT permission_preset FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = 'owner'
-        AND (SELECT updated_at FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = ${from!.updated_at}
-        AND (SELECT updated_at FROM event_staff WHERE id = ${args.toStaffId} AND event_id = ${args.eventId}) = ${to!.updated_at}
-        AND (SELECT COUNT(*) FROM event_staff WHERE event_id = ${args.eventId} AND id IN (${args.fromStaffId}, ${args.toStaffId})) = 2
-        AND ${operableOwnerXSql(afterTo.x_user_id)}
-    `)],
-    expectedMutationChanges: 2,
-    audits: [
-      {
-        table_name: "event_staff",
-        target_id: afterFrom.id,
-        operation: "UPDATE",
-        before: snapshot(from!),
-        after: snapshot(afterFrom),
-        actor_user_id: args.actorUserId,
-        reason: args.reason,
-        context,
-        retention_class: "long_audit",
-        restore_strategy: "update_before",
-        strict: true,
-      },
-      {
-        table_name: "event_staff",
-        target_id: afterTo.id,
-        operation: "UPDATE",
-        before: snapshot(to!),
-        after: snapshot(afterTo),
-        actor_user_id: args.actorUserId,
-        reason: args.reason,
-        context,
-        retention_class: "long_audit",
-        restore_strategy: "update_before",
-        strict: true,
-      },
-    ],
-  });
+  try {
+    await mutateWithAudit(args.db, {
+      preloaded: args.preloaded,
+      preMutationAssertions: [args.db.run(assertCondition(sql`
+        (SELECT COUNT(*) FROM event_staff
+          WHERE event_id = ${args.eventId}
+            AND id IN (${args.fromStaffId}, ${args.toStaffId})
+            AND (${transferSnapshotMatches(from!)} OR ${transferSnapshotMatches(to!)})) = 2
+        -- Match the exact provider-decoded approved-link decision made above.
+        -- Workerd preserves embedded NUL bytes; a prefix match would turn a
+        -- distinct legacy identity into self authority or deny a valid transfer.
+        AND ${actorSourceSelfLinkSql({
+          actorUserId: args.actorUserId,
+          sourceXUserId: from!.x_user_id,
+        })} = ${actorIsFrom ? 1 : 0}
+        -- Recheck current actor eligibility in the same atomic batch.
+        AND ${actorEligibility}
+      `))],
+      mutationStatements: [args.db.run(sql`
+        UPDATE event_staff
+        SET permission_preset = CASE
+              WHEN id = ${args.toStaffId} THEN 'owner'
+              WHEN id = ${args.fromStaffId} THEN 'manager'
+              ELSE permission_preset
+            END,
+            custom_permission_keys_json = CASE
+              WHEN id IN (${args.toStaffId}, ${args.fromStaffId}) THEN NULL
+              ELSE custom_permission_keys_json
+            END,
+            updated_at = ${now}
+        WHERE event_id = ${args.eventId}
+          AND id IN (${args.fromStaffId}, ${args.toStaffId})
+          AND (SELECT permission_preset FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = 'owner'
+          AND (SELECT updated_at FROM event_staff WHERE id = ${args.fromStaffId} AND event_id = ${args.eventId}) = ${from!.updated_at}
+          AND (SELECT updated_at FROM event_staff WHERE id = ${args.toStaffId} AND event_id = ${args.eventId}) = ${to!.updated_at}
+          AND (SELECT COUNT(*) FROM event_staff WHERE event_id = ${args.eventId} AND id IN (${args.fromStaffId}, ${args.toStaffId})) = 2
+          AND ${operableOwnerXSql(afterTo.x_user_id)}
+      `)],
+      expectedMutationChanges: 2,
+      audits: [
+        {
+          table_name: "event_staff",
+          target_id: afterFrom.id,
+          operation: "UPDATE",
+          before: snapshot(from!),
+          after: snapshot(afterFrom),
+          actor_user_id: args.actorUserId,
+          reason: args.reason,
+          context,
+          retention_class: "long_audit",
+          restore_strategy: "update_before",
+          strict: true,
+        },
+        {
+          table_name: "event_staff",
+          target_id: afterTo.id,
+          operation: "UPDATE",
+          before: snapshot(to!),
+          after: snapshot(afterTo),
+          actor_user_id: args.actorUserId,
+          reason: args.reason,
+          context,
+          retention_class: "long_audit",
+          restore_strategy: "update_before",
+          strict: true,
+        },
+      ],
+    });
+  } catch (cause) {
+    // Mutation failures are not trusted domain-input validation errors.
+    // Preserve the cause for diagnostics and CURRENT unstable_rethrow.
+    throw new Error("event ownership transfer mutation failed", { cause });
+  }
 
   return { transferRunId };
 }

@@ -113,9 +113,11 @@ async function maybeResendNotificationWake(
 /** Missing producer binding is a deliberate zero-query no-op. */
 export async function runPageRenderRecoveryStage(
   env: Pick<Env, "DB" | "PAGE_RENDER_QUEUE">,
+  signal?: AbortSignal,
 ): Promise<{ processed?: number; skipped?: number }> {
+  signal?.throwIfAborted();
   if (!env.PAGE_RENDER_QUEUE) return { skipped: 1 };
-  const count = await recoverPendingPageRenders(env.DB, env.PAGE_RENDER_QUEUE);
+  const count = await recoverPendingPageRenders(env.DB, env.PAGE_RENDER_QUEUE, undefined, signal);
   return { processed: count, skipped: count === 0 ? 1 : 0 };
 }
 
@@ -236,7 +238,7 @@ export async function runNotificationRecovery(
               "page-render-recovery",
               async () => {
                 signal?.throwIfAborted();
-                return runPageRenderRecoveryStage(budgetEnv);
+                return runPageRenderRecoveryStage(budgetEnv, signal);
               },
               { commitSha: budgetEnv.BUILD_COMMIT_SHA },
             );

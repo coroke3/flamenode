@@ -5,6 +5,7 @@ import {
   buildEventExportPayload,
   buildEventExportPayloadForFormat,
   buildLegacyEventExportPayload,
+  eventExportBodyMatchesFresh,
 } from "./api/eventExportPayload.ts";
 import { findForbiddenPublicKeys } from "./api/publicDto.ts";
 
@@ -265,6 +266,113 @@ test("旧形式のカスタム回答は互換列を上書きせずprototypeキ�
   assert.deepEqual(findForbiddenPublicKeys(payload), []);
 });
 
+test("公開DTOのcustom_answers_by_keyにprototype予約キーを混入させない", () => {
+  const poisoned = {
+    ...snapshot,
+    videos: [{
+      ...snapshot.videos[0],
+      answers: [
+        { key: "__proto__", label: "proto", answer_text: "bad", answer_json: null, sort_order: 0 },
+        { key: "constructor", label: "ctor", answer_text: "bad", answer_json: null, sort_order: 1 },
+        { key: "prototype", label: "prototype", answer_text: "bad", answer_json: null, sort_order: 2 },
+        { key: "safe_question", label: "safe", answer_text: "kept", answer_json: null, sort_order: 3 },
+      ],
+    }],
+  };
+  for (const payload of [buildEventExportPayload(poisoned), buildLegacyEventExportPayload(poisoned)]) {
+    const video = Array.isArray(payload) ? payload[0] : payload.videos[0];
+    const byKey = video.custom_answers_by_key;
+    for (const reserved of ["__proto__", "constructor", "prototype"]) {
+      assert.equal(Object.prototype.hasOwnProperty.call(byKey, reserved), false, reserved);
+    }
+    assert.equal(byKey.safe_question, "kept");
+    assert.deepEqual(findForbiddenPublicKeys(payload), []);
+  }
+});
+
+
+test("SEC-575: legacy starts preserves member alignment and bounds repeated chapter matching", () => {
+  const base = snapshot.videos[0];
+  // Independent reference of the previous per-member filter/min traversal.
+  function reference(video) {
+    const earliest = chapters => {
+      let time = null;
+      for (const c of chapters) {
+        if (!Number.isFinite(c.chapter_time) || c.chapter_time < 0) continue;
+        time = time == null ? c.chapter_time : Math.min(time, c.chapter_time);
+      }
+      return time == null ? "" : String(time);
+    };
+    if (video.members.length) return video.members.map(member => {
+      const name = member.name.trim();
+      return earliest(video.chapters.filter(c => member.x_user_id
+        ? c.x_user_id === member.x_user_id
+        : c.x_user_id == null && name.length > 0 && c.chapter_label.trim() === name));
+    }).join(",");
+    return video.id.startsWith("legacy_") ? earliest(video.chapters.filter(c =>
+      c.x_user_id == null || (video.creator_x_user_id != null && c.x_user_id === video.creator_x_user_id))) : "";
+  }
+  function check(video) {
+    const payload = buildLegacyEventExportPayload({ ...snapshot, videos: [video] })[0];
+    assert.equal(payload.starts, reference(video));
+    assert.equal(payload.member, video.members.map(m => m.name).join(","));
+    assert.equal(payload.memberid, video.members.map(m => m.x_user_id ? "@" + m.x_user_id : "").join(","));
+    assert.equal(payload.ends, video.members.map(() => "").join(","));
+    return payload;
+  }
+  const ids = [null, "", "x", "X", " x ", "creator", "x\0", "雪", "__proto__", "constructor"];
+  const names = ["", " ", "\t", "\u00a0", " A ", "A", "a", "雪", "\u3000雪\t", "__proto__", "constructor", "A\0"];
+  const times = [0, -0, 1, 12.75, -1, NaN, Infinity, -Infinity, null, "3", 1e21];
+  let seed = 0x5ec575;
+  const rand = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  for (let i = 0; i < 512; i++) {
+    const video = { ...base, id: i % 3 === 0 ? "legacy_fixture" : "ordinary_fixture",
+      creator_x_user_id: ids[rand(ids.length)],
+      members: Array.from({ length: rand(16) }, (_, j) => ({
+        x_user_id: ids[rand(ids.length)], name: names[rand(names.length)], role_label: null, order_index: j,
+      })),
+      chapters: Array.from({ length: rand(32) }, (_, j) => ({
+        id: "ch-" + j, x_user_id: ids[rand(ids.length)], chapter_label: names[rand(names.length)],
+        chapter_time: times[rand(times.length)], note: null,
+      })),
+    };
+    const before = check(video);
+    const after = check({ ...video, chapters: video.chapters.slice().reverse() });
+    assert.deepEqual(after, before, "chapter order does not alter legacy payload");
+  }
+  const directed = { ...base,
+    members: [
+      ["x", " A "], ["X", " A "], [null, " A "], ["", "A"],
+      [null, " "], ["x", "other"], ["no", "A"], [null, "__proto__"],
+    ].map(([x_user_id, name], order_index) => ({ x_user_id, name, order_index, role_label: null })),
+    chapters: [
+      ["x", "not A", 8], ["x", "not A", 0], ["X", "A", 5],
+      [null, "\u00a0A ", 7], ["", "A", 1], [null, "A", NaN],
+      [null, "A", -1], [null, "__proto__", 2],
+    ].map(([x_user_id, chapter_label, chapter_time], i) => ({
+      id: "ch-" + i, x_user_id, chapter_label, chapter_time, note: null,
+    })),
+  };
+  assert.equal(check(directed).starts, "0,5,7,7,,0,,2");
+  // Count visits to chapter identities in the actual legacy payload builder;
+  // avoid a timing assertion, which depends on host load and isn't Workerd CPU.
+  for (const n of [10, 100, 1000]) {
+    let reads = 0;
+    const video = { ...base,
+      members: Array.from({ length: n }, (_, i) => ({
+        x_user_id: "x" + i, name: "member" + i, order_index: i, role_label: null,
+      })),
+      chapters: Array.from({ length: n }, (_, i) => ({
+        id: "ch-" + i, get x_user_id() { reads++; return "x" + i; },
+        chapter_time: i, chapter_label: "member" + i, note: null,
+      })),
+    };
+    const payload = buildLegacyEventExportPayload({ ...snapshot, videos: [video] })[0];
+    assert.equal(payload.starts, Array.from({ length: n }, (_, i) => String(i)).join(","));
+    assert.equal(reads, n, "one chapter identity read per chapter");
+  }
+});
+
 test("形式dispatcherはv5を既定契約のまま保ちlegacyだけ配列へ変換する", () => {
   const v5 = buildEventExportPayloadForFormat(
     snapshot,
@@ -350,8 +458,8 @@ test("イベントAPIはformatなし/v5をv5、legacyを旧形式として受け
   assert.doesNotMatch(route, /s-maxage=60|stale-while-revalidate=60/);
 
   const authCheck = route.indexOf("loadEventExportEvent(db, eventId)");
-  const cacheHitCheck = route.indexOf("const response = await cachedResponse()");
-  assert.ok(authCheck >= 0 && cacheHitCheck > authCheck, "D1公開可否確認をKV HITより先に行う");
+  const cacheHitCheck = route.indexOf("const response = await cachedResponse(body)");
+  assert.ok(authCheck >= 0 && cacheHitCheck > route.indexOf("body = JSON.stringify(payload)"), "D1公開関係行の再生成後にのみCache APIを照合");
 });
 
 test("管理画面はv5を既定にし旧形式互換を明示選択できる", async () => {
@@ -535,4 +643,113 @@ test("イベント公開APIは範囲外Unix時刻をnullまたは空文字へ閉
   assert.equal(legacy.timestamp, "");
   assert.equal(legacy.data, "");
   assert.equal(legacy.time, "");
+});
+
+test("SEC-575 U01: warm v5 HIT compares large raw bodies without reparsing private relation DTOs", () => {
+  const longSnapshot = {
+    ...snapshot,
+    event: { ...snapshot.event, explanation: "public text ".repeat(48_000) },
+  };
+  const earlier = JSON.stringify(buildEventExportPayload(longSnapshot, 1_700_000_100, "scheduled"));
+  const fresh = JSON.stringify(buildEventExportPayload(longSnapshot, 1_700_000_200, "scheduled"));
+  assert.ok(earlier.length > 500_000, "exercise a realistic large payload");
+  const originalParse = JSON.parse;
+  try {
+    JSON.parse = () => { throw new Error("cache comparator must not parse multi-megabyte DTOs"); };
+    assert.equal(eventExportBodyMatchesFresh(earlier, fresh, "v5"), true,
+      "fresh public DTO differs only in generated_at and generated_at_unix");
+    assert.equal(eventExportBodyMatchesFresh(fresh, fresh, "v5"), true,
+      "byte-identical fast path remains available");
+    assert.equal(eventExportBodyMatchesFresh(earlier, fresh, "legacy"), false);
+  } finally {
+    JSON.parse = originalParse;
+  }
+  assert.equal(eventExportBodyMatchesFresh(
+    earlier, fresh.replace('"status":"public"', '"status":"private"'), "v5",
+  ), false, "a public/private relation transition cannot become a HIT");
+  assert.equal(eventExportBodyMatchesFresh(
+    earlier.replace('"generated_at_unix":1700000100', '"generated_at_unix":1.7000001e9'), fresh, "v5",
+  ), false, "noncanonical numeric encodings are rejected");
+  assert.equal(eventExportBodyMatchesFresh(
+    earlier.replace('"generated_at":"2023', '"generated_at":"2022'), fresh, "v5",
+  ), false, "ISO date must agree exactly with the unix provenance");
+  assert.equal(eventExportBodyMatchesFresh(
+    earlier.replace('"schema_version":5', '"schema_version":5,"schema_version":5'), fresh, "v5",
+  ), false, "duplicate JSON keys are rejected without parsing");
+  assert.equal(eventExportBodyMatchesFresh(
+    earlier.replace('"generated_at":', '"unknown":0,"generated_at":'), fresh, "v5",
+  ), false, "unknown or reordered provenance keys are rejected");
+});
+
+test("SEC-575: raw cache with duplicate JSON keys or noncanonical bytes cannot be a HIT", () => {
+  const earlier = JSON.stringify(buildEventExportPayload(snapshot, 1_700_000_100, "scheduled"));
+  const later = JSON.stringify(buildEventExportPayload(snapshot, 1_700_000_200, "scheduled"));
+  assert.match(earlier, /"schema_version":5/);
+  // JSON.parse produces the same object after overwriting the duplicate key.
+  // Serving the raw bytes could expose a different value to another JSON reader.
+  const duplicate = earlier.replace('"schema_version":5', '"schema_version":5,"schema_version":5');
+  assert.notEqual(duplicate, earlier);
+  assert.deepEqual(JSON.parse(duplicate), JSON.parse(earlier));
+  assert.equal(eventExportBodyMatchesFresh(duplicate, later, "v5"), false);
+  assert.equal(eventExportBodyMatchesFresh(earlier, earlier, "v5"), true, "canonical byte-equal payload stays on the fast path");
+  assert.equal(eventExportBodyMatchesFresh(" " + earlier, later, "v5"), false);
+  assert.equal(eventExportBodyMatchesFresh(earlier, later, "v5"), true);
+  const legacy = JSON.stringify(buildLegacyEventExportPayload(snapshot));
+  assert.equal(eventExportBodyMatchesFresh(legacy, legacy, "legacy"), true);
+  assert.equal(eventExportBodyMatchesFresh(" " + legacy, legacy, "legacy"), false);
+});
+
+test("SEC-575: v5 cached payload tolerates generation timestamp only, never changed public data", () => {
+  const earlier = JSON.stringify(buildEventExportPayload(snapshot, 1_700_000_100, "scheduled"));
+  const later = JSON.stringify(buildEventExportPayload(snapshot, 1_700_000_200, "scheduled"));
+  assert.equal(eventExportBodyMatchesFresh(earlier, later, "v5"), true);
+  const changed = JSON.parse(later);
+  changed.event.title = "private revoked content";
+  assert.equal(eventExportBodyMatchesFresh(earlier, JSON.stringify(changed), "v5"), false);
+  changed.event.title = snapshot.event.title;
+  changed.event.public_staff = [];
+  assert.equal(eventExportBodyMatchesFresh(earlier, JSON.stringify(changed), "v5"), false);
+  assert.equal(eventExportBodyMatchesFresh('not-json', later, "v5"), false);
+  assert.equal(eventExportBodyMatchesFresh(earlier, later, "legacy"), false);
+  const forged = JSON.parse(earlier);
+  forged.generated_at = "not-a-timestamp";
+  assert.equal(eventExportBodyMatchesFresh(JSON.stringify(forged), later, "v5"), false,
+    "cached provenance must parse as a valid timestamp");
+  forged.generated_at = new Date((forged.generated_at_unix + 1) * 1000).toISOString();
+  assert.equal(eventExportBodyMatchesFresh(JSON.stringify(forged), later, "v5"), false,
+    "cached ISO timestamp and unix timestamp must agree");
+  const forgedFresh = JSON.parse(later);
+  forgedFresh.generated_at = "invalid";
+  assert.equal(eventExportBodyMatchesFresh(earlier, JSON.stringify(forgedFresh), "v5"), false,
+    "fresh DTO provenance mismatch must fail closed");
+});
+
+test("SEC-575: scheduled cache generation provenance must agree with the envelope timestamp", () => {
+  const bodyAt = second => JSON.stringify({
+    schema_version:5, format:"flamenode-event-export",
+    generated_at:new Date(second*1000).toISOString(), generated_at_unix:second,
+    update_mode:"scheduled", event:{id:"public-event"}, videos:[],
+  });
+  const now=1700000200, earlier=bodyAt(now-120), fresh=bodyAt(now);
+  for(const second of [0,now-3599,now-120,now]) {
+    const body=bodyAt(second);
+    assert.equal(eventExportBodyMatchesFresh(body,fresh,"v5",second),true);
+    assert.equal(eventExportBodyMatchesFresh(body,body,"v5",second),true);
+    for(const other of [second-1,second+1,second+0.5,NaN,Infinity,-Infinity,-1,Number.MAX_SAFE_INTEGER+1]) {
+      assert.equal(eventExportBodyMatchesFresh(body,fresh,"v5",other),false);
+      assert.equal(eventExportBodyMatchesFresh(body,body,"v5",other),false);
+    }
+  }
+  assert.equal(eventExportBodyMatchesFresh(earlier,fresh,"v5"),true);
+  assert.equal(eventExportBodyMatchesFresh(fresh,fresh,"v5"),true);
+  assert.equal(eventExportBodyMatchesFresh(earlier,fresh,"v5",now),false);
+  assert.equal(eventExportBodyMatchesFresh(bodyAt(now+60),fresh,"v5",now),false);
+  assert.equal(eventExportBodyMatchesFresh(earlier,fresh.replace('"videos":[]','"videos":[1]'),"v5",now-120),false);
+  const invalid=fresh.replace('"generated_at_unix":1700000200','"generated_at_unix":1.7000002e9');
+  assert.equal(eventExportBodyMatchesFresh(invalid,invalid,"v5",now),false);
+  const legacy='[{"id":"public-event"}]';
+  for(const second of [0,now-120,now])assert.equal(eventExportBodyMatchesFresh(legacy,legacy,"legacy",second),true);
+  for(const second of [-1,now-0.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1])assert.equal(eventExportBodyMatchesFresh(legacy,legacy,"legacy",second),false);
+  assert.equal(eventExportBodyMatchesFresh(legacy,legacy,"legacy"),true);
+  assert.equal(eventExportBodyMatchesFresh(legacy,"[]","legacy",now),false);
 });

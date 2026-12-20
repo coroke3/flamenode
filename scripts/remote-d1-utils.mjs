@@ -73,13 +73,25 @@ export function isWranglerExecutionSummary(row) {
   );
 }
 
-export function parseWranglerD1Json(output) {
+export function parseWranglerD1Json(output, { requireSuccessfulSingleStatement = false } = {}) {
   const trimmed = String(output).trim();
   const jsonStart = trimmed.indexOf("[");
   if (jsonStart < 0) {
     throw new Error("Unexpected wrangler d1 execute output.");
   }
   const parsed = JSON.parse(trimmed.slice(jsonStart));
+  // A cutover preflight needs a positive receipt for its one SELECT, not
+  // merely an apparently valid row in the first of several result envelopes.
+  if (requireSuccessfulSingleStatement) {
+    const receipt = Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : null;
+    if (!receipt || receipt.success !== true || receipt.error != null ||
+        (receipt.errors != null && (!Array.isArray(receipt.errors) || receipt.errors.length !== 0)) ||
+        !Array.isArray(receipt.results)) {
+      throw new Error("Unexpected single-statement D1 execution receipt.");
+    }
+    // Keep every returned row for the caller's exact aggregate-shape check.
+    return receipt.results;
+  }
   const results = parsed?.[0]?.results ?? parsed?.results ?? null;
   if (!Array.isArray(results)) {
     throw new Error("Unexpected wrangler d1 execute output.");
@@ -95,7 +107,7 @@ export function resolveWranglerCli(root = process.cwd()) {
   return path.join(root, "node_modules", "wrangler", "bin", "wrangler.js");
 }
 
-export function runRemoteD1Command(sql, { scriptName, root = process.cwd() }) {
+export function runRemoteD1Command(sql, { scriptName, root = process.cwd(), redactFailureDetails = false, requireSuccessfulSingleStatement = false }) {
   const databaseTarget = resolveRemoteD1ExecuteTarget(root);
   const normalized = normalizeRemoteD1Sql(sql);
   const wranglerCli = resolveWranglerCli(root);
@@ -116,18 +128,23 @@ export function runRemoteD1Command(sql, { scriptName, root = process.cwd() }) {
         cwd: root,
         encoding: "utf8",
         maxBuffer: 16 * 1024 * 1024,
+        // Explicit pipes prevent execFileSync from echoing child stderr before
+        // a privacy-sensitive caller can report its own fixed failure message.
+        ...(redactFailureDetails ? { stdio: "pipe" } : {}),
       },
     );
-    return parseWranglerD1Json(output);
+    return parseWranglerD1Json(output, { requireSuccessfulSingleStatement });
   } catch (error) {
-    console.error(
-      `[${scriptName}] remote D1 query failed: ${formatCommandFailure(error)}`,
-    );
+    if (!redactFailureDetails) {
+      console.error(
+        `[${scriptName}] remote D1 query failed: ${formatCommandFailure(error)}`,
+      );
+    }
     throw error;
   }
 }
 
-export function runRemoteD1File(sqlPath, { scriptName, root = process.cwd() }) {
+export function runRemoteD1File(sqlPath, { scriptName, root = process.cwd(), redactFailureDetails = false, requireSuccessfulSingleStatement = false }) {
   const sql = normalizeRemoteD1Sql(fs.readFileSync(sqlPath, "utf8"));
-  return runRemoteD1Command(sql, { scriptName, root });
+  return runRemoteD1Command(sql, { scriptName, root, redactFailureDetails, requireSuccessfulSingleStatement });
 }

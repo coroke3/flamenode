@@ -283,8 +283,11 @@ public CPU amplification endpoint; it does **not** prove any workerd CPU limit.
 
 - Runs the existing CURRENT-parity producers with local SQLite fixtures and writes all public snapshot kinds and a manifest in a temporary directory.
 - Exposes `FLAMENODE_SNAPSHOT_DIR`, `FLAMENODE_SNAPSHOT_MANIFEST_FILE` and `FLAMENODE_SNAPSHOT_GENERATION` only to the Astro and static build-budget child processes, then verifies the output. D1/R2 read tokens are removed from these child processes' environments.
+- Treat all four managed snapshot environment names (including `FLAMENODE_RULES_SNAPSHOT_FILE`) case-insensitively when replacing inherited values. Only canonical uppercase names are emitted; a build without a rules artifact emits no rules-path spelling. This avoids a stale path on Windows and makes injected environments deterministic. Host-independent regression covers mixed casing and consecutive builds; verify actual Windows child behavior separately.
+- The D1 default-reader JSON transport requires a boolean `done` and no terminal `value` on EOF. Malformed completion is a failed read, even after a parseable prefix; consumed byte accounting remains diagnostic and the failed scope's row totals stay unknown. No retry or extra remote statement.
 - Reports the number of snapshot keys, bytes, D1 SELECT statements and build elapsed milliseconds as a JSON line. This is a **local/CI result**, not Workers Builds or production timing. Absent trending is a hard build failure.
 - The work item `MIG-0509.md` keeps live-build measurements separate from local simulation. File-count/budget checks cannot substitute for production data.
+- Windows launch: invoke the fixed site-build command via explicit `cmd.exe /d /s /c`; Unix-like hosts keep direct `npm`. Generic subprocess execution remains `shell:false`; no snapshot path, caller arguments or credential values are interpolated into command text. Run `node --test --experimental-strip-types scripts/migration-build-public-site.test.mjs` on Node 22, then run the above local-fixture command from the repository root on Windows and Linux. Accept launcher compatibility only if the actual child exits 0, Astro emits `apps/site/dist`, static-asset preflight succeeds, and the parent emits its JSON build receipt; a failed child must stop before the budget check or optional R2 publish. The command-selection regression is host-independent; actual Windows build execution and provider measurements remain separate NOT_RUN gates until evidenced.
 
 ## 5. How the build reads D1
 
@@ -357,6 +360,23 @@ Owner-only checkpoint, after explicit permission:
 4. Recompute the `MAX_DATA_BUILDS_PER_DAY` and `MIN_BUILD_INTERVAL_MS` constants against the actual 80% Workers Builds Free-plan budget; stop if one build is ≥4 minutes or exceeds the approved constraints. This is an owner/lead review, not automatic CI completion.
 5. Only after reviewed results and separate production approval may anyone consider a build project or Route cutover; this PR does not request or execute that change.
 
+### Capacity receipt interpretation (build-only; no additional D1 requests)
+
+For each approved nonproduction `--d1-api` run, preserve the exact `buildPublicSite` JSON report alongside the run timestamp and commit SHA. The receipt fields added by the capacity-report follow-up are interpreted as follows:
+
+- `d1Statements`: total D1 REST statements for the build; the existing hard ceiling remains 200.
+- `d1ResponseBytes`: sum of decoded D1 REST response-body bytes consumed by Fetch. It excludes HTTP headers and is not a compressed-wire/network-transfer measurement. It must be a nonnegative safe integer for `--d1-api`; `null` is expected for `--sqlite` / `--sql-dump` and must never be rewritten as zero.
+- `d1ReadReceipts`: fixed scope labels plus statement count, total response bytes and largest response body in that scope. Reconcile `sum(statements) = d1Statements` and `sum(responseBytes) = d1ResponseBytes`. `maxResponseBytes` is a per-scope maximum, not an additive value. Keep these labels-only receipts; do not add SQL, bind values, credentials or row contents.
+- `mirrorTables`: for each table, `statements = pageRows.length` and `rows = sum(pageRows)`. Retain the terminal zero-row page when a table's row count is an exact multiple of the page size; it proves the keyset scan reached the end.
+- Record `elapsedMs` (whole build) and `buildElapsedMs` (site-build portion) separately, along with the existing Static Assets report, snapshot key count, total snapshot bytes and largest snapshot object.
+- `staticAssetCapacity80` in the build JSON reports the per-build 80% target explicitly: `maxFiles: 16000`, the remaining margin (negative when over), and `WITHIN_TARGET` / `OVER_TARGET`. This is deliberately separate from `staticAssets.status`, whose legacy local preflight warning begins at 18,000 and hard quota is 20,000. Therefore `staticAssets.status: OK` does **not** prove the 16,000-file target; inspect `staticAssetCapacity80.status` for every run. Even `WITHIN_TARGET` is only a local file-count result, not account-wide Free Tier or five-run acceptance.
+
+A local SQLite report is only a regression fixture: its `d1ResponseBytes: null` and empty D1 receipt list are not live capacity evidence. These receipts add no D1 queries and do not measure R2 Class A writes, R2 request traffic, Queue/KV operations or Worker CPU; capture those independently from the approved nonproduction environment. Do not infer a Free Tier PASS from D1 bytes or CI alone.
+
+The producer attempts to close every SQLite connection it creates (tracking, event/video mirror, isolated event-index tracking and local CLI source/scratch) on success or failure. Borrowed programmatic databases remain caller-owned. Failed migrations/copies close partially initialized connections; a successful build with failed cleanup is rejected before the CLI writes snapshot output. This is a local resource-lifetime invariant, not a provider CPU or capacity receipt.
+
+The five-run capacity gate remains: every nonproduction run must finish below 4 minutes, stay within the 200-statement D1 ceiling and the existing per-response body cap, and keep Static Assets at or below 16,000 files (80% of 20,000). Reconcile all receipt totals for every run; stop on any missing/inconsistent receipt or exceeded limit. R2 Class A, Queue, KV and CPU acceptance remain separate measured gates.
+
 **Current validation state:** MIG-0509 (code task) is DONE in PR #469 (2026-11-02 integration). The historical [2026-11-12 read-only owner receipt](https://github.com/coroke3/flamenode/pull/436#issuecomment-6818537955) records production `0065` applied. The 5 Workers Builds measurements and credential setup remain separate owner follow-ups (see `OPEN_DECISIONS.md` D-11 follow-up B, `work-items/MIG-0509.md` and [MIG-0410](../work-items/MIG-0410.md)); this code integration neither performs them nor changes scheduler/production authorization.
 
 ## 6. Sizing from the production counts (one read-only count, 2026-10-18)
@@ -423,3 +443,17 @@ a missing page remains 503 until a build publishes it. Stale-generation HTML
 is served by identity and may still request a deduplicated rebuild while old
 R2 objects exist. Activation requires verifying gateway volume against the budget.
 
+
+
+## D1 row-count receipt (per build; not account-wide)
+
+The D1 REST query response includes `meta.rows_read` and `meta.rows_written`. The snapshot build records these values per fixed read scope and exposes aggregate `d1RowsRead` / `d1RowsWritten` in the build report. A missing or malformed metric makes that aggregate `null`; it is never substituted with zero. A read-only snapshot query that reports non-zero `rows_written` is rejected.
+
+Workers Free D1 includes **5,000,000 rows read/day** and **100,000 rows written/day**, shared across the account's D1 databases and reset at 00:00 UTC. A snapshot-build receipt measures only this build; it is not a full account/day total and cannot establish that the daily account budget is within limits. Reconcile with D1 Metrics / Row Metrics or GraphQL Analytics before accepting the daily budget. No real production D1 query was issued by this code change.
+
+### In-flight / failed D1 read receipts and pre-build capture (2026-12-04; held candidate)
+
+- Source/test commit: `34717a9489d3c5abcdbba289e444f301557788da` on exact published Draft #970 HEAD `ff23cb5248aa9aa5b553c35c7863e759f8fa018f`. Per-scope row totals are unknown (null) while an admitted read is in flight, including when concurrent reads settle out of order. A failed admitted read permanently makes both row metrics unknown for that scope for the current reader; later successes do not restore a partial count. No new D1 requests, retry, writes, or quota changes.
+- Validate/copy row receipts and compute totals before Astro or an explicitly injected R2 publisher. Present malformed counts or any positive write count are rejected; absent metrics and aggregate overflow stay null. The historical injected receipt format may omit row counts. This is a focused row-evidence change; full local/remote provenance, marker-bracket, snapshot/byte/asset/publisher admission and #968 independent bind integration are separately held in the cumulative candidate, not established by this patch.
+- Executed actual extracted reader, capture and aggregate code (targeted TypeScript erasure; synthetic transport/parser/policy adapters): 304 assertions PASS, including 14 predecessor false-complete pending/failed observations reproduced. The full permanent regression callbacks, installed native suite, real Astro/D1/R2/Workerd, exact candidate CI and provider usage are NOT_RUN.
+- Reproduce after owner reconciliation with the prior cumulative candidate: `node --test --experimental-strip-types apps/site/scripts/readPublicData.test.mjs scripts/migration-build-public-site.test.mjs scripts/migration-snapshot-producers.test.mjs apps/site/scripts/publishApiArtifacts.test.mjs` and repository migration-doc/type checks. Verify successful and failed concurrent reads (including reversed settlements), missing/overflow metrics, positive writes and mutation after child start. Failed admission must execute no Astro, capacity check or optional R2 publication. On authorized nonproduction runs retain five actual build receipts, duration <4 min each, static asset count <=16,000, largest object <=25 MiB and actual D1/R2 request/row counters. Reconcile the same completed UTC day with account metrics/billing; null is never zero or PASS. Separate real CPU, Queue/Cron, visibility, provider and owner/Lead gates remain in force. No production token, deployment, configuration or remote resource change.

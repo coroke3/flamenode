@@ -28,7 +28,15 @@ test("approved X membership stays below D1 bind limits for large link sets", () 
 test("event ownership は approved helper を使う", () => {
   const source = read("packages/server-core/src/event/eventOwnership.ts");
   assert.match(source, /getApprovedLinkedXUserIds/);
+  assert.match(source, /countOwnerRoleLinksForXUser\(db, xUserId\)/);
+  assert.match(source, /operableOwnerXSql\(afterTo\.x_user_id\)/);
+  assert.match(source, /hasOwnerRoleLinkForXUser\(args\.db, afterTo\.x_user_id\)/);
   assert.doesNotMatch(source, /from\(xUserAccountLinks\)/);
+  const helper = read("packages/server-core/src/auth/approvedX.ts");
+  const bounded = helper.slice(helper.indexOf("export async function hasOwnerRoleLinkForXUser("));
+  assert.match(bounded, /select\(\{ eligible: sql<number>`1` \}\)/);
+  assert.match(bounded, /where\(approvedOwnerLinkConditions\(xUserId\)\)/);
+  assert.match(bounded, /\.limit\(1\)/);
 });
 
 test("ownership.getApprovedXIds は approved helper へ委譲する", () => {

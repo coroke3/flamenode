@@ -1,4 +1,4 @@
-import { MAX_JSON_COLUMN_BYTES } from "../context.ts";
+import { isJsonColumnWithinBytes } from "../context.ts";
 
 // MIG-0623: every Entry page reads its page data with ONE D1 statement (ZERO_1102 S2: session + context + data = 3).
 // The statement is a UNION ALL of arms; each arm yields rows `(k, j)` where `j` is ONE json_object (<= 64 KiB) and
@@ -20,7 +20,7 @@ export async function loadArmRows(statement: D1PreparedStatement): Promise<ArmRo
   if (results.length > MAX_DATA_ROWS) throw new Error("entry_rows_exceeded");
   const arms: ArmRows = new Map();
   for (const row of results) {
-    if (typeof row.j !== "string" || row.j.length > MAX_JSON_COLUMN_BYTES) {
+    if (!isJsonColumnWithinBytes(row.j)) {
       throw new Error("json_column_invalid");
     }
     const list = arms.get(row.k) ?? [];

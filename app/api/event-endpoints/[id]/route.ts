@@ -9,6 +9,7 @@ import {
 } from "@/lib/api/eventExportData";
 import {
   buildEventExportPayloadForFormat,
+  eventExportBodyMatchesFresh,
   type EventExportFormat,
   type EventExportUpdateMode,
 } from "@/lib/api/eventExportPayload";
@@ -181,6 +182,7 @@ async function readCachedPayload(
   eventId: string,
   format: EventExportFormat,
   cacheTtlSeconds: number,
+  freshBody: string,
 ): Promise<string | null> {
   const envelope = coercePublicJsonCacheEnvelope(
     await readPublicJsonCache<unknown>(cacheKey, { bypassIsolate: true }),
@@ -195,6 +197,14 @@ async function readCachedPayload(
   const cached = envelope.payload.body;
   const metadata = envelope.payload.metadata;
   if (!cached) return null;
+
+  // A stale or poisoned body cannot be served. Compare against the already
+  // validated fresh representation before parsing/walking a potentially
+  // large cached DTO. Matching bodies still pass the existing DTO fence.
+  if (!eventExportBodyMatchesFresh(cached, freshBody, format, envelope.stored_at)) {
+    await deletePublicJsonCaches([cacheKey]);
+    return null;
+  }
 
   // Cache API entries are serialized, untrusted data: a matching metadata
   // marker is not a proof of the body's contents. Validate even on a HIT.
@@ -220,12 +230,16 @@ async function readCachedPayload(
     assertNoForbiddenKeys(parsed);
     return cached;
   } catch (error) {
-    console.warn("[event-export-api] invalid cached payload evicted", {
-      eventId,
-      cacheKey,
-      format,
-      error: safeEventExportErrorSummary(error),
-    });
+    try {
+      console.warn("[event-export-api] invalid cached payload evicted", {
+        eventId,
+        cacheKey,
+        format,
+        error: safeEventExportErrorSummary(error),
+      });
+    } catch {
+      // Diagnostics must not prevent eviction and fresh-response fallback.
+    }
     // D1からの再生成を優先する（deletePublicJsonCaches は失敗を握りつぶす）。
     await deletePublicJsonCaches([cacheKey]);
     return null;
@@ -308,24 +322,26 @@ export async function GET(
     refreshMinutes,
   );
   const usePayloadCache = updateMode === "scheduled";
-  const cachedResponse = async (): Promise<Response | null> => {
+  // Cache is an optimization, not the authority for video/staff visibility.
+  // Require a full fresh snapshot and compare serialized public DTO before HIT.
+  const cachedResponse = async (freshBody: string): Promise<Response | null> => {
     if (!usePayloadCache) return null;
     const cached = await readCachedPayload(
       payloadCacheKey,
       eventId,
       format,
       refreshMinutes * 60,
+      freshBody,
     );
-    return cached === null
-      ? null
-      : exportResponse(
-          req,
-          cached,
-          format,
-          updateMode,
-          refreshMinutes,
-          "HIT",
-        );
+    if (cached === null) return null;
+    return exportResponse(
+      req,
+      cached,
+      format,
+      updateMode,
+      refreshMinutes,
+      "HIT",
+    );
   };
 
   // Cache APIのpositive cacheを公開認可の正本にしない。payload HIT前にも必ずD1を確認する。
@@ -349,31 +365,13 @@ export async function GET(
     return notFoundResponse(req);
   }
 
-  if (usePayloadCache) {
-    const response = await cachedResponse();
-    if (response) return response;
-  }
-
+  // A fresh snapshot must validate every private video/staff transition.
   // realtimeはD1公開判定を毎request行った後に限り、同一isolate内の5秒間だけ
   // 直前に組み立て済みのbody(string)を再利用する。Cache-Control/BYPASSは不変。
   const microCacheKey =
     updateMode === "realtime"
       ? `export:${eventId}:${format}:${prefetchedEvent?.updated_at ?? ""}`
       : null;
-  if (microCacheKey) {
-    const coalesced = isolateMicroCacheGet(microCacheKey);
-    if (coalesced !== null) {
-      return exportResponse(
-        req,
-        coalesced,
-        format,
-        updateMode,
-        refreshMinutes,
-        "BYPASS",
-      );
-    }
-  }
-
   const generatedAt = Math.floor(Date.now() / 1000);
   let snapshot: Awaited<ReturnType<typeof loadEventExportSnapshot>>;
   try {
@@ -396,20 +394,27 @@ export async function GET(
   }
   let body: string | null = null;
   if (snapshot) {
-    const payload = buildEventExportPayloadForFormat(
-      snapshot,
-      format,
-      generatedAt,
-      updateMode,
-    );
+    // A fresh public representation is required before any cache access.
+    // Projection and serialization can fail as well as the forbidden-key fence.
     try {
-      assertNoForbiddenKeys(payload);
-    } catch (error) {
-      console.error("[event-export-api] public payload boundary failed", {
-        eventId,
+      const payload = buildEventExportPayloadForFormat(
+        snapshot,
         format,
-        error: safeEventExportErrorSummary(error),
-      });
+        generatedAt,
+        updateMode,
+      );
+      assertNoForbiddenKeys(payload);
+      body = JSON.stringify(payload);
+    } catch (error) {
+      try {
+        console.error("[event-export-api] public payload boundary failed", {
+          eventId,
+          format,
+          error: safeEventExportErrorSummary(error),
+        });
+      } catch {
+        // Diagnostic failure must not replace the fail-closed response.
+      }
       return publicJsonResponse(
         req,
         { error: "public_payload_unavailable" },
@@ -417,11 +422,21 @@ export async function GET(
         503,
       );
     }
-    body = JSON.stringify(payload);
   }
 
   if (body === null) {
     return notFoundResponse(req);
+  }
+
+  if (usePayloadCache) {
+    const response = await cachedResponse(body);
+    if (response) return response;
+  }
+  if (microCacheKey) {
+    const coalesced = isolateMicroCacheGet(microCacheKey);
+    if (coalesced !== null && eventExportBodyMatchesFresh(coalesced, body, format)) {
+      return exportResponse(req, coalesced, format, updateMode, refreshMinutes, "BYPASS");
+    }
   }
 
   if (usePayloadCache) {

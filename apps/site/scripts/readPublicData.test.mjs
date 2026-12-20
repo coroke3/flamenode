@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   buildEventsIndexData,
+  openD1HttpReader,
   EVENTS_INDEX_MAX_ROWS,
   EVENT_GROUP_MAX_ROWS,
   EVENT_GROUP_EVENT_MAX_PER_GROUP,
@@ -281,6 +282,58 @@ describe("readPublicData", () => {
       if (family === "staff") assert.deepEqual(valid[0].public_operator_names, ["Operator"]);
       else assert.deepEqual(valid[0].events[0].public_operator_names, ["Operator"]);
     }
+  });
+
+  it("SEC-558: enrichment checks parent membership and partition caps before using results", async () => {
+    const events = [{ id: "ev-a" }, { id: "ev-b" }];
+    const groups = [{ id: "g-a" }, { id: "g-b" }];
+    const staff = (event_id, i = 0) => ({ event_id, display_name: "Name " + i });
+    const junction = (group_id, i = 0) => ({ group_id, id: "event-" + i, start_time: i });
+    function adapter(receipts) {
+      const calls = [];
+      const db = { prepare(sql) {
+        const family = sql.includes("ranked_public_staff") ? "staff"
+          : sql.includes("ranked_group_events") ? "junction"
+          : sql.includes("FROM event_groups") ? "group" : "unexpected";
+        assert.notEqual(family, "unexpected");
+        let params = [];
+        const stmt = { bind(...args) { params = args; return stmt; }, async all() {
+          calls.push({ family, params });
+          const result = receipts[family];
+          return { results: typeof result === "function" ? result(params) : result ?? (family === "group" ? groups : []) };
+        } };
+        return stmt;
+      } };
+      return { db, calls };
+    }
+    for (const id of ["unrequested", " ev-a", "ev-a ", "", null, 1, undefined]) {
+      const { db } = adapter({ staff: [staff(id)] });
+      await assert.rejects(MIGRATED.attachPublicOperatorNames(db, events), /invalid staff parent receipt/);
+    }
+    for (const rows of [
+      Array.from({ length: 21 }, (_, i) => staff("ev-a", i)),
+      Array.from({ length: 21 }, () => staff("ev-a")),
+    ]) {
+      await assert.rejects(MIGRATED.attachPublicOperatorNames(adapter({ staff: rows }).db, events), /invalid staff parent receipt/);
+    }
+    const manyEvents = Array.from({ length: 91 }, (_, i) => ({ id: "ev-" + i }));
+    const wrongChunk = adapter({ staff: [staff("ev-90")] });
+    await assert.rejects(MIGRATED.attachPublicOperatorNames(wrongChunk.db, manyEvents), /invalid staff parent receipt/);
+    assert.equal(wrongChunk.calls.length, 1, "stop before the next chunk");
+    const validStaff = adapter({ staff: events.flatMap(e => Array.from({ length: 20 }, (_, i) => staff(e.id, i))) });
+    assert.deepEqual((await MIGRATED.attachPublicOperatorNames(validStaff.db, events)).map(e => e.public_operator_names.length), [20, 20]);
+    const validChunks = adapter({ staff: params => params.slice(0, -1).map(id => staff(id)) });
+    assert.equal((await MIGRATED.attachPublicOperatorNames(validChunks.db, manyEvents)).length, 91);
+    assert.deepEqual(validChunks.calls.map(c => c.params.length), [91, 2]);
+    for (const [id, count] of [["foreign", 1], [" g-a", 1], ["g-a ", 1], ["", 1], [null, 1], [1, 1], [undefined, 1], ["g-a", 21]]) {
+      const { db, calls } = adapter({ junction: Array.from({ length: count }, (_, i) => junction(id, i)) });
+      await assert.rejects(MIGRATED.readEventGroupSections(db), /invalid junction parent receipt/);
+      assert.deepEqual(calls.map(c => c.family), ["group", "junction"], "no enrichment reads on invalid junction");
+    }
+    const validJunction = adapter({ junction: groups.flatMap((g, n) =>
+      Array.from({ length: 20 }, (_, i) => junction(g.id, n * 20 + i))) });
+    assert.deepEqual((await MIGRATED.readEventGroupSections(validJunction.db)).map(g => g.events.length), [20, 20]);
+    assert.deepEqual(validJunction.calls.map(c => c.family), ["group", "junction", "staff"]);
   });
 
   it("T03: generic adapter rejects malformed count/list receipts without treating them as empty", async () => {
@@ -1605,6 +1658,203 @@ describe("readPublicData option A: D1 REST API with a read-only token (no networ
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("D1 JSON reader requires an explicit complete default-reader EOF", async () => {
+    const prefix = new TextEncoder().encode('{"success":true}');
+    const invalid = [null, undefined, [], {}, {done:1}, {done:"false"},
+      {done:true,value:new Uint8Array(0)}, {done:true,value:prefix},
+      {done:false,value:null}, {done:false,value:"not bytes"}];
+    for (const terminal of invalid) {
+      for (const cleanup of ["resolve","reject","throw","pending"]) {
+        let reads=0,cancels=0,releases=0,bytes=[];
+        const response={body:{getReader(){return {
+          async read(){return ++reads===1?{done:false,value:prefix}:terminal;},
+          cancel(){cancels++;if(cleanup==="reject")return Promise.reject(Error("private"));
+            if(cleanup==="throw")throw Error("private");
+            if(cleanup==="pending")return new Promise(()=>{});
+            return Promise.resolve();},
+          releaseLock(){releases++;},
+        };}}};
+        assert.equal(await MIGRATED.readD1HttpJsonResponse(response,1024,n=>bytes.push(n)),null);
+        assert.deepEqual([reads,cancels,releases],[2,1,1]);
+        assert.deepEqual(bytes,[prefix.byteLength]);
+      }
+    }
+    for(const terminal of [{done:true},{done:true,value:undefined}]){
+      let reads=0,cancels=0,releases=0,bytes=[];
+      const response={body:{getReader(){return {
+        async read(){return ++reads===1?{done:false,value:prefix}:terminal;},
+        async cancel(){cancels++;},releaseLock(){releases++;},
+      };}}};
+      assert.deepEqual(await MIGRATED.readD1HttpJsonResponse(response,1024,n=>bytes.push(n)),{success:true});
+      assert.deepEqual([reads,cancels,releases],[2,0,1]);
+      assert.deepEqual(bytes,[prefix.byteLength]);
+    }
+  });
+
+  it("D1 JSON byte admission uses actual view length and backing bytes", async () => {
+    const encoder = new TextEncoder();
+    const raw = encoder.encode('{"ok":true} trailing');
+    const prefix = encoder.encode('{"ok":true}');
+    const run = async (chunks, cap) => {
+      let reads=0,cancels=0,releases=0;
+      const bytes=[];
+      const response={body:{getReader(){return {
+        async read(){const i=reads++;return i<chunks.length?{done:false,value:chunks[i]}:{done:true};},
+        cancel(){cancels++;return new Promise(()=>{});},
+        releaseLock(){releases++;},
+      };}}};
+      const result=await MIGRATED.readD1HttpJsonResponse(response,cap,n=>bytes.push(n));
+      return {result,bytes,reads,cancels,releases};
+    };
+    for(const make of [
+      bytes=>new Uint8Array(bytes),
+      bytes=>Buffer.from(bytes),
+      bytes=>new Uint8Array([0,...bytes,0]).subarray(1,bytes.length+1),
+    ]){
+      for(const shadow of [0,prefix.length,raw.length+1,NaN,-1,"11"]){
+        const corrupt=make(raw);
+        Object.defineProperty(corrupt,"byteLength",{value:shadow});
+        Object.defineProperty(corrupt,"subarray",{value:()=>prefix});
+        const overflow=await run([corrupt],prefix.length);
+        assert.deepEqual(overflow,{result:null,bytes:[raw.length],reads:1,cancels:1,releases:1});
+        const complete=await run([corrupt],raw.length);
+        assert.deepEqual(complete,{result:null,bytes:[raw.length],reads:2,cancels:0,releases:1});
+        const valid=make(prefix);
+        Object.defineProperty(valid,"byteLength",{get(){throw Error("shadow length");}});
+        Object.defineProperty(valid,"byteOffset",{value:0});
+        Object.defineProperty(valid,"buffer",{value:new ArrayBuffer(0)});
+        Object.defineProperty(valid,"subarray",{value(){throw Error("shadow subarray");}});
+        assert.deepEqual(await run([valid],prefix.length),
+          {result:{ok:true},bytes:[prefix.length],reads:2,cancels:0,releases:1});
+      }
+    }
+    for(const invalid of [Object.create(Uint8Array.prototype),new Uint16Array(2),
+      Object.assign(Object.create(null),{[Symbol.toStringTag]:"Uint8Array",byteLength:2})]){
+      assert.deepEqual(await run([invalid],100),
+        {result:null,bytes:[0],reads:1,cancels:1,releases:1});
+    }
+    const detached=encoder.encode('{"ok":true}');
+    structuredClone(detached.buffer,{transfer:[detached.buffer]});
+    assert.deepEqual(await run([detached],100),
+      {result:null,bytes:[0],reads:1,cancels:1,releases:1});
+    const body=new ReadableStream({start(controller){
+      const view=encoder.encode('{"ok":true}');
+      Object.defineProperty(view,"byteLength",{value:1});
+      controller.enqueue(view);controller.close();
+    }});
+    const consumed=[];
+    assert.deepEqual(await MIGRATED.readD1HttpJsonResponse(new Response(body),prefix.length,n=>consumed.push(n)),{ok:true});
+    assert.deepEqual(consumed,[prefix.length]);
+    assert.equal(body.locked,false);
+  });
+
+  it("D1 REST row receipts aggregate rows_read and rows_written by fixed scope", async () => {
+    const reader = openD1HttpReader({
+      accountId: ACCOUNT,
+      databaseId: DATABASE,
+      token: TOKEN,
+      fetchFn: async (_url, init) => {
+        assert.equal(init.redirect, "error");
+        return new Response(JSON.stringify({
+          success: true,
+          errors: [],
+          result: [{ success: true, results: [{ value: 1 }], meta: { rows_read: 7, rows_written: 0 } }],
+        }), { status: 200 });
+      },
+    });
+    reader.setScope("mirror:videos");
+    await reader.db.prepare("SELECT 1").all();
+    await reader.db.prepare("SELECT 2").all();
+
+    const [receipt] = reader.readReceipts();
+    assert.equal(receipt.scope, "mirror:videos");
+    assert.equal(receipt.statements, 2);
+    assert.equal(receipt.rowsRead, 14);
+    assert.equal(receipt.rowsWritten, 0);
+    assert.ok(receipt.responseBytes > 0);
+    assert.ok(receipt.maxResponseBytes > 0);
+  });
+
+  it("missing or malformed D1 row metadata is null, never interpreted as zero", async () => {
+    const cases = [
+      { meta: undefined, rowsRead: null, rowsWritten: null },
+      { meta: {}, rowsRead: null, rowsWritten: null },
+      { meta: { rows_read: "7", rows_written: 0 }, rowsRead: null, rowsWritten: 0 },
+      { meta: { rows_read: 7, rows_written: -1 }, rowsRead: 7, rowsWritten: null },
+    ];
+    for (const item of cases) {
+      const reader = openD1HttpReader({
+        accountId: ACCOUNT,
+        databaseId: DATABASE,
+        token: TOKEN,
+        fetchFn: async () => new Response(JSON.stringify({
+          success: true,
+          errors: [],
+          result: [{ success: true, results: [{ value: 1 }], ...(item.meta === undefined ? {} : { meta: item.meta }) }],
+        }), { status: 200 }),
+      });
+      await reader.db.prepare("SELECT 1").all();
+      const [receipt] = reader.readReceipts();
+      assert.equal(receipt.rowsRead, item.rowsRead);
+      assert.equal(receipt.rowsWritten, item.rowsWritten);
+    }
+  });
+
+  it("admitted pending or failed D1 reads cannot report complete zero or partial row totals", async () => {
+    const success = (read=7, written=0) => new Response(JSON.stringify({
+      success:true,result:[{success:true,results:[],meta:{rows_read:read,rows_written:written}}],
+    }));
+    for (const failure of ["network", "envelope", "positive-write", "success"]) {
+      let settle, calls=0;
+      const reader=openD1HttpReader({
+        accountId:ACCOUNT,databaseId:DATABASE,token:TOKEN,
+        fetchFn:async()=>{
+          calls++;
+          if(calls===2)return new Promise((resolve,reject)=>{settle=()=>{
+            if(failure==="network")reject(Error("fixture"));
+            else if(failure==="envelope")resolve(new Response(JSON.stringify({success:false}),{status:503}));
+            else resolve(success(7,failure==="positive-write"?1:0));
+          };});
+          return success();
+        },
+      });
+      reader.setScope("fixture");
+      await reader.db.prepare("SELECT 1").all();
+      const pending=reader.db.prepare("SELECT 2").all();
+      assert.equal(reader.readReceipts()[0].rowsRead,null);
+      assert.equal(reader.readReceipts()[0].rowsWritten,null);
+      await reader.db.prepare("SELECT 3").all();
+      assert.equal(reader.readReceipts()[0].rowsRead,null);
+      assert.equal(reader.readReceipts()[0].rowsWritten,null);
+      settle();
+      if(failure==="success")await pending;
+      else await assert.rejects(pending);
+      await reader.db.prepare("SELECT 4").all();
+      const [receipt]=reader.readReceipts();
+      assert.equal(receipt.statements,4);
+      assert.equal(receipt.rowsRead,failure==="success"?28:null);
+      assert.equal(receipt.rowsWritten,failure==="success"?0:null);
+      assert.equal(calls,4);
+    }
+  });
+
+  it("read-only D1 receipt rejects a non-zero rows_written metric", async () => {
+    const reader = openD1HttpReader({
+      accountId: ACCOUNT,
+      databaseId: DATABASE,
+      token: TOKEN,
+      fetchFn: async () => new Response(JSON.stringify({
+        success: true,
+        errors: [],
+        result: [{ success: true, results: [{ value: 1 }], meta: { rows_read: 1, rows_written: 1 } }],
+      }), { status: 200 }),
+    });
+    await assert.rejects(
+      reader.db.prepare("SELECT 1").all(),
+      /read-only query reported rows_written/,
+    );
   });
 
 });

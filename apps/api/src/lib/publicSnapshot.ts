@@ -37,7 +37,10 @@ export async function readBoundedR2Json(
   }
   if (!object) return null;
 
-  if (typeof object.size === "number" && (object.size < 0 || object.size > maxBytes)) {
+  // R2ObjectBody.size is required metadata. Treat malformed receipts as
+  // unavailable rather than reading an object whose byte bound is unknown.
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 ||
+      !Number.isSafeInteger(object.size) || object.size < 0 || object.size > maxBytes) {
     await cancelR2BodyBestEffort(object);
     return null;
   }

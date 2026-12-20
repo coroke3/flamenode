@@ -6,7 +6,7 @@ import { runUnderRootTsx } from "./support/personalHarness.mjs";
 // while a stale, complete event playlist is fetched from R2. This is a
 // synthetic fake-R2 regression, not a workerd CPU / colo-consistency result.
 if (runUnderRootTsx(import.meta.url)) {
-  const { loadPublicSnapshot, revalidatePublicSnapshotManifest } = await import("../src/lib/publicSnapshot.ts");
+  const { loadPublicSnapshot, revalidatePublicSnapshotManifest, readBoundedR2Json } = await import("../src/lib/publicSnapshot.ts");
   const manifestKey = "visibility/blocked-entities.v1.json";
   const playlistKey = "events/evt-1/playlist.v1.json";
   const videoKey = "videos/vid-safe.json";
@@ -91,6 +91,66 @@ if (runUnderRootTsx(import.meta.url)) {
   function options(bucket, guardModeRaw = "enforce", key = playlistKey) {
     return { bucket, key, targetType: "event_slots", guardModeRaw, targetEntityId: "evt-1" };
   }
+
+  test("R2 snapshot: malformed size receipts fail closed before JSON read", async () => {
+    const invalidSizes = [
+      { label: "missing", omit: true },
+      { label: "undefined", size: undefined },
+      { label: "NaN", size: Number.NaN },
+      { label: "infinite", size: Number.POSITIVE_INFINITY },
+      { label: "fractional", size: 1.5 },
+      { label: "negative", size: -1 },
+      { label: "unsafe integer", size: Number.MAX_SAFE_INTEGER + 1 },
+      { label: "over limit", size: 17 },
+    ];
+    for (const item of invalidSizes) {
+      let jsonCalls = 0;
+      let cancelCalls = 0;
+      const object = {
+        body: { cancel: async () => { cancelCalls++; } },
+        json: async () => { jsonCalls++; return { ok: true }; },
+      };
+      if (!item.omit) object.size = item.size;
+      const result = await readBoundedR2Json(
+        { get: async () => object }, "snapshot.json", 16,
+      );
+      assert.equal(result, null, item.label);
+      assert.equal(jsonCalls, 0, item.label + ": JSON body must not be read");
+      assert.equal(cancelCalls, 1, item.label + ": rejected body must be released");
+    }
+
+    for (const maxBytes of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      let jsonCalls = 0;
+      let cancelCalls = 0;
+      const object = {
+        size: 1,
+        body: { cancel: async () => { cancelCalls++; } },
+        json: async () => { jsonCalls++; return { ok: true }; },
+      };
+      const result = await readBoundedR2Json(
+        { get: async () => object }, "snapshot.json", maxBytes,
+      );
+      assert.equal(result, null, "invalid maxBytes=" + String(maxBytes));
+      assert.equal(jsonCalls, 0, "invalid maxBytes must not read JSON");
+      assert.equal(cancelCalls, 1, "invalid maxBytes must release body");
+    }
+
+    for (const size of [0, 16]) {
+      let jsonCalls = 0;
+      let cancelCalls = 0;
+      const object = {
+        size,
+        body: { cancel: async () => { cancelCalls++; } },
+        json: async () => { jsonCalls++; return { size }; },
+      };
+      assert.deepEqual(await readBoundedR2Json(
+        { get: async () => object }, "snapshot.json", 16,
+      ), { size });
+      assert.equal(jsonCalls, 1, "valid size must be read");
+      assert.equal(cancelCalls, 0, "valid body must remain consumed by json");
+    }
+  });
+
 
   test("SEC-712 Hono: stable enforce playlist uses only 2 R2 GET + 1 post-read HEAD", async () => {
     const h = fixture();

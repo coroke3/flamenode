@@ -1280,7 +1280,7 @@ PRをrevert。
 #### Source snapshot
 - 済み: 25 endpoint + chunk 1（`apps/api/src/routes/adminRead/{settings,audit,ops}.ts`）。残りは `ops.ts` の STOP 記録 3 件:
   - `/admin/health?deep=1|run=1` → 501（`apps/api/src/routes/adminRead/ops.ts:232-241`）。CURRENT `src/lib/admin/healthChecks.ts:677` `runHealthChecks`（22 check、`:19`〜`:640` の `check*` 関数）。
-  - `/admin/health/integrity?run=1` → 501（`ops.ts:320-332`）。CURRENT `src/lib/admin/integrityChecks.ts:148` `runIntegrityChecks`（28 check、`:56` `makeCheck` が1 check 1 文の window count）+ `permissionIntegrityChecks.ts`。
+  - `/admin/health/integrity?run=1` → 501（`ops.ts:320-332`）。CURRENT `src/lib/admin/integrityChecks.ts:148` `runIntegrityChecks`（36 check ID: 28 `makeCheck` + 1 special `slots_duplicate_start_time` pair check + 7 permission check。`:56` `makeCheck` は1 check 1 文の window count）+ `permissionIntegrityChecks.ts`。
   - static-builds の shared-input diagnostics → MIG-0627（D-13-52）。
 - RH-017 の検査本体: `src/lib/health/deepHealth.ts`（448 行。`./schemaContract.ts`, `./artifactSlo.ts`, `./queueEmergency.ts`, `../r2Body.ts`, `../publicData/publicVisibilityManifestCore.ts` を import）。Hono 側 `apps/api/src/routes/health.ts:53-77` は token gate だけ CURRENT と一致。
 - `integrityChecks.ts` は `DB`、`healthChecks.ts` は `LibSQLDatabase`（`AnyDb`）型の drizzle を受け取る。server-core の型は `ServerCoreDb`（`packages/server-core/src/db.ts`）。`apps/api` の routes は drizzle を直接 import できない（`scripts/check-server-core-boundaries.mjs`、MIG-0617 L2）ので `apps/api/src/middleware/db.ts#dbMiddleware` の `c.get("db")` を使う。
@@ -1291,7 +1291,7 @@ PRをrevert。
 - U07: MIG-0660 へ分割（D-15-9）
 - 触らない: `app/**`, `src/lib/actions/**`
 #### Micro-units
-- **U05 integrity per check**（R-CORE → R-API）: 3 file を core へ移す（bridge の1行目 `// Compatibility bridge (MIG-0626, D-10): ...`）。core に `INTEGRITY_CHECK_IDS`（36 個：base 29 件 + permission 7 件、`runIntegrityChecks` の順）と `runIntegrityCheckById(db, id)` を足す（`runIntegrityChecks` は残し、同じ定義を使う）。`GET /api/admin-read/ops/integrity/:checkId`: 未知の id は 404、1 request = session + 1 文。`?run=1` の 501 は SPA が check id を1つずつ呼ぶ形に置き換え、`GET /ops/integrity` は `{ ran:false, results:[], checkIds }` を返す。
+- **U05 integrity per check**（R-CORE → R-API）: 3 file を core へ移す（bridge の1行目 `// Compatibility bridge (MIG-0626, D-10): ...`）。core に `INTEGRITY_CHECK_IDS`（36 個：base 29 件（28 `makeCheck` + 1 special `slots_duplicate_start_time` pair check） + permission 7 件、`runIntegrityChecks` の順）と `runIntegrityCheckById(db, id)` を足す（`runIntegrityChecks` は残し、同じ定義を使う）。`GET /api/admin-read/ops/integrity/:checkId`: 未知の id は 404、1 request = session + 1 文。`?run=1` の 501 は SPA が check id を1つずつ呼ぶ形に置き換え、`GET /ops/integrity` は `{ ran:false, results:[], checkIds }` を返す。
 - **U06 deep health per check**（D-13-51）: 同じ形で `HEALTH_CHECK_IDS`（22 個）と `runHealthCheckById(db, id)`、`GET /api/admin-read/ops/health/checks/:checkId`。`?deep=1` の 501 は `checkIds` を返す形に置き換える。
 - **U07 RH-017**: MIG-0660 へ分割（D-15-9）。
 #### Test cases
@@ -3406,12 +3406,99 @@ npm run check:public-api-leaks
 #### Rollback
 PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・旧 Next は変わらない。
 
+### MIG-0689: shared request-local write admission snapshot (2026-11-27 P0 recovery, #893 prerequisite)
+- **Model:** lead
+- **Readiness:** NEEDS_REFINEMENT — 2026-11-27 P0 direction approved; high-risk Lead implementation/evidence BLOCKED pending full S3/actor acceptance
+- **Recipe:** R-API
+- **Runtime:** S3
+- **Depends on:** MIG-0602 / **Decisions:** [2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain) (D-19-2 applies only to its separate PR ownership coordination)
+- **Coordinates with:** MIG-0638 (#519), MIG-0657 (#512), MIG-0644 (#522), MIG-0603 (#523), MIG-0662 (#690); resource owners retain their own handlers
+- **Verified against:** `86608709455937e6512bc6f413f04f7271f5f440` (2026-11-27)
+
+#### Source snapshot
+- `apps/api/src/middleware/writeOrigin.ts`: `loadTosState` performs fresh ToS/actor/active-X lookup; write guard preserves Origin → session → ToS/identity → CostGuard → active-X order.
+- `apps/api/src/middleware/costGuard.ts`: CostGuard reads default `system_settings`, evaluates `evaluateCostGuardCore`, and supplies audit retention settings.
+- `apps/api/test/adminGuards.test.mjs`: existing Hono/D1 guard budget, failure, and audit parity suite.
+- #714 owns `apps/api/src/auth/session.ts`; this Work Order must not edit it.
+
+#### Owned paths
+- `apps/api/src/middleware/writeOrigin.ts`
+- `apps/api/src/middleware/costGuard.ts`
+- `apps/api/test/adminGuards.test.mjs`
+- `apps/api/test/actorSnapshotAuthAdapterWorkerd.test.mjs`
+- `apps/api/test/actorSnapshotAuthAdapter.worker.mjs`
+- `apps/api/test/adminAudit.current.parity.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
+- `apps/api/test/auditCopyGolden.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
+- `apps/api/test/videoChapters.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
+- `apps/api/test/videoInteraction.parity.test.mjs` (exact shared-admission read-count compatibility only; first owner retained)
+- `apps/api/test/adminOpsGuards.parity.test.mjs` (proposed exact-count scope; adoption conditional on Lead historical lock reconciliation)
+- `apps/api/test/adminYoutubeResync.parity.test.mjs` (proposed exact-count scope; adoption conditional on Lead historical lock reconciliation)
+- `apps/api/test/eventTemplates.test.mjs` (proposed exact-count scope; adoption conditional on Lead historical lock reconciliation)
+- `docs/migration/work-items/MIG-0689.md`
+- `docs/migration/PHASE_6_SPEC.md` (MIG-0689 section only)
+- `docs/migration/TASK_CARDS_6_7.md` (MIG-0689 card only)
+- `docs/migration/FILE_MIGRATION_MATRIX.md` (MIG-0689 rows only)
+- `docs/migration/STATUS.md` (MIG-0689 row only)
+
+#### Micro-units
+- **U01 joined admission snapshot:** after Origin and session resolution, join the user ToS/actor/active-X projection with the unique `system_settings.id='default'` row. Successful request uses one fresh request-local admission read. No global/cross-request authorization cache.
+- **U02 failure provenance:** on joined-query failure, retry canonical ToS first; preserve `503 db_unavailable` if it fails. Only after identity succeeds, retry CostGuard independently; preserve `503 cost_guard_blocked` if that read fails. Missing settings row remains `maintenance_mode`, not unauthenticated. Active-X is checked only after CostGuard.
+- **U03 dependent-route acceptance:** coordinate with resource owners and verify actual full route read/bind/batch accounting; this task's shared read reduction is not itself S3 acceptance. For existing consumer suites, the 2026-11-27 [Lead scope decision](https://github.com/coroke3/flamenode/pull/901#issuecomment-7213469681) and [#523 coordination](https://github.com/coroke3/flamenode/pull/523#issuecomment-7213468788) reserve the four non-conflicting exact-count test-only paths. Three additional suites are proposed only with the reviewed historical checkpoint reconciliation (MIG-0643 state synchronization to existing merged DONE; MIG-0604 release of completed SA-036 test path, BLOCKED unchanged). Adoption requires explicit Lead resolution and live-ownership recheck; no resource handlers or historical golden fixture edits, no assertion weakening, no first-owner transfer. The predecessor exact CI established only the expected one-read delta; final CI and real route acceptance remain mandatory.
+- **U04AR actual Auth.js adapter lifecycle feasibility (test-only):** use the actual unmounted `buildUnmountedAuthConfig` factory and pinned `@auth/drizzle-adapter@1.11.3` `createUser` / inherited `updateUser` / inherited `deleteUser` methods against local Wrangler/Workerd D1. Verify projected-field revisions, non-projection no-op, FK cascade/restricted-delete rollback and history retention across same-ID recreation. Keep all actor-history DDL disposable; do not change canonical schema, mount routes, or infer production writer adoption.
+
+#### Test cases
+| ID | Input/operation | Expected |
+| --- | --- | --- |
+| T01 | Normal guarded write with settings row | One admission pre-read; same ToS, actor, active-X and audit settings |
+| T02 | Missing default settings row | Authenticated user remains identified; CostGuard returns `maintenance_mode` |
+| T03 | Joined query fails, ToS fallback fails | `503 db_unavailable`; handler not reached |
+| T04 | Joined query fails, ToS succeeds, CostGuard fallback fails | `503 cost_guard_blocked`; handler not reached |
+| T05 | Joined query fails and user is banned / ToS-denied | Identity denial precedes CostGuard fallback; no CostGuard retry |
+| T06 | Active-X guarded write | CostGuard precedes active-X; no second settings read |
+| T07 | Audit mutation | Audit bytes and actor/settings snapshot equal the CURRENT-derived preloaded path |
+| T08 | Allowed/denied/provider-failure real-cookie Hono matrix | Count session + admission + resource reads, binds and atomic batch; no semantic drift |
+
+#### Commands
+```bash
+npm run test --workspace=@flamenode/api
+npm run build --workspace=@flamenode/api
+npm run typecheck
+npm run test:critical
+node scripts/check-migration-work-items.mjs --fetch-pr-history
+npm run check:project-docs
+```
+
+#### Ledger updates
+- Initial registration proposal: add MIG-0689 to `STATUS.md` as IN_PROGRESS, dependent only on MIG-0602. Reconcile its current BLOCKED state with the work-item and task-count summaries; retain MIG-0607 dependency. On actual final integration recompute against latest main; no DONE without all checklist evidence.
+- Add this Work Order and the MIG-0689 task card.
+- Append MIG-0689 evidence only to its shared middleware and reserved/conditionally reconciled test compatibility rows in `FILE_MIGRATION_MATRIX.md`; preserve historical first owners, states and every unrelated row.
+
+#### DONE checklist
+- [ ] Exact-head `migration-contract` and `migration-workspaces` both PASS.
+- [ ] Focused API guard suite, full API workspace tests, typecheck and project-docs pass.
+- [ ] One-read success path, missing-settings semantics, ToS/CostGuard failure provenance, identity and active-X order pass.
+- [ ] Real-cookie Hono read/bind/batch accounting is recorded for allowed, denied, provider-failure and CAS paths.
+- [ ] Each dependent S3 route independently meets <=3 pre-reads + one atomic audited batch; this task alone cannot mark #893 DONE. Resource owners may produce exact integrated-candidate evidence before their PRs merge; evidence prerequisites are not reciprocal hard DONE dependencies. MIG-0607 requires MIG-0689 DONE. #954 remains a separate blocked design disposition; no production decoder/actor-snapshot or retention acceptance waiver, no implicit schema/reference adoption.
+- [ ] Non-production `wrangler tail cpuTime` samples meet ZERO_1102 §5 (normal/limit/invalid/true-cold, >=50 each, warm max <8 ms).
+- [ ] Qualified independent review of the final exact SHA.
+
+#### STOP
+- Do not edit `apps/api/src/auth/session.ts` while #714 owns it.
+- Do not bypass Origin, session, ToS, active-X membership, CostGuard, actor attribution, audit, CAS, nonce, Queue or rollback.
+- Do not convert missing settings into allow or unauthenticated.
+- Do not treat this shared guard reduction as complete S3 evidence for spreadsheet CRUD/import or any other resource handler.
+- Do not adopt the U04AR disposable actor-history schema/triggers into production or treat the unmounted Auth.js PoC as a production route.
+- No S3 waiver, production DB/Worker/Route/R2/Queue/secret or deployment changes.
+
+#### Rollback
+Revert the MIG-0689 source/test commits or close the Draft PR. The change is request-local middleware behavior only; no persisted data or production resource mutation is part of this Work Order.
+
 ### MIG-0607: Phase 6 Gate
 - **Model:** lead
 - **Readiness:** NEEDS_REFINEMENT — Phase Gate はエージェントが自動承認しない
 - **Recipe:** R-EVIDENCE
 - **Runtime:** N
-- **Depends on:** MIG-0606, MIG-0631, MIG-0632, MIG-0634..MIG-0648, MIG-0650..MIG-0664 / **Decisions:** D-14-14, D-15-15, D-16-13, D-17-12
+- **Depends on:** MIG-0606, MIG-0631, MIG-0632, MIG-0634..MIG-0648, MIG-0650..MIG-0664, MIG-0689 / **Decisions:** D-14-14, D-15-15, D-16-13, D-17-12; [2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain)
 - **Verified against:** `a1b910b4` (2026-10-25)
 #### Source snapshot
 - `route-handlers/README.md` の RH-001〜033（33メソッド）。RH-010/011（Auth.js）は Phase 8 まで旧 Next。
@@ -3421,7 +3508,7 @@ PRをrevert。`apps/api` に route が増えるだけで、本番 Route・D1・�
 - 変更: `docs/migration/API_MATRIX.md`（33メソッドの移行先・fallback・テスト）, `docs/migration/STATUS.md`（承認後だけ）
 #### Micro-units
 - **U01 matrix**: 33メソッドすべてに Hono の場所、method 単位の routing、契約テスト、未移行の明示的な fallback を記録。SA は担当 MIG と `DOCUMENTED DIFFERENCE`（D-0603-1、D-13-41、MIG-0631 L3/L5、D-13-46、D-13-49）を一覧にする。
-- **U02 review**: 独立レビューと人間の Phase Gate 承認を依頼。
+- **U02 review**: MIG-0689 の独立受入・各 S3 route の実測・最終HEAD必須CIを確認し、2026-11-27 owner policy に従う独立Leadの非本番 Phase Gate レビューを依頼。本番切替は別途明示承認。
 #### Test cases
 | ID | 入力/操作 | 期待 |
 | --- | --- | --- |
@@ -3439,9 +3526,10 @@ npm run check:project-docs
 #### DONE checklist
 - [ ] 33メソッドの disposition が揃っている
 - [ ] RH-017 認証済み `/api/health/deep` が CURRENT の検査本体と一致している（MIG-0626 U07。MIG-0601 の fail-closed 仮実装が残っていない）
-- [ ] 独立レビューの APPROVE と人間の Phase Gate 承認
+- [ ] MIG-0689 が DONE、対象 S3 route ごとの実cookie・D1予算・原子的監査・実Workerd CPU受入が揃っている（共有read削減だけでは不可）
+- [ ] 必須検証と独立Leadの APPROVE（2026-11-27 owner policy）。本番切替は別途明示承認
 #### STOP
-- 人間の承認なしに STATUS を DONE にしない。
+- 必須検証・依存完了・独立Leadレビューなしに STATUS を DONE にしない。本番切替・本番データ/Route/Secrets等は別途明示承認。
 - Auth.js を Hono へ移したと記録しない。
 #### Rollback
 Gate のPRをrevert。

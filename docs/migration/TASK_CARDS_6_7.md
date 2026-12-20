@@ -234,7 +234,7 @@ Before writing code, capture one row for every impacted RH/SA (actual current so
 - 読む: RH-001..033、`API_MATRIX.md`、0601..0606・0611..0638 の PR。
 - 変更: RH 行ごとの担当と記録した差の一覧。RH-010/011 は Phase 8。
 - 試験: 旧 Next → Hono の E2E、RH-017 の本体（MIG-0626 U07）。
-- DONE: 独立 review と人間の Gate 承認後だけ。
+- DONE: MIG-0689 DONE、各S3 routeの独立受入、必須検証と独立Leadの Gate review 後だけ（[2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain) / 2026-11-27 owner policy）。本番切替は別途明示承認。
 
 ### MIG-0634 — public video list + video viewer overlay (RH-031, RH-032)
 - 読む: `PHASE_6_SPEC.md` の MIG-0634 Work Order（D-13-46 / 68）、`app/api/videos/route.ts`、`app/api/videos/[id]/viewer-overlay/route.ts`、`apps/api/src/routes/events/publicSnapshot.ts`。
@@ -664,6 +664,14 @@ Before writing code, capture one row for every impacted RH/SA (actual current so
 - 変更: `+routes/admin/{AdminSpreadsheet,AdminImport}.tsx`、`+components/spreadsheet/**`、`+components/import/LegacyCanonicalImportClient.tsx`、CSS 2 つ。
 - 試験: flag 偽の説明 card、import の confirm、途中失敗、preview 後の変更、token を出さない。
 - DONE: MIG-0638・0645 の DONE 後に merge、書き込みと import が独立レビュー済み。
+
+### MIG-0689 — shared request-local write admission snapshot (2026-11-27 P0 recovery, #893 prerequisite)
+- 状態: NEEDS_REFINEMENT / BLOCKED（S3全経路・lossless actor/whole-row・独立Lead受入未達）。登録案とwork-itemを一致させ、main統合時に最新task行から再集計。
+- 読む: `apps/api/src/middleware/writeOrigin.ts`、`costGuard.ts`、`adminGuards.test.mjs`、[2026-11-27 owner-delegated bottleneck recovery, P0 shared write admission and D1 budget](OPEN_DECISIONS.md#2026-11-27-owner-delegated-bottleneck-recovery-approved-direction-execution-gates-remain)、`ZERO_1102.md` §3/§5。
+- 変更: Origin + session 後の fresh request-local joined readでToS/actor/active-Xとdefault CostGuard/audit settingsを取得。settings欠損はuser欠損と区別。joined read failure時はToSを先に再読し、identity通過後だけCostGuardを独立再読して既存の503分類を維持。global cacheなし。#714の`auth/session.ts`は変更しない。
+- 試験: adminGuardsの成功read数1、missing settings→maintenance_mode、joined/ToS/CostGuard provider failure分類、identity denial後にCostGuard fallbackを読まない、active-X順序、actor/audit byte parity。実cookie Honoと全routeのread/bind/batchは依存PRで確認。
+- U03: 既存4 suite と、Lead による既存所有権の正式調整後のみ追加3 suite の共有admission read-count互換修正を[Lead scope](https://github.com/coroke3/flamenode/pull/901#issuecomment-7213469681)に従い統合。既存golden本体・resource handler・first owner・権限/監査assertionは保持。実cookie route/S3/CPUは別途必須。
+- DONE: exact-head dual CI、独立review、failure/ordering parity、実cookie Hono測定。共有snapshotだけでS3全経路PASSとはしない。各resource handlerの<=3 prereads + 1 atomic batchとworkerd warm max<8msは#893で個別実証。
 
 ### MIG-0706 — Phase 7 Gate (2 SPAs)
 

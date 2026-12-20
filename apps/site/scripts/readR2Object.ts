@@ -2,6 +2,7 @@
  * This is never used inside a Worker request. No R2 writes or token logging.
  */
 export const MAX_R2_JSON_BYTES = 2 * 1024 * 1024;
+export const MAX_R2_JSON_CHUNKS = 65_536;
 export const R2_READ_TIMEOUT_MS = 15_000;
 export const DEFAULT_R2_BUILD_BUCKET = "flamenode-storage";
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
@@ -41,6 +42,7 @@ export async function readR2Json(options: {
   if(!response.body)throw new Error("R2 object response body missing");
   const reader=response.body.getReader();
   let total=0;
+  let fragments=0;
   // Transport segmentation is not a memory bound. Copy each chunk into a
   // geometrically grown buffer instead of retaining every transport view
   // (and its possibly larger backing allocation). Never exceed maxBytes.
@@ -49,6 +51,8 @@ export async function readR2Json(options: {
     while(true){
       const {done,value}=await reader.read();
       if(done)break;
+      // Bound work as well as bytes: zero-length or tiny chunks still cost one read.
+      if(++fragments>MAX_R2_JSON_CHUNKS)throw new Error("R2 response fragment count exceeds limit");
       if(!(value instanceof Uint8Array))throw new Error("invalid stream chunk");
       const next=total+value.byteLength;
       if(next>maxBytes)throw budgetError;

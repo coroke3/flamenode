@@ -2044,6 +2044,17 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+  function seedStaffViewerInteractions(sqlite) {
+    for (const interactionType of ["like", "bookmark"]) {
+      insert(sqlite, "video_interactions_auth", {
+        auth_user_id: "u_staff",
+        video_id: "vid-pub",
+        interaction_type: interactionType,
+        created_at: 1000,
+      });
+    }
+  }
+
   test("RH-031 statement 2 revalidates current chapter authorization after concurrent revocation", async () => {
     const malformedCustomPermissionScenario = (name, customJson) => ({
       name,
@@ -2150,11 +2161,39 @@ if (runUnderRootTsx(import.meta.url)) {
         tos: true,
         banned: true,
         privateManage: false,
+        noCapabilities: true,
+      },
+      {
+        name: "account BAN changed to NULL after session projection",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "is_banned" = NULL WHERE "id" = ?')
+          .run("u_staff"),
+        privateIds: [],
+        activeXId: "staff_x",
+        tos: true,
+        banned: false,
+        privateManage: false,
+        noCapabilities: true,
+      },
+      {
+        name: "account BAN numeric 2 remains denied by exact-zero policy",
+        token: "tok-staff",
+        mutate: sqlite => sqlite.prepare('UPDATE "user" SET "is_banned" = 2 WHERE "id" = ?')
+          .run("u_staff"),
+        privateIds: [],
+        activeXId: "staff_x",
+        tos: true,
+        banned: false,
+        privateManage: false,
+        noCapabilities: true,
       },
     ];
 
     const runRace = async (scenario, query, receiptMode = "raw") => {
       const { env, sqlite, d1 } = setupTestEnv();
+      // A denial must remove real previously available interactions, not just
+      // return the empty fixture for a user who never liked/bookmarked the video.
+      if (scenario.noCapabilities) seedStaffViewerInteractions(sqlite);
       let injected = 0;
       let receiptChecks = 0;
       let transportFailure = null;
@@ -2248,6 +2287,16 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(body.isBanned, scenario.banned, scenario.name + ": current BAN state");
       assert.equal(body.isTosAccepted, scenario.tos, scenario.name + ": current TOS state");
       assert.equal(body.activeXId, scenario.activeXId, scenario.name + ": current Active X receipt");
+      if (scenario.noCapabilities) {
+        assert.equal(body.authUnavailable, false, scenario.name + ": no degraded-response false pass");
+        assert.equal(d1.stats.writes, 0, scenario.name + ": no D1 writes");
+        assert.equal(d1.stats.batches, 0, scenario.name + ": no D1 batches");
+        assert.equal(body.likeActive, false, scenario.name + ": no like capability");
+        assert.equal(body.bookmarkActive, false, scenario.name + ": no bookmark capability");
+        if (query.includes("playlist=lib-like")) {
+          assert.deepEqual(body.playlistItems, [], scenario.name + ": no library items");
+        }
+      }
       const expectedPrivateIds = query ? [] : scenario.privateIds;
       const expectedPrivateManage = query ? false : scenario.privateManage;
       assert.deepEqual(body.privateChapters.map(chapter => chapter.id).sort(), expectedPrivateIds, scenario.name + ": current private-read scope");
@@ -2258,9 +2307,26 @@ if (runUnderRootTsx(import.meta.url)) {
         statements: d1.stats.statements };
     };
 
+    // A separate fresh fixture proves the same seed grants real interaction
+    // and library data before revocation, without warming any race fixture.
+    {
+      const { env, sqlite } = setupTestEnv();
+      seedStaffViewerInteractions(sqlite);
+      const response = await app.request("/api/videos/vid-pub/viewer-overlay?playlist=lib-like", {
+        headers: { cookie: "authjs.session-token=tok-staff" },
+      }, env);
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.equal(body.authUnavailable, false);
+      assert.equal(body.likeActive, true);
+      assert.equal(body.bookmarkActive, true);
+      assert.ok(body.playlistItems.some(video => video.id === "vid-pub"));
+    }
+
     for (const scenario of scenarios) {
       await runRace(scenario, "");
       await runRace(scenario, "?editChapterId=chap-pub");
+      if (scenario.noCapabilities) await runRace(scenario, "?playlist=lib-like");
     }
 
     // SEC-715: compare the production compact receipt with the former raw receipt
@@ -2340,6 +2406,59 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.ok(json.privateChapters.every((chapter) => chapter.viewerCanManage === false),
       "TOS revocation must deny all per-chapter edit permissions too");
     assert.equal(VideoViewerOverlayResponseSchema.safeParse(json).success, true);
+  });
+
+  test("RH-031 NULL BAN fails closed for private, editor, interaction and library capabilities", async () => {
+    const { env, sqlite, d1 } = setupTestEnv();
+    seedStaffViewerInteractions(sqlite);
+    const request = (query) => app.request(
+      "/api/videos/vid-pub/viewer-overlay" + query,
+      { headers: { cookie: "authjs.session-token=tok-staff" } },
+      env,
+    );
+
+    const allowed = await request("?playlist=lib-like");
+    assert.equal(allowed.status, 200);
+    const allowedBody = await allowed.json();
+    assert.equal(allowedBody.likeActive, true);
+    assert.equal(allowedBody.bookmarkActive, true);
+    assert.ok(allowedBody.privateChapters.some(chapter => chapter.id === "chap-priv-staff"));
+    assert.ok(allowedBody.playlistItems.some(video => video.id === "vid-pub"));
+
+    const allowedEditor = await request("?editChapterId=chap-pub");
+    assert.equal(allowedEditor.status, 200);
+    assert.deepEqual((await allowedEditor.json()).editablePublicChapters.map(chapter => chapter.id), ["chap-pub"]);
+
+    sqlite.prepare('UPDATE "user" SET "is_banned" = NULL WHERE "id" = ?').run("u_staff");
+    d1.stats.statements = 0;
+    const beforeWrites = d1.stats.writes;
+    const beforeBatches = d1.stats.batches;
+    const response = await request("?playlist=lib-like");
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.isBanned, false, "NULL is not a numeric banned marker in the response");
+    assert.equal(body.viewerCanEditChapters, false);
+    assert.deepEqual(body.privateChapters, []);
+    assert.equal(body.likeActive, false);
+    assert.equal(body.bookmarkActive, false);
+    assert.deepEqual(body.playlistItems, []);
+    assert.ok(d1.stats.statements <= 3, "NULL BAN must not add a D1 statement");
+    assert.equal(d1.stats.writes, beforeWrites);
+    assert.equal(d1.stats.batches, beforeBatches);
+
+    d1.stats.statements = 0;
+    const editorWrites = d1.stats.writes;
+    const editorBatches = d1.stats.batches;
+    const editorResponse = await request("?editChapterId=chap-pub");
+    assert.equal(editorResponse.status, 200);
+    const editor = await editorResponse.json();
+    assert.equal(editor.isBanned, false);
+    assert.equal(editor.viewerCanEditChapters, false);
+    assert.deepEqual(editor.editablePublicChapters, []);
+    assert.deepEqual(editor.privateChapters, []);
+    assert.ok(d1.stats.statements <= 3);
+    assert.equal(d1.stats.writes, editorWrites);
+    assert.equal(d1.stats.batches, editorBatches);
   });
 
   test("RH-031 banned approved chapter manager cannot receive read or write capabilities", async () => {
@@ -2914,7 +3033,7 @@ if (runUnderRootTsx(import.meta.url)) {
         "  \"WITH required_major AS (SELECT id, published_at FROM terms_versions WHERE severity = 'major' AND published_at IS NOT NULL ORDER BY published_at DESC, updated_at DESC LIMIT 1)\",",
         "  \", current_video AS MATERIALIZED (SELECT id, primary_event_id, visibility_status FROM videos WHERE id = ? LIMIT 1)\",",
         "  \", current_video_event_ids AS MATERIALIZED (SELECT event_id FROM (SELECT cv.primary_event_id AS event_id, 0 AS priority FROM current_video cv WHERE cv.primary_event_id IS NOT NULL UNION ALL SELECT ve.event_id AS event_id, 1 AS priority FROM video_events ve INNER JOIN current_video cv ON cv.id = ve.video_id WHERE ve.event_id IS NOT NULL AND ve.event_id IS NOT cv.primary_event_id) ORDER BY priority, event_id LIMIT 4)\",",
-        "  \", viewer_user AS MATERIALIZED (SELECT u.id, u.role, COALESCE(u.is_banned, 0) AS is_banned, COALESCE(u.is_tos_accepted, 0) AS is_tos_accepted, CASE WHEN EXISTS (SELECT 1 FROM required_major WHERE published_at <> 0) AND u.is_tos_accepted = 1 AND NOT (EXISTS (SELECT 1 FROM terms_versions accepted_terms WHERE accepted_terms.id = u.accepted_terms_version_id AND accepted_terms.published_at IS NOT NULL AND (accepted_terms.id = (SELECT id FROM required_major) OR accepted_terms.published_at > (SELECT published_at FROM required_major))) OR EXISTS (SELECT 1 FROM user_tos_consents consent INNER JOIN terms_versions consent_terms ON consent_terms.id = consent.terms_version_id WHERE consent.user_id = u.id AND consent_terms.published_at IS NOT NULL AND (consent_terms.id = (SELECT id FROM required_major) OR consent_terms.published_at > (SELECT published_at FROM required_major)))) THEN 1 ELSE 0 END AS terms_reaccept_required, u.active_x_user_id FROM user u WHERE u.id = ?)\",",
+        "  \", viewer_user AS MATERIALIZED (SELECT u.id, u.role, u.is_banned AS is_banned, COALESCE(u.is_tos_accepted, 0) AS is_tos_accepted, CASE WHEN EXISTS (SELECT 1 FROM required_major WHERE published_at <> 0) AND u.is_tos_accepted = 1 AND NOT (EXISTS (SELECT 1 FROM terms_versions accepted_terms WHERE accepted_terms.id = u.accepted_terms_version_id AND accepted_terms.published_at IS NOT NULL AND (accepted_terms.id = (SELECT id FROM required_major) OR accepted_terms.published_at > (SELECT published_at FROM required_major))) OR EXISTS (SELECT 1 FROM user_tos_consents consent INNER JOIN terms_versions consent_terms ON consent_terms.id = consent.terms_version_id WHERE consent.user_id = u.id AND consent_terms.published_at IS NOT NULL AND (consent_terms.id = (SELECT id FROM required_major) OR consent_terms.published_at > (SELECT published_at FROM required_major)))) THEN 1 ELSE 0 END AS terms_reaccept_required, u.active_x_user_id FROM user u WHERE u.id = ?)\",",
         "  \", current_staff_rows AS MATERIALIZED (SELECT CASE WHEN typeof(es.permission_preset) = 'text' AND length(CAST(es.permission_preset AS BLOB)) <= 64 AND instr(CAST(es.permission_preset AS BLOB), X'00') = 0 THEN es.permission_preset ELSE NULL END AS permission_preset, CASE WHEN typeof(es.custom_permission_keys_json) = 'text' AND length(CAST(es.custom_permission_keys_json AS BLOB)) <= 4096 AND instr(CAST(es.custom_permission_keys_json AS BLOB), X'00') = 0 THEN es.custom_permission_keys_json ELSE NULL END AS custom_permission_keys_json FROM event_staff es INNER JOIN x_user_account_links l ON l.x_user_id = es.x_user_id INNER JOIN x_users xu ON xu.id = l.x_user_id AND xu.approval_status = 'approved' INNER JOIN viewer_user vu ON vu.id = l.auth_user_id WHERE es.event_id IN (SELECT event_id FROM current_video_event_ids) LIMIT 101)\",",
         "  \", current_staff_stats AS MATERIALIZED (SELECT COUNT(*) AS row_count FROM current_staff_rows)\",",
         "  \", current_viewer_base AS MATERIALIZED (SELECT vu.id, vu.role, vu.is_banned, vu.is_tos_accepted, vu.terms_reaccept_required, CASE WHEN vu.active_x_user_id IS ? AND ? IS NOT NULL AND EXISTS (SELECT 1 FROM x_user_account_links active_link INNER JOIN x_users active_x ON active_x.id = active_link.x_user_id WHERE active_link.auth_user_id = vu.id AND active_link.x_user_id = ? AND active_x.approval_status = 'approved') AND (? = 0 OR (SELECT COUNT(*) FROM (SELECT fallback_link.x_user_id FROM x_user_account_links fallback_link INNER JOIN x_users fallback_x ON fallback_x.id = fallback_link.x_user_id WHERE fallback_link.auth_user_id = vu.id AND fallback_x.approval_status = 'approved' LIMIT 2)) = 1) THEN 1 ELSE 0 END AS active_x_stable, CASE WHEN vu.role = 'admin' THEN 1 WHEN (SELECT row_count FROM current_staff_stats) <= 100 AND EXISTS (SELECT 1 FROM current_staff_rows staff WHERE staff.permission_preset IN ('owner', 'manager', 'content_editor') OR (staff.permission_preset = 'custom' AND EXISTS (SELECT 1 FROM json_each(CASE WHEN typeof(staff.custom_permission_keys_json) = 'text' AND length(CAST(staff.custom_permission_keys_json AS BLOB)) <= 4096 AND instr(CAST(staff.custom_permission_keys_json AS BLOB), X'00') = 0 AND json_valid(staff.custom_permission_keys_json) THEN CASE WHEN json_type(staff.custom_permission_keys_json) = 'array' THEN staff.custom_permission_keys_json ELSE '[]' END ELSE '[]' END) permission WHERE permission.type = 'text' AND permission.value IN ('video.member_chapters', 'video.chapter_admin')))) THEN 1 ELSE 0 END AS current_can_administer_chapters FROM viewer_user vu)\",",
@@ -2981,7 +3100,7 @@ if (runUnderRootTsx(import.meta.url)) {
         "      \"int64-max\", \"int64-min\", \"large-text\", \"large-blob\",",
         "      \"positive-infinity\", \"negative-infinity\", \"malformed-utf8-text\",",
         "      \"nul-suffix-text\", \"real-non-one\", \"numeric-text-one\",",
-        "      \"short-nonnumeric-text\", \"null\",",
+        "      \"short-nonnumeric-text\", \"null\", \"numeric-zero\", \"numeric-one\",",
         "    ]) {",
         "      await run(db, \"UPDATE \\\"user\\\" SET is_banned = 0, is_tos_accepted = 1 WHERE id = 'probe'\");",
         "      const target = \"UPDATE \\\"user\\\" SET \" + column + \" = \";",
@@ -2995,6 +3114,8 @@ if (runUnderRootTsx(import.meta.url)) {
         "      else if (kind === \"numeric-text-one\") await run(db, target + \"'1' WHERE id = 'probe'\");",
         "      else if (kind === \"short-nonnumeric-text\") await run(db, target + \"'x' WHERE id = 'probe'\");",
         "      else if (kind === \"null\") await run(db, target + \"NULL WHERE id = 'probe'\");",
+        "      else if (kind === \"numeric-zero\") await run(db, target + \"0 WHERE id = 'probe'\");",
+        "      else if (kind === \"numeric-one\") await run(db, target + \"1 WHERE id = 'probe'\");",
         "      else if (kind === \"large-text\") await run(db, target + \"? WHERE id = 'probe'\", [\"x\".repeat(180000)]);",
         "      else await run(db, target + \"? WHERE id = 'probe'\", [new Uint8Array(180000).fill(1)]);",
         "      const before = await fingerprint(db, column);",
@@ -3014,6 +3135,14 @@ if (runUnderRootTsx(import.meta.url)) {
         "  catch (error) { return Response.json({ error: String(error && error.message || error) }, { status: 500 }); }",
         "} };"
       ].join("\n");
+      // The transport probe copies the CTE; fail on BAN projection drift rather
+      // than claiming current authorization coverage for a predecessor fixture.
+      const readBanProjection = source => source.match(
+        /viewer_user AS MATERIALIZED \(\s*SELECT\s+u\.id,\s*u\.role,\s*(.*?) AS is_banned,\s*COALESCE\(u\.is_tos_accepted, 0\)/s,
+      )?.[1].trim();
+      const routeSource = fs.readFileSync(path.join(root, "apps/api/src/routes/videos/viewerOverlay.ts"), "utf8");
+      assert.equal(readBanProjection(routeSource), "u.is_banned", "current exact-zero BAN policy");
+      assert.equal(readBanProjection(workerSource), readBanProjection(routeSource), "probe BAN projection matches RH-031");
       fs.writeFileSync(path.join(dir, "probe.mjs"), workerSource);
       const config = path.join(dir, "wrangler.toml");
       fs.writeFileSync(config, [
@@ -3057,7 +3186,7 @@ if (runUnderRootTsx(import.meta.url)) {
       const response = await fetch(base + "/probe", { signal: AbortSignal.timeout(45_000) });
       const result = await response.json();
       assert.equal(response.status, 200, JSON.stringify(result));
-      assert.equal(result.results.length, 24);
+      assert.equal(result.results.length, 28);
       for (const item of result.results) {
         const label = item.column + " / " + item.kind;
         assert.deepEqual(item.after, item.before, label + ": raw storage unchanged");
@@ -3070,6 +3199,25 @@ if (runUnderRootTsx(import.meta.url)) {
         assert.equal(item.compact.authorization.termsReacceptRequired, 0, label + ": no newer major terms");
         assert.deepEqual(item.compact.authorization, item.raw.authorization,
           label + ": final-only projection preserves CURRENT SQL authorization for every storage shape");
+        // Equality alone cannot detect a shared stale authorization CTE.
+        // This fixture has an approved X and no event-staff/administrator grant.
+        if (item.column === "is_banned") {
+          const allowed = item.kind === "numeric-zero" ? 1 : 0;
+          assert.equal(item.compact.authorization.canManagePublicView, allowed,
+            label + ": exact-zero BAN editor policy");
+          assert.equal(item.compact.authorization.canReadOwnedPrivate, allowed,
+            label + ": exact-zero BAN owned-private policy");
+          assert.equal(item.compact.authorization.canReadAllPrivate, 0,
+            label + ": ordinary user has no event-wide private grant");
+        } else {
+          const accepted = item.kind === "numeric-one" || item.kind === "numeric-text-one" ? 1 : 0;
+          assert.equal(item.compact.authorization.canManagePublicView, accepted,
+            label + ": exact-one ToS editor policy");
+          assert.equal(item.compact.authorization.canReadOwnedPrivate, 1,
+            label + ": unbanned linked user retains owned-private read");
+          assert.equal(item.compact.authorization.canReadAllPrivate, 0,
+            label + ": ordinary user has no event-wide private grant");
+        }
         if (item.raw.receipt.isBanned.one || !item.raw.receipt.isTosAccepted.one) {
           assert.equal(item.compact.authorization.canManagePublicView, 0,
             label + ": banned or unaccepted viewer receives no public editor grant");

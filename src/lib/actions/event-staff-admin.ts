@@ -24,6 +24,7 @@ import {
   bulkUpsertEventStaffWithProtection,
   createEventStaffWithProtection,
   deleteEventStaffWithProtection,
+  prepareOwnershipTransfer,
   transferEventOwnership,
   updateEventStaffWithProtection,
   type EventStaffAtomicExtras,
@@ -817,9 +818,11 @@ export async function transferEventOwnershipAction(
   const guard = await ensureEventManager(data.event_id);
   if (!guard.ok) return guard.result;
   try {
-    await assertActorMayAssignOwner({
+    const preparation = await prepareOwnershipTransfer({
       db: guard.db,
       eventId: data.event_id,
+      fromStaffId: data.from_staff_id,
+      toStaffId: data.to_staff_id,
       actorUserId: guard.userId,
       isSiteAdmin: guard.role === "admin",
     });
@@ -829,9 +832,11 @@ export async function transferEventOwnershipAction(
       fromStaffId: data.from_staff_id,
       toStaffId: data.to_staff_id,
       actorUserId: guard.userId,
+      isSiteAdmin: guard.role === "admin",
       reason: data.reason,
       confirmText: data.confirm_text,
       selfConfirmText: data.self_confirm_text,
+      preparation,
     });
   } catch (error) {
     unstable_rethrow(error);
