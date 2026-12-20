@@ -51,6 +51,7 @@
     "./staticRebuild/hooks": "./src/staticRebuild/hooks.ts",
     "./notifications/discordText": "./src/notifications/discordText.ts",
     "./notifications/actor": "./src/notifications/actor.ts",
+    "./notifications/opsOutbox": "./src/notifications/opsOutbox.ts",
     "./notifications/videoStatusNotify": "./src/notifications/videoStatusNotify.ts",
     "./visibility/manifestCore": "./src/visibility/manifestCore.ts",
     "./visibility/manifestR2": "./src/visibility/manifestR2.ts",
