@@ -761,6 +761,14 @@ function buildFreeVideoNotifications(args: {
   };
 }
 
+function isSoftwareLookupReceiptFailure(error: unknown): boolean {
+  try {
+    return error instanceof Error && error.message === "free_video_software_lookup_receipt_invalid";
+  } catch {
+    return false;
+  }
+}
+
 function memberFailureKind(error: unknown): "receipt" | "validation" | null {
   // Provider errors are untrusted. A throwing prototype/message accessor or
   // malformed message must not mask the original failed mutation response.
@@ -948,7 +956,7 @@ export function createFreeVideoSubmitRoutes(
       const memberFailure = memberFailureKind(error);
       // A malformed D1 identity read before the atomic batch is a provider
       // failure, not a user-input denial. No write was attempted.
-      if (!batchStarted && memberFailure === "receipt") {
+      if (!batchStarted && (memberFailure === "receipt" || isSoftwareLookupReceiptFailure(error))) {
         return failSubmit(c, 503, UNEXPECTED_SUBMIT_ERROR_MESSAGE);
       }
       if (memberFailure === "validation") {
