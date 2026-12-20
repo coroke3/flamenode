@@ -482,3 +482,40 @@ test("MIG-0603: status/case decoders dispose rejected bodies and require native 
     }
   }
 });
+
+test("MIG-0603: readStatusJsonBody rejects invalid UTF-8 bytes and excessive empty chunks with 400", async () => {
+  const { parseAdminVideoStatusInput } = await import("../src/routes/videos/videoStatusInput.ts");
+  const prefix = new TextEncoder().encode('{"status":"');
+  const suffix = new TextEncoder().encode('"}');
+  const payload = new Uint8Array(prefix.length + 1 + suffix.length);
+  payload.set(prefix, 0);
+  payload[prefix.length] = 0xff;
+  payload.set(suffix, prefix.length + 1);
+  const badUtf8 = await parseAdminVideoStatusInput(new Request("https://example.test/videos/status", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: payload,
+  }));
+  assert.equal(badUtf8.ok, false);
+  assert.equal(badUtf8.status, 400);
+
+  let emitted = 0;
+  const emptyStream = new ReadableStream({
+    pull(controller) {
+      if (emitted++ < 1025) {
+        controller.enqueue(new Uint8Array(0));
+        return;
+      }
+      controller.enqueue(new TextEncoder().encode('{"status":"public"}'));
+      controller.close();
+    },
+  });
+  const tooManyEmpty = await parseAdminVideoStatusInput(new Request("https://example.test/videos/status", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: emptyStream,
+    duplex: "half",
+  }));
+  assert.equal(tooManyEmpty.ok, false);
+  assert.equal(tooManyEmpty.status, 400);
+});

@@ -50,6 +50,8 @@ function invalid(status: 400 | 413, message = INVALID_INPUT_MESSAGE) {
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const byteChunkTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
 const byteChunkLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
+const statusUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const MAX_EMPTY_STATUS_BODY_CHUNKS = 1024;
 
 async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
   try {
@@ -65,6 +67,7 @@ async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
     const reader = request.body.getReader();
     let bytes = new Uint8Array(0);
     let total = 0;
+    let emptyChunks = 0;
     let complete = false;
     try {
       for (;;) {
@@ -78,7 +81,10 @@ async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
         if (chunkLength > MAX_ADMIN_JSON_BODY_BYTES - total) {
           return { kind: "too_large" };
         }
-        if (chunkLength === 0) continue;
+        if (chunkLength === 0) {
+          if (++emptyChunks > MAX_EMPTY_STATUS_BODY_CHUNKS) return { kind: "invalid" };
+          continue;
+        }
         const required = total + chunkLength;
         if (required > bytes.byteLength) {
           const grown = new Uint8Array(Math.min(MAX_ADMIN_JSON_BODY_BYTES,
@@ -95,7 +101,7 @@ async function readStatusJsonBody(request: Request): Promise<AdminJsonBody> {
       }
       reader.releaseLock();
     }
-    const parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
+    const parsed = JSON.parse(statusUtf8Decoder.decode(bytes.subarray(0, total)));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed }
       : { kind: "invalid" };
