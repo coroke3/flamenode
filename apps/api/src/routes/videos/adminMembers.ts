@@ -93,6 +93,7 @@ export type VideoAdminMembersPreflightHost = {
     validated: ValidatedMemberSubmission;
     isCollab: boolean;
     eventIds: readonly string[];
+    linkedEventIds: readonly string[];
   }) => Promise<void>;
   /**
    * Execute the audited D1 batch after sealing the authenticated read-meter.
@@ -105,6 +106,7 @@ export type VideoAdminMembersPreflightHost = {
     validated: ValidatedMemberSubmission;
     isCollab: boolean;
     eventIds: readonly string[];
+    linkedEventIds: readonly string[];
   }) => Promise<{ committed: boolean; pendingPublicReflection: boolean }>;
 };
 

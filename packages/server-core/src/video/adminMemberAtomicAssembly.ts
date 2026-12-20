@@ -21,6 +21,7 @@ import {
   buildStaticRebuildQueueBatch,
   type StaticRebuildQueueBatch,
 } from "../staticRebuild/enqueue.ts";
+import { MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS } from "../staticRebuild/hooks.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
 import { deriveAdminVideoMemberSaveEffects } from "./memberAggregationFanOut.ts";
 import { buildAdminVideoMemberMetadataPlan } from "./adminMemberMetadataPlan.ts";
