@@ -408,6 +408,7 @@ export function createXIdLinkRejectionHostRoutes(
         siteUrl: c.env.NEXT_PUBLIC_SITE_URL,
         allowLocalPreview: c.env.FLAMENODE_LOCAL_PREVIEW === "1",
       }, input.actorUserId),
+      callerQueryCount: 3,
       loadWakeHost: () => loadWakeHost(c),
       maxAttempts: 1,
     }), xidLinkRequestReviewCandidateAuthorizationMiddleware,

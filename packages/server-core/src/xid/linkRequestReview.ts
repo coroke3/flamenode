@@ -2414,6 +2414,7 @@ type RejectionExecution = Pick<RejectionPreparation, "actorUserId" | "actorXUser
   /** Optional combined read owned by the per-request host ports. */
   loadRequest?: (requestId: string) => Promise<RejectionRequest | null>;
   preloaded?: AtomicAuditMutationInput["preloaded"];
+  callerQueryCount?: number;
   loadWakeHost: QueueWakeHostLoader;
   /** HTTP hosts must pass 1 (no write replay); legacy CURRENT callers default to 2. */
   maxAttempts?: 1 | 2;
@@ -2448,6 +2449,7 @@ export async function executeXIdLinkRejection(
 
   const maxAttempts = input.maxAttempts ?? 2;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let phase: "request-read" | "prepare" | "atomic-mutation" = "request-read";
     try {
       const request = input.loadRequest
         ? await input.loadRequest(requestId)
@@ -2463,10 +2465,12 @@ export async function executeXIdLinkRejection(
         return rejectedOutcome(409, "統合・差し戻し申請は X ID 統合管理で処理してください。");
       }
       const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
+      phase = "prepare";
       const mutation = await prepareXIdLinkRejectionMutation(db, {
         request, actorUserId, actorXUserId, reason, now,
         buildDm: input.buildDm, loadChannel: input.loadChannel,
       });
+      phase = "atomic-mutation";
       await mutateWithAudit(db, {
         ...mutation,
         actorXValidation: "batch",
@@ -2475,9 +2479,14 @@ export async function executeXIdLinkRejection(
           ...(mutation.preMutationAssertions ?? []),
         ],
         preloaded: input.preloaded,
+        ...(input.callerQueryCount === undefined ? {} : { callerQueryCount: input.callerQueryCount }),
       }, input.loadWakeHost);
       return rejectedOutcome(200, "却下しました。");
     } catch (error) {
+      if (maxAttempts === 1 && phase !== "atomic-mutation") {
+        try { console.error("[xid-review] rejection execution failed", phase); } catch {}
+        return unavailable();
+      }
       try {
         const current = scopedXIdReviewReceipt(
           await db.select({ id: xIdentityRequests.id, status: xIdentityRequests.status }).from(xIdentityRequests)
