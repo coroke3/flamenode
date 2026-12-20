@@ -4563,3 +4563,26 @@ test("U02 sparse wide header mapping preserves duplicate order, missing cells an
     }
   }
 });
+
+test("MIG-0638: writeValidation rejects empty string on notNull columns before NULL coercion", async () => {
+  const {
+    prepareCompleteInsertRow,
+    prepareSpreadsheetUpdate,
+    prepareSpreadsheetImportMutationRows,
+  } = await import("../src/routes/admin/spreadsheet/writeValidation.ts");
+  const ctx = {
+    def: { table: "software_catalog", label: "ソフトカタログ", group: "マスタ", mode: "editable", inSchema: true },
+    columnNames: ["id", "name"],
+    primaryKeys: ["id"],
+    columns: [
+      { name: "id", type: "TEXT", notNull: true, pk: 1 },
+      { name: "name", type: "TEXT", notNull: true, pk: 0 },
+    ],
+  };
+  assert.throws(() => validateSpreadsheetInputValues(ctx, { name: "" }), /not_null_violation/);
+  assert.throws(() => prepareCompleteInsertRow(ctx, { id: "sw-1", name: "" }), /not_null_violation/);
+  assert.throws(() => prepareSpreadsheetUpdate(ctx, { id: "sw-1", name: "Old" }, { name: "" }), /not_null_violation/);
+  const prepared = prepareSpreadsheetImportMutationRows(ctx, [{ id: "sw-1", name: "" }]);
+  assert.equal(prepared.preparedRows.length, 0);
+  assert.deepEqual(prepared.errors, [{ index: 0, message: "not_null_violation" }]);
+});

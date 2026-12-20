@@ -143,7 +143,7 @@ export function validateSpreadsheetInputValues(
     // UTF-8 bind. Never validate/audit one value and store another.
     if (typeof value === "string" && invalidSpreadsheetBindText(value)) throw new Error("invalid_row");
     const meta = ctx.columns.find((column) => column.name === key)!;
-    if (value == null && meta.notNull) throw new Error("not_null_violation");
+    if ((value == null || value === "") && meta.notNull) throw new Error("not_null_violation");
     const policy = getSpreadsheetColumnPolicy(ctx.def.table, key, meta.enumValues);
     if (value != null && String(value).length > (policy?.maxLength ?? SPREADSHEET_DEFAULT_MAX_CELL_CHARS)) {
       throw new Error("value_too_long");
@@ -208,7 +208,7 @@ export function prepareCompleteInsertRow(
     const provided = Object.hasOwn(row, column.name) && row[column.name] !== undefined;
     if (provided) {
       const value = row[column.name]!;
-      if (value == null && column.notNull) throw new Error("not_null_violation");
+      if ((value == null || value === "") && column.notNull) throw new Error("not_null_violation");
       complete.push([column.name, value === "" ? null : value]);
     } else if (column.defaultValue != null) {
       complete.push([column.name, resolveSpreadsheetDefaultValue(column)]);
