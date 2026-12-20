@@ -49,6 +49,15 @@ import { runLegacyImportApplyPipeline } from "./legacyImportApplyPipeline.ts";
 import { legacyImportD1PreflightAdapter } from "./legacyImportD1PreflightAdapter.ts";
 import { runLegacyImportPreviewPipeline } from "./legacyImportPreviewPipeline.ts";
 import { legacyImportR2Adapter } from "./legacyImportR2Adapter.ts";
+import { isLegacyImportTransientApplyFailure } from "./legacyImportErrors.ts";
+
+function isLegacyImportRouteTransientFailure(cause: unknown): boolean {
+  return isLegacyImportTransientApplyFailure(cause, {
+    isTransientDbError,
+    isPreviewError: (value): value is LegacyImportPreviewError =>
+      value instanceof LegacyImportPreviewError,
+  });
+}
 
 type PipelineStep = Parameters<typeof runLegacyImportApplyPipeline<LegacyImportApplyProgress>>[0]["applyStep"];
 type AtomicD1Step = (input: Parameters<PipelineStep>[0] & {
@@ -350,13 +359,7 @@ export function createLegacyImportApplyRoutes(applyStep: AtomicD1Step) {
         }),
       }),
       mapPreviewError: r2.mapPreviewError,
-      isTransientApplyFailure: (cause) =>
-        isTransientDbError(cause) ||
-        (cause instanceof LegacyImportPreviewError && (
-          cause.code === "already_claimed" ||
-          cause.code === "bucket_unavailable" ||
-          cause.code === "claim_conflict"
-        )),
+      isTransientApplyFailure: isLegacyImportRouteTransientFailure,
     });
     return c.json(response.body, response.status);
   });
@@ -432,13 +435,7 @@ export function createLegacyImportRoutes(applyStep: AtomicD1Step) {
         }),
       }),
       mapPreviewError: r2.mapPreviewError,
-      isTransientApplyFailure: (cause) =>
-        isTransientDbError(cause) ||
-        (cause instanceof LegacyImportPreviewError && (
-          cause.code === "already_claimed" ||
-          cause.code === "bucket_unavailable" ||
-          cause.code === "claim_conflict"
-        )),
+      isTransientApplyFailure: isLegacyImportRouteTransientFailure,
     });
     return c.json(response.body, response.status);
   });

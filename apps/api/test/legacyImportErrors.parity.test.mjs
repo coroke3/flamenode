@@ -6,6 +6,8 @@ import {
   legacyImportPreviewStoreFailure,
   legacyImportWriteGuardStatus,
   legacyImportCommittedProgressPending,
+  isLegacyImportTransientPreviewCode,
+  isLegacyImportTransientApplyFailure,
 } from "../src/routes/admin/legacyImportErrors.ts";
 
 test("RH-002 U02c: preview error codes preserve status, retry and repreview contract", () => {
@@ -115,4 +117,47 @@ test("RH-002 U02c: preview store error mapping returns 413 for plan_too_large an
     message: "too large",
   });
   assert.equal(applyTooLarge.status, 409);
+});
+
+test("RH-002 U02c: shared transient apply failure classifier stays fail-closed across codes and hostile inputs", () => {
+  for (const code of ["already_claimed", "bucket_unavailable", "claim_conflict"]) {
+    assert.equal(isLegacyImportTransientPreviewCode(code), true);
+  }
+  for (const code of [
+    "not_found", "expired", "owner_mismatch", "hash_mismatch",
+    "invalid_record", "invalid_token", "plan_too_large", "", null, undefined, 123,
+  ]) {
+    assert.equal(isLegacyImportTransientPreviewCode(code), false);
+  }
+
+  class FakePreviewError extends Error {
+    constructor(code) {
+      super("preview");
+      this.code = code;
+    }
+  }
+  const opts = {
+    isTransientDbError: (value) => Boolean(value && typeof value === "object" && value.transientDb === true),
+    isPreviewError: (value) => value instanceof FakePreviewError,
+  };
+
+  assert.equal(isLegacyImportTransientApplyFailure({ transientDb: true }, opts), true);
+  assert.equal(isLegacyImportTransientApplyFailure(new FakePreviewError("bucket_unavailable"), opts), true);
+  assert.equal(isLegacyImportTransientApplyFailure(new FakePreviewError("already_claimed"), opts), true);
+  assert.equal(isLegacyImportTransientApplyFailure(new FakePreviewError("claim_conflict"), opts), true);
+  assert.equal(isLegacyImportTransientApplyFailure(new FakePreviewError("hash_mismatch"), opts), false);
+  assert.equal(isLegacyImportTransientApplyFailure(new FakePreviewError("plan_too_large"), opts), false);
+  // Spoofed plain object with transient code is rejected when not a real preview error instance.
+  assert.equal(isLegacyImportTransientApplyFailure({ code: "bucket_unavailable" }, opts), false);
+
+  // Hostile getter and throwing DB classifier fail closed to false.
+  const hostilePreview = new FakePreviewError("bucket_unavailable");
+  Object.defineProperty(hostilePreview, "code", {
+    get() { throw new Error("hostile getter"); },
+  });
+  assert.equal(isLegacyImportTransientApplyFailure(hostilePreview, opts), false);
+  assert.equal(isLegacyImportTransientApplyFailure(new Error("boom"), {
+    isTransientDbError: () => { throw new Error("db classifier boom"); },
+    isPreviewError: () => false,
+  }), false);
 });

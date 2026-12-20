@@ -30,6 +30,33 @@ const MUST_REPREVIEW = new Set<LegacyPreviewErrorCode>([
   "invalid_record", "invalid_token",
 ]);
 
+const TRANSIENT_APPLY_PREVIEW_CODES = new Set<LegacyPreviewErrorCode>([
+  "already_claimed", "bucket_unavailable", "claim_conflict",
+]);
+
+export function isLegacyImportTransientPreviewCode(code: unknown): boolean {
+  return typeof code === "string" &&
+    TRANSIENT_APPLY_PREVIEW_CODES.has(code as LegacyPreviewErrorCode);
+}
+
+export function isLegacyImportTransientApplyFailure(
+  cause: unknown,
+  options: {
+    isTransientDbError: (value: unknown) => boolean;
+    isPreviewError: (value: unknown) => value is { code: unknown };
+  },
+): boolean {
+  try {
+    if (options.isTransientDbError(cause) === true) return true;
+    if (options.isPreviewError(cause)) {
+      return isLegacyImportTransientPreviewCode(cause.code);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function legacyImportPreviewFailure(input:
   | { kind: "bindings_unavailable" }
   | { kind: "preview_error"; code: LegacyPreviewErrorCode; message: string }
@@ -64,11 +91,7 @@ export function legacyImportPreviewFailure(input:
       message: input.message,
       preview_error_code: input.code,
       requires_repreview: requiresRepreview,
-      retryable: !requiresRepreview && (
-        input.code === "already_claimed" ||
-        input.code === "bucket_unavailable" ||
-        input.code === "claim_conflict"
-      ),
+      retryable: !requiresRepreview && isLegacyImportTransientPreviewCode(input.code),
     },
   };
 }
