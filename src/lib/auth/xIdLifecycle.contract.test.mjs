@@ -129,7 +129,7 @@ test("管理X ID lifecycleは通知を含むatomic batch、merge状態はCAS付�
   assert.match(rejectionHost, /const mutation = await prepareXIdLinkRejectionMutation\(db, \{/);
   assert.match(rejectionHost, /buildDm: async \(\{ recipientUserId, type, template, dedupeKey \}\)[\s\S]*?return buildNotificationOutboxStatement\(db, \{\s*recipientUserId,\s*type,\s*payload: buildXIdRejectedNotification\(template\),\s*dedupeKey,\s*\}\)/);
   assert.match(rejectionHost, /build: \(\{ target, threadXId, actorUserId, template, dedupeKey \}\) =>\s*buildOpsChannelWebhookStatement\(db, \{\s*target,\s*threadName: buildXIdRejectThreadName\(threadXId, template\.requester\),\s*actorUserId,\s*payload: buildChannelXIdRejectedNotification\(template\),\s*dedupeKey,\s*\}\)/);
-  assert.match(rejectionHost, /await mutateWithAudit\(db, mutation\);\s*await runXIdAdminPostCommit/);
+  assert.match(rejectionHost, /await mutateWithAudit\(db, \{\s*\.\.\.mutation,\s*preMutationAssertions: \[\s*planXIdReviewAuthorityAssertion\(db, operatorAuthUserId, operator.grantingX\),[\s\S]*?\}\);\s*await runXIdAdminPostCommit/);
   assert.match(admin, /buildOpsChannelWebhookStatement/);
   assert.match(admin, /resolveNotificationActor/);
   assert.match(admin, /buildChannelXIdApprovedNotification/);

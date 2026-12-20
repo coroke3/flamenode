@@ -8,6 +8,7 @@ import { wakeStaticRebuildQueueAfterCommit } from "../queues/wakeStaticRebuildQu
 import type { WriteAuditLogInput } from "./types.ts";
 import {
   prepareAuditLogEntries,
+  prepareSingleActorAuditBatch,
   readCanonicalPreloadedActorJson,
   readCanonicalPreloadedAuditSettings,
   snapshotPreloadedAuditContext,
@@ -76,6 +77,8 @@ export type AtomicAuditMutationInput = {
   audits: readonly WriteAuditLogInput[];
   /** 同じ request の guard が既に読んだ監査設定 / actor snapshot。省略時は従来どおり読む（MIG-0617 L3）。 */
   preloaded?: PreloadedAuditContext;
+  /** Validate the single actor/X pair in the same batch, before any mutation. */
+  actorXValidation?: "batch";
   /**
    * 監査 INSERT が成功した後に同じ D1 batch で実行する statement。
    * restore_status と audit_restore_runs の更新のように、監査対象 mutation と
@@ -129,6 +132,7 @@ export function planAtomicAuditMutationBudget(
     | "postAuditStatements"
     | "callerQueryCount"
     | "preloaded"
+    | "actorXValidation"
   >,
 ): D1AuditMutationBudget {
   const mutationAssertionCount = Array.isArray(input.expectedMutationChanges)
@@ -148,12 +152,13 @@ export function planAtomicAuditMutationBudget(
   return planD1AuditMutationBudget({
     mutationStatementCount: input.mutationStatements.length,
     mutationAssertionCount,
-    preMutationAssertionCount: input.preMutationAssertions?.length ?? 0,
+    preMutationAssertionCount: (input.preMutationAssertions?.length ?? 0) +
+      (input.actorXValidation === "batch" ? actorXValidationQueryCount : 0),
     postMutationAssertionCount: input.postMutationAssertions?.length ?? 0,
     auditEntryCount: input.audits.length,
     postAuditStatementCount: input.postAuditStatements?.length ?? 0,
     distinctActorCount: distinctActors.size,
-    actorXValidationQueryCount,
+    actorXValidationQueryCount: input.actorXValidation === "batch" ? 0 : actorXValidationQueryCount,
     preloadedSettings: readCanonicalPreloadedAuditSettings(input.preloaded) !== null,
     preloadedActorCount,
     callerQueryCount: input.callerQueryCount,
@@ -416,13 +421,15 @@ export async function mutateWithAudit(
     );
   }
 
+  const actorXValidation = input.actorXValidation;
+  const audits = input.audits.map(audit => ({ ...audit, strict: true }));
   const stablePreloaded = snapshotPreloadedAuditContext(
     input.preloaded,
-    input.audits.map((audit) => audit.actor_user_id),
+    audits.map((audit) => audit.actor_user_id),
   );
   // Budget and preparation must use the same immutable preload values.
   // In particular, a Proxy must not change shape or values between checks.
-  const budget = planAtomicAuditMutationBudget({ ...input, preloaded: stablePreloaded });
+  const budget = planAtomicAuditMutationBudget({ ...input, audits, actorXValidation, preloaded: stablePreloaded });
   if (!budget.withinLimit) {
     throw new AuditMutationError(
       `監査前処理と D1 batch の query 数が上限を超えるため拒否しました（caller${budget.callerQueryCount} + 前処理${budget.preparationQueryCount} + batch${budget.batchQueryCount}/${budget.limit}）。`,
@@ -430,11 +437,9 @@ export async function mutateWithAudit(
   }
   assertAtomicAuditMutationBindLimits(db, input);
 
-  const preparedEntries = await prepareAuditLogEntries(
-    db,
-    input.audits.map((audit) => ({ ...audit, strict: true })),
-    stablePreloaded,
-  );
+  const { entries: preparedEntries, actorXCondition } = actorXValidation === "batch"
+    ? await prepareSingleActorAuditBatch(db, audits, stablePreloaded)
+    : { entries: await prepareAuditLogEntries(db, audits, stablePreloaded), actorXCondition: null };
   const entries = preparedEntries.map((entry, index) => {
     if (!entry) {
       throw new AuditMutationError(
@@ -471,6 +476,7 @@ export async function mutateWithAudit(
       ];
 
   const batchItems: BatchItem<"sqlite">[] = [
+    ...(actorXCondition ? [db.run(assertCondition(actorXCondition))] : []),
     ...preMutationAssertions,
     ...mutationBatchItems,
     ...postMutationAssertions,

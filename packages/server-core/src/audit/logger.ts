@@ -376,6 +376,41 @@ export async function prepareAuditLogEntries(
   inputs: readonly WriteAuditLogInput[],
   preloaded?: PreloadedAuditContext,
 ): Promise<(PreparedAuditLogEntry | null)[]> {
+  return prepareEntries(db, inputs, preloaded, "read");
+}
+
+/**
+ * Single-actor atomic writes may move the independent actor-X read into their
+ * transaction. Build the condition from the actual normalized audit entries,
+ * never from the caller's preload. The caller must assert it before any DML.
+ */
+export async function prepareSingleActorAuditBatch(
+  db: ServerCoreDb,
+  inputs: readonly WriteAuditLogInput[],
+  preloaded?: PreloadedAuditContext,
+) {
+  const entries = await prepareEntries(db, inputs, preloaded, "batch");
+  const first = entries[0];
+  if (!first || entries.some(entry => !entry || entry.actor_user_id !== first.actor_user_id ||
+      entry.actor_x_user_id !== first.actor_x_user_id)) {
+    throw new Error("Atomic actor validation requires one consistent audit identity");
+  }
+  const actorXCondition = first.actor_x_user_id === null ? null : sql`EXISTS (
+    SELECT 1 FROM ${xUserAccountLinks} AS l
+    JOIN ${xUsers} AS x ON x.id = l.x_user_id
+    WHERE l.auth_user_id = ${first.actor_user_id}
+      AND lower(l.x_user_id) = ${first.actor_x_user_id}
+      AND x.approval_status = 'approved'
+  )`;
+  return { entries, actorXCondition };
+}
+
+async function prepareEntries(
+  db: ServerCoreDb,
+  inputs: readonly WriteAuditLogInput[],
+  preloaded: PreloadedAuditContext | undefined,
+  validation: "read" | "batch",
+): Promise<(PreparedAuditLogEntry | null)[]> {
   const activeInputs = inputs.filter((input) => !BLOCKED_TABLES.has(input.table_name));
   if (activeInputs.length === 0) return inputs.map(() => null);
 
@@ -426,7 +461,7 @@ export async function prepareAuditLogEntries(
 
   let approvedActorXPairs = new Set<string>();
   try {
-    approvedActorXPairs = await loadApprovedActorXPairs(db, activeInputs);
+    if (validation === "read") approvedActorXPairs = await loadApprovedActorXPairs(db, activeInputs);
   } catch (error) {
     if (
       activeInputs.some(
@@ -440,8 +475,8 @@ export async function prepareAuditLogEntries(
   const actorXUserIdByInput = new Map<WriteAuditLogInput, string | null>();
   for (const input of activeInputs) {
     const normalized = input.actor_x_user_id?.trim().toLowerCase() || null;
-    if (!normalized) {
-      actorXUserIdByInput.set(input, null);
+    if (!normalized || validation === "batch") {
+      actorXUserIdByInput.set(input, normalized);
       continue;
     }
     const linked = approvedActorXPairs.has(

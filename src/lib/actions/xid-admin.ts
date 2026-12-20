@@ -10,8 +10,8 @@ import {
   isNotNull,
   ne,
 } from "drizzle-orm";
-import { buildXIdSlotBindCandidateQuery, XID_SLOT_BIND_PAGE_SIZE, beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
-import { canManageXIdLinkRequests } from "@/lib/auth/ownership";
+import { planXIdReviewAuthorityAssertion, planXIdResolutionAssertion, buildXIdSlotBindCandidateQuery, XID_SLOT_BIND_PAGE_SIZE, beginXIdSlotBindAttempt, completeXIdSlotBind, groupXIdSlotBindChunks, planXIdSlotBindBatchBudget, planXIdSlotBindPage, planXIdLinkRequestApprovalDecision, pendingXIdRequestSnapshotCondition, planXIdAccountLinkInsert, planXIdAliasApproval, planXIdCanonicalApproval, planXIdInitialActiveSelection, planXIdSiblingCancellation, prepareXIdLinkRejectionMutation, prepareXIdReviewNotifications, type XIdSlotBindCasToken } from "@flamenode/server-core/xid/linkRequestReview";
+import { resolveXIdLinkRequestAuthorization } from "@/lib/auth/ownership";
 import { writeGuard } from "@/lib/auth/writeGuard";
 import type { DB } from "@/lib/db/client";
 import {
@@ -52,7 +52,7 @@ export interface XIdAdminResult {
 }
 
 type XIdLinkOperatorResult =
-  | { ok: true; authUserId: string; db: DB; actorXUserId: string | null }
+  | { ok: true; authUserId: string; db: DB; actorXUserId: string | null; grantingX: string | null }
   | { ok: false; message: string };
 type XIdLinkOperator = Extract<XIdLinkOperatorResult, { ok: true }>;
 type SlotRow = typeof slots.$inferSelect;
@@ -68,15 +68,17 @@ async function getXIdLinkOperator(): Promise<XIdLinkOperatorResult> {
     const guard = await writeGuard({ feature: "xid_links" });
     if (!guard.ok) return { ok: false, message: guard.message };
     const { db, user } = guard;
-    const allowed = await canManageXIdLinkRequests(db, {
+    const { allowed: canManageXIdLinkRequests, actorXUserId: grantingX } = await resolveXIdLinkRequestAuthorization(db, {
       id: user.id,
       role: user.role,
     });
-    return allowed
+    return canManageXIdLinkRequests
       ? {
           ok: true,
           authUserId: user.id,
           db,
+          // CURRENT audits the selection, even when a different linked X granted access.
+          grantingX,
           actorXUserId: normalizeXId(guard.activeXId ?? "") || null,
         }
       : { ok: false, message: "X ID 申請を処理する権限がありません。" };
@@ -503,6 +505,7 @@ async function approveXIdLinkRequestOnce(
     decisionReason: "X ID申請を承認",
     decidedAt: now,
   });
+  const preMutationAssertions = [planXIdReviewAuthorityAssertion(db, operatorAuthUserId, operator.grantingX)];
   const statements: BatchItem<"sqlite">[] = [];
   const expected: Array<number | null> = [];
   const audits: WriteAuditLogInput[] = [];
@@ -539,6 +542,12 @@ async function approveXIdLinkRequestOnce(
           : `@${submittedXUserId} の既存aliasまたは正本が不整合のため、別名を安全に追加できません。`,
       };
     }
+    const submittedTarget = normalizeXId(request.target_x_user_id);
+    preMutationAssertions.push(planXIdResolutionAssertion(db, {
+      submitted: submittedTarget, target: targetXUserId,
+      viaAlias: submittedTarget !== targetXUserId, existing: true, approved: true,
+      retainedLinkUserId: requestedAuthUserId,
+    }));
     const aliasPlan = planXIdAliasApproval(db, {
       targetXUserId,
       submittedXUserId,
@@ -590,6 +599,12 @@ async function approveXIdLinkRequestOnce(
         )
         .limit(1)
     )[0];
+    preMutationAssertions.push(planXIdResolutionAssertion(db, {
+      submitted: submittedXUserId, target: effectiveXUserId,
+      viaAlias: resolution?.reason === "resolved_alias", existing: xUser !== null,
+      approved: xUser?.approval_status === "approved",
+      retainedLinkUserId: duplicateLink ? requestedAuthUserId : null,
+    }));
     const xUserPlan = planXIdCanonicalApproval(db, {
       effectiveXUserId,
       xUser,
@@ -806,6 +821,7 @@ async function approveXIdLinkRequestOnce(
   }
 
   await mutateWithAudit(db, {
+    preMutationAssertions,
     mutationStatements: statements,
     expectedMutationChanges: expected,
     audits,
@@ -980,7 +996,13 @@ async function rejectXIdLinkRequestOnce(
       };
     },
   });
-  await mutateWithAudit(db, mutation);
+  await mutateWithAudit(db, {
+    ...mutation,
+    preMutationAssertions: [
+      planXIdReviewAuthorityAssertion(db, operatorAuthUserId, operator.grantingX),
+      ...(mutation.preMutationAssertions ?? []),
+    ],
+  });
   await runXIdAdminPostCommit("xid-admin.rejectXIdLinkRequest", () => {
     revalidateIdentityAdminPaths();
   });

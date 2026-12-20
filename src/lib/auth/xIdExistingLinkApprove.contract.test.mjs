@@ -62,7 +62,7 @@ test("X IDの一般・運営ActionはCloudflare binding障害を結果化しnavi
   assert.match(admin, /import \{ unstable_rethrow \} from "next\/navigation"/);
   assert.match(
     admin,
-    /async function getXIdLinkOperator[\s\S]*try \{[\s\S]*await writeGuard[\s\S]*await canManageXIdLinkRequests[\s\S]*catch \(error\) \{[\s\S]*unstable_rethrow\(error\)[\s\S]*認証またはDBに接続できません/,
+    /async function getXIdLinkOperator[\s\S]*try \{[\s\S]*await writeGuard[\s\S]*await resolveXIdLinkRequestAuthorization[\s\S]*catch \(error\) \{[\s\S]*unstable_rethrow\(error\)[\s\S]*認証またはDBに接続できません/,
   );
   assert.match(
     admin,
@@ -141,4 +141,13 @@ test("X ID申請は同条件pendingを再利用し、競合後に正本を照合
     settings,
     /export function XIdMergeForm[\s\S]*try \{[\s\S]*await requestXIdLink\(fd\)[\s\S]*\} catch/,
   );
+});
+
+test("CURRENT keeps the granting identity separate from the audit selection for both decisions", () => {
+  const admin = read("../actions/xid-admin.ts");
+  assert.match(admin, /actorXUserId: grantingX .*await resolveXIdLinkRequestAuthorization/);
+  assert.match(admin, /actorXUserId: normalizeXId\(guard.activeXId/);
+  assert.equal(admin.match(/planXIdReviewAuthorityAssertion\(db, operatorAuthUserId, operator.grantingX\)/g)?.length, 2);
+  assert.equal(admin.match(/preMutationAssertions.push\(planXIdResolutionAssertion/g)?.length, 2);
+  assert.match(admin, /await mutateWithAudit\(db, \{\s*preMutationAssertions,\s*mutationStatements: statements/);
 });

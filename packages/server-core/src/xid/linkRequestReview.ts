@@ -1,6 +1,7 @@
 import { and, asc, eq, getTableColumns, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { eventStaff, notificationOutbox, slots, users, xIdentityRequests, xUserAccountLinks, xUserAliases, xUsers } from "@flamenode/db/schema";
+import { EVENT_STAFF_PRESETS } from "@flamenode/domain/auth/permissions/presets";
 import { resolveStaffPermissionKeys } from "@flamenode/domain/auth/permissions/resolver";
 import type { SessionUserLike } from "@flamenode/domain/video";
 import { resolveXIdLinkRequestAuthorization, type XAuthorizationEvidence } from "../auth/ownership.ts";
@@ -463,6 +464,83 @@ export type XIdLinkApprovalPreparation =
       requesterPostApprovalActiveX: { activeXId: string; activeXName: string | null } | null;
     };
 
+// These failures invalidate the decision itself. Unlike the ordinary changes()
+// CAS ("malformed JSON"), they must not trigger a retry against a new target.
+// SQLite evaluates CASE lazily and abs(INT64_MIN) raises integer overflow.
+function assertReviewEvidence(db: ServerCoreDb, condition: SQL) {
+  return db.run(sql`SELECT CASE WHEN (${condition}) THEN 1 ELSE abs(-9223372036854775808) END`);
+}
+
+const reviewPresets = EVENT_STAFF_PRESETS.filter(permission_preset =>
+  resolveStaffPermissionKeys({ permission_preset }).has("xid.link_requests"));
+
+/** Recheck the actual grant, independently of the selected X and audit snapshot. */
+export function planXIdReviewAuthorityAssertion(
+  db: ServerCoreDb, userId: string, grantingX: string | null,
+) {
+  const grant = grantingX === null ? sql`u.role = 'admin'` : sql`EXISTS (
+    SELECT 1 FROM ${xUserAccountLinks} l
+    JOIN ${xUsers} x ON x.id = l.x_user_id AND x.approval_status = 'approved'
+    JOIN ${eventStaff} s ON s.x_user_id = l.x_user_id
+    WHERE l.auth_user_id = u.id AND l.x_user_id = ${grantingX}
+      AND (s.permission_preset IN (${sql.join(reviewPresets.map(preset => sql`${preset}`), sql`, `)})
+        OR (s.permission_preset = 'custom' AND CASE
+          WHEN json_valid(s.custom_permission_keys_json)
+          THEN json_type(s.custom_permission_keys_json) = 'array' AND EXISTS (
+            SELECT 1 FROM json_each(s.custom_permission_keys_json)
+            WHERE type = 'text' AND value = 'xid.link_requests'
+          )
+          ELSE 0 END))
+  )`;
+  return assertReviewEvidence(db, sql`EXISTS (
+    SELECT 1 FROM ${users} u WHERE u.id = ${userId} AND u.is_banned = 0 AND ${grant}
+  )`);
+}
+
+/**
+ * Recheck the resolver's normalized namespace inside the write transaction.
+ * A rejected direct row may coexist with a merged alias. A live competing
+ * direct row, a different alias destination or a second canonical row may not.
+ */
+export function planXIdResolutionAssertion(
+  db: ServerCoreDb,
+  input: {
+    submitted: string;
+    target: string;
+    viaAlias: boolean;
+    existing: boolean;
+    approved: boolean;
+    retainedLinkUserId: string | null;
+  },
+) {
+  const { submitted, target, viaAlias, existing, approved, retainedLinkUserId } = input;
+  const aliasCondition = viaAlias
+    ? sql`COUNT(*) > 0 AND COUNT(*) = SUM(CASE WHEN lower(trim(ltrim(trim(a.x_user_id), '@'))) = ${target}
+        THEN 1 ELSE 0 END)`
+    : sql`COUNT(*) = 0`;
+  const conditions = [
+    sql`(SELECT ${aliasCondition} FROM ${xUserAliases} a
+      WHERE lower(trim(ltrim(trim(a.alias_x_id), '@'))) = ${submitted})`,
+    sql`(SELECT COUNT(*) = ${existing ? 1 : 0} FROM ${xUsers} x
+      WHERE lower(trim(ltrim(trim(x.id), '@'))) = ${target})`,
+  ];
+  if (submitted !== target) {
+    conditions.push(sql`(SELECT COUNT(*) <= 1 AND COUNT(CASE WHEN x.approval_status IS NOT 'rejected'
+      THEN 1 END) = 0 FROM ${xUsers} x
+      WHERE lower(trim(ltrim(trim(x.id), '@'))) = ${submitted})`);
+  }
+  if (approved) {
+    conditions.push(sql`EXISTS (SELECT 1 FROM ${xUsers}
+      WHERE ${xUsers.id} = ${target} AND ${xUsers.approval_status} = 'approved')`);
+  }
+  if (retainedLinkUserId !== null) {
+    conditions.push(sql`EXISTS (SELECT 1 FROM ${xUserAccountLinks}
+      WHERE ${xUserAccountLinks.auth_user_id} = ${retainedLinkUserId}
+        AND ${xUserAccountLinks.x_user_id} = ${target})`);
+  }
+  return assertReviewEvidence(db, and(...conditions)!);
+}
+
 async function resolveApprovedCanonicalXUserId(
   db: ServerCoreDb,
   candidateXUserId: string | null | undefined,
@@ -575,20 +653,12 @@ export async function prepareXIdLinkApprovalMutation(
           : "@" + submittedXUserId + " の既存aliasまたは正本が不整合のため、別名を安全に追加できません。",
       };
     }
-    // The applicant's approved link was read before asynchronous
-    // preparation. A concurrent unlink must not grant an alias to an
-    // identity the applicant no longer controls. Check the same pair
-    // inside the atomic approval batch; the existing conditional INSERT
-    // still independently checks target approval and alias collisions.
-    // CURRENT accepts both owner and manager links here: do not narrow
-    // the link-role policy or replace it with a reviewer/Active X check.
-    preMutationAssertions.push(db.run(assertCondition(sql`
-      EXISTS (
-        SELECT 1 FROM ${xUserAccountLinks}
-        WHERE ${xUserAccountLinks.auth_user_id} = ${requestedAuthUserId}
-          AND ${xUserAccountLinks.x_user_id} = ${targetXUserId}
-      )
-    `)));
+    const submittedTarget = normalizeXId(request.target_x_user_id);
+    preMutationAssertions.push(planXIdResolutionAssertion(db, {
+      submitted: submittedTarget, target: targetXUserId,
+      viaAlias: submittedTarget !== targetXUserId, existing: true, approved: true,
+      retainedLinkUserId: requestedAuthUserId,
+    }));
     const aliasPlan = planXIdAliasApproval(db, {
       targetXUserId,
       submittedXUserId,
@@ -629,32 +699,12 @@ export async function prepareXIdLinkApprovalMutation(
           eq(xUserAccountLinks.x_user_id, effectiveXUserId),
           eq(xUserAccountLinks.auth_user_id, requestedAuthUserId),
         )!).limit(1))[0];
-    // Skipping writes because the approved X or account link already
-    // exists also skips those mutations' CAS/unique constraints. Recheck
-    // the precise facts relied on, once inside the same atomic batch.
-    // A retained link can change role/provenance without blocking approval.
-    const retainedConditions: SQL[] = [];
-    if (xUser?.approval_status === "approved") {
-      retainedConditions.push(sql`
-        EXISTS (
-          SELECT 1 FROM ${xUsers}
-          WHERE ${xUsers.id} = ${effectiveXUserId}
-            AND ${xUsers.approval_status} = 'approved'
-        )
-      `);
-    }
-    if (duplicateLink) {
-      retainedConditions.push(sql`
-        EXISTS (
-          SELECT 1 FROM ${xUserAccountLinks}
-          WHERE ${xUserAccountLinks.auth_user_id} = ${requestedAuthUserId}
-            AND ${xUserAccountLinks.x_user_id} = ${effectiveXUserId}
-        )
-      `);
-    }
-    if (retainedConditions.length > 0) {
-      preMutationAssertions.push(db.run(assertCondition(and(...retainedConditions)!)));
-    }
+    preMutationAssertions.push(planXIdResolutionAssertion(db, {
+      submitted: submittedXUserId, target: effectiveXUserId,
+      viaAlias: resolution?.reason === "resolved_alias", existing: xUser !== null,
+      approved: xUser?.approval_status === "approved",
+      retainedLinkUserId: duplicateLink ? requestedAuthUserId : null,
+    }));
     const xUserPlan = planXIdCanonicalApproval(db, {
       effectiveXUserId,
       xUser,
@@ -1020,6 +1070,11 @@ export async function executeXIdLinkApproval(
       phase = "atomic-mutation";
       await mutateWithAudit(db, {
         ...prepared.mutation,
+        actorXValidation: "batch",
+        preMutationAssertions: [
+          planXIdReviewAuthorityAssertion(db, input.actorUserId, input.actorXUserId),
+          ...(prepared.mutation.preMutationAssertions ?? []),
+        ],
         preloaded: input.preloaded,
       }, input.loadWakeHost);
 
@@ -2412,7 +2467,15 @@ export async function executeXIdLinkRejection(
         request, actorUserId, actorXUserId, reason, now,
         buildDm: input.buildDm, loadChannel: input.loadChannel,
       });
-      await mutateWithAudit(db, { ...mutation, preloaded: input.preloaded }, input.loadWakeHost);
+      await mutateWithAudit(db, {
+        ...mutation,
+        actorXValidation: "batch",
+        preMutationAssertions: [
+          planXIdReviewAuthorityAssertion(db, actorUserId, actorXUserId),
+          ...(mutation.preMutationAssertions ?? []),
+        ],
+        preloaded: input.preloaded,
+      }, input.loadWakeHost);
       return rejectedOutcome(200, "却下しました。");
     } catch (error) {
       try {

@@ -1301,7 +1301,7 @@ test("SA-091 one-read notification snapshot is renewed on retry and never execut
 test("SA-091 guarded host compares legacy and combined real-cookie guards, audit/outboxes and wake", async () => {
   const cases = [
     { name: "administrator", user: "u_admin", status: 200, actor: null, reads: 5, commit: true },
-    { name: "staff different selected X", user: "u_multi", status: 200, actor: "x_staff", reads: 8, commit: true },
+    { name: "staff different selected X", user: "u_multi", status: 200, actor: "x_staff", reads: 7, commit: true },
     { name: "queue provider failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, wakeFault: true },
     { name: "wake loader failure after commit", user: "u_admin", status: 200, actor: null, reads: 5, commit: true, loaderFault: true },
     { name: "missing cookie", status: 401, reads: 0 },
@@ -1322,7 +1322,7 @@ test("SA-091 guarded host compares legacy and combined real-cookie guards, audit
       name: item.name + " (combined guard)",
       combined: true,
       // One settings read, one request/notification read, and both legacy
-      // staff-authority reads are coalesced; strict audit actor read remains.
+      // staff-authority reads are coalesced. Actor-X validation is in the batch.
       reads: (item.reads >= 3 ? item.reads - 1 : item.reads) - (item.commit ? 1 : 0) - (["u_multi", "u_other"].includes(item.user) ? 2 : 0),
     },
   ])) {
@@ -1394,6 +1394,7 @@ test("SA-091 guarded host compares legacy and combined real-cookie guards, audit
       assert.equal(response.status, scenario.status, scenario.name + " " + await response.text());
       assert.equal(response.headers.get("cache-control"), "private, no-store", scenario.name);
       assert.equal(d1.stats.reads, scenario.reads, scenario.name + " D1 read characterization (not S3 acceptance)");
+      if (scenario.combined && scenario.commit) assertDecisionBudget(d1.stats.reads, d1.stats.batches, scenario.name);
       if (scenario.combined) {
         const snapshots = d1.stats.readSql.filter((sql) => sql.includes("_cg_settings_id"));
         assert.equal(snapshots.length, scenario.reads >= 2 ? 1 : 0, scenario.name + " combined guard snapshot");
@@ -1758,7 +1759,7 @@ test("SA-091 combined guard aggregate overflow falls back to full canonical auth
       body: JSON.stringify({ reason: "fixture" }),
     }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
     assert.equal(response.status, 200, await response.text());
-    assert.equal(d1.stats.reads, 6, "overflow uses two canonical authority reads and independent strict actor audit");
+    assert.equal(d1.stats.reads, 5, "overflow uses two extra canonical reads; actor-X checked in batch");
     assert.equal(d1.stats.batches, 1);
     assert.equal(sqlite.prepare("SELECT actor_x_user_id FROM audit_logs WHERE target_id='overflow-request'").get().actor_x_user_id, "x_m1");
     assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='overflow-request'").get().status, "rejected");
@@ -2057,7 +2058,7 @@ test("SA-090 U05x-B1: retained canonical approval and existing link are rechecke
         const label = requestType + " " + JSON.stringify(scenario);
         assert.equal(prepared.ok, true, label);
         assert.equal(prepared.mutation.preMutationAssertions?.length ?? 0,
-          scenario.approved || scenario.linked ? 1 : 0, label);
+          1, label + " canonical resolution always checked");
         assert.equal(native.stats.batches, 0);
         const key = requestType + "/" + scenario.approved + "/" + scenario.linked;
         if (!readsByInitialState.has(key)) readsByInitialState.set(key, native.stats.reads);
@@ -2671,9 +2672,8 @@ test("SA-090 decision host commits approval and durable pending work without inl
       });
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       const decisionReads = dispatchReadCounts[0] - readsBeforeDecision;
-      assert.ok(d1.stats.batches <= 1, `${actorUserId} S3 batch ceiling (got ${d1.stats.batches}, max 1)`);
-      assert.equal(d1.stats.batches, 1);
-      t.diagnostic(`${actorUserId} standalone reads before decision batch: ${decisionReads} (S3 <=3 gate remains blocked pending out-of-scope audit/* prereq)`);
+      t.diagnostic(`${actorUserId} standalone reads before decision batch: ${decisionReads}`);
+      assertDecisionBudget(decisionReads, d1.stats.batches, actorUserId);
       assert.deepEqual({ ...request() }, { status: "approved", slot_bind_status: "pending" });
       const committed = outbox();
       assert.equal(committed.length, 1 + enabled);
@@ -2970,10 +2970,10 @@ test("SA-090 decision host enforces bounded pre-reads and 1 audited batch across
     { requestType: "new_link", actorUserId: "u_admin", expectedReads: 3 },
     { requestType: "existing_link", actorUserId: "u_admin", expectedReads: 3 },
     { requestType: "alias", actorUserId: "u_admin", expectedReads: 3 },
-    // Staff drops from 4 -> 3 once the separate audit/logger.ts in-batch actor_x_user_id assertion lands.
-    { requestType: "new_link", actorUserId: "u_multi", expectedReads: 4 },
-    { requestType: "existing_link", actorUserId: "u_multi", expectedReads: 4 },
-    { requestType: "alias", actorUserId: "u_multi", expectedReads: 4 },
+    // Characterize normal reads independently of the S3 acceptance ceiling.
+    { requestType: "new_link", actorUserId: "u_multi", expectedReads: 3 },
+    { requestType: "existing_link", actorUserId: "u_multi", expectedReads: 3 },
+    { requestType: "alias", actorUserId: "u_multi", expectedReads: 3 },
   ];
   for (const { requestType, actorUserId, expectedReads } of cases) {
     const sqlite = createSqlite();
@@ -3039,7 +3039,7 @@ test("SA-090 decision host enforces bounded pre-reads and 1 audited batch across
       }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
 
       assert.equal(res.status, 200, `${actorUserId}/${requestType}`);
-      assert.equal(d1.stats.batches, 1, `${actorUserId}/${requestType}: exactly 1 audited batch`);
+      assertDecisionBudget(dispatchReadCounts[0], d1.stats.batches, actorUserId + "/" + requestType);
       assert.equal(dispatchReadCounts[0], expectedReads, `${actorUserId}/${requestType}: pre-reads`);
       assert.equal(native.stats.reads, expectedReads, `${actorUserId}/${requestType}: no post-batch reads`);
     } finally {
@@ -3047,3 +3047,100 @@ test("SA-090 decision host enforces bounded pre-reads and 1 audited batch across
     }
   }
 });
+
+function assertDecisionBudget(reads, batches, label) {
+  assert.ok(Number.isInteger(reads) && reads >= 0 && reads <= 3,
+    `${label}: S3 allows at most 3 reads before dispatch, got ${reads}`);
+  assert.equal(batches, 1, label + ": exactly one decision batch");
+}
+
+// Inject an independent commit after every guard, snapshot and audit pre-read.
+// The injected change must survive, but no decision side effect may survive it.
+async function raceDecision({ action, change, actor = "u_multi", custom = false, existing = false }) {
+  const sqlite = createSqlite();
+  try {
+    seedChapterWorld(sqlite);
+    insert(sqlite, "event_staff", {
+      id: "review-grant", event_id: "ev2", x_user_id: "x_staff", display_name: "Reviewer",
+      permission_preset: custom ? "custom" : "xid_reviewer",
+      custom_permission_keys_json: custom ? '["xid.link_requests"]' : null,
+    });
+    insert(sqlite, "session", { sessionToken: "race", userId: actor, expires: Date.now() + 3600000 });
+    if (existing) insert(sqlite, "x_user_aliases", { alias_x_id: "oldname", x_user_id: "x_owner" });
+    insert(sqlite, "x_identity_requests", {
+      id: "review-race", request_type: existing ? "existing_link" : "new_link",
+      requested_by_auth_user_id: "u_nox", requested_x_id: "oldname",
+      status: "pending", requested_at: 10, updated_at: 10,
+    });
+    const state = () => Object.fromEntries([
+      "user", "x_identity_requests", "x_users", "x_user_aliases", "x_user_account_links",
+      "event_staff", "audit_logs", "notification_outbox", "static_rebuild_queue", "public_build_state",
+    ].map(table => [table, sqlite.prepare("SELECT * FROM " + table + " ORDER BY rowid").all()]));
+    const native = atomicD1(sqlite);
+    let before, reads, wakes = 0;
+    const db = {
+      ...native,
+      async batch(statements) {
+        reads = native.stats.reads;
+        if (change) sqlite.exec(change);
+        before = state();
+        return native.batch(statements);
+      },
+    };
+    const loadWakeHost = async () => {
+      wakes++;
+      return { readEnv: () => null, readWaitUntil: () => null, readKv: () => null };
+    };
+    const app = new Hono();
+    const guard = createXIdLinkRejectionCombinedGuard();
+    app.route("/api/xid", action === "approve"
+      ? createXIdLinkApprovalSnapshotHostRoutes(guard, { loadWakeHost })
+      : createXIdLinkRejectionHostRoutes(guard, loadWakeHost));
+    const site = "https://app.flamenode.example";
+    const response = await app.request(site + "/api/xid/link-requests/review-race/" + action, {
+      method: "POST", body: "{}",
+      headers: { Origin: site, "Content-Type": "application/json", Cookie: "__Secure-authjs.session-token=race" },
+    }, { DB: db, NEXT_PUBLIC_SITE_URL: site });
+    assert.ok(before, "race must reach the batch");
+    assert.equal(native.stats.batches, 1);
+    if (change) {
+      assert.equal(response.status, 503);
+      assert.equal((await response.json()).ok, false);
+      assert.deepEqual(state(), before);
+      assert.equal(wakes, 0);
+    } else {
+      assert.equal(response.status, 200);
+      assert.equal(wakes, 1);
+      assert.equal(state().audit_logs.at(-1).actor_x_user_id, "x_staff");
+      assertDecisionBudget(reads, native.stats.batches, action);
+    }
+  } finally {
+    sqlite.close();
+  }
+}
+
+test("SA-090 canonical resolution is still unique and unchanged at commit", async t => {
+  for (const [name, existing, change] of [
+    ["stable alias", true, null],
+    ["removed alias", true, "DELETE FROM x_user_aliases WHERE alias_x_id='oldname'"],
+    ["retargeted alias", true, "UPDATE x_user_aliases SET x_user_id='x_other' WHERE alias_x_id='oldname'"],
+    ["new alias collision", false, "INSERT INTO x_user_aliases (alias_x_id,x_user_id) VALUES ('oldname','x_owner')"],
+    ["new direct collision", true, "INSERT INTO x_users (id,x_name,approval_status) VALUES ('oldname','New','approved')"],
+    ["duplicate canonical target", true, "INSERT INTO x_users (id,x_name,approval_status) VALUES ('X_OWNER','Duplicate','approved')"],
+  ]) await t.test(name, () => raceDecision({ action: "approve", existing, change }));
+});
+
+for (const action of ["approve", "reject"]) {
+  test("SA-090/091 commit-time authority: " + action, async t => {
+    for (const [name, options] of [
+      ["custom grant", { custom: true }],
+      ["staff removed", { change: "DELETE FROM event_staff WHERE id='review-grant'" }],
+      ["staff downgraded", { change: "UPDATE event_staff SET permission_preset='reviewer' WHERE id='review-grant'" }],
+      ["custom grant revoked", { custom: true, change: "UPDATE event_staff SET custom_permission_keys_json='[]' WHERE id='review-grant'" }],
+      ["granting X unlinked", { change: "DELETE FROM x_user_account_links WHERE auth_user_id='u_multi' AND x_user_id='x_staff'" }],
+      ["granting X unapproved", { change: "UPDATE x_users SET approval_status='pending' WHERE id='x_staff'" }],
+      ["admin demoted", { actor: "u_admin", change: "UPDATE user SET role='user' WHERE id='u_admin'" }],
+      ["reviewer banned", { change: "UPDATE user SET is_banned=1 WHERE id='u_multi'" }],
+    ]) await t.test(name, () => raceDecision({ action, ...options }));
+  });
+}
