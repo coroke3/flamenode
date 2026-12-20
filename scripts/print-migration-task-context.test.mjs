@@ -46,7 +46,7 @@ test("next-task advisory prioritizes performance without requiring D-08 for nonv
  assert.equal(next.selected,"MIG-0401");
  assert.deepEqual(next.candidates,["MIG-0401","MIG-0301"]);
 });
-import { parseOwnedTasks,parseOpenPrSnapshot } from "./print-migration-task-context.mjs";
+import { parseOwnedTasks,parseOpenPrSnapshot,parseGitHubRepoSlug,mapGitHubApiPullRequests } from "./print-migration-task-context.mjs";
 
 test("migration:next rejects duplicate MIG task IDs regardless of row order",()=>{
  const site="| MIG-0105 | site | DONE | — |";
@@ -414,4 +414,30 @@ test("next-task selector rejects omitted checkpoint aliases at directory ingesti
   fs.mkdirSync(canonical);
   assert.throws(()=>readSelectorWorkItems(root),/not a regular file/);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test("GitHub REST PR fallback parses repo slugs and enforces ownership and 100-PR invariants", () => {
+  assert.equal(parseGitHubRepoSlug("https://github.com/coroke3/flamenode.git"), "coroke3/flamenode");
+  assert.equal(parseGitHubRepoSlug("https://github.com/coroke3/flamenode"), "coroke3/flamenode");
+  assert.equal(parseGitHubRepoSlug("git@github.com:coroke3/flamenode.git"), "coroke3/flamenode");
+  assert.equal(parseGitHubRepoSlug("ssh://git@github.com/coroke3/flamenode.git"), "coroke3/flamenode");
+  assert.equal(parseGitHubRepoSlug("https://example.com/coroke3/flamenode.git"), null);
+
+  const owned = mapGitHubApiPullRequests([
+    { number: 456, head: { ref: "migration/mig-0639-cpu" } },
+    { number: 525, head: { ref: "chore/unblock" } },
+  ]);
+  assert.deepEqual([...owned.entries()], [["MIG-0639", 456]]);
+
+  const fullPage = Array.from({ length: 100 }, (_, i) => ({
+    number: i + 1,
+    head: { ref: "migration/mig-" + String(i + 1).padStart(4, "0") + "-x" },
+  }));
+  assert.throws(() => mapGitHubApiPullRequests(fullPage, 100), /reached the 100-PR fetch limit/);
+  assert.throws(() => mapGitHubApiPullRequests([
+    { number: 1, head: { ref: "migration/mig-0650-a" } },
+    { number: 2, head: { ref: "migration/mig-0650-b" } },
+  ]), /Duplicate open PR ownership for MIG-0650/);
+  assert.throws(() => mapGitHubApiPullRequests([null]), /Invalid open PR record/);
+  assert.throws(() => mapGitHubApiPullRequests({}), /Invalid open PR owner snapshot/);
 });
