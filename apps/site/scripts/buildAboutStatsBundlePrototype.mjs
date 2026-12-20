@@ -62,8 +62,13 @@ export async function buildAboutStatsBundlePrototype(args, options = {}) {
     if (outIndex < 0 || !produceArgs[outIndex + 1]) throw new Error("public build omitted its snapshot output path");
     snapshotDir = produceArgs[outIndex + 1];
     const result = await produceSnapshot(produceArgs, options);
-    producerReceipt = selectAboutStatsProducerReceipt(result);
-    manifestBytes = Buffer.from(JSON.stringify(result.manifest, null, 2), "utf8");
+    const manifestJson = JSON.stringify(result?.manifest, null, 2);
+    if (typeof manifestJson !== "string") {
+      throw new Error("about-stats bundle: missing producer manifest");
+    }
+    const frozenManifest = JSON.parse(manifestJson);
+    producerReceipt = selectAboutStatsProducerReceipt({ manifest: frozenManifest });
+    manifestBytes = Buffer.from(manifestJson, "utf8");
     // Neither substituted payload nor a changed admission manifest may reach Astro.
     verify();
     return result;
