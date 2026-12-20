@@ -51,6 +51,7 @@
     "./staticRebuild/hooks": "./src/staticRebuild/hooks.ts",
     "./notifications/discordText": "./src/notifications/discordText.ts",
     "./notifications/actor": "./src/notifications/actor.ts",
+    "./notifications/opsOutbox": "./src/notifications/opsOutbox.ts",
     "./notifications/videoStatusNotify": "./src/notifications/videoStatusNotify.ts",
     "./visibility/manifestCore": "./src/visibility/manifestCore.ts",
     "./visibility/manifestR2": "./src/visibility/manifestR2.ts",
@@ -108,7 +109,10 @@
     "./publicData/randomVideoPoolCore": "./src/publicData/randomVideoPoolCore.ts",
     "./publicData/staticRecommendCore": "./src/publicData/staticRecommendCore.ts",
     "./publicData/staticYoutubeRelatedBlocklistCore": "./src/publicData/staticYoutubeRelatedBlocklistCore.ts",
-    "./video/youtubeDuplicate": "./src/video/youtubeDuplicate.ts"
+    "./video/youtubeDuplicate": "./src/video/youtubeDuplicate.ts",
+    "./admin/healthChecks": "./src/admin/healthChecks.ts",
+    "./admin/integrityChecks": "./src/admin/integrityChecks.ts",
+    "./admin/permissionIntegrityChecks": "./src/admin/permissionIntegrityChecks.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
