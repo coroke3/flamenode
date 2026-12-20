@@ -804,7 +804,7 @@ test("RH-023/RH-025 Hono: fragmented Cache API receipts keep ACL and byte cap wi
   const image = Uint8Array.from({ length: 16385 }, (_, i) => (i * 37 + 11) & 255);
   try {
     for (const path of ["/api/media/video-icons/owner/icon.png", `/api/media/slot-submission-icon/${SLOT}`]) {
-      for (const mode of ["fragmented", "size-mismatch", "fragment-limit", "overflow", "invalid", "read-error"]) {
+      for (const mode of ["fragmented", "truncated", "size-mismatch", "fragment-limit", "overflow", "invalid", "read-error"]) {
         let offset = 0, blank = false, cancels = 0, fragments = 0;
         const stream = new ReadableStream({
           pull(controller) {
@@ -823,17 +823,19 @@ test("RH-023/RH-025 Hono: fragmented Cache API receipts keep ACL and byte cap wi
               controller.enqueue(fragments++ === 0 ? image : new Uint8Array(0));
               return;
             }
-            if (offset === image.length) { controller.close(); return; }
+            if (offset === (mode === "truncated" ? 4 : image.length)) { controller.close(); return; }
             if (!blank) { blank = true; controller.enqueue(new Uint8Array(0)); return; }
             blank = false;
             controller.enqueue(image.subarray(offset, ++offset));
           },
           cancel() { cancels++; return new Promise(() => {}); },
         }, { highWaterMark: 0 });
-        cached = new Response(stream, { headers: { "content-type": "image/png", etag: '"test-etag"' } });
+        const headers = new Headers({ "content-type": "image/png", etag: '"test-etag"' });
+        // HEAD and Content-Length agree, but the stream ends after four bytes.
+        if (mode === "truncated") headers.set("content-length", String(image.byteLength));
+        cached = new Response(stream, { headers });
         matches = 0;
-        // For size-mismatch the same fragmented cache entry faces a four-byte origin.
-        const objectBytes = mode === "fragmented" || mode === "fragment-limit" ? image : bytes;
+        const objectBytes = ["fragmented", "truncated", "fragment-limit"].includes(mode) ? image : bytes;
         const { env, calls } = bindings({ objectBytes });
         const response = await request(path, env);
         assert.equal(response.status, 200);
