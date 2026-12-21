@@ -62,10 +62,12 @@ function fromBase64Url(value: string): Uint8Array | null {
   }
 }
 
+const MANAGE_X_ICON_UTF8_ENCODER = new TextEncoder();
+
 async function importSigningKey(secret: string): Promise<CryptoKey> {
   return globalThis.crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    MANAGE_X_ICON_UTF8_ENCODER.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"],
@@ -149,7 +151,7 @@ async function signKey(
   const signature = await globalThis.crypto.subtle.sign(
     "HMAC",
     cryptoKey,
-    new TextEncoder().encode(signingPayload(key, expiresAt)),
+    MANAGE_X_ICON_UTF8_ENCODER.encode(signingPayload(key, expiresAt)),
   );
   return toBase64Url(new Uint8Array(signature));
 }
@@ -241,7 +243,7 @@ export function verifyManageXIconSignatureInput(args: {
       "HMAC",
       cryptoKey,
       signatureBuffer,
-      new TextEncoder().encode(signingPayload(key, args.expiresAt)),
+      MANAGE_X_ICON_UTF8_ENCODER.encode(signingPayload(key, args.expiresAt)),
     ),
   );
 }

@@ -96,8 +96,10 @@ function checkRateLimit(
   );
 }
 
+const VIDEO_DETAIL_UTF8_ENCODER = new TextEncoder();
+
 async function bodyEtag(body: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+  const digest = await crypto.subtle.digest("SHA-256", VIDEO_DETAIL_UTF8_ENCODER.encode(body));
   const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
   return `"${hex}"`;
 }
@@ -176,11 +178,39 @@ async function fetchPublicVideo(db: D1Database, key: string): Promise<PublicVide
   // creatorNameExpr / creatorIconExpr (displayExpr.ts): snapshot columns only.
   return db
     .prepare(
-      `SELECT id, title, youtube_video_id,
-              COALESCE(NULLIF(TRIM(creator_display_name), ''), creator_x_user_id, '') AS display_name,
-              creator_icon_url AS icon_url,
-              primary_event_id, scheduled_time
-       FROM videos WHERE visibility_status = 'public' AND id = ? LIMIT 1`,
+      `SELECT videos.id, videos.title, videos.youtube_video_id,
+              CASE
+                WHEN videos.creator_x_user_id IS NOT NULL AND EXISTS (
+                  SELECT 1
+                  FROM x_users AS creator_xu
+                  WHERE LOWER(creator_xu.id) = LOWER(videos.creator_x_user_id)
+                    AND creator_xu.approval_status = 'rejected'
+                )
+                THEN ''
+                ELSE COALESCE(NULLIF(TRIM(videos.creator_display_name), ''), videos.creator_x_user_id, '')
+              END AS display_name,
+              CASE
+                WHEN videos.creator_x_user_id IS NOT NULL AND EXISTS (
+                  SELECT 1
+                  FROM x_users AS creator_xu
+                  WHERE LOWER(creator_xu.id) = LOWER(videos.creator_x_user_id)
+                    AND creator_xu.approval_status = 'rejected'
+                )
+                THEN NULL
+                ELSE videos.creator_icon_url
+              END AS icon_url,
+              CASE
+                WHEN EXISTS (
+                  SELECT 1
+                  FROM events AS primary_event
+                  WHERE primary_event.id = videos.primary_event_id
+                    AND primary_event.visibility_status = 'public'
+                )
+                THEN videos.primary_event_id
+                ELSE NULL
+              END AS primary_event_id,
+              videos.scheduled_time
+       FROM videos WHERE videos.visibility_status = 'public' AND videos.id = ? LIMIT 1`,
     )
     .bind(id)
     .first<PublicVideoRow>();

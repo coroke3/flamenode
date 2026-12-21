@@ -11,14 +11,19 @@ const INTERNAL = "video_123e4567-e89b-42d3-a456-426614174000";
 function createDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(`
+    CREATE TABLE events (id TEXT PRIMARY KEY, visibility_status TEXT);
+    CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);
     CREATE TABLE videos (id TEXT PRIMARY KEY, title TEXT, youtube_video_id TEXT,
       creator_display_name TEXT, creator_x_user_id TEXT, creator_icon_url TEXT,
       primary_event_id TEXT, scheduled_time INTEGER, visibility_status TEXT);
+    INSERT INTO events VALUES ('ev1', 'public'), ('ev_priv', 'private');
+    INSERT INTO x_users VALUES ('xid1', 'approved'), ('x_rej', 'rejected');
     INSERT INTO videos VALUES
       ('${INTERNAL}', 'T1', 'yt1', '  Name  ', 'xid1', 'https://i/1.png', 'ev1', 100, 'public'),
       ('vid2', 'T2', 'yt2', '   ', 'xid2', NULL, NULL, NULL, 'public'),
       ('vid3', 'Hidden', 'yt3', 'N', 'x3', NULL, NULL, NULL, 'private'),
-      ('vid4', 'PkIsYt', 'yt1b', 'N', 'x4', NULL, NULL, NULL, 'public');
+      ('vid4', 'PkIsYt', 'yt1b', 'N', 'x4', NULL, NULL, NULL, 'public'),
+      ('vid_rej', 'RejVid', 'yt_rej', 'SecretCreator', 'X_REJ', 'https://i/rej.png', 'ev_priv', 200, 'public');
   `);
   const counter = { reads: 0 };
   const db = {
@@ -67,6 +72,17 @@ test("display_name falls back to creator_x_user_id; resolves by youtube id", asy
   assert.equal(item.id, "vid2");
   assert.equal(item.display_name, "xid2");
   assert.equal(item.icon_url, null);
+});
+
+test("masks rejected creator identity and hides non-public primary_event_id", async () => {
+  const { db } = createDb();
+  const res = await get("/api/videos/vid_rej", { DB: db });
+  assert.equal(res.status, 200);
+  const { item } = await res.json();
+  assert.equal(item.id, "vid_rej");
+  assert.equal(item.display_name, "");
+  assert.equal(item.icon_url, null);
+  assert.equal(item.primary_event_id, null);
 });
 
 test("non-public and unknown videos are 404 not_found with no-store (no leak)", async () => {

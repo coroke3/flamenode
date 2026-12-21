@@ -70,6 +70,8 @@ const INVALID_VIDEO_ID_SQL = `(
   length(CAST(v."id" AS BLOB)) > ${MAX_VIEWER_VIDEO_ID_BYTES}
 )`;
 
+const VIEWER_OVERLAY_UTF8_ENCODER = new TextEncoder();
+
 function isBoundedViewerVideoId(value: unknown): value is string {
   if (typeof value !== "string" || value.includes("\0") ||
       value.length > MAX_VIEWER_VIDEO_ID_CODEPOINTS * 2) return false;
@@ -77,7 +79,7 @@ function isBoundedViewerVideoId(value: unknown): value is string {
   for (const _ of value) {
     if (++codepoints > MAX_VIEWER_VIDEO_ID_CODEPOINTS) return false;
   }
-  return new TextEncoder().encode(value).byteLength <= MAX_VIEWER_VIDEO_ID_BYTES;
+  return VIEWER_OVERLAY_UTF8_ENCODER.encode(value).byteLength <= MAX_VIEWER_VIDEO_ID_BYTES;
 }
 
 
@@ -134,12 +136,12 @@ function isBoundedApprovedXId(value: unknown): value is string {
   for (const _ of value) {
     if (++codepoints > MAX_APPROVED_X_ID_PROJECTION_CHARS) return false;
   }
-  return new TextEncoder().encode(value).byteLength <= MAX_APPROVED_X_ID_PROJECTION_BYTES;
+  return VIEWER_OVERLAY_UTF8_ENCODER.encode(value).byteLength <= MAX_APPROVED_X_ID_PROJECTION_BYTES;
 }
 
 function parseBoundedApprovedXIds(value: unknown): string[] | null {
   if (typeof value !== "string" || value.length > MAX_APPROVED_X_IDS_JSON_BYTES ||
-      new TextEncoder().encode(value).byteLength > MAX_APPROVED_X_IDS_JSON_BYTES) return null;
+      VIEWER_OVERLAY_UTF8_ENCODER.encode(value).byteLength > MAX_APPROVED_X_IDS_JSON_BYTES) return null;
   try {
     const parsed: unknown = JSON.parse(value);
     if (!Array.isArray(parsed) || parsed.length > ACCOUNT_SUMMARY_MAX_X_ROWS ||
@@ -152,7 +154,7 @@ function parseBoundedApprovedXIds(value: unknown): string[] | null {
 
 function isBoundedViewerFirstRowJson(value: unknown): value is string {
   if (typeof value !== "string" || value.length > MAX_VIEWER_FIRST_ROW_JSON_BYTES) return false;
-  return new TextEncoder().encodeInto(value, new Uint8Array(MAX_VIEWER_FIRST_ROW_JSON_BYTES)).read === value.length;
+  return VIEWER_OVERLAY_UTF8_ENCODER.encodeInto(value, new Uint8Array(MAX_VIEWER_FIRST_ROW_JSON_BYTES)).read === value.length;
 }
 
 
@@ -227,12 +229,12 @@ function isBoundedViewerEventId(value: unknown): value is string {
   for (const _ of value) {
     if (++codepoints > MAX_VIEWER_EVENT_ID_CODEPOINTS) return false;
   }
-  return new TextEncoder().encode(value).byteLength <= MAX_VIEWER_EVENT_ID_BYTES;
+  return VIEWER_OVERLAY_UTF8_ENCODER.encode(value).byteLength <= MAX_VIEWER_EVENT_ID_BYTES;
 }
 
 function parseBoundedViewerEventIds(value: unknown): string[] | null {
   if (typeof value !== "string" || value.length > MAX_VIEWER_EVENT_IDS_JSON_BYTES ||
-      new TextEncoder().encode(value).byteLength > MAX_VIEWER_EVENT_IDS_JSON_BYTES) return null;
+      VIEWER_OVERLAY_UTF8_ENCODER.encode(value).byteLength > MAX_VIEWER_EVENT_IDS_JSON_BYTES) return null;
   try {
     const parsed: unknown = JSON.parse(value);
     if (!Array.isArray(parsed) || parsed.length > 4 || !parsed.every(isBoundedViewerEventId)) return null;
@@ -381,7 +383,7 @@ async function boundedOverlayResponse(
   // strings still count *bytes*, never treat code-unit length as UTF-8 length.
   const withinLimit = (json: string) =>
     json.length <= MAX_VIEWER_OVERLAY_RESPONSE_BYTES &&
-    new TextEncoder().encode(json).byteLength <= MAX_VIEWER_OVERLAY_RESPONSE_BYTES;
+    VIEWER_OVERLAY_UTF8_ENCODER.encode(json).byteLength <= MAX_VIEWER_OVERLAY_RESPONSE_BYTES;
   // S2 guard: an 8MiB-but-valid R2 playlist must never trigger an
   // 8MiB JSON.stringify of the viewer DTO. Every UTF-16 code unit in a
   // string value needs at least one UTF-8 byte in its JSON representation.

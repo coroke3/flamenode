@@ -277,6 +277,8 @@ function scanOversizedKvMirror(raw: string): ParsedOperationModeKvMirror | null 
   }
 }
 
+const OPERATION_MODE_UTF8_ENCODER = new TextEncoder();
+
 /** Mirrors CURRENT kvMirrorCore: invalid reason is absent, not coerced. */
 export function parseKvMirror(raw: string | null): ParsedOperationModeKvMirror | null {
   if (!raw) return null;
@@ -287,7 +289,7 @@ export function parseKvMirror(raw: string | null): ParsedOperationModeKvMirror |
   if (
     raw.length > KV_MIRROR_PARSE_LIMIT ||
     (raw.length > Math.floor(KV_MIRROR_PARSE_LIMIT / 3) &&
-      new TextEncoder().encodeInto(raw, new Uint8Array(KV_MIRROR_PARSE_LIMIT)).read !== raw.length)
+      OPERATION_MODE_UTF8_ENCODER.encodeInto(raw, new Uint8Array(KV_MIRROR_PARSE_LIMIT)).read !== raw.length)
   ) return scanOversizedKvMirror(raw);
   try {
     const parsed = JSON.parse(raw) as {

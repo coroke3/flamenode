@@ -187,7 +187,8 @@ function viewerStatement(db: D1Database, userId: string, eventId: string): D1Pre
       eventId, userId);
 }
 
-const utf8Length = (value: string): number => new TextEncoder().encode(value).length;
+const SLOT_VIEWER_OVERLAY_UTF8_ENCODER = new TextEncoder();
+const utf8Length = (value: string): number => SLOT_VIEWER_OVERLAY_UTF8_ENCODER.encode(value).length;
 
 export const slotViewerOverlayRoutes = new Hono<AppEnv>();
 
