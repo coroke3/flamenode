@@ -103,7 +103,7 @@ type StagedAuditDiffSummary =
 // diff; CURRENT's malformed-JSON empty result is preserved when admitted.
 export function summarizeStagedAuditListDiff(row: StagedAuditDiffReceipt): StagedAuditDiffSummary {
   if (row.diff_admitted !== 1) return { status: "unavailable" };
-  const encoder = new TextEncoder();
+  const encoder = ADMIN_AUDIT_UTF8_ENCODER;
   let weight = 128;
   for (const raw of [row.diff_before, row.diff_after]) {
     if (raw === null) continue;
@@ -405,7 +405,7 @@ export function prepareStagedAuditOperatorIds(input: unknown): StagedAuditOperat
     }
     if (lengthValue > STAGED_AUDIT_OPERATOR_ID_MAX_COUNT) return { ok: false, error: "too_many" };
 
-    const encoder = new TextEncoder();
+    const encoder = ADMIN_AUDIT_UTF8_ENCODER;
     const seen = new Set<string>();
     const ids: string[] = [];
     for (let index = 0; index < lengthValue; index += 1) {
@@ -2001,7 +2001,7 @@ adminAuditRoutes.get("/", async (c) => {
   // ZERO_1102 S2: response <= 64 KiB. Rows are kept (newest first) until the UTF-8 byte budget is used; the first row
   // is held to the same bound (no unbounded first row). Row size is counted in bytes, not UTF-16 units.
   // DIVERGENCE: CURRENT renders all `limit` rows. The SPA re-queries with a narrower filter when truncated.
-  const encoder = new TextEncoder();
+  const encoder = ADMIN_AUDIT_UTF8_ENCODER;
   const rows: AdminAuditListResponse["rows"] = [];
   let used = 0;
   for (const row of candidates) {
@@ -2193,3 +2193,5 @@ adminAuditRoutes.get("/:id/payload/:field", async (c) => {
   };
   return c.json(body);
 });
+
+const ADMIN_AUDIT_UTF8_ENCODER = new TextEncoder();

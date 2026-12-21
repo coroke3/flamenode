@@ -192,7 +192,7 @@ function mergeManifestBucket(bucket: VisibilityManifestBucket): VisibilityManife
               // received UTF-8 bytes against that captured metadata before JSON
               // parsing or CAS; missing-size doubles keep the shared fallback.
               if (text.length > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES ||
-                  (size !== undefined && new TextEncoder().encode(text).byteLength !== size)) {
+                  (size !== undefined && XID_MERGES_UTF8_ENCODER.encode(text).byteLength !== size)) {
                 throw new Error("public_visibility_manifest_size_mismatch");
               }
               return text;
@@ -785,3 +785,5 @@ adminXIdMergeRoutes.post("/:id/execute", async (c) => {
     return mapMergeExecutionFailure(c, id, cause, EXECUTE_FAILURE);
   }
 });
+
+const XID_MERGES_UTF8_ENCODER = new TextEncoder();

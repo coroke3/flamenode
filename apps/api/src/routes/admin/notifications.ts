@@ -229,7 +229,7 @@ function assertForcePayload(type: string, payload: unknown): asserts payload is 
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
     fail("payload はオブジェクトである必要があります");
   }
-  if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_PAYLOAD_BYTES) {
+  if (ADMIN_NOTIFICATIONS_UTF8_ENCODER.encode(JSON.stringify(payload)).byteLength > MAX_PAYLOAD_BYTES) {
     fail(`payload が ${MAX_PAYLOAD_BYTES} バイトを超えています`);
   }
   const record = payload as Record<string, unknown>;
@@ -339,3 +339,5 @@ adminNotificationRoutes.post("/:id/force-resend", async (c) => {
   }
   return respond(c, 200, { ok: true, message: "通知を再送キューに追加しました。" });
 });
+
+const ADMIN_NOTIFICATIONS_UTF8_ENCODER = new TextEncoder();

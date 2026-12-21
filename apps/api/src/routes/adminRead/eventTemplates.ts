@@ -109,7 +109,7 @@ export const adminEventTemplatesRoutes = new Hono<AppEnv>().get("/", async (c) =
 function boundedTemplateSettings(value: unknown): string | null {
   if (typeof value !== "string" || value.length > MAX_JSON_COLUMN_BYTES) return null;
   if (value.length <= Math.floor(MAX_JSON_COLUMN_BYTES / 3)) return value;
-  return new TextEncoder().encodeInto(value, new Uint8Array(MAX_JSON_COLUMN_BYTES)).read === value.length
+  return ADMIN_EVENT_TEMPLATES_UTF8_ENCODER.encodeInto(value, new Uint8Array(MAX_JSON_COLUMN_BYTES)).read === value.length
     ? value : null;
 }
 
@@ -132,3 +132,5 @@ export const adminEventNewRoutes = new Hono<AppEnv>().get("/", async (c) => {
   };
   return c.body(adminReadJsonBody(body), 200, { "Content-Type": "application/json; charset=UTF-8" });
 });
+
+const ADMIN_EVENT_TEMPLATES_UTF8_ENCODER = new TextEncoder();

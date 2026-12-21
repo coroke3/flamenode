@@ -51,7 +51,7 @@ async function readBackfillState(kv: KVNamespace | undefined) {
     // Reject oversized legacy/corrupt KV state before JSON.parse. Check UTF-16
     // length first to avoid allocating a large UTF-8 buffer for obvious misses.
     if (raw.length > MAX_BACKFILL_KV_STATE_BYTES ||
-        new TextEncoder().encode(raw).byteLength > MAX_BACKFILL_KV_STATE_BYTES) {
+        STATIC_BACKFILL_UTF8_ENCODER.encode(raw).byteLength > MAX_BACKFILL_KV_STATE_BYTES) {
       return createEmptyStaticBackfillState();
     }
     const state = parseStaticBackfillState(JSON.parse(raw));
@@ -168,7 +168,7 @@ async function loadBackfillPage(db: D1Database, kind: StaticBackfillKind, cursor
   const encodedIds = row?.ids_json ?? "[]";
   if (typeof encodedIds !== "string" ||
       encodedIds.length > MAX_BACKFILL_KV_STATE_BYTES ||
-      new TextEncoder().encode(encodedIds).byteLength > MAX_BACKFILL_KV_STATE_BYTES) {
+      STATIC_BACKFILL_UTF8_ENCODER.encode(encodedIds).byteLength > MAX_BACKFILL_KV_STATE_BYTES) {
     throw new Error("invalid_backfill_page");
   }
   const ids: unknown = JSON.parse(encodedIds);
@@ -303,3 +303,5 @@ staticBackfillAdminRoutes.post("/", async (c) => {
     }, 500);
   }
 });
+
+const STATIC_BACKFILL_UTF8_ENCODER = new TextEncoder();

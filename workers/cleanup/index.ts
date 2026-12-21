@@ -256,7 +256,7 @@ export async function runCleanup(
            ELSE restore_status
          END
      WHERE created_at < ?1
-       AND (before_json IS NOT NULL OR after_json IS NOT NULL)
+       AND (before_json IS NOT NULL OR after_json IS NOT NULL OR inverse_patch_json IS NOT NULL)
      LIMIT ?2`,
   )
     .bind(compactCutoff, AUDIT_CLEANUP_BATCH_LIMIT)

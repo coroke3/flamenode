@@ -84,7 +84,7 @@ function* templateJsonFragments(value: unknown): Generator<string, void, unknown
 export function adminReadJsonBody(body: AdminEventTemplatesResponse | AdminEventNewResponse | AdminVideoDetailResponse | AdminVideoMembersResponse): string | ReadableStream<Uint8Array> {
   if (fitsTemplateJsonBuffer(body)) return JSON.stringify(body);
   const fragments = templateJsonFragments(body);
-  const encoder = new TextEncoder();
+  const encoder = ADMIN_JSON_BODY_UTF8_ENCODER;
   return new ReadableStream<Uint8Array>({
     pull(controller) {
       let chunk = "";
@@ -102,3 +102,5 @@ export function adminReadJsonBody(body: AdminEventTemplatesResponse | AdminEvent
     cancel() { fragments.return(undefined); },
   });
 }
+
+const ADMIN_JSON_BODY_UTF8_ENCODER = new TextEncoder();
