@@ -43,21 +43,36 @@ export function UsersIndexIsland({ initial, unavailable, indexUrl }: UsersIndexI
     const page = parseIndexPage(pageValues.length > 1 ? pageValues : pageValues[0]);
     if (!q && sort === "score" && page === 1) return;
     let cancelled = false;
-    fetch(indexUrl)
+    const controller = new AbortController();
+    const timeoutId = typeof window !== "undefined" ? window.setTimeout(() => controller.abort(), 10_000) : null;
+    fetch(indexUrl, { signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error(String(response.status));
-        return response.json() as Promise<StaticUsersIndexEntry[]>;
+        return response.json() as Promise<unknown>;
       })
       .then((entries) => {
-        if (!cancelled) setState({ q, sort, view: computeUsersIndexView(entries, q, sort, page), unavailable: false });
+        if (!Array.isArray(entries)) throw new Error("invalid_users_index_payload");
+        if (!cancelled) {
+          setState({
+            q,
+            sort,
+            view: computeUsersIndexView(entries as StaticUsersIndexEntry[], q, sort, page),
+            unavailable: false,
+          });
+        }
       })
       .catch(() => {
         if (cancelled) return;
         const empty: UsersIndexView = { creators: [], total: 0, totalPages: 1, safePage: 1 };
         setState({ q, sort, view: empty, unavailable: true });
+      })
+      .finally(() => {
+        if (timeoutId !== null && typeof window !== "undefined") window.clearTimeout(timeoutId);
       });
     return () => {
       cancelled = true;
+      if (timeoutId !== null && typeof window !== "undefined") window.clearTimeout(timeoutId);
+      controller.abort();
     };
   }, [indexUrl]);
 

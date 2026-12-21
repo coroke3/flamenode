@@ -87,10 +87,26 @@ function extractGoogleDriveImageId(input: string | null | undefined): string | n
   return null;
 }
 
+function isSafeImageSrc(raw: string): boolean {
+  if (/^[\x00-\x1f\x7f]/.test(raw) || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  if (raw.startsWith("/")) return !raw.startsWith("//") && !raw.includes("\\");
+  try {
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function cachedGoogleImageUrl(input: string | null | undefined): string | null {
   const raw = input?.trim();
   if (!raw) return null;
   if (raw.startsWith("/api/google-drive-image/")) return raw;
   const id = extractGoogleDriveImageId(raw);
-  return id ? googleDriveImageCacheUrl(id) : raw;
+  if (id) return googleDriveImageCacheUrl(id);
+  return isSafeImageSrc(raw) ? raw : null;
 }

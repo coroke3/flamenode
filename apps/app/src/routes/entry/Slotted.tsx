@@ -27,7 +27,13 @@ export function Slotted({ data, publicOrigin, ports, onRefresh }: {
       try {
         const destination = new URL(data.to, "https://flamenode.invalid");
         const pathname = destination.pathname;
-        if (isSafeRelativePath(decodeURIComponent(pathname)) && (pathname === "/entry" || /^\/dashboard\/edit\/[^/]+$/.test(pathname))) {
+        const decodedPathname = decodeURIComponent(pathname);
+        if (
+          isSafeRelativePath(decodedPathname) &&
+          (decodedPathname === "/entry" ||
+            (/^\/dashboard\/edit\/[^/]+$/.test(decodedPathname) &&
+              !/^\/dashboard\/edit\/\.{1,2}$/.test(decodedPathname)))
+        ) {
           to = destination.pathname + destination.search + destination.hash;
         }
       } catch { /* Malformed relative URLs use the existing entry route. */ }

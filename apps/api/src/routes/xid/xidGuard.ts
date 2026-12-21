@@ -253,8 +253,12 @@ export function xidSessionStack(
     if (c.get("sessionState") === "unavailable") {
       return writeGuardDenyResponse(c, "database_unavailable", 503);
     }
-    if (!c.get("user")) {
+    const user = c.get("user");
+    if (!user) {
       return writeGuardDenyResponse(c, "unauthenticated", 401);
+    }
+    if (user.is_banned === 1) {
+      return writeGuardDenyResponse(c, "banned", 403);
     }
     await next();
   };

@@ -105,6 +105,7 @@ export function buildPendingXIdMergeRevertInsert(input: {
         AND parent.status = 'done'
         AND parent.restore_snapshot_json IS NOT NULL
         AND parent.revert_deadline_at = ${row.revert_deadline_at}
+        AND parent.revert_deadline_at >= ${row.requested_at}
         AND parent.updated_at = ${input.parentUpdatedAt}
     )
     AND NOT EXISTS (

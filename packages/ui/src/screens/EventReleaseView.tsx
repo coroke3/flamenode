@@ -154,11 +154,26 @@ function ListRow({ video }: { video: ReleaseVideoView }): React.ReactElement {
   );
 }
 
+function safeCssThumbnailUrl(raw: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) return !trimmed.startsWith("//") && !trimmed.includes("\\") ? trimmed : null;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.username && !parsed.password
+      ? parsed.toString()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function GridTile({ video, date }: { video: ReleaseVideoView; date: string }): React.ReactElement {
+  const safeThumb = safeCssThumbnailUrl(video.thumbnailUrl);
   return (
     <div
       className="rl-tile"
-      style={video.thumbnailUrl ? { backgroundImage: `url(${video.thumbnailUrl})` } : undefined}
+      style={safeThumb ? { backgroundImage: `url(${JSON.stringify(safeThumb)})` } : undefined}
     >
       <div className="ov">
         <div className="stack rl-tile-top">
