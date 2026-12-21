@@ -145,6 +145,7 @@ import {
   type PublicVisibilityFenceEntityType,
 } from "../shared/publicVisibilityManifest.ts";
 import { abortGuard } from "../shared/abort.ts";
+import { readBoundedR2Json } from "../../src/lib/r2Body.ts";
 import {
   deleteStaticArtifacts,
   recordStaticArtifacts,
@@ -1677,6 +1678,8 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
   );
 }
 
+const SEARCH_POSTING_MANIFEST_MAX_BYTES = 64 * 1024;
+
 type SearchPostingManifestState =
   | { kind: "absent" }
   | { kind: "known"; generation: string; generatedAt: number; pageCounts?: number[] }
@@ -1689,10 +1692,17 @@ async function readCurrentSearchPostingManifest(
   throwIfAborted(signal);
   try {
     if (typeof env.R2.get !== "function") return { kind: "unknown" };
-    const object = await env.R2.get(staticVideoSearchPostingManifestObjectKey(""));
+    const read = await readBoundedR2Json(
+      env.R2,
+      staticVideoSearchPostingManifestObjectKey(""),
+      SEARCH_POSTING_MANIFEST_MAX_BYTES,
+      signal,
+    );
     throwIfAborted(signal);
-    if (!object) return { kind: "absent" };
-    const manifest = normalizeStaticVideoSearchPostingManifest(await object.json());
+    if (!read.ok) {
+      return read.reason === "missing" ? { kind: "absent" } : { kind: "unknown" };
+    }
+    const manifest = normalizeStaticVideoSearchPostingManifest(read.value);
     throwIfAborted(signal);
     return manifest
       ? {
@@ -2940,13 +2950,13 @@ async function loadWorkerR2Json(
   env: Env,
   key: string,
   signal?: RebuildSignal,
+  maxBytes: number = STATIC_LIST_MAX_OBJECT_BYTES,
 ): Promise<unknown | null> {
   throwIfAborted(signal);
   try {
-    const object = await env.R2.get(key);
+    const read = await readBoundedR2Json(env.R2, key, maxBytes, signal);
     throwIfAborted(signal);
-    if (!object) return null;
-    return await object.json();
+    return read.ok ? read.value : null;
   } catch {
     throwIfAborted(signal);
     return null;
@@ -2961,6 +2971,7 @@ async function loadWorkerRandomPool(
     env,
     RANDOM_VIDEO_POOL_OBJECT_KEY,
     signal,
+    RANDOM_VIDEO_POOL_MAX_OBJECT_BYTES,
   );
   return normalizeRandomVideoPool(payload) ?? EMPTY_RANDOM_VIDEO_POOL;
 }
@@ -2973,6 +2984,7 @@ async function loadWorkerRelatedBlocklist(
     env,
     YOUTUBE_RELATED_BLOCKLIST_OBJECT_KEY,
     signal,
+    YOUTUBE_RELATED_BLOCKLIST_MAX_OBJECT_BYTES,
   );
   const blocklist = normalizeYoutubeRelatedBlocklist(payload);
   if (!blocklist || blocklist.generatedAt == null) {

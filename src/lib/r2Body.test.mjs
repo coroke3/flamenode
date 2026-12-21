@@ -75,6 +75,7 @@ test("readBoundedR2Jsonはsize不明のobjectを読み、壊れたJSONをinvalid
   assert.equal(result.ok, false);
   assert.equal(result.reason, "invalid_json");
   assert.ok(result.error instanceof SyntaxError);
+  assert.equal(broken.state.cancelled, 1);
 });
 
 test("readBoundedR2JsonはGET中にabortされたらbodyを解放してparseしない", async () => {

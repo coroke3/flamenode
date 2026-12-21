@@ -80,6 +80,7 @@ export async function readBoundedR2Json(
   try {
     return { ok: true, value: await object.json() };
   } catch (error) {
+    await cancelR2BodyBestEffort(object);
     return { ok: false, reason: "invalid_json", error };
   }
 }

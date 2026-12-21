@@ -207,3 +207,35 @@ test("an oversized manifest is repaired with its observed etag after bootstrap",
     "x".repeat(VIDEO_MATERIALIZED_SOURCE_MAX_MANIFEST_BYTES + 1),
   );
 });
+
+test("aborting during manifest GET cancels the R2 body before throwing", async () => {
+  const controller = new AbortController();
+  let cancelled = 0;
+  let parsed = 0;
+  const env = {
+    R2: {
+      async get() {
+        controller.abort(new Error("deadline"));
+        return {
+          etag: "etag-1",
+          size: 2,
+          body: {
+            async cancel() {
+              cancelled += 1;
+            },
+          },
+          async json() {
+            parsed += 1;
+            return {};
+          },
+        };
+      },
+    },
+  };
+  await assert.rejects(
+    loadVideoMaterializedSource(env, controller.signal),
+    /deadline/,
+  );
+  assert.equal(cancelled, 1);
+  assert.equal(parsed, 0);
+});

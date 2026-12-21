@@ -197,8 +197,10 @@ async function readJsonObject<T>(
   bucket: R2Bucket,
   key: string,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<T | null> {
-  const read = await readBoundedR2Json(bucket, key, maxBytes);
+  const read = await readBoundedR2Json(bucket, key, maxBytes, signal);
+  signal?.throwIfAborted();
   return read.ok ? (read.value as T) : null;
 }
 
@@ -210,10 +212,16 @@ export async function loadVideoMaterializedSource(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     signal?.throwIfAborted();
     const manifestObject = await env.R2.get(VIDEO_MATERIALIZED_SOURCE_MANIFEST_KEY);
+    if (signal?.aborted) {
+      await cancelR2BodyBestEffort(manifestObject);
+      signal.throwIfAborted();
+    }
     if (!manifestObject) return null;
     if (
       typeof manifestObject.size === "number" &&
-      manifestObject.size > VIDEO_MATERIALIZED_SOURCE_MAX_MANIFEST_BYTES
+      (!Number.isSafeInteger(manifestObject.size) ||
+        manifestObject.size < 0 ||
+        manifestObject.size > VIDEO_MATERIALIZED_SOURCE_MAX_MANIFEST_BYTES)
     ) {
       await cancelR2BodyBestEffort(manifestObject);
       // Keep the current etag so bootstrap can replace a corrupt manifest with
@@ -228,6 +236,7 @@ export async function loadVideoMaterializedSource(
     try {
       rawManifest = await manifestObject.json<unknown>();
     } catch {
+      await cancelR2BodyBestEffort(manifestObject);
       return {
         source: null,
         manifest: null,
@@ -246,6 +255,7 @@ export async function loadVideoMaterializedSource(
       env.R2,
       manifest.source_key,
       VIDEO_MATERIALIZED_SOURCE_MAX_BYTES,
+      signal,
     );
     const source = parseSource(rawSource);
     const sourceHash = source
@@ -335,8 +345,26 @@ export async function publishVideoMaterializedSource(
     }
     if (options.allowSameGenerationSkip === false && existing?.etag) {
       const existingObject = await env.R2.get(sourceKey);
+      if (options.signal?.aborted) {
+        await cancelR2BodyBestEffort(existingObject);
+        options.signal.throwIfAborted();
+      }
       if (!existingObject) return "conflict";
-      const existingBody = await existingObject.text();
+      let existingBody: string | null = null;
+      if (
+        typeof existingObject.size === "number" &&
+        (!Number.isSafeInteger(existingObject.size) ||
+          existingObject.size < 0 ||
+          existingObject.size > VIDEO_MATERIALIZED_SOURCE_MAX_BYTES)
+      ) {
+        await cancelR2BodyBestEffort(existingObject);
+      } else {
+        try {
+          existingBody = await existingObject.text();
+        } catch {
+          await cancelR2BodyBestEffort(existingObject);
+        }
+      }
       if (existingBody !== serializedSource) {
         const repaired = await env.R2.put(sourceKey, serializedSource, {
           httpMetadata: { contentType: "application/json; charset=utf-8" },
