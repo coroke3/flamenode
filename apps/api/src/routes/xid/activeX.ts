@@ -93,8 +93,9 @@ function isSessionSafeSelectedXId(value: string): boolean {
     if (scalar >= 0xd800 && scalar <= 0xdfff) return false;
     if (++codepoints > MAX_SELECTED_LEGACY_X_CODEPOINTS) return false;
   }
-  return new TextEncoder().encode(value).byteLength <= MAX_SELECTED_LEGACY_X_UTF8_BYTES;
+  return ACTIVE_X_UTF8_ENCODER.encode(value).byteLength <= MAX_SELECTED_LEGACY_X_UTF8_BYTES;
 }
+const ACTIVE_X_UTF8_ENCODER = new TextEncoder();
 
 
 /**

@@ -15,8 +15,10 @@ const MAX_QUEUE_ROWS = 100;
 const MAX_QUEUE_OFFSET = 100;
 const MAX_QUEUE_WINDOW = MAX_QUEUE_ROWS + MAX_QUEUE_OFFSET;
 
+const MANAGE_VIDEOS_UTF8_ENCODER = new TextEncoder();
+
 async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  const digest = await crypto.subtle.digest("SHA-256", MANAGE_VIDEOS_UTF8_ENCODER.encode(input));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 

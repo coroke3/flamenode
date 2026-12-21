@@ -69,10 +69,19 @@ SELECT
   s.x_user_id AS slot_x_user_id,
   e.slot_visibility_mode,
   e.visibility_status AS event_visibility_status,
-  v.creator_icon_url
+  CASE
+    WHEN v.creator_x_user_id IS NOT NULL AND EXISTS (
+      SELECT 1
+      FROM x_users AS creator_xu
+      WHERE LOWER(creator_xu.id) = LOWER(v.creator_x_user_id)
+        AND creator_xu.approval_status = 'rejected'
+    )
+    THEN NULL
+    ELSE v.creator_icon_url
+  END AS creator_icon_url
 FROM slots s
 INNER JOIN events e ON e.id = s.event_id
-LEFT JOIN videos v ON v.id = s.video_id
+LEFT JOIN videos v ON v.id = s.video_id AND v.visibility_status <> 'voided'
 WHERE s.id = ?1
 LIMIT 1
 `;
@@ -193,10 +202,20 @@ export async function serveSlotSubmissionIconRow(
 
   const { iconUrl, cacheControl } = access;
   if (iconUrl.startsWith("https://")) {
+    if (/[\x00-\x1F\x7F]/.test(iconUrl)) return mediaNotFoundResponse();
+    let parsed: URL;
+    try {
+      parsed = new URL(iconUrl);
+    } catch {
+      return mediaNotFoundResponse();
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return mediaNotFoundResponse();
+    }
     return new Response(null, {
       status: 302,
       headers: {
-        location: iconUrl,
+        location: parsed.toString(),
         "cache-control": cacheControl,
         "x-content-type-options": "nosniff",
       },

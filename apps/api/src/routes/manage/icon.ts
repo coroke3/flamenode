@@ -55,19 +55,21 @@ function isExternalHttpsUrl(value: string): boolean {
   }
 }
 
+const MANAGE_ICON_UTF8_ENCODER = new TextEncoder();
+
 async function createSignedUrl(key: string, secret: string, nowOverride?: number): Promise<string | null> {
   const now = nowOverride ?? Math.floor(Date.now() / 1000);
   const expiresAt = (Math.floor(now / BUCKET_SECONDS) + Math.ceil(TTL_SECONDS / BUCKET_SECONDS)) * BUCKET_SECONDS;
   const cryptoKey = await globalThis.crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    MANAGE_ICON_UTF8_ENCODER.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
   const payload = [SIGNING_DOMAIN, VERSION, key, String(expiresAt)].join("\n");
   const signature = toBase64Url(
-    new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(payload))),
+    new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", cryptoKey, MANAGE_ICON_UTF8_ENCODER.encode(payload))),
   );
   const encodedPath = key.split("/").map((segment) => encodeURIComponent(segment)).join("/");
   const query = new URLSearchParams({ v: VERSION, exp: String(expiresAt), sig: signature });

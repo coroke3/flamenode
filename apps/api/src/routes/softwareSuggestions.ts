@@ -83,8 +83,10 @@ function parseLimit(value: string | null | undefined): number {
   return Math.min(MAX_PUBLIC_SOFTWARE_SUGGESTION_LIMIT, Math.max(1, Math.floor(candidate)));
 }
 
+const SOFTWARE_SUGGESTIONS_UTF8_ENCODER = new TextEncoder();
+
 async function bodyEtag(body: string): Promise<string> {
-  const bytes = new TextEncoder().encode(body);
+  const bytes = SOFTWARE_SUGGESTIONS_UTF8_ENCODER.encode(body);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
   return `"${hex}"`;

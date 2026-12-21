@@ -452,9 +452,13 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
         }
         byX.set(canonical, row);
       }
+      const uniqueRequestedX = Array.from(requestedX);
+      const useInList = uniqueRequestedX.length <= 80;
       const known = await staffPreparationRead(() => c.env.DB.prepare(
-        `SELECT id FROM x_users WHERE id IN (${normalized.map(() => "?").join(",")})`,
-      ).bind(...normalized.map((row) => row.xId)).all<{ id: string }>());
+        useInList
+          ? `SELECT id FROM x_users WHERE id IN (${uniqueRequestedX.map(() => "?").join(",")})`
+          : `SELECT id FROM x_users WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?) WHERE value IS NOT NULL)`,
+      ).bind(...(useInList ? uniqueRequestedX : [JSON.stringify(uniqueRequestedX)])).all<{ id: string }>());
       const knownIds = new Set(known.results.map((row) => row.id));
       const context = `event-staff-csv:${generateId("batch")}`;
       const newX = normalized.filter((row) => !knownIds.has(row.xId));

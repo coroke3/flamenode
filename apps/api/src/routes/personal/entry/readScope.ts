@@ -67,6 +67,8 @@ export async function createEntryReadScope(
   optionsSnapshotAt: number,
 ): Promise<string> {
   const canonical = JSON.stringify({ version: 1, kind, optionsSnapshotAt, fields });
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", READ_SCOPE_UTF8_ENCODER.encode(canonical));
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
+
+const READ_SCOPE_UTF8_ENCODER = new TextEncoder();

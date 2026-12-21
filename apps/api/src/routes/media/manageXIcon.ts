@@ -255,9 +255,10 @@ function hasSingleQueryValue(params: URLSearchParams, name: string): boolean {
 function isIfNoneMatch(request: Request | undefined, etag: string): boolean {
   const value = request?.headers.get("If-None-Match");
   if (!value) return false;
+  const normalizedEtag = etag.trim().replace(/^W\//, "");
   return value.split(",").some((candidate) => {
     const normalized = candidate.trim();
-    return normalized === "*" || normalized.replace(/^W\//, "") === etag;
+    return normalized === "*" || normalized.replace(/^W\//, "") === normalizedEtag;
   });
 }
 
