@@ -27,7 +27,7 @@ export async function d1QueryMeterMiddleware(
   c: Context<AppEnv>,
   next: Next,
 ): Promise<void> {
-  if (typeof c.get("d1ExecutedReads") !== "number") {
+  if (getRequestExecutedD1Reads(c) === undefined) {
     c.set("d1ExecutedReads", 0);
   }
   await next();

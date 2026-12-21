@@ -116,7 +116,18 @@ export async function runEventWriteBehindVisibilityFence<T>(args: {
             }
             return snapshot;
           },
-          write: (manifest, options) => args.visibilityHost.manifest.write(manifest, options),
+          write: (manifest, options) => {
+            const retry = options?.mutateOnConflict;
+            return args.visibilityHost.manifest.write(manifest, {
+              ...options,
+              mutateOnConflict: retry && ((latest) => {
+                if (!hasWrittenBlock(targetEntries(latest), ownedBlock)) {
+                  throw ownershipChanged;
+                }
+                return retry(latest);
+              }),
+            });
+          },
         },
       });
     } catch (error) {

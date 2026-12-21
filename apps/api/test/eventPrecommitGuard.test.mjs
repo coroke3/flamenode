@@ -307,3 +307,63 @@ test("MIG-0652 U02 precommit T11: mutateOnConflict rejects foreign block added c
   assert.equal(compensations, 0);
   assert.deepEqual(calls, ["r2.read", "r2.write"]);
 });
+
+test("MIG-0652 U02 precommit T12: compensateOnFailure conflict retry aborts without deleting a newer owner's block", async () => {
+  const newerEntry = {
+    entity_type: "event",
+    entity_id: "e12",
+    fence_token: "vf-newer",
+    blocked_at: 2002,
+    reason: "concurrent_owner",
+  };
+  let manifest = { schema_version: 1, revision: 1, generated_at: 1000, entities: [] };
+  let writeCount = 0;
+  const visibilityHost = {
+    manifest: {
+      async read() {
+        return { manifest: structuredClone(manifest), etag: `etag-${manifest.revision}` };
+      },
+      async write(next, options) {
+        writeCount += 1;
+        if (writeCount === 1) {
+          manifest = structuredClone(next);
+          return;
+        }
+        // Simulate Writer B replacing the entry between compensation read() and write().
+        manifest = { ...manifest, revision: manifest.revision + 1, entities: [newerEntry] };
+        if (options?.mutateOnConflict) {
+          manifest = structuredClone(options.mutateOnConflict(structuredClone(manifest)));
+        }
+      },
+    },
+  };
+
+  await assert.rejects(
+    runEventWriteBehindVisibilityFence({
+      eventId: "e12",
+      fenceToken: "vf-ours",
+      reason: "event_private",
+      visibilityHost,
+      commit: async () => {
+        throw new Error("commit_failed");
+      },
+      compensateOnFailure: async (host) => {
+        await host.manifest.read();
+        await host.manifest.write(
+          { schema_version: 1, revision: 2, generated_at: 1001, entities: [] },
+          {
+            mutateOnConflict: (latest) => ({
+              ...latest,
+              entities: latest.entities.filter(
+                (e) => !(e.entity_type === "event" && e.entity_id === "e12"),
+              ),
+            }),
+          },
+        );
+      },
+    }),
+    /commit_failed/,
+  );
+
+  assert.deepEqual(manifest.entities, [newerEntry]);
+});

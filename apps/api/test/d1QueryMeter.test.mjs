@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import {
   d1QueryMeterMiddleware,
   getRequestExecutedD1Reads,
+  recordRequestD1Read,
   wrapD1ForReadMeter,
 } from "../src/middleware/d1QueryMeter.ts";
 
@@ -88,4 +89,18 @@ test("d1QueryMeter: wrapD1ForReadMeter is a no-op when meter is inactive on cont
   const rawDb = { prepare() { return {}; } };
   assert.equal(wrapD1ForReadMeter(c, rawDb), rawDb);
   assert.equal(getRequestExecutedD1Reads(c), undefined);
+});
+
+test("d1QueryMeter: d1QueryMeterMiddleware resets invalid numeric values (NaN, -1, 1.5) to 0", async () => {
+  for (const initial of [Number.NaN, -1, 1.5]) {
+    const store = new Map([["d1ExecutedReads", initial]]);
+    const c = {
+      get: (key) => store.get(key),
+      set: (key, value) => store.set(key, value),
+    };
+    await d1QueryMeterMiddleware(c, async () => {
+      recordRequestD1Read(c);
+    });
+    assert.equal(getRequestExecutedD1Reads(c), 1);
+  }
 });
