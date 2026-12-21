@@ -83,8 +83,8 @@ export function formatOpsActorSection(
       lines: ["操作者情報を取得できませんでした。"],
     };
   }
-  const discordId = actor.discordId?.trim() || null;
-  const discordName = actor.discordName?.trim() || null;
+  const discordId = actor.discordId?.trim() ? escapeDiscordMention(actor.discordId.trim()) : null;
+  const discordName = actor.discordName?.trim() ? escapeDiscordMention(actor.discordName.trim()) : null;
   const discordLabel =
     discordName && discordId
       ? `${discordName} (${discordId})`
@@ -98,7 +98,7 @@ export function formatOpsActorSection(
     lines: [
       `Active X: ${formatActiveXLabel(actor)}`,
       `Discord: ${discordLabel}`,
-      `user_id: ${actor.userId}`,
+      `user_id: ${escapeDiscordMention(actor.userId)}`,
     ],
   };
 }

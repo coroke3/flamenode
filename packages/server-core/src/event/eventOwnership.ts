@@ -403,6 +403,10 @@ export async function createEventStaffWithProtection(args: {
     updated_at: args.now,
   };
   const extras = normalizeEventStaffAtomicExtras(args.atomicExtras);
+  const insertOwnerCondition =
+    row.permission_preset === "owner"
+      ? operableOwnerXSql(row.x_user_id)
+      : sql`1 = 1`;
 
   await mutateWithAudit(args.db, {
     mutationStatements: [
@@ -412,13 +416,14 @@ export async function createEventStaffWithProtection(args: {
           id, event_id, x_user_id, display_name, permission_preset,
           custom_permission_keys_json, is_public, public_role_label,
           approved_by_auth_user_id, approved_at, created_at, updated_at
-        ) VALUES (
+        )
+        SELECT
           ${row.id}, ${row.event_id}, ${row.x_user_id}, ${row.display_name},
           ${row.permission_preset}, ${row.custom_permission_keys_json},
           ${row.is_public}, ${row.public_role_label},
           ${row.approved_by_auth_user_id}, ${row.approved_at},
           ${row.created_at}, ${row.updated_at}
-        )
+        WHERE (${insertOwnerCondition})
       `),
     ],
     expectedMutationChanges: [...extras.expectedMutationChanges, 1],
@@ -488,6 +493,10 @@ export async function updateEventStaffWithProtection(args: {
   const ownerCondition = demotesOwner
     ? remainingOperableEventOwnerSql(args.existing.event_id, args.existing.id)
     : sql`1 = 1`;
+  const targetOwnerCondition =
+    after.permission_preset === "owner"
+      ? operableOwnerXSql(after.x_user_id)
+      : sql`1 = 1`;
 
   await mutateWithAudit(args.db, {
     mutationStatements: [
@@ -505,6 +514,7 @@ export async function updateEventStaffWithProtection(args: {
           AND event_id = ${args.existing.event_id}
           AND updated_at = ${args.existing.updated_at}
           AND (${ownerCondition})
+          AND (${targetOwnerCondition})
       `),
     ],
     expectedMutationChanges: [...extras.expectedMutationChanges, 1],

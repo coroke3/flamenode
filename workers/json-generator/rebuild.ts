@@ -1213,7 +1213,9 @@ async function rebuildEventsIndex(env: Env, signal?: RebuildSignal): Promise<voi
        INNER JOIN event_groups AS g ON g.id = f.entity_id
       WHERE f.entity_type = 'event_group'
         AND f.state = 'release_pending'
-        AND g.visibility_status = 'public'`,
+        AND g.visibility_status = 'public'
+      ORDER BY f.updated_at ASC
+      LIMIT 5`,
   ).all<{ entity_id?: string; updated_at?: number }>();
   for (const row of pendingGroups.results ?? []) {
     const groupId = String(row.entity_id ?? "").trim();
@@ -3319,7 +3321,9 @@ async function rebuildUsersIndex(env: Env, signal?: RebuildSignal): Promise<void
        INNER JOIN x_users AS xu ON LOWER(xu.id) = LOWER(f.entity_id)
       WHERE f.entity_type = 'x_user'
         AND f.state = 'release_pending'
-        AND xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})`,
+        AND xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+      ORDER BY f.updated_at ASC
+      LIMIT 5`,
   ).all<{ entity_id?: string }>();
   for (const row of pendingUsers.results ?? []) {
     const xId = String(row.entity_id ?? "").trim();

@@ -32,6 +32,8 @@ const REDACT_FIELDS = new Set([
   "credentials",
   "api_key",
   "apikey",
+  "private_key",
+  "webhook_url",
 ]);
 
 export const REDACTED_MARKER = "[REDACTED]";
@@ -58,10 +60,13 @@ export function sanitizeForAudit(
 }
 
 function mustRedact(key: string): boolean {
-  const normalized = key.trim().toLowerCase();
+  const normalized = key
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
   return (
     REDACT_FIELDS.has(normalized) ||
-    /(?:^|[_-])(?:token|secret|password|credential|authorization|cookie|api[_-]?key)(?:$|[_-])/i.test(
+    /(?:^|[_-])(?:token|secret|password|credential|authorization|cookie|api[_-]?key|private[_-]?key|webhook[_-]?url)(?:$|[_-])/i.test(
       normalized,
     )
   );
