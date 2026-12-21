@@ -19,7 +19,6 @@ import {
   PUBLIC_X_ICON_V2_MANIFEST_OBJECT_KEY,
   PUBLIC_X_ICON_V2_MAX_MANIFEST_BYTES,
   PUBLIC_X_ICON_V2_MAX_SHARD_BYTES,
-  publicXIconV2ArtifactByteLength,
   publicXIconV2GenerationMaterial,
   publicXIconV2ShardObjectKey,
   type PublicXIconV2Manifest,
@@ -148,21 +147,41 @@ async function deleteManifestBestEffort(env: Env): Promise<boolean> {
   }
 }
 
+const PUBLIC_ICON_V2_UTF8_ENCODER = new TextEncoder();
+
+function serializeBoundedIconArtifact(
+  value: unknown,
+  maxBytes: number,
+  errorMessage: string,
+): string {
+  const serialized = JSON.stringify(value);
+  if (
+    serialized.length * 3 > maxBytes &&
+    PUBLIC_ICON_V2_UTF8_ENCODER.encode(serialized).byteLength > maxBytes
+  ) {
+    throw new Error(errorMessage);
+  }
+  return serialized;
+}
+
 async function putManifest(
   env: Env,
   manifest: PublicXIconV2Manifest,
+  preSerialized?: string,
 ): Promise<void> {
   assertNoForbiddenPublicKeys(manifest);
-  if (
-    publicXIconV2ArtifactByteLength(manifest) >
-    PUBLIC_X_ICON_V2_MAX_MANIFEST_BYTES
-  ) {
-    throw new Error("public_icon_v2_manifest_too_large");
-  }
+  const serialized =
+    preSerialized ??
+    serializeBoundedIconArtifact(
+      manifest,
+      PUBLIC_X_ICON_V2_MAX_MANIFEST_BYTES,
+      "public_icon_v2_manifest_too_large",
+    );
   await putJsonArtifact(env, PUBLIC_X_ICON_V2_MANIFEST_OBJECT_KEY, manifest, {
     cacheControl: "public, max-age=60, stale-while-revalidate=300",
     schemaVersion: 2,
     deduplicate: false,
+    preSerialized: serialized,
   });
 }
 
@@ -204,18 +223,21 @@ export async function rebuildPublicIconV2FromLegacyArtifact(
   throwIfAborted(signal);
   const artifacts = buildPublicXIconV2Artifacts({ payload: legacy, generation });
 
-  if (
-    publicXIconV2ArtifactByteLength(artifacts.manifest) >
-    PUBLIC_X_ICON_V2_MAX_MANIFEST_BYTES
-  ) {
-    throw new Error("public_icon_v2_manifest_too_large");
-  }
+  const serializedManifest = serializeBoundedIconArtifact(
+    artifacts.manifest,
+    PUBLIC_X_ICON_V2_MAX_MANIFEST_BYTES,
+    "public_icon_v2_manifest_too_large",
+  );
+  const serializedShards = new Map<number, string>();
   for (const shard of artifacts.shards) {
-    if (
-      publicXIconV2ArtifactByteLength(shard) > PUBLIC_X_ICON_V2_MAX_SHARD_BYTES
-    ) {
-      throw new Error(`public_icon_v2_shard_too_large:${shard.shard}`);
-    }
+    serializedShards.set(
+      shard.shard,
+      serializeBoundedIconArtifact(
+        shard,
+        PUBLIC_X_ICON_V2_MAX_SHARD_BYTES,
+        `public_icon_v2_shard_too_large:${shard.shard}`,
+      ),
+    );
   }
 
   const previous = await readCurrentManifest(env);
@@ -263,12 +285,13 @@ export async function rebuildPublicIconV2FromLegacyArtifact(
         schemaVersion: 2,
         customMetadata: expectedShardMetadata(generation, shard.shard),
         deduplicate: false,
+        preSerialized: serializedShards.get(shard.shard),
       });
       writtenKeys.push(key);
     }
 
     throwIfAborted(signal);
-    await putManifest(env, artifacts.manifest);
+    await putManifest(env, artifacts.manifest, serializedManifest);
   } catch (error) {
     let manifestSafeForShardCleanup = false;
     try {

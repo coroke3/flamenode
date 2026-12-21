@@ -2,6 +2,7 @@ import { cancelR2BodyBestEffort, readBoundedR2Json } from "../../src/lib/r2Body.
 import { jsonContentHash } from "./r2Dedup.ts";
 
 export const VIDEO_MATERIALIZED_SOURCE_SCHEMA_VERSION = 1;
+const MATERIALIZED_SOURCE_UTF8_ENCODER = new TextEncoder();
 export const VIDEO_MATERIALIZED_SOURCE_MAX_ROWS = 5000;
 export const VIDEO_MATERIALIZED_SOURCE_MAX_BYTES = 16 * 1024 * 1024;
 export const VIDEO_MATERIALIZED_SOURCE_MANIFEST_KEY =
@@ -305,8 +306,11 @@ export async function publishVideoMaterializedSource(
   const generation = await jsonContentHash(sourceMaterial);
   const source: VideoMaterializedSource = { ...sourceMaterial, generation };
   const serializedSource = JSON.stringify(source);
-  const sourceBytes = new TextEncoder().encode(serializedSource).byteLength;
-  if (sourceBytes > VIDEO_MATERIALIZED_SOURCE_MAX_BYTES) {
+  if (
+    serializedSource.length * 3 > VIDEO_MATERIALIZED_SOURCE_MAX_BYTES &&
+    MATERIALIZED_SOURCE_UTF8_ENCODER.encode(serializedSource).byteLength >
+      VIDEO_MATERIALIZED_SOURCE_MAX_BYTES
+  ) {
     throw new Error("video_materialized_source_exceeds_max_bytes");
   }
   const sourceKey = videoMaterializedSourceObjectKey(generation);

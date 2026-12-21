@@ -7,7 +7,7 @@ import {
   enqueueComposerFollowUps,
   enqueuePerTargetComposerFollowUp,
 } from "./followUpEnqueue.ts";
-import { rebuildTarget } from "./rebuild.ts";
+import { rebuildTarget, REJECTED_CREATOR_X_USER_SQL } from "./rebuild.ts";
 import { rebuildUsersIndexV2FromLegacyArtifact } from "./usersIndexV2Artifacts.ts";
 import { rebuildPublicIconV2FromLegacyArtifact } from "./publicIconV2Artifacts.ts";
 import {
@@ -223,6 +223,8 @@ function topProjection(row: RankingPoolRow): Record<string, unknown> {
   };
 }
 
+const OPTIMIZED_UTF8_ENCODER = new TextEncoder();
+
 async function putTrackedJson(
   env: OptimizedRebuildEnv,
   objectKey: string,
@@ -232,12 +234,14 @@ async function putTrackedJson(
   targetId = "global",
   signal?: AbortSignal,
   sourceUpdatedAt?: number | null,
+  preSerialized?: string,
 ): Promise<void> {
   throwIfAborted(signal);
   assertNoForbiddenPublicKeys(body);
   const { contentHash } = await putJsonArtifact(env, objectKey, body, {
     cacheControl,
     deduplicate: true,
+    preSerialized,
   });
   // R2 PUTをdedupeしても「このgenerationで正常に再構築できた」事実は更新する。
   // これを省くとdeep health / artifact SLOが同一内容のartifactを古いと誤判定する。
@@ -255,8 +259,10 @@ async function putTrackedJson(
 }
 
 function listPayloadFits(body: unknown): boolean {
+  const serialized = JSON.stringify(body);
+  if (serialized.length * 3 <= STATIC_LIST_MAX_OBJECT_BYTES) return true;
   return (
-    new TextEncoder().encode(JSON.stringify(body)).byteLength <=
+    OPTIMIZED_UTF8_ENCODER.encode(serialized).byteLength <=
     STATIC_LIST_MAX_OBJECT_BYTES
   );
 }
@@ -288,11 +294,11 @@ async function loadCompleteRankingSnapshot(
   const result = await env.DB.prepare(
     `SELECT
        v.id, v.title, v.youtube_video_id,
-       v.creator_display_name AS display_name,
-       v.creator_display_name,
-       v.creator_x_user_id,
-       v.creator_icon_url AS icon_url,
-       v.creator_icon_url,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
        e.id AS primary_event_id,
        e.title AS primary_event_title,
        v.scheduled_time,
@@ -333,11 +339,11 @@ async function loadMaterializedVideoRowsByIds(
   const result = await env.DB.prepare(
     `SELECT
        v.id, v.title, v.youtube_video_id,
-       v.creator_display_name AS display_name,
-       v.creator_display_name,
-       v.creator_x_user_id,
-       v.creator_icon_url AS icon_url,
-       v.creator_icon_url,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
        e.id AS primary_event_id,
        e.title AS primary_event_title,
        v.scheduled_time,
@@ -802,7 +808,7 @@ async function syncEventPlaylistArtifact(
        v.id,
        v.title,
        v.youtube_video_id,
-       COALESCE(NULLIF(TRIM(v.creator_display_name), ''), v.creator_x_user_id) AS display_name,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE COALESCE(NULLIF(TRIM(v.creator_display_name), ''), v.creator_x_user_id) END AS display_name,
        v.scheduled_time
      FROM videos AS v
      WHERE ${COUNTABLE_PUBLIC_VIDEO_SQL}
@@ -842,8 +848,9 @@ async function syncEventPlaylistArtifact(
   };
   const serializedPlaylist = JSON.stringify(playlistPayload);
   if (
-    new TextEncoder().encode(serializedPlaylist).byteLength >
-    EVENT_PLAYLIST_MAX_OBJECT_BYTES
+    serializedPlaylist.length * 3 > EVENT_PLAYLIST_MAX_OBJECT_BYTES &&
+    OPTIMIZED_UTF8_ENCODER.encode(serializedPlaylist).byteLength >
+      EVENT_PLAYLIST_MAX_OBJECT_BYTES
   ) {
     throw new Error("event_playlist_object_too_large");
   }
@@ -856,6 +863,7 @@ async function syncEventPlaylistArtifact(
     eventId,
     signal,
     Number(event?.updated_at ?? 0) || null,
+    serializedPlaylist,
   );
 }
 

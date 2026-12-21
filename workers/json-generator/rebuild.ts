@@ -184,7 +184,7 @@ export const TOP_LATEST_LIMIT = 100;
 export const TOP_NOSTALGIA_LIMIT = 20;
 export const TOP_NOSTALGIA_POOL = 200;
 
-const REJECTED_CREATOR_X_USER_SQL = `
+export const REJECTED_CREATOR_X_USER_SQL = `
   v.creator_x_user_id IS NOT NULL AND EXISTS (
     SELECT 1 FROM x_users AS creator_xu
     WHERE LOWER(creator_xu.id) = LOWER(v.creator_x_user_id)
