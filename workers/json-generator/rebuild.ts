@@ -184,21 +184,29 @@ export const TOP_LATEST_LIMIT = 100;
 export const TOP_NOSTALGIA_LIMIT = 20;
 export const TOP_NOSTALGIA_POOL = 200;
 
+const REJECTED_CREATOR_X_USER_SQL = `
+  v.creator_x_user_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM x_users AS creator_xu
+    WHERE LOWER(creator_xu.id) = LOWER(v.creator_x_user_id)
+      AND creator_xu.approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+  )
+`;
+
 const TOP_PUBLIC_VIDEO_SELECT = `
-  id, title, youtube_video_id,
-  creator_display_name AS display_name,
-  creator_display_name,
-  creator_x_user_id,
-  creator_icon_url AS icon_url,
-  creator_icon_url,
+  v.id, v.title, v.youtube_video_id,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
   CASE WHEN EXISTS (
     SELECT 1 FROM events AS primary_event
     WHERE primary_event.id = v.primary_event_id
       AND primary_event.visibility_status = 'public'
   ) THEN v.primary_event_id ELSE NULL END AS primary_event_id,
-  scheduled_time,
-  visibility_status AS status,
-  part
+  v.scheduled_time,
+  v.visibility_status AS status,
+  v.part
 `;
 
 const TOP_SECTION_PRODUCER_TARGET_TYPES = [
@@ -254,9 +262,9 @@ function assertStaticListObjectSize(key: string, body: unknown): void {
 // 5,000-row artifacts cheap to parse; see listProjection in optimizedRebuild.ts.
 const STATIC_LIST_VIDEO_SELECT = `
   v.id, v.title, v.youtube_video_id,
-  v.creator_display_name AS display_name,
-  v.creator_x_user_id,
-  v.creator_icon_url AS icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
   e.id AS primary_event_id,
   e.title AS primary_event_title,
   v.scheduled_time,

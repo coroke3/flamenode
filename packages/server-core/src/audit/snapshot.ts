@@ -164,12 +164,13 @@ export function buildInversePatch(
  * before_json / after_json の合計バイト数 (UTF-8 換算) を返す。
  * Cloudflare Workers でも動作する TextEncoder を使用。
  */
+const AUDIT_UTF8_ENCODER = new TextEncoder();
+
 export function calculatePayloadSize(
   beforeJson: string | null,
   afterJson: string | null,
 ): number {
-  const encoder = new TextEncoder();
-  const bLen = beforeJson ? encoder.encode(beforeJson).length : 0;
-  const aLen = afterJson ? encoder.encode(afterJson).length : 0;
+  const bLen = beforeJson ? AUDIT_UTF8_ENCODER.encode(beforeJson).length : 0;
+  const aLen = afterJson ? AUDIT_UTF8_ENCODER.encode(afterJson).length : 0;
   return bLen + aLen;
 }

@@ -132,9 +132,37 @@ type ChannelPayload = {
   url: string;
 };
 
+const DISCORD_CONTENT_MAX_CHARS = 2000;
+const DISCORD_WEBHOOK_MAX_PAYLOAD_BYTES = 8192;
+const CHANNEL_UTF8_ENCODER = new TextEncoder();
+
+function clipSurrogateSafe(input: string, maxChars: number): string {
+  if (input.length <= maxChars) return input;
+  const clipped = input.slice(0, Math.max(0, maxChars - 1)).replace(/[\uD800-\uDBFF]$/, "");
+  return `${clipped}…`;
+}
+
 // CURRENT buildDiscordPayload key order: content, allowed_mentions, url.
 function channelPayload(content: string): ChannelPayload {
-  return { content, allowed_mentions: { parse: [] }, url: X_ID_REQUESTS_ADMIN_PATH };
+  let bounded = clipSurrogateSafe(content, DISCORD_CONTENT_MAX_CHARS);
+  let payload: ChannelPayload = {
+    content: bounded,
+    allowed_mentions: { parse: [] },
+    url: X_ID_REQUESTS_ADMIN_PATH,
+  };
+  while (
+    bounded.length > 1 &&
+    CHANNEL_UTF8_ENCODER.encode(JSON.stringify(payload)).byteLength >
+      DISCORD_WEBHOOK_MAX_PAYLOAD_BYTES
+  ) {
+    bounded = clipSurrogateSafe(bounded, Math.floor(bounded.length * 0.85));
+    payload = {
+      content: bounded,
+      allowed_mentions: { parse: [] },
+      url: X_ID_REQUESTS_ADMIN_PATH,
+    };
+  }
+  return payload;
 }
 
 function openAdminLine(siteUrl: string | null | undefined): string {
