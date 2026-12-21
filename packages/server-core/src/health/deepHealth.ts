@@ -330,6 +330,7 @@ async function checkPublicVisibilityManifestHealth(
     try {
       payload = JSON.parse(await object.text());
     } catch (error) {
+      await cancelR2BodyBestEffort(object);
       return reportDegraded("manifest_malformed", error);
     }
     const normalized = normalizePublicVisibilityBlockedEntitiesManifest(payload);

@@ -90,21 +90,34 @@ publicAboutStatsRoutes.get("/", async (c) => {
       return unavailable();
     }
 
-    const stats = normalizeAboutStats(await object.json<unknown>());
+    let rawPayload: unknown;
+    try {
+      rawPayload = await object.json<unknown>();
+    } catch (error) {
+      await cancelR2BodyBestEffort(object);
+      throw error;
+    }
+    const stats = normalizeAboutStats(rawPayload);
     if (!stats) return unavailable();
 
     const response = Response.json({ stats }, { headers: HEADERS });
 
     if (cache && cacheKey) {
-      const write = cache.put(cacheKey, response.clone()).catch(() => undefined);
-      let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
       try {
-        waitUntil = c.executionCtx.waitUntil.bind(c.executionCtx);
+        const write = Promise.resolve()
+          .then(() => cache.put(cacheKey, response.clone()))
+          .catch(() => undefined);
+        let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+        try {
+          waitUntil = c.executionCtx.waitUntil.bind(c.executionCtx);
+        } catch {
+          // app.request() in tests has no ExecutionContext.
+        }
+        if (waitUntil) waitUntil(write);
+        else await write;
       } catch {
-        // app.request() in tests has no ExecutionContext.
+        // Cache write failure is non-fatal; return the fresh response.
       }
-      if (waitUntil) waitUntil(write);
-      else await write;
     }
 
     return response;

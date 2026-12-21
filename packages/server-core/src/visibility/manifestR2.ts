@@ -71,10 +71,17 @@ export async function readVisibilityManifestObject(
     try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
     throw new Error("public_visibility_manifest_too_large");
   }
-  const text = await object.text();
+  let text: unknown;
+  try {
+    text = await object.text();
+  } catch (error) {
+    try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
+    throw error;
+  }
   // JSON.parse and TextEncoder can coerce objects into strings. The R2
   // text() receipt must actually be a string; do not invoke coercion hooks.
   if (typeof text !== "string") {
+    try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
     throw new Error("public_visibility_manifest_malformed");
   }
   // Real R2 reads already supplied an exact byte size above. Avoid a second

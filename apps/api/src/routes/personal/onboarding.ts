@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { OnboardingResponse, OnboardingRules } from "@flamenode/contracts";
+import { cancelR2BodyBestEffort } from "@flamenode/server-core/r2Body";
 import type { AppEnv } from "../../env.ts";
 import { computeOnboardingState, loadPersonalContext } from "./context.ts";
 
@@ -29,19 +30,17 @@ export function normalizeRules(payload: unknown): OnboardingRules | null {
 
 async function readRulesObject(bucket: R2Bucket | undefined): Promise<unknown | undefined> {
   if (!bucket) return undefined;
+  let object: R2ObjectBody | null = null;
   try {
-    const object = await bucket.get(RULES_OBJECT_KEY);
+    object = await bucket.get(RULES_OBJECT_KEY);
     if (!object) return undefined;
     if (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_RULES_OBJECT_BYTES) {
-      try {
-        await object.body?.cancel();
-      } catch {
-        // resource cleanup only
-      }
+      await cancelR2BodyBestEffort(object);
       return undefined;
     }
     return await object.json<unknown>();
   } catch {
+    await cancelR2BodyBestEffort(object);
     return undefined;
   }
 }

@@ -162,8 +162,9 @@ publicEventStaffRoutes.get("/:id/staff", async (c) => {
   }
 
   let artifact: unknown;
+  let object: Awaited<ReturnType<ReadBucket["get"]>> = null;
   try {
-    const object = await bucket.get(eventBaseObjectKey(eventId));
+    object = await bucket.get(eventBaseObjectKey(eventId));
     if (!object) return unavailable(request, "public_data_unavailable");
     if (!Number.isSafeInteger(object.size) || object.size < 0 || object.size > MAX_BYTES) {
       await cancelR2BodyBestEffort(object);
@@ -171,6 +172,7 @@ publicEventStaffRoutes.get("/:id/staff", async (c) => {
     }
     artifact = await object.json();
   } catch {
+    await cancelR2BodyBestEffort(object);
     return unavailable(request, "public_data_unavailable");
   }
 

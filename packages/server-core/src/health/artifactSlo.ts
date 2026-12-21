@@ -322,6 +322,7 @@ export async function assertArtifactSloFresh(
     try {
       payload = JSON.parse(await object.text()) as Record<string, unknown>;
     } catch {
+      await cancelR2BodyBestEffort(object);
       throw new Error(`static artifact malformed: ${probe.key}`);
     }
     for (const key of probe.requiredKeys) {
