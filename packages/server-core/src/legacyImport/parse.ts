@@ -10,10 +10,24 @@ function stripBom(value: string): string {
 }
 
 function detectDelimiter(text: string): "," | "\t" {
-  const firstLine = stripBom(text).split(/\r?\n/, 1)[0] ?? "";
-  return (firstLine.match(/\t/g)?.length ?? 0) > (firstLine.match(/,/g)?.length ?? 0)
-    ? "\t"
-    : ",";
+  const source = stripBom(text);
+  let quoted = false;
+  let tabs = 0;
+  let commas = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index];
+    const next = source[index + 1];
+    if (quoted) {
+      if (char === '"' && next === '"') index += 1;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') quoted = true;
+    else if (char === "\t") tabs += 1;
+    else if (char === ",") commas += 1;
+    else if (char === "\n" || char === "\r") break;
+  }
+  return tabs > commas ? "\t" : ",";
 }
 
 function parseDelimited(text: string, delimiter: "," | "\t"): string[][] {
@@ -47,7 +61,7 @@ function parseDelimited(text: string, delimiter: "," | "\t"): string[][] {
       }
       continue;
     }
-    if (char === '"') {
+    if (char === '"' && field.length === 0) {
       quoted = true;
     } else if (char === delimiter) {
       pushField();
@@ -72,7 +86,13 @@ function parseCsv(text: string): Record<string, unknown>[] {
   return bodyRows.map((cells) => {
     const row: Record<string, unknown> = {};
     headers.forEach((header, index) => {
-      if (header) row[header] = (cells[index] ?? "").trim();
+      if (!header) return;
+      Object.defineProperty(row, header, {
+        value: (cells[index] ?? "").trim(),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     });
     return row;
   });
@@ -111,6 +131,7 @@ function parseLooseJsonObjects(text: string): Record<string, unknown>[] {
       if (depth === 0) start = index;
       depth += 1;
     } else if (char === "}") {
+      if (depth === 0) continue;
       depth -= 1;
       if (depth === 0 && start >= 0) {
         const chunk = text.slice(start, index + 1).replace(/,\s*$/, "");

@@ -132,3 +132,17 @@ test("RH-002 U02 preview: earlier malformed content precedes later oversized-fil
   assert.match(result.body.message, /開始位置/);
   assert.deepEqual(h.calls, ["read:0"], "CURRENT must not inspect later file until earlier parse completes");
 });
+
+test("RH-002 U02 preview: rejects non-finite or negative file.size before accumulating totalBytes", async () => {
+  for (const badSize of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+    const formData = new FormData();
+    const files = [{
+      name: "bad.json",
+      size: badSize,
+      text: async () => '[{"id":"1"}]',
+    }];
+    const result = await readLegacyImportPreviewFiles({ formData, files });
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 400);
+  }
+});

@@ -43,3 +43,23 @@ test("RH-002 U02 parser: malformed or empty inputs fail closed with CURRENT mess
   assert.throws(() => sharedParser("empty.json", "[]"), /取り込める行を検出できません/);
   assert.equal(sharedParser("", '[{"id":"x"}]').name, "legacy-data.json");
 });
+
+test("RH-002 U02 parser: loose JSON recovers valid objects after unmatched closing brace", () => {
+  const result = sharedParser("broken.jsonl", 'bad}\n{"id":"1"}\n{"id":"2"}');
+  assert.deepEqual(result.rows, [{ id: "1" }, { id: "2" }]);
+});
+
+test("RH-002 U02 parser: mid-field quote, quoted TSV delimiter, and __proto__ header stay safe", () => {
+  assert.deepEqual(
+    sharedParser("items.csv", 'name,price\n5" display,100\n').rows,
+    [{ name: '5" display', price: "100" }],
+  );
+  assert.deepEqual(
+    sharedParser("events.tsv", '"title, subtitle, notes"\tcount\n"a, b, c"\t1\n').rows,
+    [{ "title, subtitle, notes": "a, b, c", count: "1" }],
+  );
+  const protoResult = sharedParser("proto.csv", "__proto__,id\npolluted,1\n");
+  assert.equal(Object.hasOwn(protoResult.rows[0], "__proto__"), true);
+  assert.equal(protoResult.rows[0]["__proto__"], "polluted");
+  assert.equal(Object.getPrototypeOf(protoResult.rows[0]), Object.prototype);
+});

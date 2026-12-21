@@ -77,7 +77,7 @@ export async function readLegacyImportPreviewFiles(args: {
   const parsed: LegacyImportParsedFile[] = [];
   const fileRanges: LegacyImportFileRange[] = [];
   for (const file of args.files) {
-    if (file.size > LEGACY_IMPORT_MAX_FILE_BYTES) return {
+    if (!Number.isFinite(file.size) || file.size < 0 || file.size > LEGACY_IMPORT_MAX_FILE_BYTES) return {
       ok: false, status: 400,
       body: { ok: false, message: `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
     };
