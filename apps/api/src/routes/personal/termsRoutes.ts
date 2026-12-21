@@ -70,7 +70,7 @@ async function readTermsBody(request: Request): Promise<
     const data = new Uint8Array(lengthRead);
     let offset = 0;
     for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.length; }
-    return { kind: "ok", value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)) };
+    return { kind: "ok", value: JSON.parse(TERMS_ROUTES_FATAL_UTF8_DECODER.decode(data)) };
   } catch {
     return { kind: "invalid" };
   }
@@ -181,3 +181,5 @@ export function createIsolatedTermsWriteRoutes(options: TermsWriteRouteOptions):
   });
   return routes;
 }
+
+const TERMS_ROUTES_FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });

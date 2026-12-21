@@ -136,6 +136,8 @@ async function withIndexTimeout<T>(promise: Promise<T>): Promise<T> {
       INDEX_LOAD_TIMEOUT_MS,
     );
   });
+  // Suppress late unhandled rejections if the timeout wins Promise.race.
+  void promise.catch(() => undefined);
   try {
     return await Promise.race([promise, timeout]);
   } finally {

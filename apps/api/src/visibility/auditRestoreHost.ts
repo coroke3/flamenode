@@ -130,7 +130,7 @@ async function readAuditManifestRawText(reader: ReadableStreamDefaultReader<Uint
     }
     // Match text() decoding: one leading BOM is removed and invalid UTF-8
     // is replaced, not interpreted as a raw-byte metadata mismatch.
-    return new TextDecoder().decode(bytes.subarray(0, received));
+    return AUDIT_RESTORE_HOST_UTF8_DECODER.decode(bytes.subarray(0, received));
   } catch (error) {
     try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
     throw error;
@@ -414,3 +414,5 @@ export function createAuditRestoreHost(c: Context<AppEnv>): AuditRestoreHost {
     }),
   };
 }
+
+const AUDIT_RESTORE_HOST_UTF8_DECODER = new TextDecoder();

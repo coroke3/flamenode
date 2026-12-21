@@ -39,7 +39,7 @@ function decodeCustomTextHex(value: unknown): string {
       (low <= 57 ? low - 48 : (low & 31) + 9);
   }
   try {
-    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    const decoded = PERMISSION_INTEGRITY_FATAL_UTF8_DECODER.decode(bytes);
     if (decoded.includes("\0")) throw new IntegrityCheckUnavailableError();
     return decoded;
   } catch {
@@ -450,3 +450,5 @@ export async function buildPermissionIntegrityChecks(
 export function formatPermissionKeyLabel(key: PermissionKey): string {
   return PERMISSION_DEFINITIONS[key]?.label ?? key;
 }
+
+const PERMISSION_INTEGRITY_FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

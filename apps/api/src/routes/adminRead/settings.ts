@@ -270,7 +270,7 @@ function decodeApiEndpointTextReceipt(
   try {
     if (bytes.byteLength > remainingRawBytes) return null;
     return {
-      value: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+      value: ADMIN_SETTINGS_FATAL_UTF8_DECODER.decode(bytes),
       byteLength: bytes.byteLength,
     };
   } catch {
@@ -472,3 +472,5 @@ adminSettingsRoutes.get("/audit-settings", async (c) => {
   };
   return c.json(body);
 });
+
+const ADMIN_SETTINGS_FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

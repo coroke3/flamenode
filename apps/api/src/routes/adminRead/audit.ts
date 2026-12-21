@@ -453,7 +453,7 @@ export function decodeStagedAuditOperatorTextHex(value: unknown): string | null 
     bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return ADMIN_AUDIT_FATAL_UTF8_DECODER.decode(bytes);
   } catch {
     return undefined;
   }
@@ -2195,3 +2195,5 @@ adminAuditRoutes.get("/:id/payload/:field", async (c) => {
 });
 
 const ADMIN_AUDIT_UTF8_ENCODER = new TextEncoder();
+
+const ADMIN_AUDIT_FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

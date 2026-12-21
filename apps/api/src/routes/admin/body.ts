@@ -59,7 +59,7 @@ export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody
     offset += chunk.byteLength;
   }
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const parsed: unknown = JSON.parse(ADMIN_BODY_UTF8_DECODER.decode(bytes));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed as Record<string, unknown> }
       : { kind: "invalid" };
@@ -67,3 +67,5 @@ export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody
     return { kind: "invalid" };
   }
 }
+
+const ADMIN_BODY_UTF8_DECODER = new TextDecoder();
