@@ -411,6 +411,10 @@ videoListRoutes.get("/", async (c) => {
     status: "public" as const,
   }));
   const payload = { items, total: listPage.total, page, limit };
-  assertNoForbiddenKeys(payload);
+  try {
+    assertNoForbiddenKeys(payload);
+  } catch {
+    return publicServiceUnavailableResponse("public_payload_unavailable");
+  }
   return publicJsonResponse(c.req.raw, payload, LIST_CACHE_CONTROL);
 });

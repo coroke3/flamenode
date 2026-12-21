@@ -5,6 +5,7 @@ import {
   publicJsonResponse,
   publicServiceUnavailableResponse,
 } from "@flamenode/server-core/publicData/publicApi";
+import { assertNoForbiddenKeys } from "@flamenode/server-core/publicData/publicDto";
 import {
   eventReleaseObjectKey,
   normalizeStaticEventRelease,
@@ -35,13 +36,19 @@ publicReleaseRoutes.get("/:id/release", async (c) => {
     return publicJsonResponse(c.req.raw, { error: "not_found" }, NOT_FOUND_CACHE_CONTROL, 404);
   }
 
-  if (!c.env.DB) {
+  let db: D1Database | undefined;
+  try {
+    db = c.env.DB;
+  } catch {
+    return publicServiceUnavailableResponse("db_unavailable");
+  }
+  if (!db) {
     return publicServiceUnavailableResponse("db_unavailable");
   }
 
   let eventRow: { id: string } | null = null;
   try {
-    eventRow = await c.env.DB
+    eventRow = await db
       .prepare(
         "SELECT id FROM events WHERE id = ? AND visibility_status = 'public' AND public_api_enabled = 1 LIMIT 1",
       )
@@ -60,9 +67,16 @@ publicReleaseRoutes.get("/:id/release", async (c) => {
     return publicServiceUnavailableResponse("public_data_unavailable");
   }
 
+  let bucket: R2Bucket | undefined;
+  try {
+    bucket = c.env.BUCKET;
+  } catch {
+    return publicServiceUnavailableResponse("public_data_unavailable");
+  }
+
   const key = eventReleaseObjectKey(eventId);
   const snapshot = await loadPublicSnapshot({
-    bucket: c.env.BUCKET,
+    bucket,
     key,
     targetType: "event_release",
     targetEntityId: eventId,
@@ -79,6 +93,12 @@ publicReleaseRoutes.get("/:id/release", async (c) => {
   const release = normalizeStaticEventRelease(snapshot.data as any);
   if (!release || release.event.id !== eventId) {
     return publicServiceUnavailableResponse("public_data_unavailable");
+  }
+
+  try {
+    assertNoForbiddenKeys(release);
+  } catch {
+    return publicServiceUnavailableResponse("public_payload_unavailable");
   }
 
   return publicJsonResponse(c.req.raw, release, RELEASE_CACHE_CONTROL);

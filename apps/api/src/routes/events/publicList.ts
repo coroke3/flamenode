@@ -38,8 +38,14 @@ publicListRoutes.get("/", async (c) => {
   }
 
   if (mode === "static_only") {
+    let bucket: R2Bucket | undefined;
+    try {
+      bucket = c.env.BUCKET;
+    } catch {
+      return publicServiceUnavailableResponse("public_data_unavailable");
+    }
     const snapshot = await loadPublicSnapshot({
-      bucket: c.env.BUCKET,
+      bucket,
       key: "events/index.json",
       targetType: "events_index",
       guardModeRaw: c.env.PUBLIC_VISIBILITY_GUARD_MODE,
@@ -60,19 +66,29 @@ publicListRoutes.get("/", async (c) => {
       .map((row) => pickKeys(row as any, PUBLIC_EVENT_KEYS) as PublicEventDto);
 
     const payload = { items, page, limit };
-    assertNoForbiddenKeys(payload);
+    try {
+      assertNoForbiddenKeys(payload);
+    } catch {
+      return publicServiceUnavailableResponse("public_payload_unavailable");
+    }
     return publicJsonResponse(c.req.raw, payload, CACHE_CONTROL);
   }
 
   // Live mode: normal / economy / read_only -> D1 statement (L4)
-  if (!c.env.DB) {
+  let db: D1Database | undefined;
+  try {
+    db = c.env.DB;
+  } catch {
+    return publicServiceUnavailableResponse("database_unavailable");
+  }
+  if (!db) {
     return publicServiceUnavailableResponse("database_unavailable");
   }
 
   const offset = (page - 1) * limit;
   let rows: any[];
   try {
-    const result = await c.env.DB
+    const result = await db
       .prepare(
         `SELECT id, title, event_type, explanation, icon_url, img_url, accent_color,
                 visibility_status, entry_start_time, entry_end_time, slot_type,
@@ -93,6 +109,10 @@ publicListRoutes.get("/", async (c) => {
     (row) => pickKeys(row, PUBLIC_EVENT_KEYS) as PublicEventDto,
   );
   const payload = { items, page, limit };
-  assertNoForbiddenKeys(payload);
+  try {
+    assertNoForbiddenKeys(payload);
+  } catch {
+    return publicServiceUnavailableResponse("public_payload_unavailable");
+  }
   return publicJsonResponse(c.req.raw, payload, CACHE_CONTROL);
 });
