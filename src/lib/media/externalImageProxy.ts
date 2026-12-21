@@ -341,8 +341,9 @@ async function refreshImage(
   cached: ImageCacheEntry | undefined,
   now: number,
 ): Promise<RefreshResult> {
+  let upstream: Response | undefined;
   try {
-    const upstream = await fetchWithTimeout(
+    upstream = await fetchWithTimeout(
       options.upstreamUrl,
       options.fetchTimeoutMs,
       cached?.etag,
@@ -429,6 +430,7 @@ async function refreshImage(
     store.failures.delete(options.cacheKey);
     return { kind: "image", entry, state: "miss" };
   } catch {
+    await cancelBody(upstream);
     store.failures.set(options.cacheKey, {
       status: 0,
       expiresAt: now + options.failureTtlMs,

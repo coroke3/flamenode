@@ -222,10 +222,11 @@ export async function getCachedPublicMediaResponse(
         const normalized = candidate.trim();
         return (
           normalized === "*" ||
-          normalized.replace(/^W\//, "") === cachedEtag.replace(/^W\//, "")
+          normalized.replace(/^W\//, "") === cachedEtag.trim().replace(/^W\//, "")
         );
       })
     ) {
+      await cancelR2BodyBestEffort(cached);
       return new Response(null, {
         status: 304,
         headers: new Headers(cached.headers),
