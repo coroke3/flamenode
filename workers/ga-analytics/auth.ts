@@ -30,10 +30,12 @@ type CachedAccessToken = {
   expires_at: number;
 };
 
+const GA4_AUTH_UTF8_ENCODER = new TextEncoder();
+
 function base64UrlEncode(data: string | ArrayBuffer): string {
   const bytes =
     typeof data === "string"
-      ? new TextEncoder().encode(data)
+      ? GA4_AUTH_UTF8_ENCODER.encode(data)
       : new Uint8Array(data);
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -84,7 +86,7 @@ async function createServiceAccountJwt(
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
-    new TextEncoder().encode(signingInput),
+    GA4_AUTH_UTF8_ENCODER.encode(signingInput),
   );
   return `${signingInput}.${base64UrlEncode(signature)}`;
 }

@@ -20,6 +20,7 @@ function fixture() {
     );
     CREATE TABLE events (id TEXT PRIMARY KEY, title TEXT, visibility_status TEXT);
     CREATE TABLE video_events (video_id TEXT, event_id TEXT);
+    CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);
   `);
   let statementCount = 0;
   const db = {

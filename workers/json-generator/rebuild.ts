@@ -1458,7 +1458,10 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
           })),
       }
     : await env.DB.prepare(
-        `SELECT id, title, creator_display_name, creator_x_user_id, youtube_video_id
+        `SELECT v.id, v.title,
+                CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+                CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+                v.youtube_video_id
          FROM videos AS v
          WHERE ${COUNTABLE_PUBLIC_VIDEO_SQL}
          ORDER BY v.updated_at DESC

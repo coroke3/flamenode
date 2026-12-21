@@ -7,10 +7,11 @@ export interface WorkerAdminTokenEnv {
 /** この管理 endpoint は入力を受け取らない。0 byte までを許可する。 */
 export const MAX_WORKER_ADMIN_BODY_BYTES = 0;
 
+const WORKER_ADMIN_UTF8_ENCODER = new TextEncoder();
+
 function constantTimeEqual(left: string, right: string): boolean {
-  const encoder = new TextEncoder();
-  const a = encoder.encode(left);
-  const b = encoder.encode(right);
+  const a = WORKER_ADMIN_UTF8_ENCODER.encode(left);
+  const b = WORKER_ADMIN_UTF8_ENCODER.encode(right);
   const length = Math.max(a.length, b.length);
   let difference = a.length ^ b.length;
   for (let index = 0; index < length; index += 1) {

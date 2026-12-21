@@ -258,11 +258,13 @@ function activeCooldownUntil(key: string, now: number): number {
   return until;
 }
 
+const DISPATCH_UTF8_ENCODER = new TextEncoder();
+
 async function cooldownKvKey(routeKey: string): Promise<string> {
   if (routeKey === DISCORD_GLOBAL_COOLDOWN_KEY) {
     return `${DISCORD_COOLDOWN_KV_PREFIX}global`;
   }
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(routeKey));
+  const digest = await crypto.subtle.digest("SHA-256", DISPATCH_UTF8_ENCODER.encode(routeKey));
   const hash = [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");

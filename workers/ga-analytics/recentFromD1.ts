@@ -1,4 +1,18 @@
 import { COUNTABLE_PUBLIC_VIDEO_SQL } from "../../packages/server-core/src/visibility/countablePublicVideoSql.ts";
+import { PUBLIC_LISTABLE_X_APPROVAL_SQL_IN } from "../../src/lib/publicData/publicCreatorProjection.ts";
+
+const REJECTED_CREATOR_X_USER_SQL = `(
+  v.creator_x_user_id IS NOT NULL
+  AND EXISTS (
+    SELECT 1
+      FROM x_users AS rejected_xu
+     WHERE LOWER(rejected_xu.id) = LOWER(v.creator_x_user_id)
+       AND (
+         rejected_xu.approval_status IS NULL
+         OR rejected_xu.approval_status NOT IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+       )
+  )
+)`;
 import type { RecentListPayload } from "./ranking.ts";
 
 // Match the complete capped source snapshot used by optimizedRebuild before it
@@ -60,9 +74,9 @@ export async function loadRecentListFromD1(
   const result = await db.prepare(
     `SELECT
        v.id, v.title, v.youtube_video_id,
-       v.creator_display_name AS display_name,
-       v.creator_x_user_id,
-       v.creator_icon_url AS icon_url,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+       CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
        e.id AS primary_event_id,
        e.title AS primary_event_title,
        v.scheduled_time

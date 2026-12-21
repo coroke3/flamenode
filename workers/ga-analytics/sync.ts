@@ -179,13 +179,15 @@ function isOversizedR2Object(
   );
 }
 
+const GA4_SYNC_UTF8_ENCODER = new TextEncoder();
+
 function isOversizedUtf8Text(text: string, maxBytes: number): boolean {
   // UTF-8 never uses fewer bytes than UTF-16 code units. Avoid encoding the
   // usual small ASCII artifact; count real bytes when multibyte is possible.
   return (
     text.length > maxBytes ||
     (text.length * 3 > maxBytes &&
-      new TextEncoder().encode(text).byteLength > maxBytes)
+      GA4_SYNC_UTF8_ENCODER.encode(text).byteLength > maxBytes)
   );
 }
 
