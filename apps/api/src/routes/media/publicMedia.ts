@@ -307,7 +307,7 @@ export async function servePublicMedia(
     ifNoneMatch &&
     ifNoneMatch.split(",").some((candidate) => {
       const normalized = candidate.trim();
-      return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag;
+      return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag.replace(/^W\//, "");
     })
   ) {
     // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。

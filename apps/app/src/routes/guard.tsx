@@ -146,7 +146,7 @@ export function useApiResult<T>(
     if (!silent) setSnapshot({ api, key, state: LOADING });
     loadRef.current(api, ctrl.signal).then(
       (result) => {
-        if (!ctrl.signal.aborted && (!silent || result.status === "ok")) {
+        if (!ctrl.signal.aborted && (!silent || result.status !== "unavailable")) {
           setSnapshot({ api, key, state: result });
         }
       },

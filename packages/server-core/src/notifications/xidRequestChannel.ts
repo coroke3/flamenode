@@ -211,7 +211,7 @@ export function sanitizeDiscordThreadName(input: string, fallback: string): stri
     .trim();
   const base = cleaned.length > 0 ? cleaned : fallback.trim();
   if (base.length <= DISCORD_THREAD_NAME_MAX) return base;
-  return base.slice(0, DISCORD_THREAD_NAME_MAX).trimEnd();
+  return base.slice(0, DISCORD_THREAD_NAME_MAX).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
 }
 
 /** CURRENT validateNotificationPayload for type "discord_webhook" (same checks that can fire for these payloads). */

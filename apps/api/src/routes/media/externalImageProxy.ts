@@ -284,7 +284,7 @@ async function readBodyUpToLimit(
       read,
       new Promise<ReadBodyResult>((_, reject) => {
         timer = setTimeout(() => {
-          void reader.cancel();
+          void reader.cancel().catch(() => undefined);
           reject(new Error("external_image_body_timeout"));
         }, timeout);
       }),

@@ -21,7 +21,7 @@ export function expectedRowCondition(
       predicates.push(sql`${column} = ${value.getTime()}`);
     } else if (
       typeof value === "string" ||
-      typeof value === "number" ||
+      (typeof value === "number" && Number.isFinite(value)) ||
       typeof value === "bigint" ||
       typeof value === "boolean"
     ) {
