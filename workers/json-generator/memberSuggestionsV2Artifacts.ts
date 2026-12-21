@@ -2,7 +2,6 @@ import { readBoundedR2Json } from "../../src/lib/r2Body.ts";
 import { putJsonArtifact } from "./r2Dedup.ts";
 import {
   buildMemberSuggestionsV2Artifacts,
-  memberSuggestionsV2ArtifactByteLength,
   memberSuggestionsV2DirectoryObjectKey,
   memberSuggestionsV2PageObjectKey,
   normalizeMemberSuggestionsV2Manifest,
@@ -52,13 +51,20 @@ type V2Bucket = Pick<R2Bucket, "get" | "put" | "delete" | "list">;
 
 const throwIfAborted = abortGuard("member suggestions v2 rebuild aborted");
 
-function assertArtifactFits(key: string, value: unknown): void {
-  const bytes = memberSuggestionsV2ArtifactByteLength(value);
+const MEMBER_SUGGESTIONS_V2_UTF8_ENCODER = new TextEncoder();
+
+function assertArtifactFits(key: string, value: unknown): string {
+  const serialized = JSON.stringify(value);
+  if (serialized.length * 3 <= MEMBER_SUGGESTIONS_V2_MAX_ARTIFACT_BYTES) {
+    return serialized;
+  }
+  const bytes = MEMBER_SUGGESTIONS_V2_UTF8_ENCODER.encode(serialized).byteLength;
   if (bytes > MEMBER_SUGGESTIONS_V2_MAX_ARTIFACT_BYTES) {
     throw new Error(
       `member_suggestions_v2_artifact_too_large:${key}:${bytes}`,
     );
   }
+  return serialized;
 }
 
 async function putJson(
@@ -66,12 +72,14 @@ async function putJson(
   key: string,
   value: unknown,
   signal?: AbortSignal,
+  preSerialized?: string,
 ): Promise<void> {
   throwIfAborted(signal);
   await putJsonArtifact({ R2: bucket }, key, value, {
     cacheControl: PRIVATE_CACHE_CONTROL,
     schemaVersion: 2,
     deduplicate: false,
+    preSerialized,
   });
   throwIfAborted(signal);
 }
@@ -218,14 +226,17 @@ export async function publishMemberSuggestionsV2BestEffort(args: {
       };
     }
 
-    for (const entry of entries) assertArtifactFits(entry.key, entry.value);
-    assertArtifactFits(
+    const serializedByKey = new Map<string, string>();
+    for (const entry of entries) {
+      serializedByKey.set(entry.key, assertArtifactFits(entry.key, entry.value));
+    }
+    const serializedManifest = assertArtifactFits(
       MEMBER_SUGGESTIONS_V2_MANIFEST_OBJECT_KEY,
       artifacts.manifest,
     );
 
     for (const entry of entries) {
-      await putJson(bucket, entry.key, entry.value, signal);
+      await putJson(bucket, entry.key, entry.value, signal, serializedByKey.get(entry.key));
       writtenKeys.push(entry.key);
     }
     // 唯一の commit point。これより前の generation-specific object は不可視。
@@ -234,6 +245,7 @@ export async function publishMemberSuggestionsV2BestEffort(args: {
       MEMBER_SUGGESTIONS_V2_MANIFEST_OBJECT_KEY,
       artifacts.manifest,
       signal,
+      serializedManifest,
     );
 
     await cleanupPreviousGenerationBestEffort(

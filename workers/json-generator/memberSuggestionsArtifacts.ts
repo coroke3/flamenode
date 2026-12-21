@@ -52,11 +52,16 @@ type RebuildSignal = AbortSignal | undefined;
 
 const throwIfAborted = abortGuard("static rebuild aborted");
 
-function assertArtifactSize(key: string, value: unknown, maxBytes: number): void {
-  const byteLength = new TextEncoder().encode(JSON.stringify(value)).byteLength;
+const MEMBER_SUGGESTIONS_UTF8_ENCODER = new TextEncoder();
+
+function assertArtifactSize(key: string, value: unknown, maxBytes: number): string {
+  const serialized = JSON.stringify(value);
+  if (serialized.length * 3 <= maxBytes) return serialized;
+  const byteLength = MEMBER_SUGGESTIONS_UTF8_ENCODER.encode(serialized).byteLength;
   if (byteLength > maxBytes) {
     throw new Error(`${key} exceeds size limit (${byteLength} > ${maxBytes} bytes)`);
   }
+  return serialized;
 }
 
 function textOrNull(value: unknown): string | null {
@@ -264,7 +269,7 @@ async function putTrackedJson(
   key: string,
   body: unknown,
   signal: RebuildSignal,
-  options?: { deduplicate?: boolean },
+  options?: { deduplicate?: boolean; preSerialized?: string },
 ): Promise<MemberSuggestionsTrackedArtifact> {
   throwIfAborted(signal);
   assertNoForbiddenPublicKeys(body);
@@ -272,6 +277,7 @@ async function putTrackedJson(
     cacheControl: "private, max-age=0, must-revalidate",
     schemaVersion: MEMBER_SUGGESTIONS_STATIC_ARTIFACT_SCHEMA_VERSION,
     deduplicate: options?.deduplicate !== false,
+    preSerialized: options?.preSerialized,
   });
   return { objectKey: key, contentHash, wrote };
 }
@@ -366,8 +372,8 @@ export async function rebuildMemberSuggestions(
   });
 
   const indexKey = memberSuggestionsIndexObjectKey(generation);
-  assertArtifactSize(indexKey, index, MEMBER_SUGGESTIONS_MAX_INDEX_BYTES);
-  assertArtifactSize(
+  const serializedIndex = assertArtifactSize(indexKey, index, MEMBER_SUGGESTIONS_MAX_INDEX_BYTES);
+  const serializedManifest = assertArtifactSize(
     MEMBER_SUGGESTIONS_MANIFEST_OBJECT_KEY,
     manifest,
     MEMBER_SUGGESTIONS_MAX_MANIFEST_BYTES,
@@ -385,6 +391,7 @@ export async function rebuildMemberSuggestions(
 
     const indexArtifact = await putTrackedJson(env, indexKey, index, signal, {
       deduplicate: true,
+      preSerialized: serializedIndex,
     });
     committed.push(indexArtifact);
     await recordArtifacts(env, [indexArtifact], generatedAt, signal);
@@ -394,7 +401,7 @@ export async function rebuildMemberSuggestions(
       MEMBER_SUGGESTIONS_MANIFEST_OBJECT_KEY,
       manifest,
       signal,
-      { deduplicate: true },
+      { deduplicate: true, preSerialized: serializedManifest },
     );
     manifestPutCompleted = true;
     committed.push(manifestArtifact);

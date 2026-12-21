@@ -3296,7 +3296,10 @@ async function rebuildUsersIndex(env: Env, signal?: RebuildSignal): Promise<void
   const payload = { generated_at: now, items };
   assertNoForbiddenPublicKeys(payload);
   const serialized = JSON.stringify(payload);
-  const byteLength = new TextEncoder().encode(serialized).byteLength;
+  const byteLength =
+    serialized.length * 3 <= USERS_INDEX_MAX_OBJECT_BYTES
+      ? serialized.length
+      : REBUILD_UTF8_ENCODER.encode(serialized).byteLength;
   if (byteLength > USERS_INDEX_MAX_OBJECT_BYTES) {
     throw new Error(
       `users/index.json exceeds size limit (${byteLength} > ${USERS_INDEX_MAX_OBJECT_BYTES} bytes)`,
@@ -3310,6 +3313,7 @@ async function rebuildUsersIndex(env: Env, signal?: RebuildSignal): Promise<void
     "public, max-age=300, stale-while-revalidate=1800",
     { targetType: "users_index", targetId: "global" },
     signal,
+    serialized,
   );
 
   const iconMap = buildPublicXIconMapPayloadFromProjection(sources, now);
@@ -3417,7 +3421,11 @@ async function rebuildYoutubeRelatedBlocklist(
   }
 
   const payload = buildYoutubeRelatedBlocklistPayload(blocked, now);
-  const byteLength = new TextEncoder().encode(JSON.stringify(payload)).byteLength;
+  const serialized = JSON.stringify(payload);
+  const byteLength =
+    serialized.length * 3 <= YOUTUBE_RELATED_BLOCKLIST_MAX_OBJECT_BYTES
+      ? serialized.length
+      : REBUILD_UTF8_ENCODER.encode(serialized).byteLength;
   if (byteLength > YOUTUBE_RELATED_BLOCKLIST_MAX_OBJECT_BYTES) {
     throw new Error(
       `youtube/related-blocklist.v1.json exceeds size limit (${byteLength} > ${YOUTUBE_RELATED_BLOCKLIST_MAX_OBJECT_BYTES} bytes)`,
@@ -3430,13 +3438,14 @@ async function rebuildYoutubeRelatedBlocklist(
     "public, max-age=300, stale-while-revalidate=1800",
     { targetType: "youtube_related_blocklist", targetId: "global" },
     signal,
+    serialized,
   );
 }
 
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(value),
+    REBUILD_UTF8_ENCODER.encode(value),
   );
   return Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -3461,9 +3470,9 @@ async function rebuildRandomVideoPool(
       }
     : await env.DB.prepare(
     `SELECT v.id, v.title, v.youtube_video_id,
-            v.creator_display_name AS display_name,
-            v.creator_icon_url AS icon_url,
-            v.creator_x_user_id,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
             v.primary_event_id,
             v.scheduled_time
        FROM videos AS v
@@ -3523,7 +3532,11 @@ async function rebuildRandomVideoPool(
     generation_key: generationKey,
     items,
   };
-  const byteLength = new TextEncoder().encode(JSON.stringify(payload)).byteLength;
+  const serialized = JSON.stringify(payload);
+  const byteLength =
+    serialized.length * 3 <= RANDOM_VIDEO_POOL_MAX_OBJECT_BYTES
+      ? serialized.length
+      : REBUILD_UTF8_ENCODER.encode(serialized).byteLength;
   if (byteLength > RANDOM_VIDEO_POOL_MAX_OBJECT_BYTES) {
     throw new Error(
       `videos/random-pool.v1.json exceeds size limit (${byteLength} > ${RANDOM_VIDEO_POOL_MAX_OBJECT_BYTES} bytes)`,
@@ -3536,6 +3549,7 @@ async function rebuildRandomVideoPool(
     "public, max-age=300, stale-while-revalidate=1800",
     { targetType: "random_video_pool", targetId: "global" },
     signal,
+    serialized,
   );
 }
 
