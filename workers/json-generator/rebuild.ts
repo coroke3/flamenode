@@ -315,11 +315,11 @@ function eventPublicVideoWhereSql(videoAlias = "v"): string {
 
 const STATIC_RECOMMEND_VIDEO_SELECT = `
   v.id, v.title, v.youtube_video_id,
-  v.creator_display_name AS display_name,
-  v.creator_display_name,
-  v.creator_x_user_id,
-  v.creator_icon_url AS icon_url,
-  v.creator_icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
   CASE WHEN EXISTS (
     SELECT 1 FROM events AS primary_event
     WHERE primary_event.id = v.primary_event_id
@@ -2133,8 +2133,11 @@ async function rebuildEventBase(
       .bind(eventId)
       .all(),
     env.DB.prepare(
-      `SELECT v.id, v.title, v.youtube_video_id, v.creator_display_name,
-              v.creator_x_user_id, v.creator_icon_url, v.visibility_status,
+      `SELECT v.id, v.title, v.youtube_video_id,
+              CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+              CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+              CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
+              v.visibility_status,
               v.scheduled_time, v.part, COALESCE(v.score, 0) AS score
        FROM videos AS v
        WHERE ${eventVideoWhere}
@@ -2293,8 +2296,10 @@ async function rebuildEventRelease(
     `WITH release_videos AS (
        SELECT v.id, v.title, v.youtube_video_id, v.scheduled_time,
               v.collaboration_type, v.part, v.intro_comment,
-              v.creator_display_name, v.creator_x_user_id,
-              v.creator_icon_url, v.visibility_status
+              CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+              CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+              CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
+              v.visibility_status
        FROM videos AS v
        WHERE ${eventVideoWhere}
        ORDER BY v.scheduled_time IS NULL ASC, v.scheduled_time ASC, v.id ASC
@@ -2535,9 +2540,9 @@ type StaticRelatedVideoSelection = {
 
 const STATIC_RELATED_VIDEO_SELECT = `
   v.id, v.title, v.youtube_video_id,
-  v.creator_display_name AS display_name,
-  v.creator_icon_url AS icon_url,
-  v.creator_x_user_id,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
   CASE WHEN EXISTS (
     SELECT 1 FROM events AS primary_event
     WHERE primary_event.id = v.primary_event_id
@@ -2903,9 +2908,14 @@ async function fetchStaticRelatedVideos(
   };
 }
 
-const REBUILD_VIDEO_SELECT = `SELECT v.id, v.title, v.youtube_video_id, v.creator_display_name, v.creator_x_user_id,
-            creator_icon_url, v.creator_youtube_channel_url, v.creator_profile_text,
-            v.creator_other_social_links, music, credit, music_reference_url, intro_comment, highlights,
+const REBUILD_VIDEO_SELECT = `SELECT v.id, v.title, v.youtube_video_id,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_youtube_channel_url END AS creator_youtube_channel_url,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_profile_text END AS creator_profile_text,
+            CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_other_social_links END AS creator_other_social_links,
+            music, credit, music_reference_url, intro_comment, highlights,
             production_story, closing_comment, visibility_status, scheduled_time,
             COALESCE(v.app_like_count, 0) AS app_like_count,
             CASE WHEN EXISTS (
@@ -2917,7 +2927,7 @@ const REBUILD_VIDEO_SELECT = `SELECT v.id, v.title, v.youtube_video_id, v.creato
               WHEN EXISTS (
                 SELECT 1
                 FROM x_users AS creator_xu
-                WHERE creator_xu.id = v.creator_x_user_id
+                WHERE LOWER(creator_xu.id) = LOWER(v.creator_x_user_id)
                   AND creator_xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
               )
               THEN 1
@@ -3688,11 +3698,11 @@ const STATIC_USER_PROFILE_VIDEO_SELECT = `
 
 const STATIC_USER_COLLAB_VIDEO_SELECT = `
   v.id, v.title, v.youtube_video_id,
-  COALESCE(v.creator_display_name, v.creator_x_user_id) AS display_name,
-  v.creator_display_name,
-  v.creator_x_user_id,
-  v.creator_icon_url AS icon_url,
-  v.creator_icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE COALESCE(v.creator_display_name, v.creator_x_user_id) END AS display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_display_name END AS creator_display_name,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_x_user_id END AS creator_x_user_id,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS icon_url,
+  CASE WHEN ${REJECTED_CREATOR_X_USER_SQL} THEN NULL ELSE v.creator_icon_url END AS creator_icon_url,
   CASE WHEN EXISTS (
     SELECT 1 FROM events AS primary_event
     WHERE primary_event.id = v.primary_event_id

@@ -13,15 +13,17 @@ function createDb({ failAll = false } = {}) {
     CREATE TABLE system_settings (id TEXT PRIMARY KEY, operation_mode TEXT);
     CREATE TABLE events (id TEXT PRIMARY KEY, visibility_status TEXT, slot_visibility_mode TEXT, start_time INTEGER, end_time INTEGER);
     CREATE TABLE slots (id TEXT PRIMARY KEY, event_id TEXT, status TEXT, video_id TEXT, display_name TEXT, start_time INTEGER);
-    CREATE TABLE videos (id TEXT PRIMARY KEY, visibility_status TEXT, title TEXT, creator_display_name TEXT, updated_at INTEGER);
+    CREATE TABLE x_users (id TEXT PRIMARY KEY, approval_status TEXT);
+    CREATE TABLE videos (id TEXT PRIMARY KEY, visibility_status TEXT, title TEXT, creator_display_name TEXT, creator_x_user_id TEXT, updated_at INTEGER);
     CREATE TABLE video_events (video_id TEXT, event_id TEXT);
     INSERT INTO system_settings VALUES ('default', 'normal');
     INSERT INTO events VALUES ('ev-1', 'public', 'public_name', 1000, 2000);
     INSERT INTO events VALUES ('ev-anon', 'public', 'anonymous', 1000, 2000);
     INSERT INTO events VALUES ('ev-priv', 'private', 'public_name', 1000, 2000);
     INSERT INTO events VALUES ('ev-empty', 'public', 'public_name', NULL, NULL);
-    INSERT INTO videos VALUES ('v-pub', 'public', 'T1', 'C1', 50);
-    INSERT INTO videos VALUES ('v-priv', 'private', 'T2', 'C2', 60);
+    INSERT INTO x_users VALUES ('u-approved', 'approved');
+    INSERT INTO videos VALUES ('v-pub', 'public', 'T1', 'C1', 'u-approved', 50);
+    INSERT INTO videos VALUES ('v-priv', 'private', 'T2', 'C2', NULL, 60);
     INSERT INTO slots VALUES ('s1', 'ev-1', 'submitted', 'v-pub', 'Alice', 1);
     INSERT INTO slots VALUES ('s2', 'ev-1', 'reserved', 'v-priv', 'Bob', 2);
     INSERT INTO slots VALUES ('s3', 'ev-1', 'available', NULL, NULL, 3);
@@ -93,7 +95,7 @@ test("slots: event with no slots -> 200 with empty list; private/unknown -> 404 
 
 test("submissions: only public videos, newest first; summary counts slots by status", async () => {
   const { db, sqlite } = createDb();
-  sqlite.exec("INSERT INTO videos VALUES ('v-new', 'public', 'T3', 'C3', 90); INSERT INTO video_events VALUES ('v-new', 'ev-1');");
+  sqlite.exec("INSERT INTO videos VALUES ('v-new', 'public', 'T3', 'C3', NULL, 90); INSERT INTO video_events VALUES ('v-new', 'ev-1');");
   const sub = await (await get("/api/live/events/ev-1/submissions", { DB: db })).json();
   assert.deepEqual(sub.submissions.map((s) => s.video_id), ["v-new", "v-pub"]);
   const sum = await (await get("/api/live/events/ev-1/summary", { DB: db })).json();
@@ -102,6 +104,20 @@ test("submissions: only public videos, newest first; summary counts slots by sta
   assert.equal(sum.submitted, 1);
   assert.equal(sum.freshness, "ended");
   assert.equal((await (await get("/api/live/events/ev-priv/summary", { DB: db })).json()).error, "not_found");
+});
+
+test("submissions: masks rejected creator display_name (case-insensitive X ID)", async () => {
+  const { db, sqlite } = createDb();
+  sqlite.exec(`
+    INSERT INTO x_users VALUES ('u-rejected', 'rejected');
+    INSERT INTO videos VALUES ('v-rej', 'public', 'T-Rej', 'HiddenName', 'U-REJECTED', 95);
+    INSERT INTO video_events VALUES ('v-rej', 'ev-1');
+  `);
+  const sub = await (await get("/api/live/events/ev-1/submissions", { DB: db })).json();
+  const rejRow = sub.submissions.find((s) => s.video_id === "v-rej");
+  const okRow = sub.submissions.find((s) => s.video_id === "v-pub");
+  assert.equal(rejRow?.creator_display_name, null);
+  assert.equal(okRow?.creator_display_name, "C1");
 });
 
 test("summary: active within 24h grace after end", async () => {

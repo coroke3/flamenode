@@ -128,7 +128,16 @@ export async function getLiveEventSubmissions(db: D1Database, eventId: string) {
   const { results } = await db
     .prepare(
       `SELECT videos.id AS video_id, videos.title AS title,
-              videos.creator_display_name AS creator_display_name,
+              CASE
+                WHEN videos.creator_x_user_id IS NOT NULL AND EXISTS (
+                  SELECT 1
+                  FROM x_users AS creator_xu
+                  WHERE LOWER(creator_xu.id) = LOWER(videos.creator_x_user_id)
+                    AND creator_xu.approval_status = 'rejected'
+                )
+                THEN NULL
+                ELSE videos.creator_display_name
+              END AS creator_display_name,
               videos.updated_at AS updated_at
        FROM events
        LEFT JOIN video_events ON video_events.event_id = events.id
@@ -152,7 +161,7 @@ export async function getLiveEventSubmissions(db: D1Database, eventId: string) {
           {
             video_id: row.video_id,
             title: row.title!,
-            creator_display_name: row.creator_display_name!,
+            creator_display_name: row.creator_display_name ?? null,
             updated_at: row.updated_at!,
           },
         ],
