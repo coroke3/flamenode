@@ -190,8 +190,8 @@ async function readYoutubeErrorReason(
     const reason = data.error?.errors?.[0]?.reason;
     return typeof reason === "string" ? reason : null;
   } catch {
-    signal?.throwIfAborted();
     await cancelResponseBody(response);
+    signal?.throwIfAborted();
     return null;
   }
 }
@@ -257,7 +257,10 @@ async function fetchYoutubeItems(
         },
         fetchImpl,
       );
-      signal?.throwIfAborted();
+      if (signal?.aborted) {
+        await cancelResponseBody(response);
+        signal.throwIfAborted();
+      }
     } catch (error) {
       signal?.throwIfAborted();
       lastError = error instanceof Error
@@ -281,6 +284,7 @@ async function fetchYoutubeItems(
         signal?.throwIfAborted();
         return data.items ?? [];
       } catch {
+        await cancelResponseBody(response);
         signal?.throwIfAborted();
         throw new Error("permanent:youtube_api_invalid_json");
       }

@@ -401,6 +401,10 @@ async function repairTrendingAfterGa4Failure(
 ): Promise<boolean> {
   signal?.throwIfAborted();
   const old = await env.R2.get(GA4_TRENDING_OUTPUT_KEY);
+  if (signal?.aborted) {
+    await cancelR2BodyBestEffort(old);
+    signal.throwIfAborted();
+  }
   if (!old) return false;
 
   let retained: TrendingItem[] | null = null;

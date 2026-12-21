@@ -454,8 +454,8 @@ async function discordFailure(
       }
       throwIfAborted(signal);
     } catch (error) {
-      rethrowAbort(error, signal);
       await cancelResponseBody(response);
+      rethrowAbort(error, signal);
       throwIfAborted(signal);
     }
   } else {
@@ -921,7 +921,10 @@ async function deliverWithOutcome(
       fetchImpl,
       signal,
     );
-    throwIfAborted(signal);
+    if (signal?.aborted) {
+      if (!open.deferred) await cancelResponseBody(open.response);
+      throwIfAborted(signal);
+    }
     if (open.deferred) return open.deferred;
     if (!open.response.ok) {
       return await discordFailure(
@@ -938,6 +941,7 @@ async function deliverWithOutcome(
       throwIfAborted(signal);
       channelId = typeof channel.id === "string" ? channel.id : null;
     } catch (error) {
+      await cancelResponseBody(open.response);
       rethrowAbort(error, signal);
       return {
         ok: false,
