@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import { createXidLinkRequestsApi, linkRequestMutationSegment } from "../.test-dist/apps/ops/src/api/xidLinkRequests.js";
-import { XLinkRequestTable, formatRequestTime, xIdProfileSegment } from "../.test-dist/apps/ops/src/components/xid/XLinkRequestTable.js";
+import { XLinkRequestTable, formatRequestTime, safeDiscordImageUrl, xIdProfileSegment } from "../.test-dist/apps/ops/src/components/xid/XLinkRequestTable.js";
 import { AdminXLinkRequests } from "../.test-dist/apps/ops/src/routes/admin/AdminXLinkRequests.js";
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -1020,4 +1020,16 @@ test("MIG-0732 U01: XLinkRequestTable encodes literal backslash row IDs and disa
       else delete globalThis[k];
     }
   }
+});
+
+test("MIG-0732 U01: safeDiscordImageUrl allows only valid https URLs", () => {
+  assert.equal(safeDiscordImageUrl(null), undefined);
+  assert.equal(safeDiscordImageUrl("http://cdn.example.test/avatar.png"), undefined);
+  assert.equal(safeDiscordImageUrl("javascript:alert(1)"), undefined);
+  assert.equal(safeDiscordImageUrl("data:image/svg+xml,<svg/>"), undefined);
+  assert.equal(safeDiscordImageUrl("not a url"), undefined);
+  assert.equal(
+    safeDiscordImageUrl("https://cdn.example.test/avatar.png"),
+    "https://cdn.example.test/avatar.png",
+  );
 });

@@ -1217,3 +1217,11 @@ test("MIG-0732 U02a: get() retires unread bodies on post-fetch abort and non-200
     assert.equal(cancels, 1, `cancels ${status}`);
   }
 });
+
+test("MIG-0732 U02a: isMergeRevertExpired fails closed on non-finite deadline or clock", () => {
+  assert.equal(isMergeRevertExpired(100, Number.NaN), true);
+  assert.equal(isMergeRevertExpired(Number.NaN, 100), true);
+  assert.equal(isMergeRevertExpired(100, Number.POSITIVE_INFINITY), true);
+  assert.equal(isMergeRevertExpired(0, 0), true);
+  assert.equal(isMergeRevertExpired(100, 100), false);
+});

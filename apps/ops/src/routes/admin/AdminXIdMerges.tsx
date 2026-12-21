@@ -48,8 +48,11 @@ export function mergeStatusTone(status: string, view: XMergeView): string {
 }
 
 export function isMergeRevertExpired(deadline: number | null, now: number): boolean {
-  // CURRENT treats an absent or zero deadline as expired; equality is not expired.
-  return !deadline || deadline < now;
+  // CURRENT treats an absent, zero, or non-finite deadline/clock as expired; equality is not expired.
+  if (deadline == null || !Number.isFinite(deadline) || deadline === 0 || !Number.isFinite(now)) {
+    return true;
+  }
+  return deadline < now;
 }
 // Do not silently normalize a persisted ID into a different destination.
 function mergePath(id: string): string | undefined {

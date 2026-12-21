@@ -26,6 +26,16 @@ function requestTypeLabel(type: string): string {
 
 // Persisted legacy IDs can be unrepresentable as a single profile path
 // segment. Never silently trim, replace or redirect them to another identity.
+export function safeDiscordImageUrl(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function xIdProfileSegment(xId: string): string | undefined {
   if (!xId || xId !== xId.trim() || xId === "." || xId === ".." ||
       /[\/\\\u0000-\u001f\u007f]/.test(xId) || /%(?:2e|2f|5c)/i.test(xId)) return undefined;
@@ -193,7 +203,8 @@ export function XLinkRequestTable({ rows, api, onChanged, allowMutations = false
         </td>
         <td>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            {row.discord_image ? <img src={row.discord_image} alt="" width={32} height={32}
+            {safeDiscordImageUrl(row.discord_image) ? <img src={safeDiscordImageUrl(row.discord_image)} alt="" width={32} height={32}
+              referrerPolicy="no-referrer"
               style={{ borderRadius: 999, objectFit: "cover", flexShrink: 0 }} /> : (
               <span style={{ width: 32, height: 32, borderRadius: 999, display: "grid",
                 placeItems: "center", background: "var(--bg-elevated)", color: "var(--text-muted)", flexShrink: 0 }}>
