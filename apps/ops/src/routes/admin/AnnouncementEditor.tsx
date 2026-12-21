@@ -148,8 +148,26 @@ export function DeleteAnnouncementButton({ id, api, onDeleted }: {
 }
 
 export function AnnouncementCreatePage({ fetchFn }: { fetchFn?: OpsFetch } = {}): React.ReactElement {
-  const api = createAdminAnnouncementsApi(fetchFn);
+  const [writeRevoked, setWriteRevoked] = React.useState(false);
+  const [accessUnknown, setAccessUnknown] = React.useState(false);
+  const writeRevokedRef = React.useRef(false);
+  const onAuthorizationFailure = React.useCallback((reason: "anonymous" | "forbidden" | "unknown") => {
+    if (reason === "unknown") { setAccessUnknown(true); return; }
+    if (writeRevokedRef.current) return;
+    writeRevokedRef.current = true;
+    setWriteRevoked(true);
+    window.location.assign(reason === "anonymous" ? "/entry" : "/dashboard");
+  }, []);
+  const api = React.useMemo(
+    () => createAdminAnnouncementsApi(fetchFn, onAuthorizationFailure),
+    [fetchFn, onAuthorizationFailure],
+  );
   const navigate = useNavigate();
+  if (writeRevoked) return <p role="status">お知らせ管理へのアクセスが終了しました。</p>;
+  if (accessUnknown) return <section>
+    <p role="alert">管理権限を確認できません。再読み込みしてください。</p>
+    <button type="button" onClick={() => setAccessUnknown(false)}>再読み込み</button>
+  </section>;
   return <section className="fn-page" aria-label="新規お知らせ">
     <header className="fn-page-head"><h1 className="fn-page-title">新規お知らせ</h1>
       <Link to="/admin/announcements">お知らせ一覧へ</Link></header>
@@ -161,7 +179,20 @@ export function AnnouncementCreatePage({ fetchFn }: { fetchFn?: OpsFetch } = {})
 /** A 404/401/403 never mounts a previously loaded edit form or delete control. */
 export function AnnouncementEditPage({ fetchFn }: { fetchFn?: OpsFetch } = {}): React.ReactElement {
   const { id = "" } = useParams();
-  const api = createAdminAnnouncementsApi(fetchFn);
+  const [writeRevoked, setWriteRevoked] = React.useState(false);
+  const [accessUnknown, setAccessUnknown] = React.useState(false);
+  const writeRevokedRef = React.useRef(false);
+  const onAuthorizationFailure = React.useCallback((reason: "anonymous" | "forbidden" | "unknown") => {
+    if (reason === "unknown") { setAccessUnknown(true); return; }
+    if (writeRevokedRef.current) return;
+    writeRevokedRef.current = true;
+    setWriteRevoked(true);
+    window.location.assign(reason === "anonymous" ? "/entry" : "/dashboard");
+  }, []);
+  const api = React.useMemo(
+    () => createAdminAnnouncementsApi(fetchFn, onAuthorizationFailure),
+    [fetchFn, onAuthorizationFailure],
+  );
   const navigate = useNavigate();
   const [refreshKey, refresh] = React.useReducer(n => n + 1, 0);
   const [notice, setNotice] = React.useState<string | null>(null);
@@ -171,6 +202,11 @@ export function AnnouncementEditPage({ fetchFn }: { fetchFn?: OpsFetch } = {}): 
     if (redirect) window.location.assign(redirect);
   }, [redirect]);
 
+  if (writeRevoked) return <p role="status">お知らせ管理へのアクセスが終了しました。</p>;
+  if (accessUnknown) return <section>
+    <p role="alert">管理権限を確認できません。再読み込みしてください。</p>
+    <button type="button" onClick={() => { setAccessUnknown(false); refresh(); }}>再読み込み</button>
+  </section>;
   if (result.status === "loading" || result.status === "anonymous" || result.status === "forbidden") {
     return <p role="status">読み込み中…</p>;
   }

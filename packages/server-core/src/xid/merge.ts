@@ -793,7 +793,17 @@ export async function restoreApprovedXIdMergeRevertRequest(
   ) {
     throw new Error("親統合申請と復元snapshotのX名義が一致しません。");
   }
-  const snapshotJson = JSON.stringify(snapshot);
+  const videosJson = JSON.stringify(snapshot.videos);
+  const videoChaptersJson = JSON.stringify(snapshot.video_chapters);
+  const videoMembersJson = JSON.stringify(snapshot.video_members);
+  const slotsJson = JSON.stringify(snapshot.slots);
+  const slotReservationGroupsJson = JSON.stringify(snapshot.slot_reservation_groups);
+  const videoModerationCasesJson = JSON.stringify(snapshot.video_moderation_cases);
+  const videoInteractionsJson = JSON.stringify(snapshot.video_interactions);
+  const eventStaffJson = JSON.stringify(snapshot.event_staff);
+  const aliasesJson = JSON.stringify(snapshot.aliases);
+  const accountLinksJson = JSON.stringify(snapshot.account_links);
+  const activeUsersJson = JSON.stringify(snapshot.active_users);
   const beforeState = buildXIdMergeBeforeState(snapshot);
   const afterState = buildXIdMergeAfterState(snapshot, {
     sourceXUserId: source,
@@ -809,60 +819,67 @@ export async function restoreApprovedXIdMergeRevertRequest(
   // Do not replace source/target collections. Every statement below reverses
   // only a row/value written by this merge; the precondition immediately
   // before the batch rejects any post-merge edit instead of deleting it.
+  // Each statement binds only its own table slice once via CTE to avoid
+  // repeating the full snapshot JSON 44 times across the D1 batch.
   const statements = [
     db.run(sql`
+      WITH snap(data) AS (VALUES (${videosJson}))
       UPDATE videos
       SET creator_x_user_id = ${source},
           updated_at = (SELECT json_extract(value, '$.updated_at')
-                        FROM json_each(${snapshotJson}, '$.videos')
+                        FROM snap, json_each(snap.data)
                         WHERE json_extract(value, '$.id') = videos.id)
       WHERE creator_x_user_id = ${target}
-        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.videos'))
+        AND id IN (SELECT json_extract(value, '$.id') FROM snap, json_each(snap.data))
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${videoChaptersJson}))
       UPDATE video_chapters
       SET x_user_id = ${source},
           updated_at = (SELECT json_extract(value, '$.updated_at')
-                        FROM json_each(${snapshotJson}, '$.video_chapters')
+                        FROM snap, json_each(snap.data)
                         WHERE json_extract(value, '$.id') = video_chapters.id)
       WHERE x_user_id = ${target}
-        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.video_chapters'))
+        AND id IN (SELECT json_extract(value, '$.id') FROM snap, json_each(snap.data))
     `),
     db.run(sql`
       UPDATE video_members SET x_user_id = ${source}
       WHERE x_user_id = ${target}
-        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.video_members'))
+        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${videoMembersJson}))
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${slotsJson}))
       UPDATE slots SET
-        x_user_id = (SELECT json_extract(value, '$.x_user_id') FROM json_each(${snapshotJson}, '$.slots') WHERE json_extract(value, '$.id') = slots.id),
-        reserved_x_id_snapshot = (SELECT json_extract(value, '$.reserved_x_id_snapshot') FROM json_each(${snapshotJson}, '$.slots') WHERE json_extract(value, '$.id') = slots.id),
-        updated_at = (SELECT json_extract(value, '$.updated_at') FROM json_each(${snapshotJson}, '$.slots') WHERE json_extract(value, '$.id') = slots.id),
-        version = (SELECT json_extract(value, '$.version') FROM json_each(${snapshotJson}, '$.slots') WHERE json_extract(value, '$.id') = slots.id)
-      WHERE id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.slots'))
+        x_user_id = (SELECT json_extract(value, '$.x_user_id') FROM snap, json_each(snap.data) WHERE json_extract(value, '$.id') = slots.id),
+        reserved_x_id_snapshot = (SELECT json_extract(value, '$.reserved_x_id_snapshot') FROM snap, json_each(snap.data) WHERE json_extract(value, '$.id') = slots.id),
+        updated_at = (SELECT json_extract(value, '$.updated_at') FROM snap, json_each(snap.data) WHERE json_extract(value, '$.id') = slots.id),
+        version = (SELECT json_extract(value, '$.version') FROM snap, json_each(snap.data) WHERE json_extract(value, '$.id') = slots.id)
+      WHERE id IN (SELECT json_extract(value, '$.id') FROM snap, json_each(snap.data))
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${slotReservationGroupsJson}))
       UPDATE slot_reservation_groups SET
         x_user_id = ${source},
-        updated_at = (SELECT json_extract(value, '$.updated_at') FROM json_each(${snapshotJson}, '$.slot_reservation_groups') WHERE json_extract(value, '$.id') = slot_reservation_groups.id),
-        version = (SELECT json_extract(value, '$.version') FROM json_each(${snapshotJson}, '$.slot_reservation_groups') WHERE json_extract(value, '$.id') = slot_reservation_groups.id)
+        updated_at = (SELECT json_extract(value, '$.updated_at') FROM snap, json_each(snap.data) WHERE json_extract(value, '$.id') = slot_reservation_groups.id),
+        version = (SELECT json_extract(value, '$.version') FROM snap, json_each(snap.data) WHERE json_extract(value, '$.id') = slot_reservation_groups.id)
       WHERE x_user_id = ${target}
-        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.slot_reservation_groups'))
+        AND id IN (SELECT json_extract(value, '$.id') FROM snap, json_each(snap.data))
     `),
     db.run(sql`
       UPDATE video_moderation_cases SET related_x_user_id = ${source}
       WHERE related_x_user_id = ${target}
-        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.video_moderation_cases'))
+        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${videoModerationCasesJson}))
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${videoInteractionsJson}))
       UPDATE video_interactions SET x_user_id = ${source}
       WHERE x_user_id = ${target}
         AND (video_id, interaction_type) IN (
           SELECT json_extract(source_row.value, '$.video_id'), json_extract(source_row.value, '$.interaction_type')
-          FROM json_each(${snapshotJson}, '$.video_interactions') AS source_row
+          FROM snap, json_each(snap.data) AS source_row
           WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
             AND NOT EXISTS (
-              SELECT 1 FROM json_each(${snapshotJson}, '$.video_interactions') AS target_row
+              SELECT 1 FROM snap, json_each(snap.data) AS target_row
               WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
                 AND json_extract(target_row.value, '$.video_id') = json_extract(source_row.value, '$.video_id')
                 AND json_extract(target_row.value, '$.interaction_type') = json_extract(source_row.value, '$.interaction_type')
@@ -870,30 +887,32 @@ export async function restoreApprovedXIdMergeRevertRequest(
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${videoInteractionsJson}))
       INSERT INTO video_interactions (x_user_id, video_id, interaction_type, created_at)
       SELECT ${source}, json_extract(source_row.value, '$.video_id'),
              json_extract(source_row.value, '$.interaction_type'), json_extract(source_row.value, '$.created_at')
-      FROM json_each(${snapshotJson}, '$.video_interactions') AS source_row
+      FROM snap, json_each(snap.data) AS source_row
       WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
         AND EXISTS (
-          SELECT 1 FROM json_each(${snapshotJson}, '$.video_interactions') AS target_row
+          SELECT 1 FROM snap, json_each(snap.data) AS target_row
           WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
             AND json_extract(target_row.value, '$.video_id') = json_extract(source_row.value, '$.video_id')
             AND json_extract(target_row.value, '$.interaction_type') = json_extract(source_row.value, '$.interaction_type')
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${eventStaffJson}))
       UPDATE event_staff SET
-        permission_preset = (SELECT json_extract(target_row.value, '$.permission_preset') FROM json_each(${snapshotJson}, '$.event_staff') AS target_row WHERE json_extract(target_row.value, '$.id') = event_staff.id),
-        updated_at = (SELECT json_extract(target_row.value, '$.updated_at') FROM json_each(${snapshotJson}, '$.event_staff') AS target_row WHERE json_extract(target_row.value, '$.id') = event_staff.id)
+        permission_preset = (SELECT json_extract(target_row.value, '$.permission_preset') FROM snap, json_each(snap.data) AS target_row WHERE json_extract(target_row.value, '$.id') = event_staff.id),
+        updated_at = (SELECT json_extract(target_row.value, '$.updated_at') FROM snap, json_each(snap.data) AS target_row WHERE json_extract(target_row.value, '$.id') = event_staff.id)
       WHERE x_user_id = ${target}
         AND id IN (
           SELECT json_extract(target_row.value, '$.id')
-          FROM json_each(${snapshotJson}, '$.event_staff') AS target_row
+          FROM snap, json_each(snap.data) AS target_row
           WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
             AND json_extract(target_row.value, '$.permission_preset') <> 'owner'
             AND EXISTS (
-              SELECT 1 FROM json_each(${snapshotJson}, '$.event_staff') AS source_row
+              SELECT 1 FROM snap, json_each(snap.data) AS source_row
               WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
                 AND json_extract(source_row.value, '$.event_id') = json_extract(target_row.value, '$.event_id')
                 AND json_extract(source_row.value, '$.permission_preset') = 'owner'
@@ -901,22 +920,24 @@ export async function restoreApprovedXIdMergeRevertRequest(
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${eventStaffJson}))
       UPDATE event_staff SET
         x_user_id = ${source},
-        updated_at = (SELECT json_extract(source_row.value, '$.updated_at') FROM json_each(${snapshotJson}, '$.event_staff') AS source_row WHERE json_extract(source_row.value, '$.id') = event_staff.id)
+        updated_at = (SELECT json_extract(source_row.value, '$.updated_at') FROM snap, json_each(snap.data) AS source_row WHERE json_extract(source_row.value, '$.id') = event_staff.id)
       WHERE x_user_id = ${target}
         AND id IN (
           SELECT json_extract(source_row.value, '$.id')
-          FROM json_each(${snapshotJson}, '$.event_staff') AS source_row
+          FROM snap, json_each(snap.data) AS source_row
           WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
             AND NOT EXISTS (
-              SELECT 1 FROM json_each(${snapshotJson}, '$.event_staff') AS target_row
+              SELECT 1 FROM snap, json_each(snap.data) AS target_row
               WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
                 AND json_extract(target_row.value, '$.event_id') = json_extract(source_row.value, '$.event_id')
             )
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${eventStaffJson}))
       INSERT INTO event_staff (
         id, event_id, x_user_id, display_name, permission_preset,
         custom_permission_keys_json, is_public, public_role_label,
@@ -928,10 +949,10 @@ export async function restoreApprovedXIdMergeRevertRequest(
         json_extract(source_row.value, '$.custom_permission_keys_json'), json_extract(source_row.value, '$.is_public'),
         json_extract(source_row.value, '$.public_role_label'), json_extract(source_row.value, '$.approved_by_auth_user_id'),
         json_extract(source_row.value, '$.approved_at'), json_extract(source_row.value, '$.created_at'), json_extract(source_row.value, '$.updated_at')
-      FROM json_each(${snapshotJson}, '$.event_staff') AS source_row
+      FROM snap, json_each(snap.data) AS source_row
       WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
         AND EXISTS (
-          SELECT 1 FROM json_each(${snapshotJson}, '$.event_staff') AS target_row
+          SELECT 1 FROM snap, json_each(snap.data) AS target_row
           WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
             AND json_extract(target_row.value, '$.event_id') = json_extract(source_row.value, '$.event_id')
         )
@@ -940,35 +961,37 @@ export async function restoreApprovedXIdMergeRevertRequest(
       DELETE FROM x_user_aliases
       WHERE x_user_id = ${target} AND alias_x_id = ${source}
         AND NOT EXISTS (
-          SELECT 1 FROM json_each(${snapshotJson}, '$.aliases')
+          SELECT 1 FROM json_each(${aliasesJson})
           WHERE json_extract(value, '$.x_user_id') = ${target}
             AND json_extract(value, '$.alias_x_id') = ${source}
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${aliasesJson}))
       UPDATE x_user_aliases SET x_user_id = ${source}
       WHERE x_user_id = ${target}
         AND alias_x_id <> ${source}
         AND alias_x_id IN (
           SELECT json_extract(source_row.value, '$.alias_x_id')
-          FROM json_each(${snapshotJson}, '$.aliases') AS source_row
+          FROM snap, json_each(snap.data) AS source_row
           WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
             AND NOT EXISTS (
-              SELECT 1 FROM json_each(${snapshotJson}, '$.aliases') AS target_row
+              SELECT 1 FROM snap, json_each(snap.data) AS target_row
               WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
                 AND json_extract(target_row.value, '$.alias_x_id') = json_extract(source_row.value, '$.alias_x_id')
             )
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${aliasesJson}))
       INSERT OR IGNORE INTO x_user_aliases (x_user_id, alias_x_id)
       SELECT json_extract(value, '$.x_user_id'), json_extract(value, '$.alias_x_id')
-      FROM json_each(${snapshotJson}, '$.aliases')
+      FROM snap, json_each(snap.data)
       WHERE json_extract(value, '$.alias_x_id') = ${source}
          OR (
            json_extract(value, '$.x_user_id') = ${source}
            AND EXISTS (
-             SELECT 1 FROM json_each(${snapshotJson}, '$.aliases') AS target_row
+             SELECT 1 FROM snap, json_each(snap.data) AS target_row
              WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
                AND json_extract(target_row.value, '$.alias_x_id') = json_extract(value, '$.alias_x_id')
            )
@@ -980,53 +1003,56 @@ export async function restoreApprovedXIdMergeRevertRequest(
       )
       SELECT ${source}, json_extract(value, '$.auth_user_id'), json_extract(value, '$.link_role'),
              json_extract(value, '$.created_by_request_id'), json_extract(value, '$.created_at'), json_extract(value, '$.updated_at')
-      FROM json_each(${snapshotJson}, '$.account_links')
+      FROM json_each(${accountLinksJson})
       WHERE json_extract(value, '$.x_user_id') = ${source}
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${accountLinksJson}))
       DELETE FROM x_user_account_links
       WHERE x_user_id = ${target}
         AND auth_user_id IN (
           SELECT json_extract(source_row.value, '$.auth_user_id')
-          FROM json_each(${snapshotJson}, '$.account_links') AS source_row
+          FROM snap, json_each(snap.data) AS source_row
           WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
             AND NOT EXISTS (
-              SELECT 1 FROM json_each(${snapshotJson}, '$.account_links') AS target_row
+              SELECT 1 FROM snap, json_each(snap.data) AS target_row
               WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
                 AND json_extract(target_row.value, '$.auth_user_id') = json_extract(source_row.value, '$.auth_user_id')
             )
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${accountLinksJson}))
       UPDATE x_user_account_links SET
-        link_role = (SELECT json_extract(target_row.value, '$.link_role') FROM json_each(${snapshotJson}, '$.account_links') AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id),
-        created_by_request_id = (SELECT json_extract(target_row.value, '$.created_by_request_id') FROM json_each(${snapshotJson}, '$.account_links') AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id),
-        created_at = (SELECT json_extract(target_row.value, '$.created_at') FROM json_each(${snapshotJson}, '$.account_links') AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id),
-        updated_at = (SELECT json_extract(target_row.value, '$.updated_at') FROM json_each(${snapshotJson}, '$.account_links') AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id)
+        link_role = (SELECT json_extract(target_row.value, '$.link_role') FROM snap, json_each(snap.data) AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id),
+        created_by_request_id = (SELECT json_extract(target_row.value, '$.created_by_request_id') FROM snap, json_each(snap.data) AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id),
+        created_at = (SELECT json_extract(target_row.value, '$.created_at') FROM snap, json_each(snap.data) AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id),
+        updated_at = (SELECT json_extract(target_row.value, '$.updated_at') FROM snap, json_each(snap.data) AS target_row WHERE json_extract(target_row.value, '$.x_user_id') = ${target} AND json_extract(target_row.value, '$.auth_user_id') = x_user_account_links.auth_user_id)
       WHERE x_user_id = ${target}
         AND auth_user_id IN (
           SELECT json_extract(source_row.value, '$.auth_user_id')
-          FROM json_each(${snapshotJson}, '$.account_links') AS source_row
+          FROM snap, json_each(snap.data) AS source_row
           WHERE json_extract(source_row.value, '$.x_user_id') = ${source}
             AND EXISTS (
-              SELECT 1 FROM json_each(${snapshotJson}, '$.account_links') AS target_row
+              SELECT 1 FROM snap, json_each(snap.data) AS target_row
               WHERE json_extract(target_row.value, '$.x_user_id') = ${target}
                 AND json_extract(target_row.value, '$.auth_user_id') = json_extract(source_row.value, '$.auth_user_id')
             )
         )
     `),
     db.run(sql`
+      WITH snap(data) AS (VALUES (${activeUsersJson}))
       UPDATE "user"
       SET active_x_user_id = (
         SELECT json_extract(value, '$.active_x_user_id')
-        FROM json_each(${snapshotJson}, '$.active_users')
+        FROM snap, json_each(snap.data)
         WHERE json_extract(value, '$.id') = "user".id
       )
       WHERE active_x_user_id = ${target}
-        AND id IN (SELECT json_extract(value, '$.id') FROM json_each(${snapshotJson}, '$.active_users'))
+        AND id IN (SELECT json_extract(value, '$.id') FROM snap, json_each(snap.data))
         AND id IN (
           SELECT json_extract(value, '$.id')
-          FROM json_each(${snapshotJson}, '$.active_users')
+          FROM snap, json_each(snap.data)
           WHERE lower(trim(ltrim(trim(json_extract(value, '$.active_x_user_id')), '@'))) = lower(${source})
         )
     `),

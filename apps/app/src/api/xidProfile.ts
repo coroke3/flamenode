@@ -44,11 +44,18 @@ async function request(
     // Do not expose network/provider errors or falsely report a successful write.
     return INVALID;
   }
+  const fallbackError = (): XidProfileResult => {
+    if (response.status === 401) return { ok: false, reason: "unauthenticated" };
+    if (response.status === 403) return { ok: false, reason: "forbidden" };
+    if (response.status === 409) return { ok: false, reason: "conflict" };
+    if (response.status === 503) return { ok: false, reason: "unavailable" };
+    return INVALID;
+  };
   let value: unknown;
   try { value = await response.json(); }
-  catch { return INVALID; }
+  catch { return response.ok ? INVALID : fallbackError(); }
   const parsed = XIdWriteResultSchema.safeParse(value);
-  if (!parsed.success) return INVALID;
+  if (!parsed.success) return response.ok ? INVALID : fallbackError();
   // Do not trust an HTTP error's ok:true envelope. Preserve the canonical reason
   // for a valid failed response, but never leak provider exception text.
   return response.ok ? parsed.data : {

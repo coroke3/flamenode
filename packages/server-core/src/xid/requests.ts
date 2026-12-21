@@ -213,8 +213,8 @@ export async function requestXIdLinkCore(
     let ownsTarget: boolean;
     try {
       [ownsSource, ownsTarget] = await Promise.all([
-        isAuthUserLinkedToXUser(db, authUserId, sourceXUserId),
-        isAuthUserLinkedToXUser(db, authUserId, targetXUserId),
+        isAuthUserLinkedToXUser(db, authUserId, sourceXUserId, { requireOwner: true, requireApproved: true }),
+        isAuthUserLinkedToXUser(db, authUserId, targetXUserId, { requireOwner: true, requireApproved: true }),
       ]);
     } catch (error) {
       console.error("[requestXIdLink] merge ownership lookup failed", error);
@@ -519,7 +519,13 @@ export async function requestXIdMergeRevertCore(
   ) {
     return fail(409, "統合の差し戻し期限を過ぎています。");
   }
-  if (!parent.target_x_user_id || !(await isAuthUserLinkedToXUser(db, authUserId, parent.target_x_user_id))) {
+  if (
+    !parent.target_x_user_id ||
+    !(await isAuthUserLinkedToXUser(db, authUserId, parent.target_x_user_id, {
+      requireOwner: true,
+      requireApproved: true,
+    }))
+  ) {
     return fail(403, "この統合を差し戻す権限がありません。");
   }
   const existing = (

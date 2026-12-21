@@ -189,8 +189,26 @@ export function AdminApiEndpointsPage({
   React.useEffect(() => {
     if (redirect) window.location.assign(redirect);
   }, [redirect]);
-  const writeApi = React.useMemo(() => createAdminApiEndpointWriteApi(fetchFn), [fetchFn]);
+  const [writeRevoked, setWriteRevoked] = React.useState(false);
+  const [accessUnknown, setAccessUnknown] = React.useState(false);
+  const writeRevokedRef = React.useRef(false);
+  const onAuthorizationFailure = React.useCallback((reason: "anonymous" | "forbidden" | "unknown") => {
+    if (reason === "unknown") { setAccessUnknown(true); return; }
+    if (writeRevokedRef.current) return;
+    writeRevokedRef.current = true;
+    setWriteRevoked(true);
+    window.location.assign(reason === "anonymous" ? "/entry" : "/dashboard");
+  }, []);
+  const writeApi = React.useMemo(
+    () => createAdminApiEndpointWriteApi(fetchFn, onAuthorizationFailure),
+    [fetchFn, onAuthorizationFailure],
+  );
 
+  if (writeRevoked) return <p role="status">公開API管理へのアクセスが終了しました。</p>;
+  if (accessUnknown) return <section>
+    <p role="alert">管理権限を確認できません。再読み込みしてください。</p>
+    <button type="button" onClick={() => { setAccessUnknown(false); refresh(); }}>再読み込み</button>
+  </section>;
   if (result.status === "loading" || result.status === "anonymous" || result.status === "forbidden") {
     return <p role="status">読み込み中…</p>;
   }

@@ -3,7 +3,7 @@
  * Same queries and collision policy as CURRENT src/lib/auth/xIdentityResolutionDb.ts and
  * src/lib/auth/xIdentity.ts (getLinkedXUserForAuthUser reduced to the existence the callers use).
  */
-import { and, eq, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { xUserAccountLinks, xUserAliases, xUsers } from "@flamenode/db/schema";
 import {
@@ -74,21 +74,27 @@ export async function isAuthUserLinkedToXUser(
   db: ServerCoreDb,
   authUserId: string,
   xUserId: string,
+  options?: { requireOwner?: boolean; requireApproved?: boolean },
 ): Promise<boolean> {
   const normalized = normalizeXId(xUserId);
   if (!normalized) return false;
   const canonical = (await resolveCanonicalXUserResolutions(db, [normalized])).get(normalized)?.value ?? null;
   if (!canonical) return false;
+  const conditions = [
+    eq(xUserAccountLinks.auth_user_id, authUserId),
+    eq(xUserAccountLinks.x_user_id, canonical),
+  ];
+  if (options?.requireOwner) {
+    conditions.push(eq(xUserAccountLinks.link_role, "owner"));
+  }
+  if (options?.requireApproved) {
+    conditions.push(inArray(xUsers.approval_status, ["approved", "imported"]));
+  }
   const rows = await db
     .select({ x_user_id: xUserAccountLinks.x_user_id })
     .from(xUserAccountLinks)
     .innerJoin(xUsers, eq(xUsers.id, xUserAccountLinks.x_user_id))
-    .where(
-      and(
-        eq(xUserAccountLinks.auth_user_id, authUserId),
-        eq(xUserAccountLinks.x_user_id, canonical),
-      )!,
-    )
+    .where(and(...conditions)!)
     .limit(1);
   return rows.length > 0;
 }
