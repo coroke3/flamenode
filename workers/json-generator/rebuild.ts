@@ -245,16 +245,19 @@ export function capStaticListTotal(counted: number, items: readonly unknown[]): 
   return Math.min(safeCounted, items.length);
 }
 
-function assertStaticListObjectSize(key: string, body: unknown): void {
+const REBUILD_UTF8_ENCODER = new TextEncoder();
+
+function assertStaticListObjectSize(key: string, body: unknown): string {
   const serialized = JSON.stringify(body);
   // UTF-8 uses at most 3 bytes per UTF-16 code unit, so small bodies need no encode.
-  if (serialized.length * 3 <= STATIC_LIST_MAX_OBJECT_BYTES) return;
-  const byteLength = new TextEncoder().encode(serialized).byteLength;
+  if (serialized.length * 3 <= STATIC_LIST_MAX_OBJECT_BYTES) return serialized;
+  const byteLength = REBUILD_UTF8_ENCODER.encode(serialized).byteLength;
   if (byteLength > STATIC_LIST_MAX_OBJECT_BYTES) {
     throw new Error(
       `${key} exceeds size limit (${byteLength} > ${STATIC_LIST_MAX_OBJECT_BYTES} bytes)`,
     );
   }
+  return serialized;
 }
 
 // list/recent.json and list/popular.json omit creator_display_name /
@@ -508,12 +511,14 @@ async function putJson(
   cacheControl: string,
   target?: ArtifactTarget,
   signal?: RebuildSignal,
+  preSerialized?: string,
 ): Promise<void> {
   throwIfAborted(signal);
   assertNoForbiddenPublicKeys(body);
   const { contentHash } = await putJsonArtifact(env, key, body, {
     cacheControl,
     deduplicate: true,
+    preSerialized,
   });
   throwIfAborted(signal);
   if (target) {
@@ -534,12 +539,14 @@ async function putJsonUntracked(
   body: unknown,
   cacheControl: string,
   signal?: RebuildSignal,
+  preSerialized?: string,
 ): Promise<PendingStaticArtifact> {
   throwIfAborted(signal);
   assertNoForbiddenPublicKeys(body);
   const { contentHash } = await putJsonArtifact(env, key, body, {
     cacheControl,
     deduplicate: false,
+    preSerialized,
   });
   throwIfAborted(signal);
   return { objectKey: key, contentHash };
@@ -1149,8 +1156,8 @@ async function rebuildListRecent(env: Env, signal?: RebuildSignal): Promise<void
     total: capStaticListTotal(items.length, items),
     items,
   };
-  assertStaticListObjectSize("list/recent.json", payload);
-  await putJson(env, "list/recent.json", payload, staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.listRecent), { targetType: "list_recent", targetId: "global" }, signal);
+  const serialized = assertStaticListObjectSize("list/recent.json", payload);
+  await putJson(env, "list/recent.json", payload, staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.listRecent), { targetType: "list_recent", targetId: "global" }, signal, serialized);
 }
 
 async function rebuildListPopular(env: Env, signal?: RebuildSignal): Promise<void> {
@@ -1171,8 +1178,8 @@ async function rebuildListPopular(env: Env, signal?: RebuildSignal): Promise<voi
     total: capStaticListTotal(items.length, items),
     items,
   };
-  assertStaticListObjectSize("list/popular.json", payload);
-  await putJson(env, "list/popular.json", payload, staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.listPopular), { targetType: "list_popular", targetId: "global" }, signal);
+  const serialized = assertStaticListObjectSize("list/popular.json", payload);
+  await putJson(env, "list/popular.json", payload, staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.listPopular), { targetType: "list_popular", targetId: "global" }, signal, serialized);
 }
 
 async function rebuildEventsIndex(env: Env, signal?: RebuildSignal): Promise<void> {
@@ -1491,7 +1498,7 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
     videos: postingItems,
     users: users.results ?? [],
   });
-  assertStaticListObjectSize("search-index-lite.json", payload);
+  const serializedLite = assertStaticListObjectSize("search-index-lite.json", payload);
 
   const manifestKey = staticVideoSearchPostingManifestObjectKey(generation);
   // Posting keys embed the content-hash generation, so a same-generation
@@ -1521,6 +1528,7 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
         staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
         { targetType: "search_index", targetId: "global" },
         signal,
+        serializedLite,
       );
       console.info(
         JSON.stringify({
@@ -1568,10 +1576,11 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
   ];
   // Check sizes only when the postings will be written: the skip above
   // writes nothing, and serializing every posting object costs ~100ms CPU.
+  const serializedPostings = new Map<string, string>();
   for (const entry of [...postingDirectoryEntries, ...postingPageEntries]) {
-    assertStaticListObjectSize(entry.key, entry.body);
+    serializedPostings.set(entry.key, assertStaticListObjectSize(entry.key, entry.body));
   }
-  assertStaticListObjectSize(manifestKey, postings.manifest);
+  const serializedManifest = assertStaticListObjectSize(manifestKey, postings.manifest);
 
   // The keys written below may be byte-identical to the live generation's
   // keys (same generation retry); deleting them on failure would break the
@@ -1590,6 +1599,7 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
           body,
           staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
           signal,
+          serializedPostings.get(key),
         ),
       );
     }
@@ -1643,6 +1653,7 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
     staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
     { targetType: "search_index", targetId: "global" },
     signal,
+    serializedLite,
   );
   await putJson(
     env,
@@ -1651,6 +1662,7 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
     staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
     { targetType: "search_index", targetId: "global" },
     signal,
+    serializedManifest,
   );
   liveKeys.push(manifestKey);
   await reconcileStaticArtifacts(
@@ -2369,7 +2381,7 @@ async function rebuildEventRelease(
     total,
     truncated,
   };
-  assertStaticListObjectSize(eventReleaseObjectKey(eventId), payload);
+  const serializedRelease = assertStaticListObjectSize(eventReleaseObjectKey(eventId), payload);
   await putJson(
     env,
     eventReleaseObjectKey(eventId),
@@ -2381,6 +2393,7 @@ async function rebuildEventRelease(
       sourceUpdatedAt: Number(eventRow.updated_at ?? 0) || null,
     },
     signal,
+    serializedRelease,
   );
   await reconcileStaticArtifacts(
     env,

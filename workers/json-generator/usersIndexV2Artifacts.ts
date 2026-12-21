@@ -25,7 +25,6 @@ import {
   USERS_INDEX_V2_MAX_MANIFEST_BYTES,
   USERS_INDEX_V2_MAX_PAGE_BYTES,
   USERS_SEARCH_LITE_V1_MAX_BYTES,
-  usersIndexV2ArtifactByteLength,
   usersIndexV2PageObjectKey,
   usersIndexV2SearchDirectoryObjectKey,
   usersIndexV2SearchManifestObjectKey,
@@ -106,11 +105,16 @@ type PendingArtifact = {
 
 const throwIfAborted = abortGuard("static rebuild aborted");
 
-function assertArtifactSize(key: string, value: unknown, maxBytes: number): void {
-  const byteLength = usersIndexV2ArtifactByteLength(value);
+const USERS_INDEX_V2_UTF8_ENCODER = new TextEncoder();
+
+function assertArtifactSize(key: string, value: unknown, maxBytes: number): string {
+  const serialized = JSON.stringify(value);
+  if (serialized.length * 3 <= maxBytes) return serialized;
+  const byteLength = USERS_INDEX_V2_UTF8_ENCODER.encode(serialized).byteLength;
   if (byteLength > maxBytes) {
     throw new Error(`${key} exceeds size limit (${byteLength} > ${maxBytes} bytes)`);
   }
+  return serialized;
 }
 
 function generationMaterial(items: readonly UsersIndexV2SourceEntry[]): string {
@@ -142,7 +146,7 @@ async function putTrackedJson(
   key: string,
   body: unknown,
   signal?: RebuildSignal,
-  options?: { deduplicate?: boolean },
+  options?: { deduplicate?: boolean; preSerialized?: string },
 ): Promise<PendingArtifact> {
   throwIfAborted(signal);
   assertNoForbiddenPublicKeys(body);
@@ -150,6 +154,7 @@ async function putTrackedJson(
     cacheControl: staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.usersIndex),
     schemaVersion: USERS_INDEX_V2_STATIC_ARTIFACT_SCHEMA_VERSION,
     deduplicate: options?.deduplicate !== false,
+    preSerialized: options?.preSerialized,
   });
   throwIfAborted(signal);
   return { objectKey: key, contentHash };
@@ -576,26 +581,40 @@ export async function rebuildUsersIndexV2Artifacts(
   ];
 
   // 全size guardをR2 PUT前に評価する。guard失敗で半端な新世代を作らない。
+  // 同時に直列化結果を保持し、後続の R2 PUT で二重 JSON.stringify を避ける。
+  const serializedByKey = new Map<string, string>();
   for (const entry of pages) {
-    assertArtifactSize(entry.key, entry.page, USERS_INDEX_V2_MAX_PAGE_BYTES);
+    serializedByKey.set(
+      entry.key,
+      assertArtifactSize(entry.key, entry.page, USERS_INDEX_V2_MAX_PAGE_BYTES),
+    );
   }
-  assertArtifactSize(
+  serializedByKey.set(
     searchKey,
-    artifacts.searchLite,
-    USERS_SEARCH_LITE_V1_MAX_BYTES,
+    assertArtifactSize(
+      searchKey,
+      artifacts.searchLite,
+      USERS_SEARCH_LITE_V1_MAX_BYTES,
+    ),
   );
-  assertArtifactSize(
+  serializedByKey.set(
     USERS_INDEX_V2_MANIFEST_OBJECT_KEY,
-    artifacts.manifest,
-    USERS_INDEX_V2_MAX_MANIFEST_BYTES,
+    assertArtifactSize(
+      USERS_INDEX_V2_MANIFEST_OBJECT_KEY,
+      artifacts.manifest,
+      USERS_INDEX_V2_MAX_MANIFEST_BYTES,
+    ),
   );
   for (const entry of searchEntries) {
-    assertArtifactSize(
+    serializedByKey.set(
       entry.key,
-      entry.value,
-      entry.key.includes("/manifest.json")
-        ? USERS_INDEX_V2_MAX_MANIFEST_BYTES
-        : USERS_INDEX_V2_MAX_PAGE_BYTES,
+      assertArtifactSize(
+        entry.key,
+        entry.value,
+        entry.key.includes("/manifest.json")
+          ? USERS_INDEX_V2_MAX_MANIFEST_BYTES
+          : USERS_INDEX_V2_MAX_PAGE_BYTES,
+      ),
     );
   }
 
@@ -645,6 +664,7 @@ export async function rebuildUsersIndexV2Artifacts(
       pendingArtifacts.push(
         await putTrackedJson(env, entry.key, entry.page, signal, {
           deduplicate: false,
+          preSerialized: serializedByKey.get(entry.key),
         }),
       );
     } catch (error) {
@@ -675,6 +695,7 @@ export async function rebuildUsersIndexV2Artifacts(
     pendingArtifacts.push(
       await putTrackedJson(env, searchKey, artifacts.searchLite, signal, {
         deduplicate: false,
+        preSerialized: serializedByKey.get(searchKey),
       }),
     );
   } catch (error) {
@@ -701,6 +722,7 @@ export async function rebuildUsersIndexV2Artifacts(
       pendingArtifacts.push(
         await putTrackedJson(env, entry.key, entry.value, signal, {
           deduplicate: false,
+          preSerialized: serializedByKey.get(entry.key),
         }),
       );
     } catch (error) {
@@ -727,6 +749,7 @@ export async function rebuildUsersIndexV2Artifacts(
     USERS_INDEX_V2_MANIFEST_OBJECT_KEY,
     artifacts.manifest,
     signal,
+    { preSerialized: serializedByKey.get(USERS_INDEX_V2_MANIFEST_OBJECT_KEY) },
   );
   liveKeys.push(USERS_INDEX_V2_MANIFEST_OBJECT_KEY);
 

@@ -239,8 +239,9 @@ export async function jsonContentHash(body: unknown): Promise<string> {
 export async function serializeJsonArtifact(
   body: unknown,
   defaultSchemaVersion = 1,
+  preSerialized?: string,
 ): Promise<SerializedJsonArtifact> {
-  const serialized = JSON.stringify(body);
+  const serialized = preSerialized ?? JSON.stringify(body);
   const view = topLevelJsonView(body);
   if (!view) {
     const contentHash = await staticArtifactContentHash(serialized);
@@ -269,6 +270,8 @@ type JsonArtifactPutOptions = {
   schemaVersion?: number;
   /** Written under the artifact's own content-hash metadata. */
   customMetadata?: Record<string, string>;
+  /** Optional pre-serialized JSON string of `body` to avoid a second JSON.stringify pass. */
+  preSerialized?: string;
 };
 
 /**
@@ -293,7 +296,7 @@ export async function putJsonArtifact(
   body: unknown,
   options: JsonArtifactPutOptions & { deduplicate: boolean },
 ): Promise<SerializedJsonArtifact & { wrote: boolean }> {
-  const artifact = await serializeJsonArtifact(body, options.schemaVersion);
+  const artifact = await serializeJsonArtifact(body, options.schemaVersion, options.preSerialized);
   const identical = options.deduplicate
     ? await resolveIdenticalJsonArtifactPut(
         env as DedupEnv,
