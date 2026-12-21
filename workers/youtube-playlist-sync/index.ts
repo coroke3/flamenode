@@ -285,8 +285,8 @@ async function readApiError(
     reason = parseYoutubeApiErrorReason(body);
     signal?.throwIfAborted();
   } catch {
-    signal?.throwIfAborted();
     await cancelResponseBody(response);
+    signal?.throwIfAborted();
     // API本文をログやDBへ保存しない。
   }
   return new YouTubeApiError(response.status, reason.slice(0, 80));
@@ -338,7 +338,10 @@ async function refreshAccessToken(
       },
       fetchImpl,
     );
-    signal?.throwIfAborted();
+    if (signal?.aborted) {
+      await cancelResponseBody(response);
+      signal.throwIfAborted();
+    }
   } catch (error) {
     signal?.throwIfAborted();
     throw error;
@@ -349,10 +352,11 @@ async function refreshAccessToken(
     body = (await response.json()) as typeof body;
     signal?.throwIfAborted();
   } catch (error) {
+    await cancelResponseBody(response);
     signal?.throwIfAborted();
     throw error;
   }
-  if (typeof body.access_token !== "string" || !body.access_token) {
+  if (body === null || typeof body !== "object" || Array.isArray(body) || typeof body.access_token !== "string" || !body.access_token) {
     throw new Error("youtube_oauth_access_token_missing");
   }
   const expiresIn = Number(body.expires_in);
@@ -399,7 +403,10 @@ async function youtubeJson<T>(
       },
       fetchImpl,
     );
-    signal?.throwIfAborted();
+    if (signal?.aborted) {
+      await cancelResponseBody(response);
+      signal.throwIfAborted();
+    }
   } catch (error) {
     signal?.throwIfAborted();
     throw error;
@@ -409,12 +416,16 @@ async function youtubeJson<T>(
     if (response.status === 401) clearCachedAccessToken();
     throw error;
   }
-  if (response.status === 204) return undefined as T;
+  if (response.status === 204) {
+    await cancelResponseBody(response);
+    return undefined as T;
+  }
   try {
     const body = (await response.json()) as T;
     signal?.throwIfAborted();
     return body;
   } catch (error) {
+    await cancelResponseBody(response);
     signal?.throwIfAborted();
     throw error;
   }

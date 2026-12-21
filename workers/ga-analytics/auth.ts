@@ -135,7 +135,10 @@ async function exchangeJwtForAccessToken(
     },
     fetchImpl,
   );
-  signal?.throwIfAborted();
+  if (signal?.aborted) {
+    await cancelResponseBody(response);
+    signal.throwIfAborted();
+  }
   if (!response.ok) {
     await cancelResponseBody(response);
     throw new Error(`ga4_oauth_http_${response.status}`);
@@ -144,8 +147,8 @@ async function exchangeJwtForAccessToken(
   try {
     body = (await response.json()) as typeof body;
   } catch {
-    signal?.throwIfAborted();
     await cancelResponseBody(response);
+    signal?.throwIfAborted();
     throw new Error("ga4_oauth_invalid_json");
   }
   signal?.throwIfAborted();

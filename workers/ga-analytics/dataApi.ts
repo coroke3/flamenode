@@ -291,7 +291,10 @@ async function runGa4ReportPage(
     },
     fetchImpl,
   );
-  signal?.throwIfAborted();
+  if (signal?.aborted) {
+    await cancelResponseBody(response);
+    signal.throwIfAborted();
+  }
   if (!response.ok) {
     await cancelResponseBody(response);
     throw new Error(`ga4_report_http_${response.status}`);
@@ -300,8 +303,8 @@ async function runGa4ReportPage(
   try {
     body = (await response.json()) as Ga4RunReportResponse;
   } catch {
-    signal?.throwIfAborted();
     await cancelResponseBody(response);
+    signal?.throwIfAborted();
     throw new Error("ga4_report_invalid_json");
   }
   signal?.throwIfAborted();
