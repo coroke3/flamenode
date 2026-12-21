@@ -180,7 +180,14 @@ export function createXIdIconUploadRoutes(guard: MiddlewareHandler<AppEnv>): Hon
       // Preserve CURRENT: only delete newly created keys BEFORE the D1 commit.
       // A committed URL must never be invalidated by an R2 cleanup failure.
       if (!committed) {
-        await Promise.allSettled([bucket.delete(stagingKey), bucket.delete(finalKey)]);
+        try {
+          await Promise.allSettled([
+            Promise.resolve().then(() => bucket.delete(stagingKey)),
+            Promise.resolve().then(() => bucket.delete(finalKey)),
+          ]);
+        } catch {
+          // Best-effort rollback only; never mask the clean 409/503 response.
+        }
       }
       return c.json(
         {

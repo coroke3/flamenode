@@ -163,8 +163,8 @@ export async function probeSlotSubmissionIcon(
     row = await env.DB.prepare(SLOT_SUBMISSION_ICON_LOOKUP_SQL)
       .bind(slotId)
       .first<SlotSubmissionIconLookupRow>();
-  } catch (error) {
-    console.error("[slot-submission-icon] D1 lookup failed", error);
+  } catch {
+    try { console.error("[slot-submission-icon] D1 lookup failed"); } catch { /* best effort */ }
     return { kind: "unavailable" };
   }
 
@@ -259,8 +259,8 @@ export async function serveSlotSubmissionIconRow(
   let obj: R2ObjectBody | null;
   try {
     obj = await env.BUCKET.get(r2Key);
-  } catch (error) {
-    console.error("[slot-submission-icon] R2 read failed", error);
+  } catch {
+    try { console.error("[slot-submission-icon] R2 read failed"); } catch { /* best effort */ }
     return mediaUnavailableResponse("Media storage unavailable");
   }
   if (!obj) return mediaNotFoundResponse();

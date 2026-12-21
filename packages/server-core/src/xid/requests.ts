@@ -186,8 +186,8 @@ export async function requestXIdLinkCore(
     const resolution = (await resolveCanonicalXUserResolutions(db, [requestedXUserId])).get(requestedXUserId);
     canonicalXUserId = resolution?.value ?? null;
     resolutionReason = resolution?.reason;
-  } catch (error) {
-    console.error("[requestXIdLink] identity lookup failed", error);
+  } catch {
+    try { console.error("[requestXIdLink] identity lookup failed"); } catch { /* best effort */ }
     return fail(503, "X ID情報を確認できませんでした。時間をおいて再試行してください。");
   }
 
@@ -216,8 +216,8 @@ export async function requestXIdLinkCore(
         isAuthUserLinkedToXUser(db, authUserId, sourceXUserId, { requireOwner: true, requireApproved: true }),
         isAuthUserLinkedToXUser(db, authUserId, targetXUserId, { requireOwner: true, requireApproved: true }),
       ]);
-    } catch (error) {
-      console.error("[requestXIdLink] merge ownership lookup failed", error);
+    } catch {
+      try { console.error("[requestXIdLink] merge ownership lookup failed"); } catch { /* best effort */ }
       return fail(503, "連携状態を確認できませんでした。時間をおいて再試行してください。");
     }
     if (!ownsSource || !ownsTarget) {
@@ -229,8 +229,8 @@ export async function requestXIdLinkCore(
       if (await isAuthUserLinkedToXUser(db, authUserId, requestedXUserId)) {
         return fail(409, "この X ID はすでに現在のアカウントに紐づいています。");
       }
-    } catch (error) {
-      console.error("[requestXIdLink] account link lookup failed", error);
+    } catch {
+      try { console.error("[requestXIdLink] account link lookup failed"); } catch { /* best effort */ }
       return fail(503, "連携状態を確認できませんでした。時間をおいて再試行してください。");
     }
   }
@@ -254,8 +254,8 @@ export async function requestXIdLinkCore(
     if (await findEquivalentPendingRequestId(db, requestIdentity)) {
       return done("同じ内容の申請がすでに承認待ちです。");
     }
-  } catch (error) {
-    console.error("[requestXIdLink] pending lookup failed", error);
+  } catch {
+    try { console.error("[requestXIdLink] pending lookup failed"); } catch { /* best effort */ }
     return fail(503, "申請状況を確認できませんでした。時間をおいて再試行してください。");
   }
 
@@ -318,8 +318,8 @@ export async function requestXIdLinkCore(
         }),
         dedupeKey: `xid_request_webhook:${id}`,
       });
-    } catch (error) {
-      console.error("[requestXIdLink] ops notification preparation failed", error);
+    } catch {
+      try { console.error("[requestXIdLink] ops notification preparation failed"); } catch { /* best effort */ }
       return fail(503, "運営通知を準備できませんでした。時間をおいて再試行してください。");
     }
   }
@@ -352,7 +352,7 @@ export async function requestXIdLinkCore(
         console.error("[requestXIdLink] reconciliation failed", reconciliationError);
       }
       if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
-      console.error("[requestXIdLink] mutation failed", error);
+      try { console.error("[requestXIdLink] mutation failed"); } catch { /* best effort */ }
       return fail(503, "申請を保存できませんでした。申請履歴を確認してから再試行してください。");
     }
   }
@@ -371,8 +371,8 @@ export async function cancelXIdLinkRequestCore(
   let request: typeof xIdentityRequests.$inferSelect | undefined;
   try {
     request = (await db.select().from(xIdentityRequests).where(eq(xIdentityRequests.id, requestId)).limit(1))[0];
-  } catch (error) {
-    console.error("[cancelXIdLinkRequest] lookup failed", error);
+  } catch {
+    try { console.error("[cancelXIdLinkRequest] lookup failed"); } catch { /* best effort */ }
     return fail(503, "申請状況を確認できませんでした。時間をおいて再試行してください。");
   }
   if (!request || request.requested_by_auth_user_id !== authUserId) {
@@ -433,8 +433,8 @@ export async function cancelXIdLinkRequestCore(
         }),
         dedupeKey: `xid_cancel_webhook:${request.id}`,
       });
-    } catch (error) {
-      console.error("[cancelXIdLinkRequest] ops notification preparation failed", error);
+    } catch {
+      try { console.error("[cancelXIdLinkRequest] ops notification preparation failed"); } catch { /* best effort */ }
       return fail(503, "取消通知を準備できませんでした。時間をおいて再試行してください。");
     }
   }
@@ -488,7 +488,7 @@ export async function cancelXIdLinkRequestCore(
         console.error("[cancelXIdLinkRequest] reconciliation failed", reconciliationError);
       }
       if (attempt === 0 && isRetryableXIdMutationError(error)) continue;
-      console.error("[cancelXIdLinkRequest] mutation failed", error);
+      try { console.error("[cancelXIdLinkRequest] mutation failed"); } catch { /* best effort */ }
       return fail(503, "申請の取り下げに失敗しました。申請履歴を更新してから再試行してください。");
     }
   }
@@ -582,8 +582,8 @@ export async function requestXIdMergeRevertCore(
       ],
       preloaded: ctx.preloaded,
     });
-  } catch (error) {
-    console.error("[requestXIdMergeRevert] mutation failed", error);
+  } catch {
+    try { console.error("[requestXIdMergeRevert] mutation failed"); } catch { /* best effort */ }
     return fail(503, "差し戻し申請を保存できませんでした。時間をおいて再試行してください。");
   }
   return done("統合の差し戻し申請を受け付けました。");

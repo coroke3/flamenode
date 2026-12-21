@@ -187,8 +187,8 @@ async function loadManaged(
       return { response: fail(c, 403, deniedMessage) };
     }
     return { chapter: loaded.chapter, video: loaded.video };
-  } catch (error) {
-    console.error("[chapter] read failed", error);
+  } catch {
+    try { console.error("[chapter] read failed"); } catch { /* best effort */ }
     return { response: fail(c, 500, CHAPTER_FAILURE_MESSAGE) };
   }
 }
@@ -246,8 +246,8 @@ function createChapterHandler() {
     let video: VideoFacts | null;
     try {
       video = await loadVideo(c.env.DB, videoId, "[]");
-    } catch (error) {
-      console.error("[chapter] video read failed", error);
+    } catch {
+      try { console.error("[chapter] video read failed"); } catch { /* best effort */ }
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     if (!video) return fail(c, 404, VIDEO_NOT_FOUND_MESSAGE);
@@ -300,8 +300,8 @@ function createChapterHandler() {
           },
         ],
       });
-    } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+    } catch {
+      try { console.error("[chapter] atomic mutation failed"); } catch { /* best effort */ }
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: ChapterActionResult = { ok: true, chapterId: id, pendingPublicReflection: true };
@@ -371,8 +371,8 @@ function updateChapterHandler() {
           },
         ],
       });
-    } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+    } catch {
+      try { console.error("[chapter] atomic mutation failed"); } catch { /* best effort */ }
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: ChapterActionResult = {
@@ -430,8 +430,8 @@ function deleteChapterHandler() {
           },
         ],
       });
-    } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+    } catch {
+      try { console.error("[chapter] atomic mutation failed"); } catch { /* best effort */ }
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: ChapterActionResult = {
@@ -479,8 +479,8 @@ function bulkChaptersHandler() {
       if (!canAdministerChapters(user.role, c.get("activeX").approvedXIds, video)) {
         return bulkFail(403, "この動画のチャプター一括登録権限がありません。");
       }
-    } catch (error) {
-      console.error("[chapter] read failed", error);
+    } catch {
+      try { console.error("[chapter] read failed"); } catch { /* best effort */ }
       return bulkFail(500, CHAPTER_FAILURE_MESSAGE);
     }
     if (video.visibility_status !== "public") {
@@ -582,8 +582,8 @@ function bulkChaptersHandler() {
           retention_class: "normal" as const,
         })),
       });
-    } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+    } catch {
+      try { console.error("[chapter] atomic mutation failed"); } catch { /* best effort */ }
       return bulkFail(500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: BulkChapterActionResult = {

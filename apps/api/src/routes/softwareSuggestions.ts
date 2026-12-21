@@ -210,8 +210,8 @@ softwareSuggestionsRoutes.get("/", async (c) => {
         rows = res.results;
       }
     }
-  } catch (error) {
-    console.error("[software-suggestions] query failed", error);
+  } catch {
+    try { console.error("[software-suggestions] query failed"); } catch { /* best effort */ }
     return databaseUnavailable();
   }
 
