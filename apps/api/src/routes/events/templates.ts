@@ -21,7 +21,7 @@ import { expectedRowCondition } from "@flamenode/server-core/audit/expectedRowCo
 import { mutateWithAudit } from "@flamenode/server-core/audit/mutate";
 import { sql } from "@flamenode/server-core/sql";
 import { Hono, type Context } from "hono";
-import { evaluateAdminWriteGuard, loadTosState } from "../../middleware/writeOrigin.ts";
+import { evaluateAdminWriteGuard, loadTosState, onlyMutating } from "../../middleware/writeOrigin.ts";
 import { evaluateCostGuardWithSettings } from "../../middleware/costGuard.ts";
 import type { AppEnv } from "../../env.ts";
 import { auditPreloaded, BODY_TOO_LARGE_MESSAGE, readAdminJsonBody } from "../admin/body.ts";
@@ -63,7 +63,7 @@ export function isWriteConflict(error: unknown): boolean {
 }
 
 export const eventTemplateRoutes = new Hono<AppEnv>();
-eventTemplateRoutes.use("*", costGuardMiddleware("admin_event_templates"));
+eventTemplateRoutes.use("*", onlyMutating(costGuardMiddleware("admin_event_templates")));
 
 /**
  * MIG-0655 U02 / SA-035: preserve the CURRENT snapshot shape and strict

@@ -110,7 +110,7 @@ youtubeThumbnailRoutes.get("/:id/:size", async (c) => {
     maxObjectBytes: MAX_OBJECT_BYTES_BY_SIZE[size],
   });
 
-  if (cache && response.ok) {
+  if (cache && response.ok && response.headers.get("x-fn-media-cache") !== "fallback") {
     try {
       const putPromise = cache.put(cacheKey, response.clone()).catch(() => undefined);
       let waitUntil: ((promise: Promise<unknown>) => void) | null = null;

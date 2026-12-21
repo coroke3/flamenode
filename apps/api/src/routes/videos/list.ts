@@ -351,15 +351,19 @@ videoListRoutes.get("/", async (c) => {
   } else {
     try {
       if (eventId) {
-        listPage = await loadEventVideos(
-          c.env.BUCKET,
-          c.env.PUBLIC_VISIBILITY_GUARD_MODE,
-          eventId,
-          sort,
-          page,
-          limit,
-          q,
-        );
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(eventId)) {
+          listPage = { videos: [], total: 0, generatedAt: null };
+        } else {
+          listPage = await loadEventVideos(
+            c.env.BUCKET,
+            c.env.PUBLIC_VISIBILITY_GUARD_MODE,
+            eventId,
+            sort,
+            page,
+            limit,
+            q,
+          );
+        }
       } else if (q) {
         listPage = await loadSearchVideos(
           c.env.BUCKET,

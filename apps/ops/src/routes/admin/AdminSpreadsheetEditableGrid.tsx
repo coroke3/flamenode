@@ -1393,6 +1393,7 @@ export function AdminSpreadsheetEditableGrid({
                           if (draft?.id === currentSelection.id && !draft.invalidated) setCellEdit({ ...draft, value: e.target.value });
                         }}
                         onKeyDown={event => {
+                          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                           if ((event.ctrlKey || event.metaKey) && event.key === "c") {
                             event.preventDefault();
                             void copyEditorValue(currentSelection.id, event.currentTarget);

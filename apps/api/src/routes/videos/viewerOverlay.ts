@@ -517,7 +517,7 @@ export function createVideoViewerOverlayRoutes(
   routes.get("/:id/viewer-overlay", async (c) => {
     const id = c.req.param("id");
     const rawId = (id ?? "").trim().slice(0, 128);
-    if (!rawId) {
+    if (!rawId || !/^[A-Za-z0-9_-]{1,128}$/.test(rawId)) {
       return c.json({ error: "invalid_video_id" }, 400, PRIVATE_HEADERS);
     }
 

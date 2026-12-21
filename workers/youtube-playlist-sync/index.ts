@@ -2195,6 +2195,7 @@ export async function syncEventPlaylists(
     ...extra,
   });
   const changes = { value: 0 };
+  const rawStatements = new WeakMap<object, D1PreparedStatement>();
   const trackedEnv = {
     ...env,
     DB: new Proxy(env.DB, {
@@ -2204,7 +2205,11 @@ export async function syncEventPlaylists(
         }
         if (property === "batch") {
           return async (statements: D1PreparedStatement[]) => {
-            const results = await target.batch(statements);
+            const unwrapped = statements.map(
+              (statement) =>
+                rawStatements.get(statement as unknown as object) ?? statement,
+            );
+            const results = await target.batch(unwrapped);
             changes.value += results.reduce(
               (sum, item) => sum + Math.max(0, Number(item?.meta?.changes ?? 0)),
               0,
@@ -2214,12 +2219,12 @@ export async function syncEventPlaylists(
         }
         return (sql: string) => {
           const statement = target.prepare(sql);
-          return new Proxy(statement, {
+          const wrappedStatement = new Proxy(statement, {
             get(stmt, key, recv) {
               if (key !== "bind") return Reflect.get(stmt, key, recv);
               return (...args: unknown[]) => {
                 const bound = stmt.bind(...args);
-                return new Proxy(bound, {
+                const wrappedBound = new Proxy(bound, {
                   get(inner, innerKey, innerRecv) {
                     if (innerKey !== "run") {
                       return Reflect.get(inner, innerKey, innerRecv);
@@ -2234,9 +2239,13 @@ export async function syncEventPlaylists(
                     };
                   },
                 });
+                rawStatements.set(wrappedBound as unknown as object, bound);
+                return wrappedBound;
               };
             },
           });
+          rawStatements.set(wrappedStatement as unknown as object, statement);
+          return wrappedStatement;
         };
       },
     }),

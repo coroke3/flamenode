@@ -17,7 +17,7 @@ type Api = ReturnType<typeof createAdminAnnouncementsApi>;
 
 const jstLocalFormatter = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
-  hour: "2-digit", minute: "2-digit", hour12: false,
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 
 export function announcementDatetimeLocal(seconds: number | null | undefined): string {
