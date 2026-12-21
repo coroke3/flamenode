@@ -1492,14 +1492,6 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
     users: users.results ?? [],
   });
   assertStaticListObjectSize("search-index-lite.json", payload);
-  await putJson(
-    env,
-    "search-index-lite.json",
-    payload,
-    staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
-    { targetType: "search_index", targetId: "global" },
-    signal,
-  );
 
   const manifestKey = staticVideoSearchPostingManifestObjectKey(generation);
   // Posting keys embed the content-hash generation, so a same-generation
@@ -1522,6 +1514,14 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
       manifestKey,
     ];
     if (await hasCompleteSearchPostingTracking(env, liveKeys.slice(1), signal)) {
+      await putJson(
+        env,
+        "search-index-lite.json",
+        payload,
+        staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
+        { targetType: "search_index", targetId: "global" },
+        signal,
+      );
       console.info(
         JSON.stringify({
           service: "search-index",
@@ -1636,6 +1636,14 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
     }
     throw error;
   }
+  await putJson(
+    env,
+    "search-index-lite.json",
+    payload,
+    staticR2CacheControl(STATIC_R2_MAX_AGE_SEC.searchIndex),
+    { targetType: "search_index", targetId: "global" },
+    signal,
+  );
   await putJson(
     env,
     manifestKey,

@@ -54,6 +54,8 @@ const USERS_INDEX_V2_PURGE_SAFETY_SEC = 24 * 60 * 60;
 // larger generations deliberately rebuild instead of issuing an unbounded
 // verification burst.
 const USERS_INDEX_V2_R2_VERIFY_LIMIT = 40;
+/** R2.list() は1回で最大1000キー返却できる。5ページ(最大5000キー)までに制限しFree枠50 subrequests内に収める。 */
+const USERS_INDEX_V2_R2_LIST_MAX_PAGES = 5;
 /**
  * Tracking rows are sent as one JSON1 bind instead of seven binds per row.
  * Keep chunks bounded so JSON parsing and the serialized bind stay small while
@@ -214,7 +216,8 @@ async function canSkipSameGeneration(
   signal?: RebuildSignal,
 ): Promise<boolean> {
   throwIfAborted(signal);
-  if (liveKeys.length > USERS_INDEX_V2_R2_VERIFY_LIMIT) return false;
+  const canList = typeof env.R2.list === "function";
+  if (!canList && liveKeys.length > USERS_INDEX_V2_R2_VERIFY_LIMIT) return false;
   const manifest = await readCurrentManifestGeneration(env);
   if (
     manifest.kind !== "known" ||
@@ -248,6 +251,40 @@ async function canSkipSameGeneration(
   // Tracking is not proof that the object still exists: an operator or an
   // eventual R2 repair may have removed an immutable page after the D1 row
   // was written.  Never skip in that state; the normal rebuild path heals it.
+  // Prefer bounded R2.list() (up to 1,000 keys/subrequest) over N R2.head()
+  // calls so generations with >40 keys stay well within the 50-subrequest limit.
+  if (canList) {
+    const expectedImmutable = liveKeys.filter(
+      (key) => key !== USERS_INDEX_V2_MANIFEST_OBJECT_KEY,
+    );
+    const generationPrefix = `${USERS_INDEX_V2_GENERATION_PREFIX}${generation}/`;
+    const listedKeys = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < USERS_INDEX_V2_R2_LIST_MAX_PAGES; page += 1) {
+      throwIfAborted(signal);
+      let listed: R2Objects;
+      try {
+        listed = await env.R2.list({
+          prefix: generationPrefix,
+          limit: 1000,
+          ...(cursor ? { cursor } : {}),
+        });
+      } catch {
+        throwIfAborted(signal);
+        return false;
+      }
+      for (const obj of listed.objects ?? []) {
+        if (typeof obj?.key === "string") listedKeys.add(obj.key);
+      }
+      if (!listed.truncated) break;
+      if (!listed.cursor || page === USERS_INDEX_V2_R2_LIST_MAX_PAGES - 1) {
+        return false;
+      }
+      cursor = listed.cursor;
+    }
+    return expectedImmutable.every((key) => listedKeys.has(key));
+  }
+
   if (typeof env.R2.head !== "function") return false;
   for (const key of liveKeys) {
     throwIfAborted(signal);
