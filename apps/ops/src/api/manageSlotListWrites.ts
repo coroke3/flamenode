@@ -216,6 +216,7 @@ export function createManageSlotListWriteApi(fetchFn: OpsFetch, eventId: string,
             ...(typeof pending === "boolean" ? { pendingPublicReflection: pending } : {}),
           } };
         })();
+        void request.catch(() => undefined);
         return await Promise.race([request, deadline]);
       } catch {
         // A validated direct 409 is already definite; only its optional

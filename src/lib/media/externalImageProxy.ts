@@ -211,8 +211,10 @@ async function readBodyUpToLimit(
   ) {
     const timeout = Math.max(1, Math.floor(timeoutMs));
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const pendingBuffer = response.arrayBuffer();
+    void pendingBuffer.catch(() => undefined);
     const buffer = await Promise.race([
-      response.arrayBuffer(),
+      pendingBuffer,
       new Promise<ArrayBuffer>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error("external_image_body_timeout")),
@@ -232,8 +234,10 @@ async function readBodyUpToLimit(
   if (!body) {
     const timeout = Math.max(1, Math.floor(timeoutMs));
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const pendingBuffer = response.arrayBuffer();
+    void pendingBuffer.catch(() => undefined);
     const buffer = await Promise.race([
-      response.arrayBuffer(),
+      pendingBuffer,
       new Promise<ArrayBuffer>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error("external_image_body_timeout")),
@@ -279,12 +283,13 @@ async function readBodyUpToLimit(
   })();
   const timeout = Math.max(1, Math.floor(timeoutMs));
   let timer: ReturnType<typeof setTimeout> | undefined;
+  void read.catch(() => undefined);
   try {
     return await Promise.race([
       read,
       new Promise<ReadBodyResult>((_, reject) => {
         timer = setTimeout(() => {
-          void reader.cancel();
+          void reader.cancel().catch(() => undefined);
           reject(new Error("external_image_body_timeout"));
         }, timeout);
       }),

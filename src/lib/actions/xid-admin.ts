@@ -485,7 +485,7 @@ async function bindReservedSlotsOnXApproval(args: {
   // surrounding whitespace.  Match by the same identity key as normalizeXId
   // so an approved reservation is not stranded during bind/recovery.
   const normalizedSnapshotCondition = sql`
-    lower(trim(ltrim(${slots.reserved_x_id_snapshot}, '@'))) = ${args.submittedXUserId}
+    lower(trim(ltrim(trim(${slots.reserved_x_id_snapshot}), '@'))) = ${args.submittedXUserId}
   `;
   const snapshotCondition = allowNullSnapshot
     ? or(

@@ -770,7 +770,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
                )))) AS x_identity_count,
                SUM(CASE WHEN NULLIF(trim(x_user_id), '') IS NOT NULL
                    AND NULLIF(trim(reserved_x_id_snapshot), '') IS NOT NULL
-                   AND lower(trim(ltrim(x_user_id, '@'))) <> lower(trim(ltrim(reserved_x_id_snapshot, '@')))
+                   AND lower(trim(ltrim(trim(x_user_id), '@'))) <> lower(trim(ltrim(trim(reserved_x_id_snapshot), '@')))
                  THEN 1 ELSE 0 END) AS row_identity_mismatch_count,
                MIN(event_id) AS event_id
         FROM slots
@@ -784,7 +784,7 @@ function baseIntegrityChecks(db: DB): Array<{ id: string; run: () => Promise<Int
         )))) > 1
         OR SUM(CASE WHEN NULLIF(trim(x_user_id), '') IS NOT NULL
                  AND NULLIF(trim(reserved_x_id_snapshot), '') IS NOT NULL
-                 AND lower(trim(ltrim(x_user_id, '@'))) <> lower(trim(ltrim(reserved_x_id_snapshot, '@')))
+                 AND lower(trim(ltrim(trim(x_user_id), '@'))) <> lower(trim(ltrim(trim(reserved_x_id_snapshot), '@')))
                THEN 1 ELSE 0 END) > 0
       ) AS mixed`,
       where: sql`1 = 1`,
