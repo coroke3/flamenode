@@ -101,13 +101,12 @@ type SlotReceiptTarget = {
 // not a rollback, guard redirect or permission to replay the POST.
 const SLOT_MUTATION_TIMEOUT_MS = 5_000;
 async function readMutationReceipt(response: Response, deadline: Promise<never>, signal: AbortSignal): Promise<unknown> {
-  return Promise.race([
-    Promise.resolve().then(() => {
-      if (signal.aborted) throw new TypeError("Slot reservation request timed out");
-      return response.json();
-    }),
-    deadline,
-  ]);
+  const pendingJson = Promise.resolve().then(() => {
+    if (signal.aborted) throw new TypeError("Slot reservation request timed out");
+    return response.json();
+  });
+  void pendingJson.catch(() => undefined);
+  return Promise.race([pendingJson, deadline]);
 }
 
 async function post(
@@ -120,12 +119,13 @@ async function post(
   const controller = new AbortController();
   let rejectDeadline!: (reason: unknown) => void;
   const deadline = new Promise<never>((_, reject) => { rejectDeadline = reject; });
+  void deadline.catch(() => undefined);
   const timer = setTimeout(() => {
     controller.abort();
     rejectDeadline(new TypeError("Slot reservation request timed out"));
   }, SLOT_MUTATION_TIMEOUT_MS);
   try {
-    const response = await Promise.race([Promise.resolve().then(() => fetcher(path, {
+    const pendingFetch = Promise.resolve().then(() => fetcher(path, {
       method: "POST",
       // A mutation endpoint must not redirect/replay its POST to another URL.
       redirect: "error",
@@ -137,7 +137,9 @@ async function post(
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: controller.signal,
-    })), deadline]);
+    }));
+    void pendingFetch.catch(() => undefined);
+    const response = await Promise.race([pendingFetch, deadline]);
     // A custom fetch adapter can ignore redirect:error. Never treat a
     // redirected receipt (even a typed denial) as a response from this action.
     if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||

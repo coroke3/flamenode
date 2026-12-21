@@ -209,8 +209,7 @@ export async function fetchSlotViewerOverlay(
   signal?.addEventListener("abort", abort, { once: true });
   const timeout = setTimeout(abort, timeoutMs);
   try {
-    const result = await Promise.race([
-      (async (): Promise<SlotViewerOverlaySnapshot> => {
+    const pendingOverlay = (async (): Promise<SlotViewerOverlaySnapshot> => {
         const response = await fetcher(`/api/events/${encodedEventId}/slots/viewer-overlay`, {
           cache: "no-store",
           credentials: "same-origin",
@@ -230,7 +229,10 @@ export async function fetchSlotViewerOverlay(
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();
-      })(),
+      })();
+    void pendingOverlay.catch(() => undefined);
+    const result = await Promise.race([
+      pendingOverlay,
       interrupted,
     ]);
     return result ?? unavailableSlotViewerOverlay();

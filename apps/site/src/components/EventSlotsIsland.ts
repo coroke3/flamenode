@@ -111,10 +111,9 @@ function EventSlotsIslandForEvent({ detail, builtAt }: EventSlotsIslandProps): R
       });
       let result: LiveSlots | null;
       try {
-        result = await Promise.race([
-          fetchLiveSlots(baselineScope.detail.event.id, requestController.signal),
-          deadline,
-        ]);
+        const pendingLive = fetchLiveSlots(baselineScope.detail.event.id, requestController.signal);
+        void pendingLive.catch(() => undefined);
+        result = await Promise.race([pendingLive, deadline]);
       } catch {
         result = null;
       } finally {

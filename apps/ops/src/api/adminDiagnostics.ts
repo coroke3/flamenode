@@ -98,6 +98,7 @@ async function validatedDiagnosticRead<T>(
   try {
     if (signal?.aborted) return unavailable;
     const pending = getJson<unknown>(readFetch, path, signal);
+    if (cancelled) void pending.catch(() => undefined);
     const result = cancelled ? await Promise.race([pending, cancelled]) : await pending;
     const invalidReceipt = (): OpsResult<DiagnosticReceipt<T>> =>
       ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });

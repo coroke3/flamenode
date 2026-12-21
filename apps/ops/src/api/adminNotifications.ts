@@ -80,8 +80,10 @@ async function postNotificationBody(
       async json() {
         let deadline: ReturnType<typeof setTimeout> | undefined;
         try {
+          const pendingJson = Promise.resolve().then(() => response.json());
+          void pendingJson.catch(() => undefined);
           return await Promise.race([
-            response.json(),
+            pendingJson,
             new Promise<never>((_, reject) => {
               deadline = setTimeout(() => reject(new Error("notification_403_body_deadline")), FORBIDDEN_BODY_LIMIT_MS);
             }),

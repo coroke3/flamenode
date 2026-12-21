@@ -154,6 +154,7 @@ async function mutateSpreadsheet(
         if (unread) discardUnreadMutationReceipt(response);
       }
     })();
+    if (retired) void pending.catch(() => undefined);
     const result = retired ? await Promise.race([pending, retired]) : await pending;
     return signal?.aborted ? unavailable : result;
   } catch {
