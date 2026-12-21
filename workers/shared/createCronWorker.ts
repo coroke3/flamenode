@@ -64,6 +64,8 @@ async function runWithWallClockDeadline<Env extends CronWorkerEnv>(
     }),
   );
 
+  // Suppress late unhandled rejections from task after deadline wins Promise.race.
+  void task.catch(() => undefined);
   try {
     await Promise.race([task, deadline]);
   } finally {
