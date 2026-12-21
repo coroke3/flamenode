@@ -696,12 +696,26 @@ export async function rebuildUsersIndexV2Artifacts(
   // Track the manifest immediately after its R2 commit. If this write fails,
   // the caller invalidates the manifest so no untracked commit point remains.
   await recordArtifacts(env, [manifestArtifact], signal);
-  const cleanup = await reconcileTrackedArtifacts(env, liveKeys, signal);
-  const purge = await purgeDeletedArtifacts(env, liveKeys, signal);
+  let cleanupHasMore = false;
+  let purgeHasMore = false;
+  try {
+    const cleanup = await reconcileTrackedArtifacts(env, liveKeys, signal);
+    cleanupHasMore = cleanup.hasMore;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    cleanupHasMore = true;
+  }
+  try {
+    const purge = await purgeDeletedArtifacts(env, liveKeys, signal);
+    purgeHasMore = purge.hasMore;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    purgeHasMore = true;
+  }
   return {
     liveKeys,
     objectCount: liveKeys.length,
-    hasMore: cleanup.hasMore || purge.hasMore,
+    hasMore: cleanupHasMore || purgeHasMore,
     skipped: false,
   };
 }

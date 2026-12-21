@@ -863,7 +863,10 @@ async function rebuildTopNostalgic(env: Env, signal?: RebuildSignal): Promise<vo
     },
     signal,
   );
-  if (selection.isNewDaySelection) {
+  const recordedShuffleDay = selection.isNewDaySelection
+    ? null
+    : await env.KV.get(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY).catch(() => null);
+  if (selection.isNewDaySelection || recordedShuffleDay !== selection.selectionDay) {
     throwIfAborted(signal);
     await env.KV.put(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY, selection.selectionDay);
   }
@@ -1770,12 +1773,16 @@ async function releaseVisibilityFenceAfterRebuild(
     )
       .bind(entityId)
       .all<{ target_type?: string; source_updated_at?: number }>();
-    const sourceByTarget = new Map(
-      (producerArtifacts.results ?? []).map((row) => [
-        String(row.target_type ?? ""),
-        Number(row.source_updated_at ?? 0) || 0,
-      ]),
-    );
+    const sourceByTarget = new Map<string, number>();
+    for (const row of producerArtifacts.results ?? []) {
+      const targetType = String(row.target_type ?? "");
+      const updatedAt = Number(row.source_updated_at ?? 0) || 0;
+      const previous = sourceByTarget.get(targetType);
+      sourceByTarget.set(
+        targetType,
+        previous === undefined ? updatedAt : Math.min(previous, updatedAt),
+      );
+    }
     if (
       (sourceByTarget.get("event_base") ?? 0) < currentUpdatedAt ||
       (sourceByTarget.get("event_slots") ?? 0) < currentUpdatedAt ||
@@ -1828,15 +1835,23 @@ async function releaseVisibilityFenceAfterRebuild(
         target_type?: string;
         generated_at?: number;
       }>();
-    const userArtifact = (artifacts.results ?? []).find(
-      (row) => row.target_type === "user",
-    );
-    const indexArtifact = (artifacts.results ?? []).find(
-      (row) => row.target_type === "users_index",
-    );
+    let minUserGeneratedAt: number | null = null;
+    let minIndexGeneratedAt: number | null = null;
+    for (const row of artifacts.results ?? []) {
+      const generatedAt = Number(row.generated_at ?? 0) || 0;
+      if (row.target_type === "user") {
+        minUserGeneratedAt =
+          minUserGeneratedAt === null ? generatedAt : Math.min(minUserGeneratedAt, generatedAt);
+      } else if (row.target_type === "users_index") {
+        minIndexGeneratedAt =
+          minIndexGeneratedAt === null ? generatedAt : Math.min(minIndexGeneratedAt, generatedAt);
+      }
+    }
     if (
-      Number(userArtifact?.generated_at ?? 0) < fenceUpdatedAt ||
-      Number(indexArtifact?.generated_at ?? 0) < fenceUpdatedAt
+      minUserGeneratedAt === null ||
+      minIndexGeneratedAt === null ||
+      minUserGeneratedAt < fenceUpdatedAt ||
+      minIndexGeneratedAt < fenceUpdatedAt
     ) {
       return;
     }
@@ -1910,8 +1925,8 @@ async function releaseVisibilityFenceAfterRebuild(
           etag,
         );
         return;
-      } catch {
-        if (attempt === 2) return;
+      } catch (error) {
+        if (attempt === 2) throw error;
       }
     }
   }
@@ -2057,7 +2072,21 @@ async function rebuildEventBase(
   const [staff, publicVideos, creatorCountRow] = await Promise.all([
     env.DB.prepare(
       `SELECT es.display_name, es.public_role_label,
-              xu.id AS x_user_id, xu.x_name, xu.icon_url,
+              CASE
+                WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+                THEN xu.id
+                ELSE NULL
+              END AS x_user_id,
+              CASE
+                WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+                THEN xu.x_name
+                ELSE NULL
+              END AS x_name,
+              CASE
+                WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+                THEN xu.icon_url
+                ELSE NULL
+              END AS icon_url,
               CASE
                 WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
                 THEN 1
@@ -2983,7 +3012,16 @@ async function rebuildVideo(
     env.DB.prepare(
       `SELECT vm.id, vm.name AS display_name, vm.x_user_id,
               vm.role AS role_label, vm.comment,
-              xu.x_name, xu.icon_url,
+              CASE
+                WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+                THEN xu.x_name
+                ELSE NULL
+              END AS x_name,
+              CASE
+                WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
+                THEN xu.icon_url
+                ELSE NULL
+              END AS icon_url,
               CASE
                 WHEN xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
                 THEN 1
@@ -3011,6 +3049,7 @@ async function rebuildVideo(
               xu.x_name AS author_name, xu.icon_url AS author_icon
        FROM video_chapters AS vc
        LEFT JOIN x_users AS xu ON xu.id = vc.x_user_id
+         AND xu.approval_status IN (${PUBLIC_LISTABLE_X_APPROVAL_SQL_IN})
        WHERE vc.video_id = ?
          AND vc.visibility = 'public'
          AND vc.id NOT LIKE '%:member:%'
