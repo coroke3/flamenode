@@ -89,10 +89,12 @@ export function parseQueueWakeMessage(
   return message;
 }
 
+const WAKE_MESSAGE_UTF8_ENCODER = new TextEncoder();
+
 export function estimateQueueWakeMessageBytes(
   message: QueueWakeMessage,
 ): number {
-  return new TextEncoder().encode(JSON.stringify(message)).length;
+  return WAKE_MESSAGE_UTF8_ENCODER.encode(JSON.stringify(message)).length;
 }
 
 export function assertQueueWakeMessageWithinBudget(

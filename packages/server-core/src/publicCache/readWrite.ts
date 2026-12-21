@@ -5,6 +5,8 @@ import { publicJsonCacheUrl } from "./delete.ts";
  * Export payload cache is 16 MiB bounded, matching CURRENT publicCache.ts.
  */
 export const PUBLIC_JSON_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const PUBLIC_CACHE_UTF8_ENCODER = new TextEncoder();
+const PUBLIC_CACHE_UTF8_DECODER = new TextDecoder();
 export type PublicJsonCachePort = {
   match(request: Request): Promise<Response | undefined>;
   put(request: Request, response: Response): Promise<unknown>;
@@ -22,7 +24,7 @@ export function coercePublicJsonCacheEnvelope<T>(
   options?: { requireStoredAt?: boolean },
 ): PublicJsonCacheEnvelope<T> | null {
   if (value == null) return null;
-  if (typeof value === "object" && "payload" in value && typeof (value as { stored_at?: unknown }).stored_at === "number") {
+  if (typeof value === "object" && "payload" in value && typeof (value as { stored_at?: unknown }).stored_at === "number" && Number.isFinite((value as { stored_at: number }).stored_at)) {
     return value as PublicJsonCacheEnvelope<T>;
   }
   if (options?.requireStoredAt) return null;
@@ -64,7 +66,7 @@ async function boundedBody(response: Response): Promise<string | null> {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return PUBLIC_CACHE_UTF8_DECODER.decode(bytes);
 }
 
 export async function readPublicJsonCache<T>(key: string, host: PublicJsonCacheHost): Promise<T | null> {
@@ -91,7 +93,8 @@ export function writePublicJsonCacheBestEffort(
     if (!host.waitUntil) return;
     const serialized = JSON.stringify(payload);
     if (typeof serialized !== "string") return;
-    if (new TextEncoder().encode(serialized).byteLength > PUBLIC_JSON_CACHE_MAX_BYTES) return;
+    if (!Number.isFinite(ttlSeconds)) return;
+    if (PUBLIC_CACHE_UTF8_ENCODER.encode(serialized).byteLength > PUBLIC_JSON_CACHE_MAX_BYTES) return;
     const ttl = Math.max(1, Math.floor(ttlSeconds));
     const put = host.cache.put(jsonCacheRequest(key), new Response(serialized, {
       headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}` },

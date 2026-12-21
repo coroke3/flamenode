@@ -248,7 +248,7 @@ export function assertValidWebhookPayload(type: string, payload: Record<string, 
     throw new Error(`通知 payload が不正です: ${reason}`);
   };
   if (type.length === 0 || type.length > 64 || !/^[a-z0-9_]+$/i.test(type)) fail("type");
-  if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_PAYLOAD_BYTES) {
+  if (CHANNEL_UTF8_ENCODER.encode(JSON.stringify(payload)).byteLength > MAX_PAYLOAD_BYTES) {
     fail(`payload が ${MAX_PAYLOAD_BYTES} バイトを超えています`);
   }
   const content = payload.content;

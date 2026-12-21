@@ -109,8 +109,10 @@ export function parseBoundedPositiveInt(
   return boundedPositiveInteger(parsed || safeFallback, safeFallback, max);
 }
 
+const PUBLIC_API_UTF8_ENCODER = new TextEncoder();
+
 async function bodyEtag(body: string): Promise<string> {
-  const bytes = new TextEncoder().encode(body);
+  const bytes = PUBLIC_API_UTF8_ENCODER.encode(body);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hex = Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -121,9 +123,10 @@ async function bodyEtag(body: string): Promise<string> {
 function etagMatches(request: Request, etag: string): boolean {
   const value = request.headers.get("If-None-Match");
   if (!value) return false;
+  const normalizedEtag = etag.trim().replace(/^W\//, "");
   return value.split(",").some((candidate) => {
     const normalized = candidate.trim();
-    return normalized === "*" || normalized.replace(/^W\//, "") === etag;
+    return normalized === "*" || normalized.replace(/^W\//, "") === normalizedEtag;
   });
 }
 

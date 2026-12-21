@@ -348,7 +348,7 @@ export async function captureXIdMergeRestoreSnapshot(
     event_staff: staffRows,
     aliases,
   };
-  if (new TextEncoder().encode(JSON.stringify(snapshot)).byteLength > X_ID_MERGE_SNAPSHOT_MAX_BYTES) {
+  if (XID_MERGE_UTF8_ENCODER.encode(JSON.stringify(snapshot)).byteLength > X_ID_MERGE_SNAPSHOT_MAX_BYTES) {
     throw new Error("x_id_merge_snapshot_byte_limit_exceeded");
   }
   return snapshot;
@@ -1249,3 +1249,5 @@ export async function restoreApprovedXIdMergeRevertRequest(
     active_users: activeSourceUsers.length,
   };
 }
+
+const XID_MERGE_UTF8_ENCODER = new TextEncoder();

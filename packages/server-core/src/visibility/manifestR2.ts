@@ -27,8 +27,10 @@ export type VisibilityManifestBucket = {
   put(key: string, value: string, options?: VisibilityManifestPutOptions): Promise<unknown>;
 };
 
+const MANIFEST_R2_UTF8_ENCODER = new TextEncoder();
+
 function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).byteLength;
+  return MANIFEST_R2_UTF8_ENCODER.encode(value).byteLength;
 }
 
 /** 未作成なら空 manifest（etag null）を返す。壊れた・大きすぎる object は throw。 */

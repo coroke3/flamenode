@@ -458,7 +458,7 @@ export async function runBoundedReservationGroupUserMixCandidate(db: AnyDb): Pro
     throw new Error("invalid reservation-group diagnostic sample count");
   }
   let remainingBytes = RESERVATION_GROUP_DIAGNOSTIC_MAX_SAMPLE_BYTES;
-  const encoder = new TextEncoder();
+  const encoder = HEALTH_CHECKS_UTF8_ENCODER;
   const samples: string[] = [];
   const seenGroupIds = new Set<string>();
   for (const row of rows) {
@@ -551,7 +551,7 @@ export async function runBoundedSlotDuplicateStartTimeCandidate(db: AnyDb): Prom
     throw new Error("invalid slot-pair diagnostic sample count");
   }
   let remainingBytes = SLOT_PAIR_DIAGNOSTIC_MAX_SAMPLE_BYTES;
-  const encoder = new TextEncoder();
+  const encoder = HEALTH_CHECKS_UTF8_ENCODER;
   const samples: string[] = [];
   const seenPairs = new Set<string>();
   for (const row of rows) {
@@ -734,7 +734,7 @@ export async function runBoundedLikeCountDriftCandidate(db: AnyDb): Promise<Heal
     ) {
       throw new Error("diagnostic sample identifier exceeds byte bound");
     }
-    const decodedBytes = new TextEncoder().encode(idValue).byteLength;
+    const decodedBytes = HEALTH_CHECKS_UTF8_ENCODER.encode(idValue).byteLength;
     if (decodedBytes > LIKE_COUNT_DIAGNOSTIC_MAX_SAMPLE_ID_BYTES) {
       throw new Error("diagnostic sample identifier exceeds byte bound");
     }
@@ -1002,7 +1002,7 @@ export async function runBoundedNotificationFailedVolumeCandidate(db: AnyDb): Pr
     throw new Error("invalid failed-notification diagnostic sample count");
   }
   let remaining = FAILED_NOTIFICATION_MAX_SAMPLE_BYTES;
-  const encoder = new TextEncoder();
+  const encoder = HEALTH_CHECKS_UTF8_ENCODER;
   const samples: string[] = [];
   const seenNotificationIds = new Set<string>();
   for (const [index, row] of rows.entries()) {
@@ -1225,7 +1225,7 @@ export async function runBoundedAuditRetentionCandidate(db: AnyDb): Promise<Heal
     throw new Error("invalid retention diagnostic sample count");
   }
   let remainingBytes = RETENTION_DIAGNOSTIC_MAX_ENCODED_SAMPLE_BYTES;
-  const encoder = new TextEncoder();
+  const encoder = HEALTH_CHECKS_UTF8_ENCODER;
   const samples: string[] = [];
   const seenAuditIds = new Set<string>();
   for (const row of rows) {
@@ -1344,3 +1344,5 @@ export async function runOperationalHealthChecks(
     checkXIdMergePendingStale(db),
   ]);
 }
+
+const HEALTH_CHECKS_UTF8_ENCODER = new TextEncoder();
