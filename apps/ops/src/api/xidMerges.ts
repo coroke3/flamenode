@@ -147,8 +147,14 @@ export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeVi
     // upper-bound check applies.
     if (row.preview.length < X_MERGE_LIMITS.preview && remaining[0] !== 0) return false;
   }
-  if (new Set(data.reverts.map(row => row.id)).size !== data.reverts.length) return false;
-  return data.reverts.every(row => !!row.id);
+  const seenReverts = new Set<string>();
+  for (let i = 0; i < data.reverts.length; i += 1) {
+    if (!Object.prototype.hasOwnProperty.call(data.reverts, i)) return false;
+    const row = data.reverts[i];
+    if (!row || typeof row !== "object" || !row.id || seenReverts.has(row.id)) return false;
+    seenReverts.add(row.id);
+  }
+  return true;
 }
 
 export type XIdMergeMutationOutcome =

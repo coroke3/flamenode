@@ -34,7 +34,7 @@ export type LinkRequestMutationOutcome = OpsWriteResult<LinkRequestMutationResul
 export function linkRequestMutationSegment(id: string): string | null {
   // Hono trims the path parameter. Do not silently address a different row.
   // Reject dot segments and ambiguous pre-encoded legacy IDs.
-  if (!id || id !== id.trim() || id.length > 128 || id === "." || id === ".." ||
+  if (typeof id !== "string" || !id || id !== id.trim() || id.length > 128 || id === "." || id === ".." ||
       /[\u0000-\u001f\u007f]/.test(id) || /%[0-9a-f]{2}/i.test(id)) return null;
   try { return encodeURIComponent(id); }
   catch { return null; }
@@ -81,9 +81,13 @@ async function reviewLinkRequest(
   const data = result.data;
   // Match the staged closed response schema without importing an unmerged
   // contract into this consumer. Unknown fields are not decision evidence.
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return { status: "unavailable" };
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const message = hasOwn.call(data, "message") ? data.message : undefined;
+  const ok = hasOwn.call(data, "ok") ? data.ok : undefined;
   if (Object.keys(data).some(key => key !== "ok" && key !== "message") ||
-      (data.message !== undefined && typeof data.message !== "string") ||
-      data.ok !== (httpStatus === 200)) return { status: "unavailable" };
+      (message !== undefined && typeof message !== "string") ||
+      ok !== (httpStatus === 200)) return { status: "unavailable" };
   if (httpStatus === 503) return { status: "unverified", message: data.message };
   // Missing/processed/changed requests are not a fresh pending-queue
   // baseline. Require a new authorized read rather than retrying a row.
@@ -115,7 +119,14 @@ function newestFirst<T>(rows: readonly T[], timestamp: (row: T) => number): bool
  * then takes six. Keep empty and legacy keys; never repair a receipt by sorting.
  */
 function sortedChangeKeys(keys: readonly string[]): boolean {
-  return keys.every((key, index) => index === 0 || keys[index - 1]! < key);
+  let previous: string | undefined;
+  for (let index = 0; index < keys.length; index += 1) {
+    if (!Object.prototype.hasOwnProperty.call(keys, index)) return false;
+    const key = keys[index];
+    if (typeof key !== "string" || (index > 0 && previous! >= key)) return false;
+    previous = key;
+  }
+  return true;
 }
 
 /** Mutations remain disabled until MIG-0605 backend parity and independent review are accepted. */
