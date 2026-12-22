@@ -159,13 +159,13 @@ function isValidApplyProgress(value: unknown): value is LegacyImportApplyProgres
     !APPLY_STAGES.includes(p.stage as LegacyImportApplyStage) ||
     !Number.isSafeInteger(p.index) ||
     (p.index as number) < 0 ||
-    !c ||
-    !keys.every((key) => Number.isSafeInteger(c[key]) && (c[key] as number) >= 0) ||
+    !c || typeof c !== "object" || Array.isArray(c) ||
+    !keys.every((key) => Object.hasOwn(c, key) && Number.isSafeInteger(c[key]) && (c[key] as number) >= 0) ||
     !Array.isArray(p.skipExistingEventIds) ||
-    !p.skipExistingEventIds.every((id) => typeof id === "string" && id.length > 0) ||
+    Array.from(p.skipExistingEventIds).some((id) => typeof id !== "string" || id.length === 0) ||
     new Set(p.skipExistingEventIds).size !== p.skipExistingEventIds.length ||
     !Array.isArray(p.skipExistingVideoIds) ||
-    !p.skipExistingVideoIds.every((id) => typeof id === "string" && id.length > 0) ||
+    Array.from(p.skipExistingVideoIds).some((id) => typeof id !== "string" || id.length === 0) ||
     new Set(p.skipExistingVideoIds).size !== p.skipExistingVideoIds.length
   ) {
     return false;
