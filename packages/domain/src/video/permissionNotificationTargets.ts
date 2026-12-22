@@ -8,11 +8,18 @@ export function selectVideoPermissionNotificationTargets(
   actorUserId: string,
   videoId: string,
 ): Array<{ recipientUserId: string; dedupeKey: string }> {
+  const normalizedVideoId = videoId.trim();
+  const normalizedActorUserId = actorUserId.trim();
+  if (!normalizedVideoId) return [];
   const targets = new Map<string, { recipientUserId: string; dedupeKey: string }>();
   for (const link of links) {
-    if (link.auth_user_id === actorUserId) continue;
-    const dedupeKey = `video_edit_permission_granted:${videoId}:x:${link.x_user_id}:user:${link.auth_user_id}`;
-    targets.set(dedupeKey, { recipientUserId: link.auth_user_id, dedupeKey });
+    if (!link) continue;
+    const xUserId = link.x_user_id.trim();
+    const authUserId = link.auth_user_id.trim();
+    if (!xUserId || !authUserId) continue;
+    if (authUserId === normalizedActorUserId) continue;
+    const dedupeKey = `video_edit_permission_granted:${normalizedVideoId}:x:${xUserId}:user:${authUserId}`;
+    targets.set(dedupeKey, { recipientUserId: authUserId, dedupeKey });
   }
   return [...targets.values()];
 }

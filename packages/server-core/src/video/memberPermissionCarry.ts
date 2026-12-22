@@ -30,7 +30,13 @@ export function selectVideoMemberPermissionCarry(
     canonicalByRaw.set(raw, identity);
     return identity;
   };
-  const hiddenCarryRows = carryRows.filter(
+  const denseRows = carryRows.filter((row): row is MemberRow => row != null);
+  const compareFiniteDesc = (left: number, right: number): number => {
+    const leftVal = typeof left === "number" && Number.isFinite(left) ? left : -Infinity;
+    const rightVal = typeof right === "number" && Number.isFinite(right) ? right : -Infinity;
+    return rightVal > leftVal ? 1 : rightVal < leftVal ? -1 : 0;
+  };
+  const hiddenCarryRows = denseRows.filter(
     (row) =>
       row.is_public_member === 0 &&
       Boolean(resolve(row.x_user_id)) &&
@@ -41,10 +47,10 @@ export function selectVideoMemberPermissionCarry(
     string,
     MemberRow
   >();
-  for (const row of [...carryRows].sort(
+  for (const row of [...denseRows].sort(
     (left, right) =>
-      right.can_edit - left.can_edit ||
-      right.is_public_member - left.is_public_member ||
+      compareFiniteDesc(left.can_edit, right.can_edit) ||
+      compareFiniteDesc(left.is_public_member, right.is_public_member) ||
       compareSqliteBinaryText(left.id, right.id),
   )) {
     const xId = resolve(row.x_user_id);

@@ -38,7 +38,11 @@ function isUnsafeXUserResolution(
 }
 
 function sqliteAsciiNormalizedXId(raw: string): string {
-  return raw.replace(/^ +| +$/g, "").replace(/^@+/, "").replace(/^ +| +$/g, "").toLowerCase();
+  return raw
+    .replace(/^ +| +$/g, "")
+    .replace(/^@+/, "")
+    .replace(/^ +| +$/g, "")
+    .replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
 }
 
 /** Keep the existing 80-ID resolver groups: raw SQL and JS normalization can differ.

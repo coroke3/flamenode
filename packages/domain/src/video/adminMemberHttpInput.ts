@@ -23,7 +23,7 @@ export function isValidAdminVideoMemberPathId(pathVideoId: unknown): pathVideoId
     pathVideoId.trim() !== pathVideoId ||
     pathVideoId === "." ||
     pathVideoId === ".." ||
-    /[\/\\\x00-\x1f]/.test(pathVideoId)
+    /[\/\\\x00-\x1f\x7f]/.test(pathVideoId)
   ) return false;
   try {
     encodeURIComponent(pathVideoId); // reject malformed UTF-16
@@ -50,8 +50,12 @@ export function parseAdminVideoMembersHttpInput(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, message: INVALID_INPUT };
   }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    return { ok: false, message: INVALID_INPUT };
+  }
   const body = raw as Record<string, unknown>;
-  const membersJson = body.members_json;
+  const membersJson = Object.hasOwn(body, "members_json") ? body.members_json : undefined;
   if (
     Object.keys(body).some((key) => key !== "members_json" && key !== "is_collab") ||
     (membersJson !== undefined && typeof membersJson !== "string")
@@ -59,10 +63,15 @@ export function parseAdminVideoMembersHttpInput(
     // D-16-1: path ID is authoritative, even a matching body.video_id is forbidden.
     return { ok: false, message: INVALID_INPUT };
   }
-  const checkbox = body.is_collab;
+  const checkbox = Object.hasOwn(body, "is_collab") ? body.is_collab : undefined;
   const values = checkbox === undefined ? [] : Array.isArray(checkbox) ? checkbox : [checkbox];
-  if (values.length > 16 || values.some((value) => typeof value !== "string")) {
+  if (values.length > 16) {
     return { ok: false, message: INVALID_INPUT };
+  }
+  for (let i = 0; i < values.length; i += 1) {
+    if (!Object.hasOwn(values, i) || typeof values[i] !== "string" || (values[i] as string).length > 64) {
+      return { ok: false, message: INVALID_INPUT };
+    }
   }
 
   const formData = new FormData();

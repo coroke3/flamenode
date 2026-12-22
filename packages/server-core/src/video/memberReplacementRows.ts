@@ -51,8 +51,8 @@ export function buildVideoMemberReplacementRows(input: {
       if (!existingPublicByXId.has(xId)) {
         existingPublicByXId.set(xId, row);
       }
-    } else if (needsNameIndex && !row.x_user_id) {
-      const nameKey = row.name.trim().normalize("NFKC").toLowerCase();
+    } else if (needsNameIndex && !row.x_user_id?.trim()) {
+      const nameKey = row.name.normalize("NFKC").trim().toLowerCase();
       if (nameKey) {
         const queue = existingPublicByName.get(nameKey);
         if (queue) queue.push(row);
@@ -61,7 +61,7 @@ export function buildVideoMemberReplacementRows(input: {
     }
   }
 
-  const existingXIds = new Set(input.existingXIds);
+  const existingXIds = new Set([...input.existingXIds].map((id) => normalizeXId(id)).filter(Boolean));
   const claimedIds = new Set<string>();
   const newXUsers: NewXUserRow[] = [];
   const nextMembers: MemberRow[] = [];
@@ -70,7 +70,7 @@ export function buildVideoMemberReplacementRows(input: {
     if (xId && !existingXIds.has(xId)) {
       newXUsers.push({
         id: xId,
-        x_name: member.name || `@${xId}`,
+        x_name: member.name.trim() || `@${xId}`,
         icon_url: null,
         profile_text: null,
         portfolio_contact: null,
@@ -91,7 +91,7 @@ export function buildVideoMemberReplacementRows(input: {
       }
     } else {
       const queue = existingPublicByName.get(
-        member.name.trim().normalize("NFKC").toLowerCase(),
+        member.name.normalize("NFKC").trim().toLowerCase(),
       );
       while (queue && queue.length > 0) {
         const candidate = queue.shift()!;

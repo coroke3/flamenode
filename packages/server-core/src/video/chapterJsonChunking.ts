@@ -10,14 +10,14 @@ export const VIDEO_CHAPTER_JSON_MAX_BINDS = 90;
 const JSON_ENCODER = new TextEncoder();
 
 export function jsonUtf8ByteLength(value: unknown): number {
-  return JSON_ENCODER.encode(JSON.stringify(value)).byteLength;
+  return JSON_ENCODER.encode(JSON.stringify(value) ?? "null").byteLength;
 }
 
 export function chunkRowsByJsonByteSize<T>(
   rows: readonly T[],
   maxBytes = VIDEO_CHAPTER_JSON_MAX_BYTES,
 ): T[][] {
-  if (!Number.isInteger(maxBytes) || maxBytes < 256) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 256) {
     throw new Error("video_chapter_json_chunk_limit_invalid");
   }
   const chunks: T[][] = [];
@@ -66,7 +66,7 @@ export function serializeManagedChapterSnapshotRows(
     bytes = 2;
   };
   for (const row of rows) {
-    const json = JSON.stringify(row);
+    const json = JSON.stringify(row) ?? "null";
     const rowBytes = JSON_ENCODER.encode(json).byteLength;
     if (rowBytes + 2 > maxBytes) {
       throw new Error("video_chapter_json_row_too_large");
