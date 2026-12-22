@@ -13,10 +13,12 @@
  *   - "skip" if hooksDay === todayUtc && hooksToday >= MAX_DATA_BUILDS_PER_DAY
  *   - "trigger" otherwise
  * - Without PUBLIC_BUILD_DEPLOY_HOOK_URL nothing runs: zero D1 statements, no fetch.
- * - Conditional UPDATE (WHERE id = 1 AND last_hook_at = ?) lets exactly one caller fetch.
+ * - Conditional UPDATE (WHERE id = 1 AND last_hook_at = ? AND hooks_day = ? AND hooks_today = ?)
+ *   lets exactly one caller fetch and prevents stale callers from reusing an earlier count.
  * - D1: 1 SELECT + 1 UPDATE. Only when the hook call fails is a third, conditional
- *   UPDATE sent to restore last_hook_at, so the pending request is retried by the next
- *   Cron instead of being dropped (requested_at <= last_hook_at would skip it forever).
+ *   UPDATE sent to restore last_hook_at when the claimed receipt still matches, so the
+ *   pending request is retried by the next Cron instead of being dropped (requested_at <=
+ *   last_hook_at would skip it forever).
  * - The hook URL is a secret: it is never logged.
  * - Timestamps are epoch milliseconds; S3 writers set requested_at with Date.now().
  */
@@ -154,14 +156,16 @@ export async function checkAndTriggerPublicBuild(
   // can never exceed the daily cap.
   const newHooksToday = hooksDay === todayUtc ? hooksToday + 1 : 1;
 
-  // Statement 2: claim (T06). Only the caller whose UPDATE changed the row fetches.
+  // Statement 2: claim (T06). Match the full decision receipt (timestamp, day, count)
+  // so a caller with a stale SELECT cannot reuse an earlier count after another caller's
+  // failed attempt restored last_hook_at.
   const claimed = changesOf(
     await env.DB.prepare(
       `UPDATE public_build_state
        SET last_hook_at = ?, hooks_day = ?, hooks_today = ?
-       WHERE id = 1 AND last_hook_at = ?`,
+       WHERE id = 1 AND last_hook_at = ? AND hooks_day = ? AND hooks_today = ?`,
     )
-      .bind(now, todayUtc, newHooksToday, lastHookAt)
+      .bind(now, todayUtc, newHooksToday, lastHookAt, hooksDay, hooksToday)
       .run(),
   );
   if (claimed !== 1) return skip();
@@ -179,13 +183,16 @@ export async function checkAndTriggerPublicBuild(
   }
 
   // Statement 3 (failure only): give the claim back so requested_at > last_hook_at again.
+  // Match the exact claimed receipt so a concurrent state update cannot be rolled back.
   let restored = 0;
   try {
     restored = changesOf(
       await env.DB.prepare(
-        `UPDATE public_build_state SET last_hook_at = ? WHERE id = 1 AND last_hook_at = ?`,
+        `UPDATE public_build_state
+         SET last_hook_at = ?
+         WHERE id = 1 AND last_hook_at = ? AND hooks_day = ? AND hooks_today = ?`,
       )
-        .bind(lastHookAt, now)
+        .bind(lastHookAt, now, todayUtc, newHooksToday)
         .run(),
     );
   } catch {

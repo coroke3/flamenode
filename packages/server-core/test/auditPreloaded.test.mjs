@@ -9,7 +9,7 @@ import { drizzle } from "drizzle-orm/d1";
 import * as schema from "@flamenode/db/schema";
 import { mutateWithAudit, planAtomicAuditMutationBudget } from "@flamenode/server-core/audit/mutate";
 import { planD1AuditMutationBudget } from "@flamenode/server-core/audit/mutateBudget";
-import { actorSnapshotFromRow, isValidPreloadedAuditSettings, prepareAuditLogEntries } from "@flamenode/server-core/audit/logger";
+import { actorSnapshotFromRow, actorXPairKey, isValidPreloadedAuditSettings, prepareAuditLogEntries, snapshotPreloadedAuditContext } from "@flamenode/server-core/audit/logger";
 import { mapAuditSettings } from "@flamenode/server-core/audit/settings";
 import { sql } from "@flamenode/server-core/sql";
 import { buildEventGroupChangeQueueBatch } from "@flamenode/server-core/staticRebuild/hooks";
@@ -816,5 +816,103 @@ test("single-actor batch validates the audit pair before DML and charges one sta
     assert.equal(sqlite.prepare("SELECT actor_x_user_id FROM audit_logs").get().actor_x_user_id, "x1");
   } finally {
     sqlite.close();
+  }
+});
+
+test("Issue #724: approvedActorXPairs skips D1 only when every required pair is proven; unproven pairs fail closed", async () => {
+  const settingsAndActor = (w) => {
+    const settingsRow = w.sqlite.prepare("SELECT * FROM system_settings WHERE id = 'default'").get();
+    const actorRow = w.sqlite.prepare(`SELECT u.discord_id AS discord_id, u.name AS discord_name, u.active_x_user_id AS active_x_user_id,
+      u.image AS user_image, x.x_name AS x_name, x.icon_url AS x_icon_url FROM "user" u LEFT JOIN x_users x ON x.id = u.active_x_user_id WHERE u.id = 'admin-1'`).get();
+    return {
+      settings: mapAuditSettings(settingsRow),
+      actorSnapshotJsonById: { "admin-1": JSON.stringify(actorSnapshotFromRow(actorRow)) },
+    };
+  };
+
+  // 1. Proven pair in approvedActorXPairs skips loadApprovedActorXPairs D1 SELECT.
+  {
+    const w = world();
+    const restore = freeze();
+    try {
+      const preload = {
+        ...settingsAndActor(w),
+        approvedActorXPairs: new Set([actorXPairKey("admin-1", "X1")]),
+      };
+      const [entry] = await prepareAuditLogEntries(
+        w.db,
+        [{ ...AUDIT, actor_x_user_id: "  @x1  ".replace("@", "") }],
+        preload,
+      );
+      assert.equal(w.stats.reads.length, 0, "proven actor-X pair skips D1 lookup");
+      assert.equal(entry.actor_x_user_id, "x1");
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
+  }
+
+  // 2. Unproven pair (empty Set, different pair, or non-Set) falls through to D1 and rejects unlinked/unapproved in strict mode.
+  for (const [label, approvedActorXPairs] of [
+    ["empty set", new Set()],
+    ["different x_user_id", new Set([actorXPairKey("admin-1", "other")])],
+    ["different actor_user_id", new Set([actorXPairKey("other-admin", "x1")])],
+    ["non-set value", [actorXPairKey("admin-1", "x1")]],
+    ["throwing getter", undefined],
+  ]) {
+    const w = world();
+    const restore = freeze();
+    try {
+      const preload = settingsAndActor(w);
+      if (label === "throwing getter") {
+        Object.defineProperty(preload, "approvedActorXPairs", {
+          get() { throw new Error("boom"); },
+        });
+      } else {
+        preload.approvedActorXPairs = approvedActorXPairs;
+      }
+      await assert.rejects(
+        () => prepareAuditLogEntries(w.db, [{ ...AUDIT, actor_x_user_id: "x1", strict: true }], preload),
+        /actor_x_user_id is not linked to actor_user_id/,
+        label,
+      );
+      assert.equal(w.stats.reads.length, 1, `${label}: must fall through to authoritative D1 check`);
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
+  }
+
+  // 3. Mixed batch where only one of two required pairs is proven must still fall through to D1.
+  {
+    const w = world();
+    const restore = freeze();
+    try {
+      w.sqlite.exec(`INSERT INTO "x_users" (id, x_name, icon_url, approval_status) VALUES ('x2', 'X2', NULL, 'pending')`);
+      const preload = {
+        ...settingsAndActor(w),
+        approvedActorXPairs: new Set([actorXPairKey("admin-1", "x1")]),
+      };
+      await assert.rejects(
+        () => prepareAuditLogEntries(w.db, [
+          { ...AUDIT, target_id: "a1", actor_x_user_id: "x1", strict: true },
+          { ...AUDIT, target_id: "a2", actor_x_user_id: "x2", strict: true },
+        ], preload),
+        /actor_x_user_id is not linked to actor_user_id/,
+      );
+      assert.equal(w.stats.reads.length, 1, "partial coverage must query D1");
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
+  }
+
+  // 4. snapshotPreloadedAuditContext clones approvedActorXPairs so caller mutation after snapshot cannot forge approval.
+  {
+    const mutable = new Set([actorXPairKey("admin-1", "x1")]);
+    const snap = snapshotPreloadedAuditContext({ approvedActorXPairs: mutable }, ["admin-1"]);
+    mutable.add(actorXPairKey("admin-1", "forged"));
+    assert.equal(snap.approvedActorXPairs.has(actorXPairKey("admin-1", "x1")), true);
+    assert.equal(snap.approvedActorXPairs.has(actorXPairKey("admin-1", "forged")), false);
   }
 });
