@@ -33,7 +33,7 @@ function parseDateBoundary(raw: string, end: boolean): number | null {
   const day = Number(match[3]);
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  if (month < 1 || month > 12 || day < 1 || day > monthDays[month - 1]) return null;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > monthDays[month - 1]) return null;
   const suffix = end ? "T23:59:59+09:00" : "T00:00:00+09:00";
   const timestamp = Date.parse(`${raw}${suffix}`);
   return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : null;
