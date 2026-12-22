@@ -20,7 +20,14 @@ export function suggestLegacyImportRowRanges(
   totalRows: number,
   maxRows = MAX_LEGACY_IMPORT_SELECTED_ROWS,
 ): Array<{ startRow: number; endRow: number }> {
-  if (totalRows < 1 || maxRows < 1) return [];
+  if (
+    !Number.isSafeInteger(totalRows) ||
+    !Number.isSafeInteger(maxRows) ||
+    totalRows < 1 ||
+    maxRows < 1
+  ) {
+    return [];
+  }
   const ranges: Array<{ startRow: number; endRow: number }> = [];
   let startRow = 1;
   while (startRow <= totalRows) {
@@ -51,7 +58,7 @@ export function findLegacyImportRangeIndex(
   ) {
     return -1;
   }
-  return ranges.findIndex((range) => range.startRow === startRow && range.endRow === endRow);
+  return ranges.findIndex((range) => range != null && range.startRow === startRow && range.endRow === endRow);
 }
 
 /**
@@ -73,10 +80,13 @@ export function nextLegacyImportRowRange(
   if (!Number.isSafeInteger(endRow) || endRow < 1) {
     return null;
   }
-  return ranges.find((range) => range.startRow > startRow) ?? null;
+  return ranges.find((range) => range != null && range.startRow > startRow) ?? null;
 }
 
 function positiveRowNumber(raw: string, label: string, fileName: string): number | null {
+  if (typeof raw !== "string") {
+    throw new Error(`${fileName}: ${label}は1以上の整数で指定してください。`);
+  }
   const value = raw.trim();
   if (!value) return null;
   if (!/^[1-9]\d*$/.test(value)) {

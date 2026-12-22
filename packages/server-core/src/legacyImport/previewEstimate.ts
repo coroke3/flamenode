@@ -9,7 +9,28 @@ import type { CanonicalLegacyPlan, LegacyImportStrategy } from "./normalize.ts";
 export const LEGACY_IMPORT_PREVIEW_RECORD_VERSION = 4 as const;
 
 function utf8Bytes(value: string): number {
-  return new TextEncoder().encode(value).byteLength;
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 export function legacyImportPreviewLifecycleHeadroom(record: {
@@ -33,21 +54,23 @@ export function legacyImportPreviewLifecycleHeadroom(record: {
   };
   const maxNumber = "0".repeat(32);
   const normalClaimId = "0".repeat(32);
+  const maxString = (value: string, floor: string): string =>
+    utf8Bytes(JSON.stringify(value)) > utf8Bytes(JSON.stringify(floor)) ? value : floor;
+  const maxSafeIntBytes = utf8Bytes(JSON.stringify(Number.MAX_SAFE_INTEGER));
   const largest = {
-    status: "completed",
+    status: maxString(status, "completed"),
     attempt: maxNumber,
     expiresAt: maxNumber,
-    claimId: typeof claimId === "string" &&
-      utf8Bytes(JSON.stringify(claimId)) > utf8Bytes(JSON.stringify(normalClaimId))
-      ? claimId : normalClaimId,
+    claimId: typeof claimId === "string" ? maxString(claimId, normalClaimId) : normalClaimId,
     claimExpiresAt: maxNumber,
     completedAt: maxNumber,
     progress: {
-      stage: "custom_questions",
+      stage: maxString(stage, "custom_questions"),
       index: Number.MAX_SAFE_INTEGER,
-      counts: Object.fromEntries(Object.entries(counts).map(([key, value]) => [
-        key, Number.isSafeInteger(value) && value >= 0 ? Number.MAX_SAFE_INTEGER : value,
-      ])),
+      counts: Object.fromEntries(Object.entries(counts).map(([key, value]) => {
+        const curBytes = value === undefined ? 0 : utf8Bytes(JSON.stringify(value));
+        return [key, curBytes < maxSafeIntBytes ? Number.MAX_SAFE_INTEGER : value];
+      })),
     },
   };
   return Math.max(0, utf8Bytes(JSON.stringify(largest)) - utf8Bytes(JSON.stringify(current)));

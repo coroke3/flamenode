@@ -9,18 +9,27 @@ export const MAX_LEGACY_VIDEO_CHAPTERS_PER_VIDEO = 128;
 export const MAX_LEGACY_VIDEO_SOFTWARES_PER_VIDEO = 32;
 const MAX_REPORTED_BUDGET_ERRORS = 100;
 
+const UTF8_ENCODER = new TextEncoder();
+
 function exceedsStepByteLimit(value: unknown): boolean {
-  const json = JSON.stringify(value);
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    return true;
+  }
   // UTF-8 is between one and three bytes per UTF-16 code unit.
   // Only ambiguous lengths need the existing exact byte measurement.
   if (json === undefined || json.length * 3 <= MAX_LEGACY_IMPORT_STEP_BYTES) return false;
   if (json.length > MAX_LEGACY_IMPORT_STEP_BYTES) return true;
-  return new TextEncoder().encode(json).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES;
+  return UTF8_ENCODER.encode(json).byteLength > MAX_LEGACY_IMPORT_STEP_BYTES;
 }
 
 function grouped<T>(rows: readonly T[], key: (row: T) => string): Map<string, T[]> {
   const result = new Map<string, T[]>();
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.hasOwn(rows, i)) continue;
+    const row = rows[i]!;
     const id = key(row);
     const current = result.get(id);
     if (current) current.push(row);

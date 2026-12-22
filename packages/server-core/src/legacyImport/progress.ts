@@ -27,10 +27,11 @@ export function legacyImportApplyProgressSummary(
   progress: LegacyImportProgress,
 ): LegacyImportProgressSummary {
   const softwareNames = new Set<string>();
-  plan.videoSoftwares.forEach((row) => {
+  for (const row of plan.videoSoftwares) {
+    if (!row || typeof row.label !== "string") continue;
     const name = row.label.trim().replace(/\s+/g, " ").toLowerCase();
     if (name) softwareNames.add(name);
-  });
+  }
   const softwareCount = softwareNames.size;
   const sizes = {
     system_user: 1,
@@ -45,11 +46,20 @@ export function legacyImportApplyProgressSummary(
   };
   const stages = ["system_user", "x_users", "softwares", "events", "custom_questions", "videos"] as const;
   const total = stages.reduce((sum, stage) => sum + sizes[stage], 0);
+  const stageIndex = progress.stage === "complete" ? -1 : stages.indexOf(progress.stage);
+  if (progress.stage !== "complete" && stageIndex === -1) {
+    throw new RangeError(`Unknown legacy import progress stage: ${String(progress.stage)}`);
+  }
+  const safeIndex = progress.stage === "complete"
+    ? 0
+    : Number.isFinite(progress.index)
+      ? Math.min(sizes[progress.stage], Math.max(0, progress.index))
+      : 0;
   const completed = progress.stage === "complete"
     ? total
     : stages
-        .slice(0, stages.indexOf(progress.stage))
-        .reduce((sum, stage) => sum + sizes[stage], 0) + progress.index;
+        .slice(0, stageIndex)
+        .reduce((sum, stage) => sum + sizes[stage], 0) + safeIndex;
   return { stage: progress.stage, index: progress.index, completed, total };
 }
 
@@ -101,7 +111,15 @@ export function legacyImportReceiptMatchesProgress(
     receipt.index === identity.index &&
     receipt.nextStage === expected.stage &&
     receipt.nextIndex === expected.index &&
-    JSON.stringify(receipt.nextCounts) === JSON.stringify(expected.counts) &&
+    (() => {
+      try {
+        const actual = JSON.stringify(receipt.nextCounts);
+        const target = JSON.stringify(expected.counts);
+        return typeof actual === "string" && actual === target;
+      } catch {
+        return false;
+      }
+    })() &&
     receipt.skipEventSnapshotFingerprint === legacyImportSkipSnapshotFingerprint(expected.skipExistingEventIds) &&
     receipt.skipVideoSnapshotFingerprint === legacyImportSkipSnapshotFingerprint(expected.skipExistingVideoIds);
 }
