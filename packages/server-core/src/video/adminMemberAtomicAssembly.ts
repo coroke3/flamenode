@@ -255,12 +255,16 @@ export async function assembleAdminVideoMemberAtomicPlan(
   };
   const seenAuditTables = new Set<string>();
   if (input.membersPlan.audits.some(audit => {
-    const expectedOperation = allowedMemberAuditOperations[audit.table_name];
+    const tableName = audit.table_name;
+    if (typeof tableName !== "string" || !Object.hasOwn(allowedMemberAuditOperations, tableName)) {
+      return true;
+    }
+    const expectedOperation = allowedMemberAuditOperations[tableName];
     if (
       !expectedOperation || audit.operation !== expectedOperation ||
-      seenAuditTables.has(audit.table_name) ||
+      seenAuditTables.has(tableName) ||
       // CURRENT creates new X profiles only for nonempty pending rows.
-      (audit.table_name === "x_users_member_batch" &&
+      (tableName === "x_users_member_batch" &&
         (!auditRows(audit.after)?.length ||
          !auditRows(audit.after)?.every(row =>
            row !== null && typeof row === "object" &&
@@ -268,35 +272,35 @@ export async function assembleAdminVideoMemberAtomicPlan(
            typeof row.id === "string" && row.id.length > 0))) ||
       // Hidden-row cleanup must account for rows actually removed, not
       // falsely record a cleanup with an unchanged/remaining after-snapshot.
-      (audit.table_name === "video_member_hidden_carry_cleanup" &&
+      (tableName === "video_member_hidden_carry_cleanup" &&
         (!auditRows(audit.before)?.length ||
          auditRows(audit.after)?.length !== 0)) ||
       // Chapter audits contain bounded aggregate summaries rather than
       // member rows. A malformed or contradictory summary cannot serve as
       // the strict evidence for a future authenticated chapter write.
-      (audit.table_name === "video_chapters_member_set" &&
+      (tableName === "video_chapters_member_set" &&
         (!auditChapterSummaryIsConsistent(audit.before) ||
          !auditChapterSummaryIsConsistent(audit.after, MAX_VIDEO_MEMBERS * 30))) ||
       // Audit snapshots must not contain rows from any other video even when
       // their outer snapshot ID matches this target.
-      ((audit.table_name === "video_members_set" ||
-        audit.table_name === "video_member_hidden_carry_cleanup") &&
+      ((tableName === "video_members_set" ||
+        tableName === "video_member_hidden_carry_cleanup") &&
         (!auditMemberRowsBelongToVideo(
             audit.before, input.target.id,
-            audit.table_name === "video_members_set" ? "public" : "hidden",
+            tableName === "video_members_set" ? "public" : "hidden",
           ) ||
          !auditMemberRowsBelongToVideo(
             audit.after, input.target.id,
-            audit.table_name === "video_members_set" ? "public" : "hidden",
+            tableName === "video_members_set" ? "public" : "hidden",
           ))) ||
       audit.after?.id !== input.target.id ||
-      (audit.table_name === "x_users_member_batch"
+      (tableName === "x_users_member_batch"
         ? audit.before != null
         : audit.before?.id !== input.target.id)
     ) {
       return true;
     }
-    seenAuditTables.add(audit.table_name);
+    seenAuditTables.add(tableName);
     return false;
   })) {
     throw new RangeError("video_admin_member_atomic_assembly_invalid_audit");

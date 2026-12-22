@@ -113,7 +113,7 @@ function hasValidNormalizedMemberShape(
     if (!Array.isArray(normalized) ||
         normalized.length !== member.chapters.length ||
         normalized.length > 30 ||
-        normalized.some((ch, chapterIndex) =>
+        Array.from(normalized).some((ch, chapterIndex) =>
           !ch || !Number.isSafeInteger(ch.time_seconds) ||
           ch.time_seconds < 0 || ch.time_seconds > 9999 * 60 + 59 ||
           ch.order_index !== chapterIndex ||
@@ -124,7 +124,8 @@ function hasValidNormalizedMemberShape(
     // times, labels or notes. Bind every projected chapter value to exactly
     // what CURRENT's validator derives from the same raw member input.
     const canonical = normalizeMemberChapters(member, index);
-    if (!canonical.ok || canonical.chapters.some((expected, chapterIndex) => {
+    if (!canonical.ok || canonical.chapters.length !== normalized.length ||
+        canonical.chapters.some((expected, chapterIndex) => {
       const provided = normalized[chapterIndex];
       return !provided || provided.time_seconds !== expected.time_seconds ||
         provided.order_index !== expected.order_index ||
@@ -143,43 +144,38 @@ export async function prepareAdminVideoMemberCandidateWrite(
   db: ServerCoreDb,
   input: AdminMemberCandidatePrepareInput,
 ): Promise<AdminMemberCandidatePrepared> {
-  const { target, videoId, actorUserId, validated, isCollab, eventIds, linkedEventIds, now, preloaded } = input;
+  const {
+    target, videoId, actorUserId, validated, isCollab, eventIds, linkedEventIds, now, preloaded,
+    readMeasuredCallerQueries,
+  } = input;
   if (
-    !target || typeof videoId !== "string" || !videoId ||
-    target.id !== videoId ||
-    (target.collaboration_type !== "individual" && target.collaboration_type !== "collab") ||
-    !["draft", "pending", "public", "limited", "private", "archived", "voided"]
-      .includes(target.visibility_status) ||
-    !Number.isSafeInteger(target.updated_at) || target.updated_at < 0 ||
-    (target.creator_x_user_id !== null && typeof target.creator_x_user_id !== "string") ||
-    (target.primary_event_id !== null &&
-      (typeof target.primary_event_id !== "string" ||
-        !target.primary_event_id ||
-        target.primary_event_id.trim() !== target.primary_event_id)) ||
+    !target || typeof target !== "object" ||
+    typeof videoId !== "string" || !videoId ||
     typeof actorUserId !== "string" || !actorUserId ||
     typeof isCollab !== "boolean" ||
     !Number.isSafeInteger(now) || now < 0 ||
-    !hasValidNormalizedMemberShape(validated, isCollab) ||
+    !validated || typeof validated !== "object" ||
+    !Array.isArray(validated.members) ||
+    validated.members.length > MAX_VIDEO_MEMBERS ||
+    !(validated.chaptersByIndex instanceof Map) ||
+    validated.chaptersByIndex.size !== validated.members.length ||
+    (!isCollab && validated.members.length > 0) ||
     !Array.isArray(eventIds) ||
     eventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS ||
-    // Guard sparse arrays independently of the final atomic assembly.
-    Array.from(eventIds).some(id =>
-      typeof id !== "string" || !id || id.trim() !== id
-    ) ||
-    new Set(eventIds).size !== eventIds.length ||
     (linkedEventIds !== undefined && (!Array.isArray(linkedEventIds) ||
-      linkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS ||
-      Array.from(linkedEventIds).some(id => typeof id !== "string" || !id || id.trim() !== id) ||
-      new Set(linkedEventIds).size !== linkedEventIds.length)) ||
+      linkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS)) ||
     !preloaded?.settings ||
-    !isValidPreloadedActorSnapshotJson(preloaded.actorSnapshotJsonById?.[actorUserId]) ||
-    typeof input.readMeasuredCallerQueries !== "function"
+    typeof preloaded.actorSnapshotJsonById !== "object" ||
+    preloaded.actorSnapshotJsonById === null ||
+    Array.isArray(preloaded.actorSnapshotJsonById) ||
+    !Object.hasOwn(preloaded.actorSnapshotJsonById, actorUserId) ||
+    !isValidPreloadedActorSnapshotJson(preloaded.actorSnapshotJsonById[actorUserId]) ||
+    typeof readMeasuredCallerQueries !== "function"
   ) invalid();
 
-  // Capture the validated request-owned values before the first async D1
-  // read. The shared planner and subsequent metadata/audit/Queue assembly
-  // must operate on the same admitted snapshot, even if a caller retains
-  // and later mutates its input objects while a provider read is pending.
+  // Capture request-owned values once before value validation and the first
+  // async D1 read, preventing getter/Proxy swaps between validation and
+  // capture as well as caller mutation during pending D1 reads.
   // Shared authorization/audit preloads and the real read meter are owned
   // by the calling host; do not synthesize those receipts here.
   const capturedTarget: AuthorizedTarget = {
@@ -190,24 +186,65 @@ export async function prepareAdminVideoMemberCandidateWrite(
     visibility_status: target.visibility_status,
     updated_at: target.updated_at,
   };
+  const capturedMembers = Array.from(validated.members, member => {
+    if (!member || typeof member !== "object" || !Array.isArray(member.chapters) || member.chapters.length > 30) {
+      invalid();
+    }
+    return {
+      name: member.name,
+      x_user_id: member.x_user_id,
+      role: member.role,
+      comment: member.comment,
+      chapters: Array.from(member.chapters, chapter => {
+        if (!chapter || typeof chapter !== "object") invalid();
+        return { time: chapter.time, label: chapter.label, note: chapter.note };
+      }),
+    };
+  });
+  const capturedChaptersByIndex = new Map(capturedMembers.map((_, index) => {
+    const rawNormalized = validated.chaptersByIndex.get(index);
+    if (!Array.isArray(rawNormalized) || rawNormalized.length > 30) invalid();
+    return [
+      index,
+      Array.from(rawNormalized, chapter => {
+        if (!chapter || typeof chapter !== "object") invalid();
+        return {
+          time_seconds: chapter.time_seconds,
+          label: chapter.label,
+          note: chapter.note,
+          order_index: chapter.order_index,
+        };
+      }),
+    ];
+  }));
   const captured: ValidatedMemberSubmission = {
-    members: validated.members.map(member => ({
-      name: member.name, x_user_id: member.x_user_id,
-      role: member.role, comment: member.comment,
-      chapters: member.chapters.map(chapter => ({
-        time: chapter.time, label: chapter.label, note: chapter.note,
-      })),
-    })),
-    chaptersByIndex: new Map(validated.members.map((_, index) => [
-      index, validated.chaptersByIndex.get(index)!.map(chapter => ({
-        time_seconds: chapter.time_seconds, label: chapter.label,
-        note: chapter.note, order_index: chapter.order_index,
-      })),
-    ])),
+    members: capturedMembers,
+    chaptersByIndex: capturedChaptersByIndex,
   };
-  const capturedEventIds = [...eventIds];
-  const capturedLinkedEventIds = linkedEventIds !== undefined ? [...linkedEventIds] : undefined;
-  const readMeasuredCallerQueries = input.readMeasuredCallerQueries;
+  const capturedEventIds = Array.from(eventIds);
+  const capturedLinkedEventIds = linkedEventIds !== undefined ? Array.from(linkedEventIds) : undefined;
+
+  if (
+    capturedTarget.id !== videoId ||
+    (capturedTarget.collaboration_type !== "individual" && capturedTarget.collaboration_type !== "collab") ||
+    !["draft", "pending", "public", "limited", "private", "archived", "voided"]
+      .includes(capturedTarget.visibility_status) ||
+    !Number.isSafeInteger(capturedTarget.updated_at) || capturedTarget.updated_at < 0 ||
+    (capturedTarget.creator_x_user_id !== null && typeof capturedTarget.creator_x_user_id !== "string") ||
+    (capturedTarget.primary_event_id !== null &&
+      (typeof capturedTarget.primary_event_id !== "string" ||
+        !capturedTarget.primary_event_id ||
+        capturedTarget.primary_event_id.trim() !== capturedTarget.primary_event_id)) ||
+    !hasValidNormalizedMemberShape(captured, isCollab) ||
+    capturedEventIds.some(id =>
+      typeof id !== "string" || !id || id.trim() !== id
+    ) ||
+    new Set(capturedEventIds).size !== capturedEventIds.length ||
+    (capturedLinkedEventIds !== undefined && (
+      capturedLinkedEventIds.some(id => typeof id !== "string" || !id || id.trim() !== id) ||
+      new Set(capturedLinkedEventIds).size !== capturedLinkedEventIds.length
+    ))
+  ) invalid();
 
   // A future Hono caller must pass ONLY validateVideoMemberSubmission output.
   // The shared planner performs canonical X resolution and authoritative D1
