@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { AppEnv } from "../../env.ts";
-import { loadPublicSnapshot } from "../../lib/publicSnapshot.ts";
+import { loadPublicSnapshot, resolveGuardMode, type SnapshotReadResult } from "../../lib/publicSnapshot.ts";
 import { resolvePublicOperationMode } from "../live/operationMode.ts";
 import {
   checkPublicApiRateLimit,
@@ -111,10 +111,13 @@ async function loadEventVideos(
 
   if (snapshot.kind !== "ok" || !snapshot.data) return null;
   const payload = snapshot.data as StaticEventDetailPayload;
+  // Check the stored identity before normalization, pool checks or projection.
+  // A selected wrong artifact must not produce a response/ETag or retry composed.
+  if (typeof payload.event?.id !== "string" || payload.event.id !== eventId) return null;
+  const eventInfo = extractEventListInfo(payload);
+  if (!eventInfo || eventInfo.id !== eventId) return null;
   if (!isCompleteEventBasePool(payload)) return null;
   if (!eventListPayloadSupportsSort(payload, sort)) return null;
-  const eventInfo = extractEventListInfo(payload);
-  if (!eventInfo) return null;
   return pageEventBaseVideos({
     payload,
     sort,
@@ -140,6 +143,21 @@ async function loadSearchVideos(
     targetType: "search_index",
     guardModeRaw,
   });
+
+  // Each successful enforce-mode read carries its own manifest ETag. Do
+  // not assemble postings from different visibility epochs (including rows
+  // admitted before a fence appeared). This is not a final commit-point HEAD;
+  // changes after the last admission still need the separate cutover fence.
+  const enforce = resolveGuardMode(guardModeRaw) === "enforce";
+  let admittedEpoch: string | undefined;
+  const acceptsEpoch = (snapshot: SnapshotReadResult): boolean => {
+    if (!enforce || snapshot.kind !== "ok") return true;
+    const etag = snapshot.manifestEtag;
+    if (typeof etag !== "string" || !etag.trim()) return false;
+    if (admittedEpoch === undefined) admittedEpoch = etag;
+    return etag === admittedEpoch;
+  };
+  if (!acceptsEpoch(manifestSnapshot)) return null;
 
   const manifest =
     manifestSnapshot.kind === "ok" && manifestSnapshot.data
@@ -169,6 +187,7 @@ async function loadSearchVideos(
           targetType: "search_index",
           guardModeRaw,
         });
+        if (!acceptsEpoch(dirSnapshot)) return null;
         const normalizedDir =
           dirSnapshot.kind === "ok" && dirSnapshot.data
             ? normalizeStaticVideoSearchPostingDirectory(dirSnapshot.data)
@@ -194,11 +213,19 @@ async function loadSearchVideos(
       }
       options.sort((a, b) => a.total - b.total || a.gram.localeCompare(b.gram));
       const selected = options[0]!;
-      if (selected.pages.length <= STATIC_SEARCH_POSTINGS_MAX_QUERY_PAGES) {
+      const selectedBucket = staticSearchPostingBucket(selected.gram);
+      const lastPage = manifest.page_counts?.[selectedBucket];
+      // Producer parts are emitted in increasing page order. When present,
+      // the manifest's page inventory must also admit every selected key.
+      if (selected.total <= manifest.total &&
+          selected.pages.length <= STATIC_SEARCH_POSTINGS_MAX_QUERY_PAGES &&
+          selected.pages.every((number, index) =>
+            (index === 0 || number > selected.pages[index - 1]!) &&
+            (lastPage === undefined || number <= lastPage))) {
         const candidates = new Map<string, StaticSearchIndexVideo>();
         const generation = manifest.generation.slice("videos-".length);
         let pageMiss = false;
-        for (const pageNumber of selected.pages) {
+        for (const [part, pageNumber] of selected.pages.entries()) {
           const pageSnapshot = await loadPublicSnapshot({
             bucket,
             key: staticVideoSearchPostingPageObjectKey(
@@ -209,6 +236,7 @@ async function loadSearchVideos(
             targetType: "search_index",
             guardModeRaw,
           });
+          if (!acceptsEpoch(pageSnapshot)) return null;
           const postingPage =
             pageSnapshot.kind === "ok" && pageSnapshot.data
               ? normalizeStaticVideoSearchPostingPage(pageSnapshot.data)
@@ -222,10 +250,22 @@ async function loadSearchVideos(
             pageMiss = true;
             break;
           }
-          for (const record of postingPage.records) {
-            if (record.gram !== selected.gram) continue;
-            for (const item of record.items) candidates.set(item.id, item);
+          // Aggregate cardinality alone cannot prove shard identity/order.
+          // The producer writes one record per gram per page, with a
+          // zero-based part ordinal and the directory's total.
+          const record = postingPage.records.find(row => row.gram === selected.gram);
+          if (!record || record.part !== part || record.total !== selected.total) {
+            pageMiss = true;
+            break;
           }
+          for (const item of record.items) {
+            if (candidates.has(item.id)) {
+              pageMiss = true;
+              break;
+            }
+            candidates.set(item.id, item);
+          }
+          if (pageMiss) break;
         }
 
         if (!pageMiss && candidates.size === selected.total) {
@@ -255,6 +295,10 @@ async function loadSearchVideos(
     guardModeRaw,
   });
   if (liteSnapshot.kind !== "ok" || !liteSnapshot.data) return null;
+  // The lite fallback never reuses partial postings. Its independent epoch
+  // may differ, but enforce still requires a positive admission receipt.
+  admittedEpoch = undefined;
+  if (!acceptsEpoch(liteSnapshot)) return null;
   const payload = normalizeStaticSearchIndexPayload(liteSnapshot.data as any);
   if (!payload) return null;
   const poolSize = Array.isArray(payload.videos) ? payload.videos.length : 0;
