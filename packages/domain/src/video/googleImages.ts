@@ -17,6 +17,7 @@ export function extractGoogleDriveImageId(
     // Only web Google Drive URLs may be rewritten into our trusted cache route.
     // URL.hostname also resolves for ftp:/file: schemes, so host alone is insufficient.
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || url.port) return null;
     const host = url.hostname.replace(/^www\./, "");
     const byQuery = url.searchParams.get("id");
     if (
@@ -50,7 +51,10 @@ export function cachedGoogleImageUrl(
 ): string | null {
   const raw = input?.trim();
   if (!raw) return null;
-  if (raw.startsWith("/api/google-drive-image/")) return raw;
+  if (raw.startsWith("/api/google-drive-image/")) {
+    const id = raw.slice("/api/google-drive-image/".length);
+    return GOOGLE_DRIVE_FILE_ID_RE.test(id) ? raw : null;
+  }
 
   const id = extractGoogleDriveImageId(raw);
   return id ? googleDriveImageCacheUrl(id) : raw;
