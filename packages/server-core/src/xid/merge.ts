@@ -16,6 +16,7 @@ import {
   xUserAliases,
   xUsers,
 } from "@flamenode/db/schema";
+import type { PreloadedAuditContext } from "../audit/logger.ts";
 import {
   assertAtomicAuditMutationBindLimits,
   assertCondition,
@@ -359,6 +360,7 @@ export async function executeApprovedXIdMergeRequest(
   input: {
     request: MergeRequestRow;
     actorAuthUserId: string;
+    preloaded?: PreloadedAuditContext;
   },
   host: XIdMergeHost,
 ): Promise<XIdMergeExecutionResult> {
@@ -713,6 +715,7 @@ export async function executeApprovedXIdMergeRequest(
       `)),
     ],
     audits,
+    preloaded: input.preloaded,
     callerQueryCount:
       X_ID_MERGE_CALLER_D1_QUERY_COUNT +
       (visibilityFence.fenceToken ? 1 : 0),
@@ -756,6 +759,7 @@ export async function restoreApprovedXIdMergeRevertRequest(
     request: MergeRequestRow;
     parentRequest: MergeRequestRow;
     actorAuthUserId: string;
+    preloaded?: PreloadedAuditContext;
   },
   host: XIdMergeHost,
 ): Promise<Record<string, number>> {
@@ -1180,6 +1184,7 @@ export async function restoreApprovedXIdMergeRevertRequest(
       `)),
     ],
     audits,
+    preloaded: input.preloaded,
     callerQueryCount:
       X_ID_REVERT_CALLER_D1_QUERY_COUNT +
       (visibilityFence.fenceToken ? 1 : 0),
