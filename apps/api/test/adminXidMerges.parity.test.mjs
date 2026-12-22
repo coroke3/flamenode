@@ -733,8 +733,9 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(honCreate.headers.get("cache-control"), "private, no-store");
     assert.equal(honCreate.body.ok, true);
     assert.equal(honCreate.body.message, curCreate.message);
-    // 3 pre-reads (session+joined writeGuard/CostGuard+1 IN lookup) + 1 loadApprovedActorXPairs in mutateWithAudit when active_x_user_id is set
-    assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 4);
+    // 3 pre-reads (session + joined writeGuard/CostGuard with approved_actor_x_user_id + 1 IN lookup);
+    // approvedActorXPairs skips loadApprovedActorXPairs in mutateWithAudit (S3 <= 3 met!).
+    assert.equal(hon.d1.stats.reads - d1BeforeCreate.reads, 3);
     assert.equal(hon.d1.stats.batches - d1BeforeCreate.batches, 1);
     console.log("[MIG-0644] SA-092 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeCreate)));
 
@@ -750,8 +751,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const honRejectPreReads = hon.d1.stats.reads - d1BeforeReject.reads;
     console.log("[MIG-0644] SA-094 D1 pre-read baseline:", honRejectPreReads);
     assert.ok(Number.isInteger(honRejectPreReads) && honRejectPreReads >= 0);
-    // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
-    assert.ok(honRejectPreReads <= 4, "SA-094 shared admission read regression: at most 4; S3 remains open");
+    assert.equal(honRejectPreReads, 3, "SA-094 S3 pre-read budget met (<= 3)");
     assert.equal(hon.d1.stats.batches - d1BeforeReject.batches, 1);
     console.log("[MIG-0644] SA-094 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeReject)));
     assert.equal(curRej.ok, true);
@@ -765,7 +765,7 @@ if (runUnderRootTsx(import.meta.url)) {
     assert.equal(curApp.ok, true);
     assert.equal(honApp.status, 200);
     assert.equal(honApp.body.message, curApp.message);
-    assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 4);
+    assert.equal(hon.d1.stats.reads - d1BeforeApp.reads, 3, "SA-093 S3 pre-read budget met (<= 3)");
     assert.equal(hon.d1.stats.batches - d1BeforeApp.batches, 1);
     console.log("[MIG-0644] SA-093 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeApp)));
 
@@ -777,9 +777,9 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1BeforeExec = { ...hon.d1.stats };
     const honExec = await callHono(hon, `/${honCreate.body.id}/execute`, { confirm: "MERGE" });
     const honExecPreReads = hon.d1.stats.reads - d1BeforeExec.reads;
-    // Baseline measurement for S3 gate #724. This records the current cost;
-    // it is not an acceptance assertion (the limit remains <=3).
-    assert.equal(honExecPreReads, 20, "SA-096 current mounted path read baseline (shared admission)");
+    // Forwarding auditPreloaded(c) skips settings + actor snapshot reads (20 -> 18).
+    // Still over the S3 limit of 3; records the current exact-head cost.
+    assert.equal(honExecPreReads, 18, "SA-096 current mounted path read baseline (shared admission + preloaded audit)");
     assert.equal(hon.d1.stats.batches - d1BeforeExec.batches, 1);
     console.log("[MIG-0644] SA-096 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeExec)));
     assert.equal(curExec.ok, true, curExec.message);
@@ -852,8 +852,7 @@ if (runUnderRootTsx(import.meta.url)) {
     const honRevertRejectPreReads = hon.d1.stats.reads - d1BeforeRevertReject.reads;
     console.log("[MIG-0644] SA-095 D1 pre-read baseline:", honRevertRejectPreReads);
     assert.ok(Number.isInteger(honRevertRejectPreReads) && honRevertRejectPreReads >= 0);
-    // Characterization ceiling from the verified shared-admission fixture, not the S3 acceptance limit (3).
-    assert.ok(honRevertRejectPreReads <= 4, "SA-095 shared admission read regression: at most 4; S3 remains open");
+    assert.equal(honRevertRejectPreReads, 3, "SA-095 S3 pre-read budget met (<= 3)");
     assert.equal(hon.d1.stats.batches - d1BeforeRevertReject.batches, 1);
     console.log("[MIG-0644] SA-095 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeRevertReject)));
     assert.equal(curRevRej.ok, true);
@@ -867,10 +866,10 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1BeforeRev = { ...hon.d1.stats };
     const honRev = await callHono(hon, "/reverts/rev-ok/approve", { confirm: "REVERT" });
     const honRevPreReads = hon.d1.stats.reads - d1BeforeRev.reads;
-    // The paired child/parent SELECT and shared admission each remove one pre-read from the prior
-    // exact-head baseline (8). This is still over the S3 limit of 3.
+    // The paired child/parent SELECT, shared admission, and forwarded auditPreloaded(c)
+    // remove the prior settings + actor snapshot reads (6 -> 4). Still over the S3 limit of 3.
     console.log("[MIG-0644] SA-097 D1 pre-read baseline:", honRevPreReads);
-    assert.equal(honRevPreReads, 6, "SA-097 fused resource and shared admission reads; S3 gate remains open");
+    assert.equal(honRevPreReads, 4, "SA-097 fused resource, shared admission, and preloaded audit reads; S3 gate remains open");
     assert.equal(curRev.ok, true, curRev.message);
     assert.equal(honRev.status, 200, JSON.stringify(honRev.body));
     assert.equal(honRev.body.message, curRev.message);
@@ -885,6 +884,38 @@ if (runUnderRootTsx(import.meta.url)) {
       assert.equal(side.sqlite.prepare('SELECT active_x_user_id FROM "user" WHERE id = \'u_holder\'').get().active_x_user_id, "@src_x");
     }
     assert.equal(hon.queueWakes.length, 0);
+  });
+
+  test("S3 approvedActorXPairs: unlinked or non-approved admin active_x_user_id still fails closed via D1", async () => {
+    for (const [label, status, linked] of [
+      ["unlinked approved", "approved", false],
+      ["linked pending", "pending", true],
+      ["linked rejected", "rejected", true],
+    ]) {
+      const side = createSide();
+      try {
+        seedMergeScenario(side.sqlite);
+        side.sqlite.prepare("UPDATE x_users SET approval_status = ? WHERE id = 'alice_x'").run(status);
+        if (!linked) {
+          side.sqlite.exec("DELETE FROM x_user_account_links WHERE auth_user_id = 'u_root' AND x_user_id = 'alice_x'");
+        }
+        const before = { ...side.d1.stats };
+        const res = await callHono(side, "", { from_x_user_id: "src_x", to_x_user_id: "tgt_x" });
+        assert.equal(res.status, 409, `${label}: strict audit must fail closed with 409`);
+        assert.equal(
+          side.d1.stats.reads - before.reads,
+          4,
+          `${label}: must fall through to D1 loadApprovedActorXPairs (4th pre-read)`,
+        );
+        assert.equal(
+          side.d1.stats.batches - before.batches,
+          0,
+          `${label}: rejected strict audit must not open a D1 mutation batch`,
+        );
+      } finally {
+        side.sqlite.close();
+      }
+    }
   });
 
 
