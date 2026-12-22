@@ -38,7 +38,7 @@ test("MIG-0657 U01i: duplicate slot IDs reject before any SQL or wake plan", () 
     {rows:[r],patch:{status:"reserved"},statusGuard:"available"},
     {rows:[r],patch:{status:"reserved"},statusGuard:"available"},
   ], 2), /同一枠を複数の更新に含めることはできません。/);
-  assert.match(source, /const plan = buildSlotAtomicAuditPlan\(args\.mutations, now\)/);
+  assert.match(source, /const plan = buildSlotAtomicAuditPlan\((?:args\.mutations|capturedMutations), now\)/);
   assert.ok(source.indexOf("const plan = buildSlotAtomicAuditPlan") < source.indexOf("const queue = await buildSlotChangeQueueBatch"));
 });
 
