@@ -36,11 +36,21 @@ function legacyPrefixes(candidate: string): string[] {
 export function buildFreeVideoMemberIdentityGuardSql(
   identities: readonly { candidate: string; canonical: string; allowAbsent: boolean }[],
 ): SQL {
-  if (identities.length < 1 || identities.length > 100 ||
-      identities.some(({ candidate, canonical, allowAbsent }) =>
-        !isCanonicalXId(candidate) || !isCanonicalXId(canonical) ||
-        typeof allowAbsent !== "boolean") ||
-      new Set(identities.map(row => row.candidate)).size !== identities.length) {
+  if (!Array.isArray(identities) || identities.length < 1 || identities.length > 100) {
+    throw new Error("free_video_member_identity_guard_arguments_invalid");
+  }
+  const captured = Array.from(identities, (row) => {
+    if (!row || typeof row !== "object") {
+      throw new Error("free_video_member_identity_guard_arguments_invalid");
+    }
+    const { candidate, canonical, allowAbsent } = row;
+    if (!isCanonicalXId(candidate) || !isCanonicalXId(canonical) ||
+        typeof allowAbsent !== "boolean") {
+      throw new Error("free_video_member_identity_guard_arguments_invalid");
+    }
+    return { candidate, canonical, allowAbsent };
+  });
+  if (new Set(captured.map(row => row.candidate)).size !== captured.length) {
     throw new Error("free_video_member_identity_guard_arguments_invalid");
   }
   // The indexed SQL key intentionally remains unchanged. Its second trim
@@ -50,7 +60,7 @@ export function buildFreeVideoMemberIdentityGuardSql(
   // SQL-only alias cannot replace a real identity OR shadow a valid direct
   // resolution. Preserve the conservative absence and duplicate-direct
   // vetoes. This is not a general Unicode normalization rewrite.
-  const payload = JSON.stringify(identities.map(row => row.allowAbsent
+  const payload = JSON.stringify(captured.map(row => row.allowAbsent
     ? { ...row, prefixes: legacyPrefixes(row.candidate) }
     : row));
   return sql`
