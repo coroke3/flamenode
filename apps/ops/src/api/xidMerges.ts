@@ -180,17 +180,19 @@ const X_ID_MERGE_MUTATION_STATUSES = new Set([200, 400, 401, 403, 404, 409, 413,
 const COMPLETE_JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?[ \t]*$/i;
 
 function hasCompleteJsonReceipt(response: Response): boolean {
-  const contentType = response.headers?.get("content-type");
-  return response.headers?.get("content-range") == null &&
+  const headers = response.headers;
+  const contentType = headers?.get("content-type");
+  return headers?.get("content-range") == null &&
     typeof contentType === "string" &&
     COMPLETE_JSON_CONTENT_TYPE_RE.test(contentType);
 }
 
 function retireUnreadBody(response: Response): void {
   try {
-    const cancel = response.body?.cancel;
+    const body = response.body;
+    const cancel = body?.cancel;
     if (typeof cancel === "function") {
-      Promise.resolve(cancel.call(response.body)).catch(() => {});
+      Promise.resolve(cancel.call(body)).catch(() => {});
     }
   } catch {
     // Best-effort stream cleanup must never block or override a direct receipt classification.
@@ -250,8 +252,9 @@ async function postXIdMergeMutation(
       signal: controller.signal,
     });
     const status = response.status;
-    if (response.redirected || response.type === "opaque" ||
-        response.type === "opaqueredirect" || response.type === "error" ||
+    const responseType = response.type;
+    if (response.redirected || responseType === "opaque" ||
+        responseType === "opaqueredirect" || responseType === "error" ||
         !Number.isInteger(status) || !X_ID_MERGE_MUTATION_STATUSES.has(status) ||
         response.ok !== (status === 200)) {
       retireUnreadBody(response);
@@ -307,11 +310,13 @@ export function createXIdMergesApi(
       // Do not classify or parse data from a followed admin-read redirect.
       const response = await getJson<unknown>(async (input, init) => {
         const receipt = await fetchFn(input, { ...init, redirect: "error" });
-        if (receipt.redirected || receipt.type === "opaque" ||
-            receipt.type === "opaqueredirect" || receipt.type === "error" ||
-            !Number.isInteger(receipt.status) ||
-            (receipt.status !== 200 && (receipt.status < 400 || receipt.status > 599)) ||
-            receipt.ok !== (receipt.status === 200)) {
+        const receiptType = receipt.type;
+        const receiptStatus = receipt.status;
+        if (receipt.redirected || receiptType === "opaque" ||
+            receiptType === "opaqueredirect" || receiptType === "error" ||
+            !Number.isInteger(receiptStatus) ||
+            (receiptStatus !== 200 && (receiptStatus < 400 || receiptStatus > 599)) ||
+            receipt.ok !== (receiptStatus === 200)) {
           retireUnreadBody(receipt);
           throw new Error("unexpected admin X ID merge receipt");
         }
@@ -322,12 +327,12 @@ export function createXIdMergesApi(
           retireUnreadBody(receipt);
           return receipt;
         }
-        if (receipt.status === 200 && !hasCompleteJsonReceipt(receipt)) {
+        if (receiptStatus === 200 && !hasCompleteJsonReceipt(receipt)) {
           retireUnreadBody(receipt);
           throw new Error("incomplete admin X ID read receipt");
         }
         // getJson reads bodies only for 200 and optional 403 metadata; retire unread bodies for 401/404/5xx.
-        if (receipt.status !== 200 && receipt.status !== 403) {
+        if (receiptStatus !== 200 && receiptStatus !== 403) {
           retireUnreadBody(receipt);
         }
         return receipt;
