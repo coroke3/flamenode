@@ -82,19 +82,21 @@ export function adminVideoBackHref(event: string | null): string {
  */
 export function selectOpenVoidCaseId(cases: readonly AdminVideoModerationCase[]): string | null {
   if (!Array.isArray(cases)) return null;
-  const hasId = (item: AdminVideoModerationCase) => typeof item.id === "string" && item.id.trim().length > 0;
-  const isOpen = (item: unknown): item is AdminVideoModerationCase =>
-    item !== null && typeof item === "object" && (item as AdminVideoModerationCase).status === "open";
-  return (
-    cases.find((item) => isOpen(item) && item.case_type === "void" && hasId(item))?.id ??
-    cases.find(
-      (item) =>
-        isOpen(item) &&
-        (item.case_type === "duplicate" || item.case_type === "rights") &&
-        hasId(item),
-    )?.id ??
-    null
-  );
+  let fallbackId: string | null = null;
+  for (let i = 0; i < cases.length; i += 1) {
+    if (!Object.hasOwn(cases, i)) continue;
+    const item = cases[i];
+    if (!item || typeof item !== "object") continue;
+    const status = item.status;
+    if (status !== "open") continue;
+    const caseType = item.case_type;
+    if (caseType !== "void" && caseType !== "duplicate" && caseType !== "rights") continue;
+    const id = item.id;
+    if (typeof id !== "string" || id.trim().length === 0) continue;
+    if (caseType === "void") return id;
+    if (fallbackId === null) fallbackId = id;
+  }
+  return fallbackId;
 }
 
 type AdminVideoDetailResult = OpsResult<AdminVideoDetailResponse> | { status: "invalid" };
@@ -124,20 +126,23 @@ export async function loadAdminVideoDetail(
   // preserving them as for ordinary transient failures. Never read their bodies.
   let invalidReceipt = false;
   const response = await readAdminVideoJson(fetchFn, url, signal, received => {
-    if (received.redirected || received.type === "opaqueredirect" ||
-        received.type === "opaque" || received.type === "error" ||
-        !Number.isInteger(received.status) || received.status < 200 || received.status > 599 ||
-        received.ok !== (received.status >= 200 && received.status < 300) ||
-        (received.status >= 300 && received.status < 400) ||
-        (received.status > 200 && received.status < 300) ||
-        (received.status === 200 && received.headers?.has("content-range"))) {
+    const responseType = received.type;
+    const status = received.status;
+    const headers = received.headers;
+    if (received.redirected || responseType === "opaqueredirect" ||
+        responseType === "opaque" || responseType === "error" ||
+        !Number.isInteger(status) || status < 200 || status > 599 ||
+        received.ok !== (status >= 200 && status < 300) ||
+        (status >= 300 && status < 400) ||
+        (status > 200 && status < 300) ||
+        (status === 200 && headers?.has("content-range"))) {
       invalidReceipt = true;
       throw new Error("Unexpected admin video detail receipt");
     }
-    invalidReceipt = received.status === 200;
+    invalidReceipt = status === 200;
     // A wrong/missing successful media type is an invalid private receipt,
     // not a transient refresh failure that could retain prior controls.
-    if (invalidReceipt && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(received.headers?.get("content-type") ?? "")) {
+    if (invalidReceipt && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(headers?.get("content-type") ?? "")) {
       throw new Error("Unexpected admin video detail media type");
     }
   });

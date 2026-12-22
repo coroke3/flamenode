@@ -189,18 +189,21 @@ export async function readAdminVideoJson(
 
 /** Both pages must be direct, complete receipts from the requested endpoint. */
 function admitAdminVideoListReceipt(response: Response): void {
-  if (response.redirected || response.type === "opaqueredirect" ||
-      response.type === "opaque" || response.type === "error" ||
-      !Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
-      response.ok !== (response.status >= 200 && response.status < 300) ||
-      (response.status >= 300 && response.status < 400) ||
+  const responseType = response.type;
+  const status = response.status;
+  const headers = response.headers;
+  if (response.redirected || responseType === "opaqueredirect" ||
+      responseType === "opaque" || responseType === "error" ||
+      !Number.isInteger(status) || status < 200 || status > 599 ||
+      response.ok !== (status >= 200 && status < 300) ||
+      (status >= 300 && status < 400) ||
       // A range-marked 200 is not a complete JSON list receipt.
-      (response.status === 200 && response.headers?.has("content-range"))) {
+      (status === 200 && headers?.has("content-range"))) {
     throw new Error("Unexpected admin video list redirect or incomplete receipt");
   }
   // Hono c.json is the canonical successful private representation.
   // Reject a parseable but contradictory media type before getJson decodes it.
-  if (response.status === 200 && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(response.headers?.get("content-type") ?? "")) {
+  if (status === 200 && !/^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(headers?.get("content-type") ?? "")) {
     throw new Error("Unexpected admin video list media type");
   }
 }
