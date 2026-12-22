@@ -1,4 +1,5 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import type { AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { ServerCoreDb } from "../db.ts";
 import {
   eventStaff,
@@ -107,6 +108,19 @@ export async function resolveVideoOwnership(args: {
 }
 
 /** 自分が編集者として担当しているイベント ID 一覧。 */
+const EVENT_IDS_IN_ARRAY_MAX = 16;
+
+function eventIdsWhere(column: AnySQLiteColumn, ids: readonly string[]): SQL {
+  const unique = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean)));
+  if (unique.length === 0) return sql`false`;
+  if (unique.length <= EVENT_IDS_IN_ARRAY_MAX) return inArray(column, unique);
+  return sql`${column} IN (
+    SELECT CAST(value AS TEXT)
+    FROM json_each(${JSON.stringify(unique)})
+    WHERE value IS NOT NULL
+  )`;
+}
+
 export async function getEditableEventIds(
   db: ServerCoreDb,
   userId: string,
@@ -131,7 +145,7 @@ export async function getEditableEventIds(
       candidateIds
         ? and(
             approvedXIdsWhere(eventStaff.x_user_id, xIds),
-            inArray(eventStaff.event_id, candidateIds),
+            eventIdsWhere(eventStaff.event_id, candidateIds),
           )!
         : approvedXIdsWhere(eventStaff.x_user_id, xIds),
     );
@@ -253,7 +267,7 @@ export async function getManageStaffRolesForEvents(
     .from(eventStaff)
     .where(
       and(
-        inArray(eventStaff.event_id, eventIds),
+        eventIdsWhere(eventStaff.event_id, eventIds),
         approvedXIdsWhere(eventStaff.x_user_id, xIds),
       )!,
     );
@@ -281,7 +295,7 @@ export async function getManageStaffXUserIds(
     .from(eventStaff)
     .where(
       and(
-        inArray(eventStaff.event_id, eventIds),
+        eventIdsWhere(eventStaff.event_id, eventIds),
         approvedXIdsWhere(eventStaff.x_user_id, xIds),
       )!,
     );
@@ -475,7 +489,7 @@ export async function eventStaffHasExactVideoPermission(args: {
     .from(eventStaff)
     .where(
       and(
-        inArray(eventStaff.event_id, eventIds),
+        eventIdsWhere(eventStaff.event_id, eventIds),
         approvedXIdsWhere(eventStaff.x_user_id, Array.from(approved)),
       )!,
     );

@@ -12,6 +12,8 @@ export const X_ID_SLOT_BIND_RECOVERY_REQUEST_LIMIT = 5;
 export const X_ID_SLOT_BIND_RECOVERY_SLOT_LIMIT = 30;
 export const X_ID_SLOT_BIND_RECOVERY_MAX_ATOMIC_ROWS = 3;
 const X_ID_SLOT_BIND_RECOVERY_BATCH_RESERVE = 28;
+const X_ID_SLOT_BIND_RECOVERY_FIXED_TRAILING_STATEMENTS = 3;
+const X_ID_SLOT_BIND_RECOVERY_MIN_BATCH_RESERVE = 7;
 /** 0057適用前に承認済みだったlink/aliasを一度だけboundedに再検査する。 */
 export const X_ID_SLOT_BIND_LEGACY_BACKFILL_LIMIT = 5;
 const X_ID_SLOT_BIND_LEGACY_PROMOTION_STATEMENTS = 4;
@@ -603,17 +605,14 @@ async function bindOneRequest(
     eventRows.push(row);
     byEvent.set(row.event_id, eventRows);
   }
-  let estimatedChunks = 0;
-  for (const eventRows of byEvent.values()) {
-    estimatedChunks += Math.ceil(eventRows.length / X_ID_SLOT_BIND_RECOVERY_MAX_ATOMIC_ROWS);
-  }
-  const estimatedStatements = 2 + estimatedChunks * 2 + 1 + 2;
-  if (
-    env.d1Budget &&
-    env.d1Budget.statements + estimatedStatements > D1_QUERY_SOFT_LIMIT
-  ) {
+  const remainingBudget = env.d1Budget
+    ? Math.max(0, D1_QUERY_SOFT_LIMIT - env.d1Budget.statements)
+    : X_ID_SLOT_BIND_RECOVERY_BATCH_RESERVE;
+  const maxBatchStatements = Math.min(X_ID_SLOT_BIND_RECOVERY_BATCH_RESERVE, remainingBudget);
+  if (maxBatchStatements < X_ID_SLOT_BIND_RECOVERY_MIN_BATCH_RESERVE) {
     return { complete: false, bound: 0 };
   }
+  const selectedRows: SlotRow[] = [];
   let bound = 0;
   for (const eventRows of byEvent.values()) {
     for (
@@ -621,6 +620,12 @@ async function bindOneRequest(
       offset < eventRows.length;
       offset += X_ID_SLOT_BIND_RECOVERY_MAX_ATOMIC_ROWS
     ) {
+      if (
+        statements.length + 2 + X_ID_SLOT_BIND_RECOVERY_FIXED_TRAILING_STATEMENTS >
+        maxBatchStatements
+      ) {
+        break;
+      }
       const chunk = eventRows.slice(
         offset,
         offset + X_ID_SLOT_BIND_RECOVERY_MAX_ATOMIC_ROWS,
@@ -629,14 +634,22 @@ async function bindOneRequest(
         buildSlotUpdateStatement(env, chunk, request, identity, now),
         env.DB.prepare(assertChanges(chunk.length)),
       );
+      selectedRows.push(...chunk);
       bound += chunk.length;
     }
+    if (
+      statements.length + 2 + X_ID_SLOT_BIND_RECOVERY_FIXED_TRAILING_STATEMENTS >
+      maxBatchStatements
+    ) {
+      break;
+    }
   }
-  const queue = buildQueueStatement(env, eventIds, request, now);
+  const selectedEventIds = [...new Set(selectedRows.map((row) => row.event_id))];
+  const queue = buildQueueStatement(env, selectedEventIds, request, now);
   if (queue) statements.push(queue);
   statements.push(
-    buildAuditStatement(env, request, rows, identity.bindTargetXUserId, now, attemptAfter),
-    env.DB.prepare(assertChanges(rows.length + 1)),
+    buildAuditStatement(env, request, selectedRows, identity.bindTargetXUserId, now, attemptAfter),
+    env.DB.prepare(assertChanges(selectedRows.length + 1)),
   );
   const results = await env.DB.batch(statements);
   for (const result of results) recordD1Changes(metrics, result);

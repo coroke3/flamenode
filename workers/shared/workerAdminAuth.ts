@@ -41,8 +41,12 @@ export function rejectUnauthorizedWorkerRequest(
   // Only reject a declared non-empty payload. Node/undici and some edge proxies
   // attach an empty body stream to POST even when Content-Length is 0/absent;
   // treating `body !== null` as non-empty falsely turns unauthenticated probes into 413.
+  const transferEncoding = request.headers.get("transfer-encoding");
+  if (transferEncoding !== null && transferEncoding.trim() !== "") {
+    return new Response("Payload Too Large", { status: 413 });
+  }
   const contentLength = request.headers.get("content-length");
-  if (contentLength !== null && !/^0*$/.test(contentLength.trim())) {
+  if (contentLength !== null && !/^0+$/.test(contentLength.trim())) {
     return new Response("Payload Too Large", { status: 413 });
   }
 

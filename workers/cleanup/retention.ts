@@ -88,7 +88,13 @@ export function shouldRetryCleanupError(
   }
   if (
     message.includes("d1_query_budget_exceeded") ||
-    message.includes("disallowed_in_budgeted_worker")
+    message.includes("disallowed_in_budgeted_worker") ||
+    message.includes("d1_raw_disallowed") ||
+    message.includes("d1_exec_disallowed") ||
+    message.includes("d1 db is overloaded") ||
+    message.includes("exceeded its memory limit") ||
+    message.includes("exceeded its cpu time limit") ||
+    message.includes("constraint failed")
   ) {
     return { shouldRetry: false, reason: "budget_error" };
   }

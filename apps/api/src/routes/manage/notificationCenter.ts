@@ -26,9 +26,9 @@ const PENDING_LIKE_STATUSES = ["pending", "processing", "sent", "cancelled"];
 export const manageNotificationCenterRoutes = new Hono<AppEnv>().get("/", async (c) => {
   const user = c.get("user");
   if (!user) return c.json({ error: "Unauthorized" }, 401);
-  const eventFilter = (c.req.query("event") ?? "").trim();
+  const eventFilter = (c.req.query("event") ?? "").trim().slice(0, 128);
   const notifFilter = parseNotifFilter(c.req.query("notif"));
-  const statusFilter = (c.req.query("status") ?? "").trim();
+  const statusFilter = (c.req.query("status") ?? "").trim().slice(0, 32);
   const db = c.env.DB;
 
   const snapshot = await loadManageSnapshot(db, user);

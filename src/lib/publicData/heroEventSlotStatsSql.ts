@@ -1,6 +1,9 @@
 /** rebuildTop の slot_stats 用。ヒーロー event_id のみ集計する。 */
 export function buildHeroEventSlotStatsSql(eventIds: readonly string[]): string | null {
   if (eventIds.length === 0) return null;
+  if (eventIds.length > 100) {
+    throw new RangeError("hero_event_slot_stats_bind_limit_exceeded");
+  }
   const placeholders = eventIds.map(() => "?").join(",");
   return `
     SELECT s.event_id,
