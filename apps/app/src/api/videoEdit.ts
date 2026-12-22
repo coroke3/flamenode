@@ -60,27 +60,30 @@ async function read<T>(
       headers: { accept: "application/json" },
       signal,
     });
+    const responseType = response.type;
+    const status = response.status;
     // redirect:error handles native Fetch; do not trust a returned
     // redirected or unreadable Response from an injected FetchLike either.
-    if (signal.aborted || response.redirected || response.type === "opaque" ||
-        response.type === "opaqueredirect" || response.type === "error") return UNAVAILABLE;
+    if (signal.aborted || response.redirected || responseType === "opaque" ||
+        responseType === "opaqueredirect" || responseType === "error") return UNAVAILABLE;
     // Fetch's status and ok are one HTTP receipt. Never derive a session,
     // not-found or editable decision from contradictory injected metadata.
-    if (!Number.isInteger(response.status) || response.status < 200 || response.status > 599 ||
-        response.ok !== (response.status >= 200 && response.status < 300)) return UNAVAILABLE;
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "banned" };
-    if (response.status !== 200 && response.status !== 404) return UNAVAILABLE;
+    if (!Number.isInteger(status) || status < 200 || status > 599 ||
+        response.ok !== (status >= 200 && status < 300)) return UNAVAILABLE;
+    if (status === 401) return { status: "anonymous" };
+    if (status === 403) return { status: "banned" };
+    if (status !== 200 && status !== 404) return UNAVAILABLE;
+    const headers = response.headers;
     // Complete private edit/options data (or the exact 404 receipt) is
     // required. A range-marked representation is not authoritative even
     // if its status is 200/404 and its decoded JSON matches the schema.
-    if (response.headers.get("content-range") !== null) return UNAVAILABLE;
-    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (headers.get("content-range") !== null) return UNAVAILABLE;
+    const mime = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (mime !== "application/json") return UNAVAILABLE;
 
     const raw: unknown = await response.json();
     if (signal.aborted) return UNAVAILABLE;
-    if (response.status === 404) {
+    if (status === 404) {
       if (typeof raw !== "object" || raw === null) return UNAVAILABLE;
       const keys = Object.keys(raw);
       return keys.length === 1 && keys[0] === "error" &&
