@@ -11,8 +11,9 @@ export function normalizeHttpUrl(
   options: { maxLength?: number } = {},
 ): string | null {
   const s = String(raw ?? "").trim();
-  if (!s) return null;
+  if (!s || /[\x00-\x1F\x7F]/.test(s)) return null;
   const maxLength = options.maxLength ?? 500;
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return null;
   if (s.length > maxLength) return null;
 
   try {

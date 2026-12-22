@@ -41,7 +41,8 @@ export function parseSubmissionQuestionOptionsJson(raw: string | null | undefine
     for (const item of values) {
       if (typeof item !== "string") continue;
       const clipped = item.trim().slice(0, OPTION_MAX_LENGTH);
-      const trimmed = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+      const withoutHighSurrogate = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+      const trimmed = withoutHighSurrogate.trimEnd();
       if (!trimmed || seen.has(trimmed)) continue;
       seen.add(trimmed);
       out.push(trimmed);
@@ -72,8 +73,9 @@ export function validateSubmissionCustomAnswers(
   const drafts: SubmissionCustomAnswerDraft[] = [];
   let overLimit = false;
   for (const question of questions) {
-    if (!question.is_active) continue;
+    if (!question || !question.is_active) continue;
     const key = `custom_answer:${question.event_id}:${question.question_key}`;
+    const options = Array.isArray(question.options) ? question.options : [];
     // CURRENT uses only the first nonblank string for scalar questions.
     // Avoid trimming/copying every ignored duplicate or trailing value.
     // Checkbox answers retain first-occurrence order and validate each
@@ -89,7 +91,7 @@ export function validateSubmissionCustomAnswers(
         break;
       }
       if (seen.has(value)) continue;
-      if (!question.options.includes(value)) {
+      if (!options.includes(value)) {
         return { ok: false, message: `${question.label}は選択肢から選んでください。` };
       }
       seen.add(value);
@@ -103,13 +105,19 @@ export function validateSubmissionCustomAnswers(
     let answerJson: string | null = null;
     if (question.type === "text" || question.type === "textarea") {
       const value = values[0]!;
-      const maxLen = question.max_length ?? (question.type === "text" ? 200 : 1000);
+      const defaultMaxLen = question.type === "text" ? 200 : 1000;
+      const maxLen =
+        typeof question.max_length === "number" &&
+        Number.isFinite(question.max_length) &&
+        question.max_length > 0
+          ? Math.floor(question.max_length)
+          : defaultMaxLen;
       if (value.length > maxLen) {
         return { ok: false, message: `${question.label}は${maxLen}文字以内で入力してください。` };
       }
       answerText = value;
     } else if (question.type === "select" || question.type === "radio") {
-      if (!question.options.includes(values[0]!)) {
+      if (!options.includes(values[0]!)) {
         return { ok: false, message: `${question.label}は選択肢から選んでください。` };
       }
       answerText = values[0]!;

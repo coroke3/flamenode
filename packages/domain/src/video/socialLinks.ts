@@ -25,8 +25,8 @@ const MAX_SOCIAL_URL_LENGTH = 500;
 
 function cleanType(value: unknown): string {
   const truncated = String(value ?? "").trim().slice(0, MAX_SOCIAL_TYPE_LENGTH);
-  // A UTF-16 length cap must not leave the leading half of an emoji behind.
-  const text = /[\uD800-\uDBFF]$/.test(truncated) ? truncated.slice(0, -1) : truncated;
+  // A UTF-16 length cap must not leave the leading half of an emoji or trailing space behind.
+  const text = (/[\uD800-\uDBFF]$/.test(truncated) ? truncated.slice(0, -1) : truncated).trimEnd();
   const key = text.toLowerCase();
   if (key === "twitter" || key === "x") return "X";
   if (key === "instagram" || key === "insta") return "Instagram";
@@ -41,6 +41,18 @@ function cleanType(value: unknown): string {
   return text || "Other";
 }
 
+function isSimpleEmailAddress(value: string): boolean {
+  if (!value || value.length > MAX_SOCIAL_URL_LENGTH) return false;
+  if (/[\x00-\x1F\x7F\s#,;<>'"\\]/.test(value)) return false;
+  if (/%0[ad]/i.test(value)) return false;
+  const at = value.indexOf("@");
+  if (at <= 0 || at !== value.lastIndexOf("@")) return false;
+  const local = value.slice(0, at);
+  const domain = value.slice(at + 1);
+  const dot = domain.indexOf(".");
+  return local.length > 0 && dot > 0 && dot < domain.length - 1 && !domain.includes("..");
+}
+
 function normalizeSocialUrl(value: unknown, type?: string): string | null {
   const trimmed = String(value ?? "").trim();
   if (!trimmed) return null;
@@ -48,12 +60,13 @@ function normalizeSocialUrl(value: unknown, type?: string): string | null {
 
   if (typeKey === "email") {
     const raw = trimmed.replace(/^mailto:/i, "").split("?")[0]?.trim() ?? "";
-    if (!raw || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) return null;
-    return `mailto:${raw}`;
+    const mailto = `mailto:${raw}`;
+    if (!raw || mailto.length > MAX_SOCIAL_URL_LENGTH || !isSimpleEmailAddress(raw)) return null;
+    return mailto;
   }
 
   if (/^mailto:/i.test(trimmed)) return null;
-  if (!trimmed.includes("://") && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return null;
+  if (!trimmed.includes("://") && isSimpleEmailAddress(trimmed)) return null;
 
   return normalizeHttpUrl(trimmed, {
     maxLength: MAX_SOCIAL_URL_LENGTH,

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isCanonicalXId, normalizeXId } from "../xid/format.ts";
 export function parseMemberChapterTime(raw: string): number | null {
+  if (typeof raw !== "string") return null;
   const match = raw.trim().match(/^(\d{1,4}):([0-5]?\d)$/);
   if (!match) return null;
   const minutes = Number(match[1]);
