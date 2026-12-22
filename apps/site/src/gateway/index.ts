@@ -99,13 +99,17 @@ async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: s
       asset = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
       // Static Assets may return 200 for /503/ or 404 for the generated
       // /404 HTML (not_found_handling="404-page"). In both cases, verify the
-      // payload before relabeling it as HTML. A generic 200 text/plain or an
-      // empty asset is not a trustworthy public error page.
+      // payload and identity encoding before relabeling it as HTML. A generic
+      // 200 text/plain, an empty asset, malformed MIME OWS, or an encoded body
+      // is not a trustworthy public error page.
       const validStatus = asset.status === 200 || (status === 404 && asset.status === 404);
-      const validHtml = /^text\/html(?:\s*;|$)/i.test(asset.headers.get("Content-Type") ?? "");
+      const contentEncoding = asset.headers.get("Content-Encoding");
+      const identityEncoding = contentEncoding === null ||
+        /^[ \t]*identity[ \t]*$/i.test(contentEncoding);
+      const validHtml = /^text\/html(?:[ \t]*;|$)/i.test(asset.headers.get("Content-Type") ?? "");
       const nonempty = asset.headers.get("Content-Length") !== "0" &&
         (method === "HEAD" || asset.body !== null);
-      if (isDirectHtmlReceipt(asset) && validStatus && validHtml && nonempty) {
+      if (isDirectHtmlReceipt(asset) && validStatus && identityEncoding && validHtml && nonempty) {
         const response = new Response(method === "HEAD" ? null : asset.body, {
           status,
           headers: {
