@@ -381,7 +381,7 @@ adminTermsRoutes.post("/:id/reaccept-broadcast", async (c) => {
     return respond(c, 200, { ok: true, message: "再同意が必要なmajor規約はありません。", enqueued: 0, cursor });
   }
   let userIds: string[] = [];
-  if (_user_ids) {
+  if (_user_ids && _user_ids.length <= 65536) {
     try {
       const parsed = JSON.parse(_user_ids);
       if (Array.isArray(parsed)) userIds = parsed.map(String);

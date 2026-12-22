@@ -201,5 +201,11 @@ export async function applyEdgePolicy(
   // does not need the read.
   if (isMaintenanceExempt(url.pathname)) return null;
   if (!(await isMaintenance(env, now))) return null;
-  return Response.redirect(new URL("/maintenance", url), 307);
+  return new Response(null, {
+    status: 307,
+    headers: {
+      Location: new URL("/maintenance", url).toString(),
+      "Cache-Control": "no-store, private",
+    },
+  });
 }

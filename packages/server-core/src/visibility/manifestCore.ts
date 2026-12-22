@@ -36,7 +36,8 @@ export type PublicVisibilityBlockedEntitiesManifest = {
 export function resolvePublicVisibilityGuardMode(
   value: string | undefined | null,
 ): PublicVisibilityGuardMode {
-  if (value === "off" || value === "enforce") return value;
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (normalized === "off" || normalized === "enforce") return normalized;
   return "observe";
 }
 

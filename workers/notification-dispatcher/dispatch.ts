@@ -448,7 +448,7 @@ async function discordFailure(
         global?: unknown;
       };
       globalLimit ||= body.global === true;
-      const seconds = Number(body.retry_after);
+      const seconds = typeof body.retry_after === "number" ? body.retry_after : Number.NaN;
       if (Number.isFinite(seconds) && seconds >= 0) {
         retryAfterMs = Math.min(DISCORD_MAX_RETRY_AFTER_MS, Math.ceil(seconds * 1_000));
       }

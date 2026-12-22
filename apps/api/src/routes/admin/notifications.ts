@@ -265,6 +265,9 @@ adminNotificationRoutes.post("/:id/force-resend", async (c) => {
 
   let payload: unknown;
   try {
+    if (typeof source.payload_json !== "string" || source.payload_json.length > MAX_PAYLOAD_BYTES) {
+      return respond(c, 400, { ok: false, message: "payloadが大きすぎます。" });
+    }
     payload = JSON.parse(source.payload_json);
   } catch {
     return respond(c, 400, { ok: false, message: "payloadを解析できません。" });

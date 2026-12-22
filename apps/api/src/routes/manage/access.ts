@@ -77,14 +77,8 @@ export function resolveStaffPermissionKeys(row: StaffPermissionRow): Set<Permiss
   return keys;
 }
 
-function staffRowHasPermissionKey(row: StaffPermissionRow, requiredKey: string): boolean {
-  const keys = resolveStaffPermissionKeys(row);
+function permissionSetHasKey(keys: ReadonlySet<PermissionKey>, requiredKey: string): boolean {
   return expandPermissionAliases(requiredKey).some((key) => keys.has(key));
-}
-
-function getManageStaffRole(row: StaffPermissionRow): ManageStaffRole | null {
-  if (resolveStaffPermissionKeys(row).size === 0) return null;
-  return row.permission_preset === "owner" ? "representative" : "editor";
 }
 
 export interface ManageSnapshot {
@@ -134,7 +128,7 @@ function buildManageSnapshot(
     const eventId = row.event_id.trim();
     const xUserId = row.x_user_id.trim();
     const permissionKeys = resolveStaffPermissionKeys(row);
-    if (staffRowHasPermissionKey(row, "xid.link_requests")) canManageXIdLinkRequests = true;
+    if (permissionSetHasKey(permissionKeys, "xid.link_requests")) canManageXIdLinkRequests = true;
     if (!eventId || permissionKeys.size === 0) continue;
 
     manageableEventIds.add(eventId);
@@ -143,7 +137,7 @@ function buildManageSnapshot(
     for (const key of permissionKeys) eventPermissions.add(key);
     permissionsByEvent.set(eventId, eventPermissions);
 
-    const displayRole = getManageStaffRole(row);
+    const displayRole: ManageStaffRole = row.permission_preset === "owner" ? "representative" : "editor";
     if (displayRole) {
       const activeXUserId = row.active_x_user_id?.trim() || null;
       const isActiveX = Boolean(xUserId && activeXUserId === xUserId);

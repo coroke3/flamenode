@@ -119,7 +119,9 @@ export type PageHead = Readonly<{
 /** CURRENT `absoluteUrl`: absolute URLs stay, paths go under the site origin. */
 export function absoluteUrl(path: string, origin: string = siteOrigin()): string {
   try {
-    return new URL(path).toString();
+    const parsed = new URL(path);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.toString();
+    return new URL(BRAND_SOCIAL_IMAGE_PATH, origin).toString();
   } catch {
     return new URL(path.startsWith("/") ? path : `/${path}`, origin).toString();
   }

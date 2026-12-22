@@ -121,10 +121,18 @@ export const REMINDER_INSERT_SQL = `INSERT INTO notification_outbox (
           id, recipient_user_id, type, payload_json, status, attempt_count,
           processing_started_at, lease_token, lease_expires_at, next_attempt_at,
           last_error, event_id, dedupe_key, created_at
-        ) VALUES (
-          ?1, ?2, 'slot_deadline_reminder', ?3, 'pending', 0,
-          NULL, NULL, NULL, NULL, NULL, ?4, ?5, ?6
         )
+        SELECT
+          json_extract(value, '$.id'),
+          json_extract(value, '$.recipient_user_id'),
+          'slot_deadline_reminder',
+          json_extract(value, '$.payload_json'),
+          'pending', 0,
+          NULL, NULL, NULL, NULL, NULL,
+          json_extract(value, '$.event_id'),
+          json_extract(value, '$.dedupe_key'),
+          ?2
+        FROM json_each(?1)
         ON CONFLICT DO NOTHING`;
 
 /** Maximum fifty user-scoped reminders per invocation. */
@@ -141,27 +149,24 @@ export async function enqueueSlotDeadlineReminders(
     .all<ReminderGroup>();
   signal?.throwIfAborted();
 
-  const inserts = (groupsResult.results ?? []).map((group) =>
-    env.DB.prepare(REMINDER_INSERT_SQL).bind(
-      crypto.randomUUID(),
-      group.recipient_user_id,
-      JSON.stringify({
-        content: buildReminderContent(origin, group),
-        event_id: group.event_id,
-        event_title: group.event_title,
-        deadline_at: group.entry_end_time,
-        slot_count: group.slot_count,
-      }),
-      group.event_id,
-      // Must stay identical to the NOT EXISTS key in REMINDER_GROUPS_SQL.
-      `slot_deadline_reminder:${group.event_id}:${group.recipient_user_id}:24h`,
-      now,
-    ),
-  );
-  if (inserts.length === 0) return 0;
-  const results = await env.DB.batch(inserts);
-  return results.reduce(
-    (enqueued, result) => enqueued + Number(result.meta?.changes ?? 0),
-    0,
-  );
+  const groups = groupsResult.results ?? [];
+  if (groups.length === 0) return 0;
+  const rows = groups.map((group) => ({
+    id: crypto.randomUUID(),
+    recipient_user_id: group.recipient_user_id,
+    payload_json: JSON.stringify({
+      content: buildReminderContent(origin, group),
+      event_id: group.event_id,
+      event_title: group.event_title,
+      deadline_at: group.entry_end_time,
+      slot_count: group.slot_count,
+    }),
+    event_id: group.event_id,
+    // Must stay identical to the NOT EXISTS key in REMINDER_GROUPS_SQL.
+    dedupe_key: `slot_deadline_reminder:${group.event_id}:${group.recipient_user_id}:24h`,
+  }));
+  const result = await env.DB.prepare(REMINDER_INSERT_SQL)
+    .bind(JSON.stringify(rows), now)
+    .run();
+  return Math.max(0, Number(result.meta?.changes ?? 0));
 }

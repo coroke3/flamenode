@@ -156,29 +156,8 @@ type PublicVideoRow = {
   scheduled_time: number | null;
 };
 
-// resolveVideoPrimaryKey: PK first; YouTube ID only when PK misses and the id
-// is not a confirmed internal id. Public-only in both lookups.
-async function resolvePublicVideoId(db: D1Database, key: string): Promise<string | null> {
-  const byPk = await db
-    .prepare(`SELECT id FROM videos WHERE id = ? AND visibility_status = 'public' LIMIT 1`)
-    .bind(key)
-    .first<{ id: string }>();
-  if (byPk?.id) return byPk.id;
-  if (isConfirmedInternalVideoId(key)) return null;
-  const byYoutube = await db
-    .prepare(`SELECT id FROM videos WHERE youtube_video_id = ? AND visibility_status = 'public' LIMIT 1`)
-    .bind(key)
-    .first<{ id: string }>();
-  return byYoutube?.id ?? null;
-}
-
-async function fetchPublicVideo(db: D1Database, key: string): Promise<PublicVideoRow | null> {
-  const id = await resolvePublicVideoId(db, key);
-  if (!id) return null;
-  // creatorNameExpr / creatorIconExpr (displayExpr.ts): snapshot columns only.
-  return db
-    .prepare(
-      `SELECT videos.id, videos.title, videos.youtube_video_id,
+// creatorNameExpr / creatorIconExpr (displayExpr.ts): snapshot columns only, with fail-closed masking.
+const PUBLIC_VIDEO_SELECT_SQL = `SELECT videos.id, videos.title, videos.youtube_video_id,
               CASE
                 WHEN videos.creator_x_user_id IS NOT NULL AND EXISTS (
                   SELECT 1
@@ -210,9 +189,19 @@ async function fetchPublicVideo(db: D1Database, key: string): Promise<PublicVide
                 ELSE NULL
               END AS primary_event_id,
               videos.scheduled_time
-       FROM videos WHERE videos.visibility_status = 'public' AND videos.id = ? LIMIT 1`,
-    )
-    .bind(id)
+       FROM videos WHERE videos.visibility_status = 'public'`;
+
+// PK first; YouTube ID only when PK misses and key is not a confirmed internal id.
+async function fetchPublicVideo(db: D1Database, key: string): Promise<PublicVideoRow | null> {
+  const byPk = await db
+    .prepare(`${PUBLIC_VIDEO_SELECT_SQL} AND videos.id = ? LIMIT 1`)
+    .bind(key)
+    .first<PublicVideoRow>();
+  if (byPk) return byPk;
+  if (isConfirmedInternalVideoId(key)) return null;
+  return db
+    .prepare(`${PUBLIC_VIDEO_SELECT_SQL} AND videos.youtube_video_id = ? LIMIT 1`)
+    .bind(key)
     .first<PublicVideoRow>();
 }
 
@@ -234,11 +223,10 @@ videoDetailRoutes.get("/:id", async (c) => {
   const key = decodePathSegment(c.req.param("id"));
   if (!key) return jsonResponse(inm, { error: "not_found" }, "no-store", 404);
 
-  const db = c.env?.DB;
-  if (!db) return unavailable();
-
   let row: PublicVideoRow | null;
   try {
+    const db = c.env?.DB;
+    if (!db) return unavailable();
     row = await fetchPublicVideo(db, key);
   } catch {
     try {

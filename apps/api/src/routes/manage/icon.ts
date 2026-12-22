@@ -57,16 +57,25 @@ function isExternalHttpsUrl(value: string): boolean {
 
 const MANAGE_ICON_UTF8_ENCODER = new TextEncoder();
 
-async function createSignedUrl(key: string, secret: string, nowOverride?: number): Promise<string | null> {
-  const now = nowOverride ?? Math.floor(Date.now() / 1000);
-  const expiresAt = (Math.floor(now / BUCKET_SECONDS) + Math.ceil(TTL_SECONDS / BUCKET_SECONDS)) * BUCKET_SECONDS;
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
+let cachedHmacSecret = "";
+let cachedHmacKey: Promise<CryptoKey> | null = null;
+function getHmacKey(secret: string): Promise<CryptoKey> {
+  if (cachedHmacKey && cachedHmacSecret === secret) return cachedHmacKey;
+  cachedHmacSecret = secret;
+  cachedHmacKey = globalThis.crypto.subtle.importKey(
     "raw",
     MANAGE_ICON_UTF8_ENCODER.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
+  return cachedHmacKey;
+}
+
+async function createSignedUrl(key: string, secret: string, nowOverride?: number): Promise<string | null> {
+  const now = nowOverride ?? Math.floor(Date.now() / 1000);
+  const expiresAt = (Math.floor(now / BUCKET_SECONDS) + Math.ceil(TTL_SECONDS / BUCKET_SECONDS)) * BUCKET_SECONDS;
+  const cryptoKey = await getHmacKey(secret);
   const payload = [SIGNING_DOMAIN, VERSION, key, String(expiresAt)].join("\n");
   const signature = toBase64Url(
     new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", cryptoKey, MANAGE_ICON_UTF8_ENCODER.encode(payload))),

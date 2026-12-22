@@ -27,10 +27,30 @@ export type VisibilityManifestBucket = {
   put(key: string, value: string, options?: VisibilityManifestPutOptions): Promise<unknown>;
 };
 
-const MANIFEST_R2_UTF8_ENCODER = new TextEncoder();
+const NON_ASCII_RE = /[^\x00-\x7f]/;
 
-function utf8ByteLength(value: string): number {
-  return MANIFEST_R2_UTF8_ENCODER.encode(value).byteLength;
+/** Exact UTF-8 cap without allocating an encoded body. */
+export function utf8TextFitsLimit(text: string, max: number): boolean {
+  let bytes = text.length;
+  if (bytes > max) return false;
+  if (bytes * 3 <= max) return true;
+  const firstNonAscii = text.search(NON_ASCII_RE);
+  if (firstNonAscii < 0) return true;
+  for (let i = firstNonAscii; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) continue;
+    if (code < 0x800) {
+      bytes += 1;
+    } else {
+      bytes += 2;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+      }
+    }
+    if (bytes > max) return false;
+  }
+  return true;
 }
 
 /** 未作成なら空 manifest（etag null）を返す。壊れた・大きすぎる object は throw。 */
@@ -87,7 +107,8 @@ export async function readVisibilityManifestObject(
   // Real R2 reads already supplied an exact byte size above. Avoid a second
   // full TextEncoder pass on every public request; retain the body check for
   // tests/custom bucket doubles that omit size.
-  if (!hasKnownSize && utf8ByteLength(text) > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES) {
+  if (!hasKnownSize && !utf8TextFitsLimit(text, PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)) {
+    try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
     throw new Error("public_visibility_manifest_too_large");
   }
   const parsed = normalizePublicVisibilityBlockedEntitiesManifest(
@@ -154,6 +175,13 @@ export async function putVisibilityManifestWithCas(
   let candidate = manifest;
   let condition = ifMatchEtag;
   let lastError: unknown;
+  const NON_RETRYABLE_ERRORS = new Set([
+    "public_visibility_manifest_malformed",
+    "public_visibility_manifest_too_large",
+    "public_visibility_manifest_precondition_failed",
+    "public_visibility_fence_token_mismatch",
+    "public_visibility_manifest_put_failed",
+  ]);
   for (let attempt = 0; attempt < MANIFEST_PUT_MAX_RETRIES; attempt += 1) {
     try {
       // A successful PUT must not make the next read reject our own revision.
@@ -164,7 +192,7 @@ export async function putVisibilityManifestWithCas(
         throw new Error("public_visibility_manifest_malformed");
       }
       const body = JSON.stringify(candidate);
-      if (utf8ByteLength(body) > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES) {
+      if (!utf8TextFitsLimit(body, PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)) {
         throw new Error("public_visibility_manifest_too_large");
       }
       const putOptions: VisibilityManifestPutOptions = {
@@ -210,6 +238,9 @@ export async function putVisibilityManifestWithCas(
         : mergeCandidateAdditions(latest.manifest, candidate);
       condition = latest.etag;
     } catch (error) {
+      if (error instanceof Error && NON_RETRYABLE_ERRORS.has(error.message)) {
+        throw error;
+      }
       lastError = error;
     }
   }

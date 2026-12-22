@@ -154,6 +154,7 @@ function parseBoundedApprovedXIds(value: unknown): string[] | null {
 
 function isBoundedViewerFirstRowJson(value: unknown): value is string {
   if (typeof value !== "string" || value.length > MAX_VIEWER_FIRST_ROW_JSON_BYTES) return false;
+  if (value.length * 3 <= MAX_VIEWER_FIRST_ROW_JSON_BYTES) return true;
   return VIEWER_OVERLAY_UTF8_ENCODER.encodeInto(value, new Uint8Array(MAX_VIEWER_FIRST_ROW_JSON_BYTES)).read === value.length;
 }
 
@@ -777,7 +778,7 @@ SELECT
           }
           viewerCanEditChapters = canAdministerChapters(viewer.role, approvedXIds, {
             primary_event_id: videoData.primary_event_id,
-            access: parseAccessFacts(videoEventIds, JSON.stringify(boundedStaffRows)),
+            access: parseAccessFacts(videoEventIds, boundedStaffRows),
           });
         }
       }

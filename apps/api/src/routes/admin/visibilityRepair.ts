@@ -66,24 +66,28 @@ visibilityRepairAdminRoutes.post("/", async (c) => {
           return retry;
         });
         outcome = "repaired";
-        console.warn(JSON.stringify({
-          service: "visibility_fence",
-          flow: "admin_visibility_repair",
-          result: "released_dangling_manifest_entry",
-          // Fence tokens are CAS capabilities; never emit them in telemetry.
-          entity_type: entityType, entity_id: entityId,
-          actor_user_id: c.get("user")!.id,
-        }));
+        try {
+          console.warn(JSON.stringify({
+            service: "visibility_fence",
+            flow: "admin_visibility_repair",
+            result: "released_dangling_manifest_entry",
+            // Fence tokens are CAS capabilities; never emit them in telemetry.
+            entity_type: entityType, entity_id: entityId,
+            actor_user_id: c.get("user")!.id,
+          }));
+        } catch { /* best effort */ }
       }
     }
   } catch {
     // Never include fence token, a bucket error payload, or R2 credentials
     // in the failure telemetry returned to the caller.
-    console.error(JSON.stringify({
-      service: "visibility_fence", flow: "admin_visibility_repair",
-      result: "failed", entity_type: entityType, entity_id: entityId,
-      error_code: "public_visibility_repair_failed",
-    }));
+    try {
+      console.error(JSON.stringify({
+        service: "visibility_fence", flow: "admin_visibility_repair",
+        result: "failed", entity_type: entityType, entity_id: entityId,
+        error_code: "public_visibility_repair_failed",
+      }));
+    } catch { /* best effort */ }
     outcome = "failed";
   }
 

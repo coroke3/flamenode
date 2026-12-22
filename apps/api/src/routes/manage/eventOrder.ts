@@ -67,9 +67,9 @@ export function compareEventsByUpcomingPriority<T extends EventStatusInput & { i
   b: T,
   now: number = nowSeconds(),
 ): number {
-  const groupDiff = priorityGroup(a, now) - priorityGroup(b, now);
-  if (groupDiff !== 0) return groupDiff;
   const group = priorityGroup(a, now);
+  const groupDiff = group - priorityGroup(b, now);
+  if (groupDiff !== 0) return groupDiff;
   if (group <= 3) {
     const aStart = eventStart(a);
     const bStart = eventStart(b);

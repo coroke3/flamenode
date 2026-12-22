@@ -250,7 +250,7 @@ export function SettingsView({
             </h2>
             <p className="settings-cardDesc">この X ID の公開プロフィールとアクティブ設定を管理します。</p>
           </div>
-          <XAccountPanel x={activeXPanel} isActive={activeXPanel.id === user.active_x_user_id}
+          <XAccountPanel key={activeXPanel.id} x={activeXPanel} isActive={activeXPanel.id === user.active_x_user_id}
             profileApi={profileApi} onRefresh={onRefresh} next={next}
             iconCandidates={data.panel.xId === activeXPanel.id ? data.panel.iconCandidates : []}
             channelCandidates={data.panel.xId === activeXPanel.id ? data.panel.channelCandidates : []} />

@@ -56,7 +56,9 @@ test("reminder URLはNEXT_PUBLIC_SITE_URLだけを正本にする", async () => 
   const insert = DB.boundValues.find(({ sql }) =>
     sql.includes("INSERT INTO notification_outbox"),
   );
-  const payload = JSON.parse(insert.values[2]);
+  const rows = JSON.parse(insert.values[0]);
+  assert.equal(rows.length, 1);
+  const payload = JSON.parse(rows[0].payload_json);
   assert.match(
     payload.content,
     /https:\/\/flamenode\.example\/event\/event-1\/slots/,
