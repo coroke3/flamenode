@@ -27,7 +27,11 @@ export async function commitLegacyImportOneStep<Progress>(args: {
   try {
     step = await args.applyStep();
   } catch (cause) {
-    await args.releaseClaim().catch(() => undefined);
+    try {
+      await args.releaseClaim();
+    } catch {
+      // Best-effort release must not mask the original applyStep error.
+    }
     throw cause;
   }
 
@@ -35,7 +39,11 @@ export async function commitLegacyImportOneStep<Progress>(args: {
     const expiresAt = await args.advanceClaim(step.progress);
     return { kind: "advanced", step, expiresAt };
   } catch (cause) {
-    await args.releaseClaim().catch(() => undefined);
+    try {
+      await args.releaseClaim();
+    } catch {
+      // Best-effort release must not mask committed_progress_pending.
+    }
     return { kind: "committed_progress_pending", step, cause };
   }
 }
