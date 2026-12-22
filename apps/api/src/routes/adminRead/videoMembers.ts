@@ -200,19 +200,42 @@ function memberIds(rows: readonly IdentityRow[]): string[] {
 
 // A complete first receipt has the requested video and either an ordered
 // inventory or exactly one SQL-generated sentinel, never a mixed projection.
-function classifyFirstIdentity(rows: readonly IdentityRow[], videoId: string): "missing" | "overflow" | "complete" {
+export function classifyFirstIdentity(rows: readonly IdentityRow[], videoId: string): "missing" | "overflow" | "complete" {
+  if (!Array.isArray(rows)) throw new Error("member_identity_receipt_invalid");
   if (rows.length === 0) return "missing";
-  const videos = rows.filter(row => row.k === 0);
-  if (videos.length !== 1 || videos[0]?.id !== videoId ||
-      rows.some(row => row.k !== 0 && row.k !== 1 && row.k !== 2 && row.k !== 3)) {
-    throw new Error("member_identity_receipt_invalid");
-  }
-  const sentinels = rows.filter(row => row.k === 2 || row.k === 3);
-  if (sentinels.length > 0) {
-    if (rows.length !== 2 || sentinels.length !== 1 || sentinels[0]?.id !== "") {
+  let videoCount = 0;
+  let videoRowId: unknown;
+  let sentinelCount = 0;
+  let sentinelK: number | undefined;
+  let sentinelId: unknown;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.prototype.hasOwnProperty.call(rows, i)) {
       throw new Error("member_identity_receipt_invalid");
     }
-    return sentinels[0].k === 3 ? "missing" : "overflow";
+    const row = rows[i];
+    if (row === null || typeof row !== "object") {
+      throw new Error("member_identity_receipt_invalid");
+    }
+    const k = row.k;
+    if (k === 0) {
+      videoCount += 1;
+      videoRowId = row.id;
+    } else if (k === 2 || k === 3) {
+      sentinelCount += 1;
+      sentinelK = k;
+      sentinelId = row.id;
+    } else if (k !== 1) {
+      throw new Error("member_identity_receipt_invalid");
+    }
+  }
+  if (videoCount !== 1 || videoRowId !== videoId) {
+    throw new Error("member_identity_receipt_invalid");
+  }
+  if (sentinelCount > 0) {
+    if (rows.length !== 2 || sentinelCount !== 1 || sentinelId !== "") {
+      throw new Error("member_identity_receipt_invalid");
+    }
+    return sentinelK === 3 ? "missing" : "overflow";
   }
   if (rows.length > MAX_VIDEO_MEMBERS + 1) throw new Error("member_identity_receipt_invalid");
   return "complete";
