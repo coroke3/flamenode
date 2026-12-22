@@ -1,4 +1,4 @@
-﻿import "server-only";
+import "server-only";
 
 import {
   recordPublicFallbackReason,
@@ -198,16 +198,19 @@ async function shouldFallbackForVisibilityFence(): Promise<boolean> {
   try {
     const manifest = await loadPublicVisibilityBlockedEntitiesManifest();
     return manifest.entities.some((entry) => entry.entity_type === "x_user");
-  } catch (error) {
+  } catch {
     // v2は任意高速化成果物。visibility manifest障害時にv2を返すとfail-openになるため、
     // legacy loaderへ戻して既存のfail-closed unavailable判定へ委ねる。
-    console.warn(
-      JSON.stringify({
-        service: "users-index-v2",
-        result: "visibility_fence_fallback",
-        error_name: error instanceof Error ? error.name : "UnknownError",
-      }),
-    );
+    try {
+      console.warn(
+        JSON.stringify({
+          service: "users-index-v2",
+          result: "visibility_fence_fallback",
+        }),
+      );
+    } catch {
+      // Diagnostics must never prevent the fail-closed legacy fallback.
+    }
     return true;
   }
 }

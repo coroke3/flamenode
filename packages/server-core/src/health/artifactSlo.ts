@@ -329,6 +329,9 @@ export async function assertArtifactSloFresh(
       await cancelR2BodyBestEffort(object);
       throw new Error(`static artifact malformed: ${probe.key}`);
     }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error(`static artifact malformed: ${probe.key}`);
+    }
     for (const key of probe.requiredKeys) {
       if (!(key in payload)) {
         throw new Error(`${probe.key}: missing required field ${key}`);

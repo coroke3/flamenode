@@ -34,7 +34,10 @@ export const EventStaffUpsertBodySchema = z.object({
   x_user_id: z.string().trim().min(1),
   permission_preset: EventStaffPresetSchema.default("public_staff"),
   permission_keys: z.string().trim().optional().nullable(),
-  is_public: z.coerce.number().int().min(0).max(1).default(0),
+  is_public: z
+    .union([z.literal("0"), z.literal("1"), z.literal(0), z.literal(1)])
+    .transform(Number)
+    .default(0),
   public_role_label: z.string().trim().max(40).optional().nullable(),
   reason: requiredReason,
   confirm_text: optionalConfirmation,

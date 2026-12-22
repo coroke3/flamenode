@@ -1,3 +1,9 @@
+function cancelUnreadBody(response: Response): void {
+  try {
+    void Promise.resolve(response.body?.cancel()).catch(() => {});
+  } catch { /* best effort: locked/noncooperative stream must not throw or stall */ }
+}
+
 /**
  * Personal SPA read client (MIG-0701) with separate typed X ID mutation adapters.
  * GET /api/personal/* remains private/no-store; mutations are explicit Hono calls.
@@ -304,10 +310,22 @@ async function read<T>(fetchFn: FetchLike, target: string, signal?: AbortSignal)
   }
   // Defense in depth for FetchLike adapters: a followed redirect is never
   // accepted as the response for the requested personal API endpoint.
-  if (signal?.aborted || res.redirected) return { status: "unavailable" };
-  if (res.status === 401) return { status: "anonymous" };
-  if (res.status === 403) return { status: "banned" };
-  if (res.status !== 200) return { status: "unavailable" };
+  if (signal?.aborted || res.redirected) {
+    cancelUnreadBody(res);
+    return { status: "unavailable" };
+  }
+  if (res.status === 401) {
+    cancelUnreadBody(res);
+    return { status: "anonymous" };
+  }
+  if (res.status === 403) {
+    cancelUnreadBody(res);
+    return { status: "banned" };
+  }
+  if (res.status !== 200) {
+    cancelUnreadBody(res);
+    return { status: "unavailable" };
+  }
   try {
     const data = (await res.json()) as T;
     if (signal?.aborted) return { status: "unavailable" };
@@ -340,12 +358,27 @@ async function readInitialEntry<T>(
         !Number.isInteger(response.status) ||
         (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
         response.ok !== (response.status === 200) ||
-        response.headers.get("content-range") !== null) return unavailable;
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "banned" };
-    if (response.status !== 200 && !(allowNotFound && response.status === 404)) return unavailable;
+        response.headers.get("content-range") !== null) {
+      cancelUnreadBody(response);
+      return unavailable;
+    }
+    if (response.status === 401) {
+      cancelUnreadBody(response);
+      return { status: "anonymous" };
+    }
+    if (response.status === 403) {
+      cancelUnreadBody(response);
+      return { status: "banned" };
+    }
+    if (response.status !== 200 && !(allowNotFound && response.status === 404)) {
+      cancelUnreadBody(response);
+      return unavailable;
+    }
     const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-    if (mime !== "application/json") return unavailable;
+    if (mime !== "application/json") {
+      cancelUnreadBody(response);
+      return unavailable;
+    }
 
     const body: unknown = await response.json();
     if (signal?.aborted) return unavailable;

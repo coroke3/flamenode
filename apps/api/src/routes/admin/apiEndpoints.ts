@@ -167,6 +167,11 @@ async function setPublicApi(
 }
 
 export const apiEndpointRoutes = new Hono<AppEnv>();
+apiEndpointRoutes.use("*", async (c, next) => {
+  c.header("Cache-Control", "private, no-store");
+  await next();
+  c.header("Cache-Control", "private, no-store");
+});
 apiEndpointRoutes.use("*", onlyMutating(costGuardMiddleware("admin_api_endpoints")));
 
 // SA-007 createApiEndpoint

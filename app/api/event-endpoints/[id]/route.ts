@@ -46,7 +46,7 @@ function safeEventExportErrorSummary(error: unknown): string {
     );
 }
 
-const NOT_FOUND_CACHE_CONTROL = "public, max-age=60";
+const NOT_FOUND_CACHE_CONTROL = "no-store";
 const EVENT_EXPORT_CACHE_METADATA_MARKER = "public-export-validated-v1";
 
 type EventExportCacheMetadata = {

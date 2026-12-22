@@ -1,3 +1,4 @@
+import { parsePublicEventId } from "@flamenode/server-core/publicData/publicEventStaff";
 import { Hono, type Context } from "hono";
 import type { AppEnv } from "../../env.ts";
 import { dbMiddleware } from "../../middleware/db.ts";
@@ -26,7 +27,7 @@ eventExportRoutes.use("*", async (c, next) => {
     return publicJsonResponse(c.req.raw, { error: "db_unavailable" }, "no-store", 503);
   }
 });
-const NOT_FOUND_CACHE_CONTROL = "public, max-age=60";
+const NOT_FOUND_CACHE_CONTROL = "no-store";
 const EVENT_EXPORT_CACHE_METADATA_MARKER = "public-export-validated-v1";
 type EventExportCacheMetadata = {
   marker: typeof EVENT_EXPORT_CACHE_METADATA_MARKER;
@@ -159,7 +160,7 @@ eventExportRoutes.get("/:id", async (c) => {
   const req = c.req.raw;
   const limited = checkPublicApiRateLimit(req, "/api/event-endpoints/:id");
   if (limited) return limited;
-  const eventId = decodePathSegment(c.req.param("id"));
+  const eventId = parsePublicEventId(c.req.param("id"));
   if (!eventId) return notFound(req);
   const url = new URL(req.url);
   const format = parseFormat(url.searchParams.get("format"));

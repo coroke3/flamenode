@@ -214,9 +214,16 @@ export async function checkAndTriggerPublicBuild(
     // The next change to public data raises requested_at again; nothing else to do here.
   }
   // Never log the URL or the error object (it may carry the URL).
-  console.warn(
-    `[publicBuildTrigger] deploy hook failed (status=${status || "network"}, restored=${restored})`,
-  );
-  if (failure && options?.signal?.aborted) throw failure;
+  try {
+    console.warn(
+      `[publicBuildTrigger] deploy hook failed (status=${status || "network"}, restored=${restored})`,
+    );
+  } catch {
+    // Best-effort diagnostics; never mask hook failure or abort propagation.
+  }
+  if (options?.signal?.aborted) {
+    if (failure) throw failure;
+    options.signal.throwIfAborted();
+  }
   return { decision: "trigger", triggered: false, hookFailed: true, d1_changes: 1 + restored };
 }

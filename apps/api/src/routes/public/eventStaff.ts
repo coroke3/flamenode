@@ -64,7 +64,8 @@ export const publicEventStaffRoutes = new Hono<AppEnv>();
 const MAX_BYTES = 2 * 1024 * 1024;
 const SUCCESS_CACHE_CONTROL = "public, max-age=0, must-revalidate";
 const ALLOWED_PREFLIGHT_HEADERS = new Set(["if-none-match"]);
-type ReadBucket = Pick<R2Bucket, "get">;
+import { PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY } from "@flamenode/server-core/visibility/manifestCore";
+type ReadBucket = Pick<R2Bucket, "get"> & { head?: R2Bucket["head"] };
 
 function appendVary(headers: Headers, value: string): void {
   const values = new Set(
@@ -186,17 +187,31 @@ publicEventStaffRoutes.get("/:id/staff", async (c) => {
   const redactedStaff = staffFence.removed ||
     (Array.isArray(sourceStaff) && payload.staff.length < sourceStaff.length);
 
-  let after: Awaited<ReturnType<typeof readStrictManifest>>;
   try {
-    after = await readStrictManifest(bucket);
+    if (typeof bucket.head === "function") {
+      const afterHead = await bucket.head(PUBLIC_VISIBILITY_BLOCKED_ENTITIES_OBJECT_KEY);
+      const afterEtag = afterHead?.etag?.trim();
+      if (!afterEtag) {
+        return unavailable(request, "public_visibility_manifest_unavailable");
+      }
+      if (afterEtag !== before.etag) {
+        const after = await readStrictManifest(bucket);
+        if (isEntityBlockedInManifest(after.manifest, "event", eventId)) {
+          return notFound(request);
+        }
+        return unavailable(request, "public_visibility_manifest_changed");
+      }
+    } else {
+      const after = await readStrictManifest(bucket);
+      if (isEntityBlockedInManifest(after.manifest, "event", eventId)) {
+        return notFound(request);
+      }
+      if (after.etag !== before.etag) {
+        return unavailable(request, "public_visibility_manifest_changed");
+      }
+    }
   } catch {
     return unavailable(request, "public_visibility_manifest_unavailable");
-  }
-  if (isEntityBlockedInManifest(after.manifest, "event", eventId)) {
-    return notFound(request);
-  }
-  if (after.etag !== before.etag) {
-    return unavailable(request, "public_visibility_manifest_changed");
   }
 
   try {
