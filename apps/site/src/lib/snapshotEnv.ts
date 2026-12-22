@@ -47,10 +47,17 @@ function assertSnapshotRootUnchanged(root: string, expected: SnapshotRootIdentit
 // Read no more than the selected byte limit plus one actual byte. That
 // extra byte is an oversize receipt, not a truncated admissible snapshot.
 // A stat size is only an allocation hint: the file may grow or shrink.
-function readBoundedSnapshotFile(file: string, maxBytes = MAX_OBJECT_BYTES): Uint8Array | null {
-  // A checked regular file can become a FIFO before open; do not wait for
-  // a writer before fstat can reject the changed file type.
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+function readBoundedSnapshotFile(file: string, maxBytes = MAX_OBJECT_BYTES, noFollow = false): Uint8Array | null {
+  // A checked regular file can become a FIFO or symlink before open; do not wait for
+  // a writer or follow a swapped leaf symlink before fstat can reject the changed file type.
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (noFollow ? (fs.constants.O_NOFOLLOW ?? 0) : 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(file, flags);
+  } catch (error) {
+    if (noFollow && (error as NodeJS.ErrnoException)?.code === "ELOOP") return null;
+    throw error;
+  }
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) return null;
@@ -112,15 +119,8 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
         if (!isInsideSnapshotRoot(root, file)) return null;
 
         // Verify the configured root has not moved, been replaced, or vanished
-        // before treating an absent or escaped target as an optional omission.
+        // before resolving the target; realpathSync maps ENOENT to null while propagating ELOOP/EACCES.
         assertSnapshotRootUnchanged(root, pinnedRoot);
-        if (!fs.existsSync(file)) {
-          assertSnapshotRootUnchanged(root, pinnedRoot);
-          return null;
-        }
-
-        // Resolve symlinks before reading: a snapshot entry must never dereference a file
-        // outside the snapshot root, even if its lexically normalized path looks safe.
         let actualFile: string;
         try {
           actualFile = fs.realpathSync(file);
@@ -133,7 +133,7 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
         if (!isInsideSnapshotRoot(pinnedRoot.realRoot, actualFile) || !fs.statSync(actualFile).isFile()) {
           return null;
         }
-        const bytes = readBoundedSnapshotFile(actualFile);
+        const bytes = readBoundedSnapshotFile(actualFile, MAX_OBJECT_BYTES, true);
         assertSnapshotRootUnchanged(root, pinnedRoot);
         return bytes;
       },

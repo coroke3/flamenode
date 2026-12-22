@@ -377,3 +377,38 @@ test("snapshot adapter fails closed when physical root swaps or vanishes during 
     assert.equal(new TextDecoder().decode(await access.source.read(key)), '{"ok":true}');
   });
 });
+
+test("MIG-0627: snapshot adapter refuses leaf symlink swap before openSync and propagates ELOOP", async t => {
+  await fixture(async ({ temp, root, access }) => {
+    const key = "snapshot/video/public.json";
+    const actualFile = fs.realpathSync(path.join(root, key));
+    const outside = path.join(temp, "outside-secret.json");
+    fs.writeFileSync(outside, '{"secret":true}');
+    const saved = fs.readFileSync(actualFile);
+    const open = fs.openSync;
+    let swapped = false;
+    const openSpy = t.mock.method(fs, "openSync", (file, flags, ...args) => {
+      if (file === actualFile && !swapped) {
+        fs.rmSync(actualFile);
+        fs.symlinkSync(outside, actualFile);
+        swapped = true;
+      }
+      return open(file, flags, ...args);
+    });
+    try {
+      const result = await access.source.read(key);
+      assert.equal(swapped, true);
+      assert.equal(result, null);
+    } finally {
+      openSpy.mock.restore();
+      fs.rmSync(actualFile, { force: true });
+      fs.writeFileSync(actualFile, saved);
+    }
+
+    const loopA = path.join(root, "snapshot", "loop-a");
+    const loopB = path.join(root, "snapshot", "loop-b");
+    fs.symlinkSync(loopB, loopA);
+    fs.symlinkSync(loopA, loopB);
+    await assert.rejects(() => access.source.read("snapshot/loop-a"), { code: "ELOOP" });
+  });
+});
