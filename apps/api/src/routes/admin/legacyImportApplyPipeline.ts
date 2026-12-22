@@ -71,9 +71,9 @@ export async function runLegacyImportApplyPipeline<Progress extends LegacyImport
   });
 
   if (claim.completed || claim.progress.stage === "complete") {
+    let expiresAt: number;
     try {
-      const expiresAt = await claim.complete();
-      return success(claim.progress, true, expiresAt);
+      expiresAt = await claim.complete();
     } catch (cause) {
       await claim.release().catch(() => undefined);
       // The D1 steps were committed in earlier requests. An R2 completion
@@ -86,6 +86,7 @@ export async function runLegacyImportApplyPipeline<Progress extends LegacyImport
         result: result(claim.progress, true),
       });
     }
+    return success(claim.progress, true, expiresAt);
   }
 
   const cpuErrors = legacyImportCpuBudgetErrors(claim.plan);
@@ -113,8 +114,8 @@ export async function runLegacyImportApplyPipeline<Progress extends LegacyImport
         actorAuthUserId: args.authUserId,
         progress: claim.progress,
       }),
-      advanceClaim: claim.advance,
-      releaseClaim: claim.release,
+      advanceClaim: (next) => claim.advance(next),
+      releaseClaim: () => claim.release(),
     });
   } catch (cause) {
     // commitLegacyImportOneStep already best-effort released on failed D1.
