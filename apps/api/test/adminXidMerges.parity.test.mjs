@@ -777,9 +777,9 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1BeforeExec = { ...hon.d1.stats };
     const honExec = await callHono(hon, `/${honCreate.body.id}/execute`, { confirm: "MERGE" });
     const honExecPreReads = hon.d1.stats.reads - d1BeforeExec.reads;
-    // Baseline measurement for S3 gate #724. This records the current cost;
-    // it is not an acceptance assertion (the limit remains <=3).
-    assert.equal(honExecPreReads, 20, "SA-096 current mounted path read baseline (shared admission)");
+    // Forwarding auditPreloaded(c) skips settings + actor snapshot reads (20 -> 18).
+    // Still over the S3 limit of 3; records the current exact-head cost.
+    assert.equal(honExecPreReads, 18, "SA-096 current mounted path read baseline (shared admission + preloaded audit)");
     assert.equal(hon.d1.stats.batches - d1BeforeExec.batches, 1);
     console.log("[MIG-0644] SA-096 standalone read trace:", JSON.stringify(readTraceReceipt(hon.d1, d1BeforeExec)));
     assert.equal(curExec.ok, true, curExec.message);
@@ -867,10 +867,10 @@ if (runUnderRootTsx(import.meta.url)) {
     const d1BeforeRev = { ...hon.d1.stats };
     const honRev = await callHono(hon, "/reverts/rev-ok/approve", { confirm: "REVERT" });
     const honRevPreReads = hon.d1.stats.reads - d1BeforeRev.reads;
-    // The paired child/parent SELECT and shared admission each remove one pre-read from the prior
-    // exact-head baseline (8). This is still over the S3 limit of 3.
+    // The paired child/parent SELECT, shared admission, and forwarded auditPreloaded(c)
+    // remove the prior settings + actor snapshot reads (6 -> 4). Still over the S3 limit of 3.
     console.log("[MIG-0644] SA-097 D1 pre-read baseline:", honRevPreReads);
-    assert.equal(honRevPreReads, 6, "SA-097 fused resource and shared admission reads; S3 gate remains open");
+    assert.equal(honRevPreReads, 4, "SA-097 fused resource, shared admission, and preloaded audit reads; S3 gate remains open");
     assert.equal(curRev.ok, true, curRev.message);
     assert.equal(honRev.status, 200, JSON.stringify(honRev.body));
     assert.equal(honRev.body.message, curRev.message);
