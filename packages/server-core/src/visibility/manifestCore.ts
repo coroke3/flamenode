@@ -47,8 +47,8 @@ export function normalizePublicVisibilityBlockedEntitiesManifest(
   if (!value || typeof value !== "object") return null;
   const row = value as Partial<PublicVisibilityBlockedEntitiesManifest>;
   const schemaVersion = row.schema_version;
-  const revision = row.revision;
-  const generatedAt = row.generated_at;
+  const revision = row.revision === 0 ? 0 : row.revision;
+  const generatedAt = row.generated_at === 0 ? 0 : row.generated_at;
   if (
     schemaVersion !== PUBLIC_VISIBILITY_MANIFEST_SCHEMA_VERSION ||
     typeof revision !== "number" ||
@@ -88,7 +88,7 @@ export function normalizePublicVisibilityBlockedEntitiesManifest(
       entity_type: entity.entity_type,
       entity_id: entity.entity_id,
       fence_token: entity.fence_token,
-      blocked_at: blockedAt,
+      blocked_at: blockedAt === 0 ? 0 : blockedAt,
       reason: entity.reason ?? null,
     });
   }
@@ -140,7 +140,7 @@ export function upsertBlockedEntityInManifest(
   });
   return {
     schema_version: PUBLIC_VISIBILITY_MANIFEST_SCHEMA_VERSION,
-    revision: manifest.revision + 1,
+    revision: nextManifestRevision(manifest.revision),
     generated_at: nowSec,
     entities,
   };
@@ -187,7 +187,7 @@ export function releaseBlockedEntityInManifest(
   });
   return {
     schema_version: PUBLIC_VISIBILITY_MANIFEST_SCHEMA_VERSION,
-    revision: manifest.revision + 1,
+    revision: nextManifestRevision(manifest.revision),
     generated_at: nowSec,
     entities,
   };
@@ -202,4 +202,16 @@ export function emptyPublicVisibilityBlockedEntitiesManifest(
     generated_at: nowSec,
     entities: [],
   };
+}
+
+function nextManifestRevision(current: number): number {
+  if (
+    typeof current !== "number" ||
+    !Number.isSafeInteger(current) ||
+    current < 0 ||
+    current >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new Error("public_visibility_manifest_malformed");
+  }
+  return (current === 0 ? 0 : current) + 1;
 }

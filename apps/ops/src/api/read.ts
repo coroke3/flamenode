@@ -20,10 +20,17 @@ export type OpsFetch = (input: string, init?: RequestInit) => Promise<Response>;
 // A 403 is authoritative from its headers. Its optional redirect/reason body
 // must not indefinitely delay a forbidden result when the response stream stalls.
 /** Best-effort cancellation for responses whose body is intentionally unread. */
+const canceledBodies = new WeakSet<object>();
+
 export function cancelUnreadBody(response: Response): void {
+  if (!response || typeof response !== "object") return;
   try {
-    const cancellation = typeof response.body?.cancel === "function"
-      ? response.body.cancel()
+    const body = response.body;
+    if (!body || typeof body !== "object") return;
+    if (canceledBodies.has(body)) return;
+    canceledBodies.add(body);
+    const cancellation = typeof body.cancel === "function"
+      ? body.cancel()
       : undefined;
     if (cancellation && typeof cancellation.catch === "function") {
       void cancellation.catch(() => undefined);

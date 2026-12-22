@@ -9,7 +9,7 @@ import {
   type AdminIntegrityResponse,
   type AdminSecurityResponse,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 
 // Diagnostic-specific receipt outcome. "ok" on OpsResult means the transport
 // delivered a receipt, not that the diagnostic is valid. The explicit local
@@ -28,11 +28,6 @@ const DIAGNOSTIC_JSON_MEDIA_TYPE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*[!#$
 
 // A retired or rejected receipt has no consumer. Cancellation is best
 // effort and must not change the invalid-vs-transient result distinction.
-function discardUnreadDiagnosticReceipt(response: Response): void {
-  try {
-    void Promise.resolve(response.body?.cancel()).catch(() => {});
-  } catch { /* A locked or noncooperative stream must not delay retirement. */ }
-}
 
 async function validatedDiagnosticRead<T>(
   fetchFn: OpsFetch,
@@ -58,7 +53,7 @@ async function validatedDiagnosticRead<T>(
     // invalidate the previous receipt, not be retained as transport failures.
     const response = await fetchFn(input, { ...init, redirect: "manual" });
     if (signal?.aborted) {
-      discardUnreadDiagnosticReceipt(response);
+      cancelUnreadBody(response);
       throw new Error("retired diagnostic receipt");
     }
     unread = response;
@@ -116,7 +111,7 @@ async function validatedDiagnosticRead<T>(
     return parsed.success ? { status: "ok", data: parsed.data } : invalidReceipt();
   } finally {
     if (retire) signal?.removeEventListener("abort", retire);
-    if (unread !== null) discardUnreadDiagnosticReceipt(unread);
+    if (unread !== null) cancelUnreadBody(unread);
   }
 }
 

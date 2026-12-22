@@ -1,3 +1,4 @@
+import { cx } from "../cx.js";
 import React from "react";
 import { Link } from "../adapters/index.js";
 
@@ -11,9 +12,6 @@ export interface PaginationProps {
   className?: string;
 }
 
-function cx(...classes: (string | boolean | undefined | null)[]): string {
-  return classes.filter(Boolean).join(" ");
-}
 
 export function pageNumbers(current: number, total: number): (number | "…")[] {
   const out: (number | "…")[] = [];

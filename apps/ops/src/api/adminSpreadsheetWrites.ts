@@ -5,7 +5,7 @@
  * Authorization and atomicity MUST be enforced server-side. Never trust this client as a guard.
  */
 import { z } from "zod";
-import type { OpsFetch, OpsResult } from "./read.js";
+import { cancelUnreadBody, type OpsFetch, type OpsResult } from "./read.js";
 import { isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
 
 export type SpreadsheetMutationResult = OpsResult<{ ok: true; pendingPublicReflection?: boolean }> |
@@ -90,12 +90,6 @@ function completeMutationJson(response: Response): boolean {
     response.headers.get("content-range") === null;
 }
 
-function discardUnreadMutationReceipt(response: Response): void {
-  try {
-    void Promise.resolve(response.body?.cancel()).catch(() => {});
-  } catch { /* Cleanup must not delay or change the result. */ }
-}
-
 async function mutateSpreadsheet(
   fetchFn: OpsFetch,
   method: "PATCH" | "POST" | "DELETE",
@@ -151,7 +145,7 @@ async function mutateSpreadsheet(
       } finally {
         // A started decoder owns the body; native Fetch handles its abort.
         // Retire only receipts deliberately left unread, including late headers.
-        if (unread) discardUnreadMutationReceipt(response);
+        if (unread) cancelUnreadBody(response);
       }
     })();
     if (retired) void pending.catch(() => undefined);

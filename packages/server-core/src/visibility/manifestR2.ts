@@ -60,6 +60,16 @@ export function utf8TextFitsLimit(text: string, max: number): boolean {
 }
 
 /** 未作成なら空 manifest（etag null）を返す。壊れた・大きすぎる object は throw。 */
+const NON_RETRYABLE_MANIFEST_ERROR_CODES = new Set([
+  "public_visibility_manifest_too_large",
+  "public_visibility_manifest_malformed",
+  "public_visibility_manifest_precondition_failed",
+]);
+
+function isNonRetryableManifestError(error: unknown): boolean {
+  return error instanceof Error && NON_RETRYABLE_MANIFEST_ERROR_CODES.has(error.message);
+}
+
 export async function readVisibilityManifestObject(
   bucket: Pick<VisibilityManifestBucket, "get">,
 ): Promise<{
@@ -117,9 +127,13 @@ export async function readVisibilityManifestObject(
     try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
     throw new Error("public_visibility_manifest_too_large");
   }
-  const parsed = normalizePublicVisibilityBlockedEntitiesManifest(
-    JSON.parse(text),
-  );
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("public_visibility_manifest_malformed");
+  }
+  const parsed = normalizePublicVisibilityBlockedEntitiesManifest(raw);
   if (!parsed) {
     throw new Error("public_visibility_manifest_malformed");
   }

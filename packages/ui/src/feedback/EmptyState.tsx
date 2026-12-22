@@ -1,3 +1,4 @@
+import { cx } from "../cx.js";
 import React from "react";
 import { Link } from "../adapters/index.js";
 
@@ -26,9 +27,6 @@ export interface EmptyStateProps {
   className?: string;
 }
 
-function cx(...classes: (string | boolean | undefined | null)[]): string {
-  return classes.filter(Boolean).join(" ");
-}
 
 export function EmptyState({
   title,

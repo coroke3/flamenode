@@ -1,7 +1,7 @@
 // D-16-1 provisional: replace with @flamenode/contracts at merge
 /** MIG-0725 U03: pending X ID link requests and unmounted SA-090/091 transport. */
 import { ManageXLinkRequestsResponseSchema, type ManageXLinkRequestsResponse } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { send, type OpsWriteResult } from "./write.js";
 
 /** Mirror the Hono pending LIMIT and require unambiguous row identities.
@@ -24,9 +24,13 @@ export async function readManageXLinkRequests(
   // followed response either. Shared Ops GET/status handling stays unchanged.
   const result = await getJson<unknown>(async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected) throw new Error("x_link_queue_redirected");
+    if (response.redirected) {
+      cancelUnreadBody(response);
+      throw new Error("x_link_queue_redirected");
+    }
     // A 200 carrying Content-Range is not a complete private queue receipt.
     if (response.status === 200 && response.headers?.get("content-range") != null) {
+      cancelUnreadBody(response);
       throw new Error("x_link_queue_partial");
     }
     return response;
@@ -88,9 +92,11 @@ async function reviewXIdLinkRequest(
       if (response.redirected || response.status < 200 ||
           (response.status > 200 && response.status < 400) ||
           response.status === 408 || response.status >= 500) {
+        cancelUnreadBody(response);
         throw new Error("x_link_review_outcome_unknown");
       }
       if (response.status === 403) {
+        cancelUnreadBody(response);
         forbidden = true;
         // Never parse or wait for the original forbidden response body.
         return new Response(null, { status: 403 });

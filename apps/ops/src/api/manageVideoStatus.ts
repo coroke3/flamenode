@@ -3,7 +3,7 @@
  * keys, but MUST NOT be mounted or enabled before MIG-0603's Hono endpoint and
  * canonical contracts are main-DONE and cross-checked. No automatic write retry.
  */
-import type { OpsFetch } from "./read.js";
+import { cancelUnreadBody, type OpsFetch } from "./read.js";
 import type { ReviewAction, ReviewActionResult } from "../components/videoReview/shared.js";
 
 function validMutationResponse(body: unknown): ReviewActionResult | null {
@@ -80,13 +80,22 @@ export function createManageVideoStatusActions(fetchFn: OpsFetch, eventId: strin
           !Number.isInteger(response.status) ||
           (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
           response.ok !== (response.status === 200)) {
+        cancelUnreadBody(response);
         return { ok: false, message: "通信状態を確認し、作品の現在の状態を再取得してください。", retryable: true };
       }
       // Reject success-looking JSON on failed HTTP responses. Do not automatically retry writes.
-      if (response.status === 401) return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
-      if (response.status === 403) return { ok: false, message: "このイベントの作品審査権限がありません。", retryable: true };
-      if (response.status === 404 || response.status === 501)
+      if (response.status === 401) {
+        cancelUnreadBody(response);
+        return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
+      }
+      if (response.status === 403) {
+        cancelUnreadBody(response);
+        return { ok: false, message: "このイベントの作品審査権限がありません。", retryable: true };
+      }
+      if (response.status === 404 || response.status === 501) {
+        cancelUnreadBody(response);
         return { ok: false, message: "作品審査APIを利用できません。" };
+      }
       const raw: unknown = await response.json();
       const parsed = validMutationResponse(raw);
       if (!parsed) return { ok: false, message: "作品審査APIの応答が不正です。", retryable: true };

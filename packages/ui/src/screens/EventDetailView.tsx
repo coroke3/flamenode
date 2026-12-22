@@ -4,7 +4,7 @@ import { Badge, type BadgeStatus } from "../components/Badge.js";
 import { EmptyState } from "../feedback/EmptyState.js";
 import { cx } from "../cx.js";
 import { RecruitCard, type TopRecruit } from "./TopView.js";
-import { Avatar, EXTERNAL, ScreenIcon, VideoCardLink, safeHttpUrl, type ScreenVideoCard } from "./parts.js";
+import { Avatar, EXTERNAL, ScreenIcon, VideoCardLink, sanitizeAccentStyle, safeHttpUrl, type ScreenVideoCard } from "./parts.js";
 
 /*
  * Event detail (`/event/[id]`) from the registered mock `docs/migration/mock/static/EventDetail.html`
@@ -111,7 +111,7 @@ export function EventDetailView({ event, className }: EventDetailViewProps): Rea
   const staff = event.staff ?? [];
 
   return (
-    <div className={cx("p-root fn-screen", className)} style={event.accentStyle as React.CSSProperties | undefined}>
+    <div className={cx("p-root fn-screen", className)} style={sanitizeAccentStyle(event.accentStyle)}>
       {event.imageUrl ? <Image className="ed-visual" src={event.imageUrl} alt={`${event.title} メインビジュアル`} /> : null}
       <main className={cx("wrap", "ev-scope", !event.imageUrl && "ed-novisual")}>
         <header className="ed-head">

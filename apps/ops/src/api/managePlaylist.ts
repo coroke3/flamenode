@@ -4,7 +4,7 @@ import {
   ManagePlaylistResponseSchema,
   type ManagePlaylistResponse,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 
 function encodePlaylistIdentifier(id: string): string | null {
   if (!id) return null;
@@ -65,6 +65,7 @@ export async function readManagePlaylist(
     if (isNonDirectPlaylistReceipt(response) ||
         (response.status === 200 && response.headers?.get("content-range") != null) ||
         (response.status === 200 && !isPlaylistJsonReceipt(response))) {
+      cancelUnreadBody(response);
       throw new Error("playlist_read_receipt_invalid");
     }
     return response;
@@ -106,15 +107,33 @@ async function sendPlaylistWrite(
     });
     // A followed receipt cannot prove the original mutation's outcome.
     // Refuse redirects at fetch and before any status/body interpretation.
-    if (signal?.aborted || isNonDirectPlaylistReceipt(response)) return { status: "unavailable" };
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "forbidden" };
-    if (response.status === 404) return { status: "notFound" };
+    if (signal?.aborted || isNonDirectPlaylistReceipt(response)) {
+      cancelUnreadBody(response);
+      return { status: "unavailable" };
+    }
+    if (response.status === 401) {
+      cancelUnreadBody(response);
+      return { status: "anonymous" };
+    }
+    if (response.status === 403) {
+      cancelUnreadBody(response);
+      return { status: "forbidden" };
+    }
+    if (response.status === 404) {
+      cancelUnreadBody(response);
+      return { status: "notFound" };
+    }
     // MIG-0655 reports input/lease/conflict denials using the canonical error DTO.
     // Do not infer success from a non-200 receipt or parse unknown outcomes (e.g. 408/5xx).
     const explicitDenial = response.status === 400 || response.status === 409 || response.status === 413;
-    if (response.status !== 200 && !explicitDenial) return { status: "unavailable" };
-    if (!isPlaylistJsonReceipt(response)) return { status: "unavailable" };
+    if (response.status !== 200 && !explicitDenial) {
+      cancelUnreadBody(response);
+      return { status: "unavailable" };
+    }
+    if (!isPlaylistJsonReceipt(response)) {
+      cancelUnreadBody(response);
+      return { status: "unavailable" };
+    }
     const payload: unknown = await response.json();
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = method === "PUT"
