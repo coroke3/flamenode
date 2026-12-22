@@ -77,6 +77,10 @@ const STATUS_FILTERS: Record<string, string> = {
 
 const EMPTY_PERMISSIONS: AdminPermissionSettings = { default_editable_fields: null, upcoming_editable_fields: null };
 
+function parseNonNegativeSafeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 interface Fragment {
   sql: string;
   params: unknown[];
@@ -280,6 +284,8 @@ export const adminUsersRoutes = new Hono<AppEnv>()
               FROM x_user_account_links INNER JOIN x_users ON x_users.id = x_user_account_links.x_user_id
               WHERE x_user_account_links.auth_user_id = u.id
               ORDER BY x_users.id LIMIT ?) r) AS x_ids,
+           (SELECT COUNT(*) FROM x_user_account_links l INNER JOIN x_users x ON x.id = l.x_user_id
+              WHERE l.auth_user_id = u.id) AS x_ids_total,
            (SELECT json_group_array(json_object(${L(["id", "title", "status", "created_at"])})) FROM (
               SELECT id, title, visibility_status AS status, created_at FROM videos
               WHERE submitted_by_user_id = u.id ORDER BY created_at DESC LIMIT ?) r) AS recent_videos,
@@ -302,12 +308,19 @@ export const adminUsersRoutes = new Hono<AppEnv>()
       .first<
         AdminUserDetailResponse["user"] & {
           x_ids: string | null;
+          x_ids_total: unknown;
           recent_videos: string | null;
           link_requests: string | null;
           interactions: string | null;
         }
       >();
     if (!detail) return c.json({ error: "Not Found" }, 404);
+    const xIdsTotal = parseNonNegativeSafeInteger(detail.x_ids_total);
+    const xIds = parseJsonColumn<AdminUserDetailXId[]>(detail.x_ids, []);
+    if (xIdsTotal === null || xIdsTotal < xIds.length) {
+      console.error("[adminRead:users] INVALID_X_IDS_TOTAL");
+      return c.json({ error: "unavailable" }, 503);
+    }
 
     // Statement 2: audit rows the page shows (CURRENT select() all columns; only rendered columns are read).
     const auditColumns = "id, created_at, table_name, operation, actor_user_id, target_id";
@@ -331,7 +344,7 @@ export const adminUsersRoutes = new Hono<AppEnv>()
       if (r.interaction_type === "bookmark") bookmarkCount = Number(r.c ?? 0);
     }
 
-    const body: AdminUserDetailResponse = {
+    const body: AdminUserDetailResponse & { xIdsTotal: number; xIdsHasMore: boolean } = {
       user: {
         id: detail.id,
         name: detail.name,
@@ -347,7 +360,9 @@ export const adminUsersRoutes = new Hono<AppEnv>()
         active_x_user_id: detail.active_x_user_id,
         created_at: detail.created_at,
       },
-      xIds: parseJsonColumn<AdminUserDetailXId[]>(detail.x_ids, []),
+      xIds,
+      xIdsTotal,
+      xIdsHasMore: xIdsTotal > xIds.length,
       recentVideos: parseJsonColumn<AdminUserDetailVideo[]>(detail.recent_videos, []),
       recentByOperator: audit.results.filter((r) => r.kind === "operator").map(auditRow),
       recentOnUser: audit.results.filter((r) => r.kind === "target").map(auditRow),

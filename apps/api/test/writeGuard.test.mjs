@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { evaluateWriteIdentity } from "@flamenode/domain/admin";
 import {
   evaluateAdminWriteGuard,
+  loadTosState,
   writeGuardMiddleware,
 } from "../src/middleware/writeOrigin.ts";
 
@@ -290,6 +291,7 @@ function createTosD1({ userRow, termsRows = [], consents = [] }) {
       discord_id TEXT, name TEXT, image TEXT, active_x_user_id TEXT
     );
     CREATE TABLE x_users (id TEXT PRIMARY KEY, x_name TEXT, icon_url TEXT, approval_status TEXT);
+    CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT);
     CREATE TABLE terms_versions (
       id TEXT PRIMARY KEY,
       severity TEXT,
@@ -390,4 +392,88 @@ test("loadTosState: is_tos_accepted = 0 -> 403 tos_required", async () => {
   const res = await postGuard(db);
   assert.equal(res.status, 403);
   assert.deepEqual(await res.json(), { ok: false, reason: "tos_required", message: "利用規約への同意が必要です。" });
+});
+
+function createApprovedActorXDb({ activeXUserId, xUsers = [], links = [] }) {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`
+    CREATE TABLE user (
+      id TEXT PRIMARY KEY,
+      is_tos_accepted INTEGER,
+      accepted_terms_version_id TEXT,
+      discord_id TEXT, name TEXT, image TEXT, active_x_user_id TEXT
+    );
+    CREATE TABLE x_users (id TEXT PRIMARY KEY, x_name TEXT, icon_url TEXT, approval_status TEXT);
+    CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT);
+    CREATE TABLE terms_versions (id TEXT PRIMARY KEY, severity TEXT, published_at INTEGER, updated_at INTEGER);
+    CREATE TABLE user_tos_consents (id TEXT PRIMARY KEY, user_id TEXT, terms_version_id TEXT);
+  `);
+  sqlite.prepare("INSERT INTO user (id, is_tos_accepted, active_x_user_id) VALUES ('u-1', 1, ?)").run(activeXUserId);
+  for (const x of xUsers) {
+    sqlite.prepare("INSERT INTO x_users (id, approval_status) VALUES (?, ?)").run(x.id, x.approval_status);
+  }
+  for (const l of links) {
+    sqlite.prepare("INSERT INTO x_user_account_links (auth_user_id, x_user_id) VALUES (?, ?)").run(l.auth_user_id, l.x_user_id);
+  }
+  return {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          const stmt = sqlite.prepare(sql);
+          return {
+            first: async () => stmt.get(...params) ?? null,
+            all: async () => ({ results: stmt.all(...params) }),
+          };
+        },
+      };
+    },
+  };
+}
+
+test("loadTosState: approved_actor_x_user_id is non-null only for linked approved X IDs", async () => {
+  const approvedLinked = await loadTosState(
+    createApprovedActorXDb({
+      activeXUserId: "Alice_X",
+      xUsers: [{ id: "alice_x", approval_status: "approved" }],
+      links: [{ auth_user_id: "u-1", x_user_id: "alice_x" }],
+    }),
+    "u-1",
+  );
+  assert.equal(approvedLinked?.approved_actor_x_user_id, "Alice_X");
+
+  for (const [label, opts] of [
+    ["null active_x_user_id", { activeXUserId: null }],
+    ["blank active_x_user_id", { activeXUserId: "   " }],
+    [
+      "unlinked approved",
+      { activeXUserId: "alice_x", xUsers: [{ id: "alice_x", approval_status: "approved" }], links: [] },
+    ],
+    [
+      "linked to different user",
+      {
+        activeXUserId: "alice_x",
+        xUsers: [{ id: "alice_x", approval_status: "approved" }],
+        links: [{ auth_user_id: "u-other", x_user_id: "alice_x" }],
+      },
+    ],
+    [
+      "linked pending",
+      {
+        activeXUserId: "alice_x",
+        xUsers: [{ id: "alice_x", approval_status: "pending" }],
+        links: [{ auth_user_id: "u-1", x_user_id: "alice_x" }],
+      },
+    ],
+    [
+      "linked rejected",
+      {
+        activeXUserId: "alice_x",
+        xUsers: [{ id: "alice_x", approval_status: "rejected" }],
+        links: [{ auth_user_id: "u-1", x_user_id: "alice_x" }],
+      },
+    ],
+  ]) {
+    const state = await loadTosState(createApprovedActorXDb(opts), "u-1");
+    assert.equal(state?.approved_actor_x_user_id, null, label);
+  }
 });
