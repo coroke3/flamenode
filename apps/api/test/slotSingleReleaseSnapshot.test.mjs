@@ -269,3 +269,20 @@ test("MIG-0656 L1: active grouped anchor with empty group_json returns state-cha
     message: "指定した枠の状態が変わりました。再試行してください。",
   });
 });
+
+test("MIG-0656: malformed or empty anchor_json / group_json fails closed without throwing", () => {
+  const changed = { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
+  for (const bad of ["", "{", "not-json"]) {
+    assert.deepEqual(
+      selectSingleReservedReleaseSnapshot("ev", "s0", { anchor_json: bad, group_json: "[]" }),
+      changed,
+    );
+  }
+  const anchor = slot("s0", { reservation_group_id: "group" });
+  for (const bad of ["", "[", "not-json"]) {
+    assert.deepEqual(
+      selectSingleReservedReleaseSnapshot("ev", "s0", { anchor_json: JSON.stringify(anchor), group_json: bad }),
+      changed,
+    );
+  }
+});

@@ -47,5 +47,5 @@ export function buildSlotSingleReleaseOutboxStatements(input: {
     }
     seen.add(row.id);
   }
-  return buildSlotReleaseOutboxStatements({ ...input, maxRows: 20 });
+  return buildSlotReleaseOutboxStatements({ ...input, maxRows: MAX_SLOTS_PER_VIDEO });
 }

@@ -88,7 +88,12 @@ export function selectSingleReservedReleaseSnapshot(
       slotId !== slotId.trim()) {
     return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
   }
-  const anchorUnknown: unknown = JSON.parse(read.anchor_json ?? "null");
+  let anchorUnknown: unknown;
+  try {
+    anchorUnknown = read.anchor_json === null ? null : JSON.parse(read.anchor_json);
+  } catch {
+    return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
+  }
   if (anchorUnknown === null) return { ok: false, message: "枠が見つかりません。" };
   if (!isRow(anchorUnknown, eventId) || anchorUnknown.id !== slotId) {
     return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
@@ -100,7 +105,12 @@ export function selectSingleReservedReleaseSnapshot(
   const groupId = anchor.reservation_group_id?.trim() || null;
   if (!groupId) return { ok: true, rows: [anchor] };
 
-  const groupUnknown: unknown = JSON.parse(read.group_json ?? "[]");
+  let groupUnknown: unknown;
+  try {
+    groupUnknown = read.group_json === null ? [] : JSON.parse(read.group_json);
+  } catch {
+    return { ok: false, message: "指定した枠の状態が変わりました。再試行してください。" };
+  }
   if (!Array.isArray(groupUnknown) ||
       groupUnknown.length > MAX_SLOTS_PER_VIDEO + 1 ||
       groupUnknown.some(row => !isRow(row, eventId) ||
