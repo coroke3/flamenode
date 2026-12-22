@@ -46,7 +46,9 @@ export const personalEditPageRoutes = new Hono<AppEnv>().get("/:id", async (c) =
     return c.json({ kind: "no_access", message: decision.noticeIfBlocked, public_id: youtubeVideoId ?? video.id } satisfies EditPageResponse);
   }
   // The edit and switch-only DTOs both expose the complete attached-event/title list. Never return a partial list.
-  if (data.videoEventIds.length > MAX_EDIT_EVENTS) throw new Error("edit_event_read_limit_exceeded");
+  if (data.videoEventIds.length > MAX_EDIT_EVENTS || data.eventTitles.size > MAX_EDIT_EVENTS + 1) {
+    throw new Error("edit_event_read_limit_exceeded");
+  }
   const header = { id: video.id, title: video.title, visibility_status: video.visibility_status, youtube_video_id: youtubeVideoId };
   const events = Array.from(data.eventTitles, ([eventId, title]) => ({ id: eventId, title }));
   if (decision.canShowPrivilegeSwitchOnly) {

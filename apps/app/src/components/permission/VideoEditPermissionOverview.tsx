@@ -26,7 +26,10 @@ function describeSections(access: EditAccess) {
     }
     editableLabels.push(label);
     if (access.privilegeMode === "event") {
-      const title = (access.sectionEventSources?.[key]?.eventTitle ?? access.eventTitleForMode)?.trim();
+      const sources = access.sectionEventSources;
+      const sourceTitle =
+        sources && Object.hasOwn(sources, key) ? sources[key]?.eventTitle : undefined;
+      const title = (sourceTitle ?? access.eventTitleForMode)?.trim();
       if (title) eventTitles.add(title);
     }
   }

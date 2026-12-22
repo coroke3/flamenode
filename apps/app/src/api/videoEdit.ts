@@ -103,8 +103,13 @@ export function validEditCustomAnswers(answers: unknown, singlePage = false): bo
   if (singlePage && entries.length > 100) return false;
   const validText = (value: unknown): boolean =>
     typeof value === "string" && value.length > 0 && value.trim() === value;
-  return entries.every(([, answer]) =>
-    Array.isArray(answer) ? answer.every(validText) : validText(answer));
+  return entries.every(([, answer]) => {
+    if (!Array.isArray(answer)) return validText(answer);
+    for (let i = 0; i < answer.length; i += 1) {
+      if (!Object.hasOwn(answer, i) || !validText(answer[i])) return false;
+    }
+    return true;
+  });
 }
 
 // CURRENT readStagePermissionCustomAnswers and Hono stagePermissionInitialOf
@@ -118,16 +123,19 @@ export function validEditStageAnswers(raw: unknown): boolean {
   try {
     const receipt: unknown = JSON.parse(raw);
     if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
-        !("version" in receipt) || receipt.version !== 1 ||
-        !("answers" in receipt) || !Array.isArray(receipt.answers) ||
-        receipt.answers.length < 1 || receipt.answers.length > 4) return false;
+        !Object.hasOwn(receipt, "version") || (receipt as { version?: unknown }).version !== 1 ||
+        !Object.hasOwn(receipt, "answers")) return false;
+    const answers = (receipt as { answers?: unknown }).answers;
+    if (!Array.isArray(answers) || answers.length < 1 || answers.length > 4) return false;
     const validText = (value: unknown): boolean =>
       typeof value === "string" && value.length > 0 && value.trim() === value;
-    return receipt.answers.every(answer =>
-      answer !== null && typeof answer === "object" && !Array.isArray(answer) &&
-      typeof answer.id === "string" && answer.id.length > 0 && answer.id.length <= 64 &&
-      !/[^A-Za-z0-9_-]/.test(answer.id) &&
-      validText(answer.label) && validText(answer.value));
+    return answers.every((answer: unknown) => {
+      if (answer === null || typeof answer !== "object" || Array.isArray(answer)) return false;
+      const item = answer as { id?: unknown; label?: unknown; value?: unknown };
+      return typeof item.id === "string" && item.id.length > 0 && item.id.length <= 64 &&
+        !/[^A-Za-z0-9_-]/.test(item.id) &&
+        validText(item.label) && validText(item.value);
+    });
   } catch {
     return false;
   }
@@ -147,14 +155,22 @@ type EditOption = OptionsPage["eventOptions"][number];
 function validEditQuestionOption(option: EditOption): boolean {
   if (option.custom_questions.length > 18) return false;
   const ids = new Set<string>(), keys = new Set<string>();
-  for (const question of option.custom_questions) {
+  for (let qi = 0; qi < option.custom_questions.length; qi += 1) {
+    if (!Object.hasOwn(option.custom_questions, qi)) return false;
+    const question = option.custom_questions[qi];
+    if (!question || typeof question !== "object") return false;
     const key = question.question_key;
     if (question.event_id !== option.id || !question.is_active ||
         key === "stage_permission" || key.startsWith("stage_permission_") ||
         ids.has(question.id) || keys.has(key)) return false;
-    if (question.options.length > 50 ||
-        question.options.some(choice => !choice || choice.length > 200) ||
-        new Set(question.options).size !== question.options.length) return false;
+    if (!Array.isArray(question.options) || question.options.length > 50) return false;
+    const choices = new Set<string>();
+    for (let oi = 0; oi < question.options.length; oi += 1) {
+      if (!Object.hasOwn(question.options, oi)) return false;
+      const choice = question.options[oi];
+      if (typeof choice !== "string" || !choice || choice.length > 200 || choices.has(choice)) return false;
+      choices.add(choice);
+    }
     ids.add(question.id);
     keys.add(key);
   }
@@ -171,12 +187,14 @@ function validEditStageSettings(raw: unknown): boolean {
   try {
     const settings: unknown = JSON.parse(raw);
     if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
-        !("stage_permissions" in settings) || !Array.isArray(settings.stage_permissions) ||
-        settings.stage_permissions.length < 1 || settings.stage_permissions.length > 100) return false;
+        !Object.hasOwn(settings, "stage_permissions")) return false;
+    const stagePermissions = (settings as { stage_permissions?: unknown }).stage_permissions;
+    if (!Array.isArray(stagePermissions) || stagePermissions.length < 1 || stagePermissions.length > 100) return false;
     const ids = new Set<string>();
-    for (const row of settings.stage_permissions) {
-      if (!row || typeof row !== "object" || Array.isArray(row) ||
-          typeof row.id !== "string" ||
+    for (const rawRow of stagePermissions as unknown[]) {
+      if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) return false;
+      const row = rawRow as { id?: unknown; enabled?: unknown; required?: unknown; label?: unknown; description?: unknown; placeholder?: unknown };
+      if (typeof row.id !== "string" ||
           (row.id !== "stage_permission" && !row.id.startsWith("stage_permission_")) ||
           ids.has(row.id) ||
           typeof row.enabled !== "boolean" || typeof row.required !== "boolean" ||
@@ -194,11 +212,26 @@ function validEditStageSettings(raw: unknown): boolean {
 // the options producer refuses overflow beyond 100 existing attachments.
 // Missing legacy title rows remain valid linked IDs, not invented options.
 function attachmentInventory(attached: AttachedEvents): { linkedIds: Set<string>; titles: Map<string, string> } | null {
-  const linkedIds = new Set(attached.eventIds);
-  const titles = new Map(attached.events.map(event => [event.id, event.title]));
-  if (attached.eventIds.length > 101 || attached.events.length > 100 ||
-      linkedIds.size !== attached.eventIds.length || titles.size !== attached.events.length ||
-      [...titles.keys()].some(id => !id || !linkedIds.has(id))) return null;
+  if (!attached || typeof attached !== "object" ||
+      !Array.isArray(attached.eventIds) || !Array.isArray(attached.events) ||
+      attached.eventIds.length > 101 || attached.events.length > 100) return null;
+  const linkedIds = new Set<string>();
+  for (let i = 0; i < attached.eventIds.length; i += 1) {
+    if (!Object.hasOwn(attached.eventIds, i)) return null;
+    const id = attached.eventIds[i];
+    if (typeof id !== "string" || !id || linkedIds.has(id)) return null;
+    linkedIds.add(id);
+  }
+  const titles = new Map<string, string>();
+  for (let i = 0; i < attached.events.length; i += 1) {
+    if (!Object.hasOwn(attached.events, i)) return null;
+    const event = attached.events[i];
+    if (!event || typeof event !== "object" ||
+        typeof event.id !== "string" || !event.id ||
+        !linkedIds.has(event.id) || titles.has(event.id) ||
+        typeof event.title !== "string") return null;
+    titles.set(event.id, event.title);
+  }
   return { linkedIds, titles };
 }
 
@@ -239,9 +272,17 @@ export function validEditPickerOptions(page: OptionsPage, creatorXId?: string | 
   // projection always do. Null/empty is a known absence, not an unknown ID.
   if (creatorXId !== undefined && !creatorXId &&
       (page.iconCandidates.length || page.channelCandidates.length)) return false;
-  return [page.iconCandidates, page.channelCandidates].every(values =>
-    values.length <= 24 && values.every(value => value.length > 0) &&
-    new Set(values).size === values.length);
+  return [page.iconCandidates, page.channelCandidates].every(values => {
+    if (values.length > 24) return false;
+    const seen = new Set<string>();
+    for (let i = 0; i < values.length; i += 1) {
+      if (!Object.hasOwn(values, i)) return false;
+      const value = values[i];
+      if (typeof value !== "string" || value.length === 0 || seen.has(value)) return false;
+      seen.add(value);
+    }
+    return true;
+  });
 }
 
 // Keep cursor validation and accumulation together so only a complete traversal can publish options.

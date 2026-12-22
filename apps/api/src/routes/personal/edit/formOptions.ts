@@ -243,12 +243,24 @@ function stagePermissionInitialOf(video: VideoAccessRow, videoEventIds: readonly
   if (questions.length === 0) return null;
   const answers = armOf<{ question_id: string; answer_text: string | null }>(arms, "stans");
   if (answers.length > MAX_STAGE_ANSWER_ROWS) throw new Error("video_stage_answer_read_limit_exceeded");
-  const answerByQuestionId = new Map(answers.map((answer) => [answer.question_id, answer.answer_text ?? ""] as const));
+  const answerByQuestionId = new Map(
+    answers.map((answer) => [answer.question_id, typeof answer.answer_text === "string" ? answer.answer_text : ""] as const),
+  );
+  const eventRankById = new Map(eventIds.map((eventId, index) => [eventId, index] as const));
   const cleaned = questions
     .filter((question) => question.is_active === 1)
-    .sort((a, b) =>
-      a.event_id === b.event_id ? a.sort_order - b.sort_order : eventIds.indexOf(a.event_id) - eventIds.indexOf(b.event_id),
-    )
+    .sort((a, b) => {
+      if (a.event_id === b.event_id) {
+        const aFinite = Number.isFinite(a.sort_order);
+        const bFinite = Number.isFinite(b.sort_order);
+        if (aFinite !== bFinite) return aFinite ? -1 : 1;
+        if (!aFinite) return 0;
+        return a.sort_order < b.sort_order ? -1 : a.sort_order > b.sort_order ? 1 : 0;
+      }
+      const aRank = eventRankById.get(a.event_id) ?? eventIds.length;
+      const bRank = eventRankById.get(b.event_id) ?? eventIds.length;
+      return aRank - bRank;
+    })
     .map((question) => ({
       id: cleanId(question.question_key),
       label: cleanText(question.label, DEFAULT_STAGE_LABEL),
@@ -263,9 +275,10 @@ function customAnswersOf(rows: readonly AnswerRow[]): Record<string, string | st
   const out: Record<string, string | string[]> = {};
   for (const row of rows) {
     const key = `${row.event_id}:${row.question_key}`;
-    if (row.answer_json?.trim()) {
+    const answerJson = typeof row.answer_json === "string" ? row.answer_json.trim() : "";
+    if (answerJson) {
       try {
-        const parsed = JSON.parse(row.answer_json) as unknown;
+        const parsed = JSON.parse(answerJson) as unknown;
         if (Array.isArray(parsed)) {
           out[key] = parsed
             .filter((value): value is string => typeof value === "string")
@@ -277,7 +290,8 @@ function customAnswersOf(rows: readonly AnswerRow[]): Record<string, string | st
         // CURRENT: an invalid answer JSON is treated as empty and the text answer is used.
       }
     }
-    if (row.answer_text?.trim()) out[key] = row.answer_text.trim();
+    const answerText = typeof row.answer_text === "string" ? row.answer_text.trim() : "";
+    if (answerText) out[key] = answerText;
   }
   return out;
 }

@@ -8,9 +8,22 @@ interface Props {
 }
 
 // Keep the CURRENT management card's markup together to preserve its message and layout order.
+function encodeVideoPathSegment(videoId: string): string {
+  const normalized = videoId.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    "\uFFFD",
+  );
+  if (normalized === ".") return "%2E";
+  if (normalized === "..") return "%2E%2E";
+  return encodeURIComponent(normalized);
+}
+
 export function VideoEditPermissionSummary({ videoId, summary, privilegeMode }: Props): React.ReactElement {
-  const privilegedQuery = privilegeMode === "normal" ? "" : `?privileged=${privilegeMode}`;
-  const manageHref = `/dashboard/edit/${encodeURIComponent(videoId)}/permissions${privilegedQuery}`;
+  const privilegedQuery =
+    privilegeMode === "admin" || privilegeMode === "event"
+      ? `?privileged=${encodeURIComponent(privilegeMode)}`
+      : "";
+  const manageHref = `/dashboard/edit/${encodeVideoPathSegment(videoId)}/permissions${privilegedQuery}`;
   const showWarning = summary.warnings.some((warning) => warning.tone === "warning");
 
   return (
@@ -59,9 +72,9 @@ export function VideoEditPermissionSummary({ videoId, summary, privilegeMode }: 
           </p>
         ) : null}
 
-        {summary.warnings.map((warning) => (
+        {summary.warnings.map((warning, index) => (
           <div
-            key={warning.title}
+            key={`${warning.tone}:${warning.title}:${index}`}
             role="status"
             style={{
               padding: "8px 10px",

@@ -321,7 +321,17 @@ export function editStatementSql(scope: EditScope, extra?: EditStatementExtra): 
 
 /** CURRENT approvedXIdsWhere's id normalisation (trim, drop empties, unique). */
 export function approvedIdsJson(ids: readonly string[]): string {
-  return JSON.stringify(Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean))));
+  const unique = new Set<string>();
+  if (Array.isArray(ids)) {
+    for (let i = 0; i < ids.length; i += 1) {
+      if (!Object.hasOwn(ids, i)) continue;
+      const id = ids[i];
+      if (typeof id !== "string") continue;
+      const trimmed = id.trim();
+      if (trimmed) unique.add(trimmed);
+    }
+  }
+  return JSON.stringify(Array.from(unique));
 }
 
 /** Parses the `(k, j)` rows of a data statement: every selected `j` is ONE json_object <= 64 KiB; total row count is bounded by `maxRows`. */
@@ -330,13 +340,28 @@ export function parseDataRows(
   maxRows: number,
   includeArm?: (arm: string) => boolean,
 ): ArmRows {
+  if (!Array.isArray(results)) throw new Error("edit_rows_invalid");
+  if (!Number.isSafeInteger(maxRows) || maxRows < 0) throw new Error("edit_max_rows_invalid");
   if (results.length > maxRows) throw new Error("edit_rows_exceeded");
   const arms: ArmRows = new Map();
-  for (const row of results) {
+  for (let i = 0; i < results.length; i += 1) {
+    if (!Object.hasOwn(results, i)) throw new Error("edit_row_invalid");
+    const row = results[i];
+    if (row === null || typeof row !== "object" || typeof row.k !== "string") {
+      throw new Error("edit_row_invalid");
+    }
     if (includeArm && !includeArm(row.k)) continue;
-    if (!isJsonColumnWithinBytes(row.j)) throw new Error("json_column_invalid");
+    if (typeof row.j !== "string" || !isJsonColumnWithinBytes(row.j)) {
+      throw new Error("json_column_invalid");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.j);
+    } catch {
+      throw new Error("json_column_invalid");
+    }
     const list = arms.get(row.k) ?? [];
-    list.push(JSON.parse(row.j) as Record<string, unknown>);
+    list.push(parsed as Record<string, unknown>);
     arms.set(row.k, list);
   }
   return arms;
@@ -366,14 +391,17 @@ function hasCompleteSoftwareLabels(arms: ArmRows): boolean {
 export function editDataOf(arms: ArmRows): EditData {
   const of = <T>(key: string) => (arms.get(key) ?? []) as T[];
   const one = <T>(key: string) => (of<T>(key)[0] ?? null) as T | null;
-  const staffMeta = one<{ complete: number }>("staff_meta");
-  if (staffMeta?.complete !== 1) throw new Error("edit_staff_read_limit_exceeded");
+  const staffMetaRows = of<{ complete: number }>("staff_meta");
+  if (staffMetaRows.length !== 1 || staffMetaRows[0]?.complete !== 1) {
+    throw new Error("edit_staff_read_limit_exceeded");
+  }
   const mine = one<{ has_edit: number; no_edit: number }>("mine");
   const videoEventRows = of<{ id: string }>("vevent");
   return {
     video: one<VideoRow>("video"),
     videoEventIds: videoEventRows.map((r) => r.id),
     eventTitles: new Map(of<{ id: string; title: string }>("etitle")
+      .slice()
       .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
       .map((r) => [r.id, r.title] as const)),
     members: of<MemberRow>("member"),

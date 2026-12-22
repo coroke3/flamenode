@@ -311,9 +311,20 @@ export function decideEditPage(args: {
  * (video_members_video_can_edit_idx) yields can_edit ASC, rowid, which is restored here. The SQL reads editors first
  * (can_edit DESC) so that a list cut at 100 rows keeps the editors.
  */
+function compareFiniteAsc(a: number, b: number): number {
+  const aFinite = Number.isFinite(a);
+  const bFinite = Number.isFinite(b);
+  if (aFinite !== bFinite) return aFinite ? -1 : 1;
+  if (!aFinite) return 0;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function collabSubjectsOf(rows: readonly CollabRow[]): Array<EditCollabSubject> {
   const byXId = new Map<string, EditCollabSubject>();
-  for (const row of [...rows].sort((x, y) => x.can_edit - y.can_edit || x.rid - y.rid)) {
+  const sortedRows = rows
+    .filter((row): row is CollabRow => row != null)
+    .sort((x, y) => compareFiniteAsc(x.can_edit, y.can_edit) || compareFiniteAsc(x.rid, y.rid));
+  for (const row of sortedRows) {
     if (row.is_public_member !== 1 && row.can_edit !== 1) continue;
     const xid = normalizeXId(row.x_user_id);
     if (!xid) continue;
@@ -334,7 +345,7 @@ export function collabSubjectsOf(rows: readonly CollabRow[]): Array<EditCollabSu
 
 /** CURRENT computeEditPermissionSummary. */
 export function editPermissionSummary(subjects: ReadonlyArray<EditCollabSubject>): EditCollabSummary {
-  const editors = subjects.filter((subject) => subject.can_edit === 1);
+  const editors = Array.isArray(subjects) ? subjects.filter((subject): subject is EditCollabSubject => subject != null && subject.can_edit === 1) : [];
   const names: string[] = [];
   let unlinkedEditorCount = 0;
   let notifiableEditorCount = 0;
