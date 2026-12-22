@@ -206,7 +206,15 @@ slotViewerOverlayRoutes.get("/:id/slots/viewer-overlay", async (c) => {
 
   const sessionUser = c.get("user");
   const sessionState = c.get("sessionState");
-  const db = c.env.DB;
+  let db: D1Database | undefined;
+  try {
+    db = c.env?.DB;
+  } catch {
+    db = undefined;
+  }
+  if (!db) {
+    return c.json({ error: "viewer_overlay_unavailable" }, 503);
+  }
 
   let event: EventRow | null;
   try {
@@ -214,7 +222,7 @@ slotViewerOverlayRoutes.get("/:id/slots/viewer-overlay", async (c) => {
     const slotsViewerId = sessionUser && sessionUser.is_banned !== 1 ? sessionUser.id : null;
     event = await eventStatement(db, eventId, slotsViewerId).first<EventRow>();
   } catch {
-    console.error("[slot-viewer-overlay] request failed");
+    try { console.error("[slot-viewer-overlay] request failed"); } catch { /* best effort */ }
     return c.json({ error: "viewer_overlay_unavailable" }, 503);
   }
   if (!event) return c.json({ error: "event_not_found" }, 404);
@@ -240,7 +248,7 @@ slotViewerOverlayRoutes.get("/:id/slots/viewer-overlay", async (c) => {
     operatorStaffRows = parseJsonColumn<StaffPermissionRow[]>(row.event_staff, []);
     if (operatorStaffRows.length > MAX_OPERATOR_STAFF_ROWS) throw new Error("event_staff_over_limit");
   } catch {
-    console.error("[slot-viewer-overlay] viewer load failed");
+    try { console.error("[slot-viewer-overlay] viewer load failed"); } catch { /* best effort */ }
     return c.json(emptySlotViewerOverlay(true));
   }
 
@@ -268,7 +276,7 @@ slotViewerOverlayRoutes.get("/:id/slots/viewer-overlay", async (c) => {
     // More than the cap: fail closed with the CURRENT "unavailable for this viewer" shape.
     if (slotRows.length > MAX_VIEWER_SLOTS) throw new Error("slots_over_limit");
   } catch {
-    console.error("[slot-viewer-overlay] viewer slots over bound");
+    try { console.error("[slot-viewer-overlay] viewer slots over bound"); } catch { /* best effort */ }
     return c.json(unavailableForViewer());
   }
 

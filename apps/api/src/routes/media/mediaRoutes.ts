@@ -113,7 +113,7 @@ mediaRoutes.get("/slot-submission-icon/:slotId", async (c) => {
     }
     return serveSlotSubmissionIconRow({ BUCKET }, probe.row, viewer, c.req.raw, options);
   } catch {
-    console.error("[slot-submission-icon] media read failed");
+    try { console.error("[slot-submission-icon] media read failed"); } catch { /* best effort */ }
     return unavailable("Media temporarily unavailable");
   }
 });

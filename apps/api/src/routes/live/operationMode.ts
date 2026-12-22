@@ -387,16 +387,33 @@ function remember(mode: OperationMode): OperationMode {
   return mode;
 }
 
+function getOperationModeDbBinding(env: OperationModeEnv): D1Database | undefined {
+  try {
+    return env?.DB;
+  } catch {
+    return undefined;
+  }
+}
+
+function getForceStaticOnlyBinding(env: OperationModeEnv): string | undefined {
+  try {
+    return env?.FORCE_STATIC_ONLY;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function resolvePublicOperationMode(
   env: OperationModeEnv,
   options: { allowD1?: boolean } = {},
 ): Promise<OperationMode> {
-  if (isForceStaticOnlyEnv(env.FORCE_STATIC_ONLY)) return remember("static_only");
+  if (isForceStaticOnlyEnv(getForceStaticOnlyBinding(env))) return remember("static_only");
   if (isolateMode.mode && Date.now() < isolateMode.expiresAt) return isolateMode.mode;
   const fromKv = await readKvMode(getOperationModeKvBinding(env));
   if (fromKv) return remember(fromKv);
-  if (options.allowD1 && env.DB) {
-    const fromD1 = await readD1Mode(env.DB);
+  const db = options.allowD1 ? getOperationModeDbBinding(env) : undefined;
+  if (db) {
+    const fromD1 = await readD1Mode(db);
     if (fromD1) return remember(fromD1);
   }
   return remember("normal");

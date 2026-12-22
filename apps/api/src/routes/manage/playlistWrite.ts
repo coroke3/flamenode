@@ -120,7 +120,7 @@ playlistWriteRoutes.post("/sync", async (c) => {
     // No raw D1 error or SQL is exposed in response, logs, or audit. Body is
     // CURRENT's single failure message; a lease race (changes() assertion) is
     // 409, any other failure (D1 outage, driver error) is 503.
-    console.error("[MIG-0655] playlist sync request failed");
+    try { console.error("[MIG-0655] playlist sync request failed"); } catch { /* best effort */ }
     return c.json({ ok: false, message: GENERIC_FAILURE }, isWriteConflict(error) ? 409 : 503);
   }
 });
@@ -289,7 +289,7 @@ playlistWriteRoutes.put("/", async (c) => {
   } catch (error) {
     // CURRENT's single failure message; UNIQUE playlist / lease race -> 409,
     // anything else (D1 outage, driver error) -> 503. No driver text leaks.
-    console.error("[MIG-0655] playlist settings save failed");
+    try { console.error("[MIG-0655] playlist settings save failed"); } catch { /* best effort */ }
     return c.json({ ok: false, message: SETTINGS_FAILURE }, isWriteConflict(error) ? 409 : 503);
   }
 });

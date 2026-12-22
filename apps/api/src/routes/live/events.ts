@@ -238,7 +238,7 @@ export async function handleLiveApiGet(
   } catch {
     // D1/provider exceptions can include private SQL and request identifiers.
     // Do not serialize untrusted exception objects into persistent logs.
-    console.error("[live-api] GET failed");
+    try { console.error("[live-api] GET failed"); } catch { /* best effort */ }
     return jsonError(
       "live_api_error",
       "ライブデータの取得に失敗しました。しばらくしてから再度お試しください。",

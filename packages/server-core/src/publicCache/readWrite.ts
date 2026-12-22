@@ -57,6 +57,9 @@ async function boundedBody(response: Response): Promise<string | null> {
       }
       chunks.push(value);
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }
@@ -96,10 +99,12 @@ export function writePublicJsonCacheBestEffort(
     if (!Number.isFinite(ttlSeconds)) return;
     if (PUBLIC_CACHE_UTF8_ENCODER.encode(serialized).byteLength > PUBLIC_JSON_CACHE_MAX_BYTES) return;
     const ttl = Math.max(1, Math.floor(ttlSeconds));
-    const put = host.cache.put(jsonCacheRequest(key), new Response(serialized, {
-      headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}` },
-    }));
-    host.waitUntil(put.catch(() => undefined));
+    const put = Promise.resolve()
+      .then(() => host.cache.put(jsonCacheRequest(key), new Response(serialized, {
+        headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}` },
+      })))
+      .catch(() => undefined);
+    host.waitUntil(put);
   } catch {
     // Cache API failures do not take down an otherwise valid public export.
   }
