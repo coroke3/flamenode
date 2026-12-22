@@ -68,15 +68,21 @@ export function parseAdminVideoMembersHttpInput(
   if (values.length > 16) {
     return { ok: false, message: INVALID_INPUT };
   }
+  const safeValues: string[] = [];
   for (let i = 0; i < values.length; i += 1) {
-    if (!Object.hasOwn(values, i) || typeof values[i] !== "string" || (values[i] as string).length > 64) {
+    if (!Object.hasOwn(values, i)) {
       return { ok: false, message: INVALID_INPUT };
     }
+    const value = values[i];
+    if (typeof value !== "string" || value.length > 64) {
+      return { ok: false, message: INVALID_INPUT };
+    }
+    safeValues.push(value);
   }
 
   const formData = new FormData();
   formData.set("video_id", pathVideoId);
-  for (const value of values as string[]) formData.append("is_collab", value);
+  for (const value of safeValues) formData.append("is_collab", value);
   if (typeof membersJson === "string") formData.set("members_json", membersJson);
   return { ok: true, formData };
 }

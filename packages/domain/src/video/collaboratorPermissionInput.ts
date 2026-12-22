@@ -79,16 +79,29 @@ export function prepareCollaboratorPermissionIntents(
   | { ok: false; message: string } {
   // Future Hono callers must not bypass the Zod array cap after alias resolution.
   // Bound the work before creating Maps/normalizing hostile oversized inputs.
+  if (!Array.isArray(canonicalIntents)) {
+    return { ok: false, message: "有効な X ID を指定してください。" };
+  }
   if (canonicalIntents.length > MAX_COLLABORATOR_PERMISSION_BATCH) {
     return { ok: false, message: "権限指定が多すぎます。" };
   }
   const intents = new Map<string, { displayName: string; intent: "on" | "off" }>();
   const duplicateXids = new Set<string>();
-  for (const item of canonicalIntents) {
-    if (!item || typeof item !== "object" || typeof item.x_user_id !== "string") {
+  for (let i = 0; i < canonicalIntents.length; i += 1) {
+    if (!Object.hasOwn(canonicalIntents, i)) {
       return { ok: false, message: "有効な X ID を指定してください。" };
     }
-    const xid = normalizeXId(item.x_user_id);
+    const item = canonicalIntents[i];
+    if (!item || typeof item !== "object") {
+      return { ok: false, message: "有効な X ID を指定してください。" };
+    }
+    const rawXId = item.x_user_id;
+    const rawDisplayName = item.display_name;
+    const intent = item.intent;
+    if (typeof rawXId !== "string" || (intent !== "on" && intent !== "off")) {
+      return { ok: false, message: "有効な X ID を指定してください。" };
+    }
+    const xid = normalizeXId(rawXId);
     if (!xid || !isCanonicalXId(xid)) {
       return { ok: false, message: "有効な X ID を指定してください。" };
     }
@@ -96,10 +109,10 @@ export function prepareCollaboratorPermissionIntents(
       duplicateXids.add(xid);
       continue;
     }
-    const displayName = typeof item.display_name === "string" ? item.display_name.trim() : "";
+    const displayName = typeof rawDisplayName === "string" ? rawDisplayName.trim() : "";
     intents.set(xid, {
       displayName: displayName || `@${xid}`,
-      intent: item.intent,
+      intent,
     });
   }
   if (duplicateXids.size > 0) {
@@ -120,14 +133,19 @@ export function parseVideoCollaboratorDeleteInput(input: {
 }):
   | { ok: true; videoId: string; xUserId: string }
   | { ok: false; message: string } {
+  if (!input || typeof input !== "object") {
+    return { ok: false, message: "video_id と有効な X ID が必要です。" };
+  }
+  const rawVideoId = input.video_id;
+  const rawXUserId = input.x_user_id;
   if (
-    (input.video_id !== null && input.video_id !== undefined && (typeof input.video_id === "object" || typeof input.video_id === "symbol")) ||
-    (input.x_user_id !== null && input.x_user_id !== undefined && (typeof input.x_user_id === "object" || typeof input.x_user_id === "symbol"))
+    (rawVideoId !== null && rawVideoId !== undefined && (typeof rawVideoId === "object" || typeof rawVideoId === "symbol")) ||
+    (rawXUserId !== null && rawXUserId !== undefined && (typeof rawXUserId === "object" || typeof rawXUserId === "symbol"))
   ) {
     return { ok: false, message: "video_id と有効な X ID が必要です。" };
   }
-  const videoId = String(input.video_id ?? "").trim();
-  const rawXId = String(input.x_user_id ?? "").trim();
+  const videoId = String(rawVideoId ?? "").trim();
+  const rawXId = String(rawXUserId ?? "").trim();
   // Match upsert/batch body bounds before X-ID normalization or
   // permission-specific D1 lookups. The outer writeGuard may read D1 first.
   // Preserve the legacy failure message and normal FormData coercion.
