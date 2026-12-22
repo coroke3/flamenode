@@ -53,6 +53,31 @@ export type LegacyImportReadResult =
       };
     };
 
+function utf8ByteLengthUpTo(text: string, limit: number): number {
+  if (text.length > limit) return limit + 1;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > limit) return bytes;
+  }
+  return bytes;
+}
+
 export async function readLegacyImportPreviewFiles(args: {
   formData: FormData;
   files: readonly LegacyImportFileLike[];
@@ -75,7 +100,6 @@ export async function readLegacyImportPreviewFiles(args: {
 
   let declaredTotalBytes = 0;
   let actualTotalBytes = 0;
-  const encoder = new TextEncoder();
   const parsed: LegacyImportParsedFile[] = [];
   const fileRanges: LegacyImportFileRange[] = [];
   for (const file of args.files) {
@@ -90,7 +114,7 @@ export async function readLegacyImportPreviewFiles(args: {
     };
     try {
       const content = await file.text();
-      const actualBytes = encoder.encode(content).byteLength;
+      const actualBytes = utf8ByteLengthUpTo(content, LEGACY_IMPORT_MAX_FILE_BYTES);
       if (actualBytes > LEGACY_IMPORT_MAX_FILE_BYTES) {
         return {
           ok: false,
