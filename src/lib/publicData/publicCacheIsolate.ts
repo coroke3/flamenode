@@ -47,7 +47,7 @@ function deleteEntry(r2Key: string): void {
 
 function pruneExpiredEntries(nowMs: number): void {
   for (const [r2Key, entry] of isolateJsonCache) {
-    if (nowMs < entry.createdAtMs || entry.expiresAtMs <= nowMs || isPromiseLike(entry.value)) {
+    if (nowMs < entry.createdAtMs || entry.expiresAtMs <= nowMs) {
       deleteEntry(r2Key);
     }
   }
@@ -68,9 +68,8 @@ export function readPublicJsonIsolateCache(
   pruneExpiredEntries(nowMs);
   const entry = isolateJsonCache.get(r2Key);
   if (!entry) return null;
-  deleteEntry(r2Key);
+  isolateJsonCache.delete(r2Key);
   isolateJsonCache.set(r2Key, entry);
-  isolateJsonCacheBytes += entry.byteWeight;
   try {
     // An isolate serves concurrent requests. Never expose its mutable JSON
     // snapshot to a caller that can change the next request's cache hit.
@@ -150,6 +149,16 @@ export function writePublicJsonIsolateCache(
     deleteEntry(r2Key);
     return;
   }
+  commitIsolateEntry(r2Key, snapshot, byteWeight, nowMs, expiresAtMs);
+}
+
+function commitIsolateEntry(
+  r2Key: string,
+  snapshot: unknown,
+  byteWeight: number,
+  nowMs: number,
+  expiresAtMs: number,
+): void {
   deleteEntry(r2Key);
   while (
     isolateJsonCache.size >= PUBLIC_JSON_ISOLATE_CACHE_MAX_ENTRIES ||
@@ -165,6 +174,53 @@ export function writePublicJsonIsolateCache(
     byteWeight,
   });
   isolateJsonCacheBytes += byteWeight;
+}
+
+export function writePublicJsonIsolateCacheSerialized(
+  r2Key: string,
+  serialized: string,
+  ttlSeconds: number,
+  nowMs = Date.now(),
+): number | null {
+  if (typeof serialized !== "string" || !Number.isSafeInteger(nowMs) || nowMs < 0) {
+    deleteEntry(r2Key);
+    return null;
+  }
+  pruneExpiredEntries(nowMs);
+  if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+    deleteEntry(r2Key);
+    return null;
+  }
+  const ttlSec = Math.min(
+    PUBLIC_JSON_ISOLATE_CACHE_MAX_TTL_SEC,
+    Math.max(1, Math.floor(ttlSeconds)),
+  );
+  const expiresAtMs = nowMs + ttlSec * 1000;
+  if (!Number.isSafeInteger(expiresAtMs)) {
+    deleteEntry(r2Key);
+    return null;
+  }
+  const byteWeight = utf8ByteLengthUpTo(
+    serialized,
+    PUBLIC_JSON_ISOLATE_CACHE_MAX_ENTRY_BYTES,
+  );
+  if (byteWeight === null || byteWeight <= 0) {
+    deleteEntry(r2Key);
+    return null;
+  }
+  let snapshot: unknown;
+  try {
+    snapshot = JSON.parse(serialized);
+  } catch {
+    deleteEntry(r2Key);
+    return null;
+  }
+  if (snapshot == null) {
+    deleteEntry(r2Key);
+    return null;
+  }
+  commitIsolateEntry(r2Key, snapshot, byteWeight, nowMs, expiresAtMs);
+  return byteWeight;
 }
 
 export function deletePublicJsonIsolateCache(r2Key: string): void {

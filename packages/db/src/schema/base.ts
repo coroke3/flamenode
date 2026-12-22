@@ -431,7 +431,6 @@ export const eventStaff = sqliteTable(
       t.event_id,
       t.user_id,
     ),
-    byEvent: index("event_staff_event_idx").on(t.event_id),
     ownerLookup: index("event_staff_event_preset_idx").on(
       t.event_id,
       t.permission_preset,
@@ -559,11 +558,9 @@ export const videos = sqliteTable("videos", {
     .notNull()
     .default(sql`(unixepoch())`),
 }, (t) => ({
-  visibilityStatusIdx: index("videos_visibility_status_idx").on(t.visibility_status),
   scheduledIdx: index("videos_scheduled_idx").on(t.scheduled_time),
   primaryEventIdx: index("videos_primary_event_idx").on(t.primary_event_id),
   submittedByIdx: index("videos_submitted_by_idx").on(t.submitted_by_user_id),
-  creatorXIdx: index("videos_creator_x_idx").on(t.creator_x_user_id),
   youtubeIdIdx: index("videos_youtube_id_idx").on(t.youtube_video_id),
   // posting/youtube-id-and-active-x:
   //   同時投稿レース対策。createFreeVideo / submitSlotVideo / updateVideo は
@@ -1241,13 +1238,8 @@ export const videoCustomAnswers = sqliteTable(
     primaryKey: primaryKey({
       columns: [t.video_id, t.event_id, t.question_id],
     }),
-    videoIdx: index("video_custom_answers_video_idx").on(t.video_id),
     eventIdx: index("video_custom_answers_event_idx").on(t.event_id),
     questionIdx: index("video_custom_answers_question_idx").on(t.question_id),
-    videoEventIdx: index("video_custom_answers_video_event_idx").on(
-      t.video_id,
-      t.event_id,
-    ),
   }),
 );
 

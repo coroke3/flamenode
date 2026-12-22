@@ -286,7 +286,6 @@ export const eventStaff = sqliteTable(
       t.event_id,
       t.x_user_id,
     ),
-    byEvent: index("event_staff_event_idx").on(t.event_id),
     byXUser: index("event_staff_x_event_idx").on(t.x_user_id, t.event_id),
     ownerLookup: index("event_staff_event_preset_idx").on(
       t.event_id,
@@ -355,15 +354,11 @@ export const videos = sqliteTable(
     updated_at: integer("updated_at").notNull().default(sql`(unixepoch())`),
   },
   (t) => ({
-    visibilityStatusIdx: index("videos_visibility_status_idx").on(
-      t.visibility_status,
-    ),
     scheduledIdx: index("videos_scheduled_idx").on(t.scheduled_time),
     primaryEventIdx: index("videos_primary_event_idx").on(t.primary_event_id),
     submittedByIdx: index("videos_submitted_by_idx").on(
       t.submitted_by_user_id,
     ),
-    creatorXIdx: index("videos_creator_x_idx").on(t.creator_x_user_id),
     youtubeIdIdx: index("videos_youtube_id_idx").on(t.youtube_video_id),
     publicScheduledIdx: index("videos_public_scheduled_idx").on(
       t.visibility_status,

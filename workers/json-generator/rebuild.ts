@@ -514,9 +514,12 @@ async function putJson(
   target?: ArtifactTarget,
   signal?: RebuildSignal,
   preSerialized?: string,
+  alreadyValidated = false,
 ): Promise<void> {
   throwIfAborted(signal);
-  assertNoForbiddenPublicKeys(body);
+  if (!alreadyValidated) {
+    assertNoForbiddenPublicKeys(body);
+  }
   const { contentHash } = await putJsonArtifact(env, key, body, {
     cacheControl,
     deduplicate: true,
@@ -542,9 +545,12 @@ async function putJsonUntracked(
   cacheControl: string,
   signal?: RebuildSignal,
   preSerialized?: string,
+  alreadyValidated = false,
 ): Promise<PendingStaticArtifact> {
   throwIfAborted(signal);
-  assertNoForbiddenPublicKeys(body);
+  if (!alreadyValidated) {
+    assertNoForbiddenPublicKeys(body);
+  }
   const { contentHash } = await putJsonArtifact(env, key, body, {
     cacheControl,
     deduplicate: false,
@@ -1118,8 +1124,12 @@ export async function ensureDailyTopNostalgicShuffle(
   try {
     throwIfAborted(signal);
     const now = Math.floor(Date.now() / 1000);
+    if (!env.KV || typeof env.KV.get !== "function") {
+      return 0;
+    }
     const dayKey = jstDayKey(now);
     const lastDay = await env.KV.get(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY);
+    throwIfAborted(signal);
     if (lastDay === dayKey) {
       return 0;
     }
@@ -3349,6 +3359,7 @@ async function rebuildUsersIndex(env: Env, signal?: RebuildSignal): Promise<void
     { targetType: "users_index", targetId: "global" },
     signal,
     serialized,
+    true,
   );
 
   const iconMap = buildPublicXIconMapPayloadFromProjection(sources, now);

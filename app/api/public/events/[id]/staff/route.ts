@@ -173,8 +173,9 @@ export async function GET(
   );
 
   let rawArtifact: unknown;
+  let object: Awaited<ReturnType<typeof bucket.get>> = null;
   try {
-    const object = await bucket.get(eventBaseObjectKey(eventId));
+    object = await bucket.get(eventBaseObjectKey(eventId));
     if (!object) return unavailable(request, "public_data_unavailable");
     if (
       !Number.isSafeInteger(object.size) ||
@@ -186,6 +187,7 @@ export async function GET(
     }
     rawArtifact = await object.json();
   } catch {
+    await cancelR2BodyBestEffort(object);
     return unavailable(request, "public_data_unavailable");
   }
 

@@ -51,7 +51,22 @@ export function UsersIndexIsland({ initial, unavailable, indexUrl }: UsersIndexI
         return response.json() as Promise<unknown>;
       })
       .then((entries) => {
-        if (!Array.isArray(entries)) throw new Error("invalid_users_index_payload");
+        const isUsersIndexEntry = (entry: unknown): entry is StaticUsersIndexEntry => {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+          const row = entry as Record<string, unknown>;
+          return (
+            typeof row.x_id === "string" &&
+            typeof row.x_name === "string" &&
+            (row.icon_url === null || typeof row.icon_url === "string") &&
+            typeof row.personal_count === "number" && Number.isFinite(row.personal_count) &&
+            typeof row.collab_count === "number" && Number.isFinite(row.collab_count) &&
+            typeof row.total_works === "number" && Number.isFinite(row.total_works) &&
+            typeof row.sort_score === "number" && Number.isFinite(row.sort_score)
+          );
+        };
+        if (!Array.isArray(entries) || !entries.every(isUsersIndexEntry)) {
+          throw new Error("invalid_users_index_payload");
+        }
         if (!cancelled) {
           setState({
             q,

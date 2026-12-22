@@ -13,6 +13,7 @@ import {
   PUBLIC_JSON_ISOLATE_CACHE_MAX_TTL_SEC,
   readPublicJsonIsolateCache,
   writePublicJsonIsolateCache,
+  writePublicJsonIsolateCacheSerialized,
 } from "./publicCacheIsolate";
 import {
   publicJsonCacheFreshness,
@@ -205,23 +206,13 @@ export function writePublicJsonCacheBestEffort(
     }
     // Normalize at the write boundary, even for direct callers that bypass the loader.
     const safeTtl = publicJsonCacheRetentionTtl(ttlSeconds);
-    const isolateByteWeight = utf8ByteLengthUpTo(
-      serialized,
-      PUBLIC_JSON_ISOLATE_CACHE_MAX_ENTRY_BYTES,
-    );
     // 大きいpayloadはCache APIには残せるが、isolateには集約保持しない。
     // A rejected replacement must not leave a previous same-key snapshot readable.
-    if (!options?.bypassIsolate) {
-      if (isolateByteWeight === null) {
-        deletePublicJsonIsolateCache(r2Key);
-      } else {
-        // Cache API serves JSON.parse(serialized), not the source object. A
-        // toJSON() method or non-finite number can change that representation.
-        // Cache the same JSON value in the isolate to avoid inconsistent reads.
-        const parsedPayload: unknown = JSON.parse(serialized);
-        writePublicJsonIsolateCache(r2Key, parsedPayload, safeTtl, isolateByteWeight);
-      }
-    }
+    // writePublicJsonIsolateCacheSerialized は serialized 文字列を1回だけ UTF-8 計測・
+    // JSON.parse して isolate へ格納し、二重 stringify/parse を防ぐ。
+    const isolateByteWeight = options?.bypassIsolate
+      ? null
+      : writePublicJsonIsolateCacheSerialized(r2Key, serialized, safeTtl);
 
     // Cloudflare requires async work that outlives the response to be awaited
     // or registered with waitUntil. Resolve the execution context before
@@ -232,7 +223,11 @@ export function writePublicJsonCacheBestEffort(
 
     // Cache miss/R2 hit時だけ通るbackground write。readerと同じUTF-8 byte上限を
     // allocation-freeに数え、巨大entryをCache APIへ渡さない。
-    if (utf8ByteLengthExceeds(serialized, PUBLIC_JSON_CACHE_MAX_BYTES)) return;
+    // isolate 書き込み済みなら PUBLIC_JSON_ISOLATE_CACHE_MAX_ENTRY_BYTES <= PUBLIC_JSON_CACHE_MAX_BYTES が確定済み。
+    if (
+      (isolateByteWeight === null || isolateByteWeight > PUBLIC_JSON_CACHE_MAX_BYTES) &&
+      utf8ByteLengthExceeds(serialized, PUBLIC_JSON_CACHE_MAX_BYTES)
+    ) return;
     const putPromise = (caches as unknown as { default: Cache }).default.put(
       publicJsonCacheKey(r2Key),
       new Response(serialized, {

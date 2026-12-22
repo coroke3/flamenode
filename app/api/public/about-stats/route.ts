@@ -80,7 +80,14 @@ export async function GET(req: Request): Promise<Response> {
       return unavailable();
     }
 
-    const stats = normalizeTopStatsSection(await object.json<unknown>());
+    let rawStats: unknown;
+    try {
+      rawStats = await object.json<unknown>();
+    } catch {
+      await cancelR2BodyBestEffort(object);
+      return unavailable();
+    }
+    const stats = normalizeTopStatsSection(rawStats);
     if (!stats) return unavailable();
 
     const response = NextResponse.json(

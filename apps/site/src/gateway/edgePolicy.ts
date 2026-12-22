@@ -145,10 +145,12 @@ export function resetEdgePolicyCache(): void {
 function parseMirrorMode(raw: string | null): string | null {
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as { mode?: unknown; updated_at?: unknown };
-    if (typeof parsed.mode !== "string" || !OPERATION_MODES.has(parsed.mode)) return null;
-    if (typeof parsed.updated_at !== "number" || !Number.isFinite(parsed.updated_at)) return null;
-    return parsed.mode;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as { mode?: unknown; updated_at?: unknown };
+    if (typeof record.mode !== "string" || !OPERATION_MODES.has(record.mode)) return null;
+    if (typeof record.updated_at !== "number" || !Number.isFinite(record.updated_at)) return null;
+    return record.mode;
   } catch {
     return null;
   }

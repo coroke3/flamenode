@@ -197,10 +197,20 @@ export async function serveSlotSubmissionIconRow(
 
   const { iconUrl, cacheControl } = access;
   if (iconUrl.startsWith("https://")) {
+    if (/[\x00-\x1F\x7F]/.test(iconUrl)) return mediaNotFoundResponse();
+    let parsed: URL;
+    try {
+      parsed = new URL(iconUrl);
+    } catch {
+      return mediaNotFoundResponse();
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return mediaNotFoundResponse();
+    }
     return new Response(null, {
       status: 302,
       headers: {
-        location: iconUrl,
+        location: parsed.toString(),
         "cache-control": cacheControl,
         "x-content-type-options": "nosniff",
       },

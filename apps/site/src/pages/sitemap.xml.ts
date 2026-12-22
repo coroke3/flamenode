@@ -11,7 +11,6 @@ import { normalizeStaticVideoDetail } from "../../../../src/lib/publicData/stati
 import { snapshotAccessFromEnv, type SnapshotAccess } from "../lib/snapshotEnv.ts";
 import {
   loadSitemapVideosSnapshot,
-  loadUsersIndexSnapshot,
   SnapshotBuildError,
   SITEMAP_VIDEOS_KEY,
   videoDetailKeys,
@@ -61,12 +60,7 @@ export async function GET(): Promise<Response> {
     getEventBuildData(),
     loadUserBuildData(),
   ]);
-  let userGeneratedAt: number | null = null;
-  if (access && users.index) {
-    const index = await loadUsersIndexSnapshot(access.source, access.options);
-    const value = Number(index.generated_at);
-    if (Number.isFinite(value) && value > 0) userGeneratedAt = value;
-  }
+  const userGeneratedAt = users.index ? users.indexGeneratedAt : null;
   // The recent index may contain a public row without a static detail asset.
   // Match the same manifest / detail map that Astro uses to emit the pages.
   const manifest = access?.options.manifest;

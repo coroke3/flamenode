@@ -51,8 +51,10 @@ export function cachedGoogleImageUrl(
 ): string | null {
   const raw = input?.trim();
   if (!raw) return null;
-  if (raw.startsWith("/api/google-drive-image/")) {
-    return raw.includes("..") || raw.includes("\\") ? null : raw;
+  if (raw.startsWith("/") && !raw.startsWith("//")) {
+    return raw.includes("..") || raw.includes("\\") || /[\u0000-\u0020\u007f]/.test(raw)
+      ? null
+      : raw;
   }
 
   const id = extractGoogleDriveImageId(raw);

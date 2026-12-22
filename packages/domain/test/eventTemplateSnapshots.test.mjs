@@ -142,3 +142,37 @@ test("malformed array-like required fields cannot become template requirements",
   assert.ok(valid);
   assert.equal(valid.required_video_fields_json, '["music"]');
 });
+
+test("parseEventTemplateSnapshot rejects unsafe URLs, oversized raw JSON, and clamps slot bounds", () => {
+  const base = snapshotFromEvent(event, []);
+  assert.equal(parseEventTemplateSnapshot("x".repeat(262_145)), null);
+  const parsed = parseEventTemplateSnapshot(
+    JSON.stringify({
+      ...base,
+      icon_url: "javascript:alert(1)",
+      img_url: "data:text/html,<svg>",
+      max_slots_per_video: -5,
+      slot_part_gap_minutes: -10,
+    }),
+  );
+  assert.ok(parsed);
+  assert.equal(parsed.icon_url, null);
+  assert.equal(parsed.img_url, null);
+  assert.equal(parsed.max_slots_per_video, 1);
+  assert.ok(Object.is(parsed.slot_part_gap_minutes, 0));
+
+  const high = parseEventTemplateSnapshot(
+    JSON.stringify({
+      ...base,
+      icon_url: "/assets/icon.png",
+      img_url: "https://example.test/banner.png",
+      max_slots_per_video: 999,
+      slot_part_gap_minutes: 99999,
+    }),
+  );
+  assert.ok(high);
+  assert.equal(high.icon_url, "/assets/icon.png");
+  assert.equal(high.img_url, "https://example.test/banner.png");
+  assert.equal(high.max_slots_per_video, 20);
+  assert.equal(high.slot_part_gap_minutes, 1440);
+});

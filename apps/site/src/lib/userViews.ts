@@ -173,7 +173,7 @@ export function buildProfileHead(profile: StaticUserProfile): PageHead {
   return buildPageHead({
     title: `${user.x_name} - クリエイター`,
     description: user.profile_text ?? `FlameNodeで公開されている${user.x_name}の作品。`,
-    path: `/user/${user.id}`,
+    path: `/user/${encodeURIComponent(user.id)}`,
     image: cachedGoogleImageUrl(normalizePublicIconUrl(user.icon_url)),
     ogType: "profile",
   });
@@ -189,7 +189,7 @@ export function buildPortfolioHead(
   return buildPageHead({
     title: `${name} - Portfolio`,
     description: compactText(user.profile_text),
-    path: `/user/${user.id}/portfolio`,
+    path: `/user/${encodeURIComponent(user.id)}/portfolio`,
     // userViews is imported by the browser UsersIndexIsland: never import the
     // server-only snapshotEnv/publicDataLoader dependency graph from here.
     image: cachedGoogleImageUrl(
@@ -230,7 +230,7 @@ export function buildPersonJsonLd(profile: StaticUserProfile, origin?: string): 
       `https://x.com/${encodeURIComponent(user.id)}`,
       user.youtube_channel_url,
       ...socialLinks.map((link) => link.url),
-    ].filter((url): url is string => Boolean(url?.startsWith("http"))),
+    ].filter((url): url is string => { if (!url) return false; try { const p = new URL(url); return p.protocol === "https:" || p.protocol === "http:"; } catch { return false; } }),
   };
 }
 

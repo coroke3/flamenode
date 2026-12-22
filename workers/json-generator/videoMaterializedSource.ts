@@ -168,18 +168,22 @@ function nullableString(value: unknown): string | null {
   return normalized || null;
 }
 
+function normalizeSignedZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
 function parseSource(value: unknown): VideoMaterializedSource | null {
   if (!isRecord(value) || !Array.isArray(value.rows)) return null;
   const generation = String(value.generation ?? "");
-  const rows = value.rows.map(normalizeRow);
   if (
     value.schema_version !== VIDEO_MATERIALIZED_SOURCE_SCHEMA_VERSION ||
     !/^[a-f0-9]{64}$/.test(generation) ||
-    rows.length > VIDEO_MATERIALIZED_SOURCE_MAX_ROWS ||
-    rows.some((row) => row === null) ||
+    value.rows.length > VIDEO_MATERIALIZED_SOURCE_MAX_ROWS ||
     !Number.isSafeInteger(value.score_watermark) ||
     !Number.isSafeInteger(value.source_updated_at)
   ) return null;
+  const rows = value.rows.map(normalizeRow);
+  if (rows.some((row) => row === null)) return null;
   const normalizedRows = rows as VideoMaterializedRow[];
   if (new Set(normalizedRows.map((row) => row.id)).size !== normalizedRows.length) {
     return null;
@@ -187,8 +191,8 @@ function parseSource(value: unknown): VideoMaterializedSource | null {
   return {
     schema_version: 1,
     generation,
-    score_watermark: Number(value.score_watermark),
-    source_updated_at: Number(value.source_updated_at),
+    score_watermark: normalizeSignedZero(Number(value.score_watermark)),
+    source_updated_at: normalizeSignedZero(Number(value.source_updated_at)),
     rows: normalizedRows,
   };
 }
@@ -217,6 +221,14 @@ export async function loadVideoMaterializedSource(
       signal.throwIfAborted();
     }
     if (!manifestObject) return null;
+    if (!manifestObject.etag) {
+      await cancelR2BodyBestEffort(manifestObject);
+      return {
+        source: null,
+        manifest: null,
+        manifestEtag: null,
+      };
+    }
     if (
       typeof manifestObject.size === "number" &&
       (!Number.isSafeInteger(manifestObject.size) ||
@@ -314,6 +326,10 @@ export async function publishVideoMaterializedSource(
     rows: normalizedRows as VideoMaterializedRow[],
   };
   const generation = await jsonContentHash(sourceMaterial);
+  if (
+    options.allowSameGenerationSkip !== false &&
+    options.currentManifest?.generation === generation
+  ) return "unchanged";
   const source: VideoMaterializedSource = { ...sourceMaterial, generation };
   const serializedSource = JSON.stringify(source);
   if (
@@ -324,10 +340,6 @@ export async function publishVideoMaterializedSource(
     throw new Error("video_materialized_source_exceeds_max_bytes");
   }
   const sourceKey = videoMaterializedSourceObjectKey(generation);
-  if (
-    options.allowSameGenerationSkip !== false &&
-    options.currentManifest?.generation === generation
-  ) return "unchanged";
 
   options.signal?.throwIfAborted();
   const sourcePut = await env.R2.put(sourceKey, serializedSource, {
@@ -452,8 +464,13 @@ export async function mutateVideoMaterializedSource(
     const patched = await patch([...baseRows], current);
     if (!patched) return current ? { source: current, changed: false } : null;
     const scoreWatermark = patched.scoreWatermark ?? current?.score_watermark ?? 0;
-    const sourceUpdatedAt = patched.sourceUpdatedAt ??
-      Math.max(0, ...patched.rows.map((row) => row.updated_at));
+    let sourceUpdatedAt = patched.sourceUpdatedAt;
+    if (sourceUpdatedAt === undefined) {
+      sourceUpdatedAt = 0;
+      for (const row of patched.rows) {
+        if (row.updated_at > sourceUpdatedAt) sourceUpdatedAt = row.updated_at;
+      }
+    }
     const result = await publishVideoMaterializedSource(env, patched.rows, {
       expectedEtag: loaded?.manifestEtag ?? null,
       currentManifest: loaded?.manifest ?? null,

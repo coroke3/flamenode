@@ -93,7 +93,7 @@ export async function GET(
     maxObjectBytes: MAX_OBJECT_BYTES_BY_SIZE[size],
   });
 
-  if (cache && cacheKey && response.ok) {
+  if (cache && cacheKey && response.ok && response.headers.get("x-fn-media-cache") !== "fallback") {
     try {
       const waitUntil = resolveWaitUntil();
       const putPromise = cache.put(cacheKey, response.clone()).catch(() => undefined);

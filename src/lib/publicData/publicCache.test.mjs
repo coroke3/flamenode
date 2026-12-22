@@ -68,7 +68,7 @@ test("public cache write は非JSON値とUTF-8 byte上限超過entryを作らな
   assert.ok(putIndex > byteGuardIndex);
   assert.match(source, /function utf8ByteLengthExceeds/);
   assert.match(source, /utf8ByteLengthUpTo,/);
-  assert.match(source, /utf8ByteLengthUpTo\(\s*serialized,/);
+  assert.match(source, /utf8ByteLengthExceeds\(serialized, PUBLIC_JSON_CACHE_MAX_BYTES\)/);
 });
 
 test("UTF-16 code unit の3倍はUTF-8バイト数の安全な上界である", () => {
@@ -157,18 +157,20 @@ test("Cache API writer normalizes TTL before isolate and edge-cache writes", () 
   assert.match(writer, /const safeTtl = publicJsonCacheRetentionTtl\(ttlSeconds\)/);
   assert.match(
     writer,
-    /writePublicJsonIsolateCache\(\s*r2Key,\s*parsedPayload,\s*safeTtl,/,
+    /writePublicJsonIsolateCacheSerialized\(\s*r2Key,\s*serialized,\s*safeTtl\s*\)/,
   );
   assert.match(writer, /`public, max-age=\$\{safeTtl\}`/);
   assert.doesNotMatch(writer, /Math\.floor\(ttlSeconds\)/);
 });
 
-test("isolate cache stores exactly the JSON representation served by Cache API", () => {
+test("isolate cache stores exactly the JSON representation served by Cache API", async () => {
   const start = source.indexOf("export function writePublicJsonCacheBestEffort(");
   const end = source.indexOf("// MIG-0614:", start);
   const writer = source.slice(start, end);
-  assert.match(writer, /const parsedPayload: unknown = JSON\.parse\(serialized\)/);
-  assert.match(writer, /writePublicJsonIsolateCache\(r2Key, parsedPayload, safeTtl, isolateByteWeight\)/);
+  assert.doesNotMatch(writer, /JSON\.parse\(/);
+  assert.match(writer, /writePublicJsonIsolateCacheSerialized\(r2Key, serialized, safeTtl\)/);
+  const isolateSource = await readFile(new URL("./publicCacheIsolate.ts", import.meta.url), "utf8");
+  assert.match(isolateSource, /snapshot = JSON\.parse\(serialized\)/);
   // Source objects can be transformed during serialization; storing the raw
   // object would produce a different response on a warm-isolate cache hit.
   const payload = { value: Infinity, nested: { toJSON: () => ({ id: "serialized" }) } };
@@ -177,7 +179,7 @@ test("isolate cache stores exactly the JSON representation served by Cache API",
   assert.notDeepEqual(actual, payload);
 });
 
-test("uncacheable replacement invalidates an old isolate entry", () => {
+test("uncacheable replacement invalidates an old isolate entry", async () => {
   const start = source.indexOf("export function writePublicJsonCacheBestEffort(");
   const end = source.indexOf("// MIG-0614:", start);
   assert.ok(start >= 0 && end > start);
@@ -188,7 +190,8 @@ test("uncacheable replacement invalidates an old isolate entry", () => {
   assert.ok(writer.includes("if (!options?.bypassIsolate) deletePublicJsonIsolateCache(r2Key);"));
   assert.ok(writer.includes("} catch {"));
   // Oversized replacements can be cached in the edge tier but not in the isolate tier.
-  assert.match(writer, /if \(isolateByteWeight === null\) \{\s*deletePublicJsonIsolateCache\(r2Key\);/);
+  const isolateSource = await readFile(new URL("./publicCacheIsolate.ts", import.meta.url), "utf8");
+  assert.match(isolateSource, /if \(byteWeight === null \|\| byteWeight <= 0\) \{\s*deleteEntry\(r2Key\);\s*return null;/);
 });
 
 test("Cache API retention covers the entire configured stale window", () => {

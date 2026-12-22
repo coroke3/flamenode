@@ -46,6 +46,8 @@ export interface UserBuildData {
   users: Map<string, UserBuildEntry>;
   /** CURRENT legacy index entries; null when the index object is not published. */
   index: StaticUsersIndexEntry[] | null;
+  /** Snapshot generated_at timestamp when published, avoiding duplicate reads in sitemap.xml. */
+  indexGeneratedAt: number | null;
   source: "snapshot" | "fixture";
 }
 
@@ -150,7 +152,9 @@ export async function loadUserBuildDataFrom(source: UserPayloadSource): Promise<
   }
   // The index lists only creators that have a page: a card must not lead to the gateway 404.
   const listed = index ? index.filter((entry) => users.has(normalizeXId(entry.x_id))) : null;
-  return { users, index: listed, source: source.kind };
+  const rawGenAt = normalizedIndex?.generatedAt;
+  const indexGeneratedAt = typeof rawGenAt === "number" && Number.isFinite(rawGenAt) && rawGenAt > 0 ? rawGenAt : null;
+  return { users, index: listed, indexGeneratedAt, source: source.kind };
 }
 
 let cached: Promise<UserBuildData> | null = null;

@@ -24,6 +24,7 @@ if (runTestWithTsx(import.meta.url)) {
     readPublicJsonIsolateCache,
     resetPublicJsonIsolateCacheForTests,
     writePublicJsonIsolateCache,
+    writePublicJsonIsolateCacheSerialized,
   } = await import("./publicCacheIsolate.ts");
 
   test("isolate cache は TTL 内の plain object だけを返し Promise は保存しない", () => {
@@ -415,5 +416,26 @@ if (runTestWithTsx(import.meta.url)) {
       ),
       null,
     );
+  });
+
+  test("writePublicJsonIsolateCacheSerialized stores single-pass parsed snapshot and evicts on invalid/oversized", () => {
+    resetPublicJsonIsolateCacheForTests();
+    const payload = { title: "日本語テスト", count: 42 };
+    const serialized = JSON.stringify(payload);
+    const expectedBytes = new TextEncoder().encode(serialized).byteLength;
+    const weight = writePublicJsonIsolateCacheSerialized("k1", serialized, 60, 1_000);
+    assert.equal(weight, expectedBytes);
+    const read = readPublicJsonIsolateCache("k1", 1_000);
+    assert.deepEqual(read, payload);
+    read.count = 999;
+    assert.equal(readPublicJsonIsolateCache("k1", 1_000).count, 42);
+
+    writePublicJsonIsolateCacheSerialized("k2", '{"ok":true}', 60, 1_000);
+    assert.equal(writePublicJsonIsolateCacheSerialized("k1", "{broken", 60, 1_000), null);
+    assert.equal(readPublicJsonIsolateCache("k1", 1_000), null);
+    assert.deepEqual(readPublicJsonIsolateCache("k2", 1_000), { ok: true });
+
+    assert.equal(writePublicJsonIsolateCacheSerialized("k2", "null", 60, 1_000), null);
+    assert.equal(readPublicJsonIsolateCache("k2", 1_000), null);
   });
 }

@@ -307,9 +307,34 @@ export function snapshotFromEvent(
   };
 }
 
+const MAX_SNAPSHOT_JSON_LENGTH = 262_144;
+const MAX_SNAPSHOT_URL_LENGTH = 2048;
+
+function normalizeSnapshotUrl(value: unknown): string | null {
+  const raw = nullableSnapshotString(value);
+  if (!raw || raw.length > MAX_SNAPSHOT_URL_LENGTH || /[\u0000-\u0020\u007f\\]/.test(raw)) {
+    return null;
+  }
+  if (raw.startsWith("/") && !raw.startsWith("//") && !raw.includes("..")) {
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname || parsed.username || parsed.password) {
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
 export function parseEventTemplateSnapshot(
   raw: string,
 ): EventTemplateSnapshot | null {
+  if (typeof raw !== "string" || raw.length > MAX_SNAPSHOT_JSON_LENGTH) {
+    return null;
+  }
   try {
     const parsed = JSON.parse(raw) as EventTemplateSnapshot & {
       custom_question_definitions?: unknown;
@@ -342,8 +367,8 @@ export function parseEventTemplateSnapshot(
       required_video_fields_json: serializeRequiredVideoFields(
         parsed.required_video_fields_json,
       ),
-      icon_url: nullableSnapshotString(parsed.icon_url),
-      img_url: nullableSnapshotString(parsed.img_url),
+      icon_url: normalizeSnapshotUrl(parsed.icon_url),
+      img_url: normalizeSnapshotUrl(parsed.img_url),
       accent_color: nullableSnapshotString(parsed.accent_color),
       allow_user_video_event_links: binarySnapshotNumber(
         parsed.allow_user_video_event_links,
@@ -363,9 +388,9 @@ export function parseEventTemplateSnapshot(
       video_form_settings_json: nullableSnapshotString(
         parsed.video_form_settings_json,
       ),
-      max_slots_per_video: finiteSnapshotNumber(
-        parsed.max_slots_per_video,
+      max_slots_per_video: Math.max(
         1,
+        Math.min(20, Math.floor(finiteSnapshotNumber(parsed.max_slots_per_video, 1))),
       ),
       max_slot_reservation_groups_per_xid: Math.max(
         0,
@@ -380,10 +405,13 @@ export function parseEventTemplateSnapshot(
         ),
       ),
       slot_interval_minutes: nullablePositiveInteger(parsed.slot_interval_minutes),
-      slot_part_gap_minutes: finiteSnapshotNumber(
-        parsed.slot_part_gap_minutes,
-        15,
-      ),
+      slot_part_gap_minutes: (() => {
+        const clamped = Math.max(
+          0,
+          Math.min(1440, Math.floor(finiteSnapshotNumber(parsed.slot_part_gap_minutes, 15))),
+        );
+        return clamped === 0 ? 0 : clamped;
+      })(),
       slot_type: parsed.slot_type,
       slot_visibility_mode: slotVisibilityMode,
       parts_json: nullableSnapshotString(parsed.parts_json),

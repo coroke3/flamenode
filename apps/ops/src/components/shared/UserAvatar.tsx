@@ -16,6 +16,23 @@ export interface UserAvatarProps {
   useIconFallback?: boolean;
 }
 
+function safeAvatarSrc(raw: string | null): string | null {
+  if (!raw || /[\u0000-\u0020\u007f\\]/.test(raw)) return null;
+  if (raw.startsWith("/") && !raw.startsWith("//")) return raw;
+  if (!raw.startsWith("https://") && !raw.startsWith("http://")) return null;
+  try {
+    const url = new URL(raw);
+    return (url.protocol === "https:" || url.protocol === "http:") &&
+      url.hostname &&
+      !url.username &&
+      !url.password
+      ? raw
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function UserAvatar({
   iconUrl,
   label,
@@ -26,7 +43,7 @@ export function UserAvatar({
   style,
   useIconFallback = false,
 }: UserAvatarProps): React.ReactElement {
-  const src = cachedGoogleImageUrl(iconUrl);
+  const src = safeAvatarSrc(cachedGoogleImageUrl(iconUrl));
   const [imageFailed, setImageFailed] = React.useState(false);
   React.useEffect(() => setImageFailed(false), [src]);
   const dimensionStyle =
