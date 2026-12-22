@@ -31,9 +31,9 @@ export function normalizePrivilegeMode(raw: string | undefined): PrivilegeMode {
 
 /** CURRENT page `currentEventIds`: video_events, then the primary event when it is not among them. */
 export function pageEventIds(video: VideoAccessRow, videoEventIds: readonly string[]): string[] {
-  const ids = [...videoEventIds];
-  if (video.primary_event_id && !ids.includes(video.primary_event_id)) ids.push(video.primary_event_id);
-  return ids;
+  const ids = new Set(videoEventIds);
+  if (video.primary_event_id) ids.add(video.primary_event_id);
+  return [...ids];
 }
 
 /**
@@ -98,7 +98,7 @@ export async function editReadScopeOf(args: {
       : null,
     eventId: access.eventId,
     canEditAnySection: access.canEditAnySection,
-    eventIds: [...args.eventIds],
+    eventIds: [...new Set(args.eventIds)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
   });
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
