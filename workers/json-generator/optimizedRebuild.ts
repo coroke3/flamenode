@@ -273,7 +273,7 @@ async function capturePendingVideoProjectionRows(
 ): Promise<PendingRankingQueueRow[]> {
   throwIfAborted(signal);
   const result = await env.DB.prepare(
-    `SELECT id, updated_at
+    `SELECT id, target_type, updated_at
      FROM static_rebuild_queue
      WHERE status = 'pending'
        AND target_id = 'global'

@@ -53,6 +53,7 @@ import type { StaticEventDetailPayload } from "@flamenode/server-core/publicData
 
 const MAX_SEARCH_LENGTH = 100;
 const MAX_EVENT_ID_LENGTH = 128;
+const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MIN_SEARCH_CHARS = 2;
 const MAX_PROJECTED_ITEMS = 5_000;
 const LIST_CACHE_CONTROL =
@@ -91,6 +92,7 @@ async function loadEventVideos(
   limit: number,
   q?: string,
 ): Promise<StaticRecentVideoPage | null> {
+  if (!EVENT_ID_PATTERN.test(eventId)) return null;
   let snapshot = await loadPublicSnapshot({
     bucket,
     key: `events/${eventId}/base.v1.json`,

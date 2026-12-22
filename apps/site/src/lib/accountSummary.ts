@@ -120,6 +120,7 @@ export function createAccountStore(options: AccountStoreOptions = {}): AccountSt
   let detailsRunning = false;
   // Responses started before an Active X switch must never become current menu data.
   let detailsRevision = 0;
+  const activeControllers = new Set<AbortController>();
 
   const set = (patch: Partial<AccountState>) => {
     state = { ...state, ...patch };
@@ -128,6 +129,7 @@ export function createAccountStore(options: AccountStoreOptions = {}): AccountSt
 
   async function getJson<T>(url: string): Promise<{ status: "ok"; body: T } | { status: "failed" }> {
     const controller = new AbortController();
+    activeControllers.add(controller);
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const fetcher = options.fetchImpl ?? fetch;
@@ -183,6 +185,7 @@ export function createAccountStore(options: AccountStoreOptions = {}): AccountSt
     } catch {
       return { status: "failed" };
     } finally {
+      activeControllers.delete(controller);
       clearTimeout(timer);
     }
   }
@@ -306,6 +309,8 @@ export function createAccountStore(options: AccountStoreOptions = {}): AccountSt
     dispose() {
       disposed = true;
       listeners.clear();
+      for (const c of activeControllers) c.abort();
+      activeControllers.clear();
       if (started) window.removeEventListener(ACTIVE_X_CHANGED_EVENT, onActiveXChanged);
     },
   };

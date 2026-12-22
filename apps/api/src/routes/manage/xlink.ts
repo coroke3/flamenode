@@ -24,6 +24,7 @@ const norm = (column: string): string => `lower(ltrim(trim(${column}, ?), '@'))`
 const xUserLookup = (n: string): string =>
   `COALESCE(
       (SELECT json_object('n', x_name, 'i', icon_url, 'a', approval_status) FROM x_users WHERE id = ${n} LIMIT 1),
+      (SELECT json_object('n', x_name, 'i', icon_url, 'a', approval_status) FROM x_users WHERE lower(id) = ${n} ORDER BY id LIMIT 1),
       (SELECT json_object('n', x_name, 'i', icon_url, 'a', approval_status) FROM x_users WHERE lower(trim(id)) = ${n} ORDER BY id LIMIT 1))`;
 
 const videoIcon = (n: string, xuser: string): string =>

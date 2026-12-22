@@ -40,10 +40,22 @@ export function createAdminRoutes(
   } = {},
 ): Hono<AppEnv> {
   const admin = new Hono<AppEnv>();
+  admin.use("*", async (c, next) => {
+    await next();
+    c.header("Cache-Control", "private, no-store");
+  });
+  admin.onError((_error, c) => {
+    try { console.error("[admin] UNHANDLED_ERROR"); } catch { /* best effort */ }
+    return c.json(
+      { ok: false, message: "管理操作を処理できませんでした。再度お試しください。" },
+      503,
+      { "Cache-Control": "private, no-store" },
+    );
+  });
   const originOptions = (c: Context<AppEnv>) => ({
-    loadSiteUrl: () => c.env.NEXT_PUBLIC_SITE_URL ?? null,
+    loadSiteUrl: () => { try { return c.env.NEXT_PUBLIC_SITE_URL ?? null; } catch { return null; } },
     // Never derived from NODE_ENV: only the explicit preview flag.
-    allowLocalPreview: () => c.env.FLAMENODE_LOCAL_PREVIEW === "1",
+    allowLocalPreview: () => { try { return c.env.FLAMENODE_LOCAL_PREVIEW === "1"; } catch { return false; } },
   });
   // 1. origin first (pure, no D1): a cross-origin request never costs a read.
   admin.use("*", onlyMutating((c, next) => originGuardMiddleware(originOptions(c))(c, next)));

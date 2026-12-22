@@ -5,6 +5,7 @@ import type { AppEnv } from "../../env.ts";
 import { resolveActiveXUserId } from "../personal/context.ts";
 import { loadManageSnapshot, manageGate } from "./access.ts";
 import { loadManageData, type ManageData } from "./events.ts";
+import { LEGACY_NOTIFICATION_EVENT_ID_SQL, isLegacyNotificationSchema } from "./notificationLegacySchema.ts";
 import {
   notificationRowsPiece,
   notifFilterCondition,
@@ -66,8 +67,20 @@ export const manageNotificationCenterRoutes = new Hono<AppEnv>().get("/", async 
       extra: { center: notificationRowsPiece(conditions.join(" AND "), params, MAX_CENTER_ROWS) },
     });
   } catch {
+    const fallback = await loadManageData(db, user, snapshot, {
+      linked: true,
+      extra: {
+        legacyNotificationSchema: {
+          sql: `json_object('legacy', ${LEGACY_NOTIFICATION_EVENT_ID_SQL})`,
+          params: [],
+        },
+      },
+    });
+    if (!isLegacyNotificationSchema(fallback.extra.legacyNotificationSchema)) {
+      throw new Error("manage_notification_schema_not_legacy");
+    }
     schemaMissing = true;
-    data = await loadManageData(db, user, snapshot, { linked: true });
+    data = fallback;
   }
 
   const rows = ((data.extra.center as RawNotificationRow[] | null | undefined) ?? []).map(toNotification);
