@@ -142,13 +142,21 @@ export async function applyAdminVideoMemberPermissionBatch(
     const status = response.status;
     // A legacy/injected fetch port can ignore redirect:error. A followed
     // response is not an authoritative receipt, including a followed 401.
-    if (response.redirected || (status >= 300 && status < 400)) {
+    if (response.redirected ||
+        response.type === "opaque" ||
+        response.type === "opaqueredirect" ||
+        response.type === "error" ||
+        (status >= 300 && status < 400)) {
       return { ok: false, message: FAILURE };
     }
     if (status === 401) {
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }
     if (status !== 200) return { ok: false, message: FAILURE };
+    if (response.headers && typeof response.headers.get === "function" &&
+        response.headers.get("content-range") !== null) {
+      return { ok: false, message: FAILURE };
+    }
     const json: unknown = await response.json();
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       return { ok: false, message: FAILURE };
@@ -157,9 +165,9 @@ export async function applyAdminVideoMemberPermissionBatch(
     // Keep this unmounted SA-084 success bound to the requested target.
     // An injected/mock json() object may expose changing getters. Capture
     // each receipt field only once before deciding whether to publish success.
-    const ok = receipt.ok;
-    const receiptVideoId = receipt.videoId;
-    const message = receipt.message;
+    const ok = Object.hasOwn(receipt, "ok") ? receipt.ok : undefined;
+    const receiptVideoId = Object.hasOwn(receipt, "videoId") ? receipt.videoId : undefined;
+    const message = Object.hasOwn(receipt, "message") ? receipt.message : undefined;
     // MIG-0650 Draft PR #473 now binds success (including authorized no-op)
     // to video.id. Keep strict matching for both result paths; the Hono
     // collaborator route remains UNMOUNTED and separately review-gated.
