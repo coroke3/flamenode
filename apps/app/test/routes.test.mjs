@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { dom, fakeApi, mount, uniformApi, user } from "./helpers.mjs";
 
-const { GateView } = await import("../.test-dist/apps/app/src/routes/guard.js");
+const { GateView, SessionGate, usePersonalAuthority } = await import("../.test-dist/apps/app/src/routes/guard.js");
 const { PERSONAL_READ_PATHS } = await import("../.test-dist/apps/app/src/routes/router.js");
 const next = await import("../.test-dist/apps/app/src/routes/next.js");
 
@@ -158,4 +158,199 @@ test("onboarding guard next is the sanitized self href", async () => {
   const m = await mount("/onboarding?next=%2Fdashboard%2Flibrary", uniformApi("anonymous"));
   assert.ok(m.container.innerHTML.includes("/entry?next=%2Fonboarding%3Fnext%3D%252Fdashboard%252Flibrary"));
   await m.unmount();
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("Issue #703: usePersonalAuthority exposes committed grant and avoids background polling", async () => {
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  let calls = 0;
+  const expectedUser = user({ id: "u-personal-1" });
+  const api = {
+    async getSession() {
+      calls += 1;
+      return { status: "ok", user: expectedUser };
+    },
+  };
+  let observed = null;
+  function Consumer() {
+    observed = usePersonalAuthority();
+    return React.createElement("div", null, observed ? observed.generation : "none");
+  }
+  try {
+    await act(async () => {
+      root.render(React.createElement(SessionGate, {
+        api,
+        next: "/dashboard",
+        authorityGeneration: "gen-1",
+        children: () => React.createElement(Consumer),
+      }));
+    });
+    assert.equal(calls, 1);
+    assert.ok(observed);
+    assert.equal(observed.api, api);
+    assert.equal(observed.generation, "gen-1");
+    assert.deepEqual(observed.summary, expectedUser);
+    assert.equal(container.textContent, "gen-1");
+
+    // No speculative polling after commit.
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(calls, 1);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+test("Issue #703: changing authorityGeneration invalidates grant, aborts in-flight check, and remounts children", async () => {
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  const requests = [];
+  const api = {
+    getSession(signal) {
+      const d = deferred();
+      requests.push({ ...d, signal });
+      return d.promise;
+    },
+  };
+  let mountCount = 0;
+  const seenGenerations = [];
+  function StatefulChild() {
+    const auth = usePersonalAuthority();
+    const [instanceId] = React.useState(() => ++mountCount);
+    seenGenerations.push(auth?.generation);
+    return React.createElement("div", null, `${auth?.generation}:${instanceId}`);
+  }
+  try {
+    await act(async () => {
+      root.render(React.createElement(SessionGate, {
+        api,
+        next: "/dashboard",
+        authorityGeneration: "gen-a",
+        children: () => React.createElement(StatefulChild),
+      }));
+    });
+    assert.equal(requests.length, 1);
+    assert.match(container.textContent, /読み込み中/);
+
+    // Commit gen-a
+    await act(async () => {
+      requests[0].resolve({ status: "ok", user: user() });
+    });
+    assert.equal(container.textContent, "gen-a:1");
+    assert.equal(mountCount, 1);
+
+    // Switch to gen-b: immediately clears old grant/children and starts new check
+    await act(async () => {
+      root.render(React.createElement(SessionGate, {
+        api,
+        next: "/dashboard",
+        authorityGeneration: "gen-b",
+        children: () => React.createElement(StatefulChild),
+      }));
+    });
+    assert.equal(requests.length, 2);
+    assert.doesNotMatch(container.textContent, /gen-a:1/);
+    assert.match(container.textContent, /読み込み中/);
+
+    // Switch again to gen-c while gen-b is still in-flight: gen-b MUST be aborted
+    await act(async () => {
+      root.render(React.createElement(SessionGate, {
+        api,
+        next: "/dashboard",
+        authorityGeneration: "gen-c",
+        children: () => React.createElement(StatefulChild),
+      }));
+    });
+    assert.equal(requests[1].signal.aborted, true);
+    assert.equal(requests.length, 3);
+
+    // Late resolution of gen-b must NOT grant access
+    await act(async () => {
+      requests[1].resolve({ status: "ok", user: user() });
+    });
+    assert.match(container.textContent, /読み込み中/);
+
+    // Resolve gen-c: child MUST remount with a fresh instance/state
+    await act(async () => {
+      requests[2].resolve({ status: "ok", user: user() });
+    });
+    assert.equal(container.textContent, "gen-c:2");
+    assert.equal(mountCount, 2);
+    assert.deepEqual(seenGenerations, ["gen-a", "gen-c"]);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+test("Issue #703: invalid, empty, or untrimmed authorityGeneration fails closed without rendering children or fetching", async () => {
+  for (const badGeneration of ["", "   ", " gen-1", "gen-1 ", 123]) {
+    const container = dom.window.document.createElement("div");
+    const root = createRoot(container);
+    let calls = 0;
+    const api = {
+      async getSession() {
+        calls += 1;
+        return { status: "ok", user: user() };
+      },
+    };
+    let childRendered = false;
+    try {
+      await act(async () => {
+        root.render(React.createElement(SessionGate, {
+          api,
+          next: "/dashboard",
+          authorityGeneration: badGeneration,
+          children: () => {
+            childRendered = true;
+            return React.createElement("div", null, "SECRET_PERSONAL_UI");
+          },
+        }));
+      });
+      assert.equal(childRendered, false, `must not render for ${JSON.stringify(badGeneration)}`);
+      assert.equal(calls, 0, `must not fetch for ${JSON.stringify(badGeneration)}`);
+      assert.doesNotMatch(container.textContent, /SECRET_PERSONAL_UI/);
+      assert.match(container.textContent, /画面の表示中に問題が発生しました/);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  }
+});
+
+test("Issue #703: omitted authorityGeneration generates distinct non-empty generations per api transition", async () => {
+  const container = dom.window.document.createElement("div");
+  const root = createRoot(container);
+  const api1 = { async getSession() { return { status: "ok", user: user({ id: "u1" }) }; } };
+  const api2 = { async getSession() { return { status: "ok", user: user({ id: "u2" }) }; } };
+  const api3 = { async getSession() { return { status: "ok", user: user({ id: "u3" }) }; } };
+  const observed = [];
+  function Consumer() {
+    const auth = usePersonalAuthority();
+    observed.push(auth?.generation);
+    return React.createElement("div", null, auth?.generation ?? "none");
+  }
+  try {
+    for (const api of [api1, api2, api3]) {
+      await act(async () => {
+        root.render(React.createElement(SessionGate, {
+          api,
+          next: "/dashboard",
+          children: () => React.createElement(Consumer),
+        }));
+      });
+    }
+    assert.equal(observed.length, 3);
+    for (const gen of observed) {
+      assert.equal(typeof gen, "string");
+      assert.ok(gen.trim().length > 0);
+      assert.match(gen, /^personal-local-\d+$/);
+    }
+    assert.equal(new Set(observed).size, 3);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });

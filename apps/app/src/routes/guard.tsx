@@ -205,14 +205,124 @@ export function useSession(api: PersonalApi): SessionState {
   return state;
 }
 
+export type PersonalAuthorityGrant = {
+  api: PersonalApi;
+  generation: string;
+  summary: PersonalUser;
+};
+
+const PersonalAuthorityContext = React.createContext<PersonalAuthorityGrant | null>(null);
+
+export function usePersonalAuthority(): PersonalAuthorityGrant | null {
+  return React.useContext(PersonalAuthorityContext);
+}
+
+let nextImplicitGeneration = 0;
+
+function parseAuthorityGeneration(value: string | undefined):
+  | { mode: "implicit" }
+  | { mode: "explicit"; generation: string }
+  | { mode: "invalid" } {
+  if (value === undefined) return { mode: "implicit" };
+  if (typeof value !== "string") return { mode: "invalid" };
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) return { mode: "invalid" };
+  return { mode: "explicit", generation: trimmed };
+}
+
+type CommittedPersonalGrant = {
+  api: PersonalApi;
+  authorityProp: string | undefined;
+  state: SessionState;
+  authority: PersonalAuthorityGrant | null;
+};
+
 export function SessionGate({
   api,
   next,
+  authorityGeneration,
   children,
 }: {
   api: PersonalApi;
   next: string;
+  authorityGeneration?: string;
   children: (user: PersonalUser) => React.ReactNode;
 }): React.ReactElement {
-  return <GateView state={useSession(api)} next={next} children={children} />;
+  // Bind the grant to API instance and authority generation. React may reuse
+  // this component when switching host authority before the new effect runs.
+  const [committed, setCommitted] = React.useState<CommittedPersonalGrant | null>(null);
+  const parsedGeneration = parseAuthorityGeneration(authorityGeneration);
+
+  React.useEffect(() => {
+    setCommitted(null);
+    const currentGeneration = parseAuthorityGeneration(authorityGeneration);
+    if (currentGeneration.mode === "invalid") {
+      return undefined;
+    }
+    const controller = new AbortController();
+    const expectedGeneration = currentGeneration.mode === "explicit"
+      ? currentGeneration.generation
+      : `personal-local-${++nextImplicitGeneration}`;
+    api.getSession(controller.signal).then(
+      (result) => {
+        if (controller.signal.aborted) return;
+        if (result.status === "ok" && result.user.is_banned !== 1) {
+          setCommitted({
+            api,
+            authorityProp: authorityGeneration,
+            state: result,
+            authority: {
+              api,
+              generation: expectedGeneration,
+              summary: result.user,
+            },
+          });
+        } else {
+          setCommitted({
+            api,
+            authorityProp: authorityGeneration,
+            state: result,
+            authority: null,
+          });
+        }
+      },
+      () => {
+        if (controller.signal.aborted) return;
+        setCommitted({
+          api,
+          authorityProp: authorityGeneration,
+          state: { status: "unavailable" },
+          authority: null,
+        });
+      },
+    );
+    return () => controller.abort();
+  }, [api, authorityGeneration]);
+
+  if (parsedGeneration.mode === "invalid") {
+    return <AuthUnavailable />;
+  }
+  if (
+    committed === null ||
+    committed.api !== api ||
+    committed.authorityProp !== authorityGeneration
+  ) {
+    return <SessionLoading />;
+  }
+  if (committed.state.status === "loading") return <SessionLoading />;
+  if (committed.state.status === "unavailable") return <AuthUnavailable />;
+  if (committed.state.status === "anonymous") return <LoginRequired next={next} />;
+  if (committed.state.status === "banned" || committed.state.user.is_banned === 1) {
+    return <BannedNotice />;
+  }
+  if (committed.authority === null) {
+    return <AuthUnavailable />;
+  }
+  return (
+    <PersonalAuthorityContext.Provider value={committed.authority}>
+      <React.Fragment key={committed.authority.generation}>
+        {children(committed.authority.summary)}
+      </React.Fragment>
+    </PersonalAuthorityContext.Provider>
+  );
 }
