@@ -47,7 +47,7 @@ function validatedBatch(input: AdminPermissionBatchInput): {
   if (typeof videoId !== "string" ||
       videoId.length < 1 || videoId.length > 64 ||
       videoId.trim() !== videoId ||
-      /[\/\\\x00-\x1f]/.test(videoId) ||
+      /[\/\\\x00-\x1f\x7f]/.test(videoId) ||
       videoId === "." || videoId === ".." ||
       notify !== true ||
       (mode !== undefined && mode !== "admin" && mode !== "event") ||
@@ -59,7 +59,10 @@ function validatedBatch(input: AdminPermissionBatchInput): {
   const count = sourceIntents.length;
   if (!Number.isSafeInteger(count) || count < 1 || count > MAX_COLLABORATOR_PERMISSION_BATCH) return null;
   const rows: AdminPermissionBatchInput["intents"] = [];
-  for (let i = 0; i < count; i += 1) rows.push(sourceIntents[i]!);
+  for (let i = 0; i < count; i += 1) {
+    if (!Object.prototype.hasOwnProperty.call(sourceIntents, i)) return null;
+    rows.push(sourceIntents[i]!);
+  }
 
   const seen = new Set<string>();
   const intents: AdminPermissionBatchInput["intents"] = [];

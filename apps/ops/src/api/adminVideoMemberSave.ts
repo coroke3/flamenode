@@ -33,7 +33,7 @@ type ValidatedBody =
 function validatedBody(videoId: string, formData: FormData): ValidatedBody {
   if (typeof videoId !== "string" || !videoId || videoId.length > 64 ||
       videoId.trim() !== videoId || videoId === "." || videoId === ".." ||
-      /[\/\\\x00-\x1f]/.test(videoId) ||
+      /[\/\\\x00-\x1f\x7f]/.test(videoId) ||
       !formData || typeof formData.getAll !== "function" ||
       typeof formData.forEach !== "function") return { kind: "invalid" };
   let encodedId: string;
@@ -56,6 +56,12 @@ function validatedBody(videoId: string, formData: FormData): ValidatedBody {
   const flagCount = checkbox.length;
   const memberCount = members.length;
   if (idCount !== 1 || (flagCount !== 1 && flagCount !== 2) || memberCount !== 1) {
+    return { kind: "invalid" };
+  }
+  if (!Object.prototype.hasOwnProperty.call(ids, 0) ||
+      !Object.prototype.hasOwnProperty.call(checkbox, 0) ||
+      (flagCount === 2 && !Object.prototype.hasOwnProperty.call(checkbox, 1)) ||
+      !Object.prototype.hasOwnProperty.call(members, 0)) {
     return { kind: "invalid" };
   }
   const suppliedId: unknown = ids[0];
@@ -102,8 +108,8 @@ function validatedBody(videoId: string, formData: FormData): ValidatedBody {
         parsed.some(item => !item || typeof item !== "object" || Array.isArray(item) ||
           // Editing privilege is never part of a public-membership PUT.
           // It belongs solely to the separate collaborator permission API.
-          "can_edit" in item ||
-          ("is_public_member" in item && item.is_public_member !== 1))) {
+          Object.prototype.hasOwnProperty.call(item, "can_edit") ||
+          (Object.prototype.hasOwnProperty.call(item, "is_public_member") && item.is_public_member !== 1))) {
       return { kind: "invalid" };
     }
   } catch { return { kind: "invalid" }; }

@@ -283,7 +283,7 @@ export function AdminVideoMembersEditorPreview({
   // before touching a potentially private server response.
   if (typeof videoId !== "string" || !videoId || videoId.length > 64 ||
       videoId.trim() !== videoId || videoId === "." || videoId === ".." ||
-      /[\/\\\x00-\x1f]/.test(videoId)) {
+      /[\/\\\x00-\x1f\x7f]/.test(videoId)) {
     return <p role="alert">参加者データを表示できません。</p>;
   }
   try { encodeURIComponent(videoId); }

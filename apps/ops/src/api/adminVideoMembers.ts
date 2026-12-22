@@ -20,7 +20,10 @@ export function parseAdminVideoMembersReceipt(
     // Copy only admitted numeric indexes, never an injected iterator/map or
     // a second collection from a getter. Reject a changed count before Zod.
     const boundedMembers: unknown[] = [];
-    for (let i = 0; i < count; i += 1) boundedMembers.push(members[i]);
+    for (let i = 0; i < count; i += 1) {
+      if (!Object.prototype.hasOwnProperty.call(members, i)) return null;
+      boundedMembers.push(members[i]);
+    }
     if (members.length !== count) return null;
     const parsed = AdminVideoMembersResponseSchema.safeParse({
       video: (body as { video?: unknown }).video,
@@ -45,7 +48,7 @@ export async function readAdminVideoMembers(
   // Never make a GET for a malformed/overlong path or an already-aborted load.
   if (typeof videoId !== "string" || !videoId || videoId.length > 64 ||
       videoId.trim() !== videoId || videoId === "." || videoId === ".." ||
-      /[\/\\\x00-\x1f]/.test(videoId) || signal?.aborted) {
+      /[\/\\\x00-\x1f\x7f]/.test(videoId) || signal?.aborted) {
     return { status: "unavailable" };
   }
   // Invalid UTF-16 must fail closed without rejecting the load promise.

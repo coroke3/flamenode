@@ -536,24 +536,41 @@ function memberIdsJsonGroups(ids: readonly string[]): string[][] {
 }
 
 /** CURRENT formatMemberChapterTime (src/lib/video/memberInput.ts:58). */
-function formatMemberChapterTime(seconds: number): string {
-  const minutes = Math.floor(seconds / 60);
-  const secs = seconds % 60;
+export function formatMemberChapterTime(seconds: number): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    throw new Error("chapter_time_invalid");
+  }
+  const whole = Math.floor(seconds);
+  const minutes = Math.floor(whole / 60);
+  const secs = whole % 60;
   return `${minutes}:${secs.toString().padStart(2, "0")}`;
 }
 
 // The scalar state receipt and count are from the same statement as the data.
 // Missing or malformed receipts must never admit a partial replacement snapshot.
-function classifyFinalSnapshot(rows: readonly SnapshotRow[]): "missing" | "overflow" | "complete" {
+export function classifyFinalSnapshot(rows: readonly SnapshotRow[]): "missing" | "overflow" | "complete" {
   if (rows.length === 1 && (rows[0]?.k === 3 || rows[0]?.k === 6)) return "missing";
   if (rows.length === 1 && rows[0]?.k === 4) return "overflow";
-  const receipts = rows.filter(row => row.k === 5);
-  const count = receipts[0]?.order_index;
+  let receiptCount = 0;
+  let headerCount = 0;
+  let count: unknown;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.prototype.hasOwnProperty.call(rows, i)) throw new Error("member_snapshot_receipt_invalid");
+    const row = rows[i];
+    if (row === null || typeof row !== "object") throw new Error("member_snapshot_receipt_invalid");
+    if (row.k === 5) {
+      receiptCount += 1;
+      count = row.order_index;
+    } else if (row.k === 0) {
+      headerCount += 1;
+    } else if (row.k !== 1 && row.k !== 2) {
+      throw new Error("member_snapshot_receipt_invalid");
+    }
+  }
   if (
-    receipts.length !== 1 || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 ||
+    receiptCount !== 1 || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 ||
     count !== rows.length - 1 ||
-    rows.filter(row => row.k === 0).length !== 1 ||
-    rows.some(row => row.k !== 0 && row.k !== 1 && row.k !== 2 && row.k !== 5)
+    headerCount !== 1
   ) throw new Error("member_snapshot_receipt_invalid");
   return "complete";
 }
