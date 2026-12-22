@@ -92,7 +92,10 @@ export function buildAdminVideoHref(
 
 /** React Router GET form navigation: only q/status/event survive a filter change; page resets to 1. */
 export function adminVideoFilterHref(fields: Pick<FormData, "get">): string {
-  const value = (key: string) => String(fields.get(key) ?? "").trim();
+  const value = (key: string) => {
+    const raw = fields.get(key);
+    return typeof raw === "string" ? raw.trim() : "";
+  };
   const status = value("status");
   return buildAdminVideoHref({
     q: value("q"),
@@ -170,6 +173,7 @@ export async function readAdminVideoJson(
         },
       });
     }, path, requestSignal);
+    pending.catch(() => {});
     const result = await Promise.race([pending, retired]);
     if (signal?.aborted) return unavailable;
     // The optional diagnostic must not turn a validated denial into a

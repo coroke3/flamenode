@@ -35,11 +35,20 @@ const ALLOWED_CASE_TYPES = new Set<string>(["rights", "duplicate", "void", "x_re
 const MUTATION_CONFLICT_MESSAGE_RE = /malformed JSON|UNIQUE constraint failed/i;
 const MUTATION_CONFLICT_CODES = new Set(["CONFLICT", "MUTATION_CONFLICT", "SQLITE_CONSTRAINT_UNIQUE"]);
 
+function readErrorProp(error: Error, key: string): unknown {
+  try {
+    return (error as unknown as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function hasConflictMetadata(error: Error): boolean {
-  const meta = error as { status?: unknown; code?: unknown; reason?: unknown };
-  if (meta.status === 409) return true;
-  if (typeof meta.code === "string" && MUTATION_CONFLICT_CODES.has(meta.code.toUpperCase())) return true;
-  if (typeof meta.reason === "string" && meta.reason.toLowerCase() === "conflict") return true;
+  if (readErrorProp(error, "status") === 409) return true;
+  const code = readErrorProp(error, "code");
+  if (typeof code === "string" && MUTATION_CONFLICT_CODES.has(code.toUpperCase())) return true;
+  const reason = readErrorProp(error, "reason");
+  if (typeof reason === "string" && reason.toLowerCase() === "conflict") return true;
   return false;
 }
 
@@ -59,10 +68,11 @@ export function isMutationConflictError(error: unknown): boolean {
   for (let depth = 0; depth <= MAX_CONFLICT_CAUSE_DEPTH; depth += 1) {
     if (!(current instanceof Error) || seen.has(current)) return false;
     seen.add(current);
-    if (hasConflictMetadata(current) || MUTATION_CONFLICT_MESSAGE_RE.test(current.message)) {
+    const message = readErrorProp(current, "message");
+    if (hasConflictMetadata(current) || (typeof message === "string" && MUTATION_CONFLICT_MESSAGE_RE.test(message))) {
       return true;
     }
-    current = (current as { cause?: unknown }).cause;
+    current = readErrorProp(current, "cause");
   }
   return false;
 }
@@ -127,7 +137,12 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
   const db = c.get("db");
   const userId = c.get("user")!.id;
 
-  const bodyResult = await readAdminJsonBody(c.req.raw);
+  let bodyResult: Awaited<ReturnType<typeof readAdminJsonBody>>;
+  try {
+    bodyResult = await readAdminJsonBody(c.req.raw);
+  } catch {
+    return c.json({ ok: false, message: "入力内容を確認してください。" }, 400);
+  }
   if (bodyResult.kind === "too_large") {
     return c.json({ ok: false, message: BODY_TOO_LARGE_MESSAGE }, 413);
   }
@@ -136,14 +151,21 @@ adminModerationWriteRoutes.post("/cases", async (c) => {
   }
 
   const raw = bodyResult.value;
-  const videoId = typeof raw.video_id === "string" ? raw.video_id.trim() : "";
-  const caseType = typeof raw.case_type === "string" ? raw.case_type.trim() : "";
-  const publicReason = typeof raw.public_reason === "string" ? raw.public_reason.trim() : "";
-  const privateNote = typeof raw.private_note === "string" ? raw.private_note.trim() : "";
-  const relatedXUserIdRaw = typeof raw.related_x_user_id === "string" ? raw.related_x_user_id.trim() : "";
+  const own = (key: string): unknown => (Object.hasOwn(raw, key) ? raw[key] : undefined);
+  const videoIdRaw = own("video_id");
+  const caseTypeRaw = own("case_type");
+  const publicReasonRaw = own("public_reason");
+  const privateNoteRaw = own("private_note");
+  const relatedXUserIdField = own("related_x_user_id");
+  const videoStatusRaw = own("video_status");
+  const videoId = typeof videoIdRaw === "string" ? videoIdRaw.trim() : "";
+  const caseType = typeof caseTypeRaw === "string" ? caseTypeRaw.trim() : "";
+  const publicReason = typeof publicReasonRaw === "string" ? publicReasonRaw.trim() : "";
+  const privateNote = typeof privateNoteRaw === "string" ? privateNoteRaw.trim() : "";
+  const relatedXUserIdRaw = typeof relatedXUserIdField === "string" ? relatedXUserIdField.trim() : "";
   const relatedXUserId = relatedXUserIdRaw || null;
-  const nextVideoStatus = typeof raw.video_status === "string" ? raw.video_status.trim() : "";
-  const dueAt = parseDueAt(raw.due_at);
+  const nextVideoStatus = typeof videoStatusRaw === "string" ? videoStatusRaw.trim() : "";
+  const dueAt = parseDueAt(own("due_at"));
 
   if (!videoId || videoId.length > 256) {
     return c.json({ ok: false, message: "video_id が必要です。" }, 400);

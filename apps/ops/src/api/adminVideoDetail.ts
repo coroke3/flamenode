@@ -51,14 +51,28 @@ export function adminVideoThumbnailHref(
 
 /** MIG-0729 U02: keep detail's optional event context in the GET and return URLs. */
 export function adminVideoDetailPath(videoId: string, event: string | null = null): string {
-  const path = `/admin/videos/${encodeURIComponent(videoId)}`;
-  return event ? `${path}?event=${encodeURIComponent(event)}` : path;
+  let encodedId: string;
+  try {
+    encodedId = encodeURIComponent(videoId);
+  } catch {
+    return "/admin/videos";
+  }
+  const path = `/admin/videos/${encodedId}`;
+  if (!event) return path;
+  try {
+    return `${path}?event=${encodeURIComponent(event)}`;
+  } catch {
+    return path;
+  }
 }
 
 export function adminVideoBackHref(event: string | null): string {
-  return event
-    ? `/admin/videos?status=review&event=${encodeURIComponent(event)}`
-    : "/admin/videos";
+  if (!event) return "/admin/videos";
+  try {
+    return `/admin/videos?status=review&event=${encodeURIComponent(event)}`;
+  } catch {
+    return "/admin/videos";
+  }
 }
 
 /**
