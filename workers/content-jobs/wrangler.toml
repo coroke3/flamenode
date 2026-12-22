@@ -22,7 +22,7 @@ binding = "STATIC_REBUILD_WAKE_QUEUE"
 
 [[queues.consumers]]
 queue = "flamenode-static-rebuild-wake"
-max_batch_size = 10
+max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 3
 retry_delay = 60

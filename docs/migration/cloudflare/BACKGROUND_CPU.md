@@ -186,3 +186,42 @@ Budget = **max CPU < 8 ms** (not p95) with `judge(maxMs, 8, {kind:'lt', resoluti
 ## Rollback
 
 Revert PR #455. Only local scripts and docs changed; no Worker, `wrangler.toml`, Cron, Queue, D1, R2, secret or Cloudflare configuration was touched.
+
+## MIG-0610 U02 batch caps and T05 Queue daily ops estimate
+
+> Status: **TRACKED CONFIG UPDATED (`max_batch_size: 10 -> 1`). Production Queue consumer settings unchanged pending explicit deploy approval.**
+
+### U02: `max_batch_size` calculation (`max(1, floor(8 ms / max_1_msg_cpu))`)
+
+Using the measured LOCAL simulator-inclusive 1-message consumer rows above (and noting that `invalid` alone is 0 D1 statements):
+
+| Worker / Config | Queue | 1-msg `invalid` max (0 D1) | 1-msg `normal` p50 / max (D1 stmts) | Simulator-subtracted `normal` estimate (`-2.8ms - 3.9ms*stmts`) | `floor(8 / max_1_msg_cpu)` | Applied `max_batch_size` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `content-jobs` (`workers/content-jobs/wrangler.toml`) | `flamenode-static-rebuild-wake` | 58.18 ms | 88.44 / 133.29 ms (14) | ~31.0 / ~75.9 ms | `0` → clamp `1` | **`1`** |
+| `fast-jobs` (`workers/fast-jobs/wrangler.toml`) | `flamenode-notification-wake` | 5.79 ms | 40.37 / 62.75 ms (6) | ~14.2 / ~36.6 ms | `0` → clamp `1` | **`1`** |
+| `sync-jobs` (`workers/sync-jobs/wrangler.toml`) | `flamenode-youtube-sync-wake` | 7.65 ms | 45.12 / 65.22 ms (9) | ~7.2 / ~27.3 ms | `0` → clamp `1` | **`1`** |
+
+* All three consumers clamp to **`max_batch_size = 1`** (matching `apps/site` `REBUILD_QUEUE` which already uses `max_batch_size = 1, max_concurrency = 1`).
+* `max_batch_timeout = 1`, `max_concurrency = 1`, `max_retries = 3`, `retry_delay`, DLQ names, `crons`, and all bindings/vars remain unchanged.
+* Even for `invalid` wakes alone on `sync-jobs` (7.65 ms max, 0 D1 statements), 2 messages in one batch would exceed the 8 ms CPU budget.
+* **Important limitation:** Lowering `max_batch_size` to `1` eliminates 10-message batch bursts and `retryAll(messages)` retry amplification, and caps message-parse overhead to 1 wake per invocation. It does **not** by itself bring the inner job drain (`processStaticRebuildQueue`, `processNotificationQueue`, `syncBatch`) under 8 ms — `T00` native D1 replay, `U01` cron fan-out, and `U03..Unn` job splitting remain open.
+* Guarded against regression by `MIG-0610 U02/T05` in `scripts/benchmark-background-cpu.test.mjs` (asserts `1 <= max_batch_size <= 2`, `max_batch_timeout === 1`, `max_concurrency === 1` across all three worker configs).
+
+### T05: Queue free-tier daily operations estimate (`<= 50%` of 10,000 ops/day)
+
+Cloudflare Queues bills **per message** (`1 write + 1 read + 1 ack = 3 ops/message`; each retry adds `1 read + 1 ack = 2 ops/retry`). Reducing `max_batch_size` from `10` to `1` therefore **does not increase Queue operations per message**.
+
+| Category | Typical steady-state (msg/day) | Peak budget ceiling (msg/day) | Ops formula | Typical (ops/day) | Peak ceiling (ops/day) |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Cron / recovery wakes (`fast` 24, `content` 24, `sync` 48 = 96 slots/day; up to ~264/day with U01 fan-out) | 96–264 | 264 | × 3 | 288–792 | 792 |
+| Web / admin / manage / sync post-commit wakes (`sentKinds` coalesced per invocation) | 200–400 | 736 | × 3 | 600–1,200 | 2,208 |
+| Continuation wakes (`maxContinuationPerInvocation = 1`, split jobs under `U03..Unn`) | 200–400 | 500 | × 3 | 600–1,200 | 1,500 |
+| **Subtotal normal messages** | **496–1,064** | **1,500** | × 3 | **1,488–3,192** | **4,500** |
+| Retries (conservative 10% at peak, 1 retry each) | ~10–50 | 150 | × 2 | 20–100 | 300 |
+| DLQ / unexpected burst buffer inside T05 cap | — | — | flat | — | 200 |
+| **Total estimated Queue operations/day** | — | — | — | **1,508–3,292 (15.1%–32.9%)** | **5,000 (50.0%)** |
+
+* **Margin preserved:** `5,000 ops/day` (50.0%) remains unallocated for outages, retry storms, and traffic spikes.
+* **Invocation trade-off (`max_batch_size = 1` vs `10`):** Without 1-second batch coalescing, 10 simultaneous wakes trigger up to 10 Worker invocations instead of 1. At the peak ceiling of `1,500 msg/day` (+ `150` retries = `1,650` consumer invocations/day), that is **1.65%** of the Workers Free `100,000 requests/day` limit.
+* **Tracked constant note:** `QUEUE_FREE_TIER_BUDGET.maxNormalOperationsPerDay = 6_000` (60%) in `packages/server-core/src/queues/wakeBudget.ts` is looser than `MIG-0610` `T05` (`<= 5,000 ops/day`, 50%). It is outside `MIG-0610` Owned paths and left unchanged; tighten it in a dedicated server-core task if desired.
+* **Production caveat:** Live Cloudflare Queue consumer settings still reflect the previously deployed `batch 10` snapshot (`docs/migration/cloudflare/TOPOLOGY.md`, `docs/migration/background-jobs/README.md`) until an explicitly approved production deploy applies the updated `wrangler.toml` templates.

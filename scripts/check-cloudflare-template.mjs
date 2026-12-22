@@ -209,7 +209,7 @@ function checkQueueConsumer(errors, text, relative, { queue, dlq, retryDelay }) 
     return;
   }
   for (const [key, expected] of [
-    ["max_batch_size", "10"],
+    ["max_batch_size", "1"],
     ["max_batch_timeout", "1"],
     ["max_retries", "3"],
     ["retry_delay", String(retryDelay)],
