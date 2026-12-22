@@ -86,11 +86,13 @@ function notificationSpec(
     };
   }
 
-  const type = VISIBILITY_NOTIFICATION_TYPES[status] ?? null;
+  const type = Object.hasOwn(VISIBILITY_NOTIFICATION_TYPES, status)
+    ? VISIBILITY_NOTIFICATION_TYPES[status]
+    : null;
   return type
     ? {
         type,
-        dedupeKey: `video_voided:${args.videoId}`,
+        dedupeKey: `${type}:${args.videoId}`,
         payload: templates.buildVideoVisibilityChangedNotification(base),
       }
     : null;

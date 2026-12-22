@@ -56,13 +56,14 @@ export function buildReviewDetailHref(
   videoId: string,
   scope?: ReviewQueueScope,
 ): string {
+  const encodedVideoId = encodeURIComponent(videoId);
   if (scope?.eventId) {
-    return `/manage/events/${encodeURIComponent(scope.eventId)}/videos/${videoId}`;
+    return `/manage/events/${encodeURIComponent(scope.eventId)}/videos/${encodedVideoId}`;
   }
   if (scope?.adminEventFilter) {
-    return `/admin/videos/${videoId}?event=${encodeURIComponent(scope.adminEventFilter)}`;
+    return `/admin/videos/${encodedVideoId}?event=${encodeURIComponent(scope.adminEventFilter)}`;
   }
-  return `/admin/videos/${videoId}`;
+  return `/admin/videos/${encodedVideoId}`;
 }
 
 export function resolveApproveAndNextHref(
