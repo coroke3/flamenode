@@ -713,6 +713,7 @@ adminXIdMergeRoutes.post("/reverts/:id/approve", async (c) => {
         request,
         parentRequest,
         actorAuthUserId: authUserId,
+        preloaded: auditPreloaded(c),
       },
       xIdMergeHostFor(c),
     );
@@ -772,6 +773,7 @@ adminXIdMergeRoutes.post("/:id/execute", async (c) => {
       {
         request,
         actorAuthUserId: authUserId,
+        preloaded: auditPreloaded(c),
       },
       xIdMergeHostFor(c),
     );
