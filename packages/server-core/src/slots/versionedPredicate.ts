@@ -19,21 +19,30 @@ export function versionedSlotWhere(
   rows: readonly VersionedSlotIdentity[],
   status?: "available" | "reserved" | "submitted",
 ): SQL {
-  if (rows.length === 0) {
+  if (!Array.isArray(rows) || rows.length === 0) {
     throw new Error("versioned_slot_where_empty");
+  }
+  const predicates: SQL[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.hasOwn(rows, i)) {
+      throw new Error("versioned_slot_where_invalid");
+    }
+    const row = rows[i];
+    if (!row || typeof row !== "object") {
+      throw new Error("versioned_slot_where_invalid");
+    }
+    predicates.push(
+      and(
+        eq(slots.id, row.id),
+        eq(slots.version, row.version),
+        eq(slots.updated_at, row.updated_at),
+        sql`${slots.reserved_x_id_snapshot} IS ${row.reserved_x_id_snapshot ?? null}`,
+      )!,
+    );
   }
   return and(
     eq(slots.event_id, eventId),
     status ? eq(slots.status, status) : undefined,
-    or(
-      ...rows.map((row) =>
-        and(
-          eq(slots.id, row.id),
-          eq(slots.version, row.version),
-          eq(slots.updated_at, row.updated_at),
-          sql`${slots.reserved_x_id_snapshot} IS ${row.reserved_x_id_snapshot ?? null}`,
-        ),
-      ),
-    ),
+    or(...predicates),
   )!;
 }

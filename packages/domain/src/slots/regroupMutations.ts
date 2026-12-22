@@ -17,14 +17,14 @@ export function buildRegroupMutations<
   patch: Patch,
   identity: { targetXId: string | null; adoptNullRows: boolean },
 ): SlotRegroupMutation<Row, Patch>[] {
+  const adoptNullRows = identity.adoptNullRows;
+  const targetXId = identity.targetXId;
   const keepRows: Row[] = [];
   const adoptRows: Row[] = [];
-  for (const row of rows) {
-    if (
-      identity.adoptNullRows &&
-      row.x_user_id === null &&
-      identity.targetXId !== null
-    ) {
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.hasOwn(rows, i)) continue;
+    const row = rows[i];
+    if (adoptNullRows && row.x_user_id === null && targetXId !== null) {
       adoptRows.push(row);
     } else {
       keepRows.push(row);
@@ -37,7 +37,7 @@ export function buildRegroupMutations<
     ...(adoptRows.length
       ? [{
           rows: adoptRows,
-          patch: { ...patch, x_user_id: identity.targetXId },
+          patch: { ...patch, x_user_id: targetXId },
           statusGuard: "reserved" as const,
         }]
       : []),
