@@ -8,6 +8,7 @@ const MAX_ERROR_SUMMARY_LENGTH = 320;
 const REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
   [/\bBasic\s+[A-Za-z0-9._~+/=-]+/gi, "Basic [REDACTED]"],
+  [/\b((?:set-)?cookie)\s*([:=])\s*[^\s"',;)}\]\r\n]+(?:\s*;\s*[^\s"',;)}\]\r\n]+)*/gi, "$1$2[REDACTED]"],
   [
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
     "[REDACTED_PRIVATE_KEY]",

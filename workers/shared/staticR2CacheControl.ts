@@ -1,10 +1,16 @@
 /** R2 object の Cache-Control ヘッダ生成。max-age は Cache API TTL と揃える。 */
 export function staticR2CacheControl(
   maxAgeSec: number,
-  staleWhileRevalidateSec = Math.max(maxAgeSec * 5, maxAgeSec + 60),
+  staleWhileRevalidateSec?: number,
 ): string {
-  const maxAge = Math.max(1, Math.floor(maxAgeSec));
-  const swr = Math.max(maxAge, Math.floor(staleWhileRevalidateSec));
+  const safeMaxAge = Number.isFinite(maxAgeSec) ? maxAgeSec : 60;
+  const maxAge = Math.max(1, Math.floor(safeMaxAge));
+  const defaultSwr = Math.max(maxAge * 5, maxAge + 60);
+  const safeSwr =
+    staleWhileRevalidateSec !== undefined && Number.isFinite(staleWhileRevalidateSec)
+      ? staleWhileRevalidateSec
+      : defaultSwr;
+  const swr = Math.max(maxAge, Math.floor(safeSwr));
   return `public, max-age=${maxAge}, stale-while-revalidate=${swr}`;
 }
 

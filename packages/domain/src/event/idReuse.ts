@@ -55,6 +55,7 @@ export function hasCompletedEventIdRenameCleanup(
 ): boolean {
   const latest = new Map<string, EventIdRenameCleanupRow>();
   for (const row of rows) {
+    if (!Number.isFinite(row.updatedAt)) continue;
     const key = `${row.targetType}:${row.targetId}`;
     const current = latest.get(key);
     // Timestamps have second precision: conflicting attempts in the same second

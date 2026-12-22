@@ -120,7 +120,7 @@ export function isRevertDeadlineOpen(
   revertDeadlineAt: number | null | undefined,
   nowUnix: number,
 ): boolean {
-  return Number.isInteger(revertDeadlineAt) && Number(revertDeadlineAt) >= nowUnix;
+  return Number.isFinite(nowUnix) && Number.isInteger(revertDeadlineAt) && Number(revertDeadlineAt) >= nowUnix;
 }
 
 export function buildXIdentityDecisionFields(input: {

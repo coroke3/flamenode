@@ -302,8 +302,10 @@ export function normalizeGeneralEditableFields(
       selected.add(key);
       continue;
     }
-    for (const expanded of LEGACY_GENERAL_FIELD_EXPANSIONS[key] ?? []) {
-      selected.add(expanded);
+    if (Object.prototype.hasOwnProperty.call(LEGACY_GENERAL_FIELD_EXPANSIONS, key)) {
+      for (const expanded of LEGACY_GENERAL_FIELD_EXPANSIONS[key]!) {
+        selected.add(expanded);
+      }
     }
   }
   return GENERAL_EDITABLE_FIELD_KEYS.filter((key) => selected.has(key));
@@ -340,8 +342,10 @@ export function parseGeneralEditableFields(
       out.add(key);
       continue;
     }
-    for (const expanded of LEGACY_GENERAL_FIELD_EXPANSIONS[key] ?? []) {
-      out.add(expanded);
+    if (Object.prototype.hasOwnProperty.call(LEGACY_GENERAL_FIELD_EXPANSIONS, key)) {
+      for (const expanded of LEGACY_GENERAL_FIELD_EXPANSIONS[key]!) {
+        out.add(expanded);
+      }
     }
   }
   return out;

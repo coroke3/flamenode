@@ -227,6 +227,10 @@ export async function withCronLease<T>(
   if (!lease) return { acquired: false };
 
   const requestedHeartbeat = options.heartbeatSeconds;
+  const normalizedHeartbeat =
+    requestedHeartbeat !== undefined && Number.isFinite(requestedHeartbeat)
+      ? requestedHeartbeat
+      : lease.leaseSeconds / 3;
   const heartbeatSeconds =
     requestedHeartbeat === 0
       ? 0
@@ -234,7 +238,7 @@ export async function withCronLease<T>(
           1,
           Math.min(
             Math.max(1, lease.leaseSeconds - 1),
-            Math.floor(requestedHeartbeat ?? lease.leaseSeconds / 3),
+            Math.floor(normalizedHeartbeat),
           ),
         );
   const heartbeatController = new AbortController();
