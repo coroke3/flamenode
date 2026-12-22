@@ -73,17 +73,31 @@ function normalizeSocialUrl(value: unknown, type?: string): string | null {
   });
 }
 
-function normalizeSocialLinks(entries: unknown[]): SocialLink[] | null {
+function normalizeSocialLinks(entries: readonly unknown[]): SocialLink[] | null {
   const out: SocialLink[] = [];
-  for (const entry of entries) {
+  for (let i = 0; i < entries.length; i += 1) {
     if (out.length >= MAX_SOCIAL_LINKS) break;
+    if (!Object.hasOwn(entries, i)) continue;
+    const entry = entries[i];
     if (!entry || typeof entry !== "object") continue;
     const row = entry as { type?: unknown; url?: unknown };
-    const rawUrl = String(row.url ?? "").trim();
+    const rawUrlValue = row.url;
+    if (typeof rawUrlValue === "symbol") return null;
+    const rawUrl = typeof rawUrlValue === "string"
+      ? rawUrlValue.trim()
+      : rawUrlValue == null
+        ? ""
+        : typeof rawUrlValue === "object"
+          ? ""
+          : String(rawUrlValue).trim();
     if (!rawUrl) continue;
-    const url = normalizeSocialUrl(rawUrl, cleanType(row.type));
+    const rawTypeValue = row.type;
+    const type = typeof rawTypeValue === "symbol" || (rawTypeValue !== null && typeof rawTypeValue === "object")
+      ? "Other"
+      : cleanType(rawTypeValue);
+    const url = normalizeSocialUrl(rawUrl, type);
     if (!url) return null;
-    out.push({ type: cleanType(row.type), url });
+    out.push({ type, url });
   }
   return out;
 }
@@ -121,7 +135,8 @@ export function parseSocialLinks(raw: string | null | undefined): SocialLink[] {
 }
 
 export function serializeSocialLinks(entries: readonly SocialLink[]): string | null {
-  const normalized = normalizeSocialLinks([...entries]);
+  if (!Array.isArray(entries)) return null;
+  const normalized = normalizeSocialLinks(entries);
   if (!normalized || normalized.length === 0) return null;
   return JSON.stringify(normalized);
 }
