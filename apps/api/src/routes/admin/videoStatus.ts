@@ -106,17 +106,21 @@ function hasConflictMetadata(error: Error): boolean {
 const MAX_CONFLICT_CAUSE_DEPTH = 8;
 
 export function isMutationConflictError(error: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth <= MAX_CONFLICT_CAUSE_DEPTH; depth += 1) {
-    if (!(current instanceof Error) || seen.has(current)) return false;
-    seen.add(current);
-    if (hasConflictMetadata(current) || MUTATION_CONFLICT_MESSAGE_RE.test(current.message)) {
-      return true;
+  try {
+    const seen = new Set<unknown>();
+    let current: unknown = error;
+    for (let depth = 0; depth <= MAX_CONFLICT_CAUSE_DEPTH; depth += 1) {
+      if (!(current instanceof Error) || seen.has(current)) return false;
+      seen.add(current);
+      if (hasConflictMetadata(current) || MUTATION_CONFLICT_MESSAGE_RE.test(current.message)) {
+        return true;
+      }
+      current = (current as { cause?: unknown }).cause;
     }
-    current = (current as { cause?: unknown }).cause;
+    return false;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 export const adminVideoStatusRoutes = new Hono<AppEnv>();

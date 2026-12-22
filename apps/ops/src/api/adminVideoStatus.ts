@@ -109,7 +109,9 @@ async function readMutationResponseJson(
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
-          if (reader) void reader.cancel().catch(() => {});
+          if (reader) {
+            try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+          }
           reject(new Error("admin_video_mutation_body_timeout"));
         }, safeDeadlineMs);
       }),
@@ -209,40 +211,43 @@ async function post(
     // Never follow it (307/308 can replay the POST body) or trust a final
     // redirected response as the selected mutation receipt. Refetch state,
     // not the mutation; do not expose the redirect destination or body.
-    if (res.redirected || res.type === "opaqueredirect" || res.type === "opaque" ||
-        res.type === "error" || !Number.isInteger(res.status) || res.status < 200 || res.status > 599 ||
-        res.ok !== (res.status >= 200 && res.status < 300) ||
-        (res.status >= 300 && res.status < 400)) {
+    const resType = res.type;
+    const resStatus = res.status;
+    if (res.redirected || resType === "opaqueredirect" || resType === "opaque" ||
+        resType === "error" || !Number.isInteger(resStatus) || resStatus < 200 || resStatus > 599 ||
+        res.ok !== (resStatus >= 200 && resStatus < 300) ||
+        (resStatus >= 300 && resStatus < 400)) {
       throw new Error("Unexpected admin video mutation redirect or opaque receipt");
     }
-    if (res.status === 401) return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
-    if (res.status === 403) return { ok: false, message: "管理者権限がありません。", retryable: true };
-    if (res.status === 404 || res.status === 501)
+    if (resStatus === 401) return { ok: false, message: "ログイン状態を再確認してください。", retryable: true };
+    if (resStatus === 403) return { ok: false, message: "管理者権限がありません。", retryable: true };
+    if (resStatus === 404 || resStatus === 501)
       return { ok: false, message: "管理者APIを利用できません。" };
     // The CURRENT action is synchronous. An unexpected 2xx such as 202
     // Accepted or 206 Partial Content is not a committed mutation receipt.
     // Do not parse an optimistic success body; require the canonical 200.
-    if (res.status >= 200 && res.status < 300 && res.status !== 200) {
+    if (resStatus >= 200 && resStatus < 300 && resStatus !== 200) {
       throw new Error("Unexpected non-final admin video mutation status");
     }
     // Require a direct, complete JSON representation before reading the body.
     // A range-marked or non-JSON receipt is unverified and must reconcile via GET.
-    if (res.headers?.has("content-range") ||
-        !JSON_CONTENT_TYPE.test(res.headers?.get("content-type") ?? "")) {
+    const resHeaders = res.headers;
+    if (resHeaders?.has("content-range") ||
+        !JSON_CONTENT_TYPE.test(resHeaders?.get("content-type") ?? "")) {
       throw new Error("Unexpected admin video mutation media type or partial receipt");
     }
     const parsed = resultFromResponse(await readMutationResponseJson(res, controller, responseBodyDeadlineMs), body);
     if (!parsed) return { ok: false, message: "管理者APIの応答が不正です。", retryable: true, outcomeUnknown: true };
-    if (res.status < 200 || res.status >= 300) {
+    if (resStatus < 200 || resStatus >= 300) {
       // A 400/422 validation failure is not an uncertain write and must not
       // trigger an unnecessary refetch. Conflicts and server errors must
       // refresh authoritative state before any manual retry.
-      const refresh = res.status === 409 || res.status >= 500 || parsed.retryable === true;
+      const refresh = resStatus === 409 || resStatus >= 500 || parsed.retryable === true;
       return {
         ok: false,
         message: parsed.message ?? "作品状態を再取得してください。",
         ...(refresh ? { retryable: true } : {}),
-        ...(res.status >= 500 || parsed.outcomeUnknown ? { outcomeUnknown: true } : {}),
+        ...(resStatus >= 500 || parsed.outcomeUnknown ? { outcomeUnknown: true } : {}),
       };
     }
     return parsed;
