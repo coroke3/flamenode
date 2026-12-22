@@ -244,20 +244,24 @@ function attachmentInventory(attached: AttachedEvents): { linkedIds: Set<string>
 function validAttachmentOptions(
   events: readonly EditOption[], inventory: NonNullable<ReturnType<typeof attachmentInventory>>, first: boolean,
 ): boolean {
+  if (!Array.isArray(events)) return false;
   const { linkedIds, titles } = inventory;
   const prefixLength = first ? titles.size : 0;
   if (events.length < prefixLength) return false;
   const seen = new Set<string>();
   for (let i = 0; i < events.length; i += 1) {
-    const event = events[i]!;
-    if (!event.id || seen.has(event.id) || !validEditQuestionOption(event) ||
+    if (!Object.hasOwn(events, i)) return false;
+    const event = events[i];
+    if (!event || typeof event !== "object") return false;
+    const id = event.id;
+    if (typeof id !== "string" || !id || seen.has(id) || !validEditQuestionOption(event) ||
         !validEditStageSettings(event.video_form_settings_json)) return false;
-    seen.add(event.id);
+    seen.add(id);
     // The readScope deliberately excludes mutable event titles. Compare the
     // observed title receipts rather than accepting a mixed edit snapshot.
     if (i < prefixLength) {
-      if (!titles.has(event.id) || titles.get(event.id) !== event.title) return false;
-    } else if (linkedIds.has(event.id)) return false;
+      if (!titles.has(id) || titles.get(id) !== event.title) return false;
+    } else if (linkedIds.has(id)) return false;
   }
   return true;
 }
@@ -273,7 +277,10 @@ export function validJoinedEditOptions(attached: AttachedEvents, events: readonl
 // active X. The first options page is authoritative; later repeated picker
 // arrays are intentionally ignored. Keep raw software/icon strings and order.
 export function validEditPickerOptions(page: OptionsPage, creatorXId?: string | null): boolean {
-  if (page.softwareSuggestions.length > 80) return false;
+  if (!Array.isArray(page.softwareSuggestions) || page.softwareSuggestions.length > 80) return false;
+  for (let i = 0; i < page.softwareSuggestions.length; i += 1) {
+    if (!Object.hasOwn(page.softwareSuggestions, i) || typeof page.softwareSuggestions[i] !== "string") return false;
+  }
   // An attachment-only caller may not know the creator; the joined read and
   // projection always do. Null/empty is a known absence, not an unknown ID.
   if (creatorXId !== undefined && !creatorXId &&
