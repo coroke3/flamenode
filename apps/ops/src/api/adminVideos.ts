@@ -323,17 +323,20 @@ export async function loadAdminVideos(
 
 /** CURRENT Pagination: current +/- 2, first/last page and compact ellipses. */
 export function adminVideoPageNumbers(current: number, total: number): (number | "…")[] {
+  if (!Number.isFinite(total) || total < 1) return [];
+  const safeTotal = Math.floor(total);
+  const safeCurrent = Number.isFinite(current) ? Math.min(safeTotal, Math.max(1, Math.floor(current))) : 1;
   const pages: (number | "…")[] = [];
-  const start = Math.max(1, current - 2);
-  const end = Math.min(total, current + 2);
+  const start = Math.max(1, safeCurrent - 2);
+  const end = Math.min(safeTotal, safeCurrent + 2);
   if (start > 1) {
     pages.push(1);
     if (start > 2) pages.push("…");
   }
   for (let page = start; page <= end; page++) pages.push(page);
-  if (end < total) {
-    if (end < total - 1) pages.push("…");
-    pages.push(total);
+  if (end < safeTotal) {
+    if (end < safeTotal - 1) pages.push("…");
+    pages.push(safeTotal);
   }
   return pages;
 }
@@ -343,7 +346,7 @@ export function adminVideoPageNumbers(current: number, total: number): (number |
  * seconds are valid timestamps. Caller supplies the same rendering clock.
  */
 export function adminVideoRelativeLabel(unixSec: number, nowUnixSec = Date.now() / 1000): string {
-  if (!Number.isFinite(unixSec)) return "";
+  if (!Number.isFinite(unixSec) || !Number.isFinite(nowUnixSec)) return "";
   const diff = nowUnixSec - unixSec;
   if (diff < 60) return "今";
   if (diff < 3600) return `${Math.floor(diff / 60)}分前`;

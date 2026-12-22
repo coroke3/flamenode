@@ -60,10 +60,15 @@ export function beginAdminVideoOperation(
     if (current?.token === token) {
       inFlightOperations.delete(videoId);
     }
-    for (const notify of waiters) {
-      notify();
-    }
+    const pendingWaiters = [...waiters];
     waiters.clear();
+    for (const notify of pendingWaiters) {
+      try {
+        notify();
+      } catch {
+        // Keep notifying remaining waiters and keep release() safe in finally blocks.
+      }
+    }
   };
 
   return { ok: true, release };
@@ -78,13 +83,13 @@ export async function waitForAdminVideoOperations(
   options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<WaitForAdminVideoOperationsResult> {
   const signal = options?.signal;
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_ADMIN_VIDEO_BARRIER_WAIT_MS;
+  const rawTimeoutMs = options?.timeoutMs;
+  const timeoutMs =
+    typeof rawTimeoutMs === "number" && !Number.isNaN(rawTimeoutMs)
+      ? rawTimeoutMs
+      : DEFAULT_ADMIN_VIDEO_BARRIER_WAIT_MS;
   const deadline =
-    timeoutMs === Infinity
-      ? null
-      : Number.isNaN(timeoutMs)
-        ? Date.now() + DEFAULT_ADMIN_VIDEO_BARRIER_WAIT_MS
-        : Date.now() + Math.max(0, timeoutMs);
+    timeoutMs === Infinity ? null : Date.now() + Math.max(0, timeoutMs);
 
   while (true) {
     if (signal?.aborted) {

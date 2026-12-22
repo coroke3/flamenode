@@ -103,14 +103,20 @@ function hasConflictMetadata(error: Error): boolean {
  * Non-conflict `AuditMutationError`s (e.g. D1 bind-limit / query-budget / audit-preparation failures)
  * return false so routes surface HTTP 500 instead of misclassifying them as 409 Conflict.
  */
+const MAX_CONFLICT_CAUSE_DEPTH = 8;
+
 export function isMutationConflictError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if (hasConflictMetadata(error) || MUTATION_CONFLICT_MESSAGE_RE.test(error.message)) return true;
-  const cause = (error as { cause?: unknown }).cause;
-  return (
-    cause instanceof Error &&
-    (hasConflictMetadata(cause) || MUTATION_CONFLICT_MESSAGE_RE.test(cause.message))
-  );
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth <= MAX_CONFLICT_CAUSE_DEPTH; depth += 1) {
+    if (!(current instanceof Error) || seen.has(current)) return false;
+    seen.add(current);
+    if (hasConflictMetadata(current) || MUTATION_CONFLICT_MESSAGE_RE.test(current.message)) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 export const adminVideoStatusRoutes = new Hono<AppEnv>();
@@ -139,12 +145,18 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
   const status = typeof raw.status === "string" ? raw.status.trim() : "";
   const reason = typeof raw.reason === "string" ? raw.reason.trim() : "";
   const caseId = typeof raw.case_id === "string" ? raw.case_id.trim() : "";
+  if (caseId.length > 128) {
+    return c.json({ ok: false, message: "case_idが上限を超えています。" }, 400);
+  }
   const andNext = raw.and_next === "1" || raw.and_next === true;
   const reviewEventId = typeof raw.review_event_id === "string" ? raw.review_event_id.trim() : "";
   if (reviewEventId.length > 128) {
     return c.json({ ok: false, message: "review_event_idが上限を超えています。" }, 400);
   }
   const voidReasonCategory = typeof raw.void_reason_category === "string" ? raw.void_reason_category.trim() : "";
+  if (voidReasonCategory.length > 100) {
+    return c.json({ ok: false, message: "void_reason_categoryが上限を超えています。" }, 400);
+  }
 
   if (reason.length > 500) {
     return c.json({ ok: false, message: "入力文字数が上限を超えています。" }, 400);
@@ -338,10 +350,14 @@ adminVideoStatusRoutes.post("/:id/status", async (c) => {
     // (`videoStatusMutationHost.ts` / `videoTransitionHost.ts`) once #523 lands on main
     // (Queue wake remains suppressed per D-13-41).
     const fence = planVideoVisibilityFence(before.visibility_status, status);
-    const nextHref =
-      andNext && status === "public"
-        ? await resolveApproveAndNextHref(c.env.DB, videoId, reviewEventId)
-        : undefined;
+    let nextHref: string | undefined;
+    if (andNext && status === "public") {
+      try {
+        nextHref = await resolveApproveAndNextHref(c.env.DB, videoId, reviewEventId);
+      } catch {
+        nextHref = undefined;
+      }
+    }
 
     return c.json(
       {

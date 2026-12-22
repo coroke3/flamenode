@@ -23,6 +23,13 @@ const ALLOWED_CASE_VIDEO_STATUSES = new Set(["", "pending", "voided"]);
  * Keep the existing injectable body window; either timeout is uncertain and
  * requires readback, never automatic replay. */
 export const ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS = 5_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+function normalizeMutationDeadlineMs(deadlineMs: number): number {
+  return typeof deadlineMs === "number" && Number.isFinite(deadlineMs) && deadlineMs > 0
+    ? Math.min(deadlineMs, MAX_TIMER_DELAY_MS)
+    : ADMIN_VIDEO_MUTATION_BODY_DEADLINE_MS;
+}
 
 const JSON_CONTENT_TYPE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i;
 
@@ -44,11 +51,12 @@ async function readMutationResponseHeaders(
   deadlineMs: number,
 ): Promise<Response> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const safeDeadlineMs = normalizeMutationDeadlineMs(deadlineMs);
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
       reject(new Error("admin_video_mutation_header_timeout"));
-    }, deadlineMs);
+    }, safeDeadlineMs);
   });
   try {
     const pending = Promise.resolve()
@@ -77,6 +85,7 @@ async function readMutationResponseJson(
   deadlineMs: number,
 ): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const safeDeadlineMs = normalizeMutationDeadlineMs(deadlineMs);
   const reader = response.body?.getReader();
   try {
     const readBody = (async () => {
@@ -102,7 +111,7 @@ async function readMutationResponseJson(
           controller.abort();
           if (reader) void reader.cancel().catch(() => {});
           reject(new Error("admin_video_mutation_body_timeout"));
-        }, deadlineMs);
+        }, safeDeadlineMs);
       }),
     ]);
   } finally {
@@ -177,7 +186,7 @@ export function safeAdminNextHref(url: string, expected?: { videoId: string; eve
     if (list ? !event : question >= 0 && !event) return false;
     if (event?.[1]) {
       eventId = decodeURIComponent(event[1].replace(/\+/g, " "));
-      if (!eventId || eventId !== eventId.trim() || eventId.length > 128) return false;
+      if (!eventId || eventId !== eventId.trim() || eventId.length > 128 || /[\u0000-\u001f\u007f]/.test(eventId)) return false;
     }
     return expected === undefined || eventId === expected.eventId;
   } catch { return false; }

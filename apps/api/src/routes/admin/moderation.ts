@@ -51,14 +51,20 @@ function hasConflictMetadata(error: Error): boolean {
  * Non-conflict `AuditMutationError`s (e.g. D1 bind-limit / query-budget / audit-preparation failures)
  * return false so routes surface HTTP 500 instead of misclassifying them as 409 Conflict.
  */
+const MAX_CONFLICT_CAUSE_DEPTH = 8;
+
 export function isMutationConflictError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if (hasConflictMetadata(error) || MUTATION_CONFLICT_MESSAGE_RE.test(error.message)) return true;
-  const cause = (error as { cause?: unknown }).cause;
-  return (
-    cause instanceof Error &&
-    (hasConflictMetadata(cause) || MUTATION_CONFLICT_MESSAGE_RE.test(cause.message))
-  );
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth <= MAX_CONFLICT_CAUSE_DEPTH; depth += 1) {
+    if (!(current instanceof Error) || seen.has(current)) return false;
+    seen.add(current);
+    if (hasConflictMetadata(current) || MUTATION_CONFLICT_MESSAGE_RE.test(current.message)) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function isAllowedCaseType(value: string): value is ModerationCaseRow["case_type"] {
@@ -86,23 +92,29 @@ function parseDueAt(raw: unknown): number | null | "invalid" {
     const n = Number(trimmed);
     return Number.isSafeInteger(n) && n >= 0 ? n : "invalid";
   }
-  const naiveMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
-  if (naiveMatch) {
-    const [, y, m, d, hh, mm, ss = "00"] = naiveMatch;
-    const [year, month, day, hour, minute, second] = [y, m, d, hh, mm, ss].map(Number);
-    const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-    if (
-      check.getUTCFullYear() !== year ||
-      check.getUTCMonth() !== month - 1 ||
-      check.getUTCDate() !== day ||
-      check.getUTCHours() !== hour ||
-      check.getUTCMinutes() !== minute ||
-      check.getUTCSeconds() !== second
-    ) {
-      return "invalid";
-    }
+  const isoMatch =
+    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|([+-])(\d{2}):(\d{2}))?)?$/.exec(
+      trimmed,
+    );
+  if (!isoMatch) return "invalid";
+  const [, y, m, d, hh = "00", mm = "00", ss = "00", tz, , tzH, tzM] = isoMatch;
+  const [year, month, day, hour, minute, second] = [y, m, d, hh, mm, ss].map(Number);
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return "invalid";
   }
-  const parsedMs = Date.parse(naiveMatch ? `${trimmed}+09:00` : trimmed);
+  if (tzH !== undefined && tzM !== undefined && (Number(tzH) > 23 || Number(tzM) > 59)) {
+    return "invalid";
+  }
+  const isNaiveDateTime = isoMatch[4] !== undefined && tz === undefined;
+  const parsedMs = Date.parse(isNaiveDateTime ? `${trimmed}+09:00` : trimmed);
   if (!Number.isFinite(parsedMs) || parsedMs < 0) return "invalid";
   return Math.floor(parsedMs / 1000);
 }
