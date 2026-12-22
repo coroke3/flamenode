@@ -456,13 +456,13 @@ npm run build --workspace=@flamenode/contracts \
 
 | Measurement | Raw upload (`index.js`) | Gzip upload | Notes |
 | --- | ---: | ---: | --- |
-| Pre-U01 (2026-10-18, PR #325; `renderPublicPage.ts` present) | `577 KiB` | `107 KiB` | Included React / UI renderer path |
-| Post-U01 (2026-12-22, `064a017d3c`; includes PRs #465, #971, #974, #983, #990) | **`21.36 KiB`** (`21,874 B`) | **`7.54 KiB`** (`7,711 B` via `gzip -c`) | `-555.64 KiB` (`-96.3%`) raw / `-99.46 KiB` (`-93.0%`) gzip |
+| Pre-U01 (2026-10-18, PR #326; `renderPublicPage.ts` present) | `577 KiB` | `107 KiB` | Included React / UI renderer path |
+| Post-U01 (2026-12-22, `064a017d3c`; includes PRs #465, #971, #974, #983, #990) | **`21.36 KiB`** (`21,874 B`) | **`7.54 KiB`** (Wrangler dry-run; `7,711 B` / `7.53 KiB` via `gzip -c`) | `-555.64 KiB` (`-96.3%`) raw / `-99.46 KiB` (`-93.0%`) gzip |
 
 - Verified from `/tmp/site-dry-run/index.js.map` (9 modules only): `apps/site/src/gateway/{edgePolicy,routeShards,r2Html,visibility,pageRenderRecovery,pageRenderQueue,index}.ts` and `packages/server-core/src/publicData/{visibility,publicXUser}.ts`.
 - Confirmed zero occurrences of `renderToString`, `renderPublicPage`, `react-dom`, `__SECRET_INTERNALS`, `StaticScreen`, or `PUBLIC_PAGE_STYLESHEETS` in the bundled `index.js`.
 - Dry-run read `115 files` from the local non-snapshot `apps/site/dist` directory (not a production asset count).
-- This is a local bundle-size measurement only; it does not measure workerd CPU, Queue/Cron execution, or production traffic. Under D-20, the `MIG-0411` B-new CPU check is `DEFERRED_PRE_CUTOVER` (`D-20` is not yet written into `docs/migration/OPEN_DECISIONS.md` on `064a017d3c`), leaving `MIG-0411` blocked only on owner-only production Queue creation and bindings.
+- This is a local bundle-size measurement only; it does not measure workerd CPU, Queue/Cron execution, or production traffic. Under `D-20` (merged in PR #994, `b476fb2f2932`; `docs/migration/OPEN_DECISIONS.md`), the `MIG-0411` B-new CPU and `fast-jobs` recovery workerd checks are `DEFERRED_PRE_CUTOVER`. Remaining pre-activation requirements for `MIG-0411` include owner-only production steps 2–3 (Queue creation and bindings), those `DEFERRED_PRE_CUTOVER` workerd checks, and gateway miss volume verification (line 444 above) before Queue activation.
 
 ## D1 row-count receipt (per build; not account-wide)
 
