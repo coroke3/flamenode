@@ -7,6 +7,7 @@ import {
 } from "@/lib/admin/spreadsheet/importPrepCore";
 import {
   readSpreadsheetJsonBody,
+  ADMIN_PRIVATE_RESPONSE_HEADERS,
   requireSpreadsheetAdminWrite,
   spreadsheetErrorResponse,
 } from "@/lib/admin/spreadsheet/routeHandler";
@@ -50,7 +51,7 @@ export async function POST(req: Request): Promise<Response> {
 
   const table = (body.table ?? "").trim();
   if (!table) {
-    return NextResponse.json({ error: "unknown_table" }, { status: 400 });
+    return NextResponse.json({ error: "unknown_table" }, { status: 400, headers: ADMIN_PRIVATE_RESPONSE_HEADERS });
   }
 
   const mode: SpreadsheetImportMode =
@@ -64,7 +65,7 @@ export async function POST(req: Request): Promise<Response> {
   try {
     const ctx = await resolveSpreadsheetTableContext(table);
     if (ctx.def.mode !== "editable") {
-      return NextResponse.json({ error: "table_readonly" }, { status: 400 });
+      return NextResponse.json({ error: "table_readonly" }, { status: 400, headers: ADMIN_PRIVATE_RESPONSE_HEADERS });
     }
 
     const { rows, warnings, mappedColumns, invalidColumns } = prepareSpreadsheetImportRows({
@@ -140,7 +141,7 @@ export async function POST(req: Request): Promise<Response> {
     if (!body.previewToken) {
       return NextResponse.json(
         { error: "preview_required" },
-        { status: 409 },
+        { status: 409, headers: ADMIN_PRIVATE_RESPONSE_HEADERS },
       );
     }
     const previewRun = await verifySpreadsheetImportPreviewToken(
@@ -151,7 +152,7 @@ export async function POST(req: Request): Promise<Response> {
     if (!previewRun) {
       return NextResponse.json(
         { error: "preview_required" },
-        { status: 409 },
+        { status: 409, headers: ADMIN_PRIVATE_RESPONSE_HEADERS },
       );
     }
 

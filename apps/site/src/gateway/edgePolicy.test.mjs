@@ -226,12 +226,28 @@ test("group compat redirects: 307, Location, query dropped", async () => {
 
 test("Static Assets are fetched with redirect manual; /event/{id}/slots reaches Assets _redirects", async () => {
   resetEdgePolicyCache();
+  const { resetGatewayCaches } = await import("./index.ts");
+  const { buildRouteShards, ROUTE_SHARD_DIR } = await import("./routeShards.ts");
+  resetGatewayCaches();
+  const shards = new Map(
+    buildRouteShards({
+      generation: "gen-1",
+      routes: {
+        "event/spring": { type: "canonical", kind: "event", id: "spring", canonicalPath: "/event/spring" },
+      },
+    }).map((s) => [s.path, s.body]),
+  );
   const modes = [];
   const env = {
+    VISIBILITY_KV: kv(null),
     ASSETS: {
       fetch: async (r) => {
-        modes.push([new URL(r.url).pathname, r.redirect]);
-        if (new URL(r.url).pathname === "/event/spring/slots") {
+        const pathname = new URL(r.url).pathname;
+        if (pathname.startsWith(`${ROUTE_SHARD_DIR}/`)) {
+          return new Response(shards.get(pathname) ?? "", { status: 200 });
+        }
+        modes.push([pathname, r.redirect]);
+        if (pathname === "/event/spring/slots") {
           return new Response(null, { status: 307, headers: { Location: "/event/spring" } });
         }
         return new Response("page");

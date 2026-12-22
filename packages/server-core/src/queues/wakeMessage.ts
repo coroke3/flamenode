@@ -26,10 +26,13 @@ export function createQueueWakeMessage(input: {
   requestedAt?: number;
   traceId?: string;
 }): QueueWakeMessage {
-  const requested_at =
-    typeof input.requestedAt === "number" && Number.isFinite(input.requestedAt)
+  const rawRequestedAt =
+    typeof input.requestedAt === "number" &&
+    Number.isFinite(input.requestedAt) &&
+    input.requestedAt >= 0
       ? Math.floor(input.requestedAt)
       : Math.floor(Date.now() / 1000);
+  const requested_at = rawRequestedAt === 0 ? 0 : rawRequestedAt;
   const trace_id =
     input.traceId?.trim() ||
     (typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -66,7 +69,8 @@ export function parseQueueWakeMessage(
   }
   if (
     typeof value.requested_at !== "number" ||
-    !Number.isFinite(value.requested_at)
+    !Number.isFinite(value.requested_at) ||
+    value.requested_at < 0
   ) {
     return null;
   }
@@ -78,7 +82,7 @@ export function parseQueueWakeMessage(
     version: QUEUE_WAKE_MESSAGE_VERSION,
     kind: value.kind as QueueWakeKind,
     source: value.source as QueueWakeSource,
-    requested_at: Math.floor(value.requested_at),
+    requested_at: Math.floor(value.requested_at) === 0 ? 0 : Math.floor(value.requested_at),
     trace_id: value.trace_id.slice(0, 64),
   };
 

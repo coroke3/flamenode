@@ -15,15 +15,17 @@ type ReminderGroup = {
   slot_count: number;
 };
 
+const DEADLINE_FORMATTER_JA = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
 function formatDeadlineJa(unixSec: number): string {
-  return new Date(unixSec * 1000).toLocaleString("ja-JP", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return DEADLINE_FORMATTER_JA.format(unixSec * 1000);
 }
 
 function requireReminderOrigin(value: string | undefined): string {

@@ -135,10 +135,12 @@ export function isMaintenanceExempt(pathname: string): boolean {
 }
 
 let maintenanceCache = { value: false, fetchedAt: 0, expiresAt: 0 };
+let inFlightMaintenance: Promise<boolean> | null = null;
 
 /** Test hook: forget the isolate-local maintenance value. */
 export function resetEdgePolicyCache(): void {
   maintenanceCache = { value: false, fetchedAt: 0, expiresAt: 0 };
+  inFlightMaintenance = null;
 }
 
 /** CURRENT `parseOperationModeKvMirror`, reduced to the mode string; null when invalid. */
@@ -165,17 +167,24 @@ async function isMaintenance(env: EdgePolicyEnv, now: number): Promise<boolean> 
   if (now >= maintenanceCache.fetchedAt && now < maintenanceCache.expiresAt) {
     return maintenanceCache.value;
   }
-  let value = false;
-  try {
-    if (env.KV) {
-      const raw = await env.KV.get(OPERATION_MODE_KV_KEY, { cacheTtl: MAINTENANCE_KV_CACHE_TTL_SEC });
-      value = parseMirrorMode(raw) === "maintenance";
-    }
-  } catch {
-    value = false;
+  if (!inFlightMaintenance) {
+    inFlightMaintenance = (async () => {
+      let value = false;
+      try {
+        if (env.KV) {
+          const raw = await env.KV.get(OPERATION_MODE_KV_KEY, { cacheTtl: MAINTENANCE_KV_CACHE_TTL_SEC });
+          value = parseMirrorMode(raw) === "maintenance";
+        }
+      } catch {
+        value = false;
+      }
+      maintenanceCache = { value, fetchedAt: now, expiresAt: now + MAINTENANCE_LOCAL_TTL_MS };
+      return value;
+    })().finally(() => {
+      inFlightMaintenance = null;
+    });
   }
-  maintenanceCache = { value, fetchedAt: now, expiresAt: now + MAINTENANCE_LOCAL_TTL_MS };
-  return value;
+  return inFlightMaintenance;
 }
 
 /**

@@ -172,6 +172,7 @@ function redirectLocation(targetPath: string, search: string): string {
 // A shard belongs to one Static Assets version, so it cannot go stale within an isolate.
 const SHARD_CACHE_LIMIT = 64;
 const shardCache = new Map<number, RouteShard>();
+const shardInFlight = new Map<number, Promise<RouteShard | undefined>>();
 
 function rememberShard(index: number, shard: RouteShard): void {
   // Concurrent misses can complete for the same index. Replacing a
@@ -186,6 +187,7 @@ function rememberShard(index: number, shard: RouteShard): void {
 /** Test hook: forget cached shards so each test starts cold. */
 export function resetGatewayCaches(): void {
   shardCache.clear();
+  shardInFlight.clear();
 }
 
 // Bound actual decoded input, including a lying or absent size hint and
@@ -235,25 +237,38 @@ function createShardLookup(assets: Fetcher, origin: string): RouteLookup {
   return async (key) => {
     const index = shardIndexForKey(key);
     let shard = shardCache.get(index);
-    if (!shard) {
-      let response: Response;
-      try {
-        response = await assets.fetch(new Request(new URL(shardAssetPath(index), origin), { redirect: "manual" }));
-      } catch {
-        return undefined;
+    if (shard) {
+      shardCache.delete(index);
+      shardCache.set(index, shard);
+    } else {
+      let pending = shardInFlight.get(index);
+      if (!pending) {
+        pending = (async (): Promise<RouteShard | undefined> => {
+          let response: Response;
+          try {
+            response = await assets.fetch(new Request(new URL(shardAssetPath(index), origin), { redirect: "manual" }));
+          } catch {
+            return undefined;
+          }
+          // Only a direct, complete response can establish route authority.
+          // A followed redirect can read another route or escape the one-read budget.
+          if (response.status !== 200 || response.redirected || response.headers.has("content-range")) {
+            discardAssetBody(response);
+            return undefined;
+          }
+          const raw = await readRouteShardBody(response);
+          if (raw === null) return undefined;
+          const parsed = parseRouteShard(raw, index);
+          if (!parsed) return undefined;
+          rememberShard(index, parsed);
+          return parsed;
+        })().finally(() => {
+          shardInFlight.delete(index);
+        });
+        shardInFlight.set(index, pending);
       }
-      // Only a direct, complete response can establish route authority.
-      // A followed redirect can read another route or escape the one-read budget.
-      if (response.status !== 200 || response.redirected || response.headers.has("content-range")) {
-        discardAssetBody(response);
-        return undefined;
-      }
-      const raw = await readRouteShardBody(response);
-      if (raw === null) return undefined;
-      const parsed = parseRouteShard(raw, index);
-      if (!parsed) return undefined;
-      shard = parsed;
-      rememberShard(index, shard);
+      shard = await pending;
+      if (!shard) return undefined;
     }
     const resolution: RouteResolution | null = Object.hasOwn(shard.routes, key)
       ? shard.routes[key]

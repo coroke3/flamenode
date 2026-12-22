@@ -74,10 +74,10 @@ export async function PATCH(req: Request): Promise<Response> {
   const table = (body.table ?? "").trim();
   const column = (body.column ?? "").trim();
   if (!table || !column || !body.primaryKey) {
-    return NextResponse.json({ error: "missing_fields" }, { status: 400 });
+    return NextResponse.json({ error: "missing_fields" }, { status: 400, headers: PRIVATE_HEADERS });
   }
   if (!isRecord(body.primaryKey)) {
-    return NextResponse.json({ error: "missing_fields" }, { status: 400 });
+    return NextResponse.json({ error: "missing_fields" }, { status: 400, headers: PRIVATE_HEADERS });
   }
 
   try {
@@ -110,10 +110,10 @@ export async function POST(req: Request): Promise<Response> {
 
   const table = (body.table ?? "").trim();
   if (!table || !body.row) {
-    return NextResponse.json({ error: "missing_fields" }, { status: 400 });
+    return NextResponse.json({ error: "missing_fields" }, { status: 400, headers: PRIVATE_HEADERS });
   }
   if (!isRecord(body.row)) {
-    return NextResponse.json({ error: "missing_fields" }, { status: 400 });
+    return NextResponse.json({ error: "missing_fields" }, { status: 400, headers: PRIVATE_HEADERS });
   }
 
   try {
@@ -144,10 +144,10 @@ export async function DELETE(req: Request): Promise<Response> {
 
   const table = (body.table ?? "").trim();
   if (!table || !body.primaryKey) {
-    return NextResponse.json({ error: "missing_fields" }, { status: 400 });
+    return NextResponse.json({ error: "missing_fields" }, { status: 400, headers: PRIVATE_HEADERS });
   }
   if (!isRecord(body.primaryKey)) {
-    return NextResponse.json({ error: "missing_fields" }, { status: 400 });
+    return NextResponse.json({ error: "missing_fields" }, { status: 400, headers: PRIVATE_HEADERS });
   }
 
   try {

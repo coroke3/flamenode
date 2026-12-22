@@ -1,4 +1,5 @@
 import React from "react";
+import { sanitizeAccentStyle } from "./parts.js";
 import { Image, Link } from "../adapters/index.js";
 import { cx } from "../cx.js";
 import { ImeSafeGetForm } from "../forms/ImeSafeGetForm.js";
@@ -86,7 +87,7 @@ function SectionBlock({ section }: { section: EventsIndexSectionView }): React.R
       id={section.anchorId}
       className={cx("sec ev-sec", section.accentStyle && "ev-group")}
       aria-label={section.title}
-      style={section.accentStyle as React.CSSProperties | undefined}
+      style={sanitizeAccentStyle(section.accentStyle)}
     >
       <div className="sec-head">
         <div className="row ev-sec-head">

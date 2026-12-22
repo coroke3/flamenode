@@ -50,15 +50,25 @@ export const dynamic = "force-dynamic";
 const MAX_FILES = 20;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const MAX_MULTIPART_BODY_BYTES = MAX_TOTAL_BYTES + 1024 * 1024;
 const MAX_ROWS = MAX_LEGACY_IMPORT_SELECTED_ROWS;
 const MAX_FIELD_DECISIONS_BYTES = 16 * 1024;
+
+const PRIVATE_HEADERS = {
+  "Cache-Control": "private, no-store, no-cache, must-revalidate",
+  Pragma: "no-cache",
+  Expires: "0",
+} as const;
 
 function error(
   message: string,
   status = 400,
   extra: Record<string, unknown> = {},
 ): NextResponse {
-  return NextResponse.json({ ok: false, message, ...extra }, { status });
+  return NextResponse.json(
+    { ok: false, message, ...extra },
+    { status, headers: PRIVATE_HEADERS },
+  );
 }
 
 function visibility(value: FormDataEntryValue | null): CanonicalVisibility {
@@ -228,6 +238,16 @@ export async function POST(request: Request): Promise<NextResponse> {
   if (!writeAccess.ok) return writeGuardErrorResponse(writeAccess);
   const { db, user } = writeAccess;
 
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const normalizedLength = contentLengthHeader.trim();
+    if (!/^\d+$/.test(normalizedLength)) {
+      return error("不正な Content-Length ヘッダーです。", 400);
+    }
+    if (BigInt(normalizedLength) > BigInt(MAX_MULTIPART_BODY_BYTES)) {
+      return error("リクエストサイズの上限を超えています。ファイルを分割してください。", 413);
+    }
+  }
   const formData = await request.formData().catch(() => null);
   if (!formData) return error("multipart/form-data を読み取れませんでした。");
   const mode = formData.get("mode") === "apply" ? "apply" : "preview";
@@ -333,9 +353,7 @@ export async function POST(request: Request): Promise<NextResponse> {
       const requiresRepreview = !retryable;
       const baseMessage = retryable
         ? "CloudflareまたはD1/R2が一時的に応答できませんでした。"
-        : cause instanceof Error
-          ? cause.message
-          : "インポートを確定できませんでした。";
+        : "インポートを確定できませんでした。";
       return error(
         `${baseMessage} ${requiresRepreview ? "入力とDB状態を再確認してください。" : "preview planは保持されています。同じ内容で再試行できます。"}`,
         retryable ? 503 : 409,
@@ -410,7 +428,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         errors: cpuBudgetErrors,
         video_custom_field_candidates: plan.unmappedVideoFields,
       },
-      { status: 413 },
+      { status: 413, headers: PRIVATE_HEADERS },
     );
   }
 
@@ -444,7 +462,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         errors: plan.errors.slice(0, 100),
         video_custom_field_candidates: plan.unmappedVideoFields,
       },
-      { status: 422 },
+      { status: 422, headers: PRIVATE_HEADERS },
     );
   }
 
@@ -465,7 +483,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         errors: ["applyは各リクエストでplanを検証するため、巨大planを保存するとWorker CPU上限を超えます。"],
         video_custom_field_candidates: plan.unmappedVideoFields,
       },
-      { status: 413 },
+      { status: 413, headers: PRIVATE_HEADERS },
     );
   }
 

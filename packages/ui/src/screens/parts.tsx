@@ -158,3 +158,14 @@ export function ratioPercent(filled: number | null, total: number): number {
   if (filled == null || !Number.isFinite(filled) || !Number.isFinite(total) || total <= 0) return 0;
   return clampPercent((filled / total) * 100);
 }
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+export function sanitizeAccentStyle(
+  style: Readonly<Record<string, string>> | undefined,
+): React.CSSProperties | undefined {
+  if (!style) return undefined;
+  const accent = style["--event-accent"]?.trim();
+  if (!accent || !HEX_COLOR_RE.test(accent)) return undefined;
+  return { "--event-accent": accent } as React.CSSProperties;
+}

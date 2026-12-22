@@ -104,8 +104,10 @@ export function isPlaylistSyncSlot(now = new Date()): boolean {
 async function wakeStaticRebuildAfterScoreEnqueue(
   env: Env,
   enqueued: number,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (enqueued <= 0) return;
+  signal?.throwIfAborted();
   await sendWorkerQueueWakeBestEffort({
     queue: env.STATIC_REBUILD_WAKE_QUEUE ?? null,
     kind: "static_rebuild_available",
@@ -169,7 +171,7 @@ export async function runYoutubeSyncPostCommit(
           signal,
           youtube.related_eligibility_changed_video_ids,
         );
-        await wakeStaticRebuildAfterScoreEnqueue(env, enqueued);
+        await wakeStaticRebuildAfterScoreEnqueue(env, enqueued, signal);
         return { processed: enqueued, skipped: 0, failed: 0 };
       },
       { rethrow: false, commitSha },
@@ -221,6 +223,7 @@ export async function runYoutubeSyncPostCommit(
     await wakeStaticRebuildAfterScoreEnqueue(
       env,
       rankingRebuild.processed ?? 0,
+      signal,
     );
   }
 }
@@ -522,6 +525,7 @@ export async function runSyncJobs(
               await maybeContinueYoutubePlaylistSync(budgetEnv, signal);
             }
             if (notificationWakeCount > 0) {
+              signal?.throwIfAborted();
               await sendWorkerQueueWakeBestEffort({
                 queue: budgetEnv.NOTIFICATION_WAKE_QUEUE,
                 kind: "notification_available",
@@ -572,6 +576,7 @@ export async function runSyncJobs(
           if (!youtube) {
             throw new Error("youtube_sync_result_missing");
           }
+          signal?.throwIfAborted();
           await runYoutubeSyncPostCommit(budgetEnv, youtube, {
             signal,
             useScoreBatchFallback: true,
@@ -624,13 +629,14 @@ export async function runSyncJobs(
                 YOUTUBE_RELATED_REBUILD_MAX_D1_STATEMENTS,
               )
             ) {
+              signal?.throwIfAborted();
               const reconciled = await enqueueYoutubeRelatedProjectionRebuilds(
                 budgetEnv,
                 "youtube_related_blocklist_daily_reconcile",
                 "low",
                 signal,
               );
-              await wakeStaticRebuildAfterScoreEnqueue(budgetEnv, reconciled);
+              await wakeStaticRebuildAfterScoreEnqueue(budgetEnv, reconciled, signal);
             }
           }
 
@@ -640,6 +646,7 @@ export async function runSyncJobs(
             queueFlags.youtubeSyncEnabled &&
             hasSoftD1Budget(budgetEnv.d1Budget, 1)
           ) {
+            signal?.throwIfAborted();
             await maybeResendYoutubePendingWake(budgetEnv);
           }
 

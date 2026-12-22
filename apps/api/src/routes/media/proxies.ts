@@ -27,6 +27,8 @@ googleDriveImageRoutes.get("/:id", async (c) => {
     namespace: "google-drive-image",
     cacheKey: id,
     upstreamUrl: `https://lh3.googleusercontent.com/d/${id}`,
+      allowedRedirectHostSuffixes: [".googleusercontent.com"],
+      maxRedirects: 3,
     fallbackSvg: DRIVE_FALLBACK_SVG,
     maxObjectBytes: DRIVE_MAX_OBJECT_BYTES,
   });

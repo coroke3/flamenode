@@ -38,6 +38,8 @@ export type ExternalImageProxyOptions = {
   maxCacheBytes?: number;
   maxObjectBytes?: number;
   maxRetryAfterMs?: number;
+  allowedRedirectHostSuffixes?: readonly string[];
+  maxRedirects?: number;
 };
 
 const DEFAULT_SUCCESS_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -48,6 +50,7 @@ const DEFAULT_MAX_CACHE_ENTRIES = 600;
 const DEFAULT_MAX_CACHE_BYTES = 24 * 1024 * 1024;
 const DEFAULT_MAX_OBJECT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_RETRY_AFTER_MS = 60 * 60 * 1_000;
+const DEFAULT_MAX_REDIRECTS = 3;
 
 // The proxy is used by <img> tags, but the endpoint can also be opened
 // directly. Do not reflect an upstream SVG (or an unlabelled body) as an
@@ -168,7 +171,7 @@ function fallbackResponse(
   cacheState = "fallback",
 ): Response {
   const headers = new Headers({
-    "cache-control": "public, max-age=300, s-maxage=600",
+    "cache-control": "public, max-age=30, s-maxage=60",
     "content-type": "image/svg+xml; charset=utf-8",
     "x-content-type-options": "nosniff",
     "x-fn-media-cache": cacheState,
@@ -273,22 +276,64 @@ async function readBodyUpToLimit(
   }
 }
 
+function isAllowedRedirectTarget(
+  target: URL,
+  initialHost: string,
+  allowedSuffixes: readonly string[],
+): boolean {
+  if (target.protocol !== "https:") return false;
+  const host = target.hostname.toLowerCase();
+  if (host === initialHost.toLowerCase()) return true;
+  return allowedSuffixes.some((suffix) => {
+    const normalized = suffix.toLowerCase();
+    return normalized.startsWith(".")
+      ? host.endsWith(normalized)
+      : host === normalized;
+  });
+}
+
 async function fetchWithTimeout(
   url: string,
   timeoutMs: number,
   etag?: string,
+  allowedRedirectHostSuffixes: readonly string[] = [],
+  maxRedirects = DEFAULT_MAX_REDIRECTS,
 ): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
   try {
-    const headers = new Headers();
-    if (etag) headers.set("if-none-match", etag);
-    return await fetch(url, {
-      cache: "no-store",
-      redirect: "manual",
-      headers,
-      signal: controller.signal,
-    });
+    const initialHost = new URL(url).hostname;
+    let currentUrl = url;
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const headers = new Headers();
+      if (etag && hop === 0) headers.set("if-none-match", etag);
+      const response = await fetch(currentUrl, {
+        cache: "no-store",
+        headers,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (
+        response.status !== 301 &&
+        response.status !== 302 &&
+        response.status !== 303 &&
+        response.status !== 307 &&
+        response.status !== 308
+      ) {
+        return response;
+      }
+      const location = response.headers.get("location");
+      await cancelBody(response);
+      if (!location || hop === maxRedirects) {
+        throw new Error("external_image_redirect_limit");
+      }
+      const nextUrl = new URL(location, currentUrl);
+      if (!isAllowedRedirectTarget(nextUrl, initialHost, allowedRedirectHostSuffixes)) {
+        throw new Error("external_image_redirect_disallowed");
+      }
+      currentUrl = nextUrl.toString();
+    }
+    throw new Error("external_image_redirect_limit");
   } finally {
     clearTimeout(timeout);
   }
@@ -311,6 +356,8 @@ async function refreshImage(
       | "maxCacheBytes"
       | "maxObjectBytes"
       | "maxRetryAfterMs"
+      | "allowedRedirectHostSuffixes"
+      | "maxRedirects"
     >
   >,
   cached: ImageCacheEntry | undefined,
@@ -322,6 +369,8 @@ async function refreshImage(
       options.upstreamUrl,
       options.fetchTimeoutMs,
       cached?.etag,
+      options.allowedRedirectHostSuffixes,
+      options.maxRedirects,
     );
 
     if (upstream.status === 304 && cached) {
@@ -432,6 +481,8 @@ export async function proxyExternalImage(
     maxCacheBytes: rawOptions.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES,
     maxObjectBytes: rawOptions.maxObjectBytes ?? DEFAULT_MAX_OBJECT_BYTES,
     maxRetryAfterMs: rawOptions.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS,
+    allowedRedirectHostSuffixes: rawOptions.allowedRedirectHostSuffixes ?? [],
+    maxRedirects: rawOptions.maxRedirects ?? DEFAULT_MAX_REDIRECTS,
   };
   const store = storeFor(options.namespace);
   const now = Date.now();

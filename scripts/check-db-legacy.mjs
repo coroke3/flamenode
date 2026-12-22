@@ -96,7 +96,7 @@ const RULES = [
     allowPrefixes: ["src/lib/integration/", "src/lib/staticRebuild/"],
     allowFiles: new Set(["src/lib/actions/static-rebuild-admin.ts"]),
   },
-  { id: "history-logs", label: "削除済みhistory_logs", pattern: /\bhistoryLogs\b|\bsql`[^`]*\bhistory_logs\b[^`]*`/g, allowFiles: new Set(["src/lib/audit/helpers.ts"]) },
+  { id: "history-logs", label: "削除済みhistory_logs", pattern: /\bhistoryLogs\b|\bsql`[^`]*\bhistory_logs\b[^`]*`/g, allowFiles: new Set() },
 ];
 
 function toPosix(path) { return path.split(sep).join("/"); }

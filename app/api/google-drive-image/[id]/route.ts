@@ -22,5 +22,7 @@ export async function GET(
     upstreamUrl: `https://lh3.googleusercontent.com/d/${id}`,
     fallbackSvg: FALLBACK_SVG,
     maxObjectBytes: MAX_OBJECT_BYTES,
+    allowedRedirectHostSuffixes: [".googleusercontent.com"],
+    maxRedirects: 3,
   });
 }

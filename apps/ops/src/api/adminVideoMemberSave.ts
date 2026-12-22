@@ -2,7 +2,7 @@
 // MIG-0650's D-16-1 path-authoritative FormData bridge.
 // Never mount until Hono admin authorization/CAS/audit/queue parity is reviewed.
 import { MAX_VIDEO_MEMBERS } from "@flamenode/domain/video/atomicLimits";
-import type { OpsFetch } from "./read.js";
+import { cancelUnreadBody, type OpsFetch } from "./read.js";
 import { tryAcquireAdminVideoWrite } from "./adminVideoWriteLatch.js";
 
 export type AdminVideoMemberSaveResult = {
@@ -154,12 +154,17 @@ export async function saveAdminVideoMembers(
     // A legacy/injected fetch port can ignore redirect:error. A followed
     // response is not an authoritative receipt, including a followed 401.
     if (response.redirected || (status >= 300 && status < 400)) {
+      cancelUnreadBody(response);
       return { ok: false, message: UNVERIFIED };
     }
     if (status === 401) {
+      cancelUnreadBody(response);
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }
-    if (status !== 200) return { ok: false, message: UNVERIFIED };
+    if (status !== 200) {
+      cancelUnreadBody(response);
+      return { ok: false, message: UNVERIFIED };
+    }
     const json: unknown = await response.json();
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       return { ok: false, message: UNVERIFIED };

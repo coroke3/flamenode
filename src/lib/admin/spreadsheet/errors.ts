@@ -16,11 +16,53 @@ function mapSqliteMessage(message: string): string | null {
   return null;
 }
 
+const SPREADSHEET_ALLOWED_ERROR_CODES = new Set<string>([
+  SPREADSHEET_STATIC_REBUILD_SPLIT_REQUIRED,
+  SPREADSHEET_ERROR.UNKNOWN_TABLE,
+  SPREADSHEET_ERROR.TABLE_READONLY,
+  SPREADSHEET_ERROR.DB_UNAVAILABLE,
+  "column_not_editable",
+  "physical_delete_requires_visibility_status",
+  "unknown_column",
+  "missing_fields",
+  "empty_row",
+  "missing_primary_key",
+  "no_rows",
+  "too_many_rows",
+  "batch_too_large",
+  "duplicate_primary_key",
+  "unsupported_default",
+  "missing_required_column",
+  "invalid_row",
+  "value_too_long",
+  "invalid_enum",
+  "invalid_json_value",
+  "invalid_url",
+  "invalid_integer",
+  "invalid_number",
+  "payload_too_large",
+  "invalid_json",
+  "unique_violation",
+  "foreign_key_violation",
+  "not_null_violation",
+  "preview_required",
+  "row_not_found",
+  "preview_unavailable",
+]);
+
+const SCOPED_COLUMN_ERROR_PATTERN =
+  /^(?:unknown_column|column_not_editable):[A-Za-z0-9_,-]+$/;
+
 export function spreadsheetErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     const mapped = mapSqliteMessage(error.message);
     if (mapped) return mapped;
-    return error.message;
+    if (
+      SPREADSHEET_ALLOWED_ERROR_CODES.has(error.message) ||
+      SCOPED_COLUMN_ERROR_PATTERN.test(error.message)
+    ) {
+      return error.message;
+    }
   }
   return "internal_error";
 }
@@ -45,6 +87,7 @@ export function spreadsheetHttpStatus(message: string): number {
     case "duplicate_primary_key":
     case "unsupported_default":
     case "missing_required_column":
+    case "invalid_row":
     case "value_too_long":
     case "invalid_enum":
     case "invalid_json_value":

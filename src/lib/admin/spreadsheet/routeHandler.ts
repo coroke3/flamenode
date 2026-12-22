@@ -12,12 +12,21 @@ import {
 } from "./guard";
 import { requireSameOriginWrite } from "@/lib/auth/writeOriginGuard";
 
+export const ADMIN_PRIVATE_RESPONSE_HEADERS = {
+  "Cache-Control": "private, no-store, no-cache, must-revalidate",
+  Pragma: "no-cache",
+  Expires: "0",
+} as const;
+
 /** スプレッドシート API 共通のエラーレスポンス */
 export function spreadsheetErrorResponse(error: unknown): NextResponse {
   const message = spreadsheetErrorMessage(error);
   return NextResponse.json(
     { error: message },
-    { status: spreadsheetHttpStatus(message) },
+    {
+      status: spreadsheetHttpStatus(message),
+      headers: ADMIN_PRIVATE_RESPONSE_HEADERS,
+    },
   );
 }
 
@@ -33,7 +42,7 @@ export async function requireSpreadsheetAdmin(): Promise<SpreadsheetGuardResult>
       ok: false,
       response: NextResponse.json(
         { error: guard.error },
-        { status: guard.status },
+        { status: guard.status, headers: ADMIN_PRIVATE_RESPONSE_HEADERS },
       ),
     };
   }
@@ -50,7 +59,7 @@ export async function requireSpreadsheetAdminWrite(
       ok: false,
       response: NextResponse.json(
         { error: origin.error },
-        { status: origin.status },
+        { status: origin.status, headers: ADMIN_PRIVATE_RESPONSE_HEADERS },
       ),
     };
   }
@@ -60,7 +69,7 @@ export async function requireSpreadsheetAdminWrite(
       ok: false,
       response: NextResponse.json(
         { error: guard.error },
-        { status: guard.status },
+        { status: guard.status, headers: ADMIN_PRIVATE_RESPONSE_HEADERS },
       ),
     };
   }

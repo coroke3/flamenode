@@ -3,7 +3,7 @@
 // server's origin/session/CostGuard/authorization/atomic-audit validation.
 import { MAX_COLLABORATOR_PERMISSION_BATCH } from "@flamenode/domain/video/atomicLimits";
 import { isCanonicalXId, normalizeXId } from "@flamenode/domain/xid";
-import type { OpsFetch } from "./read.js";
+import { cancelUnreadBody, type OpsFetch } from "./read.js";
 import { tryAcquireAdminVideoWrite } from "./adminVideoWriteLatch.js";
 
 export type AdminPermissionBatchInput = {
@@ -140,12 +140,17 @@ export async function applyAdminVideoMemberPermissionBatch(
     // A legacy/injected fetch port can ignore redirect:error. A followed
     // response is not an authoritative receipt, including a followed 401.
     if (response.redirected || (status >= 300 && status < 400)) {
+      cancelUnreadBody(response);
       return { ok: false, message: FAILURE };
     }
     if (status === 401) {
+      cancelUnreadBody(response);
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }
-    if (status !== 200) return { ok: false, message: FAILURE };
+    if (status !== 200) {
+      cancelUnreadBody(response);
+      return { ok: false, message: FAILURE };
+    }
     const json: unknown = await response.json();
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       return { ok: false, message: FAILURE };

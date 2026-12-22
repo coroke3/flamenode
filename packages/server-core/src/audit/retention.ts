@@ -31,7 +31,9 @@ export function clampRetentionDays(
   days: number,
 ): number {
   const range = RETENTION_RANGES[retentionClass];
-  return Math.max(range.min, Math.min(range.max, Math.round(days)));
+  if (!Number.isFinite(days)) return range.min;
+  const rounded = Math.round(days);
+  return Math.max(range.min, Math.min(range.max, rounded === 0 ? 0 : rounded));
 }
 
 // ============================================================
@@ -67,7 +69,11 @@ export function computeExpiresAt(
   retentionClass: RetentionClass,
   settings: AuditLogSettings,
 ): number {
+  if (!Number.isFinite(createdAt)) {
+    throw new RangeError("invalid_created_at");
+  }
+  const normalizedCreatedAt = createdAt === 0 ? 0 : createdAt;
   const rawDays = getRetentionDaysForClass(settings, retentionClass);
   const days = clampRetentionDays(retentionClass, rawDays);
-  return createdAt + days * 86400;
+  return normalizedCreatedAt + days * 86400;
 }

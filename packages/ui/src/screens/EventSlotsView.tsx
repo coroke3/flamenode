@@ -1,4 +1,5 @@
 import React from "react";
+import { sanitizeAccentStyle } from "./parts.js";
 import { Link } from "../adapters/index.js";
 import { Badge, type BadgeStatus } from "../components/Badge.js";
 import { cx } from "../cx.js";
@@ -274,7 +275,7 @@ export function EventSlotsView({ model, className }: EventSlotsViewProps): React
   const nextAvailable = boardSlots.find((slot) => slot.status === "open") ?? null;
   const selected = selectedByUser ?? nextAvailable ?? boardSlots[0] ?? null;
   return (
-    <div className={cx("p-root fn-screen", className)} style={model.accentStyle as React.CSSProperties | undefined}>
+    <div className={cx("p-root fn-screen", className)} style={sanitizeAccentStyle(model.accentStyle)}>
       <main className="wrap ev-scope ev-slots">
         <Link href={"/event/" + encodeURIComponent(model.eventId)} className="il t-sm muted">
           <ScreenIcon name="arrowLeft" />
