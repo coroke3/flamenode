@@ -1,4 +1,4 @@
-import type { PreloadedAuditContext } from "@flamenode/server-core/audit/logger";
+import { actorXPairKey, type PreloadedAuditContext } from "@flamenode/server-core/audit/logger";
 
 /**
  * ZERO_1102 section 4-3: request JSON is parsed only up to 64KB. The limit is
@@ -18,9 +18,20 @@ export function auditPreloaded(c: {
   get(key: "auditSettings"): PreloadedAuditContext["settings"];
   get(key: "actorSnapshotJsonById"): PreloadedAuditContext["actorSnapshotJsonById"];
 }): PreloadedAuditContext {
+  const getVar = c.get as (key: string) => unknown;
+  const user = getVar.call(c, "user") as { id?: unknown } | null | undefined;
+  const approvedActorXUserId = getVar.call(c, "approvedActorXUserId");
+  const approvedActorXPairs =
+    typeof user?.id === "string" &&
+    user.id.length > 0 &&
+    typeof approvedActorXUserId === "string" &&
+    approvedActorXUserId.trim().length > 0
+      ? new Set([actorXPairKey(user.id, approvedActorXUserId)])
+      : undefined;
   return {
     settings: c.get("auditSettings"),
     actorSnapshotJsonById: c.get("actorSnapshotJsonById"),
+    ...(approvedActorXPairs ? { approvedActorXPairs } : {}),
   };
 }
 
