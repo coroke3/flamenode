@@ -161,7 +161,8 @@ export function parseVideoForm(
   | { ok: true; data: VideoFormData }
   | { ok: false; message: string } {
   const youtubeRequired = options?.youtubeRequired ?? true;
-  const input = youtubeRequired
+  const isPlainRecord = raw !== null && typeof raw === "object" && !Array.isArray(raw);
+  const input = youtubeRequired || !isPlainRecord
     ? raw
     : {
         ...raw,
@@ -174,7 +175,7 @@ export function parseVideoForm(
     return { ok: false, message: parsed.error.issues[0]?.message ?? "入力エラー" };
   }
   const data =
-    raw.icon_mode === "none"
+    parsed.data.icon_mode === "none"
       ? { ...parsed.data, icon_url: null }
       : parsed.data;
   return { ok: true, data };
