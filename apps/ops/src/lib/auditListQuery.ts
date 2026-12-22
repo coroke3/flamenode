@@ -42,13 +42,17 @@ export function parseAuditListQuery(search: string | URLSearchParams): AuditList
   };
 }
 
+function clampAuditLimit(limit: number): number {
+  return Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 50;
+}
+
 /** Transport drops display-only view and the old operator alias. */
 export function auditListApiPath(query: AuditListQuery): string {
   const params = new URLSearchParams();
   for (const key of ["table","operation","actor","record","restore_status","since","until"] as const) {
     if (query[key]) params.set(key, query[key]);
   }
-  params.set("limit", String(query.limit));
+  params.set("limit", String(clampAuditLimit(query.limit)));
   return "/api/admin-read/audit?" + params.toString();
 }
 
@@ -58,7 +62,7 @@ export function auditViewHref(query: AuditListQuery, view: AuditView): string {
   for (const key of ["table","operation","actor","record","restore_status","since","until"] as const) {
     if (query[key]) params.set(key, query[key]);
   }
-  params.set("limit", String(query.limit));
+  params.set("limit", String(clampAuditLimit(query.limit)));
   params.set("view", view);
   return "/admin/audit?" + params.toString();
 }
