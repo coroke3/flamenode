@@ -37,7 +37,15 @@ async function loadAllowedXMediaIcons(
       typeof row.video_icons_json !== "string") {
     throw new Error("invalid video icon candidate receipt");
   }
-  const parsed: unknown = JSON.parse(row.video_icons_json);
+  if (row.video_icons_json.length > MAX_ICON_CANDIDATES * 2 * 2052 + 16) {
+    throw new Error("invalid video icon candidate receipt");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.video_icons_json);
+  } catch {
+    throw new Error("invalid video icon candidate receipt");
+  }
   if (!Array.isArray(parsed) || parsed.length > MAX_ICON_CANDIDATES * 2 ||
       parsed.some(item => typeof item !== "string")) {
     throw new Error("invalid video icon candidate receipt");

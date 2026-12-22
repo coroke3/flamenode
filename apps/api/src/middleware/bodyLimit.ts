@@ -42,6 +42,7 @@ export function limitXIdActionBody(action: XIdWriteAction): MiddlewareHandler<Ap
 }
 
 const MAX_EMPTY_BODY_LIMIT_CHUNKS = 1024;
+const MAX_BODY_LIMIT_CHUNKS = 8192;
 
 function cancelStreamSafely(
   target:
@@ -81,6 +82,7 @@ function limitRequestBodyBytes(maxBytes: number): MiddlewareHandler<AppEnv> {
 
     let readBytes = 0;
     let emptyChunks = 0;
+    let totalChunks = 0;
     // A previous middleware may have consumed the request body. Request.clone()
     // then throws synchronously; fail closed with the normal sanitized response.
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -95,6 +97,12 @@ function limitRequestBodyBytes(maxBytes: number): MiddlewareHandler<AppEnv> {
           const { done, value } = await reader.read();
           if (done) break;
           if (!(value instanceof Uint8Array)) {
+            cancelStreamSafely(reader);
+            cancelStreamSafely(c.req.raw.body);
+            return deny("body_unreadable", 400);
+          }
+          totalChunks += 1;
+          if (totalChunks > MAX_BODY_LIMIT_CHUNKS) {
             cancelStreamSafely(reader);
             cancelStreamSafely(c.req.raw.body);
             return deny("body_unreadable", 400);
