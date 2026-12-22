@@ -21,7 +21,7 @@ export type YoutubeThumbSize = (typeof YOUTUBE_THUMB_SIZES)[number];
  * 不正値の場合は null を返す。
  */
 export function extractYoutubeId(input: string | null | undefined): string | null {
-  if (!input) return null;
+  if (typeof input !== "string" || !input) return null;
   const trimmed = input.trim();
   if (YOUTUBE_ID_RE.test(trimmed)) return trimmed;
 
