@@ -55,7 +55,7 @@ export function bindPreviewSaveFormData(
   if (typeof expectedVideoId !== "string" || !expectedVideoId ||
       expectedVideoId.length > 64 || expectedVideoId.trim() !== expectedVideoId ||
       expectedVideoId === "." || expectedVideoId === ".." ||
-      /[\/\\\x00-\x1f]/.test(expectedVideoId)) return null;
+      /[\/\\\x00-\x1f\x7f]/.test(expectedVideoId)) return null;
   try { encodeURIComponent(expectedVideoId); }
   catch { return null; }
   try {
@@ -69,6 +69,8 @@ export function bindPreviewSaveFormData(
     const flagCount = flags.length;
     const memberCount = members.length;
     if (idCount !== 1 || (flagCount !== 1 && flagCount !== 2) || memberCount !== 1) return null;
+    if (!Object.hasOwn(ids, 0) || !Object.hasOwn(flags, 0) ||
+        (flagCount === 2 && !Object.hasOwn(flags, 1)) || !Object.hasOwn(members, 0)) return null;
     // Bind each admitted value once, including only the present checkbox.
     const sourceId: unknown = ids[0];
     const firstFlag: unknown = flags[0];
@@ -135,7 +137,7 @@ export function bindPreviewPermissionInput(
       expectedVideoId.length > 64 ||
       expectedVideoId.trim() !== expectedVideoId ||
       expectedVideoId === "." || expectedVideoId === ".." ||
-      /[\/\\\x00-\x1f]/.test(expectedVideoId)) return null;
+      /[\/\\\x00-\x1f\x7f]/.test(expectedVideoId)) return null;
   try { encodeURIComponent(expectedVideoId); }
   catch { return null; }
   try {
@@ -154,6 +156,7 @@ export function bindPreviewPermissionInput(
     const intents: PermissionInput["intents"] = [];
     const seen = new Set<string>();
     for (let i = 0; i < count; i += 1) {
+      if (!Object.hasOwn(sourceIntents, i)) return null;
       const row = sourceIntents[i];
       if (!row || typeof row !== "object") return null;
       const rawId = row.x_user_id;
