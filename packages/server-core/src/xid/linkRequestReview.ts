@@ -1022,9 +1022,10 @@ export async function executeXIdLinkApproval(
               .where(eq(xIdentityRequests.id, input.requestId)).limit(1),
             input.requestId,
           );
-      if (request === undefined) return unavailable();
       if (request === null) return missing();
-      if (!hasValidXIdApprovalStatus(request)) return unavailable();
+      if (!request || scopedXIdReviewReceipt([request], input.requestId) === undefined || !hasValidXIdApprovalStatus(request)) {
+        return unavailable();
+      }
 
       const now = input.now ? input.now() : Math.floor(Date.now() / 1000);
       if (request.status !== "pending") {
@@ -1280,6 +1281,27 @@ type RejectionNotificationOrigin = {
   allowLocalPreview?: boolean;
 };
 
+function isForbiddenLocalHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/\.+$/, "");
+  if (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "0.0.0.0" ||
+    normalized === "[::]" ||
+    normalized === "[::1]" ||
+    /^127(?:\.\d{1,3}){3}$/.test(normalized)
+  ) {
+    return true;
+  }
+  const mapped = normalized.match(/^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/);
+  if (mapped) {
+    const hi = parseInt(mapped[1], 16);
+    const lo = parseInt(mapped[2], 16);
+    return ((hi >> 8) & 0xff) === 127 || (hi === 0 && lo === 0);
+  }
+  return false;
+}
+
 /** Fixed CURRENT notification destinations; never derive origin from the request. */
 function rejectionNotificationUrl(path: "/dashboard/settings" | "/admin/x-link-requests", config: RejectionNotificationOrigin): string {
   const raw = config.siteUrl?.trim();
@@ -1290,7 +1312,7 @@ function rejectionNotificationUrl(path: "/dashboard/settings" | "/admin/x-link-r
     (url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password ||
     (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash
   ) throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN");
-  if (!config.allowLocalPreview && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+  if (!config.allowLocalPreview && isForbiddenLocalHostname(url.hostname)) {
     throw new Error("NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN");
   }
   return new URL(path, url.origin).href;
