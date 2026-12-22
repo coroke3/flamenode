@@ -33,10 +33,14 @@ function normalizeStatus(raw: string | undefined): string {
   return Object.hasOwn(GROUPS, raw) || STATUSES.has(raw) ? raw : "";
 }
 
+const MAX_ADMIN_VIDEOS_QUERY_CHARS = 100;
+const MAX_ADMIN_VIDEOS_EVENT_ID_CHARS = 128;
+
 export const adminVideosRoutes = new Hono<AppEnv>().get("/", async (c) => {
-  const q = c.req.query("q") ?? "";
+  const qRaw = (c.req.query("q") ?? "").slice(0, MAX_ADMIN_VIDEOS_QUERY_CHARS);
+  const q = /[\uD800-\uDBFF]$/.test(qRaw) ? qRaw.slice(0, -1) : qRaw;
   const status = normalizeStatus(c.req.query("status"));
-  const event = c.req.query("event") ?? "";
+  const event = (c.req.query("event") ?? "").slice(0, MAX_ADMIN_VIDEOS_EVENT_ID_CHARS);
   // Distinct from video-page pagination. Reject ambiguous/oversized offsets
   // before doing any D1 work; "0"/"100" are the entire D-17-7 contract.
   const rawEventOffsets = c.req.queries("offset");

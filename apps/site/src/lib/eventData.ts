@@ -65,7 +65,7 @@ function warnSkippedEvent(message: string): void {
 }
 
 function describe(error: unknown): string {
-  return error instanceof SnapshotBuildError ? error.code : error instanceof Error ? error.message : "UNKNOWN";
+  return error instanceof SnapshotBuildError ? error.code : "UNKNOWN";
 }
 
 export function buildEventDataFromPayloads(input: {

@@ -89,6 +89,7 @@ export async function recordQueueWakeFailureBestEffortCore(
   if (
     previous &&
     previous.kv === kv &&
+    now >= previous.attemptedAt &&
     now - previous.attemptedAt <
       (previous.reason === input.reason
         ? QUEUE_WAKE_LAST_FAILURE_COALESCE_MS

@@ -134,11 +134,11 @@ export function isMaintenanceExempt(pathname: string): boolean {
   );
 }
 
-let maintenanceCache = { value: false, expiresAt: 0 };
+let maintenanceCache = { value: false, fetchedAt: 0, expiresAt: 0 };
 
 /** Test hook: forget the isolate-local maintenance value. */
 export function resetEdgePolicyCache(): void {
-  maintenanceCache = { value: false, expiresAt: 0 };
+  maintenanceCache = { value: false, fetchedAt: 0, expiresAt: 0 };
 }
 
 /** CURRENT `parseOperationModeKvMirror`, reduced to the mode string; null when invalid. */
@@ -160,7 +160,9 @@ function parseMirrorMode(raw: string | null): string | null {
  */
 async function isMaintenance(env: EdgePolicyEnv, now: number): Promise<boolean> {
   if (env.MAINTENANCE_MODE === "1") return true;
-  if (now < maintenanceCache.expiresAt) return maintenanceCache.value;
+  if (now >= maintenanceCache.fetchedAt && now < maintenanceCache.expiresAt) {
+    return maintenanceCache.value;
+  }
   let value = false;
   try {
     if (env.KV) {
@@ -170,7 +172,7 @@ async function isMaintenance(env: EdgePolicyEnv, now: number): Promise<boolean> 
   } catch {
     value = false;
   }
-  maintenanceCache = { value, expiresAt: now + MAINTENANCE_LOCAL_TTL_MS };
+  maintenanceCache = { value, fetchedAt: now, expiresAt: now + MAINTENANCE_LOCAL_TTL_MS };
   return value;
 }
 

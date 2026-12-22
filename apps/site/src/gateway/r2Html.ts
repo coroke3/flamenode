@@ -78,7 +78,8 @@ function requestRebuild(
 ): Promise<void> | undefined {
   if (!queue) return undefined;
   const last = recentRebuilds.get(decision.key);
-  if (last !== undefined && now - last.at < REBUILD_INTERVAL_MS) return undefined;
+  const age = last === undefined ? undefined : now - last.at;
+  if (age !== undefined && age >= 0 && age < REBUILD_INTERVAL_MS) return undefined;
   // Replacing an expired marker does not consume another map slot.
   // Remove it first so an unrelated live marker is not evicted.
   recentRebuilds.delete(decision.key);

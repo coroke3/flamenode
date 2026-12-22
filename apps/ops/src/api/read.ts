@@ -19,6 +19,20 @@ export type OpsFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 // A 403 is authoritative from its headers. Its optional redirect/reason body
 // must not indefinitely delay a forbidden result when the response stream stalls.
+/** Best-effort cancellation for responses whose body is intentionally unread. */
+export function cancelUnreadBody(response: Response): void {
+  try {
+    const cancellation = typeof response.body?.cancel === "function"
+      ? response.body.cancel()
+      : undefined;
+    if (cancellation && typeof cancellation.catch === "function") {
+      void cancellation.catch(() => undefined);
+    }
+  } catch {
+    // Locked/retired/mocked bodies must not mask the mapped HTTP result.
+  }
+}
+
 const FORBIDDEN_BODY_DEADLINE_MS = 250;
 
 async function readOptionalForbiddenBody(response: Response, signal?: AbortSignal): Promise<unknown> {
@@ -57,10 +71,10 @@ export async function getJson<T>(
       headers: { accept: "application/json" },
       signal,
     });
-    if (signal?.aborted) return { status: "unavailable" };
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 404) return { status: "notFound" };
-    if (response.status === 501) return { status: "unsupported" };
+    if (signal?.aborted) { cancelUnreadBody(response); return { status: "unavailable" }; }
+    if (response.status === 401) { cancelUnreadBody(response); return { status: "anonymous" }; }
+    if (response.status === 404) { cancelUnreadBody(response); return { status: "notFound" }; }
+    if (response.status === 501) { cancelUnreadBody(response); return { status: "unsupported" }; }
     // Authorization failure is authoritative even when its optional JSON body is
     // truncated or malformed. Turning a 403 into "unavailable" would allow the
     // same-key refresh cache to keep displaying previously private content.
@@ -78,7 +92,7 @@ export async function getJson<T>(
         ...(typeof payload.reason === "string" && payload.reason.length <= 128 ? { reason: payload.reason } : {}),
       };
     }
-    if (response.status !== 200) return { status: "unavailable" };
+    if (response.status !== 200) { cancelUnreadBody(response); return { status: "unavailable" }; }
     const body: unknown = await response.json();
     if (signal?.aborted) return { status: "unavailable" };
     return { status: "ok", data: body as T };

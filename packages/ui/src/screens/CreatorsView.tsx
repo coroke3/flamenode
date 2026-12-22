@@ -105,7 +105,7 @@ export function CreatorsView({
           <>
             <div className="cr-icons">
               {creators.map((creator, index) => (
-                <Link key={`${creator.id}-${index}`} href={`/user/${creator.id}`} className="stack cri-card">
+                <Link key={`${creator.id}-${index}`} href={`/user/${encodeURIComponent(creator.id)}`} className="stack cri-card">
                   {creator.iconUrl ? (
                     <Image className="round cri-av" src={creator.iconUrl} alt="" width={160} height={160} />
                   ) : (

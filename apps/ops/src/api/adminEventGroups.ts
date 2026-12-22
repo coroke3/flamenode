@@ -10,7 +10,7 @@ import {
   type AdminEventGroupDetailResponse,
   type AdminEventGroupsResponse,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { send, type OpsWriteResult } from "./write.js";
 
 const defaultFetch: OpsFetch = (path, init) => fetch(path, init);
@@ -129,8 +129,8 @@ export async function searchEventGroupEventOptions(
       headers: { accept: "application/json" },
       signal,
     });
-    if (signal?.aborted) return { ok: false, message: SEARCH_ERROR, aborted: true };
-    if (response.status === 401) return { ok: false, message: "ログインしてください。", anonymous: true };
+    if (signal?.aborted) { cancelUnreadBody(response); return { ok: false, message: SEARCH_ERROR, aborted: true }; }
+    if (response.status === 401) { cancelUnreadBody(response); return { ok: false, message: "ログインしてください。", anonymous: true }; }
     let payload: unknown;
     try {
       payload = await response.json();

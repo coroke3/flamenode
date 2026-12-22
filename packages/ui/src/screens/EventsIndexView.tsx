@@ -59,7 +59,7 @@ export const EVENT_SORT_OPTIONS = [
 
 export function EventCard({ event }: { event: EventCardView }): React.ReactElement {
   return (
-    <Link href={`/event/${event.id}`} className="ev-visual">
+    <Link href={`/event/${encodeURIComponent(event.id)}`} className="ev-visual">
       {event.imageUrl ? <Image src={event.imageUrl} alt="" /> : <span className="ev-visual-ph" aria-hidden="true" />}
       <div className="row ev-card-body">
         {event.iconUrl ? <Image className="ev-icon" src={event.iconUrl} alt="" width={48} height={48} /> : null}

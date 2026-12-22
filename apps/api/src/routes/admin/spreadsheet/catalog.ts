@@ -70,7 +70,8 @@ const TABLE_NAMES_SQL = `SELECT name FROM sqlite_master
        AND EXISTS (
          SELECT 1 FROM pragma_table_info(sqlite_master.name) WHERE pk > 0
        )
-       ORDER BY name COLLATE NOCASE`;
+       ORDER BY name COLLATE NOCASE
+       LIMIT 100`;
 
 /** CURRENT catalog existence rule (sqlite_master + pk > 0) joined with PRAGMA table_xinfo columns. */
 const TABLE_COLUMNS_SQL = `SELECT x.name AS name, x.type AS type, x."notnull" AS not_null, x.pk AS pk,
@@ -84,7 +85,8 @@ WHERE EXISTS (
   AND substr(m.name, 1, 1) != '_'
   AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE pk > 0)
 )
-ORDER BY x.cid`;
+ORDER BY x.cid
+LIMIT 100`;
 
 type ColumnRow = {
   name: string;

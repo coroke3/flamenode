@@ -1,5 +1,5 @@
 /** MIG-0707 U05 (D-17-3 / D-16-2): CURRENT-compatible mutation result mapping. */
-import type { OpsFetch } from "./read.js";
+import { cancelUnreadBody, type OpsFetch } from "./read.js";
 
 export type OpsWriteResult<T extends { ok: boolean }> =
   | { status: "ok"; data: T }
@@ -25,7 +25,7 @@ export async function send<T extends { ok: boolean }>(
       ...(body === undefined ? {} : { body: formData ? body : JSON.stringify(body) }),
     });
     // HTTP 401 takes precedence over all JSON payloads, even {ok:false}.
-    if (response.status === 401) return { status: "anonymous" };
+    if (response.status === 401) { cancelUnreadBody(response); return { status: "anonymous" }; }
     let payload: unknown;
     try {
       payload = await response.json();

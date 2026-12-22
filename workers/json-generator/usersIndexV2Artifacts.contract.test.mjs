@@ -29,7 +29,7 @@ test("users index v2 は3 sortのgeneration固有page/search完了後にmanifest
   const manifestPut = source.search(
     /await putTrackedJson\(\s*env,\s*USERS_INDEX_V2_MANIFEST_OBJECT_KEY,\s*artifacts\.manifest/,
   );
-  const reconcile = source.indexOf("await reconcileTrackedArtifacts(env, liveKeys, signal)");
+  const reconcile = source.indexOf("await reconcileTrackedArtifacts(env, liveKeys, signal");
   const manifestRecord = source.search(
     /await recordArtifacts\(env,\s*\[manifestArtifact\],\s*signal\)/,
   );

@@ -36,7 +36,7 @@ export class IslandErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
-    console.error("[IslandErrorBoundary]", error, errorInfo.componentStack);
+    console.error("[IslandErrorBoundary]", { name: error instanceof Error ? error.name : "unknown" });
   }
 
   render(): React.ReactNode {

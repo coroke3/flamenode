@@ -11,7 +11,7 @@ import type {
   AdminYoutubePlaylistsResponse,
   AdminYoutubeQuotaResponse,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 
 type Parser<T> = { parse(input: unknown): T };
 type WritePayload = Record<string, string>;
@@ -53,11 +53,11 @@ export async function postAdminOp(
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "forbidden" };
+    if (response.status === 401) { cancelUnreadBody(response); return { status: "anonymous" }; }
+    if (response.status === 403) { cancelUnreadBody(response); return { status: "forbidden" }; }
     // The two redirect-equivalent actions return explicit outcome fields, including
     // CURRENT-compatible failure outcomes on 400/413/500. Preserve those in the URL.
-    if (![200, 400, 413, 500].includes(response.status)) return { status: "unavailable" };
+    if (![200, 400, 413, 500].includes(response.status)) { cancelUnreadBody(response); return { status: "unavailable" }; }
     const data: unknown = await response.json();
     if (!data || typeof data !== "object" || Array.isArray(data)) return { status: "unavailable" };
     const record = data as Record<string, unknown>;

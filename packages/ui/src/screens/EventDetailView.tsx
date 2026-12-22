@@ -86,7 +86,8 @@ export function eventVideoHref(eventId: string, video: Pick<EventDetailVideo, "i
 }
 
 function percent(filled: number | null, total: number): number {
-  return filled != null && total > 0 ? Math.round((filled / total) * 100) : 0;
+  if (filled == null || !Number.isFinite(filled) || !Number.isFinite(total) || total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((filled / total) * 100)));
 }
 
 export function EventDetailView({ event, className }: EventDetailViewProps): React.ReactElement {

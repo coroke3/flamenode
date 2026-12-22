@@ -1,3 +1,5 @@
+import { cancelUnreadBody } from "./read.js";
+
 /** MIG-0707 U02 (RH-001): read-only summary used as a navigation hint, never server authorization. */
 export type Summary = {
   loggedIn: true;
@@ -67,7 +69,7 @@ export function createOpsApi(fetchFn: FetchLike = (input, init) => fetch(input, 
     async getSummary(signal) {
       try {
         const response = await get("/api/account/summary", signal);
-        if (response.status !== 200) return { status: "unavailable" };
+        if (response.status !== 200) { cancelUnreadBody(response); return { status: "unavailable" }; }
         return parseAccountSummary(await response.json());
       } catch {
         return { status: "unavailable" };
@@ -76,12 +78,12 @@ export function createOpsApi(fetchFn: FetchLike = (input, init) => fetch(input, 
     async checkManageNavigation(signal) {
       try {
         const response = await get("/api/manage/navigation", signal);
-        if (response.status === 401) return "anonymous";
+        if (response.status === 401) { cancelUnreadBody(response); return "anonymous"; }
         if (response.status === 403) {
           const body: unknown = await response.json();
           return isRecord(body) && body.reason === "manage_access_required" ? "deny" : "unavailable";
         }
-        if (response.status !== 200) return "unavailable";
+        if (response.status !== 200) { cancelUnreadBody(response); return "unavailable"; }
         const body: unknown = await response.json();
         if (!isRecord(body) || !isRecord(body.access)) return "unavailable";
         return body.access.canAccessAdmin === true || body.access.canAccessManage === true

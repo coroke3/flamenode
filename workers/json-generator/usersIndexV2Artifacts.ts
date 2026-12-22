@@ -219,11 +219,12 @@ async function canSkipSameGeneration(
   generation: string,
   liveKeys: readonly string[],
   signal?: RebuildSignal,
+  knownManifest?: ManifestGenerationState,
 ): Promise<boolean> {
   throwIfAborted(signal);
   const canList = typeof env.R2.list === "function";
   if (!canList && liveKeys.length > USERS_INDEX_V2_R2_VERIFY_LIMIT) return false;
-  const manifest = await readCurrentManifestGeneration(env);
+  const manifest = knownManifest ?? await readCurrentManifestGeneration(env);
   if (
     manifest.kind !== "known" ||
     manifest.generation !== generation ||
@@ -352,9 +353,10 @@ export async function reconcileTrackedArtifacts(
   env: Env,
   liveKeys: readonly string[],
   signal?: RebuildSignal,
+  knownManifest?: ManifestGenerationState,
 ): Promise<{ deleted: number; hasMore: boolean }> {
   throwIfAborted(signal);
-  const currentManifest = await readCurrentManifestGeneration(env);
+  const currentManifest = knownManifest ?? await readCurrentManifestGeneration(env);
   // A transient manifest read failure cannot prove which generation is live.
   // Keep the rows for the next bounded continuation rather than deleting a
   // key that the published manifest may still reference.
@@ -387,10 +389,7 @@ export async function reconcileTrackedArtifacts(
 
   const staleKeys = (rows.results ?? []).map((row) => row.object_key);
   if (staleKeys.length === 0) {
-    return {
-      deleted: 0,
-      hasMore: (rows.results ?? []).length >= USERS_INDEX_V2_CLEANUP_LIMIT,
-    };
+    return { deleted: 0, hasMore: false };
   }
 
   // R2は最大1000 keysを1 callでdeleteできる。D1もjson_eachで1 UPDATEへ集約し、
@@ -431,9 +430,10 @@ export async function purgeDeletedArtifacts(
   env: Env,
   liveKeys: readonly string[],
   signal?: RebuildSignal,
+  knownManifest?: ManifestGenerationState,
 ): Promise<{ deleted: number; hasMore: boolean }> {
   throwIfAborted(signal);
-  const currentManifest = await readCurrentManifestGeneration(env);
+  const currentManifest = knownManifest ?? await readCurrentManifestGeneration(env);
   if (currentManifest.kind === "unknown") {
     return { deleted: 0, hasMore: true };
   }
@@ -618,12 +618,18 @@ export async function rebuildUsersIndexV2Artifacts(
     );
   }
 
-  if (
+  const canProbeSkip =
     !options?.forceRepair &&
-    (await canSkipSameGeneration(env, generation, expectedLiveKeys, signal))
+    (typeof env.R2.list === "function" || expectedLiveKeys.length <= USERS_INDEX_V2_R2_VERIFY_LIMIT);
+  const preReadManifest = canProbeSkip
+    ? await readCurrentManifestGeneration(env)
+    : undefined;
+  if (
+    preReadManifest &&
+    (await canSkipSameGeneration(env, generation, expectedLiveKeys, signal, preReadManifest))
   ) {
-    const cleanup = await reconcileTrackedArtifacts(env, expectedLiveKeys, signal);
-    const purge = await purgeDeletedArtifacts(env, expectedLiveKeys, signal);
+    const cleanup = await reconcileTrackedArtifacts(env, expectedLiveKeys, signal, preReadManifest);
+    const purge = await purgeDeletedArtifacts(env, expectedLiveKeys, signal, preReadManifest);
     emitUsersIndexV2Diagnostic("generation_same_skip", {
       gc_deleted: cleanup.deleted + purge.deleted,
       gc_has_more: cleanup.hasMore || purge.hasMore,

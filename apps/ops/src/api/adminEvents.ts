@@ -9,7 +9,7 @@ import {
   type AdminEventsResponse,
   type AdminEventTemplatesResponse,
 } from "@flamenode/contracts";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 
 type Parser<T> = { safeParse(input: unknown): { success: true; data: T } | { success: false } };
 async function readAdmin<T>(
@@ -75,9 +75,9 @@ export async function deleteAdminEventTemplate(
       headers: { accept: "application/json" },
     });
     // Authorization must be decided from HTTP before any success-shaped JSON.
-    if (response.status === 401) return { status: "anonymous" };
-    if (response.status === 403) return { status: "forbidden" };
-    if (![200, 400, 404, 409, 500].includes(response.status)) return { status: "unavailable" };
+    if (response.status === 401) { cancelUnreadBody(response); return { status: "anonymous" }; }
+    if (response.status === 403) { cancelUnreadBody(response); return { status: "forbidden" }; }
+    if (![200, 400, 404, 409, 500].includes(response.status)) { cancelUnreadBody(response); return { status: "unavailable" }; }
     const value: unknown = await response.json();
     if (!value || typeof value !== "object" || Array.isArray(value)) return { status: "unavailable" };
     const record = value as Record<string, unknown>;
