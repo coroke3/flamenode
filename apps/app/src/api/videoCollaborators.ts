@@ -129,22 +129,26 @@ export async function getEditPermissions({
   // Only a final, readable HTTP receipt may establish this resource or
   // its denial. An opaque, redirected, non-final or contradictory response
   // must evict private inventory, not preserve it as a transient outage.
-  if (!response || response.redirected || response.type === "opaque" ||
-      response.type === "opaqueredirect" || response.type === "error" ||
-      !Number.isInteger(response.status) ||
-      (response.status !== 200 && (response.status < 400 || response.status > 599)) ||
-      response.ok !== (response.status === 200)) {
+  if (!response) return { status: "invalid" };
+  const responseType = response.type;
+  const status = response.status;
+  if (response.redirected || responseType === "opaque" ||
+      responseType === "opaqueredirect" || responseType === "error" ||
+      !Number.isInteger(status) ||
+      (status !== 200 && (status < 400 || status > 599)) ||
+      response.ok !== (status === 200)) {
     return { status: "invalid" };
   }
-  if (response.status === 401) return { status: "anonymous" };
-  if (response.status === 403) return { status: "banned" };
-  if (response.status === 404) return { status: "not_found" };
-  if (response.status !== 200) return { status: "unavailable" };
+  if (status === 401) return { status: "anonymous" };
+  if (status === 403) return { status: "banned" };
+  if (status === 404) return { status: "not_found" };
+  if (status !== 200) return { status: "unavailable" };
 
   try {
+    const headers = response.headers;
     // A 200 carrying Content-Range is not the complete private inventory.
-    if (response.headers.get("content-range") !== null) return { status: "invalid" };
-    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (headers.get("content-range") !== null) return { status: "invalid" };
+    const mime = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (mime !== "application/json") return { status: "invalid" };
     const body = await response.json();
     if (signal?.aborted) return { status: "unavailable" };
