@@ -297,7 +297,15 @@ function boundedViewerStaffJsonSql(): string {
     WHEN "row_count" > ${MAX_VIEWER_STAFF_ROWS} OR "row_count" != "valid_count" OR
          "escaped_bytes" + max("row_count" - 1, 0) + 2 > ${MAX_STAFF_JSON_ESCAPED_BYTES}
       THEN NULL
-    ELSE (SELECT coalesce(json_group_array(json("item")), '[]') FROM row_json)
+    -- Materialize inside ELSE so SQLite 3.53+ clears json_group_array's JSON subtype
+    -- before the outer json_object embeds staff_json (CAST AS TEXT preserves it).
+    ELSE (
+      WITH staff_array AS MATERIALIZED (
+        SELECT coalesce(json_group_array(json("item")), '[]') AS "rows_json"
+        FROM row_json
+      )
+      SELECT "rows_json" FROM staff_array
+    )
   END FROM staff_stats)`;
 }
 
