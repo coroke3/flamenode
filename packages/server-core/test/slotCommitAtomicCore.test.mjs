@@ -102,3 +102,9 @@ test("MIG-0657 U01j: ordinary same-event status patch reaches the D1 builder", a
   );
   assert.equal(calls, 1, "ordinary CURRENT-style mutations are not rejected");
 });
+
+test("MIG-0657: decodeLogicalReservationCount normalizes -0 to +0", async () => {
+  const { decodeLogicalReservationCount } = await import("../src/slots/reservationLimitGuard.ts");
+  assert.equal(Object.is(decodeLogicalReservationCount(-0), 0), true);
+  assert.equal(decodeLogicalReservationCount(3), 3);
+});

@@ -68,7 +68,7 @@ export function decodeLogicalReservationCount(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new Error("slot_reservation_count_unavailable");
   }
-  return value;
+  return value === 0 ? 0 : value;
 }
 
 export function decodeLogicalReservationCountRows(rows: unknown): number {

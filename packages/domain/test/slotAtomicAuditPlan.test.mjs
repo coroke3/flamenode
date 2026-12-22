@@ -112,3 +112,22 @@ test("MIG-0657 U01g: statement and audit counts stay equal for every nonempty gr
   assert.deepEqual(p.updates.map(x => x.expectedChanges), [2, 1]);
   assert.equal(p.auditDeltas.length, p.updates.reduce((n,x)=>n+x.expectedChanges,0));
 });
+
+test("MIG-0657: undefined patch values are ignored in auditDeltas.after to match Drizzle .set()", () => {
+  const before = row("s1", { display_name: "keep", status: "available" });
+  const p = canonical([{ rows: [before], patch: { status: "reserved", display_name: undefined } }], 500);
+  assert.equal(p.auditDeltas[0].before.display_name, "keep");
+  assert.equal(p.auditDeltas[0].after.display_name, "keep");
+  assert.equal(p.auditDeltas[0].after.status, "reserved");
+});
+
+test("MIG-0657: invalid timestamp or overflowing version fails closed", () => {
+  assert.throws(
+    () => canonical([{ rows: [row("s1")], patch: {} }], Number.NaN),
+    /slot_mutation_invalid_timestamp/,
+  );
+  assert.throws(
+    () => canonical([{ rows: [row("s1", { version: Number.MAX_SAFE_INTEGER })], patch: {} }], 200),
+    /slot_mutation_invalid_version/,
+  );
+});

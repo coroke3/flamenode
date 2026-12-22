@@ -29,6 +29,9 @@ export function buildSlotAtomicAuditPlan<
     after: Record<string, unknown>;
   }>;
 } {
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new Error("slot_mutation_invalid_timestamp");
+  }
   const auditedIds = new Set<string>();
   const updates: Array<{
     rows: readonly Row[];
@@ -44,6 +47,9 @@ export function buildSlotAtomicAuditPlan<
   for (const mutation of mutations) {
     if (mutation.rows.length === 0) continue;
     for (const row of mutation.rows) {
+      if (!Number.isSafeInteger(row.version) || row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER) {
+        throw new Error("slot_mutation_invalid_version");
+      }
       if (auditedIds.has(row.id)) {
         throw new Error("同一枠を複数の更新に含めることはできません。");
       }
@@ -55,13 +61,16 @@ export function buildSlotAtomicAuditPlan<
       statusGuard: mutation.statusGuard,
       expectedChanges: mutation.rows.length,
     });
+    const definedPatch = Object.fromEntries(
+      Object.entries(mutation.patch).filter(([, value]) => value !== undefined),
+    );
     for (const row of mutation.rows) {
       auditDeltas.push({
         targetId: row.id,
         before: { ...row },
         after: {
           ...row,
-          ...mutation.patch,
+          ...definedPatch,
           updated_at: now,
           version: row.version + 1,
         },
