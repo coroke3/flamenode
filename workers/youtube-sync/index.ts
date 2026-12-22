@@ -183,7 +183,10 @@ async function readYoutubeErrorReason(
   response: Response,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  signal?.throwIfAborted();
+  if (signal?.aborted) {
+    await cancelResponseBody(response);
+    signal.throwIfAborted();
+  }
   try {
     const data = (await response.json()) as {
       error?: { errors?: Array<{ reason?: unknown }> };

@@ -43,6 +43,7 @@ test("active migrations apply cleanly and match schema.ts manifests", () => {
     "0064_x_users_lower_id_index.sql",
     "0065_public_build_state.sql",
     "0066_public_page_renders.sql",
+    "0067_restore_visibility_status_update_triggers.sql",
   ]);
   assert.equal(result.tableCount, 48);
   assert.equal(result.columnCount, 485);

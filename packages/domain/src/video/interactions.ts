@@ -9,5 +9,6 @@
 
 /** Next `videos.app_like_count` after a like is (de)activated; never negative. */
 export function nextVideoAppLikeCount(current: number, active: boolean): number {
-  return active ? current + 1 : Math.max(0, current - 1);
+  const base = Number.isFinite(current) && current > 0 ? Math.floor(current) : 0;
+  return active ? base + 1 : Math.max(0, base - 1);
 }

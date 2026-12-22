@@ -280,9 +280,13 @@ function createChapterHandler() {
     INSERT INTO video_chapters (
       id, video_id, x_user_id, chapter_time, chapter_label, note,
       visibility, created_at, updated_at
-    ) VALUES (${after.id}, ${after.video_id}, ${after.x_user_id}, ${after.chapter_time},
+    ) SELECT ${after.id}, ${after.video_id}, ${after.x_user_id}, ${after.chapter_time},
       ${after.chapter_label}, ${after.note}, ${after.visibility},
-      ${after.created_at}, ${after.updated_at})
+      ${after.created_at}, ${after.updated_at}
+    WHERE EXISTS (
+      SELECT 1 FROM videos v
+      WHERE v.id = ${after.video_id} AND v.visibility_status = 'public'
+    )
   `),
           ...queue.statements,
         ],
@@ -562,7 +566,13 @@ function bulkChaptersHandler() {
         INSERT INTO video_chapters (
           id, video_id, x_user_id, chapter_time, chapter_label, note,
           visibility, created_at, updated_at
-        ) VALUES ${values}
+        ) SELECT r.column1, r.column2, r.column3, r.column4, r.column5,
+          r.column6, r.column7, r.column8, r.column9
+        FROM (VALUES ${values}) AS r
+        WHERE EXISTS (
+          SELECT 1 FROM videos v
+          WHERE v.id = ${videoId} AND v.visibility_status = 'public'
+        )
       `);
       await mutateWithAudit(db, {
         mutationStatements: [insert, ...queue.statements],

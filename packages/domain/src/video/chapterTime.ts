@@ -43,7 +43,7 @@ export function validateChapterTime(
       };
     }
     const videoDuration = options?.videoDurationSeconds;
-    if (videoDuration != null && n > videoDuration) {
+    if (typeof videoDuration === "number" && Number.isFinite(videoDuration) && n > videoDuration) {
       return {
         ok: false,
         code: "exceeds_video_duration",
@@ -100,7 +100,7 @@ export function validateChapterTime(
     };
   }
   const videoDuration = options?.videoDurationSeconds;
-  if (videoDuration != null && total > videoDuration) {
+  if (typeof videoDuration === "number" && Number.isFinite(videoDuration) && total > videoDuration) {
     return {
       ok: false,
       code: "exceeds_video_duration",

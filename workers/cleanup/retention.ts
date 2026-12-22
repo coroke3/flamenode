@@ -71,9 +71,14 @@ export function shouldRetryCleanupError(
   if (attemptCount >= CLEANUP_MAX_RETRIES) {
     return { shouldRetry: false, reason: "max_retries_reached" };
   }
-  const message = String(
-    (error as { message?: unknown })?.message ?? error ?? "",
-  ).toLowerCase();
+  let message = "";
+  try {
+    message = String(
+      (error as { message?: unknown })?.message ?? error ?? "",
+    ).toLowerCase();
+  } catch {
+    return { shouldRetry: true, reason: "unknown_error" };
+  }
   if (
     message.includes("no such column") ||
     message.includes("no such table") ||

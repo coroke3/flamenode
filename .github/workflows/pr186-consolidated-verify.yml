@@ -7,6 +7,9 @@ concurrency:
   group: pr186-consolidated-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest

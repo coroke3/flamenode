@@ -1597,6 +1597,8 @@ async function scanPlaylist(
     );
   }
 
+  const seenTokens = new Set<string>();
+  if (pageToken) seenTokens.add(pageToken);
   for (let page = 0; page < MAX_SCAN_PAGES_PER_EVENT; page += 1) {
     signal?.throwIfAborted();
     const result = await listPlaylistPage(
@@ -1616,6 +1618,12 @@ async function scanPlaylist(
       scanStartedAt,
       signal,
     );
+    if (result.nextPageToken) {
+      if (seenTokens.has(result.nextPageToken)) {
+        throw new Error("youtube_playlist_scan_token_cycle");
+      }
+      seenTokens.add(result.nextPageToken);
+    }
     pageToken = result.nextPageToken;
     if (!pageToken) {
       signal?.throwIfAborted();

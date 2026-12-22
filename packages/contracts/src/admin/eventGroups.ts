@@ -11,7 +11,7 @@ import { z } from "zod";
  * string fields. Unknown properties are dropped by z.object like CURRENT.
  */
 export const EventGroupMutationBodySchema = z.object({
-  id: z.string().trim().optional(),
+  id: z.string().trim().max(128).optional(),
   base_updated_at: z.coerce.number().int().nonnegative().optional().nullable(),
   name: z.string().trim().min(1).max(120),
   slug: z.string().trim().min(1).max(64).regex(

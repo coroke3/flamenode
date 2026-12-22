@@ -228,6 +228,8 @@ async function queueProjection(c: import("hono").Context<AppEnv>, ctx: StaffCont
 /** Shared POST / and PUT /:staffId; a PUT can never silently create a missing row. */
 async function upsert(c: import("hono").Context<AppEnv>, targetId: string | null) {
   c.header("Cache-Control", NO_STORE);
+  const access = await permitted(c);
+  if (access instanceof Response) return access;
   const request = await readAdminJsonBody(c.req.raw);
   if (request.kind === "too_large") return deny(c, BODY_TOO_LARGE_MESSAGE, 413);
   if (request.kind !== "ok") return deny(c, "入力エラー", 400);
@@ -238,8 +240,6 @@ async function upsert(c: import("hono").Context<AppEnv>, targetId: string | null
   }
   const xId = parseCanonicalXId(parsed.data.x_user_id);
   if (!xId) return deny(c, "X IDが不正です", 400);
-  const access = await permitted(c);
-  if (access instanceof Response) return access;
   // CURRENT validates the supplied key list for every preset, including
   // non-custom presets whose valid keys will subsequently be ignored.
   const permissionInput = parseStaffPermissionInput(parsed.data.permission_keys);
@@ -334,6 +334,8 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
   app.use(transferPath, onlyMutating(costGuardMiddleware("manage_event_staff")));
   app.post(transferPath, async (c) => {
     c.header("Cache-Control", NO_STORE);
+    const access = await permitted(c);
+    if (access instanceof Response) return access;
     const request = await readAdminJsonBody(c.req.raw);
     if (request.kind === "too_large") return deny(c, BODY_TOO_LARGE_MESSAGE, 413);
     if (request.kind !== "ok") return deny(c, "入力エラー", 400);
@@ -344,8 +346,6 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
         parsed.data.from_staff_id === parsed.data.to_staff_id) {
       return deny(c, "移譲元または移譲先のスタッフIDが不正です。", 400);
     }
-    const access = await permitted(c);
-    if (access instanceof Response) return access;
     try {
       const preparation = await prepareOwnershipTransfer({
         db: c.get("db"), eventId: access.eventId,
@@ -375,6 +375,8 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
   // do not register a second parallel Origin/session/writeGuard stack.
   app.post(`${base}/csv`, async (c) => {
     c.header("Cache-Control", NO_STORE);
+    const access = await permitted(c);
+    if (access instanceof Response) return access;
     const request = await readAdminJsonBody(c.req.raw);
     if (request.kind === "too_large") return deny(c, BODY_TOO_LARGE_MESSAGE, 413);
     if (request.kind !== "ok") return deny(c, "入力エラー", 400);
@@ -399,8 +401,6 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
       }
       return deny(c, issue?.message ?? "CSV入力エラー", 400);
     }
-    const access = await permitted(c);
-    if (access instanceof Response) return access;
     const isAdmin = access.user.role === "admin";
     type CsvNormalized = {
       line: number;
@@ -539,6 +539,8 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
 
 app.delete(`${base}/:staffId`, async (c) => {
   c.header("Cache-Control", NO_STORE);
+  const access = await permitted(c);
+  if (access instanceof Response) return access;
   const staffId = c.req.param("staffId") ?? "";
   if (!VALID_STAFF_ID.test(staffId)) return deny(c, "スタッフIDが不正です。", 400);
   const request = await readAdminJsonBody(c.req.raw);
@@ -546,8 +548,6 @@ app.delete(`${base}/:staffId`, async (c) => {
   if (request.kind !== "ok") return deny(c, "入力エラー", 400);
   const parsed = EventStaffDeleteBodySchema.safeParse(request.value);
   if (!parsed.success) return deny(c, parsed.error.issues[0]?.message ?? "入力エラー", 400);
-  const access = await permitted(c);
-  if (access instanceof Response) return access;
   try {
     const existing = await staffPreparationRead(() => c.env.DB.prepare(
       "SELECT * FROM event_staff WHERE event_id = ? AND id = ? LIMIT 1",

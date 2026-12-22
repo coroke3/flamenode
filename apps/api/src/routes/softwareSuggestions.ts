@@ -31,6 +31,7 @@ function rateLimitedResponse(retryAfter: number): Response {
       "Content-Type": "application/json",
       "Retry-After": String(retryAfter),
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
@@ -103,7 +104,7 @@ function etagMatches(value: string | undefined, etag: string): boolean {
 function databaseUnavailable(): Response {
   return new Response(JSON.stringify({ error: "database_unavailable" }), {
     status: 503,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "30" },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "30", "X-Content-Type-Options": "nosniff" },
   });
 }
 
@@ -230,7 +231,7 @@ softwareSuggestionsRoutes.get("/", async (c) => {
 
   const body = JSON.stringify(payload);
   const etag = await bodyEtag(body);
-  const headers = { "Cache-Control": CACHE_CONTROL, ETag: etag };
+  const headers = { "Cache-Control": CACHE_CONTROL, ETag: etag, "X-Content-Type-Options": "nosniff" };
   if (etagMatches(c.req.header("If-None-Match"), etag)) {
     return new Response(null, { status: 304, headers });
   }

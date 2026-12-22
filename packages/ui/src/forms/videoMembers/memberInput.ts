@@ -57,8 +57,9 @@ export function normalizeMemberChapterTime(raw: string): string | null {
 }
 
 export function formatMemberChapterTime(seconds: number): string {
-  const minutes = Math.floor(seconds / 60);
-  const secs = seconds % 60;
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const minutes = Math.floor(safe / 60);
+  const secs = safe % 60;
   return `${minutes}:${secs.toString().padStart(2, "0")}`;
 }
 

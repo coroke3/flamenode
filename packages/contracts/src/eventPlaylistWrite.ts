@@ -10,10 +10,10 @@ import { z } from "zod";
  */
 export const EventPlaylistSettingsBodySchema = z.object({
   /** Playlist ID or youtube.com / youtu.be URL with `list=`; "" clears it. */
-  playlist_id: z.string().optional(),
+  playlist_id: z.string().max(2048).optional(),
   sync_mode: z.enum(["off", "append_only", "mirror"]).optional(),
   /** Minutes; CURRENT clamps integers to 60..10080 and maps anything else to 720. */
-  sync_interval_minutes: z.union([z.string(), z.number()]).optional(),
+  sync_interval_minutes: z.union([z.string().max(64), z.number().finite()]).optional(),
 });
 export type EventPlaylistSettingsBody = z.infer<typeof EventPlaylistSettingsBodySchema>;
 
