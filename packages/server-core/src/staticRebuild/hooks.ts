@@ -14,7 +14,9 @@ export const MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS = 8;
 function uniqueEventIds(primary: string | null | undefined, ids: readonly string[]): string[] {
   const unique = new Set<string>();
   if (primary) unique.add(primary);
-  for (const id of ids) unique.add(id);
+  for (const id of ids) {
+    if (id) unique.add(id);
+  }
   return [...unique];
 }
 /** list_recent / list_popular / search_index。top section・recommend_core・users_index は含めない。 */

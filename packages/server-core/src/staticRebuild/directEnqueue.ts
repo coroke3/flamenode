@@ -130,9 +130,15 @@ async function shouldSkipDirectEnqueueCooldown(
   cooldownSeconds: number,
   now: number,
 ): Promise<boolean> {
+  if (cause.kind === "manual_repair") return false;
   const latest = (
     await db
-      .select()
+      .select({
+        status: staticRebuildQueue.status,
+        next_retry_at: staticRebuildQueue.next_retry_at,
+        processed_at: staticRebuildQueue.processed_at,
+        updated_at: staticRebuildQueue.updated_at,
+      })
       .from(staticRebuildQueue)
       .where(
         and(
@@ -152,18 +158,23 @@ async function shouldSkipDirectEnqueueCooldown(
   // otherwise every stale-cache read can create a new pending row while the
   // same target is intentionally waiting for its next retry. Manual repair is
   // an explicit operator override and bypasses both forms of suppression.
-  if (
-    latest.status === "failed" &&
-    cause.kind !== "manual_repair" &&
-    (latest.next_retry_at ?? 0) > now
-  ) {
+  const nextRetryAt =
+    typeof latest.next_retry_at === "number" && Number.isFinite(latest.next_retry_at)
+      ? latest.next_retry_at
+      : 0;
+  if (latest.status === "failed" && nextRetryAt > now) {
     return true;
   }
-  if (latest.status !== "done" || cause.kind === "manual_repair") return false;
-  if (cooldownSeconds <= 0) return false;
+  if (latest.status !== "done") return false;
+  const normalizedCooldownSeconds =
+    Number.isFinite(cooldownSeconds) && cooldownSeconds > 0
+      ? cooldownSeconds
+      : 0;
+  if (normalizedCooldownSeconds === 0) return false;
 
-  const processedAt = latest.processed_at ?? latest.updated_at ?? 0;
-  return processedAt > 0 && now - processedAt < cooldownSeconds;
+  const rawProcessedAt = latest.processed_at ?? latest.updated_at ?? 0;
+  const processedAt = Number.isFinite(rawProcessedAt) ? rawProcessedAt : 0;
+  return processedAt > 0 && now - processedAt < normalizedCooldownSeconds;
 }
 
 async function wakeAfterSuccessfulEnqueue(

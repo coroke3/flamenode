@@ -56,6 +56,10 @@ function staffRowHasAnyPermissions(row: StaffPermissionRow): boolean {
   return resolveStaffPermissionKeys(row).size > 0;
 }
 
+function uniqueEventIds(ids: readonly string[]): string[] {
+  return Array.from(new Set(ids.filter(Boolean)));
+}
+
 const staffPermissionSelect = {
   permission_preset: eventStaff.permission_preset,
   custom_permission_keys_json: eventStaff.custom_permission_keys_json,
@@ -132,7 +136,7 @@ export async function getEditableEventIds(
     : await getApprovedXIds(db, userId);
   if (xIds.length === 0) return [];
   const candidateIds = candidateEventIds
-    ? Array.from(new Set(candidateEventIds.filter(Boolean)))
+    ? uniqueEventIds(candidateEventIds)
     : null;
   if (candidateIds && candidateIds.length === 0) return [];
   const rowsQuery = db
@@ -256,7 +260,8 @@ export async function getManageStaffRolesForEvents(
   eventIds: string[],
 ): Promise<Map<string, "representative" | "editor">> {
   const roles = new Map<string, "representative" | "editor">();
-  if (eventIds.length === 0) return roles;
+  const uniqueIds = uniqueEventIds(eventIds);
+  if (uniqueIds.length === 0) return roles;
   const xIds = await getApprovedXIds(db, userId);
   if (xIds.length === 0) return roles;
   const rows = await db
@@ -273,10 +278,10 @@ export async function getManageStaffRolesForEvents(
     );
   for (const row of rows) {
     if (!staffRowHasAnyPermissions(row)) continue;
-    if (roles.has(row.event_id)) continue;
+    if (roles.get(row.event_id) === "representative") continue;
     const role = getManageStaffRole(row);
     if (!role) continue;
-    roles.set(row.event_id, role);
+    if (!roles.has(row.event_id) || role === "representative") roles.set(row.event_id, role);
   }
   return roles;
 }
@@ -287,7 +292,8 @@ export async function getManageStaffXUserIds(
   userId: string,
   eventIds: string[],
 ): Promise<string[]> {
-  if (eventIds.length === 0) return [];
+  const uniqueIds = uniqueEventIds(eventIds);
+  if (uniqueIds.length === 0) return [];
   const xIds = await getApprovedXIds(db, userId);
   if (xIds.length === 0) return [];
   const rows = await db
@@ -435,7 +441,7 @@ export async function resolveVideoEditAccessContext(args: {
       .from(eventStaff)
       .where(
         and(
-          inArray(eventStaff.event_id, currentEventIds),
+          eventIdsWhere(eventStaff.event_id, currentEventIds),
           approvedXIdsWhere(eventStaff.x_user_id, approved),
         )!,
       );

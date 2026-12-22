@@ -2,7 +2,7 @@
 import { AdminOpsResultSchema, type AdminOpsResult } from "@flamenode/contracts";
 import { normalizeXId } from "@flamenode/domain/xid";
 import { send, type OpsWriteResult } from "./write.js";
-import type { OpsFetch } from "./read.js";
+import { cancelUnreadBody, type OpsFetch } from "./read.js";
 
 export type UserAdminRole = "user" | "moderator" | "admin";
 export type AdminGuardedWriteResult<T extends { ok: boolean }> =
@@ -20,17 +20,6 @@ export type UserEditResult = AdminGuardedWriteResult<AdminOpsResult> |
 // Bound receipt decoding, not the server mutation or time to final headers.
 // Expiry is unverified: preserve the existing reload/readback fence, never replay.
 const ADMIN_WRITE_RECEIPT_DEADLINE_MS = 5_000;
-/** Best-effort cancellation for responses whose body is intentionally not read.
- * A denied/partial receipt must not leave an unread stream holding a connection.
- */
-function cancelUnreadAdminResponseBody(response: Response): void {
-  try {
-    const cancellation = response.body?.cancel();
-    if (cancellation) void cancellation.catch(() => undefined);
-  } catch {
-    // A locked or already-retired body is still not an authorization receipt.
-  }
-}
 
 export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
   fetchFn: OpsFetch,
@@ -72,7 +61,7 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
       }
     }
     if (timedOut || controller.signal.aborted) {
-      cancelUnreadAdminResponseBody(response);
+      cancelUnreadBody(response);
       unverified = true;
       throw new Error("late_admin_write_headers");
     }
@@ -81,26 +70,26 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     observeStatus?.(status);
     if (response.redirected || response.type === "opaqueredirect" || response.type === "opaque" ||
         response.type === "error" || status === 0 || (status >= 300 && status < 400)) {
-      cancelUnreadAdminResponseBody(response);
+      cancelUnreadBody(response);
       unverified = true;
       throw new Error("unexpected_admin_write_receipt");
     }
     if (status === 403) {
-      cancelUnreadAdminResponseBody(response);
+      cancelUnreadBody(response);
       forbidden = true;
       // The status alone revokes access; do not await or interpret the denied body.
       return new Response(null, { status: 403 });
     }
     if (status === 401) {
-      cancelUnreadAdminResponseBody(response);
+      cancelUnreadBody(response);
       // Preserve send()'s canonical anonymous mapping without leaving the
       // original, unread denial stream attached to the request.
       return new Response(null, { status: 401 });
     }
     // Hono returns 200 on success and 400/404/409/413 for known application
     // rejections. Any other status (including 202 and 5xx) is not a commit receipt.
-    if (status !== 401 && status !== 200 && ![400, 404, 409, 413].includes(status)) {
-      cancelUnreadAdminResponseBody(response);
+    if (status !== 200 && ![400, 404, 409, 413].includes(status)) {
+      cancelUnreadBody(response);
       unverified = true;
       return new Response(null, { status: 503 });
     }
@@ -109,17 +98,17 @@ export async function sendAdminGuardedWrite<T extends { ok: boolean }>(
     // no partial-content marker before shared send can inspect their JSON.
     // Otherwise an injected/proxy 4xx with ok=true could promote a
     // success-shaped body to a confirmed save.
-    if (status !== 401 && (response.ok !== (status === 200) ||
+    if (response.ok !== (status === 200) ||
         response.headers?.get("content-range") != null ||
-        response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")) {
-      cancelUnreadAdminResponseBody(response);
+        response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+      cancelUnreadBody(response);
       unverified = true;
       throw new Error("incomplete_admin_write_receipt");
     }
     // send() maps authoritative 401 without decoding. For all admitted JSON
     // responses, stop waiting if their body never settles. Keep the original
     // transport intact; the already-dispatched write may have committed.
-    if (status !== 401) receiptTimer = setTimeout(() => {
+    receiptTimer = setTimeout(() => {
       // Headers have arrived. Abort only the stalled response body; the write may
       // already have committed, so this remains unverified and is never replayed.
       receiptController?.abort();

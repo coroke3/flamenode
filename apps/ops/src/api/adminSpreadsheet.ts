@@ -6,7 +6,7 @@ import {
   type AdminSpreadsheetTablesResponse,
 } from "@flamenode/contracts";
 import type { ZodType } from "zod";
-import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { cancelUnreadBody, getJson, type OpsFetch, type OpsResult } from "./read.js";
 
 /** MIG-0737 U01: CURRENT RH-003/009 paths; the feature-disabled 404 is distinct from an unknown table. */
 export type SpreadsheetReadResult<T> = OpsResult<T> | { status: "disabled" };
@@ -40,7 +40,7 @@ export async function classifySpreadsheet404(
 ): Promise<SpreadsheetReadResult<never>> {
   let onAbort: (() => void) | undefined;
   try {
-    if (signal?.aborted) return { status: "unavailable" };
+    if (signal?.aborted) { cancelUnreadBody(response); return { status: "unavailable" }; }
     // The feature flag contract is a JSON error envelope. A proxy HTML/text
     // 404 that happens to contain JSON is not proof that the feature is disabled.
     if (!isSpreadsheetJsonReceipt(response)) return { status: "notFound" };
@@ -78,17 +78,17 @@ async function getSpreadsheetJson<T>(
       headers: { accept: "application/json" },
       signal,
     });
-    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) return { status: "unavailable" };
-    if (response.status === 401) return { status: "anonymous" };
+    if (signal?.aborted || !isDirectSpreadsheetResponse(response)) { cancelUnreadBody(response); return { status: "unavailable" }; }
+    if (response.status === 401) { cancelUnreadBody(response); return { status: "anonymous" }; }
     if (response.status === 404) return await classifySpreadsheet404(response, signal);
-    if (response.status === 501) return { status: "unsupported" };
+    if (response.status === 501) { cancelUnreadBody(response); return { status: "unsupported" }; }
     if (response.status === 403) {
       // Reuse the bounded, allowlisted Ops denial parser on this already
       // fetched response. Optional metadata must not turn a 403 into a
       // transient failure and leave an earlier export lease alive.
       return getJson<T>(async () => response, path, signal);
     }
-    if (response.status !== 200) return { status: "unavailable" };
+    if (response.status !== 200) { cancelUnreadBody(response); return { status: "unavailable" }; }
     const body: unknown = await response.json();
     if (signal?.aborted) return { status: "unavailable" };
     const parsed = schema.safeParse(body);
@@ -231,9 +231,6 @@ export async function loadSpreadsheetExport(
   } catch {
     return { status: "unavailable" };
   } finally {
-    if (unread !== null) {
-      try { void Promise.resolve(unread.body?.cancel()).catch(() => {}); }
-      catch { /* Unread cleanup must not delay or change the result. */ }
-    }
+    if (unread !== null) cancelUnreadBody(unread);
   }
 }

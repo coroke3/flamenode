@@ -24,7 +24,7 @@ test("動画ステータス変更batchの最悪ケースはMAX_STATIC_REBUILD_BA
     3 + // list_recent / list_popular / search_index
     4 + // top_recommended / top_latest / top_nostalgic / top_stats
     1 + // recommend_core
-    MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS;
+    2 * MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS; // event_base + event_release
   const withCreator =
     1 + // video
     1 + // youtube_related_blocklist
@@ -34,9 +34,9 @@ test("動画ステータス変更batchの最悪ケースはMAX_STATIC_REBUILD_BA
     1 + // users_index
     4 + // top_recommended / top_latest / top_nostalgic / top_stats
     1 + // recommend_core
-    MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS;
+    2 * MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS; // event_base + event_release
   const worstCase = Math.max(withoutCreator, withCreator);
-  assert.equal(worstCase, 21);
+  assert.equal(worstCase, 29);
   assert.ok(MAX_STATIC_REBUILD_BATCH_TARGETS >= 205);
   assert.ok(worstCase <= MAX_STATIC_REBUILD_BATCH_TARGETS);
   assert.ok(MAX_STATIC_REBUILD_BATCH_TARGETS > 16);

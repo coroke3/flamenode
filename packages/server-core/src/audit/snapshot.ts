@@ -142,17 +142,23 @@ export function computeChangedKeys(
 export function buildInversePatch(
   before: Record<string, unknown> | null,
   after: Record<string, unknown> | null,
+  changedKeys?: readonly string[],
 ): Record<string, unknown> | null {
   if (before == null || after == null) return null;
 
   const patch: Record<string, unknown> = {};
-  const allKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
-
-  for (const key of allKeys) {
-    if (Object.is(before[key], after[key])) continue;
-    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) {
-      // before の値で上書きすれば戻る
+  if (changedKeys) {
+    for (const key of changedKeys) {
       patch[key] = before[key] ?? null;
+    }
+  } else {
+    const allKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    for (const key of allKeys) {
+      if (Object.is(before[key], after[key])) continue;
+      if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) {
+        // before の値で上書きすれば戻る
+        patch[key] = before[key] ?? null;
+      }
     }
   }
 

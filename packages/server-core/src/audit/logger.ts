@@ -189,7 +189,7 @@ function buildPreparedAuditLogEntry(
     : computeChangedKeys(sanitizedBefore, sanitizedAfter);
   const inversePatch = payloadExceeded
     ? null
-    : buildInversePatch(sanitizedBefore, sanitizedAfter);
+    : buildInversePatch(sanitizedBefore, sanitizedAfter, changedKeys);
   const changedKeysJson = changedKeys.length > 0 ? JSON.stringify(changedKeys) : null;
   const inversePatchJson = inversePatch ? JSON.stringify(inversePatch) : null;
   const finalBeforeJson = payloadExceeded ? null : beforeJson;

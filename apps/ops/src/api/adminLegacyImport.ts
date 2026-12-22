@@ -6,7 +6,7 @@
  * CURRENT: LegacyCanonicalImportClient.tsx -> POST /api/admin/import/legacy
  */
 import { z } from "zod";
-import type { OpsFetch, OpsResult } from "./read.js";
+import { cancelUnreadBody, type OpsFetch, type OpsResult } from "./read.js";
 
 const rangeSchema = z.object({
   fileName: z.string().min(1),
@@ -224,12 +224,6 @@ async function readImportJson(response: Response, signal?: AbortSignal, maxBytes
   }
 }
 
-// Unconsumed responses may retain a live stream. Cleanup is best-effort and
-// must never delay or replace the authoritative HTTP/abort classification.
-function discardResponseBody(response: Response): void {
-  try { void response.body?.cancel().catch(() => undefined); }
-  catch { /* A cleanup failure cannot change the request result. */ }
-}
 
 // Both CURRENT and Hono emit whole JSON for credential, validation and
 // committed-progress receipts. Incomplete representations cannot attest
@@ -265,7 +259,7 @@ async function submit(
       // No content-type: browser generates the FormData multipart boundary.
     });
     if (signal?.aborted) {
-      discardResponseBody(response);
+      cancelUnreadBody(response);
       return { status: "unavailable" };
     }
     const status = response.status;
@@ -273,14 +267,14 @@ async function submit(
     // and do not consume a followed, opaque, network-error or returned redirect.
     if (signal?.aborted || response.redirected || response.type === "opaqueredirect" ||
         response.type === "opaque" || response.type === "error" || status === 0 ||
-        (status >= 300 && status < 400) || signal?.aborted) {
-      discardResponseBody(response);
+        (status >= 300 && status < 400)) {
+      cancelUnreadBody(response);
       return { status: "unavailable" };
     }
     const knownError = (mode === "apply" && (status === 409 || status === 503)) ||
       (mode === "preview" && (status === 413 || status === 422));
     if (status !== 200 && !knownError) {
-      discardResponseBody(response);
+      cancelUnreadBody(response);
       switch (status) {
         case 401: return { status: "anonymous" };
         case 403: return { status: "forbidden" };
@@ -290,7 +284,7 @@ async function submit(
       }
     }
     if (!completeLegacyImportReceipt(response, status) || signal?.aborted) {
-      discardResponseBody(response);
+      cancelUnreadBody(response);
       return { status: "unavailable" };
     }
     const parsed = await readImportJson(response, signal,
