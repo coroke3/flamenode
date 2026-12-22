@@ -167,6 +167,15 @@ export type XIdMergeMutationOutcome =
   | { status: "unavailable"; message?: string };
 
 const X_ID_MERGE_MUTATION_BODY_DEADLINE_MS = 5_000;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+
+function normalizeMutationBodyDeadlineMs(deadlineMs: number): number {
+  return Number.isSafeInteger(deadlineMs) &&
+    deadlineMs > 0 &&
+    deadlineMs <= MAX_SET_TIMEOUT_MS
+    ? deadlineMs
+    : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
+}
 const X_ID_MERGE_MUTATION_STATUSES = new Set([200, 400, 401, 403, 404, 409, 413, 503]);
 const COMPLETE_JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?[ \t]*$/i;
 
@@ -334,52 +343,40 @@ export function createXIdMergesApi(
     },
     createRequest(fromXUserId: string, toXUserId: string): Promise<XIdMergeMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "blocked" });
-      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
-        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
       return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges", {
         from_x_user_id: fromXUserId,
         to_x_user_id: toXUserId,
-      }, null, deadline);
+      }, null, normalizeMutationBodyDeadlineMs(responseBodyDeadlineMs));
     },
     approveRequest(id: string): Promise<XIdMergeMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "blocked" });
       const segment = xMergeMutationSegment(id);
       if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
-      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
-        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
-      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/approve", {}, id, deadline);
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/approve", {}, id, normalizeMutationBodyDeadlineMs(responseBodyDeadlineMs));
     },
     rejectRequest(id: string): Promise<XIdMergeMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "blocked" });
       const segment = xMergeMutationSegment(id);
       if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
-      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
-        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
-      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/reject", {}, id, deadline);
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/reject", {}, id, normalizeMutationBodyDeadlineMs(responseBodyDeadlineMs));
     },
     executeRequest(id: string, confirm: string): Promise<XIdMergeMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "blocked" });
       const segment = xMergeMutationSegment(id);
       if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
-      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
-        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
-      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/execute", { confirm }, id, deadline);
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/" + segment + "/execute", { confirm }, id, normalizeMutationBodyDeadlineMs(responseBodyDeadlineMs));
     },
     approveRevert(id: string, confirm: string): Promise<XIdMergeMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "blocked" });
       const segment = xMergeMutationSegment(id);
       if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
-      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
-        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
-      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/reverts/" + segment + "/approve", { confirm }, id, deadline);
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/reverts/" + segment + "/approve", { confirm }, id, normalizeMutationBodyDeadlineMs(responseBodyDeadlineMs));
     },
     rejectRevert(id: string): Promise<XIdMergeMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "blocked" });
       const segment = xMergeMutationSegment(id);
       if (segment === null) return Promise.resolve({ status: "rejected", message: "申請 ID を確認してください。" });
-      const deadline = Number.isSafeInteger(responseBodyDeadlineMs) && responseBodyDeadlineMs > 0
-        ? responseBodyDeadlineMs : X_ID_MERGE_MUTATION_BODY_DEADLINE_MS;
-      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/reverts/" + segment + "/reject", {}, id, deadline);
+      return postXIdMergeMutation(fetchFn, "/api/admin/x-id-merges/reverts/" + segment + "/reject", {}, id, normalizeMutationBodyDeadlineMs(responseBodyDeadlineMs));
     },
   };
 }
