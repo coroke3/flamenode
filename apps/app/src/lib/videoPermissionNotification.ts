@@ -56,7 +56,9 @@ type VideoEditPermissionGrantedNotification = {
 function notificationSiteOrigin(
   env: NotificationUrlEnv,
 ): string {
-  const raw = env.NEXT_PUBLIC_SITE_URL?.trim();
+  const rawSiteUrl = env.NEXT_PUBLIC_SITE_URL;
+  const nodeEnv = env.NODE_ENV;
+  const raw = typeof rawSiteUrl === "string" ? rawSiteUrl.trim() : "";
   if (!raw) throw new Error("NEXT_PUBLIC_SITE_URL_MISSING");
 
   let url: URL;
@@ -85,7 +87,7 @@ function notificationSiteOrigin(
     /^\[::(?:0|[0-9a-f]{1,4})\]$/i.test(host) ||
     /^\[(?:::|::ffff:|::ffff:0:|64:ff9b::)(?:7f[0-9a-f]{2}|0{1,4}):[0-9a-f]{1,4}\]$/i.test(host);
   if (
-    env.NODE_ENV === "production" &&
+    nodeEnv === "production" &&
     (host === "localhost" ||
       host.endsWith(".localhost") ||
       isForbiddenIpv4 ||
@@ -95,7 +97,7 @@ function notificationSiteOrigin(
   }
   // The staged Hono notification writer only permits HTTP with an
   // explicit local-preview flag. Production preview must not promise it.
-  if (env.NODE_ENV === "production" && url.protocol !== "https:") {
+  if (nodeEnv === "production" && url.protocol !== "https:") {
     throw new Error("NEXT_PUBLIC_SITE_URL_HTTPS_REQUIRED");
   }
   return url.origin;
@@ -151,14 +153,16 @@ export function buildVideoEditPermissionGrantedNotification(args: {
   // Match the canonical Hono writer's encoded single resource segment.
   // Empty/dot IDs cannot address an edit resource; they are also rejected
   // by the permission write adapter. Never normalize them to another path.
-  if (!args.videoId || args.videoId === "." || args.videoId === "..") {
+  const videoId = args.videoId;
+  const videoTitle = args.videoTitle;
+  if (typeof videoId !== "string" || !videoId || videoId === "." || videoId === "..") {
     throw new Error("NOTIFICATION_VIDEO_ID_INVALID");
   }
   let segment: string;
-  try { segment = encodeURIComponent(args.videoId); }
+  try { segment = encodeURIComponent(videoId); }
   catch { throw new Error("NOTIFICATION_VIDEO_ID_INVALID"); }
   const editUrl = appUrl(`/dashboard/edit/${segment}`, env);
-  const title = escapeDiscordMention(args.videoTitle);
+  const title = escapeDiscordMention(videoTitle);
   const content = buildNotificationBlocks([
     {
       heading: "【FlameNode】作品の編集権限が付与されました",
@@ -177,7 +181,7 @@ export function buildVideoEditPermissionGrantedNotification(args: {
   ]);
   return {
     content,
-    ...(args.videoId ? { video_id: args.videoId } : {}),
+    ...(videoId ? { video_id: videoId } : {}),
     url: editUrl,
   };
 }
