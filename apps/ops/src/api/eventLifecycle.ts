@@ -24,13 +24,14 @@ function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boo
   for (const question of initial.custom_questions) {
     const key = normalizeQuestionKey(question.question_key);
     if (!key || isStageKey(question.question_key) || isStageKey(key) ||
+        typeof question.clientId !== "string" || !question.clientId.trim() ||
         keys.has(key) || ids.has(question.clientId)) return false;
     // Both CURRENT and Hono parseOptionsJson emit distinct, nonempty
     // options within these bounds, including on inactive/text questions.
     // Do not silently clip, deduplicate or trim a received edit snapshot:
     // clipping on the producer can legitimately leave trailing whitespace.
     if (question.options.length > MAX_QUESTION_OPTIONS ||
-        question.options.some(option => !option || option.length > MAX_OPTION_LENGTH || /[\uD800-\uDBFF]$/.test(option)) ||
+        question.options.some(option => typeof option !== "string" || !option || option.length > MAX_OPTION_LENGTH || /[\uD800-\uDFFF]/u.test(option)) ||
         new Set(question.options).size !== question.options.length) return false;
     keys.add(key);
     ids.add(question.clientId);
@@ -61,9 +62,14 @@ function validQuestionSnapshot(initial: ManageEventEditResponse["initial"]): boo
 // nonnegative integer; admin snapshots grant all four editable sections.
 // Do not normalize a revision or expand a contradictory grant.
 function validEditReceipt(data: ManageEventEditResponse): boolean {
-  return Number.isSafeInteger(data.initial.updated_at) &&
-    Number.isSafeInteger(data.pendingCount) && data.pendingCount >= 0 &&
-    (!data.isAdmin || Object.values(data.editableSections).every(Boolean));
+  if (!Number.isSafeInteger(data.initial.updated_at)) return false;
+  if (!Number.isSafeInteger(data.pendingCount) || data.pendingCount < 0) return false;
+  if (typeof data.isAdmin !== "boolean") return false;
+  if (!data.isAdmin) return true;
+  const sections = data.editableSections;
+  if (!sections || typeof sections !== "object" || Array.isArray(sections)) return false;
+  const values = Object.values(sections);
+  return values.length > 0 && values.every(value => value === true);
 }
 
 /** Only the two MIG-0721 protected form reads use this boundary.
@@ -74,14 +80,19 @@ const EVENT_FORM_READ_TIMEOUT_MS = 15_000;
 
 function isUtf8JsonContentType(raw: string | null | undefined): boolean {
   if (!raw) return false;
-  const parts = raw.split(";").map(part => part.trim().toLowerCase()).filter(Boolean);
-  if (parts[0] !== "application/json") return false;
-  for (let i = 1; i < parts.length; i++) {
-    const param = parts[i];
-    if (param.startsWith("charset=")) {
-      const charset = param.slice("charset=".length).replace(/^["']|["']$/g, "");
-      if (charset !== "utf-8" && charset !== "utf8") return false;
-    }
+  const [mediaType, ...params] = raw.split(";").map(part => part.trim().toLowerCase());
+  if (mediaType !== "application/json") return false;
+  for (const param of params) {
+    if (!param) continue;
+    const eqIdx = param.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = param.slice(0, eqIdx).trim();
+    if (key !== "charset") continue;
+    const rawVal = param.slice(eqIdx + 1).trim();
+    const quoted = /^"([^"]*)"$/.exec(rawVal);
+    if ((rawVal.startsWith('"') || rawVal.endsWith('"')) && !quoted) return false;
+    const charset = quoted ? quoted[1] : rawVal;
+    if (charset !== "utf-8" && charset !== "utf8") return false;
   }
   return true;
 }
