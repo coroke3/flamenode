@@ -517,7 +517,7 @@ function bulkChaptersHandler() {
         videoDurationSeconds: video.durationSeconds,
       });
       if (!timeResult.ok) {
-        errors.push(`行 ${i + 1}: ${timeResult.message} ("${rawTime}")`);
+        errors.push(`行 ${i + 1}: ${timeResult.message} ("${rawTime.slice(0, 32)}")`);
         skipped += 1;
         continue;
       }

@@ -14,9 +14,13 @@ export async function startDiscordSignIn(next: string): Promise<void> {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
     });
-    if (!response.ok) throw new Error("csrf_unavailable");
+    if (response.redirected || !response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new Error("csrf_unavailable");
+    }
 
     const payload: unknown = await response.json();
     if (!payload || typeof payload !== "object" || !("csrfToken" in payload)) {

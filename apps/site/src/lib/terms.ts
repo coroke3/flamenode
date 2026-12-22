@@ -20,6 +20,7 @@ export async function acceptLatestTerms(
     method: "POST",
     credentials: "same-origin",
     cache: "no-store",
+    redirect: "error",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ next: safeNext }),
   });

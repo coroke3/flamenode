@@ -26,6 +26,7 @@ async function postChapter<T>(
     method,
     credentials: "same-origin",
     cache: "no-store",
+    redirect: "error",
     headers: body === undefined
       ? { Accept: "application/json" }
       : { Accept: "application/json", "Content-Type": "application/json" },

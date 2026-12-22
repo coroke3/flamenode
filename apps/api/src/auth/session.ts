@@ -391,7 +391,7 @@ export async function resolveSessionUser(
 
     // Expiration check: expires is stored as epoch ms integer
     const expiresMs = Number(row.session_expires);
-    if (isNaN(expiresMs) || expiresMs <= now) {
+    if (!Number.isFinite(expiresMs) || expiresMs <= now) {
       return null;
     }
 
@@ -475,7 +475,17 @@ export function sessionMiddleware(options?: SessionMiddlewareOptions) {
   return async (c: SessionContext, next: () => Promise<void>): Promise<void> => {
     c.set("sessionInvalidActiveXId", false);
     const cookieHeader = c.req.header("cookie");
-    const secure = new URL(c.req.url).protocol === "https:";
+    let secure = false;
+    try {
+      secure = new URL(c.req.url).protocol === "https:";
+    } catch {
+      c.header?.("Cache-Control", PRIVATE_NO_STORE);
+      c.set("user", null);
+      c.set("session", null);
+      c.set("sessionState", "unavailable" satisfies SessionState);
+      await next();
+      return;
+    }
     const token = extractSessionToken(cookieHeader, { secure });
 
     if (!token) {

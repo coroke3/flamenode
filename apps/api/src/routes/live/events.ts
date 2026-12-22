@@ -92,7 +92,7 @@ export async function getLiveEventSlots(db: D1Database, eventId: string) {
        LEFT JOIN videos ON videos.id = slots.video_id AND videos.visibility_status = 'public'
        WHERE events.id = ? AND events.visibility_status = 'public'
        ORDER BY slots.start_time
-       LIMIT ${MAX_LIVE_SLOTS}`,
+       LIMIT ${MAX_LIVE_SLOTS + 1}`,
     )
     .bind(id)
     .all<{
@@ -114,10 +114,11 @@ export async function getLiveEventSlots(db: D1Database, eventId: string) {
           },
         ],
   );
+  const truncated = slotRows.length > MAX_LIVE_SLOTS;
   return {
     event_id: id,
-    slots: slotRows,
-    truncated: slotRows.length >= MAX_LIVE_SLOTS,
+    slots: truncated ? slotRows.slice(0, MAX_LIVE_SLOTS) : slotRows,
+    truncated,
     generated_at: Math.floor(Date.now() / 1000),
   };
 }

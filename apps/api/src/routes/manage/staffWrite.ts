@@ -387,8 +387,14 @@ export function registerStaffWriteRoutes(app: Hono<AppEnv>): void {
       if (path[0] === "rows" && typeof path[1] === "number" && path[2] === "x_user_id") {
         const rows = request.value.rows;
         const rawRow = Array.isArray(rows) ? rows[path[1]] : null;
-        const lineNumber = rawRow && typeof rawRow === "object" && typeof rawRow.lineNumber === "number"
-          ? rawRow.lineNumber : path[1] + 1;
+        const lineNumber =
+          rawRow &&
+          typeof rawRow === "object" &&
+          Number.isSafeInteger(rawRow.lineNumber) &&
+          rawRow.lineNumber > 0 &&
+          rawRow.lineNumber <= 10_000
+            ? rawRow.lineNumber
+            : path[1] + 1;
         return deny(c, `${lineNumber}行目: X IDが不正です`, 400);
       }
       return deny(c, issue?.message ?? "CSV入力エラー", 400);

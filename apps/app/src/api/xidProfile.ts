@@ -37,9 +37,19 @@ async function request(
       method,
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: isMultipart ? { accept: "application/json" } : jsonHeaders,
       body: isMultipart ? body : JSON.stringify(body),
     });
+    if (
+      response.redirected ||
+      response.type === "opaque" ||
+      response.type === "opaqueredirect" ||
+      response.type === "error"
+    ) {
+      void response.body?.cancel().catch(() => undefined);
+      return INVALID;
+    }
   } catch {
     // Do not expose network/provider errors or falsely report a successful write.
     return INVALID;

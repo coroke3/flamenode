@@ -14,7 +14,7 @@ export async function toggleInteraction(
     throw new Error("Invalid interaction request");
   }
   const response = await fetcher(`/api/videos/${encodeURIComponent(videoId)}/interaction`, {
-    method: "POST", credentials: "same-origin", cache: "no-store", signal,
+    method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error", signal,
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ kind }),
   });

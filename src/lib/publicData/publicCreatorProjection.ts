@@ -374,7 +374,7 @@ export function normalizePickupCreatorsArtifact(
     generated_at?: unknown;
     creators?: unknown;
   };
-  if (Number(payload.schema_version) !== PICKUP_CREATORS_SCHEMA_VERSION) return null;
+  if (payload.schema_version !== PICKUP_CREATORS_SCHEMA_VERSION) return null;
   if (!Array.isArray(payload.creators)) return null;
 
   const creators: PublicPickupCreatorRow[] = [];

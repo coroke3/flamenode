@@ -19,9 +19,16 @@ export interface PublicXIconMapPayload {
 }
 
 export function normalizePublicIconUrl(value: unknown): string | null {
-  if (value == null) return null;
-  const url = String(value).trim();
-  return url || null;
+  if (typeof value !== "string") return null;
+  const url = value.trim();
+  if (!url || /[\u0000-\u001f\u007f]/.test(url)) return null;
+  if (url.startsWith("/") && !url.startsWith("//") && !url.startsWith("/\\")) return url;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -110,8 +117,8 @@ export function normalizePublicXIconMap(
     generated_at?: unknown;
     entries?: unknown;
   };
-  if (Number(payload.schema_version) !== 1) return null;
-  if (!payload.entries || typeof payload.entries !== "object") return null;
+  if (payload.schema_version !== 1) return null;
+  if (!payload.entries || typeof payload.entries !== "object" || Array.isArray(payload.entries)) return null;
 
   // X handles such as __proto__ and constructor are valid IDs, not object methods.
   const entries: Record<string, PublicXIconEntry> = Object.create(null);

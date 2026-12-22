@@ -79,6 +79,7 @@ export function createXIdRequestRoutes(guard: MiddlewareHandler<AppEnv>): Hono<A
     const input = await readBody(c, true);
     if (input.kind === "too_large") return fail(c, BODY_TOO_LARGE_MESSAGE, 413);
     const requestId = (c.req.param("id") ?? "").trim();
+    if (!requestId || requestId.length > 128) return fail(c, "不正なリクエストです。", 400);
     try {
       return respond(c, await cancelXIdLinkRequestCore(c.get("db"), contextOf(c), requestId));
     } catch {

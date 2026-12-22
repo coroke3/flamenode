@@ -781,7 +781,10 @@ export async function restoreApprovedXIdMergeRevertRequest(
     throw new Error("親統合申請に差し戻し用snapshotがありません。");
   }
   const now = Math.floor(Date.now() / 1000);
-  if (input.request.revert_deadline_at < now) {
+  if (
+    !Number.isFinite(input.request.revert_deadline_at) ||
+    input.request.revert_deadline_at < now
+  ) {
     throw new Error("統合の差し戻し期限を過ぎています。");
   }
   const snapshot = parseSnapshot(input.parentRequest.restore_snapshot_json);

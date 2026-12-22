@@ -157,14 +157,23 @@ export async function runYoutubeSyncPostCommit(
   const { signal, useScoreBatchFallback = false, commitSha } = options;
 
   if (youtube.related_eligibility_changed_video_ids.length > 0) {
-    const enqueued = await enqueueYoutubeRelatedProjectionRebuilds(
-      env,
-      "youtube_related_eligibility_changed",
-      "high",
-      signal,
-      youtube.related_eligibility_changed_video_ids,
+    await runJob(
+      "sync-jobs",
+      "youtube-related-rebuild-enqueue",
+      async () => {
+        signal?.throwIfAborted();
+        const enqueued = await enqueueYoutubeRelatedProjectionRebuilds(
+          env,
+          "youtube_related_eligibility_changed",
+          "high",
+          signal,
+          youtube.related_eligibility_changed_video_ids,
+        );
+        await wakeStaticRebuildAfterScoreEnqueue(env, enqueued);
+        return { processed: enqueued, skipped: 0, failed: 0 };
+      },
+      { rethrow: false, commitSha },
     );
-    await wakeStaticRebuildAfterScoreEnqueue(env, enqueued);
   }
 
   const score = await runJob(

@@ -49,6 +49,8 @@ export function evaluateCostGuardCore(input: {
   }
   if (
     input.exceptionUntil != null &&
+    Number.isFinite(Number(input.exceptionUntil)) &&
+    Number.isFinite(input.now) &&
     input.exceptionUntil > input.now &&
     exception.features.includes(input.feature)
   ) {

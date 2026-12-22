@@ -52,6 +52,9 @@ export function resolveForumWebhookUrl(
   target: OpsWebhookTarget | null,
 ): { url: string; kind: "forum" | "legacy" } | { error: string } {
   if (target != null) {
+    if (!isOpsWebhookTarget(target)) {
+      return { error: "forum_webhook_invalid_target" };
+    }
     const envKey = FORUM_ENV_BY_TARGET[target];
     const url = env[envKey]?.trim();
     if (!url) {

@@ -225,7 +225,10 @@ export async function fetchSlotViewerOverlay(
         if (controller.signal.aborted || response.status !== 200 || response.ok !== true ||
             response.redirected || response.type === "opaqueredirect" ||
             response.type === "opaque" || response.type === "error" ||
-            response.headers?.get("content-range") != null) return unavailableSlotViewerOverlay();
+            response.headers?.get("content-range") != null) {
+          void response.body?.cancel().catch(() => undefined);
+          return unavailableSlotViewerOverlay();
+        }
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();

@@ -72,7 +72,7 @@ export const manageSlotsRoutes = new Hono<AppEnv>().get("/", async (c) => {
          (SELECT COUNT(*) FROM video_events ve INNER JOIN videos v ON v.id = ve.video_id
            WHERE ve.event_id = ? AND v.visibility_status = 'pending') AS pending_count,
          (SELECT json_group_array(json_object('status', q.status, 'count', q.c)) FROM (
-            SELECT status AS status, COUNT(*) AS c FROM slots WHERE event_id = ? GROUP BY status) q) AS counts,
+            SELECT status AS status, COUNT(*) AS c FROM slots WHERE event_id = ? GROUP BY status LIMIT 10) q) AS counts,
          (SELECT json_group_array(json_object(${SLOT_COLUMNS.map((col) => `'${col}', q.${col}`).join(", ")})) FROM (
             SELECT s.id AS id, s.event_id AS event_id, s.slot_label AS slot_label, s.start_time AS start_time,
               s.sort_order AS sort_order, s.status AS status, s.display_name AS display_name,

@@ -102,6 +102,8 @@ export function parseSnapshot(raw: string): XIdMergeRestoreSnapshot {
     throw new Error("restore_snapshot_json をJSONとして解析できません。");
   }
   if (
+    !parsed ||
+    typeof parsed !== "object" ||
     parsed.version !== 2 ||
     !parsed.source_x_user_id ||
     !parsed.target_x_user_id ||

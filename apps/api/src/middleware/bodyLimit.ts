@@ -61,11 +61,13 @@ export function limitXIdActionBody(action: XIdWriteAction): MiddlewareHandler<Ap
             // Do not await cancellation of one tee branch: the other branch
             // remains unread until middleware returns.
             void reader.cancel().catch(() => undefined);
+            void c.req.raw.body?.cancel().catch(() => undefined);
             return deny("body_too_large", 413);
           }
         }
       } catch {
         void reader.cancel().catch(() => undefined);
+        void c.req.raw.body?.cancel().catch(() => undefined);
         return deny("body_unreadable", 400);
       } finally {
         reader.releaseLock();
