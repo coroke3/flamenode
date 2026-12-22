@@ -42,6 +42,9 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
   // A cancelled upload can leave read() pending forever when the transport
   // never supplies another chunk. Race the read against the Fetch abort
   // signal without waiting for reader.cancel() (which itself may never settle).
+  const cancelReader = () => {
+    try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
+  };
   const aborted = Symbol("video_members_request_aborted");
   let notifyAbort: (() => void) | undefined;
   const abortPromise = new Promise<typeof aborted>((resolve) => {
@@ -59,7 +62,7 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
       const next = await Promise.race([readPromise, abortPromise]);
       if (next === aborted) {
         void readPromise.catch(() => undefined);
-        void reader.cancel().catch(() => undefined);
+        cancelReader();
         return { kind: "invalid" };
       }
       const { done, value } = next;
@@ -68,14 +71,14 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
       // the 256KiB byte ceiling and the empty-chunk-only CPU guard.
       // Count every delivered chunk; EOF is not a payload read.
       if (++readChunks > MAX_ADMIN_VIDEO_MEMBERS_JSON_BODY_CHUNKS) {
-        void reader.cancel().catch(() => undefined);
+        cancelReader();
         return { kind: "invalid" };
       }
       // Request bodies are byte streams. A malformed injected stream may yield
       // a string, typed-array element view or arbitrary object; its byteLength
       // would undercount or corrupt the buffered payload. Reject before copy.
       if (!(value instanceof Uint8Array)) {
-        void reader.cancel().catch(() => undefined);
+        cancelReader();
         return { kind: "invalid" };
       }
       // Empty chunks consume no bytes but still cost Worker CPU. Admit a
@@ -83,7 +86,7 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
       // without allocating or waiting for transport cancellation.
       if (value.byteLength === 0) {
         if (++emptyChunks > MAX_ADMIN_VIDEO_MEMBERS_EMPTY_CHUNKS) {
-          void reader.cancel().catch(() => undefined);
+          cancelReader();
           return { kind: "invalid" };
         }
         continue;
@@ -92,7 +95,7 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
       if (total > MAX_ADMIN_VIDEO_MEMBERS_JSON_BODY_BYTES) {
         // Do not wait for a malicious/broken transport to finish cancelling:
         // a never-settling cancel() must not hang this privileged request.
-        void reader.cancel().catch(() => undefined);
+        cancelReader();
         return { kind: "too_large" };
       }
       // Own the buffered bytes before awaiting the next network read.
@@ -105,7 +108,7 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
     // An interrupted streaming upload has not supplied a complete JSON body.
     // Do not allow it to reach a privileged write, even on a retryable network error.
     // A failed upload must also be rejected without waiting on cancel().
-    void reader.cancel().catch(() => undefined);
+    cancelReader();
     return { kind: "invalid" };
   } finally {
     if (notifyAbort) request.signal.removeEventListener("abort", notifyAbort);

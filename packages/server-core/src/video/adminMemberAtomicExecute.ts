@@ -55,6 +55,8 @@ export function prepareAdminMemberAtomicExecution(
   input: AdminMemberAtomicExecutionInput,
 ): AtomicAuditMutationInput | null {
   const { assembly, videoId, actorUserId, callerQueryCount, preloaded } = input;
+  const noOp = assembly?.noOp;
+  const actorSnapshots = preloaded?.actorSnapshotJsonById;
   if (
     typeof videoId !== "string" || !videoId ||
     typeof actorUserId !== "string" || !actorUserId ||
@@ -62,51 +64,61 @@ export function prepareAdminMemberAtomicExecution(
     !assembly || !assembly.plan || !assembly.queue ||
     // A truthy string such as "false" must never masquerade as a confirmed
     // no-op: that would return committed:false without executing a write.
-    typeof assembly.noOp !== "boolean" ||
+    typeof noOp !== "boolean" ||
     !Array.isArray(assembly.plan.statements) ||
     !Array.isArray(assembly.plan.expectedChanges) ||
     !Array.isArray(assembly.plan.audits) ||
     !Array.isArray(assembly.queue.statements) ||
     !Array.isArray(assembly.queue.expectedChanges) ||
     !Array.isArray(assembly.targets) ||
-    // Array#some skips holes. Inspect dense projections of every execution
-    // vector so a forged caller cannot smuggle missing D1 statements, audits
-    // or Queue assertions past the pure pre-execution boundary.
-    Array.from(assembly.plan.statements).some(statement => statement == null) ||
-    Array.from(assembly.plan.expectedChanges).some(expected =>
-      expected !== null &&
-      (!Number.isSafeInteger(expected) || expected < 0)
-    ) ||
-    Array.from(assembly.plan.audits).some(audit =>
-      !audit || typeof audit !== "object" || Array.isArray(audit)
-    ) ||
-    Array.from(assembly.queue.statements).some(statement => statement == null) ||
-    Array.from(assembly.queue.expectedChanges).some(expected =>
-      !Number.isSafeInteger(expected) || expected < 0
-    ) ||
-    Array.from(assembly.targets).some(target =>
-      !target || typeof target.targetType !== "string" || !target.targetType ||
-      typeof target.targetId !== "string" || !target.targetId
-    ) ||
     // Even a no-op must not be acknowledged with a forged/missing guard actor.
     !preloaded?.settings ||
-    !isValidPreloadedActorSnapshotJson(preloaded.actorSnapshotJsonById?.[actorUserId])
+    !actorSnapshots || typeof actorSnapshots !== "object" || Array.isArray(actorSnapshots) ||
+    !Object.prototype.hasOwnProperty.call(actorSnapshots, actorUserId) ||
+    !isValidPreloadedActorSnapshotJson(actorSnapshots[actorUserId])
   ) invalid();
 
   const { plan, queue } = assembly;
+  // Snapshot dense projections once so validation, suffix checks, budget
+  // checks, and execution all observe the exact same elements (no double-read).
+  const planStatements = Array.from(plan.statements);
+  const planExpectedChanges = Array.from(plan.expectedChanges);
+  const planAudits = Array.from(plan.audits);
+  const queueStatements = Array.from(queue.statements);
+  const queueExpectedChanges = Array.from(queue.expectedChanges);
+  const targets = Array.from(assembly.targets);
   if (
-    plan.statements.length !== plan.expectedChanges.length ||
-    queue.statements.length !== queue.expectedChanges.length ||
-    !Number.isSafeInteger(queue.acceptedTargetCount) ||
-    queue.acceptedTargetCount < 0 ||
-    queue.acceptedTargetCount !== assembly.targets.length
+    planStatements.some(statement => statement == null) ||
+    planExpectedChanges.some(expected =>
+      expected !== null &&
+      (!Number.isSafeInteger(expected) || expected < 0)
+    ) ||
+    planAudits.some(audit =>
+      !audit || typeof audit !== "object" || Array.isArray(audit)
+    ) ||
+    queueStatements.some(statement => statement == null) ||
+    queueExpectedChanges.some(expected =>
+      !Number.isSafeInteger(expected) || expected < 0
+    ) ||
+    targets.some(target =>
+      !target || typeof target.targetType !== "string" || !target.targetType ||
+      typeof target.targetId !== "string" || !target.targetId
+    )
   ) invalid();
 
-  if (assembly.noOp) {
+  if (
+    planStatements.length !== planExpectedChanges.length ||
+    queueStatements.length !== queueExpectedChanges.length ||
+    !Number.isSafeInteger(queue.acceptedTargetCount) ||
+    queue.acceptedTargetCount < 0 ||
+    queue.acceptedTargetCount !== targets.length
+  ) invalid();
+
+  if (noOp) {
     if (
-      plan.statements.length || plan.audits.length ||
-      queue.statements.length || queue.acceptedTargetCount ||
-      assembly.targets.length || assembly.budget !== null
+      planStatements.length || planAudits.length ||
+      queueStatements.length || queue.acceptedTargetCount ||
+      targets.length || assembly.budget !== null
     ) invalid();
     // No-op bypasses mutateWithAudit, so enforce the invocation-level
     // D1 read ceiling here as well. Real requests meter each SELECT; a
@@ -118,13 +130,9 @@ export function prepareAdminMemberAtomicExecution(
   }
 
   if (
-    !plan.statements.length || !plan.audits.length ||
+    !planStatements.length || !planAudits.length ||
     !assembly.budget?.withinLimit ||
-    plan.expectedChanges.some(
-      expected => expected !== null &&
-        (!Number.isSafeInteger(expected) || expected < 0),
-    ) ||
-    plan.audits.some(audit =>
+    planAudits.some(audit =>
       audit.strict !== true ||
       audit.actor_user_id !== actorUserId ||
       audit.target_id !== videoId
@@ -132,24 +140,24 @@ export function prepareAdminMemberAtomicExecution(
     // The canonical assembler creates a nonempty member/metadata plan
     // BEFORE appending Queue statements. A Queue-only suffix is not a save:
     // it must not produce strict member audit evidence or a Queue wake.
-    queue.statements.length >= plan.statements.length ||
+    queueStatements.length >= planStatements.length ||
     // The queue batch must remain the final segment of the SAME write plan.
-    queue.statements.some((statement, i) =>
-      plan.statements[plan.statements.length - queue.statements.length + i] !== statement ||
-      plan.expectedChanges[plan.expectedChanges.length - queue.expectedChanges.length + i] !==
-        queue.expectedChanges[i]
+    queueStatements.some((statement, i) =>
+      planStatements[planStatements.length - queueStatements.length + i] !== statement ||
+      planExpectedChanges[planExpectedChanges.length - queueExpectedChanges.length + i] !==
+        queueExpectedChanges[i]
     ) ||
-    (queue.acceptedTargetCount > 0) !== (queue.statements.length > 0) ||
-    (assembly.targets.length > 0) !== (queue.acceptedTargetCount > 0)
+    (queue.acceptedTargetCount > 0) !== (queueStatements.length > 0) ||
+    (targets.length > 0) !== (queue.acceptedTargetCount > 0)
   ) invalid();
 
   const atomic: AtomicAuditMutationInput = {
-    mutationStatements: plan.statements,
-    expectedMutationChanges: plan.expectedChanges,
-    audits: plan.audits,
+    mutationStatements: planStatements,
+    expectedMutationChanges: planExpectedChanges,
+    audits: planAudits,
     preloaded,
     callerQueryCount,
-    ...(queue.statements.length > 0
+    ...(queueStatements.length > 0
       ? { staticRebuildWakeSource: "admin" as const }
       : {}),
   };
@@ -198,8 +206,9 @@ export async function executeAdminMemberAtomicCandidate(
     ...atomic,
     mutationStatements: atomic.mutationStatements.map((statement) => {
       const item = statement as unknown as Partial<SQLWrapper>;
-      if (typeof item.getSQL !== "function") invalid();
-      return db.run(item.getSQL.call(item));
+      const getSQL = item.getSQL;
+      if (typeof getSQL !== "function") invalid();
+      return db.run(getSQL.call(item));
     }),
   } : atomic;
   const auditIds = await mutateWithAudit(db, writableAtomic, safeWakeHost);
