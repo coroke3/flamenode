@@ -18,14 +18,26 @@ export function canonicalizeResolvedPermissionIntents(
   input: readonly CollaboratorPermissionIntent[],
   resolutions: ReadonlyMap<string, CanonicalXUserResolution>,
 ): CollaboratorPermissionIntent[] {
-  return input.map((item) => {
+  if (!Array.isArray(input)) {
+    throw new Error("video_permission_intents_invalid");
+  }
+  const result: CollaboratorPermissionIntent[] = [];
+  for (let index = 0; index < input.length; index += 1) {
+    if (!Object.hasOwn(input, index)) {
+      throw new Error("video_permission_intents_invalid");
+    }
+    const item = input[index];
+    if (!item || typeof item !== "object" || typeof item.x_user_id !== "string") {
+      throw new Error("video_permission_intents_invalid");
+    }
     const normalizedId = normalizeXId(item.x_user_id);
     const resolution = resolutions.get(normalizedId);
     if (resolution && DENIED_RESOLUTION_REASONS.has(resolution.reason)) {
       throw new Error(`video_permission_x_user_resolution_invalid:${normalizedId}`);
     }
-    return { ...item, x_user_id: resolution?.value || normalizedId };
-  });
+    result.push({ ...item, x_user_id: resolution?.value || normalizedId });
+  }
+  return result;
 }
 
 /**

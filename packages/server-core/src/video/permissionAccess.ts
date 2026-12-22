@@ -30,6 +30,7 @@ export async function loadAuthorizedPermissionVideo(
   videoId: string,
   privilegeModeRaw: string,
 ): Promise<AuthorizedPermissionVideo | null> {
+  if (typeof videoId !== "string" || videoId.trim().length === 0) return null;
   const row = await loadPermissionVideoRow(db, videoId);
   if (!row) return null;
   const video = { ...row, submitted_by_user_id: row.submitted_by_user_id ?? "" };
@@ -41,17 +42,19 @@ export async function loadAuthorizedPermissionVideo(
   const resolveMode = async (
     rawMode: string,
     context: VideoEditAccessContext,
-  ): Promise<CanEditVideoPrivilegeMode> => {
-    if (rawMode === "admin" && actor.role === "admin") return "admin";
+  ): Promise<CanEditVideoPrivilegeMode | null> => {
+    if (rawMode === "" || rawMode === "normal") return "normal";
+    if (rawMode === "admin") return actor.role === "admin" ? "admin" : null;
     if (rawMode === "event") {
       const allowed = await canUseEventPrivilegeModeForVideo({
         user: actor, video, accessContext: context,
       });
-      if (allowed) return "event";
+      return allowed ? "event" : null;
     }
-    return "normal";
+    return null;
   };
   const requestedMode = await resolveMode(requested, accessContext);
+  if (requestedMode === null) return null;
   const allowed = await canEditVideo({
     db, user: actor, video, requiredKey: "video.permissions",
     privilegeMode: requestedMode, accessContext,

@@ -54,9 +54,12 @@ export async function preparePermissionWrite(
     ? membersRead.grantProfiles
     : await loadPermissionGrantProfiles(db, grantXids);
   if (!existingProfiles) throw new Error("permission_members_read_invalid_receipt");
-  const rejectedProfileIds = existingProfiles
-    .filter((row) => row.approval_status === "rejected")
-    .map((row) => normalizeXId(row.id));
+  const rejectedProfileIds = Array.from(new Set(
+    existingProfiles
+      .filter((row) => row.approval_status === "rejected")
+      .map((row) => normalizeXId(row.id))
+      .filter((id) => id.length > 0),
+  ));
   if (rejectedProfileIds.length > 0) {
     return {
       kind: "error" as const,

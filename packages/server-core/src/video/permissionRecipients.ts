@@ -25,8 +25,23 @@ export async function loadNotifiableRecipientLinks(
     throw new Error("notification_recipient_batch_limit_exceeded");
   }
   // Snapshot the same requested identities used by SQL before awaiting D1.
+  // Reject sparse arrays, non-strings, or blank entries before querying D1.
   // SQLite lower() folds ASCII only; do not trim or strip @ from a receipt.
-  const requested = Array.from(new Set(xids));
+  if (!Array.isArray(xids)) {
+    throw new Error("notification_recipient_invalid_input");
+  }
+  const requestedSet = new Set<string>();
+  for (let index = 0; index < xids.length; index += 1) {
+    if (!Object.hasOwn(xids, index)) {
+      throw new Error("notification_recipient_invalid_input");
+    }
+    const entry = xids[index];
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      throw new Error("notification_recipient_invalid_input");
+    }
+    requestedSet.add(entry);
+  }
+  const requested = Array.from(requestedSet);
   const sqliteLower = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
   const selected = new Set(requested.map(sqliteLower));
   const payload = JSON.stringify(requested);
@@ -54,15 +69,24 @@ export async function loadNotifiableRecipientLinks(
   // supported; do not silently truncate recipient fanout.
   try {
     if (!Array.isArray(rows)) throw new Error();
-    const length = Object.getOwnPropertyDescriptor(rows, "length")?.value;
+    const lengthDesc = Object.getOwnPropertyDescriptor(rows, "length");
+    if (!lengthDesc || !Object.hasOwn(lengthDesc, "value")) throw new Error();
+    const length = lengthDesc.value;
     if (!Number.isSafeInteger(length) || length < 0 || length > 0xffffffff) throw new Error();
     const result: Array<{ x_user_id: string; auth_user_id: string }> = [];
     for (let index = 0; index < length; index++) {
-      const row = Object.getOwnPropertyDescriptor(rows, String(index))?.value;
+      const rowDesc = Object.getOwnPropertyDescriptor(rows, String(index));
+      if (!rowDesc || !Object.hasOwn(rowDesc, "value")) throw new Error();
+      const row = rowDesc.value;
       if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error();
-      const xUserId = Object.getOwnPropertyDescriptor(row, "x_user_id")?.value;
-      const authUserId = Object.getOwnPropertyDescriptor(row, "auth_user_id")?.value;
-      if (typeof xUserId !== "string" || typeof authUserId !== "string" ||
+      const xUserIdDesc = Object.getOwnPropertyDescriptor(row, "x_user_id");
+      const authUserIdDesc = Object.getOwnPropertyDescriptor(row, "auth_user_id");
+      if (!xUserIdDesc || !Object.hasOwn(xUserIdDesc, "value") ||
+          !authUserIdDesc || !Object.hasOwn(authUserIdDesc, "value")) throw new Error();
+      const xUserId = xUserIdDesc.value;
+      const authUserId = authUserIdDesc.value;
+      if (typeof xUserId !== "string" || xUserId.trim().length === 0 ||
+          typeof authUserId !== "string" || authUserId.trim().length === 0 ||
           !selected.has(sqliteLower(xUserId))) throw new Error();
       result.push({ x_user_id: xUserId, auth_user_id: authUserId });
     }

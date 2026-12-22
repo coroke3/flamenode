@@ -18,16 +18,26 @@ export function inspectVideoAtomicWritePlanBudget(
   // D1 calculator normalizes negatives to zero: accepting that here could
   // undercount Hono reads and incorrectly approve a >50-query save plan.
   // NEXT omits this value and retains its conservative 18-query default.
+  const callerQueryCount = options.callerQueryCount;
   if (
-    options.callerQueryCount !== undefined &&
-    (!Number.isSafeInteger(options.callerQueryCount) || options.callerQueryCount < 0)
+    callerQueryCount !== undefined &&
+    (!Number.isSafeInteger(callerQueryCount) || callerQueryCount < 0)
   ) {
     throw new RangeError("video_atomic_invalid_caller_query_count");
   }
+  const statements = plan.statements;
+  const expectedChanges = plan.expectedChanges;
+  const audits = plan.audits;
+  if (!Array.isArray(statements) || !Array.isArray(expectedChanges) || !Array.isArray(audits)) {
+    throw new RangeError("video_atomic_invalid_plan_arrays");
+  }
+  const statementsLen = statements.length;
+  const expectedLen = expectedChanges.length;
+  const auditsLen = audits.length;
   // A mismatched assertion vector would produce a falsely low D1 budget.
   // The existing Next executor checks this already; enforce the same invariant
   // for a future Hono caller before any optimistic query-count projection.
-  if (plan.statements.length !== plan.expectedChanges.length) {
+  if (statementsLen !== expectedLen) {
     throw new RangeError("video_atomic_expected_changes_mismatch");
   }
   // TypeScript cannot protect a runtime Hono caller or an array with sparse
@@ -35,22 +45,40 @@ export function inspectVideoAtomicWritePlanBudget(
   // undefined, NaN, fractional, negative or unsafe counts are not valid D1
   // mutation row-count expectations. Reject them before approving the budget.
   let mutationAssertionCount = 0;
-  for (let index = 0; index < plan.expectedChanges.length; index += 1) {
-    const expected = plan.expectedChanges[index];
+  for (let index = 0; index < expectedLen; index += 1) {
+    if (!Object.hasOwn(statements, index)) {
+      throw new RangeError("video_atomic_invalid_plan_arrays");
+    }
+    if (!Object.hasOwn(expectedChanges, index)) {
+      throw new RangeError("video_atomic_invalid_expected_changes");
+    }
+    const expected = expectedChanges[index];
     if (expected !== null && (!Number.isSafeInteger(expected) || expected < 0)) {
       throw new RangeError("video_atomic_invalid_expected_changes");
     }
     if (expected !== null) mutationAssertionCount += 1;
   }
-  const actorXValidationQueryCount = plan.audits.some(
-    audit => Boolean(audit.actor_x_user_id?.trim()),
-  ) ? 1 : 0;
+  const distinctActors = new Set<string>();
+  let actorXValidationQueryCount = 0;
+  for (let index = 0; index < auditsLen; index += 1) {
+    if (!Object.hasOwn(audits, index)) {
+      throw new RangeError("video_atomic_invalid_plan_arrays");
+    }
+    const audit = audits[index];
+    if (!audit || typeof audit !== "object") {
+      throw new RangeError("video_atomic_invalid_plan_arrays");
+    }
+    distinctActors.add(audit.actor_user_id);
+    if (typeof audit.actor_x_user_id === "string" && audit.actor_x_user_id.trim().length > 0) {
+      actorXValidationQueryCount = 1;
+    }
+  }
   return planD1AuditMutationBudget({
-    mutationStatementCount: plan.statements.length,
+    mutationStatementCount: statementsLen,
     mutationAssertionCount,
-    auditEntryCount: plan.audits.length,
-    distinctActorCount: new Set(plan.audits.map(audit => audit.actor_user_id)).size,
+    auditEntryCount: auditsLen,
+    distinctActorCount: distinctActors.size,
     actorXValidationQueryCount,
-    ...(options.callerQueryCount === undefined ? {} : { callerQueryCount: options.callerQueryCount }),
+    ...(callerQueryCount === undefined ? {} : { callerQueryCount }),
   });
 }

@@ -41,7 +41,7 @@ export function managedChapterRowsEqual(
   // previously unmatched left row by exact ID and content. Consuming that
   // entry also rejects duplicate right IDs without a second Set or sort.
   for (const row of rightRows) {
-    if (typeof row.id !== "string") {
+    if (!row || typeof row.id !== "string" || /[^\x00-\x7f]/.test(row.id)) {
       return sortedChapterRowsEqual(leftRows, rightRows);
     }
     const previous = remaining.get(row.id);
@@ -82,9 +82,12 @@ export function buildChapterAuditSummary(
   let maxTime: number | null = null;
   let noteCount = 0;
   for (const row of rows) {
+    if (!row) continue;
     if (row.x_user_id) memberIds.add(row.x_user_id);
-    minTime = minTime === null ? row.chapter_time : Math.min(minTime, row.chapter_time);
-    maxTime = maxTime === null ? row.chapter_time : Math.max(maxTime, row.chapter_time);
+    if (typeof row.chapter_time === "number" && Number.isFinite(row.chapter_time)) {
+      minTime = minTime === null ? row.chapter_time : Math.min(minTime, row.chapter_time);
+      maxTime = maxTime === null ? row.chapter_time : Math.max(maxTime, row.chapter_time);
+    }
     if (row.note) noteCount += 1;
   }
   return {

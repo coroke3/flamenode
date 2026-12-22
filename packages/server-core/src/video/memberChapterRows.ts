@@ -27,13 +27,15 @@ export function buildVideoMemberManagedChapterRows(input: {
   // of key/value tuples for the already materialized chapter snapshot.
   const existingChapterById = new Map<string, ManagedChapterRow>();
   existingManagedChapters.forEach((chapter) => {
-    existingChapterById.set(chapter.id, chapter);
+    if (chapter) existingChapterById.set(chapter.id, chapter);
   });
   const now = Math.floor(Date.now() / 1000);
   const nextManagedChapters: Array<typeof videoChapters.$inferSelect> = [];
   for (const [memberIndex, member] of nextMembers.entries()) {
+    if (!member) continue;
     const chapters = chaptersByIndex?.get(memberIndex) ?? [];
     for (const [chapterIndex, chapter] of chapters.entries()) {
+      if (!chapter) continue;
       const id = `${member.id}:member:${chapterIndex}`;
       nextManagedChapters.push({
         id,

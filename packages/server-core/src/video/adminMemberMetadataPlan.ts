@@ -44,30 +44,52 @@ export function buildAdminVideoMemberMetadataPlan(
     return { statements: [], expectedChanges: [], audits: [] };
   }
   const { target, nextCollaborationType, now, actorUserId, authorizedSnapshot } = input;
-  const linkedEventIds = authorizedSnapshot?.linkedEventIds;
-  if (linkedEventIds !== undefined && (
-    !Array.isArray(linkedEventIds) || linkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS ||
-    Array.from(linkedEventIds).some(id => typeof id !== "string" || !id || id.trim() !== id) ||
-    new Set(linkedEventIds).size !== linkedEventIds.length
-  )) throw new RangeError("video_admin_member_metadata_invalid_linked_events");
+  if (typeof now !== "number" || !Number.isFinite(now)) {
+    throw new RangeError("video_admin_member_metadata_invalid_now");
+  }
+  const targetId = target.id;
+  const targetUpdatedAt = target.updated_at;
+  const targetCollaborationType = target.collaboration_type;
+  const rawLinkedEventIds = authorizedSnapshot?.linkedEventIds;
+  let linkedEventIds: string[] | undefined;
+  if (rawLinkedEventIds !== undefined) {
+    if (!Array.isArray(rawLinkedEventIds) || rawLinkedEventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS) {
+      throw new RangeError("video_admin_member_metadata_invalid_linked_events");
+    }
+    const snapshot: string[] = [];
+    for (let index = 0; index < rawLinkedEventIds.length; index += 1) {
+      if (!Object.hasOwn(rawLinkedEventIds, index)) {
+        throw new RangeError("video_admin_member_metadata_invalid_linked_events");
+      }
+      const id = rawLinkedEventIds[index];
+      if (typeof id !== "string" || !id || id.trim() !== id) {
+        throw new RangeError("video_admin_member_metadata_invalid_linked_events");
+      }
+      snapshot.push(id);
+    }
+    if (new Set(snapshot).size !== snapshot.length) {
+      throw new RangeError("video_admin_member_metadata_invalid_linked_events");
+    }
+    linkedEventIds = snapshot;
+  }
   // The Hono candidate derives the audit and public rebuild effects from
   // this target snapshot. A concurrent metadata/visibility/creator/primary-event edit
   // must not pass merely because UPDATE by ID still changes one row.
   // Keep the same UPDATE and existing exact changes() rollback assertion.
   // CURRENT's existing caller deliberately retains its original predicate.
   const condition = authorizedSnapshot === undefined
-    ? eq(videos.id, target.id)
+    ? eq(videos.id, targetId)
     : and(
-        eq(videos.id, target.id),
-        sql`${videos.updated_at} IS ${target.updated_at}`,
-        sql`${videos.collaboration_type} COLLATE BINARY IS ${target.collaboration_type}`,
+        eq(videos.id, targetId),
+        sql`${videos.updated_at} IS ${targetUpdatedAt}`,
+        sql`${videos.collaboration_type} COLLATE BINARY IS ${targetCollaborationType}`,
         sql`${videos.visibility_status} COLLATE BINARY IS ${authorizedSnapshot.visibilityStatus}`,
         sql`${videos.creator_x_user_id} COLLATE BINARY IS ${authorizedSnapshot.creatorXUserId}`,
         sql`${videos.primary_event_id} COLLATE BINARY IS ${authorizedSnapshot.primaryEventId}`,
         ...(linkedEventIds === undefined ? [] : [sql`(
-          (SELECT COUNT(*) FROM (SELECT 1 FROM video_events WHERE video_id = ${target.id} LIMIT ${linkedEventIds.length + 1})) = ${linkedEventIds.length}
+          (SELECT COUNT(*) FROM (SELECT 1 FROM video_events WHERE video_id = ${targetId} LIMIT ${linkedEventIds.length + 1})) = ${linkedEventIds.length}
           AND NOT EXISTS (SELECT 1 FROM json_each(${JSON.stringify(linkedEventIds)}) AS e
-            WHERE NOT EXISTS (SELECT 1 FROM video_events WHERE video_id = ${target.id} AND event_id = e.value COLLATE BINARY))
+            WHERE NOT EXISTS (SELECT 1 FROM video_events WHERE video_id = ${targetId} AND event_id = e.value COLLATE BINARY))
         )`]),
       );
   return {
@@ -80,15 +102,15 @@ export function buildAdminVideoMemberMetadataPlan(
     expectedChanges: [1],
     audits: [{
       table_name: "videos",
-      target_id: target.id,
+      target_id: targetId,
       operation: "UPDATE",
       before: {
-        id: target.id,
-        collaboration_type: target.collaboration_type,
-        updated_at: target.updated_at,
+        id: targetId,
+        collaboration_type: targetCollaborationType,
+        updated_at: targetUpdatedAt,
       },
       after: {
-        id: target.id,
+        id: targetId,
         collaboration_type: nextCollaborationType,
         updated_at: now,
       },

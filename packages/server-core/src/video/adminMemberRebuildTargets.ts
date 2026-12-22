@@ -32,6 +32,26 @@ export function adminVideoMembersRebuildTargets(input: {
   ) {
     throw new RangeError("video_admin_member_rebuild_target_limit_exceeded");
   }
+  const normalizedEventIds: string[] = [];
+  const seenEventIds = new Set<string>();
+  for (let index = 0; index < eventIds.length; index += 1) {
+    if (!Object.hasOwn(eventIds, index)) continue;
+    const raw = eventIds[index];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seenEventIds.has(trimmed)) continue;
+    seenEventIds.add(trimmed);
+    normalizedEventIds.push(trimmed);
+  }
+  const normalizedCreatorIds: string[] = [];
+  const seenCreatorIds = new Set<string>();
+  for (const raw of affectedCreatorIds) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seenCreatorIds.has(trimmed)) continue;
+    seenCreatorIds.add(trimmed);
+    normalizedCreatorIds.push(trimmed);
+  }
   return [
     ...(publicContentChanged
       ? [{
@@ -49,7 +69,7 @@ export function adminVideoMembersRebuildTargets(input: {
         }]
       : []),
     ...(publicContentChanged
-      ? eventIds.map((eventId) => ({
+      ? normalizedEventIds.map((eventId) => ({
           targetType: "event_release" as const,
           targetId: eventId,
           reason: "video_members_update",
@@ -57,14 +77,14 @@ export function adminVideoMembersRebuildTargets(input: {
           requestedByUserId: actorUserId,
         }))
       : []),
-    ...(isPublicVideo && affectedCreatorIds.size > 0
+    ...(isPublicVideo && normalizedCreatorIds.length > 0
       ? [
           {
             targetType: "users_index" as const,
             targetId: "global",
             reason: "video_members_update",
           },
-          ...[...affectedCreatorIds].map((xUserId) => ({
+          ...normalizedCreatorIds.map((xUserId) => ({
             targetType: "user" as const,
             targetId: xUserId,
             reason: "video_members_update",

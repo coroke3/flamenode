@@ -1,4 +1,7 @@
-import { memberSuggestionsTarget } from "../staticRebuild/hooks.ts";
+import {
+  MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS,
+  memberSuggestionsTarget,
+} from "../staticRebuild/hooks.ts";
 import type { EnqueueStaticRebuildInput } from "../staticRebuild/types.ts";
 
 /**
@@ -13,6 +16,20 @@ export function permissionRebuildTargets(input: {
   actorUserId: string;
 }): EnqueueStaticRebuildInput[] {
   const { hasNewXUsers, visibilityStatus, eventIds, actorUserId } = input;
+  if (eventIds.length > MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS) {
+    throw new RangeError("video_permission_rebuild_target_limit_exceeded");
+  }
+  const normalizedEventIds: string[] = [];
+  const seenEvents = new Set<string>();
+  for (let index = 0; index < eventIds.length; index += 1) {
+    if (!Object.hasOwn(eventIds, index)) continue;
+    const raw = eventIds[index];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seenEvents.has(trimmed)) continue;
+    seenEvents.add(trimmed);
+    normalizedEventIds.push(trimmed);
+  }
   return [
     memberSuggestionsTarget("video_permissions_batch"),
     ...(hasNewXUsers
@@ -25,7 +42,7 @@ export function permissionRebuildTargets(input: {
         }]
       : []),
     ...(visibilityStatus === "public"
-      ? eventIds.map((eventId) => ({
+      ? normalizedEventIds.map((eventId) => ({
           targetType: "event_release" as const,
           targetId: eventId,
           reason: "video_permissions_batch",

@@ -61,21 +61,39 @@ export function preparePermissionNotificationBulkBatch(
       if (typeof payloadJson !== "string" || !payloadJson.startsWith("{")) {
         throw new Error("not_a_json_object");
       }
-      serializablePayload = JSON.parse(payloadJson) as Record<string, unknown>;
+      serializablePayload = JSON.parse(payloadJson, (key, value) => {
+        if (key === "__proto__" || key === "constructor" || key === "prototype") {
+          throw new Error("forbidden_payload_key");
+        }
+        return value;
+      }) as Record<string, unknown>;
     } catch {
       throw new Error("通知 payload が不正です: JSON オブジェクトとしてシリアライズできません");
     }
-    const check = validatePayload(input.type, serializablePayload);
+    const normalizedType = typeof input.type === "string" ? input.type.trim() : "";
+    if (!normalizedType) throw new Error("notification_type_required");
+    const check = validatePayload(normalizedType, serializablePayload);
     if (!check.ok) throw new Error(`通知 payload が不正です: ${check.reason}`);
+    let correlationId: string | null = null;
+    if (typeof input.correlationId === "string") {
+      const trimmedCorr = input.correlationId.trim();
+      if (trimmedCorr.length > 0) {
+        if (trimmedCorr.length <= 160) {
+          correlationId = trimmedCorr;
+        } else {
+          const code = trimmedCorr.charCodeAt(159);
+          const cut = code >= 0xd800 && code <= 0xdbff ? 159 : 160;
+          correlationId = trimmedCorr.slice(0, cut);
+        }
+      }
+    }
     const prepared: PreparedNotification = {
-      type: input.type,
+      type: normalizedType,
       payloadJson,
       eventId: input.eventId ?? null,
       dedupeKey: input.dedupeKey?.trim() || null,
-      deliveryRoute: input.deliveryRoute ?? (input.type === "discord_webhook" ? "channel" : "dm"),
-      correlationId: typeof input.correlationId === "string" && input.correlationId.trim()
-        ? input.correlationId.trim().slice(0, 160)
-        : null,
+      deliveryRoute: input.deliveryRoute ?? (normalizedType === "discord_webhook" ? "channel" : "dm"),
+      correlationId,
     };
     return { input, prepared };
   });
@@ -87,17 +105,33 @@ export function preparePermissionNotificationBulkBatch(
   }
 
   const now = options.now ?? Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new RangeError("notification_invalid_now");
+  }
   const newId = options.newId ?? (() => crypto.randomUUID());
+  const seenRowIds = new Set<string>();
+  const nextVerifiedId = (): string => {
+    const generated = newId();
+    if (typeof generated !== "string" || generated.trim().length === 0) {
+      throw new Error("notification_invalid_id");
+    }
+    return generated;
+  };
   const rows = preparedInputs.map(({ input, prepared }): typeof notificationOutbox.$inferSelect => {
     const recipientUserId = input.recipientUserId.trim();
     if (!recipientUserId) throw new Error("notification_recipient_required");
     // A revoke -> re-grant is a new transition; old sent dedupe keys must not
     // swallow the new grant. Inspect duplicates BEFORE scoping the key.
     const scopedKey = prepared.type === "video_edit_permission_granted" && prepared.dedupeKey
-      ? `${prepared.dedupeKey}:transition:${newId()}`
+      ? `${prepared.dedupeKey}:transition:${nextVerifiedId()}`
       : prepared.dedupeKey;
+    const rowId = nextVerifiedId();
+    if (seenRowIds.has(rowId)) {
+      throw new Error("notification_duplicate_id");
+    }
+    seenRowIds.add(rowId);
     return {
-      id: newId(),
+      id: rowId,
       recipient_user_id: recipientUserId,
       type: prepared.type,
       payload_json: prepared.payloadJson,
