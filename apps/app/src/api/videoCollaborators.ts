@@ -90,6 +90,7 @@ export async function getEditPermissions({
     if (!Number.isSafeInteger(modeCount) || modeCount < 0) return { status: "invalid" };
     requestedPrivilegeModes = [];
     for (let i = 0; i < modeCount; i += 1) {
+      if (!Object.hasOwn(privilegeModes, i)) return { status: "invalid" };
       const mode: unknown = privilegeModes[i];
       if (typeof mode !== "string") return { status: "invalid" };
       requestedPrivilegeModes.push(mode);
@@ -336,6 +337,14 @@ function validPermissionWriteSummary(data: VideoCollaboratorResult, budget: Perm
     data.unchanged === undefined || grants + revokes + unchanged === total;
 }
 
+function isDenseStringArray(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (!Object.hasOwn(value, i) || typeof value[i] !== "string") return false;
+  }
+  return true;
+}
+
 function validatedWriteResult(
   result: WriteResult<VideoCollaboratorResult>, videoId: string, budget: PermissionWriteBudget,
 ): VideoCollaboratorWriteResult {
@@ -347,8 +356,8 @@ function validatedWriteResult(
     (data.ok && data.videoId !== videoId) ||
     (data.videoId !== undefined && data.videoId !== videoId) ||
     (data.message !== undefined && typeof data.message !== "string") ||
-    (data.granted !== undefined && (!Array.isArray(data.granted) || !data.granted.every((x) => typeof x === "string"))) ||
-    (data.revoked !== undefined && (!Array.isArray(data.revoked) || !data.revoked.every((x) => typeof x === "string"))) ||
+    (data.granted !== undefined && !isDenseStringArray(data.granted)) ||
+    (data.revoked !== undefined && !isDenseStringArray(data.revoked)) ||
     (data.unchanged !== undefined && (!Number.isSafeInteger(data.unchanged) || data.unchanged < 0))
   ) return { status: "unavailable" };
   if (data.ok && !validPermissionWriteSummary(data, budget)) return { status: "unavailable" };
