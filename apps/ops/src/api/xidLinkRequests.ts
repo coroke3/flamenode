@@ -82,17 +82,22 @@ async function reviewLinkRequest(
   // Match the staged closed response schema without importing an unmerged
   // contract into this consumer. Unknown fields are not decision evidence.
   if (data === null || typeof data !== "object" || Array.isArray(data)) return { status: "unavailable" };
-  const hasOwn = Object.prototype.hasOwnProperty;
-  const message = hasOwn.call(data, "message") ? data.message : undefined;
-  const ok = hasOwn.call(data, "ok") ? data.ok : undefined;
-  if (Object.keys(data).some(key => key !== "ok" && key !== "message") ||
-      (message !== undefined && typeof message !== "string") ||
+  const proto = Object.getPrototypeOf(data);
+  if (proto !== Object.prototype && proto !== null) return { status: "unavailable" };
+  if (Object.keys(data).some(key => key !== "ok" && key !== "message")) return { status: "unavailable" };
+  const okDesc = Object.getOwnPropertyDescriptor(data, "ok");
+  const messageDesc = Object.getOwnPropertyDescriptor(data, "message");
+  if (!okDesc || !okDesc.enumerable || !("value" in okDesc)) return { status: "unavailable" };
+  if (messageDesc && (!messageDesc.enumerable || !("value" in messageDesc))) return { status: "unavailable" };
+  const ok = okDesc.value;
+  const message = messageDesc ? messageDesc.value : undefined;
+  if ((message !== undefined && typeof message !== "string") ||
       ok !== (httpStatus === 200)) return { status: "unavailable" };
   if (httpStatus === 503) return { status: "unverified", message };
   // Missing/processed/changed requests are not a fresh pending-queue
   // baseline. Require a new authorized read rather than retrying a row.
   if (httpStatus === 404 || httpStatus === 409) return { status: "stale", message };
-  return result;
+  return { status: "ok", data: message === undefined ? { ok } : { ok, message } };
 }
 
 // Keep the read-only queue scoped to the same SQL predicates as CURRENT and
@@ -196,7 +201,8 @@ export function createXidLinkRequestsApi(fetchFn: OpsFetch, enableMutations = fa
     },
     reject(id: string, reason: string): Promise<LinkRequestMutationOutcome> {
       if (!enableMutations) return Promise.resolve({ status: "unavailable" });
-      return reviewLinkRequest(fetchFn, id, "reject", { reason: reason.trim().slice(0, 500) });
+      const normalizedReason = typeof reason === "string" ? reason.trim().slice(0, 500) : "";
+      return reviewLinkRequest(fetchFn, id, "reject", { reason: normalizedReason });
     },
   };
 }
