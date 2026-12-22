@@ -73,7 +73,9 @@ export async function readLegacyImportPreviewFiles(args: {
     body: { ok: false, message: `ファイル数は最大${LEGACY_IMPORT_MAX_FILES}件です。` },
   };
 
-  let totalBytes = 0;
+  let declaredTotalBytes = 0;
+  let actualTotalBytes = 0;
+  const encoder = new TextEncoder();
   const parsed: LegacyImportParsedFile[] = [];
   const fileRanges: LegacyImportFileRange[] = [];
   for (const file of args.files) {
@@ -81,13 +83,29 @@ export async function readLegacyImportPreviewFiles(args: {
       ok: false, status: 400,
       body: { ok: false, message: `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
     };
-    totalBytes += file.size;
-    if (totalBytes > LEGACY_IMPORT_MAX_TOTAL_BYTES) return {
+    declaredTotalBytes += file.size;
+    if (declaredTotalBytes > LEGACY_IMPORT_MAX_TOTAL_BYTES) return {
       ok: false, status: 400,
       body: { ok: false, message: "ファイル合計は4MBまでです。複数回に分けてください。" },
     };
-    const content = await file.text();
     try {
+      const content = await file.text();
+      const actualBytes = encoder.encode(content).byteLength;
+      if (actualBytes > LEGACY_IMPORT_MAX_FILE_BYTES) {
+        return {
+          ok: false,
+          status: 400,
+          body: { ok: false, message: `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
+        };
+      }
+      actualTotalBytes += actualBytes;
+      if (actualTotalBytes > LEGACY_IMPORT_MAX_TOTAL_BYTES) {
+        return {
+          ok: false,
+          status: 400,
+          body: { ok: false, message: "ファイル合計は4MBまでです。複数回に分けてください。" },
+        };
+      }
       const parsedFile = (args.parseText ?? parseLegacyImportText)(file.name, content);
       const index = parsed.length;
       const ranged = (args.selectRange ?? selectLegacyParsedFileRange)(parsedFile, {
