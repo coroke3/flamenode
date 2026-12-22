@@ -255,6 +255,6 @@ test("MIG-0657 CPU p5: source invariants pin hoisted helpers and prebuilt SQL co
   }
   assert.match(commitPlanSource, /const IMMUTABLE_SLOT_COLUMNS = \["id", "event_id", "version", "updated_at"\] as const;/);
   assert.match(routeSource, /const gateSql = buildSlotWriteGateSql\(feature\);/);
-  assert.match(routeSource, /const SLOT_BODY_TEXT_DECODER = new TextDecoder\(\);/);
+  assert.match(routeSource, /const SLOT_BODY_TEXT_DECODER = new TextDecoder\("utf-8", \{ fatal: true \}\);/);
   assert.match(routeSource, /let firstChunk: Uint8Array \| null = null;/);
 });
