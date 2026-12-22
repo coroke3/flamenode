@@ -474,3 +474,127 @@ test("approved constants (owner 2026-10-18): 52 builds/day, interval ceil(1 day 
   }
   assert.equal(triggers, 24);
 });
+
+for (const [label, initialDay, initialCount, expectedCount] of [
+  ["same day at cap - 1", "2026-10-17", MAX_DATA_BUILDS_PER_DAY - 1, MAX_DATA_BUILDS_PER_DAY],
+  ["UTC rollover", "2026-10-16", 5, 1],
+]) {
+  test(`issue #980: stale caller skips after failed attempt rollback (${label})`, async () => {
+    const now = Date.parse("2026-10-17T12:00:00Z");
+    const lastHookAt = now - MIN_BUILD_INTERVAL_MS - 5000;
+    const requestedAt = lastHookAt + 10_000;
+    const d1 = createTestDb({
+      requested_at: requestedAt,
+      last_hook_at: lastHookAt,
+      hooks_day: initialDay,
+      hooks_today: initialCount,
+    });
+
+    // Gate Caller B right after its SELECT so it attempts its claim with a stale receipt
+    // after Caller A claims, fails, and restores last_hook_at.
+    let staleSelectDone;
+    const staleSelectReady = new Promise((resolve) => { staleSelectDone = resolve; });
+    let releaseStaleCaller;
+    const staleProceed = new Promise((resolve) => { releaseStaleCaller = resolve; });
+    const staleDb = {
+      prepare(query) {
+        const inner = d1.prepare(query);
+        return {
+          bind(...values) {
+            const bound = inner.bind(...values);
+            return {
+              async first() {
+                const row = await bound.first();
+                staleSelectDone();
+                await staleProceed;
+                return row;
+              },
+              run: () => bound.run(),
+            };
+          },
+        };
+      },
+    };
+
+    let staleFetchCalls = 0;
+    const stalePromise = checkAndTriggerPublicBuild(
+      { DB: staleDb, PUBLIC_BUILD_DEPLOY_HOOK_URL: "https://example.invalid/hook" },
+      {
+        now,
+        fetchFn: async () => {
+          staleFetchCalls += 1;
+          return new Response(null, { status: 200 });
+        },
+      },
+    );
+
+    await staleSelectReady;
+
+    const failed = await checkAndTriggerPublicBuild(
+      { DB: d1, PUBLIC_BUILD_DEPLOY_HOOK_URL: "https://example.invalid/hook" },
+      { now, fetchFn: async () => new Response("no", { status: 500 }) },
+    );
+    assert.equal(failed.hookFailed, true);
+    assert.equal(failed.triggered, false);
+
+    releaseStaleCaller();
+    const staleResult = await stalePromise;
+    assert.equal(staleResult.decision, "skip");
+    assert.equal(staleResult.triggered, false);
+    assert.equal(staleResult.d1_changes, 0);
+    assert.equal(staleFetchCalls, 0);
+
+    const row = d1.raw.prepare("SELECT * FROM public_build_state WHERE id = 1").get();
+    assert.equal(Number(row.last_hook_at), lastHookAt);
+    assert.equal(row.hooks_day, "2026-10-17");
+    assert.equal(Number(row.hooks_today), expectedCount);
+    assert.equal(Number(row.requested_at), requestedAt);
+
+    // A fresh Cron observes the charged attempt count (cap reached for same-day case).
+    if (expectedCount === MAX_DATA_BUILDS_PER_DAY) {
+      let freshFetchCalls = 0;
+      const fresh = await checkAndTriggerPublicBuild(
+        { DB: d1, PUBLIC_BUILD_DEPLOY_HOOK_URL: "https://example.invalid/hook" },
+        {
+          now: now + 3_600_000,
+          fetchFn: async () => {
+            freshFetchCalls += 1;
+            return new Response(null, { status: 200 });
+          },
+        },
+      );
+      assert.equal(fresh.decision, "skip");
+      assert.equal(freshFetchCalls, 0);
+    }
+  });
+}
+
+test("issue #980: failure restore skips if claimed day/count changed in flight", async () => {
+  const now = Date.parse("2026-10-17T12:00:00Z");
+  const lastHookAt = now - MIN_BUILD_INTERVAL_MS - 5000;
+  const requestedAt = lastHookAt + 10_000;
+  const d1 = createTestDb({
+    requested_at: requestedAt,
+    last_hook_at: lastHookAt,
+    hooks_day: "2026-10-17",
+    hooks_today: 3,
+  });
+
+  const result = await checkAndTriggerPublicBuild(
+    { DB: d1, PUBLIC_BUILD_DEPLOY_HOOK_URL: "https://example.invalid/hook" },
+    {
+      now,
+      fetchFn: async () => {
+        // Simulate a concurrent state change touching hooks_today while last_hook_at matches.
+        d1.raw.prepare("UPDATE public_build_state SET hooks_today = ? WHERE id = 1").run(42);
+        return new Response("no", { status: 500 });
+      },
+    },
+  );
+
+  assert.equal(result.hookFailed, true);
+  assert.equal(result.d1_changes, 1, "restore UPDATE must not overwrite a modified receipt");
+  const row = d1.raw.prepare("SELECT * FROM public_build_state WHERE id = 1").get();
+  assert.equal(Number(row.last_hook_at), now);
+  assert.equal(Number(row.hooks_today), 42);
+});
