@@ -108,7 +108,7 @@ const EMPTY_ACTOR_JSON = JSON.stringify({
 });
 
 export function actorXPairKey(actorUserId: string, actorXUserId: string): string {
-  return `${actorUserId}\u0000${actorXUserId.trim().toLowerCase()}`;
+  return JSON.stringify([actorUserId, actorXUserId.trim().toLowerCase()]);
 }
 
 /**
@@ -391,7 +391,14 @@ export function readCanonicalPreloadedActorJson(
   actorUserId: string,
 ): string | null {
   try {
-    const candidate = preloaded?.actorSnapshotJsonById?.[actorUserId];
+    const map = preloaded?.actorSnapshotJsonById;
+    if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+    const proto = Object.getPrototypeOf(map);
+    if (proto !== Object.prototype && proto !== null) return null;
+    if (actorUserId in Object.prototype && !Object.prototype.hasOwnProperty.call(map, actorUserId)) {
+      return null;
+    }
+    const candidate = map[actorUserId];
     return isValidPreloadedActorSnapshotJson(candidate) ? candidate : null;
   } catch {
     return null;

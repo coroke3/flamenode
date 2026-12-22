@@ -399,6 +399,18 @@ export async function mutateWithAudit(
     throw new AuditMutationError("Queue wake の host loader が渡されていません。");
   }
 
+  const isValidExpectedCount = (value: number): boolean =>
+    Number.isSafeInteger(value) && value >= 0;
+  const frozenMutationStatements = [...input.mutationStatements];
+  const frozenPreMutationAssertions = input.preMutationAssertions
+    ? [...input.preMutationAssertions]
+    : undefined;
+  const frozenPostMutationAssertions = input.postMutationAssertions
+    ? [...input.postMutationAssertions]
+    : undefined;
+  const frozenPostAuditStatements = input.postAuditStatements
+    ? [...input.postAuditStatements]
+    : undefined;
   const scalarExpectedChanges =
     typeof input.expectedMutationChanges === "number"
       ? input.expectedMutationChanges
@@ -406,19 +418,34 @@ export async function mutateWithAudit(
   const perStatementExpectedChanges: readonly (number | null)[] | null =
     typeof input.expectedMutationChanges === "number"
       ? null
-      : input.expectedMutationChanges;
-  if (scalarExpectedChanges !== null && input.mutationStatements.length !== 1) {
-    throw new AuditMutationError(
-      "scalar の mutation 件数検査は本体 SQL 1件に限定されます。",
-    );
+      : [...input.expectedMutationChanges];
+  if (scalarExpectedChanges !== null) {
+    if (!isValidExpectedCount(scalarExpectedChanges)) {
+      throw new AuditMutationError(
+        "expectedMutationChanges は0以上の安全な整数である必要があります。",
+      );
+    }
+    if (frozenMutationStatements.length !== 1) {
+      throw new AuditMutationError(
+        "scalar の mutation 件数検査は本体 SQL 1件に限定されます。",
+      );
+    }
   }
-  if (
-    perStatementExpectedChanges &&
-    perStatementExpectedChanges.length !== input.mutationStatements.length
-  ) {
-    throw new AuditMutationError(
-      "原子的監査 mutation の件数検査と本体 SQL の数が一致しません。",
-    );
+  if (perStatementExpectedChanges) {
+    if (perStatementExpectedChanges.length !== frozenMutationStatements.length) {
+      throw new AuditMutationError(
+        "原子的監査 mutation の件数検査と本体 SQL の数が一致しません。",
+      );
+    }
+    if (
+      perStatementExpectedChanges.some(
+        (value) => value !== null && (typeof value !== "number" || !isValidExpectedCount(value)),
+      )
+    ) {
+      throw new AuditMutationError(
+        "expectedMutationChanges は0以上の安全な整数または null である必要があります。",
+      );
+    }
   }
 
   const actorXValidation = input.actorXValidation;
@@ -427,15 +454,29 @@ export async function mutateWithAudit(
     input.preloaded,
     audits.map((audit) => audit.actor_user_id),
   );
-  // Budget and preparation must use the same immutable preload values.
-  // In particular, a Proxy must not change shape or values between checks.
-  const budget = planAtomicAuditMutationBudget({ ...input, audits, actorXValidation, preloaded: stablePreloaded });
+  const frozenInput: AtomicAuditMutationInput = {
+    ...input,
+    audits,
+    actorXValidation,
+    preloaded: stablePreloaded,
+    mutationStatements: frozenMutationStatements,
+    expectedMutationChanges:
+      perStatementExpectedChanges !== null
+        ? perStatementExpectedChanges
+        : scalarExpectedChanges!,
+    ...(frozenPreMutationAssertions ? { preMutationAssertions: frozenPreMutationAssertions } : {}),
+    ...(frozenPostMutationAssertions ? { postMutationAssertions: frozenPostMutationAssertions } : {}),
+    ...(frozenPostAuditStatements ? { postAuditStatements: frozenPostAuditStatements } : {}),
+  };
+  // Budget and preparation must use the same immutable preload and statement arrays.
+  // In particular, a Proxy or caller mutation during await must not bypass checks.
+  const budget = planAtomicAuditMutationBudget(frozenInput);
   if (!budget.withinLimit) {
     throw new AuditMutationError(
       `監査前処理と D1 batch の query 数が上限を超えるため拒否しました（caller${budget.callerQueryCount} + 前処理${budget.preparationQueryCount} + batch${budget.batchQueryCount}/${budget.limit}）。`,
     );
   }
-  assertAtomicAuditMutationBindLimits(db, input);
+  assertAtomicAuditMutationBindLimits(db, frozenInput);
 
   const { entries: preparedEntries, actorXCondition } = actorXValidation === "batch"
     ? await prepareSingleActorAuditBatch(db, audits, stablePreloaded)
@@ -443,7 +484,7 @@ export async function mutateWithAudit(
   const entries = preparedEntries.map((entry, index) => {
     if (!entry) {
       throw new AuditMutationError(
-        `テーブル「${input.audits[index].table_name}」の監査ログを作成できません。`,
+        `テーブル「${audits[index].table_name}」の監査ログを作成できません。`,
       );
     }
     return entry;
@@ -451,16 +492,16 @@ export async function mutateWithAudit(
 
   const condition = sql`1 = 1`;
   const auditChunks = chunkEntries(entries);
-  const preMutationAssertions = (input.preMutationAssertions ?? []).map((statement) =>
+  const preMutationAssertions = (frozenPreMutationAssertions ?? []).map((statement) =>
     asBatchRunnable(db, statement),
   );
-  const mutationStatements = input.mutationStatements.map((statement) =>
+  const mutationStatements = frozenMutationStatements.map((statement) =>
     asBatchRunnable(db, statement),
   );
-  const postMutationAssertions = (input.postMutationAssertions ?? []).map((statement) =>
+  const postMutationAssertions = (frozenPostMutationAssertions ?? []).map((statement) =>
     asBatchRunnable(db, statement),
   );
-  const postAuditStatements = (input.postAuditStatements ?? []).map((statement) =>
+  const postAuditStatements = (frozenPostAuditStatements ?? []).map((statement) =>
     asBatchRunnable(db, statement),
   );
   const mutationBatchItems: BatchItem<"sqlite">[] = perStatementExpectedChanges
