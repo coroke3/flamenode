@@ -5,6 +5,7 @@ import { MAX_VIDEO_MEMBERS } from "./atomicLimits.ts";
 
 /** CURRENT-compatible mm:ss parser, kept local to avoid UI/Next dependencies. */
 function parseMemberChapterTime(raw: string): number | null {
+  if (typeof raw !== "string") return null;
   const match = raw.trim().match(/^(\d{1,4}):([0-5]?\d)$/);
   if (!match) return null;
   const minutes = Number(match[1]);
@@ -89,7 +90,7 @@ export function parseVideoMemberInputs(
         Array.isArray((item as { chapters?: unknown }).chapters) &&
         (item as { chapters: unknown[] }).chapters.length > 30
       ) {
-        return { ok: false, message: "メンバーチャプターは最大30件です。" };
+        return { ok: false, message: "Array must contain at most 30 element(s)" };
       }
     }
   }
@@ -144,32 +145,55 @@ export function normalizeMemberChapters(
   member: MemberInput,
   memberIndex: number,
 ): { ok: true; chapters: ParsedMemberChapter[] } | { ok: false; message: string } {
+  const memberName = typeof member?.name === "string" ? member.name : "";
+  const memberXUserId = typeof member?.x_user_id === "string" ? member.x_user_id : "";
+  const memberRole = typeof member?.role === "string" ? member.role : "";
+  const rawChapters = member?.chapters;
   const fallbackLabel =
-    member.role || member.name || (member.x_user_id ? `@${member.x_user_id}` : `メンバー${memberIndex + 1}`);
+    memberRole || memberName || (memberXUserId ? `@${memberXUserId}` : `メンバー${memberIndex + 1}`);
   const chapters: ParsedMemberChapter[] = [];
 
-  for (const [order, ch] of (member.chapters ?? []).entries()) {
-    const sec = parseMemberChapterTime(ch.time);
-    if (sec === null) {
-      return {
-        ok: false,
-        message: `${member.name || member.x_user_id} のチャプター時刻「${ch.time}」が不正です。`,
-      };
+  if (Array.isArray(rawChapters)) {
+    for (let order = 0; order < rawChapters.length; order += 1) {
+      if (!Object.hasOwn(rawChapters, order)) {
+        return {
+          ok: false,
+          message: `${memberName || memberXUserId} のチャプター時刻「」が不正です。`,
+        };
+      }
+      const ch = rawChapters[order];
+      if (!ch || typeof ch !== "object") {
+        return {
+          ok: false,
+          message: `${memberName || memberXUserId} のチャプター時刻「」が不正です。`,
+        };
+      }
+      const rawTime = (ch as { time?: unknown }).time;
+      const sec = parseMemberChapterTime(rawTime as string);
+      if (sec === null) {
+        const displayTime = typeof rawTime === "string" ? rawTime : "";
+        return {
+          ok: false,
+          message: `${memberName || memberXUserId} のチャプター時刻「${displayTime}」が不正です。`,
+        };
+      }
+      const rawLabel = (ch as { label?: unknown }).label;
+      const label = (typeof rawLabel === "string" ? rawLabel.trim() : "") || fallbackLabel;
+      if (label.length > 120) {
+        return { ok: false, message: `${memberName} のチャプターラベルが長すぎます。` };
+      }
+      const rawNote = (ch as { note?: unknown }).note;
+      const note = typeof rawNote === "string" ? rawNote.trim() : "";
+      if (note.length > 1000) {
+        return { ok: false, message: `${memberName} のチャプターメモが長すぎます。` };
+      }
+      chapters.push({
+        time_seconds: sec,
+        label,
+        note,
+        order_index: order,
+      });
     }
-    const label = (ch.label || "").trim() || fallbackLabel;
-    if (label.length > 120) {
-      return { ok: false, message: `${member.name} のチャプターラベルが長すぎます。` };
-    }
-    const note = (ch.note || "").trim();
-    if (note.length > 1000) {
-      return { ok: false, message: `${member.name} のチャプターメモが長すぎます。` };
-    }
-    chapters.push({
-      time_seconds: sec,
-      label,
-      note,
-      order_index: order,
-    });
   }
   return { ok: true, chapters };
 }

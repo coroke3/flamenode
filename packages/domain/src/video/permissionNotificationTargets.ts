@@ -8,14 +8,20 @@ export function selectVideoPermissionNotificationTargets(
   actorUserId: string,
   videoId: string,
 ): Array<{ recipientUserId: string; dedupeKey: string }> {
+  if (typeof videoId !== "string" || !Array.isArray(links)) return [];
   const normalizedVideoId = videoId.trim();
-  const normalizedActorUserId = actorUserId.trim();
+  const normalizedActorUserId = typeof actorUserId === "string" ? actorUserId.trim() : "";
   if (!normalizedVideoId) return [];
   const targets = new Map<string, { recipientUserId: string; dedupeKey: string }>();
-  for (const link of links) {
-    if (!link) continue;
-    const xUserId = link.x_user_id.trim();
-    const authUserId = link.auth_user_id.trim();
+  for (let i = 0; i < links.length; i += 1) {
+    if (!Object.hasOwn(links, i)) continue;
+    const link = links[i];
+    if (!link || typeof link !== "object") continue;
+    const rawXUserId = (link as { x_user_id?: unknown }).x_user_id;
+    const rawAuthUserId = (link as { auth_user_id?: unknown }).auth_user_id;
+    if (typeof rawXUserId !== "string" || typeof rawAuthUserId !== "string") continue;
+    const xUserId = rawXUserId.trim();
+    const authUserId = rawAuthUserId.trim();
     if (!xUserId || !authUserId) continue;
     if (authUserId === normalizedActorUserId) continue;
     const dedupeKey = `video_edit_permission_granted:${normalizedVideoId}:x:${xUserId}:user:${authUserId}`;
