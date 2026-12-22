@@ -5,7 +5,6 @@ import {
   publicJsonResponse,
   publicServiceUnavailableResponse,
 } from "@flamenode/server-core/publicData/publicApi";
-import { assertNoForbiddenKeys } from "@flamenode/server-core/publicData/publicDto";
 import {
   eventReleaseObjectKey,
   normalizeStaticEventRelease,
@@ -93,12 +92,6 @@ publicReleaseRoutes.get("/:id/release", async (c) => {
   const release = normalizeStaticEventRelease(snapshot.data as any);
   if (!release || release.event.id !== eventId) {
     return publicServiceUnavailableResponse("public_data_unavailable");
-  }
-
-  try {
-    assertNoForbiddenKeys(release);
-  } catch {
-    return publicServiceUnavailableResponse("public_payload_unavailable");
   }
 
   return publicJsonResponse(c.req.raw, release, RELEASE_CACHE_CONTROL);

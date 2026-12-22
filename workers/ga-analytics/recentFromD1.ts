@@ -1,5 +1,5 @@
 import { COUNTABLE_PUBLIC_VIDEO_SQL } from "../../packages/server-core/src/visibility/countablePublicVideoSql.ts";
-import { PUBLIC_LISTABLE_X_APPROVAL_SQL_IN } from "../../src/lib/publicData/publicCreatorProjection.ts";
+import { PUBLIC_LISTABLE_X_APPROVAL_SQL_IN } from "../../src/lib/utils/publicXUser.ts";
 
 const REJECTED_CREATOR_X_USER_SQL = `(
   v.creator_x_user_id IS NOT NULL

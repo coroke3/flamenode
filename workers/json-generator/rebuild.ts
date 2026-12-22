@@ -879,12 +879,15 @@ async function rebuildTopNostalgic(env: Env, signal?: RebuildSignal): Promise<vo
     },
     signal,
   );
-  const recordedShuffleDay = selection.isNewDaySelection
-    ? null
-    : await env.KV.get(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY).catch(() => null);
-  if (selection.isNewDaySelection || recordedShuffleDay !== selection.selectionDay) {
+  if (selection.isNewDaySelection) {
     throwIfAborted(signal);
     await env.KV.put(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY, selection.selectionDay);
+  } else if (typeof env.KV?.get === "function") {
+    const recordedShuffleDay = await env.KV.get(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY).catch(() => null);
+    if (recordedShuffleDay !== selection.selectionDay) {
+      throwIfAborted(signal);
+      await env.KV.put(TOP_NOSTALGIC_SHUFFLE_DAY_KV_KEY, selection.selectionDay);
+    }
   }
 }
 
