@@ -61,32 +61,96 @@ export function AuthErrorView({ error, reset }: {
   );
 }
 
-export function OpsGate({ surface, api, children }: {
-  surface: OpsSurface; api: OpsApi; children: React.ReactNode;
+export type OpsAuthorityGrant = {
+  surface: OpsSurface;
+  api: OpsApi;
+  generation: string;
+  summary: Summary;
+};
+
+const OpsAuthorityContext = React.createContext<OpsAuthorityGrant | null>(null);
+
+export function useOpsAuthority(): OpsAuthorityGrant | null {
+  return React.useContext(OpsAuthorityContext);
+}
+
+let nextImplicitGeneration = 0;
+
+function parseAuthorityGeneration(value: string | undefined):
+  | { mode: "implicit" }
+  | { mode: "explicit"; generation: string }
+  | { mode: "invalid" } {
+  if (value === undefined) return { mode: "implicit" };
+  if (typeof value !== "string") return { mode: "invalid" };
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) return { mode: "invalid" };
+  return { mode: "explicit", generation: trimmed };
+}
+
+type CommittedGrant = {
+  authority: OpsAuthorityGrant;
+  authorityProp: string | undefined;
+};
+
+export function OpsGate({ surface, api, authorityGeneration, children }: {
+  surface: OpsSurface; api: OpsApi; authorityGeneration?: string; children: React.ReactNode;
 }): React.ReactElement {
-  // Bind the grant to both route surface and API instance. React may reuse this
-  // component when switching /manage -> /admin before the new effect runs.
-  const [grant, setGrant] = React.useState<{ surface: OpsSurface; api: OpsApi } | null>(null);
+  // Bind the grant to route surface, API instance, and authority generation. React may reuse
+  // this component when switching /manage -> /admin or host authority before the new effect runs.
+  const [committed, setCommitted] = React.useState<CommittedGrant | null>(null);
+  const parsedGeneration = parseAuthorityGeneration(authorityGeneration);
+
   React.useEffect(() => {
+    setCommitted(null);
+    const currentGeneration = parseAuthorityGeneration(authorityGeneration);
+    if (currentGeneration.mode === "invalid") {
+      window.location.assign(AUTH_UNAVAILABLE);
+      return undefined;
+    }
     const controller = new AbortController();
-    setGrant(null);
+    const expectedGeneration = currentGeneration.mode === "explicit"
+      ? currentGeneration.generation
+      : `ops-local-${++nextImplicitGeneration}`;
     async function resolve(): Promise<void> {
-      let decision = decideOpsAccess(surface, await api.getSummary(controller.signal));
+      const summaryResult = await api.getSummary(controller.signal);
       if (controller.signal.aborted) return;
+      let decision = decideOpsAccess(surface, summaryResult);
       if (decision === "check-navigation") {
         decision = decideNavigation(await api.checkManageNavigation(controller.signal));
       }
       if (controller.signal.aborted) return;
-      if (decision === "allow") setGrant({ surface, api });
-      else window.location.assign(decision);
+      if (decision === "allow" && summaryResult.status === "ok") {
+        setCommitted({
+          authority: {
+            surface,
+            api,
+            generation: expectedGeneration,
+            summary: summaryResult.summary,
+          },
+          authorityProp: authorityGeneration,
+        });
+      } else {
+        window.location.assign(decision === "allow" ? AUTH_UNAVAILABLE : decision);
+      }
     }
     void resolve().catch(() => {
       if (!controller.signal.aborted) window.location.assign(AUTH_UNAVAILABLE);
     });
     return () => controller.abort();
-  }, [api, surface]);
-  if (grant?.surface !== surface || grant.api !== api) {
+  }, [api, surface, authorityGeneration]);
+
+  if (parsedGeneration.mode === "invalid") {
+    return <div role="alert" className="fn-public-container fn-page">認証状態を確認できませんでした。</div>;
+  }
+  if (committed === null
+    || committed.authority.surface !== surface
+    || committed.authority.api !== api
+    || committed.authorityProp !== authorityGeneration) {
     return <div role="status" aria-busy="true" className="fn-public-container fn-page">読み込み中...</div>;
   }
-  return <>{children}</>;
+  return (
+    <OpsAuthorityContext.Provider value={committed.authority}>
+      <React.Fragment key={committed.authority.generation}>{children}</React.Fragment>
+    </OpsAuthorityContext.Provider>
+  );
 }
