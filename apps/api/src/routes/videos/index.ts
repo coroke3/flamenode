@@ -1,6 +1,7 @@
 /**
  * MIG-0603: /api/videos router (U01 RH-030 detail; U02b SA-012..015 chapter
  * writes; RH-031/032 and the other writes are pending, see the work item).
+ * MIG-0650: SA-082..085 routes are mounted here (commit c7e9717b).
  * The public GET stays guard-free and cacheable; every chapter write goes
  * through videoWriteStack (same order as the admin routes): no-store header,
  * origin (pure, before any D1 read), session, then writeGuard with CURRENT's
@@ -13,6 +14,8 @@ import { dbMiddleware } from "../../middleware/db.ts";
 import { costGuardMiddleware } from "../../middleware/costGuard.ts";
 import { originGuardMiddleware, writeGuardMiddleware } from "../../middleware/writeOrigin.ts";
 import { createChapterRoutes } from "./chapters.ts";
+import { createDefaultVideoAdminMembersHost, createVideoAdminMembersRoutes } from "./adminMembers.ts";
+import { createDefaultVideoCollaboratorHost, createVideoCollaboratorRoutes } from "./collaborators.ts";
 import { createVideoInteractionRoutes } from "./interaction.ts";
 import { videoDetailRoutes } from "./detail.ts";
 import { videoListRoutes } from "./list.ts";
@@ -71,6 +74,8 @@ export function createVideosRoutes(
   videos.route("/", videoDetailRoutes);
   videos.route("/", createChapterRoutes(videoWriteStack(options.session)));
   videos.route("/", createVideoInteractionRoutes(videoWriteStack(options.session, "like_or_bookmark")));
+  videos.route("/", createVideoCollaboratorRoutes(createDefaultVideoCollaboratorHost({ session: options.session })));
+  videos.route("/", createVideoAdminMembersRoutes(createDefaultVideoAdminMembersHost({ session: options.session })));
   return videos;
 }
 
