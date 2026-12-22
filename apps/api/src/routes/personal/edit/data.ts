@@ -347,22 +347,27 @@ export function parseDataRows(
   for (let i = 0; i < results.length; i += 1) {
     if (!Object.hasOwn(results, i)) throw new Error("edit_row_invalid");
     const row = results[i];
-    if (row === null || typeof row !== "object" || typeof row.k !== "string") {
+    if (row === null || typeof row !== "object") {
       throw new Error("edit_row_invalid");
     }
-    if (includeArm && !includeArm(row.k)) continue;
-    if (typeof row.j !== "string" || !isJsonColumnWithinBytes(row.j)) {
+    const arm = row.k;
+    if (typeof arm !== "string") {
+      throw new Error("edit_row_invalid");
+    }
+    if (includeArm && !includeArm(arm)) continue;
+    const rawJson = row.j;
+    if (typeof rawJson !== "string" || !isJsonColumnWithinBytes(rawJson)) {
       throw new Error("json_column_invalid");
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(row.j);
+      parsed = JSON.parse(rawJson);
     } catch {
-      throw new Error("json_column_invalid");
+      throw new SyntaxError("json_column_invalid");
     }
-    const list = arms.get(row.k) ?? [];
+    const list = arms.get(arm) ?? [];
     list.push(parsed as Record<string, unknown>);
-    arms.set(row.k, list);
+    arms.set(arm, list);
   }
   return arms;
 }
