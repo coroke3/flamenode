@@ -81,8 +81,11 @@ async function read<T>(
     const raw: unknown = await response.json();
     if (signal.aborted) return UNAVAILABLE;
     if (response.status === 404) {
-      return typeof raw === "object" && raw !== null && "error" in raw &&
-        raw.error === "not_found" && Object.keys(raw).length === 1
+      if (typeof raw !== "object" || raw === null) return UNAVAILABLE;
+      const keys = Object.keys(raw);
+      return keys.length === 1 && keys[0] === "error" &&
+        Object.hasOwn(raw, "error") &&
+        (raw as { error: unknown }).error === "not_found"
         ? { status: "not_found" }
         : UNAVAILABLE;
     }
