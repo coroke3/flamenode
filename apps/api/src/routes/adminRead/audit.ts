@@ -102,17 +102,24 @@ type StagedAuditDiffSummary =
 // belong in the public list DTO. Keep unknown distinct from a real empty
 // diff; CURRENT's malformed-JSON empty result is preserved when admitted.
 export function summarizeStagedAuditListDiff(row: StagedAuditDiffReceipt): StagedAuditDiffSummary {
-  if (row.diff_admitted !== 1) return { status: "unavailable" };
-  const encoder = new TextEncoder();
-  let weight = 128;
-  for (const raw of [row.diff_before, row.diff_after]) {
-    if (raw === null) continue;
-    if (typeof raw !== "string" || raw.includes("\u0000")) return { status: "unavailable" };
-    weight += 6 * encoder.encode(raw).length;
-    if (weight > STAGED_DIFF_ROW_WEIGHT_LIMIT) return { status: "unavailable" };
-  }
   try {
-    const keys = parseAuditDiff(row.diff_before, row.diff_after).changedKeys;
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return { status: "unavailable" };
+    const read = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(row, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    if (read("diff_admitted") !== 1) return { status: "unavailable" };
+    const before = read("diff_before");
+    const after = read("diff_after");
+    const encoder = new TextEncoder();
+    let weight = 128;
+    for (const raw of [before, after]) {
+      if (raw === null) continue;
+      if (typeof raw !== "string" || raw.includes("\u0000")) return { status: "unavailable" };
+      weight += 6 * encoder.encode(raw).length;
+      if (weight > STAGED_DIFF_ROW_WEIGHT_LIMIT) return { status: "unavailable" };
+    }
+    const keys = parseAuditDiff(before as string | null, after as string | null).changedKeys;
     return { status: "known", count: keys.length, keys: keys.slice(0, 6) };
   } catch {
     return { status: "unavailable" };
@@ -142,13 +149,21 @@ const STAGED_AUDIT_METADATA_ROW_BUDGET =
 
 /** Staged decoded identity guard; the SQL safe-integer preflight remains primary. */
 export function isStagedAuditMetadataNumericReceiptSafe(row: unknown): boolean {
-  if (typeof row !== "object" || row === null || Array.isArray(row)) return false;
-  const value = row as Record<string, unknown>;
-  const safeInteger = (candidate: unknown): candidate is number =>
-    typeof candidate === "number" && Number.isSafeInteger(candidate);
-  return safeInteger(value.created_at) &&
-    safeInteger(value.payload_size_bytes) &&
-    (value.expires_at === null || safeInteger(value.expires_at));
+  try {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return false;
+    const read = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(row, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    const safeInteger = (candidate: unknown): candidate is number =>
+      typeof candidate === "number" && Number.isSafeInteger(candidate);
+    const expiresAt = read("expires_at");
+    return safeInteger(read("created_at")) &&
+      safeInteger(read("payload_size_bytes")) &&
+      (expiresAt === null || safeInteger(expiresAt));
+  } catch {
+    return false;
+  }
 }
 
 /** Staged only: decode the exact SQLite bytes, not a provider-replaced TEXT ID.
@@ -464,17 +479,31 @@ export function decodeStagedAuditOperatorFields(row: unknown): StagedAuditOperat
   const unavailable = (): StagedAuditOperatorDecodedFields => ({
     state: "unavailable", name: null, active_x_user_id: null, x_name: null,
   });
-  if (typeof row !== "object" || row === null || Array.isArray(row)) return unavailable();
-  const value = row as Record<string, unknown>;
-  if (value.state === "missing_user" || value.state === "ambiguous" || value.state === "unavailable") {
-    return { state: value.state, name: null, active_x_user_id: null, x_name: null };
+  try {
+    if (typeof row !== "object" || row === null || Array.isArray(row)) return unavailable();
+    const read = (key: string): unknown => {
+      const descriptor = Object.getOwnPropertyDescriptor(row, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    const state = read("state");
+    if (state === "missing_user" || state === "ambiguous" || state === "unavailable") {
+      return { state, name: null, active_x_user_id: null, x_name: null };
+    }
+    if (state !== "known") return unavailable();
+    const name = decodeStagedAuditOperatorTextHex(read("name_hex"));
+    const activeXId = decodeStagedAuditOperatorTextHex(read("active_x_user_id_hex"));
+    const xName = decodeStagedAuditOperatorTextHex(read("x_name_hex"));
+    if (name === undefined || activeXId === undefined || xName === undefined) return unavailable();
+    if (xName !== null && activeXId === null) return unavailable();
+    if ((name !== null && name.includes("\u0000")) ||
+        (activeXId !== null && activeXId.includes("\u0000")) ||
+        (xName !== null && xName.includes("\u0000"))) {
+      return unavailable();
+    }
+    return { state: "known", name, active_x_user_id: activeXId, x_name: xName };
+  } catch {
+    return unavailable();
   }
-  if (value.state !== "known") return unavailable();
-  const name = decodeStagedAuditOperatorTextHex(value.name_hex);
-  const activeXId = decodeStagedAuditOperatorTextHex(value.active_x_user_id_hex);
-  const xName = decodeStagedAuditOperatorTextHex(value.x_name_hex);
-  if (name === undefined || activeXId === undefined || xName === undefined) return unavailable();
-  return { state: "known", name, active_x_user_id: activeXId, x_name: xName };
 }
 
 export const STAGED_AUDIT_OPERATOR_SQL = `WITH input AS MATERIALIZED (SELECT ? AS ids),
