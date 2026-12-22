@@ -85,6 +85,9 @@ export function prepareCollaboratorPermissionIntents(
   const intents = new Map<string, { displayName: string; intent: "on" | "off" }>();
   const duplicateXids = new Set<string>();
   for (const item of canonicalIntents) {
+    if (!item || typeof item !== "object" || typeof item.x_user_id !== "string") {
+      return { ok: false, message: "有効な X ID を指定してください。" };
+    }
     const xid = normalizeXId(item.x_user_id);
     if (!xid || !isCanonicalXId(xid)) {
       return { ok: false, message: "有効な X ID を指定してください。" };
@@ -93,8 +96,9 @@ export function prepareCollaboratorPermissionIntents(
       duplicateXids.add(xid);
       continue;
     }
+    const displayName = typeof item.display_name === "string" ? item.display_name.trim() : "";
     intents.set(xid, {
-      displayName: item.display_name.trim() || `@${xid}`,
+      displayName: displayName || `@${xid}`,
       intent: item.intent,
     });
   }
@@ -116,6 +120,12 @@ export function parseVideoCollaboratorDeleteInput(input: {
 }):
   | { ok: true; videoId: string; xUserId: string }
   | { ok: false; message: string } {
+  if (
+    (input.video_id !== null && input.video_id !== undefined && (typeof input.video_id === "object" || typeof input.video_id === "symbol")) ||
+    (input.x_user_id !== null && input.x_user_id !== undefined && (typeof input.x_user_id === "object" || typeof input.x_user_id === "symbol"))
+  ) {
+    return { ok: false, message: "video_id と有効な X ID が必要です。" };
+  }
   const videoId = String(input.video_id ?? "").trim();
   const rawXId = String(input.x_user_id ?? "").trim();
   // Match upsert/batch body bounds before X-ID normalization or

@@ -77,8 +77,21 @@ export function parseVideoMemberInputs(
   // reject the count before nested validation to protect the Worker CPU budget.
   // Use the existing max-members error text; non-collaboration still returns
   // above without inspecting its optional member payload.
-  if (Array.isArray(parsed) && parsed.length > MAX_VIDEO_MEMBERS) {
-    return { ok: false, message: `合作メンバーは最大${MAX_VIDEO_MEMBERS}人です。` };
+  if (Array.isArray(parsed)) {
+    if (parsed.length > MAX_VIDEO_MEMBERS) {
+      return { ok: false, message: `合作メンバーは最大${MAX_VIDEO_MEMBERS}人です。` };
+    }
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === "object" &&
+        "chapters" in item &&
+        Array.isArray((item as { chapters?: unknown }).chapters) &&
+        (item as { chapters: unknown[] }).chapters.length > 30
+      ) {
+        return { ok: false, message: "メンバーチャプターは最大30件です。" };
+      }
+    }
   }
 
   const result = membersJsonSchema.safeParse(parsed);

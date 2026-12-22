@@ -60,7 +60,7 @@ function assertReadOnlySql(sql: string): void {
       // quoted function identifiers. SA-085 only runs fixed D1 lookup SQL;
       // reject these names even inside literals/comments rather than trying
       // to safely evaluate arbitrary SQLite expressions in this meter.
-      /\b(?:load_extension|writefile)\b/i.test(sql)) {
+      /\b(?:load_extension|writefile|readfile|edit|fts3_tokenizer|pragma_[a-z0-9_]*)\b/i.test(sql)) {
     throw new RangeError(FORBIDDEN);
   }
 }
