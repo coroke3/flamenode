@@ -48,7 +48,7 @@ Next: one unowned READY task per wake (AGENT_PROTOCOL.md Wake decision)
 
 テストは既存suite・fixture・helperを優先し、既存ファイルへの最小限の回帰ケース追加を原則とする。既存テストで受入条件を証明できる場合は新規テストを作らない。重複・同等ケース、証跡だけのtest-only PR、別ファイルへの細分化を避ける。新規ファイルは既存suiteでは必要な契約を検証できない場合に限り、理由・非重複性をPRへ記録する。必須検証・安全性・失敗系カバレッジを削減したり、未実行をPASSにしたりしない。
 
-2026-12-16 集計: 184 MIG / DONE 132 / READY 31 / BLOCKED 21 (71.7% task-count; individual rows authoritative). READYはmainの依存状態であり、稼働中のowner/進捗はopen PRのwork-itemを確認する。
+2026-12-22 集計: 184 MIG / DONE 133 / READY 30 / BLOCKED 21 (72.3% task-count; individual rows authoritative). READYはmainの依存状態であり、稼働中のowner/進捗はopen PRのwork-itemを確認する。
 
 - 1 iteration = exactly 1 MIG task
 - 原則 1 task = 1 short-lived branch = 1 PR = 1 squash merge
@@ -378,7 +378,7 @@ Phase 5 の各 task は PR で merge 済みだが Work Order の受入を満た�
 | MIG-0641 | terms acceptance + onboarding APIs (SA-074..076, onboarding complete) | DONE | MIG-0602 |
 | MIG-0642 | admin ops writes B: terms versions, editable fields, notifications (SA-045..049, SA-051..055) | DONE | MIG-0602 |
 | MIG-0643 | admin ops writes C: static rebuild admin, YouTube resync, visibility repair (SA-050, SA-069..073, SA-106) | DONE | MIG-0602 |
-| MIG-0644 | admin X merge APIs (SA-092..097, SA-110) | READY | MIG-0602, MIG-0618 |
+| MIG-0644 | admin X merge APIs (SA-092..097, SA-110) | DONE | MIG-0602, MIG-0618 |
 | MIG-0645 | legacy import Route Handler (RH-002) | READY | MIG-0602, MIG-0631 |
 | MIG-0646 | media Route Handlers (RH-023..025) | DONE | MIG-0602, MIG-0631 |
 | MIG-0647 | public event staff Route Handler (RH-027, RH-028) | DONE | MIG-0602, MIG-0631 |
