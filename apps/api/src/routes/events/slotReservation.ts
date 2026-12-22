@@ -250,12 +250,13 @@ function slotCombinedWriteGuard(feature: WriteFeatureKey): MiddlewareHandler<App
       if (row.invalid_exception_until === 1) {
         return writeGuardDenyResponse(c, "db_unavailable", 503);
       }
-      const exceptionFeaturesJson = row.exception_feature_state < 0
-        ? "!"
-        : row.exception_feature_state === 1 ? JSON.stringify([feature]) : "[]";
-      const disabledFeaturesJson = row.disabled_feature_state < 0
-        ? "!"
-        : row.disabled_feature_state === 1 ? JSON.stringify([feature]) : "[]";
+      const normalizeGuardFeatureState = (state: unknown): string => {
+        if (state === 0) return "[]";
+        if (state === 1) return JSON.stringify([feature]);
+        return "!";
+      };
+      const exceptionFeaturesJson = normalizeGuardFeatureState(row.exception_feature_state);
+      const disabledFeaturesJson = normalizeGuardFeatureState(row.disabled_feature_state);
       const cost = evaluateCostGuardCore({
         feature,
         operationMode: row.invalid_operation_mode === 1 ? null : row.operation_mode,
@@ -365,15 +366,18 @@ async function readSlotJsonBody(
   const declared = request.headers.get("content-length");
   let declaredLength = 0;
   if (declared !== null) {
-    const length = Number(declared);
-    if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
-      if (request.body && !request.bodyUsed) {
-        try { void request.body.cancel().catch(() => undefined); } catch { /* best effort */ }
+    const trimmed = declared.trim();
+    if (/^[0-9]+$/.test(trimmed)) {
+      const length = Number(trimmed);
+      if (!Number.isSafeInteger(length) || length > MAX_ADMIN_JSON_BODY_BYTES) {
+        if (request.body && !request.bodyUsed) {
+          try { void request.body.cancel().catch(() => undefined); } catch { /* best effort */ }
+        }
+        return { kind: "too_large" };
       }
-      return { kind: "too_large" };
-    }
-    if (Number.isInteger(length) && length > 0) {
-      declaredLength = length;
+      if (length > 0) {
+        declaredLength = length;
+      }
     }
   }
   if (!request.body) {

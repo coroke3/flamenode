@@ -45,8 +45,15 @@ export function buildSlotAtomicAuditPlan<
     after: Record<string, unknown>;
   }> = [];
   for (const mutation of mutations) {
-    if (mutation.rows.length === 0) continue;
-    for (const row of mutation.rows) {
+    if (!Array.isArray(mutation.rows) || mutation.rows.length === 0) continue;
+    for (let index = 0; index < mutation.rows.length; index += 1) {
+      if (!Object.hasOwn(mutation.rows, index)) {
+        throw new Error("slot_mutation_invalid_row");
+      }
+      const row = mutation.rows[index];
+      if (!row || typeof row !== "object" || typeof row.id !== "string" || row.id.length === 0) {
+        throw new Error("slot_mutation_invalid_row");
+      }
       if (!Number.isSafeInteger(row.version) || row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER) {
         throw new Error("slot_mutation_invalid_version");
       }
@@ -55,15 +62,15 @@ export function buildSlotAtomicAuditPlan<
       }
       auditedIds.add(row.id);
     }
+    const definedPatch = Object.fromEntries(
+      Object.entries(mutation.patch).filter(([, value]) => value !== undefined),
+    );
     updates.push({
       rows: mutation.rows,
       patch: mutation.patch,
       statusGuard: mutation.statusGuard,
       expectedChanges: mutation.rows.length,
     });
-    const definedPatch = Object.fromEntries(
-      Object.entries(mutation.patch).filter(([, value]) => value !== undefined),
-    );
     for (const row of mutation.rows) {
       auditDeltas.push({
         targetId: row.id,
@@ -71,6 +78,7 @@ export function buildSlotAtomicAuditPlan<
         after: {
           ...row,
           ...definedPatch,
+          id: row.id,
           updated_at: now,
           version: row.version + 1,
         },

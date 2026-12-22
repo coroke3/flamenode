@@ -22,6 +22,19 @@ export type OpsChannelWebhookStatement = Readonly<{
   row: typeof notificationOutbox.$inferSelect;
 }>;
 
+const ALLOWED_OPS_WEBHOOK_TARGETS = new Set<OpsWebhookTarget>(["account", "event", "system"]);
+const FORBIDDEN_PAYLOAD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isSafePlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PAYLOAD_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
 export async function buildOpsChannelWebhookStatement(
   db: ServerCoreDb,
   input: {
@@ -34,12 +47,35 @@ export async function buildOpsChannelWebhookStatement(
     recipientExists?: boolean;
   },
 ): Promise<OpsChannelWebhookStatement> {
+  if (!ALLOWED_OPS_WEBHOOK_TARGETS.has(input.target)) {
+    throw new Error("ops_webhook_invalid_target");
+  }
+  if (!isSafePlainRecord(input.payload)) {
+    throw new Error("ops_webhook_invalid_payload");
+  }
+  if (typeof input.dedupeKey !== "string") {
+    throw new Error("ops_webhook_invalid_dedupe_key");
+  }
   const payload = {
     ...input.payload,
     webhook_target: input.target,
     thread_name: sanitizeDiscordThreadName(input.threadName, `[通知] ${input.target}`),
   };
+  let payloadJson: string;
+  try {
+    const serialized = JSON.stringify(payload);
+    if (typeof serialized !== "string") {
+      throw new Error("ops_webhook_payload_not_serializable");
+    }
+    payloadJson = serialized;
+  } catch {
+    throw new Error("ops_webhook_payload_not_serializable");
+  }
   assertValidWebhookPayload("discord_webhook", payload);
+  const createdAt = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0) {
+    throw new Error("ops_webhook_invalid_timestamp");
+  }
   const recipientId = input.recipientExists !== undefined
     ? (input.recipientExists ? input.actorUserId : null)
     : ((
@@ -49,7 +85,7 @@ export async function buildOpsChannelWebhookStatement(
     id: crypto.randomUUID(),
     recipient_user_id: recipientId,
     type: "discord_webhook",
-    payload_json: JSON.stringify(payload),
+    payload_json: payloadJson,
     delivery_route: "channel",
     correlation_id: null,
     status: "pending",
@@ -62,7 +98,7 @@ export async function buildOpsChannelWebhookStatement(
     processed_at: null,
     event_id: input.eventId ?? null,
     dedupe_key: input.dedupeKey.trim() || null,
-    created_at: Math.floor(Date.now() / 1000),
+    created_at: createdAt,
   };
   return {
     statement: db.insert(notificationOutbox).values(row).onConflictDoNothing(),

@@ -16,7 +16,7 @@ export const SlotReserveBodySchema = z.object({
   display_name: z.string().trim().min(1).max(80),
   // FormData supplies strings in CURRENT; JSON additionally allows finite numbers.
   // Exclude booleans, which z.coerce.number would accidentally convert to 0/1.
-  consecutive_count: z.union([z.string(), z.number()])
+  consecutive_count: z.union([z.string().trim().regex(/^[1-9][0-9]*$/), z.number()])
     .pipe(z.coerce.number().int().min(1).max(MAX_RESERVATION_COUNT))
     .default(1),
   operator_override: operatorOverride,
@@ -32,7 +32,7 @@ export type SlotExtendBody = z.infer<typeof SlotExtendBodySchema>;
 
 /** POST /api/events/:eventId/slot-groups/merge (SA-068). */
 export const SlotMergeBodySchema = z.object({
-  gap_slot_id: z.string().trim().min(1),
+  gap_slot_id: z.string().trim().min(1).max(128),
   display_name: z.string().trim().min(1).max(80),
   operator_override: operatorOverride,
 });
@@ -43,7 +43,9 @@ export const SlotReleaseBodySchema = z.object({}).strict();
 
 /** CURRENT formFlag(formData, "operator_override") exact true-value set. */
 export function isSlotOperatorOverrideRequested(value: string | boolean | undefined): boolean {
-  const normalized = String(value ?? "").trim().toLowerCase();
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase();
   return normalized === "1" || normalized === "true" || normalized === "on";
 }
 

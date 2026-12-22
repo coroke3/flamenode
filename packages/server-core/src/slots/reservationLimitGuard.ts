@@ -72,11 +72,15 @@ export function decodeLogicalReservationCount(value: unknown): number {
 }
 
 export function decodeLogicalReservationCountRows(rows: unknown): number {
-  if (!Array.isArray(rows) || rows.length !== 1 || !rows[0] ||
-      typeof rows[0] !== "object" || Array.isArray(rows[0])) {
+  if (!Array.isArray(rows) || rows.length !== 1) {
     throw new Error("slot_reservation_count_unavailable");
   }
-  const field = Object.getOwnPropertyDescriptor(rows[0], "reservation_count");
+  const firstSlot = Object.getOwnPropertyDescriptor(rows, "0");
+  const firstRow = firstSlot && "value" in firstSlot ? firstSlot.value : undefined;
+  if (!firstRow || typeof firstRow !== "object" || Array.isArray(firstRow)) {
+    throw new Error("slot_reservation_count_unavailable");
+  }
+  const field = Object.getOwnPropertyDescriptor(firstRow, "reservation_count");
   return decodeLogicalReservationCount(field && "value" in field ? field.value : undefined);
 }
 

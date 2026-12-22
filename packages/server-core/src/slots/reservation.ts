@@ -621,6 +621,7 @@ function areSlotsInSamePart<T extends { start_time: number | null; sort_order?: 
   gapSec = DEFAULT_PART_GAP_SEC,
 ): boolean {
   if (prev.start_time != null && next.start_time != null) {
+    if (!Number.isFinite(prev.start_time) || !Number.isFinite(next.start_time)) return false;
     if (next.start_time < prev.start_time) return false;
     if (jstDayBucket(prev.start_time) !== jstDayBucket(next.start_time)) return false;
     return next.start_time - prev.start_time <= normalizeGapSec(gapSec);
@@ -1007,6 +1008,9 @@ export async function reserveSlotCore(
     operator_override: boolean;
   },
 ): Promise<SlotMutationOutcome> {
+  if (!Number.isSafeInteger(input.consecutive_count) || input.consecutive_count < 1) {
+    return failOutcome(400, "入力エラー");
+  }
   const snapshot = await loadReserveSnapshot(rawDb, {
     eventId: input.eventId,
     slotId: input.slotId,
