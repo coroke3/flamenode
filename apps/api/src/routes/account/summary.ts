@@ -217,7 +217,13 @@ accountSummaryRoutes.get("/", async (c) => {
   if (unavailable) return respond(c, { loggedIn: false, unavailable: true }, 503);
   if (!user || user.is_banned === 1) return respond(c, { loggedIn: false });
 
-  const db = c.env.DB;
+  let db: D1Database | undefined;
+  try {
+    db = c.env?.DB;
+  } catch {
+    return respond(c, { loggedIn: false, unavailable: true }, 503);
+  }
+  if (!db) return respond(c, { loggedIn: false, unavailable: true }, 503);
   let rows: SqlRow[];
   try {
     rows = await loadXRows(db, user.id);

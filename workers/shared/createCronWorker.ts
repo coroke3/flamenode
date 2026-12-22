@@ -91,7 +91,12 @@ function healthResponse<Env extends CronWorkerEnv>(
     );
   }
 
-  const commit = env.BUILD_COMMIT_SHA?.trim();
+  let commit: string | undefined;
+  try {
+    commit = env.BUILD_COMMIT_SHA?.trim();
+  } catch {
+    commit = undefined;
+  }
   if (!commit || !/^[0-9a-f]{40}$/i.test(commit)) {
     return new Response(
       headOnly

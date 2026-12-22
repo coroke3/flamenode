@@ -114,12 +114,13 @@ function sanitizeRestoreError(
       ? error.message
       : String(error);
 
-  return raw
-    .replace(
-      /(token|secret|authorization|cookie)\s*[:=]\s*[^\s,;]+/gi,
-      "$1=[REDACTED]",
-    )
-    .slice(0, 1000);
+  const redacted = raw.replace(
+    /(token|secret|password|credential|authorization|cookie|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi,
+    "$1=[REDACTED]",
+  );
+  if (redacted.length <= 1000) return redacted;
+  const clipped = redacted.slice(0, 1000);
+  return /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
 }
 
 async function persistFailedRestoreRun(args: {

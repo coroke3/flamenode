@@ -71,14 +71,15 @@ export function YoutubeChannelPicker({
   };
 
   const display = value.trim();
+  const safeDisplayHref = display ? normalizeYoutubeChannelInput(display) : null;
 
   return (
     <div className={"ychan-root"}>
       <input type="hidden" name={name} value={value} />
       <div className={"ychan-summary"}>
-        {display ? (
+        {safeDisplayHref ? (
           <a
-            href={display}
+            href={safeDisplayHref}
             target="_blank"
             rel="noopener noreferrer"
             className={"ychan-currentLink"}

@@ -20,7 +20,16 @@ const NOT_FOUND_CACHE_CONTROL = "public, max-age=60";
 function decodePathSegment(raw: string | undefined): string | null {
   try {
     const value = decodeURIComponent(raw ?? "").trim();
-    return value.length > 0 && value.length <= 128 ? value : null;
+    if (
+      value.length === 0 ||
+      value.length > 128 ||
+      value === "." ||
+      value === ".." ||
+      /[\/\\?#%\x00-\x1F\x7F]/.test(value)
+    ) {
+      return null;
+    }
+    return value;
   } catch {
     return null;
   }

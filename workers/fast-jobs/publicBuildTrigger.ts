@@ -171,8 +171,12 @@ export async function checkAndTriggerPublicBuild(
   try {
     const response = await fetchFn(hookUrl, { method: "POST", signal: options?.signal });
     status = response.status;
-    if (response.ok) {
-      return { decision: "trigger", triggered: true, hookFailed: false, d1_changes: 1 };
+    try {
+      if (response.ok) {
+        return { decision: "trigger", triggered: true, hookFailed: false, d1_changes: 1 };
+      }
+    } finally {
+      await response.body?.cancel().catch(() => {});
     }
   } catch (error) {
     failure = error;

@@ -28,6 +28,7 @@ export async function buildOpsChannelWebhookStatement(
     target: OpsWebhookTarget;
     threadName: string;
     actorUserId: string;
+    recipientVerified?: boolean;
     payload: Record<string, unknown>;
     dedupeKey: string;
   },
@@ -38,12 +39,13 @@ export async function buildOpsChannelWebhookStatement(
     thread_name: sanitizeDiscordThreadName(input.threadName, `[通知] ${input.target}`),
   };
   assertValidWebhookPayload("discord_webhook", payload);
-  const recipient = (
-    await db.select({ id: users.id }).from(users).where(eq(users.id, input.actorUserId)).limit(1)
-  )[0];
+  const recipientId =
+    input.recipientVerified !== undefined
+      ? (input.recipientVerified ? input.actorUserId : null)
+      : ((await db.select({ id: users.id }).from(users).where(eq(users.id, input.actorUserId)).limit(1))[0]?.id ?? null);
   const row: typeof notificationOutbox.$inferSelect = {
     id: crypto.randomUUID(),
-    recipient_user_id: recipient?.id ?? null,
+    recipient_user_id: recipientId,
     type: "discord_webhook",
     payload_json: JSON.stringify(payload),
     delivery_route: "channel",

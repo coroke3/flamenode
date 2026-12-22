@@ -105,7 +105,7 @@ export async function listSpreadsheetCatalog(
   db: D1Database | undefined,
   now = Date.now(),
 ): Promise<Catalog> {
-  if (catalog && now - catalog.cachedAt < CACHE_TTL_MS) return catalog;
+  if (catalog && now >= catalog.cachedAt && now - catalog.cachedAt < CACHE_TTL_MS) return catalog;
   const result = await getSpreadsheetDb(db).prepare(TABLE_NAMES_SQL).all<{ name: string }>();
   const dbNames = (result.results ?? []).map((r) => r.name);
   const tables = buildSpreadsheetTableDefs(dbNames, SPREADSHEET_SCHEMA_TABLES);
@@ -137,7 +137,7 @@ export async function resolveSpreadsheetTableContext(
   if (!def) throw new SpreadsheetError(SPREADSHEET_ERROR.UNKNOWN_TABLE);
 
   const hit = contextCache.get(def.table);
-  if (hit && now - hit.cachedAt < CACHE_TTL_MS) return hit.ctx;
+  if (hit && now >= hit.cachedAt && now - hit.cachedAt < CACHE_TTL_MS) return hit.ctx;
 
   const result = await getSpreadsheetDb(db)
     .prepare(TABLE_COLUMNS_SQL)

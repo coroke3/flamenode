@@ -325,6 +325,7 @@ function normalizePublicEvent(value: unknown): StaticPublicEvent | null {
 function normalizeRelatedVideo(value: unknown): StaticRelatedVideo | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
+  if (row.visibility_status != null && !isPublicVideoDirect(row.visibility_status)) return null;
   const id = normalizeString(row.id);
   const title = normalizeString(row.title);
   const displayName = normalizeString(row.display_name);

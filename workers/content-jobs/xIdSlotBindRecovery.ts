@@ -575,13 +575,7 @@ async function bindOneRequest(
     await markComplete(env, request, now, metrics);
     return { complete: true, bound: 0 };
   }
-  if (
-    env.d1Budget &&
-    env.d1Budget.statements + X_ID_SLOT_BIND_RECOVERY_BATCH_RESERVE >
-      D1_QUERY_SOFT_LIMIT
-  ) {
-    return { complete: false, bound: 0 };
-  }
+  // Exact statement budget check runs below after grouping candidate slots by event.
 
   const attemptAfter = {
     ...request,
@@ -609,6 +603,17 @@ async function bindOneRequest(
     const eventRows = byEvent.get(row.event_id) ?? [];
     eventRows.push(row);
     byEvent.set(row.event_id, eventRows);
+  }
+  let estimatedChunks = 0;
+  for (const eventRows of byEvent.values()) {
+    estimatedChunks += Math.ceil(eventRows.length / X_ID_SLOT_BIND_RECOVERY_MAX_ATOMIC_ROWS);
+  }
+  const estimatedStatements = 2 + estimatedChunks * 2 + 1 + 2;
+  if (
+    env.d1Budget &&
+    env.d1Budget.statements + estimatedStatements > D1_QUERY_SOFT_LIMIT
+  ) {
+    return { complete: false, bound: 0 };
   }
   let bound = 0;
   for (const eventRows of byEvent.values()) {

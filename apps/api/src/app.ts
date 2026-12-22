@@ -25,6 +25,10 @@ import { xidRoutes } from "./routes/xid/index.ts";
 import { createSpreadsheetReadRoutes } from "./routes/admin/spreadsheet/read.ts";
 
 export const app = new Hono<AppEnv>();
+app.onError((_error, c) => {
+  c.header("Cache-Control", "private, no-store");
+  return c.json({ error: "internal_error" }, 500);
+});
 
 // URL + method match CURRENT app/api/** (FILE_MIGRATION_MATRIX RH-017/018/026/029).
 app.route("/api/health", healthRoutes);

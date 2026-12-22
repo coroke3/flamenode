@@ -1,4 +1,6 @@
 import type { StaticRelatedVideo } from "./videoDetailCore.ts";
+import { normalizePublicProfileXId } from "./publicProfileXId.ts";
+import { isPublicVideoListable } from "./visibility.ts";
 import {
   normalizeCoercedString as normalizeNullableString,
   normalizeNullableUnix,
@@ -31,6 +33,7 @@ export const EMPTY_RANDOM_VIDEO_POOL: RandomVideoPool = {
 function normalizeRelatedItem(value: unknown): StaticRelatedVideo | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
+  if (row.visibility_status != null && !isPublicVideoListable(row.visibility_status)) return null;
   const id = normalizeTrimmedString(row.id);
   const title = normalizeTrimmedString(row.title);
   const displayName = normalizeTrimmedString(row.display_name);
@@ -44,7 +47,7 @@ function normalizeRelatedItem(value: unknown): StaticRelatedVideo | null {
     youtube_video_id: normalizeNullableString(row.youtube_video_id),
     display_name: displayName,
     icon_url: normalizeNullableString(row.icon_url),
-    creator_x_user_id: normalizeNullableString(row.creator_x_user_id),
+    creator_x_user_id: normalizePublicProfileXId(row.creator_x_user_id),
     primary_event_id: normalizeNullableString(row.primary_event_id),
     scheduled_time: scheduledTime,
   };

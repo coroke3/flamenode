@@ -20,12 +20,13 @@ import { loadPublicSnapshot } from "../../lib/publicSnapshot.ts";
 export const publicListRoutes = new Hono<AppEnv>();
 
 const CACHE_CONTROL = "public, max-age=60, s-maxage=120, stale-while-revalidate=300";
+const MAX_PUBLIC_EVENT_PAGE = 200;
 
 publicListRoutes.get("/", async (c) => {
   const limited = checkPublicApiRateLimit(c.req.raw, "/api/events");
   if (limited) return limited;
 
-  const page = parseBoundedPositiveInt(c.req.query("page"), 1);
+  const page = parseBoundedPositiveInt(c.req.query("page"), 1, MAX_PUBLIC_EVENT_PAGE);
   const limit = parseBoundedPositiveInt(
     c.req.query("limit"),
     60,

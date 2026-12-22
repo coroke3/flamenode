@@ -74,9 +74,10 @@ function mustRedact(key: string): boolean {
 
 function sanitizeValue(value: unknown, maxFieldLength: number): unknown {
   if (typeof value === "string") {
-    return value.length > maxFieldLength
-      ? value.slice(0, maxFieldLength) + "…[truncated]"
-      : value;
+    if (value.length <= maxFieldLength) return value;
+    const clipped = value.slice(0, maxFieldLength);
+    const safe = /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+    return safe + "…[truncated]";
   }
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeValue(item, maxFieldLength));
@@ -120,6 +121,7 @@ export function computeChangedKeys(
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
   const changed: string[] = [];
   for (const key of keys) {
+    if (Object.is(before[key], after[key])) continue;
     // JSON を介して比較 (undefined / 型違いも吸収)
     if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) {
       changed.push(key);
@@ -147,6 +149,7 @@ export function buildInversePatch(
   const allKeys = new Set([...Object.keys(before), ...Object.keys(after)]);
 
   for (const key of allKeys) {
+    if (Object.is(before[key], after[key])) continue;
     if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) {
       // before の値で上書きすれば戻る
       patch[key] = before[key] ?? null;

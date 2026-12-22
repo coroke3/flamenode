@@ -98,7 +98,7 @@ export interface EventExportSnapshot {
 }
 
 function youtubeUrl(id: string | null): string | null {
-  return id ? `https://www.youtube.com/watch?v=${id}` : null;
+  return id ? `https://www.youtube.com/watch?v=${encodeURIComponent(id)}` : null;
 }
 
 function youtubeThumbnail(
@@ -106,7 +106,7 @@ function youtubeThumbnail(
   size: "medium" | "large",
 ): string | null {
   if (!id) return null;
-  return `https://i.ytimg.com/vi/${id}/${
+  return `https://i.ytimg.com/vi/${encodeURIComponent(id)}/${
     size === "large" ? "maxresdefault" : "mqdefault"
   }.jpg`;
 }

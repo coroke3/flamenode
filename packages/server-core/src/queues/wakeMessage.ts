@@ -8,6 +8,14 @@ import {
   type QueueWakeSource,
 } from "./wakeBudget.ts";
 
+const ALLOWED_WAKE_MESSAGE_KEYS = new Set([
+  "version",
+  "kind",
+  "source",
+  "requested_at",
+  "trace_id",
+]);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -75,15 +83,8 @@ export function parseQueueWakeMessage(
   };
 
   // Reject payloads that accidentally include business fields.
-  const allowed = new Set([
-    "version",
-    "kind",
-    "source",
-    "requested_at",
-    "trace_id",
-  ]);
   for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) return null;
+    if (!ALLOWED_WAKE_MESSAGE_KEYS.has(key)) return null;
   }
 
   return message;

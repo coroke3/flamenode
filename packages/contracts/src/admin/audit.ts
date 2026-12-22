@@ -19,7 +19,7 @@ export type AuditSettingsPatch = z.infer<typeof AuditSettingsPatchSchema>;
  * Matches CURRENT src/lib/actions/audit-admin.ts dryRunSchema.
  */
 export const AuditDryRunSchema = z.object({
-  audit_id: z.string().trim().min(1),
+  audit_id: z.string().trim().min(1).max(128),
   reason: z.string().trim().min(1).max(500),
 });
 

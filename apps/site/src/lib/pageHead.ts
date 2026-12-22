@@ -79,7 +79,7 @@ export function buildSiteJsonLd(origin: string = siteOrigin()): Record<string, u
 }
 
 export function serializeJsonLd(value: unknown): string {
-  return JSON.stringify(value).replace(/</g, "\\u003c");
+  return (JSON.stringify(value) ?? "null").replace(/</g, "\\u003c");
 }
 
 /** CURRENT `(public)/layout.tsx`: the GA4 tag exists only when the measurement id is configured. */

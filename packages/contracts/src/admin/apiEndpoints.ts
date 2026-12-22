@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /** MIG-0602 SA-007: POST /api/admin/api-endpoints body. */
 export const ApiEndpointCreateBodySchema = z.object({
-  event_id: z.string().optional(),
+  event_id: z.string().max(128).optional(),
 });
 export type ApiEndpointCreateBody = z.infer<typeof ApiEndpointCreateBodySchema>;
 

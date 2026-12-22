@@ -60,8 +60,8 @@ export async function recalcScoreForVideoIds(
   }
 
   const now = Math.floor(Date.now() / 1000);
+  let processed = 0;
   try {
-    let processed = 0;
     for (
       let offset = 0;
       offset < uniqueIds.length;
@@ -125,11 +125,11 @@ export async function recalcScoreForVideoIds(
       }),
     );
     return {
-      processed: 0,
+      processed,
       failed: 1,
       skipped: 0,
       external_api_calls: 0,
-      d1_changes: 0,
+      d1_changes: processed,
       retry_count: 0,
       quota_stopped: false,
       quota_stop_reason: null,

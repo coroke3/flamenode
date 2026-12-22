@@ -45,6 +45,7 @@ async function readTermsBody(request: Request): Promise<
 > {
   const length = request.headers.get("content-length");
   if (length !== null && Number(length) > MAX_TERMS_REQUEST_BYTES) {
+    await request.body?.cancel().catch(() => undefined);
     return { kind: "too_large" };
   }
   if (!request.body) return { kind: "invalid" };

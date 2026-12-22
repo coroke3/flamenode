@@ -10,6 +10,12 @@ import {
 /** Web と Worker が共有する blocked-entities manifest の R2 読み書き。 */
 
 export const MANIFEST_PUT_MAX_RETRIES = 3;
+const NON_RETRYABLE_MANIFEST_ERRORS = new Set([
+  "public_visibility_manifest_malformed",
+  "public_visibility_manifest_too_large",
+  "public_visibility_manifest_precondition_failed",
+  "public_visibility_fence_token_mismatch",
+]);
 
 /** Structural subset of R2PutOptions so the core does not depend on workers-types globals. */
 export type VisibilityManifestPutOptions = {

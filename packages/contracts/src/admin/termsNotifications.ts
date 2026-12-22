@@ -43,8 +43,8 @@ export const AdminTermsReacceptBroadcastBodySchema = z.object({
 
 /** SA-049: CURRENT read both lists with FormData.getAll(). */
 export const AdminEditableFieldsBodySchema = z.object({
-  default_editable_fields: z.array(z.string()).optional(),
-  upcoming_editable_fields: z.array(z.string()).optional(),
+  default_editable_fields: z.array(z.string().max(128)).max(64).optional(),
+  upcoming_editable_fields: z.array(z.string().max(128)).max(64).optional(),
 });
 
 /** SA-046; `id` is the path id. The body may be omitted entirely. */

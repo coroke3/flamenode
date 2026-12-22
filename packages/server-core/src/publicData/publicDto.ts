@@ -167,14 +167,18 @@ function collectForbiddenPublicKeys(
   path: string,
   violations: ForbiddenPublicKeyViolation[],
   limit: number,
+  seen: WeakSet<object> = new WeakSet(),
 ): void {
   if (
     violations.length >= limit ||
     value === null ||
-    value === undefined
+    value === undefined ||
+    typeof value !== "object"
   ) {
     return;
   }
+  if (seen.has(value)) return;
+  seen.add(value);
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index += 1) {
       collectForbiddenPublicKeys(
@@ -182,25 +186,26 @@ function collectForbiddenPublicKeys(
         `${path}[${index}]`,
         violations,
         limit,
+        seen,
       );
       if (violations.length >= limit) return;
     }
     return;
   }
-  if (typeof value !== "object") return;
 
-  for (const [key, nested] of Object.entries(
-    value as Record<string, unknown>,
-  )) {
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
     if (FORBIDDEN_PUBLIC_KEYS.has(key)) {
       violations.push({ path: `${path}.${key}`, key });
       if (violations.length >= limit) return;
     }
     collectForbiddenPublicKeys(
-      nested,
+      record[key],
       `${path}.${key}`,
       violations,
       limit,
+      seen,
     );
     if (violations.length >= limit) return;
   }

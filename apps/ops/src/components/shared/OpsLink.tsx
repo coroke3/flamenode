@@ -17,5 +17,10 @@ export function OpsLink({ href, className, children, "aria-current": current,
   "aria-label": label, style }: OpsLinkProps): React.ReactElement {
   const props = { className, "aria-current": current, "aria-label": label, style, children };
   const local = /^\/(?:admin|manage)(?:\/|[?#]|$)/.test(href);
-  return local ? <Link to={href} {...props} /> : <a href={href} {...props} />;
+  if (local) return <Link to={href} {...props} />;
+  const safeExternal = /^\/(?!\/)/.test(href) || /^https?:\/\//i.test(href);
+  if (!safeExternal) {
+    return <span className={className} aria-label={label} style={style}>{children}</span>;
+  }
+  return <a href={href} {...props} />;
 }

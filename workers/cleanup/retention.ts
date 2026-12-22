@@ -82,6 +82,12 @@ export function shouldRetryCleanupError(
     return { shouldRetry: false, reason: "schema_error" };
   }
   if (
+    message.includes("d1_query_budget_exceeded") ||
+    message.includes("disallowed_in_budgeted_worker")
+  ) {
+    return { shouldRetry: false, reason: "budget_error" };
+  }
+  if (
     message.includes("too many") ||
     message.includes("rate") ||
     message.includes("timeout") ||

@@ -47,6 +47,6 @@ export const AdminVisibilityRepairResultSchema = z.object({
 /** MIG-0643 U02 SA-069: CURRENT FormData fields as bounded JSON. */
 export const AdminStaticBackfillBodySchema = z.object({
   kind: z.enum(["video_v2", "user_profile", "event_crew"]),
-  mode: z.string().optional().default("continue"),
+  mode: z.string().max(32).optional().default("continue"),
   cursor: z.string().trim().max(128).optional().default(""),
 });

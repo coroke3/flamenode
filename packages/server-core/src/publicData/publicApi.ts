@@ -16,7 +16,7 @@ function getClientKey(request: Request, endpoint: string): string {
     ?.split(",", 1)[0]
     ?.trim();
   const ip = connectingIp || forwarded || "unknown";
-  return `${endpoint}:${ip.slice(0, 128)}`;
+  return `${endpoint.slice(0, 128)}:${ip.slice(0, 128)}`;
 }
 
 function cleanupRateLimitBuckets(now: number): void {
@@ -52,6 +52,13 @@ export function checkPublicApiRateLimit(
   const key = getClientKey(request, endpoint);
   let bucket = rateLimitBuckets.get(key);
   if (!bucket || now - bucket.windowStart >= RATE_LIMIT_WINDOW_SECONDS) {
+    if (!bucket && rateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS) {
+      for (const [candidateKey, candidate] of rateLimitBuckets) {
+        if (now - candidate.windowStart >= RATE_LIMIT_WINDOW_SECONDS) {
+          rateLimitBuckets.delete(candidateKey);
+        }
+      }
+    }
     if (!bucket && rateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS) {
       return rateLimitedResponse(RATE_LIMIT_WINDOW_SECONDS);
     }
@@ -111,8 +118,7 @@ export function parseBoundedPositiveInt(
 
 const PUBLIC_API_UTF8_ENCODER = new TextEncoder();
 
-async function bodyEtag(body: string): Promise<string> {
-  const bytes = PUBLIC_API_UTF8_ENCODER.encode(body);
+async function bytesEtag(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hex = Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -136,12 +142,14 @@ export async function publicJsonBodyResponse(
   cacheControl: string,
   status = 200,
 ): Promise<Response> {
-  const etag = await bodyEtag(body);
+  const bytes = PUBLIC_API_UTF8_ENCODER.encode(body);
+  const etag = await bytesEtag(bytes);
   const headers = { "Cache-Control": cacheControl, ETag: etag };
-  if (status === 200 && etagMatches(request, etag)) {
+  const isConditionalMethod = request.method === "GET" || request.method === "HEAD";
+  if (status === 200 && isConditionalMethod && etagMatches(request, etag)) {
     return new Response(null, { status: 304, headers });
   }
-  return new Response(body, {
+  return new Response(bytes, {
     status,
     headers: { ...headers, "Content-Type": "application/json" },
   });

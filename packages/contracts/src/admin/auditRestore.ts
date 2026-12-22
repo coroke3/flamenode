@@ -5,9 +5,9 @@ import { z } from "zod";
  * Keep the FormData field names and coerce semantics for Hono JSON requests.
  */
 export const AuditRestoreSchema = z.object({
-  audit_id: z.string().trim().min(1),
+  audit_id: z.string().trim().min(1).max(128),
   reason: z.string().trim().min(1).max(500),
-  confirm_text: z.string().trim().optional(),
+  confirm_text: z.string().trim().max(64).optional(),
   // A conflict override is a destructive, explicitly confirmed operation.
   // CURRENT's FormData checkbox supplies literal "0"/"1"; Hono JSON also
   // accepts numeric 0/1. Generic numeric coercion would additionally turn

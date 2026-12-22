@@ -160,7 +160,7 @@ export async function loadR2PrebuiltHtml(
     // GET must instead supply an actual unlocked stream, even for HEAD.
     if (!(body instanceof ReadableStream) || body.locked ||
         typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 ||
-        typeof contentType !== "string" || !/^text\/html(?:\s*;|$)/i.test(contentType)) {
+        typeof contentType !== "string" || !/^text\/html(?:[ \t]*;|$)/i.test(contentType)) {
       return rejectCorruptObject();
     }
     stale = meta.generation !== decision.generation;

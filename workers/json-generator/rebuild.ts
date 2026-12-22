@@ -1613,7 +1613,10 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
   } catch (error) {
     if (mayDeletePendingOnFailure) {
       try {
-        await env.R2.delete(pendingPostingArtifacts.map((artifact) => artifact.objectKey));
+        const keys = pendingPostingArtifacts.map((artifact) => artifact.objectKey);
+        for (let offset = 0; offset < keys.length; offset += 1000) {
+          await env.R2.delete(keys.slice(offset, offset + 1000));
+        }
       } catch (cleanupError) {
         console.warn(
           JSON.stringify({
@@ -1640,7 +1643,10 @@ async function rebuildSearchIndexLite(env: Env, signal?: RebuildSignal): Promise
   } catch (error) {
     if (mayDeletePendingOnFailure) {
       try {
-        await env.R2.delete(pendingPostingArtifacts.map((artifact) => artifact.objectKey));
+        const keys = pendingPostingArtifacts.map((artifact) => artifact.objectKey);
+        for (let offset = 0; offset < keys.length; offset += 1000) {
+          await env.R2.delete(keys.slice(offset, offset + 1000));
+        }
       } catch (cleanupError) {
         console.warn(
           JSON.stringify({

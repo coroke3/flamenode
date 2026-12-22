@@ -7,9 +7,14 @@ const MAX_ERROR_SUMMARY_LENGTH = 320;
 
 const REDACTION_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
+  [/\bBasic\s+[A-Za-z0-9._~+/=-]+/gi, "Basic [REDACTED]"],
   [
-    /\b((?:(?:refresh|access|id|client|oauth|bot)[_-]?(?:token|secret|key|id)|authorization|token|secret|api[_-]?key|password|cookie|set-cookie|session(?:[_-]?id)?|private[_-]?key|webhook(?:[_-]?url)?))\s*([:=])\s*[^\s,;)}\]]+/gi,
-    "$1$2[REDACTED]",
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+    "[REDACTED_PRIVATE_KEY]",
+  ],
+  [
+    /\b((?:(?:refresh|access|id|client|oauth|bot)[_-]?(?:token|secret|key|id)|authorization|token|secret|api[_-]?key|password|cookie|set-cookie|session(?:[_-]?id)?|private[_-]?key|webhook(?:[_-]?url)?))(["']?)\s*([:=])\s*(["']?)[^\s"',;)}\]]+/gi,
+    "$1$2$3$4[REDACTED]",
   ],
   [/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_API_KEY]"],
   [

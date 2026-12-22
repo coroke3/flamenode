@@ -296,6 +296,9 @@ async function readVerifiedPayload(
   }
   if (envelope.visibility !== "public") return reject(metrics, "NOT_PUBLIC", "Snapshot marked nonpublic");
   if (!HEX_256.test(envelope.sha256)) return reject(metrics, "INVALID_HASH", "Snapshot digest missing");
+  if (envelope.payload === undefined) {
+    return reject(metrics, "INVALID_ENVELOPE", "Snapshot payload missing");
+  }
   const actualHash = createHash("sha256").update(JSON.stringify(envelope.payload)).digest("hex");
   if (actualHash !== envelope.sha256) return reject(metrics, "HASH_MISMATCH", "Snapshot digest mismatch");
   return envelope.payload;

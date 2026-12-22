@@ -7,7 +7,7 @@ import { z } from "zod";
  * DTOs do not grant authorization or mutate the database.
  */
 export const AcceptLatestTermsBodySchema = z.object({
-  next: z.string().optional(),
+  next: z.string().max(2048).optional(),
 });
 export const AcceptLatestTermsResponseSchema = z.object({
   ok: z.boolean(),

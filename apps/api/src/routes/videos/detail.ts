@@ -119,6 +119,12 @@ async function jsonResponse(
   status = 200,
 ): Promise<Response> {
   const body = JSON.stringify(payload);
+  if (status !== 200) {
+    return new Response(body, {
+      status,
+      headers: { "Cache-Control": cacheControl, "Content-Type": "application/json" },
+    });
+  }
   const etag = await bodyEtag(body);
   const headers = { "Cache-Control": cacheControl, ETag: etag };
   if (status === 200 && etagMatches(ifNoneMatch, etag)) {

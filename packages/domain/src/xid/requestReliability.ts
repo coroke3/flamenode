@@ -48,8 +48,8 @@ export function isRetryableXIdMutationError(error: unknown): boolean {
   if (isTransientDbError(error)) return true;
   return errorChainSome(error, ({ message }) => {
     const text = typeof message === "string" ? message : "";
-    return /SQLITE_CONSTRAINT|constraint failed|malformed json|D1_ERROR.*constraint/i.test(
-      text,
+    return /SQLITE_CONSTRAINT|constraint failed|malformed json|D1_ERROR.{0,200}constraint/i.test(
+      text.slice(0, 2048),
     );
   });
 }

@@ -53,6 +53,7 @@ import type { StaticEventDetailPayload } from "@flamenode/server-core/publicData
 
 const MAX_SEARCH_LENGTH = 100;
 const MAX_EVENT_ID_LENGTH = 128;
+const SAFE_EVENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MIN_SEARCH_CHARS = 2;
 const MAX_PROJECTED_ITEMS = 5_000;
@@ -332,7 +333,11 @@ videoListRoutes.get("/", async (c) => {
     // Replace malformed original UTF-16 while retaining valid emoji pairs.
     .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "�");
   const sort = parsePublicVideoSort(c.req.query("sort")?.slice(0, 16));
-  const eventId = (c.req.query("event") ?? "").trim().slice(0, MAX_EVENT_ID_LENGTH);
+  const rawEventId = (c.req.query("event") ?? "").trim().slice(0, MAX_EVENT_ID_LENGTH);
+  if (rawEventId && !SAFE_EVENT_ID_RE.test(rawEventId)) {
+    return publicJsonResponse(c.req.raw, { items: [], total: 0, page: 1, limit: 24 }, LIST_CACHE_CONTROL);
+  }
+  const eventId = rawEventId;
   const limit = parseBoundedPositiveInt(
     c.req.query("limit"),
     24,

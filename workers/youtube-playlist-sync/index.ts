@@ -132,8 +132,8 @@ const MAX_ORDER_REPAIRS_PER_RUN = 2;
 const MAX_SOURCE_VIDEOS = 5000;
 export const PLAYLIST_MAX_REMOTE_ITEMS = 5000;
 export const PLAYLIST_STALE_DELETE_BATCH_SIZE = 100;
-/** D1の1 statement 100 bind上限へ余白を残す。実際は共通5 + 2/item。 */
-export const PLAYLIST_SCAN_UPSERT_CHUNK_SIZE = 14;
+/** D1の1 statement 100 bind上限へ合わせる。実際は共通7 + 2/item（46件=99 binds）。 */
+export const PLAYLIST_SCAN_UPSERT_CHUNK_SIZE = 46;
 const STALE_CLEANUP_CURSOR = "__flamenode_stale_cleanup__";
 const FULL_SCAN_INTERVAL_SEC = 24 * 60 * 60;
 const RETRY_DELAY_SEC = 60 * 60;

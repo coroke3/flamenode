@@ -84,7 +84,8 @@ function clampPageLimit(requested: number, cap: number): number {
 /** CURRENT constants.ts normalizeSpreadsheetPage. */
 function normalizePage(page: number): number {
   if (!Number.isFinite(page) || page < 1) return 1;
-  return Math.trunc(page);
+  const n = Math.trunc(page);
+  return Number.isSafeInteger(n) && n <= 10_000 ? n : 1;
 }
 
 /** CURRENT query.ts maskValue. */

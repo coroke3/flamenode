@@ -34,6 +34,11 @@ export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody
   if (declared !== null) {
     const length = Number(declared);
     if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+      try {
+        void request.body?.cancel().catch(() => undefined);
+      } catch {
+        // Best-effort cancellation only.
+      }
       return { kind: "too_large" };
     }
   }

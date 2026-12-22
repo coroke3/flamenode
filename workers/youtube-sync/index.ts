@@ -177,6 +177,8 @@ async function delayWithSignal(
   });
 }
 
+const SAFE_YOUTUBE_REASON = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+
 async function readYoutubeErrorReason(
   response: Response,
   signal?: AbortSignal,
@@ -188,7 +190,8 @@ async function readYoutubeErrorReason(
     };
     signal?.throwIfAborted();
     const reason = data.error?.errors?.[0]?.reason;
-    return typeof reason === "string" ? reason : null;
+    const trimmed = typeof reason === "string" ? reason.trim() : "";
+    return SAFE_YOUTUBE_REASON.test(trimmed) ? trimmed : null;
   } catch {
     await cancelResponseBody(response);
     signal?.throwIfAborted();

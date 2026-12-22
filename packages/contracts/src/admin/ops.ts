@@ -15,7 +15,7 @@ const present = z.unknown().refine((value) => value !== undefined && value !== n
 
 export const CostGuardModeBodySchema = z.object({ mode: present, reason: present });
 export const CostGuardMaintenanceBodySchema = z.object({ is_maintenance_mode: present, reason: present });
-export const CostGuardOverrideBodySchema = z.object({ reason: present, confirm: present, features: z.array(z.unknown()) });
+export const CostGuardOverrideBodySchema = z.object({ reason: present, confirm: present, features: z.array(z.unknown()).max(100) });
 export const CostGuardDisabledBodySchema = CostGuardOverrideBodySchema.extend({
   expected_disabled_features_json: present,
 });
