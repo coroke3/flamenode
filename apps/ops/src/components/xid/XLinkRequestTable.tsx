@@ -12,6 +12,7 @@ const dateFormatter = new Intl.DateTimeFormat("ja-JP", {
 });
 
 export function formatRequestTime(unixSeconds: number): string {
+  if (typeof unixSeconds !== "number" || !Number.isFinite(unixSeconds)) return "-";
   const date = new Date(unixSeconds * 1000);
   return Number.isNaN(date.getTime()) ? "-" : dateFormatter.format(date);
 }
@@ -27,7 +28,7 @@ function requestTypeLabel(type: string): string {
 // Persisted legacy IDs can be unrepresentable as a single profile path
 // segment. Never silently trim, replace or redirect them to another identity.
 export function safeDiscordImageUrl(value: string | null | undefined): string | undefined {
-  if (!value) return undefined;
+  if (typeof value !== "string" || !value) return undefined;
   try {
     const url = new URL(value);
     return url.protocol === "https:" ? url.toString() : undefined;
@@ -37,7 +38,7 @@ export function safeDiscordImageUrl(value: string | null | undefined): string | 
 }
 
 export function xIdProfileSegment(xId: string): string | undefined {
-  if (!xId || xId !== xId.trim() || xId === "." || xId === ".." ||
+  if (typeof xId !== "string" || !xId || xId !== xId.trim() || xId === "." || xId === ".." ||
       /[\/\\\u0000-\u001f\u007f]/.test(xId) || /%(?:2e|2f|5c)/i.test(xId)) return undefined;
   try { return encodeURIComponent(xId); }
   catch { return undefined; }
