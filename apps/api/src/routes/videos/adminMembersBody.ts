@@ -55,8 +55,10 @@ export async function readAdminVideoMembersJsonBody(request: Request): Promise<A
   let readChunks = 0;
   try {
     for (;;) {
-      const next = await Promise.race([reader.read(), abortPromise]);
+      const readPromise = reader.read();
+      const next = await Promise.race([readPromise, abortPromise]);
       if (next === aborted) {
+        void readPromise.catch(() => undefined);
         void reader.cancel().catch(() => undefined);
         return { kind: "invalid" };
       }
