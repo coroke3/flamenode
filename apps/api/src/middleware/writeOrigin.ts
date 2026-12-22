@@ -262,6 +262,7 @@ export async function loadTosState(
   is_tos_accepted: number;
   terms_reaccept_required: number;
   actor_snapshot_json: string;
+  approved_actor_x_user_id: string | null;
   active_x: ActiveXRow | null;
   active_x_receipt_unavailable?: true;
   cost_guard_settings?: CostGuardRow | null;
@@ -404,7 +405,20 @@ export async function loadTosState(
              OR (length(CAST(x."icon_url" AS BLOB)) > 3
                AND substr(CAST(x."icon_url" AS BLOB), 4, 1) <> X'00'))
            THEN NULL ELSE u."image" END AS user_image,
-         x."x_name" AS x_name, x."icon_url" AS x_icon_url${activeXColumns}${costGuardColumns}
+         x."x_name" AS x_name, x."icon_url" AS x_icon_url,
+         CASE
+           WHEN u."active_x_user_id" IS NOT NULL
+             AND typeof(u."active_x_user_id") = 'text'
+             AND length(trim(u."active_x_user_id")) > 0
+             AND EXISTS (
+               SELECT 1 FROM "x_user_account_links" l
+               INNER JOIN "x_users" ax ON ax."id" = l."x_user_id"
+               WHERE l."auth_user_id" = u."id"
+                 AND lower(l."x_user_id") = lower(u."active_x_user_id")
+                 AND ax."approval_status" = 'approved'
+             )
+           THEN 1 ELSE 0
+         END AS active_x_approved_link${activeXColumns}${costGuardColumns}
        FROM "user" u
        LEFT JOIN "x_users" x ON x."id" = u."active_x_user_id"
        ${costGuardJoin}
@@ -418,6 +432,7 @@ export async function loadTosState(
         terms_reaccept_required: number | null;
         x_approval_status?: string | null;
         approved_x_ids_json?: string | null;
+        active_x_approved_link?: number | null;
         cost_guard_settings_id?: string | null;
         cost_guard_operation_mode?: string | null;
         cost_guard_disabled_features_json?: string | null;
@@ -454,6 +469,12 @@ export async function loadTosState(
     // identity -> CostGuard -> Active X failure ordering without retrying D1.
     activeXReceiptUnavailable = true;
   }
+  const approvedActorXUserId =
+    row.active_x_approved_link === 1 &&
+    typeof row.active_x_user_id === "string" &&
+    row.active_x_user_id.trim().length > 0
+      ? row.active_x_user_id
+      : null;
   return {
     ...(activeXReceiptUnavailable ? { active_x_receipt_unavailable: true as const } : {}),
     active_x: needActive
@@ -468,6 +489,7 @@ export async function loadTosState(
     // Same user row the audit actor snapshot needs: saves a second D1 read
     // (ZERO_1102 S3: at most 3 pre-reads).
     actor_snapshot_json: JSON.stringify(actorSnapshotFromRow(row)),
+    approved_actor_x_user_id: approvedActorXUserId,
     ...(includeCostGuardSettings
       ? {
           cost_guard_settings: row.cost_guard_settings_id == null
@@ -640,6 +662,7 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
     }
 
     let actorSnapshotJson: string | undefined;
+    let approvedActorXUserId: string | null = null;
     let activeXRow: ActiveXRow | null = null;
     let activeXReceiptUnavailable = false;
     let costGuardSnapshot: CostGuardSnapshot | undefined;
@@ -659,6 +682,7 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
                 // identity/ToS/actor and the default CostGuard/audit row share one D1 read.
                 const state = await loadTosState(db, user.id, options.activeX, true, true);
                 actorSnapshotJson = state?.actor_snapshot_json;
+                approvedActorXUserId = state?.approved_actor_x_user_id ?? null;
                 activeXRow = state?.active_x ?? null;
                 activeXReceiptUnavailable = state?.active_x_receipt_unavailable === true;
                 costGuardSnapshot = { row: state?.cost_guard_settings ?? null };
@@ -668,6 +692,7 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
                 // if that fails, evaluateAdminWriteGuard returns db_unavailable.
                 const state = await loadTosState(db, user.id, options.activeX, false, true);
                 actorSnapshotJson = state?.actor_snapshot_json;
+                approvedActorXUserId = state?.approved_actor_x_user_id ?? null;
                 activeXRow = state?.active_x ?? null;
                 activeXReceiptUnavailable = state?.active_x_receipt_unavailable === true;
                 // Defer the CostGuard fallback until identity has passed below;
@@ -722,6 +747,9 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
     // Consumed by mutateWithAudit as the audit actor snapshot (no extra read).
     if (user && actorSnapshotJson !== undefined) {
       c.set("actorSnapshotJsonById", { [user.id]: actorSnapshotJson });
+    }
+    if (user) {
+      c.set("approvedActorXUserId", approvedActorXUserId);
     }
     await next();
   };
