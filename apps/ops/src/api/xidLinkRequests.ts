@@ -88,10 +88,10 @@ async function reviewLinkRequest(
   if (Object.keys(data).some(key => key !== "ok" && key !== "message") ||
       (message !== undefined && typeof message !== "string") ||
       ok !== (httpStatus === 200)) return { status: "unavailable" };
-  if (httpStatus === 503) return { status: "unverified", message: data.message };
+  if (httpStatus === 503) return { status: "unverified", message };
   // Missing/processed/changed requests are not a fresh pending-queue
   // baseline. Require a new authorized read rather than retrying a row.
-  if (httpStatus === 404 || httpStatus === 409) return { status: "stale", message: data.message };
+  if (httpStatus === 404 || httpStatus === 409) return { status: "stale", message };
   return result;
 }
 
