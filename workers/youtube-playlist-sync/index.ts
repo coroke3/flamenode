@@ -2207,12 +2207,16 @@ export async function syncEventPlaylists(
   });
   const changes = { value: 0 };
   const rawStatements = new WeakMap<object, D1PreparedStatement>();
+  const bindProxyProp = <T extends object>(target: T, property: PropertyKey, receiver: unknown): unknown => {
+    const value = Reflect.get(target, property, receiver);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
   const trackedEnv = {
     ...env,
     DB: new Proxy(env.DB, {
       get(target, property, receiver) {
         if (property !== "prepare" && property !== "batch") {
-          return Reflect.get(target, property, receiver);
+          return bindProxyProp(target, property, receiver);
         }
         if (property === "batch") {
           return async (statements: D1PreparedStatement[]) => {
@@ -2232,13 +2236,13 @@ export async function syncEventPlaylists(
           const statement = target.prepare(sql);
           const wrappedStatement = new Proxy(statement, {
             get(stmt, key, recv) {
-              if (key !== "bind") return Reflect.get(stmt, key, recv);
+              if (key !== "bind") return bindProxyProp(stmt, key, recv);
               return (...args: unknown[]) => {
                 const bound = stmt.bind(...args);
                 const wrappedBound = new Proxy(bound, {
                   get(inner, innerKey, innerRecv) {
                     if (innerKey !== "run") {
-                      return Reflect.get(inner, innerKey, innerRecv);
+                      return bindProxyProp(inner, innerKey, innerRecv);
                     }
                     return async () => {
                       const outcome = await inner.run();

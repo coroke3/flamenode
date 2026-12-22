@@ -161,14 +161,17 @@ function parsePublicAnswerJson(value: string | null): PublicAnswerValue {
  * newer array form.  Keep that public shape for compatibility, but remove
  * forbidden keys recursively before serializing arbitrary legacy JSON.
  */
+const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function sanitizePublicJson(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sanitizePublicJson);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>)
-      .filter(([key]) => !FORBIDDEN_PUBLIC_KEYS.has(key))
-      .map(([key, nested]) => [key, sanitizePublicJson(nested)]),
-  );
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_PUBLIC_KEYS.has(key) || PROTO_POLLUTION_KEYS.has(key)) continue;
+    out[key] = sanitizePublicJson(nested);
+  }
+  return out;
 }
 
 function parsePublicJson(value: string | null): unknown {

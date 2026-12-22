@@ -95,8 +95,11 @@ export function parseVideoMemberSetSnapshot(
       typeof row.video_id !== "string" ||
       typeof row.name !== "string" ||
       typeof row.order_index !== "number" ||
+      !Number.isFinite(row.order_index) ||
       typeof row.can_edit !== "number" ||
-      typeof row.is_public_member !== "number"
+      !Number.isFinite(row.can_edit) ||
+      typeof row.is_public_member !== "number" ||
+      !Number.isFinite(row.is_public_member)
     ) {
       return null;
     }

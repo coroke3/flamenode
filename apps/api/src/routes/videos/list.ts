@@ -154,6 +154,7 @@ async function loadSearchVideos(
   // CURRENT loadStaticVideoPostingPage: no gram falls through to search-index-lite.json.
   if (manifest && manifest.generation.startsWith("videos-") && grams.length > 0) {
 
+    const MAX_SEARCH_DIRECTORY_BUCKETS = 8;
     const directories = new Map<number, StaticSearchPostingDirectory>();
     const options: Array<{ gram: string; total: number; pages: number[] }> = [];
     let directoryMiss = false;
@@ -163,6 +164,10 @@ async function loadSearchVideos(
       if (manifest.buckets && !manifest.buckets.includes(bucketId)) continue;
       let directory = directories.get(bucketId);
       if (!directory) {
+        if (directories.size >= MAX_SEARCH_DIRECTORY_BUCKETS) {
+          directoryMiss = true;
+          break;
+        }
         const dirSnapshot = await loadPublicSnapshot({
           bucket,
           key: staticVideoSearchPostingDirectoryObjectKey(

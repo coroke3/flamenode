@@ -189,7 +189,7 @@ async function getCachedDmChannel(
     throwIfAborted(signal);
     const channelId = (await env.KV.get(dmCacheKey(discordId)))?.trim();
     throwIfAborted(signal);
-    if (!channelId) return null;
+    if (!channelId || !/^[A-Za-z0-9_-]{1,64}$/.test(channelId)) return null;
     dmChannelCache.set(discordId, {
       channelId,
       expiresAt: now + DISCORD_DM_CHANNEL_TTL_SEC * 1_000,
@@ -939,7 +939,8 @@ async function deliverWithOutcome(
     try {
       const channel = (await open.response.json()) as { id?: unknown };
       throwIfAborted(signal);
-      channelId = typeof channel.id === "string" ? channel.id : null;
+      const rawChannelId = typeof channel.id === "string" ? channel.id.trim() : "";
+      channelId = /^[A-Za-z0-9_-]{1,64}$/.test(rawChannelId) ? rawChannelId : null;
     } catch (error) {
       await cancelResponseBody(open.response);
       rethrowAbort(error, signal);
@@ -1118,8 +1119,9 @@ export async function processNotificationQueue(
   let skipped = 0;
   for (const row of result.results ?? []) {
     throwIfAborted(signal);
+    const rowNow = Math.floor(Date.now() / 1000);
     const token = crypto.randomUUID();
-    if (!(await claimOutboxRow(env, row, token, now, signal))) {
+    if (!(await claimOutboxRow(env, row, token, rowNow, signal))) {
       skipped += 1;
       continue;
     }
@@ -1150,11 +1152,12 @@ export async function processNotificationQueue(
       signal,
     );
     throwIfAborted(signal);
+    const finishNow = Math.floor(Date.now() / 1000);
     if (outcome.ok) {
-      if (await markSentWithRetries(env, row.id, token, now, signal)) {
+      if (await markSentWithRetries(env, row.id, token, finishNow, signal)) {
         d1Changes += 1;
         processed += 1;
-      } else if (await markSentOrSuppressRedelivery(env, row.id, token, now, signal)) {
+      } else if (await markSentOrSuppressRedelivery(env, row.id, token, finishNow, signal)) {
         d1Changes += 1;
         processed += 1;
       } else {
@@ -1164,7 +1167,7 @@ export async function processNotificationQueue(
     }
     throwIfAborted(signal);
     failed += 1;
-    d1Changes += await markDeliveryFailure(env, row, token, outcome, now, signal);
+    d1Changes += await markDeliveryFailure(env, row, token, outcome, finishNow, signal);
   }
   throwIfAborted(signal);
   return {

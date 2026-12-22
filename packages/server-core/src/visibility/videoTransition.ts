@@ -443,9 +443,13 @@ export async function runVideoVisibilityTransitionPostCommit(
 
 const DEPUBLICIZATION_COMPENSATION_MAX_RETRIES = 3;
 
+const SAFE_VISIBILITY_ERROR_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
 function visibilityErrorCode(error: unknown): string {
   if (error instanceof AuditMutationError) return error.name;
-  if (error instanceof Error && error.name) return error.name;
+  if (error instanceof Error && SAFE_VISIBILITY_ERROR_NAME_RE.test(error.name)) {
+    return error.name;
+  }
   return "UnknownError";
 }
 

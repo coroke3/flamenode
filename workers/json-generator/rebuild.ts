@@ -1,4 +1,5 @@
 import { assertNoForbiddenPublicKeys } from "./sanitize.ts";
+import { safeErrorSummary } from "../shared/safeLog.ts";
 import {
   cacheControlForFreshness,
   resolveEventFreshness,
@@ -1136,7 +1137,7 @@ export async function ensureDailyTopNostalgicShuffle(
     return 0;
   } catch (error) {
     console.error("[ensureDailyTopNostalgicShuffle] failed", {
-      error: error instanceof Error ? error.message : String(error),
+      error: safeErrorSummary(error),
     });
     return 0;
   }

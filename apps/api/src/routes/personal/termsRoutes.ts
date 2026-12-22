@@ -52,20 +52,25 @@ async function readTermsBody(request: Request): Promise<
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let lengthRead = 0;
-  for (;;) {
-    let read: ReadableStreamReadResult<Uint8Array>;
-    try {
-      read = await reader.read();
-    } catch {
-      return { kind: "invalid" };
+  try {
+    for (;;) {
+      let read: ReadableStreamReadResult<Uint8Array>;
+      try {
+        read = await reader.read();
+      } catch {
+        await reader.cancel().catch(() => {});
+        return { kind: "invalid" };
+      }
+      if (read.done) break;
+      lengthRead += read.value.byteLength;
+      if (lengthRead > MAX_TERMS_REQUEST_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { kind: "too_large" };
+      }
+      chunks.push(read.value);
     }
-    if (read.done) break;
-    lengthRead += read.value.byteLength;
-    if (lengthRead > MAX_TERMS_REQUEST_BYTES) {
-      await reader.cancel().catch(() => {});
-      return { kind: "too_large" };
-    }
-    chunks.push(read.value);
+  } finally {
+    reader.releaseLock();
   }
   try {
     const data = new Uint8Array(lengthRead);
@@ -164,6 +169,7 @@ export function createIsolatedTermsWriteRoutes(options: TermsWriteRouteOptions):
   routes.post("/onboarding/complete", async (c) => {
     // Completion is an auxiliary marker. Its failure never authorizes/denies
     // another request. X status comes from server D1, never the request body.
+    await c.req.raw.body?.cancel().catch(() => undefined);
     const userId = c.get("user")!.id;
     try {
       const status = await (options.resolveCompletionStatus ?? defaultCompletionStatus)(c, userId);

@@ -16,7 +16,15 @@ export function normalizeCoercedString(value: unknown): string | null {
     return trimmed || null;
   }
 
-  return String(value);
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : null;
+  }
+
+  if (typeof value === "boolean") {
+    return String(value);
+  }
+
+  return null;
 }
 
 function normalizeFiniteNumericValue(value: unknown): number | null {

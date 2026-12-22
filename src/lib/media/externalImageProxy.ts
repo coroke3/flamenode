@@ -201,34 +201,8 @@ async function readBodyUpToLimit(
   response: Response,
   maxObjectBytes: number,
   timeoutMs: number,
-  knownContentLength?: number,
+  _knownContentLength?: number,
 ): Promise<ReadBodyResult> {
-  if (
-    typeof knownContentLength === "number" &&
-    Number.isFinite(knownContentLength) &&
-    knownContentLength > 0 &&
-    knownContentLength <= maxObjectBytes
-  ) {
-    const timeout = Math.max(1, Math.floor(timeoutMs));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const arrayBufferPromise = response.arrayBuffer();
-    void arrayBufferPromise.catch(() => undefined);
-    const buffer = await Promise.race([
-      arrayBufferPromise,
-      new Promise<ArrayBuffer>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("external_image_body_timeout")),
-          timeout,
-        );
-      }),
-    ]).finally(() => {
-      if (timer !== undefined) clearTimeout(timer);
-    });
-    if (buffer.byteLength > maxObjectBytes) {
-      return { bytes: null, tooLarge: true };
-    }
-    return { bytes: new Uint8Array(buffer), tooLarge: false };
-  }
 
   const body = response.body;
   if (!body) {
@@ -311,6 +285,7 @@ async function fetchWithTimeout(
     if (etag) headers.set("if-none-match", etag);
     return await fetch(url, {
       cache: "no-store",
+      redirect: "manual",
       headers,
       signal: controller.signal,
     });

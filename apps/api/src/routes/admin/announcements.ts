@@ -178,7 +178,7 @@ announcementRoutes.put("/:id", async (c) => {
   if (!validated.ok) return failure(c, 400, validated.message);
   const { data, dates } = validated;
   const id = data.id?.trim();
-  if (!id) return failure(c, 400, "お知らせIDが必要です。");
+  if (!id || id.length > 128) return failure(c, 400, "お知らせIDが必要です。");
 
   let existing: AnnouncementRow | null;
   try {
@@ -248,7 +248,7 @@ announcementRoutes.delete("/:id", async (c) => {
   const db = c.get("db");
   const userId = c.get("user")!.id;
   const id = c.req.param("id").trim();
-  if (!id) return failure(c, 400, "お知らせIDが必要です。");
+  if (!id || id.length > 128) return failure(c, 400, "お知らせIDが必要です。");
 
   let existing: AnnouncementRow | null;
   try {

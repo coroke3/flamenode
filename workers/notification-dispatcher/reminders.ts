@@ -133,6 +133,7 @@ export const REMINDER_INSERT_SQL = `INSERT INTO notification_outbox (
           json_extract(value, '$.dedupe_key'),
           ?2
         FROM json_each(?1)
+        WHERE true
         ON CONFLICT DO NOTHING`;
 
 /** Maximum fifty user-scoped reminders per invocation. */

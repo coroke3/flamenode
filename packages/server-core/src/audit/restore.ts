@@ -174,7 +174,7 @@ async function persistPermanentRestoreFailure(args: {
         restore_unavailable_message:
           sanitizeRestoreError(args.message),
       })
-      .where(eq(auditLogs.id, args.auditId)),
+      .where(and(eq(auditLogs.id, args.auditId), sql`${auditLogs.restore_status} <> 'restored'`)),
     args.db.run(assertChanges(1)),
     args.db.insert(auditRestoreRuns).values({
       id: runId,

@@ -181,7 +181,7 @@ function degradedBody(
     loggedIn: true,
     degraded: true,
     degradedReason: reason,
-    displayName: user.name,
+    displayName: user.name?.trim() || "guest",
     icon: user.image,
     role: user.role,
     activeXId: resolvedActive,

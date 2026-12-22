@@ -79,7 +79,7 @@ async function readBody(c:Context<AppEnv>,schema:{safeParse:(value:unknown)=>{su
   if(raw.kind!=="ok")return {ok:false as const,response:fail(c,400,"入力エラー")};
   const parsed=schema.safeParse(raw.value);
   if(!parsed.success)return {ok:false as const,response:fail(c,400,"入力エラー")};
-  return {ok:true as const,data:raw.value};
+  return {ok:true as const,data:parsed.data};
 }
 // Never let a failed preflight D1 read or a late binding getter throw into
 // Hono's default error handler. Keep the provider error out of logs/responses.

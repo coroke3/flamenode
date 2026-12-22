@@ -60,8 +60,21 @@ function parseRefreshMinutes(value: string | null): EventExportRefreshMinutes | 
   return Number.isInteger(n) && isEventExportRefreshMinutes(n) ? n : null;
 }
 function decodePathSegment(value: string | undefined): string | null {
-  try { return decodeURIComponent(value ?? "").trim(); }
-  catch { return null; }
+  try {
+    const decoded = decodeURIComponent(value ?? "").trim();
+    if (
+      decoded.length === 0 ||
+      decoded.length > 128 ||
+      decoded === "." ||
+      decoded === ".." ||
+      /[\/\\?#%\x00-\x1F\x7F]/.test(decoded)
+    ) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
 }
 function isPublicExportEvent(row: EventExportEventRow | null): boolean {
   return !!row && row.public_api_enabled === 1 && row.visibility_status === "public";

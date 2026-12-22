@@ -31,6 +31,11 @@ const COLUMNS = [
 type SyncRow = Record<(typeof COLUMNS)[number], string | number | null>;
 type StaffRow = { permission_preset: string | null; custom_permission_keys_json: string | null };
 const SAFE_EVENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+function safeParseJson(raw: string | null | undefined): { ok: true; value: unknown } | { ok: false } {
+  if (raw == null) return { ok: true, value: null };
+  try { return { ok: true, value: JSON.parse(raw) }; }
+  catch { return { ok: false }; }
+}
 
 export const playlistWriteRoutes = new Hono<AppEnv>();
 playlistWriteRoutes.use("*", costGuardMiddleware("manage_event_update"));
@@ -60,10 +65,11 @@ playlistWriteRoutes.post("/sync", async (c) => {
           LIMIT 101
         ) staff) AS staff_json
     `).bind(eventId, eventId, user.id).first<{ sync_json: string | null; staff_json: string | null }>();
-    const grants = JSON.parse(row?.staff_json ?? "[]") as unknown;
-    if (!Array.isArray(grants) || grants.length > 100) {
+    const grantsParsed = safeParseJson(row?.staff_json ?? "[]");
+    if (!grantsParsed.ok || !Array.isArray(grantsParsed.value) || grantsParsed.value.length > 100) {
       return c.json({ ok: false, message: GENERIC_FAILURE }, 503);
     }
+    const grants = grantsParsed.value;
     const canPublish = user.role === "admin" || grants.some((grant): boolean => {
       if (!grant || typeof grant !== "object") return false;
       return resolveStaffPermissionKeys(grant as StaffRow).has("event.publish");
@@ -71,7 +77,11 @@ playlistWriteRoutes.post("/sync", async (c) => {
     if (!canPublish) {
       return c.json({ ok: false, message: "YouTube再生リスト同期を実行予約する権限がありません。" }, 403);
     }
-    const before = row?.sync_json ? JSON.parse(row.sync_json) as SyncRow : null;
+    const beforeParsed = row?.sync_json ? safeParseJson(row.sync_json) : { ok: true as const, value: null };
+    if (!beforeParsed.ok) {
+      return c.json({ ok: false, message: GENERIC_FAILURE }, 503);
+    }
+    const before = beforeParsed.value as SyncRow | null;
     if (!before || before.enabled !== 1 || !before.playlist_id) {
       return c.json({ ok: false, message: "同期が有効になっていません。" }, 409);
     }
@@ -200,10 +210,11 @@ playlistWriteRoutes.put("/", async (c) => {
     `).bind(eventId,eventId,eventId,eventId,user.id)
       .first<{exists_id: string | null; sync_json: string | null; item_count: number; staff_json: string | null}>();
     if (!row) return c.json({ ok: false, message: SETTINGS_FAILURE }, 503);
-    const grants: unknown = JSON.parse(row.staff_json ?? "[]");
-    if (!Array.isArray(grants) || grants.length > 100) {
+    const grantsParsed = safeParseJson(row.staff_json ?? "[]");
+    if (!grantsParsed.ok || !Array.isArray(grantsParsed.value) || grantsParsed.value.length > 100) {
       return c.json({ ok: false, message: SETTINGS_FAILURE }, 503);
     }
+    const grants = grantsParsed.value;
     // CURRENT order: permission first, so a caller without event.publish gets
     // the same 403 whether or not the event exists (no existence oracle).
     if (user.role !== "admin" && !grants.some((grant) =>
@@ -217,7 +228,9 @@ playlistWriteRoutes.put("/", async (c) => {
     // DOCUMENTED DIFFERENCE (MIG-0655 work item): CURRENT reaches the UPSERT and
     // fails at the events FK with its generic message; Hono answers 404 first.
     if (!row.exists_id) return c.json({ ok: false, message: "イベントが見つかりません。" }, 404);
-    const before = row.sync_json ? JSON.parse(row.sync_json) as SyncRow : null;
+    const beforeParsed = row.sync_json ? safeParseJson(row.sync_json) : { ok: true as const, value: null };
+    if (!beforeParsed.ok) return c.json({ ok: false, message: SETTINGS_FAILURE }, 503);
+    const before = beforeParsed.value as SyncRow | null;
     const now = Math.floor(Date.now()/1000);
     if (before?.run_lease_token && Number(before.run_lease_expires_at ?? 0) > now) {
       return c.json({ ok: false, message: LEASE_MESSAGE }, 409);

@@ -57,13 +57,17 @@ export function getPublicMediaNamespace(key: string): PublicMediaNamespace | nul
 }
 
 export function isValidPublicMediaKey(rawKey: string): boolean {
-  return Boolean(
-    rawKey &&
-      !rawKey.includes("..") &&
-      !rawKey.includes("\\") &&
-      !/[\x00-\x1F\x7F]/.test(rawKey) &&
-      getPublicMediaNamespace(rawKey),
-  );
+  if (
+    !rawKey ||
+    rawKey.length > 1024 ||
+    rawKey.startsWith("/") ||
+    rawKey.endsWith("/") ||
+    /[\\?#%\x00-\x1F\x7F]/.test(rawKey) ||
+    !getPublicMediaNamespace(rawKey)
+  ) {
+    return false;
+  }
+  return rawKey.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
 }
 
 export function normalizePublicMediaContentType(

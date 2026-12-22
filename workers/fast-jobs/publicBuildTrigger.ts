@@ -168,8 +168,23 @@ export async function checkAndTriggerPublicBuild(
 
   let failure: unknown;
   let status = 0;
+  const controller = new AbortController();
+  const callerSignal = options?.signal;
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timeout = setTimeout(() => controller.abort(new Error("public_build_hook_timeout")), 10_000);
   try {
-    const response = await fetchFn(hookUrl, { method: "POST", signal: options?.signal });
+    const response = await fetchFn(hookUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: controller.signal,
+    });
     status = response.status;
     try {
       if (response.ok) {
@@ -180,6 +195,9 @@ export async function checkAndTriggerPublicBuild(
     }
   } catch (error) {
     failure = error;
+  } finally {
+    clearTimeout(timeout);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
 
   // Statement 3 (failure only): give the claim back so requested_at > last_hook_at again.

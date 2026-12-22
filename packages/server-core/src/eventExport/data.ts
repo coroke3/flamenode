@@ -540,7 +540,8 @@ WITH admitted AS MATERIALIZED (
   ORDER BY v.scheduled_time, v.id
   LIMIT ${EVENT_EXPORT_VIDEO_LIMIT + 1}
 ), invalid_picked_key AS MATERIALIZED (
-  SELECT 1 FROM picked WHERE typeof(id) <> 'text' OR instr(id, char(0)) > 0 LIMIT 1
+  SELECT 1 FROM (SELECT id FROM picked ORDER BY scheduled_time, id LIMIT ${EVENT_EXPORT_VIDEO_LIMIT})
+  WHERE typeof(id) <> 'text' OR instr(id, char(0)) > 0 LIMIT 1
 ), normalized_keys AS MATERIALIZED (
   SELECT trim(id, ${EXPORT_SNAPSHOT_TRIM_CHARS}) AS id
   FROM (SELECT id FROM picked ORDER BY scheduled_time, id LIMIT ${EVENT_EXPORT_VIDEO_LIMIT})

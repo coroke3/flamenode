@@ -399,7 +399,6 @@ async function markComplete(
   now: number,
   metrics: { d1_changes: number } | undefined,
 ): Promise<boolean> {
-  const before = { ...request };
   const after = {
     ...request,
     slot_bind_status: "complete",

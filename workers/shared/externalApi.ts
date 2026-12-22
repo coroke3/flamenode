@@ -186,6 +186,7 @@ export async function fetchWithTimeout(
   const timeout = setTimeout(() => abort("timeout"), timeoutMs);
   try {
     const response = await fetchImpl(input, {
+      redirect: "error",
       ...init,
       signal: controller.signal,
     });

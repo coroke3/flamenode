@@ -34,7 +34,7 @@ export function buildDeliveryFailureOpsNotification(args: {
     },
     {
       heading: "■ エラー",
-      lines: [errorText],
+      lines: [escapeDiscordMention(errorText)],
     },
     {
       heading: "■ 推奨対応",

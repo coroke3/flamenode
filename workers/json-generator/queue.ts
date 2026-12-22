@@ -383,8 +383,13 @@ export async function markDoneWithRetries(
   signal?: AbortSignal,
 ): Promise<MarkDoneAttemptResult> {
   for (let attempt = 0; attempt < MARK_DONE_RETRY_ATTEMPTS; attempt += 1) {
-    const result = await markDoneAttempt(env, id, token, now, metrics);
-    if (result !== null) return result;
+    try {
+      const result = await markDoneAttempt(env, id, token, now, metrics);
+      if (result !== null) return result;
+    } catch (error) {
+      throwIfAborted(signal, "static rebuild queue aborted");
+      if (attempt >= MARK_DONE_RETRY_ATTEMPTS - 1) throw error;
+    }
     if (attempt < MARK_DONE_RETRY_ATTEMPTS - 1) {
       await sleepMs(MARK_DONE_RETRY_DELAY_MS, signal);
     }
