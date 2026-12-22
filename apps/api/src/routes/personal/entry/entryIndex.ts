@@ -88,29 +88,39 @@ export const personalEntryIndexRoutes = new Hono<AppEnv>().get("/", async (c) =>
   const eventRows = armOf<EventRow>(arms, "event");
   // A full page may have more rows behind it (a page of exactly ENTRY_PAGE_ROWS reports truncated; the next page can be empty).
   const pageFull = eventRows.length >= ENTRY_PAGE_ROWS;
+  const compareAsc = (
+    a: number | null | undefined,
+    b: number | null | undefined,
+    missing = Number.POSITIVE_INFINITY,
+  ): number => {
+    const av = typeof a === "number" && Number.isFinite(a) ? a : missing;
+    const bv = typeof b === "number" && Number.isFinite(b) ? b : missing;
+    return av === bv ? 0 : av < bv ? -1 : 1;
+  };
   const events = eventRows
     .sort((a, b) => compareEventsByUpcomingPriority(a, b, now))
     .filter((event) => isAcceptingEntries(event, now))
     .sort((a, b) => {
-      const endDiff =
-        (a.entry_end_time ?? Number.POSITIVE_INFINITY) - (b.entry_end_time ?? Number.POSITIVE_INFINITY);
-      return endDiff || (a.start_time ?? 0) - (b.start_time ?? 0);
+      const endDiff = compareAsc(a.entry_end_time, b.entry_end_time);
+      return endDiff || compareAsc(a.start_time, b.start_time, 0);
     })
-    .map((event) => ({
-      id: event.id,
-      title: event.title,
-      entry_end_time: event.entry_end_time ?? null,
-      slots_available: Number(event.slots_available ?? 0),
-    }));
+    .map((event) => {
+      const rawSlots = Number(event.slots_available ?? 0);
+      return {
+        id: event.id,
+        title: event.title,
+        entry_end_time: event.entry_end_time ?? null,
+        slots_available: Number.isFinite(rawSlots) ? rawSlots : 0,
+      };
+    });
 
   const reserved = armOf<SlotRow>(arms, "slot");
   reserved.sort((a, b) => {
     const aNeeds = !a.video_id && a.status === "reserved";
     const bNeeds = !b.video_id && b.status === "reserved";
     if (aNeeds !== bNeeds) return aNeeds ? -1 : 1;
-    const deadlineDiff =
-      (a.event_entry_end_time ?? Number.POSITIVE_INFINITY) - (b.event_entry_end_time ?? Number.POSITIVE_INFINITY);
-    return deadlineDiff || (a.start_time ?? Number.POSITIVE_INFINITY) - (b.start_time ?? Number.POSITIVE_INFINITY);
+    const deadlineDiff = compareAsc(a.event_entry_end_time, b.event_entry_end_time);
+    return deadlineDiff || compareAsc(a.start_time, b.start_time);
   });
   const reservedSlots: EntryReservedSlot[] = reserved.map((slot) => ({
     id: slot.id,

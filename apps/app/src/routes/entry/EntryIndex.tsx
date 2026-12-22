@@ -27,7 +27,10 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
 };
 
 export function authErrorMessage(code: string | null): string | null {
-  return code ? AUTH_ERROR_MESSAGES[code] ?? AUTH_ERROR_MESSAGES.Default : null;
+  if (!code) return null;
+  return Object.prototype.hasOwnProperty.call(AUTH_ERROR_MESSAGES, code)
+    ? AUTH_ERROR_MESSAGES[code]
+    : AUTH_ERROR_MESSAGES.Default;
 }
 
 export type ContinuationAccess = { firstPage: EntryIndexResponse; status: "anonymous" | "banned" } | null;
@@ -98,8 +101,12 @@ export function EntryIndexView({
   const events = data
     ? [...new Map([data, ...matchingPages].flatMap((page) => page.events).map((event) => [event.id, event])).values()]
         .sort((a, b) => {
-          const aDeadline = a.entry_end_time ?? Number.POSITIVE_INFINITY;
-          const bDeadline = b.entry_end_time ?? Number.POSITIVE_INFINITY;
+          const aDeadline = typeof a.entry_end_time === "number" && Number.isFinite(a.entry_end_time)
+            ? a.entry_end_time
+            : Number.POSITIVE_INFINITY;
+          const bDeadline = typeof b.entry_end_time === "number" && Number.isFinite(b.entry_end_time)
+            ? b.entry_end_time
+            : Number.POSITIVE_INFINITY;
           return aDeadline === bDeadline ? 0 : aDeadline < bDeadline ? -1 : 1;
         })
     : [];
@@ -249,7 +256,7 @@ export function EntryIndexView({
               <ul className="fn-pc-slot-list">
                 {data.reservedSlots.map((slot) => {
                   const needsSubmission = !slot.video_id && slot.status === "reserved";
-                  const href = resolvePostHref(`/entry/slotted?slot=${slot.id}`);
+                  const href = resolvePostHref(`/entry/slotted?slot=${encodeURIComponent(slot.id)}`);
                   return (
                     <li key={slot.id}>
                       <div className="entry-slotRow">
@@ -283,7 +290,7 @@ export function EntryIndexView({
               <p className="fn-text-muted-sm">現在受付中のイベントはありません。</p>
             ) : (
               events.map((event) => (
-                <AppLink key={event.id} href={resolveSlotHref(`/event/${event.id}/slots`)} className="entry-eventCard">
+                <AppLink key={event.id} href={resolveSlotHref(`/event/${encodeURIComponent(event.id)}/slots`)} className="entry-eventCard">
                   <span className="entry-eventCardTitle">{event.title}</span>
                   <span className="entry-eventCardMeta">残り {event.slots_available} 枠</span>
                   {event.entry_end_time != null ? (
