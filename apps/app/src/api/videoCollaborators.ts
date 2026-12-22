@@ -231,12 +231,19 @@ function writePath(videoId: string): string | null {
 /** A redirected response does not establish whether this exact write committed.
  * Keep the shared send() error mapping and never auto-retry an uncertain write.
  */
-function exactCollaboratorWriteFetch(fetchFn: FetchLike, deadlineMs: number): FetchLike {
+function exactCollaboratorWriteFetch(
+  fetchFn: FetchLike,
+  deadlineMs: number,
+  onStatus?: (status: number) => void,
+): FetchLike {
   return async (url, init) => {
     const controller = new AbortController();
     const response = await fetchFn(url, { ...init, redirect: "error", signal: controller.signal });
-    if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect" ||
-        response.type === "error" || (response.status >= 300 && response.status < 400)) {
+    const responseType = response.type;
+    const status = response.status;
+    onStatus?.(status);
+    if (response.redirected || responseType === "opaque" || responseType === "opaqueredirect" ||
+        responseType === "error" || (status >= 300 && status < 400)) {
       throw new Error("untrusted collaborator write redirect");
     }
     // A server/upstream failure can occur after a mutation commits. Even a
@@ -244,20 +251,21 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike, deadlineMs: number): Fe
     // Route the unknown outcome through the manager's sticky no-resend fence.
     // The staged Hono contract acknowledges completed writes only with 200.
     // Non-final 2xx, invalid statuses and contradictory metadata are unknown.
-    if (!Number.isInteger(response.status) ||
-        (response.status !== 200 && (response.status < 400 || response.status >= 500)) ||
-        response.ok !== (response.status === 200)) {
+    if (!Number.isInteger(status) ||
+        (status !== 200 && (status < 400 || status >= 500)) ||
+        response.ok !== (status === 200)) {
       throw new Error("unknown collaborator write outcome");
     }
-    if (response.status !== 401) {
+    if (status !== 401) {
+      const headers = response.headers;
       // Both an acknowledgement and a definite application denial must be
       // complete JSON receipts. A partial or non-JSON 4xx cannot establish
       // that nothing committed; retain the manager's unknown-outcome fence.
       // Direct 401 is handled at the headers below, without decoding a body.
-      if (response.headers.get("content-range") !== null) {
+      if (headers.get("content-range") !== null) {
         throw new Error("untrusted partial collaborator write receipt");
       }
-      const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      const mime = headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
       if (mime !== "application/json") {
         throw new Error("untrusted collaborator write media type");
       }
@@ -266,7 +274,7 @@ function exactCollaboratorWriteFetch(fetchFn: FetchLike, deadlineMs: number): Fe
     // sender otherwise awaits JSON first; a stalled/forged denial body must
     // not retain the private editor. Supply a local empty 401 to that sender
     // without reading the provider body or making another request.
-    if (response.status === 401) return new Response(null, { status: 401 });
+    if (status === 401) return new Response(null, { status: 401 });
     return boundCollaboratorReceiptBody(response, controller, deadlineMs);
   };
 }
@@ -383,11 +391,9 @@ async function sendCollaboratorWrite(
 ): Promise<VideoCollaboratorWriteResult> {
   let httpStatus: number | undefined;
   const result = await send<VideoCollaboratorResult>(
-    exactCollaboratorWriteFetch(async (url, init) => {
-      const response = await fetchFn(url, init);
-      httpStatus = response.status;
-      return response;
-    }, deadlineMs),
+    exactCollaboratorWriteFetch(fetchFn, deadlineMs, (status) => {
+      httpStatus = status;
+    }),
     method, path, body,
   );
   if (httpStatus === 200 && result.status === "ok" && !result.data.ok) {
@@ -451,30 +457,46 @@ export async function applyVideoCollaboratorPermissionsBatch(
   responseBodyDeadlineMs = COLLABORATOR_BODY_DEADLINE_MS,
 ): Promise<VideoCollaboratorWriteResult> {
   const intents: CollaboratorPermissionIntent[] = [];
-  if (!Array.isArray(input.intents) || typeof input.notify !== "boolean" ||
-      !validWritePrivilege(input.editPrivilegeMode)) {
+  const sourceIntents = input.intents;
+  const notify = input.notify;
+  const editPrivilegeMode = input.editPrivilegeMode;
+  if (!Array.isArray(sourceIntents) || typeof notify !== "boolean" ||
+      !validWritePrivilege(editPrivilegeMode)) {
     return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
   }
-  if (!input.intents.length) return { status: "invalid", message: "変更する編集権限がありません。" };
-  if (input.intents.length > MAX_COLLABORATOR_PERMISSION_BATCH) {
+  const intentCount = sourceIntents.length;
+  if (!Number.isSafeInteger(intentCount) || intentCount === 0) {
+    return { status: "invalid", message: "変更する編集権限がありません。" };
+  }
+  if (intentCount > MAX_COLLABORATOR_PERMISSION_BATCH) {
     return { status: "invalid", message: "権限指定が多すぎます。" };
   }
   const seen = new Set<string>();
-  for (const intent of input.intents) {
-    if (!intent || (intent.intent !== "on" && intent.intent !== "off")) {
+  for (let i = 0; i < intentCount; i += 1) {
+    if (!Object.hasOwn(sourceIntents, i)) {
       return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
     }
-    const xId = typeof intent.x_user_id === "string" ? parseCanonicalXId(intent.x_user_id) : null;
+    const intent = sourceIntents[i];
+    if (!intent || typeof intent !== "object") {
+      return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
+    }
+    const rawIntent = intent.intent;
+    if (rawIntent !== "on" && rawIntent !== "off") {
+      return { status: "invalid", message: INVALID_PERMISSION_INPUT_MESSAGE };
+    }
+    const rawXId = intent.x_user_id;
+    const xId = typeof rawXId === "string" ? parseCanonicalXId(rawXId) : null;
     if (!xId) return { status: "invalid", message: INVALID_X_ID_MESSAGE };
-    if (!validWriteName(intent.display_name)) return { status: "invalid", message: INVALID_NAME_MESSAGE };
+    const displayName = intent.display_name;
+    if (!validWriteName(displayName)) return { status: "invalid", message: INVALID_NAME_MESSAGE };
     // Only reject an already-identical normalized handle. Distinct handles
     // that alias to the same persisted subject remain a server-side check.
     if (seen.has(xId)) return { status: "invalid", message: `同じ X ID の権限指定が重複しています: @${xId}` };
     seen.add(xId);
     intents.push({
       x_user_id: xId,
-      display_name: intent.display_name,
-      intent: intent.intent,
+      display_name: displayName,
+      intent: rawIntent,
     });
   }
   const videoId = input.videoId;
@@ -487,8 +509,8 @@ export async function applyVideoCollaboratorPermissionsBatch(
     "POST",
     `${path}/batch`,
     {
-      ...privilegeFields(input.editPrivilegeMode),
-      notify: input.notify,
+      ...privilegeFields(editPrivilegeMode),
+      notify,
       intents,
     },
     videoId,
