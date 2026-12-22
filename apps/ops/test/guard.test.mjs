@@ -1,7 +1,75 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as React from "react";
+import { createRoot } from "react-dom/client";
+import { JSDOM } from "jsdom";
 import { createOpsApi, parseAccountSummary } from "../.test-dist/apps/ops/src/api/account.js";
-import { AUTH_UNAVAILABLE, decideOpsAccess, decideNavigation } from "../.test-dist/apps/ops/src/routes/guard.js";
+import {
+  AUTH_UNAVAILABLE,
+  OpsGate,
+  decideOpsAccess,
+  decideNavigation,
+  useOpsAuthority,
+} from "../.test-dist/apps/ops/src/routes/guard.js";
+
+function setupDom() {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+    url: "https://flamenode.test/manage",
+  });
+  const redirects = [];
+  const fakeLocation = {
+    href: dom.window.location.href,
+    pathname: dom.window.location.pathname,
+    search: dom.window.location.search,
+    hash: dom.window.location.hash,
+    assign(url) { redirects.push(String(url)); },
+  };
+  const windowProxy = new Proxy(dom.window, {
+    get(target, prop) {
+      if (prop === "location") return fakeLocation;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const saved = new Map();
+  for (const [key, value] of [
+    ["window", windowProxy],
+    ["document", dom.window.document],
+    ["navigator", dom.window.navigator],
+    ["HTMLElement", dom.window.HTMLElement],
+    ["Node", dom.window.Node],
+  ]) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const target = dom.window.document.createElement("div");
+  dom.window.document.body.append(target);
+  const root = createRoot(target);
+  return {
+    target,
+    redirects,
+    root,
+    async render(element) {
+      await React.act(async () => { root.render(element); });
+    },
+    async cleanup() {
+      await React.act(async () => { root.unmount(); target.remove(); });
+      globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+      for (const [key, desc] of saved.entries()) {
+        if (desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      }
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const summary = (over = {}) => ({
   loggedIn: true, role: "user", canAccessAdmin: false, canAccessManage: true, ...over,
@@ -79,4 +147,182 @@ test("MIG-0707 U02: navigation verifies access/403 reason, never trusts other er
   assert.equal(await withResponse(401, {}), "anonymous");
   assert.equal(await withResponse(503, {}), "unavailable");
   assert.equal(await withResponse(200, []), "unavailable");
+});
+
+test("Issue #890: useOpsAuthority exposes committed grant and avoids background polling", async () => {
+  const dom = setupDom();
+  try {
+    let calls = 0;
+    const expectedSummary = summary({ role: "admin", canAccessAdmin: true, canAccessManage: true });
+    const api = {
+      async getSummary() {
+        calls += 1;
+        return { status: "ok", summary: expectedSummary };
+      },
+      async checkManageNavigation() {
+        throw new Error("unexpected navigation check");
+      },
+    };
+    let observed = null;
+    function Consumer() {
+      observed = useOpsAuthority();
+      return React.createElement("div", { "data-testid": "ok" }, observed ? observed.generation : "none");
+    }
+    await dom.render(React.createElement(OpsGate, { surface: "admin", api, authorityGeneration: "gen-1" },
+      React.createElement(Consumer)));
+    assert.equal(calls, 1);
+    assert.deepEqual(dom.redirects, []);
+    assert.ok(observed);
+    assert.equal(observed.surface, "admin");
+    assert.equal(observed.api, api);
+    assert.equal(observed.generation, "gen-1");
+    assert.deepEqual(observed.summary, expectedSummary);
+    assert.equal(dom.target.textContent, "gen-1");
+
+    // No speculative polling after commit.
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(calls, 1);
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("Issue #890: changing authorityGeneration invalidates grant, aborts in-flight check, and remounts children", async () => {
+  const dom = setupDom();
+  try {
+    const requests = [];
+    const api = {
+      getSummary(signal) {
+        const d = deferred();
+        requests.push({ ...d, signal });
+        return d.promise;
+      },
+      async checkManageNavigation() {
+        return "unavailable";
+      },
+    };
+    let mountCount = 0;
+    const seenGenerations = [];
+    function StatefulChild() {
+      const auth = useOpsAuthority();
+      const [instanceId] = React.useState(() => ++mountCount);
+      seenGenerations.push(auth?.generation);
+      return React.createElement("div", null, `${auth?.generation}:${instanceId}`);
+    }
+
+    await dom.render(React.createElement(OpsGate, { surface: "manage", api, authorityGeneration: "gen-a" },
+      React.createElement(StatefulChild)));
+    assert.equal(requests.length, 1);
+    assert.match(dom.target.textContent, /読み込み中/);
+
+    // Commit gen-a
+    await React.act(async () => {
+      requests[0].resolve({ status: "ok", summary: summary() });
+    });
+    assert.equal(dom.target.textContent, "gen-a:1");
+    assert.equal(mountCount, 1);
+
+    // Switch to gen-b: immediately clears old grant/children and starts new check
+    await dom.render(React.createElement(OpsGate, { surface: "manage", api, authorityGeneration: "gen-b" },
+      React.createElement(StatefulChild)));
+    assert.equal(requests.length, 2);
+    assert.doesNotMatch(dom.target.textContent, /gen-a:1/);
+    assert.match(dom.target.textContent, /読み込み中/);
+
+    // Switch again to gen-c while gen-b is still in-flight: gen-b MUST be aborted
+    await dom.render(React.createElement(OpsGate, { surface: "manage", api, authorityGeneration: "gen-c" },
+      React.createElement(StatefulChild)));
+    assert.equal(requests[1].signal.aborted, true);
+    assert.equal(requests.length, 3);
+
+    // Late resolution of gen-b must NOT grant access
+    await React.act(async () => {
+      requests[1].resolve({ status: "ok", summary: summary() });
+    });
+    assert.match(dom.target.textContent, /読み込み中/);
+
+    // Resolve gen-c: child MUST remount with a fresh instance/state
+    await React.act(async () => {
+      requests[2].resolve({ status: "ok", summary: summary() });
+    });
+    assert.equal(dom.target.textContent, "gen-c:2");
+    assert.equal(mountCount, 2);
+    assert.deepEqual(seenGenerations, ["gen-a", "gen-c"]);
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test("Issue #890: ambiguous or empty authorityGeneration fails closed without rendering children", async () => {
+  for (const badGeneration of ["", "   ", " gen-1", "gen-1 "]) {
+    const dom = setupDom();
+    try {
+      let calls = 0;
+      const api = {
+        async getSummary() {
+          calls += 1;
+          return { status: "ok", summary: summary() };
+        },
+        async checkManageNavigation() {
+          calls += 1;
+          return "allow";
+        },
+      };
+      let childRendered = false;
+      function Child() {
+        childRendered = true;
+        return React.createElement("div", null, "SECRET_OPS_UI");
+      }
+      await dom.render(React.createElement(OpsGate, {
+        surface: "manage",
+        api,
+        authorityGeneration: badGeneration,
+      }, React.createElement(Child)));
+      assert.equal(childRendered, false, `must not render for ${JSON.stringify(badGeneration)}`);
+      assert.equal(calls, 0, `must not fetch for ${JSON.stringify(badGeneration)}`);
+      assert.doesNotMatch(dom.target.textContent, /SECRET_OPS_UI/);
+      assert.deepEqual(dom.redirects, [AUTH_UNAVAILABLE]);
+    } finally {
+      await dom.cleanup();
+    }
+  }
+});
+
+test("Issue #890: omitted authorityGeneration generates distinct non-empty generations per surface/api transition", async () => {
+  const dom = setupDom();
+  try {
+    const api1 = {
+      async getSummary() {
+        return { status: "ok", summary: summary({ role: "admin", canAccessAdmin: true }) };
+      },
+      async checkManageNavigation() { return "unavailable"; },
+    };
+    const api2 = {
+      async getSummary() {
+        return { status: "ok", summary: summary({ role: "admin", canAccessAdmin: true }) };
+      },
+      async checkManageNavigation() { return "unavailable"; },
+    };
+    const observed = [];
+    function Consumer() {
+      const auth = useOpsAuthority();
+      observed.push(auth?.generation);
+      return React.createElement("div", null, auth?.generation ?? "none");
+    }
+    await dom.render(React.createElement(OpsGate, { surface: "manage", api: api1 },
+      React.createElement(Consumer)));
+    await dom.render(React.createElement(OpsGate, { surface: "admin", api: api1 },
+      React.createElement(Consumer)));
+    await dom.render(React.createElement(OpsGate, { surface: "admin", api: api2 },
+      React.createElement(Consumer)));
+
+    assert.equal(observed.length, 3);
+    for (const gen of observed) {
+      assert.equal(typeof gen, "string");
+      assert.ok(gen.trim().length > 0);
+    }
+    assert.equal(new Set(observed).size, 3);
+  } finally {
+    await dom.cleanup();
+  }
 });

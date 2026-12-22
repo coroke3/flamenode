@@ -255,6 +255,80 @@ test("MIG-0512 regression: valid 200 HTML error assets still serve GET and HEAD"
   }
 });
 
+test("Issue #984 regression: errorPage rejects non-identity Content-Encoding and malformed MIME OWS", async () => {
+  const html = "<html><body>Custom error</body></html>";
+  const gzipBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const rejectCases = [
+    { name: "encoding-gzip", body: gzipBytes, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip" } },
+    { name: "encoding-br", body: gzipBytes, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "br" } },
+    { name: "encoding-gzip-identity", body: gzipBytes, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip, identity" } },
+    { name: "encoding-empty", body: html, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "" } },
+    { name: "encoding-nbsp", body: html, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "\u00a0identity" } },
+    { name: "encoding-vt", body: html, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "\u000bidentity" } },
+    { name: "mime-nbsp", body: html, headers: { "Content-Type": "text/html\u00a0; charset=utf-8" } },
+    { name: "mime-vt", body: html, headers: { "Content-Type": "text/html\u000b; charset=utf-8" } },
+  ];
+  for (const [path, status, fallback, assetStatuses] of [
+    ["/%2f", 404, "Not Found", [200, 404]],
+    ["/video-public-1", 503, "Service Unavailable", [200]],
+  ]) {
+    for (const assetStatus of assetStatuses) {
+      for (const method of ["GET", "HEAD"]) {
+        for (const testCase of rejectCases) {
+          const { env } = createEnv({ assets: { fetch: async () =>
+            new Response(method === "HEAD" ? null : testCase.body, {
+              status: assetStatus,
+              headers: testCase.headers,
+            }),
+          } });
+          if (status === 503) env.VISIBILITY_KV = undefined;
+          const res = await get(path, env, { method });
+          const label = `${path} ${method} asset=${assetStatus} ${testCase.name}`;
+          assert.equal(res.status, status, label);
+          assert.equal(res.headers.get("Content-Type"), "text/plain; charset=utf-8", label);
+          assert.equal(res.headers.get("Cache-Control"), "no-store, private", label);
+          assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow", label);
+          assert.equal(res.headers.get("Retry-After"), status === 503 ? "30" : null, label);
+          assert.equal(await res.text(), method === "HEAD" ? "" : fallback, label);
+        }
+      }
+    }
+  }
+
+  // Positive controls: absent or HTTP-OWS-padded identity encoding with valid HTTP OWS MIME separator still pass.
+  const acceptCases = [
+    { name: "encoding-absent", headers: { "Content-Type": "text/html; charset=utf-8" } },
+    { name: "encoding-identity", headers: { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "identity" } },
+    { name: "encoding-identity-ows", headers: { "Content-Type": "text/html \t; charset=utf-8", "Content-Encoding": " \tIDENTITY\t " } },
+  ];
+  for (const [path, status, assetStatuses] of [
+    ["/%2f", 404, [200, 404]],
+    ["/video-public-1", 503, [200]],
+  ]) {
+    for (const assetStatus of assetStatuses) {
+      for (const method of ["GET", "HEAD"]) {
+        for (const testCase of acceptCases) {
+          const { env } = createEnv({ assets: { fetch: async () =>
+            new Response(method === "HEAD" ? null : html, {
+              status: assetStatus,
+              headers: testCase.headers,
+            }),
+          } });
+          if (status === 503) env.VISIBILITY_KV = undefined;
+          const res = await get(path, env, { method });
+          const label = `${path} ${method} asset=${assetStatus} ${testCase.name}`;
+          assert.equal(res.status, status, label);
+          assert.equal(res.headers.get("Content-Type"), "text/html; charset=utf-8", label);
+          assert.equal(res.headers.get("Cache-Control"), "no-store, private", label);
+          assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow", label);
+          assert.equal(res.headers.get("Retry-After"), status === 503 ? "30" : null, label);
+          assert.equal(await res.text(), method === "HEAD" ? "" : html, label);
+        }
+      }
+    }
+  }
+});
+
 test("MIG-0512: failing fixed HTML and maintenance Assets return retryable, fail-closed 503", async () => {
   const { env, calls } = createEnv();
   env.ASSETS = { fetch: async (request) => {

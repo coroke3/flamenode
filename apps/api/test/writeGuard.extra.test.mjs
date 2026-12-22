@@ -108,6 +108,7 @@ function tosDb({ accepted = null, consents = [], terms }) {
   sqlite.exec(`
     CREATE TABLE user (id TEXT PRIMARY KEY, is_tos_accepted INTEGER, accepted_terms_version_id TEXT, discord_id TEXT, name TEXT, image TEXT, active_x_user_id TEXT);
     CREATE TABLE x_users (id TEXT PRIMARY KEY, x_name TEXT, icon_url TEXT, approval_status TEXT);
+    CREATE TABLE x_user_account_links (auth_user_id TEXT, x_user_id TEXT);
     CREATE TABLE terms_versions (id TEXT PRIMARY KEY, severity TEXT, published_at INTEGER, updated_at INTEGER);
     CREATE TABLE user_tos_consents (id TEXT PRIMARY KEY, user_id TEXT, terms_version_id TEXT);
   `);
