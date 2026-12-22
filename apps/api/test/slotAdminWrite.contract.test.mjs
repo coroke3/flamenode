@@ -225,13 +225,13 @@ test("MIG-0656: readAdminJsonBody enforces fatal UTF-8, empty-chunk cap, non-blo
   assert.equal(overflowStream.locked, false);
   resolveOverflowCancel();
 
-  // 5. Errored stream returns invalid and releases lock
+  // 5. Errored stream rejects (so callers can return 503) and releases lock
   const errStream = new ReadableStream({
     start(controller) {
       controller.error(new Error("aborted"));
     },
   });
   const errReq = new Request("http://localhost/admin/test", { method: "POST", duplex: "half", body: errStream });
-  assert.deepEqual(await readAdminJsonBody(errReq), { kind: "invalid" });
+  await assert.rejects(() => readAdminJsonBody(errReq), /aborted/);
   assert.equal(errStream.locked, false);
 });

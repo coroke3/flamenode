@@ -90,8 +90,6 @@ export async function readAdminJsonBody(request: Request, { allowEmpty = false }
       }
       chunks.push(value);
     }
-  } catch {
-    return { kind: "invalid" };
   } finally {
     if (!complete) {
       try { void reader.cancel().catch(() => undefined); } catch { /* best effort */ }
