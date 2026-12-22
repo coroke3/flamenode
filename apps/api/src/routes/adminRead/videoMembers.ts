@@ -549,8 +549,15 @@ export function formatMemberChapterTime(seconds: number): string {
 // The scalar state receipt and count are from the same statement as the data.
 // Missing or malformed receipts must never admit a partial replacement snapshot.
 export function classifyFinalSnapshot(rows: readonly SnapshotRow[]): "missing" | "overflow" | "complete" {
-  if (rows.length === 1 && (rows[0]?.k === 3 || rows[0]?.k === 6)) return "missing";
-  if (rows.length === 1 && rows[0]?.k === 4) return "overflow";
+  if (rows.length === 1) {
+    if (!Object.prototype.hasOwnProperty.call(rows, 0)) throw new Error("member_snapshot_receipt_invalid");
+    const row = rows[0];
+    if (row === null || typeof row !== "object") throw new Error("member_snapshot_receipt_invalid");
+    const k = row.k;
+    if (k === 3 || k === 6) return "missing";
+    if (k === 4) return "overflow";
+    throw new Error("member_snapshot_receipt_invalid");
+  }
   let receiptCount = 0;
   let headerCount = 0;
   let count: unknown;
@@ -558,12 +565,13 @@ export function classifyFinalSnapshot(rows: readonly SnapshotRow[]): "missing" |
     if (!Object.prototype.hasOwnProperty.call(rows, i)) throw new Error("member_snapshot_receipt_invalid");
     const row = rows[i];
     if (row === null || typeof row !== "object") throw new Error("member_snapshot_receipt_invalid");
-    if (row.k === 5) {
+    const k = row.k;
+    if (k === 5) {
       receiptCount += 1;
       count = row.order_index;
-    } else if (row.k === 0) {
+    } else if (k === 0) {
       headerCount += 1;
-    } else if (row.k !== 1 && row.k !== 2) {
+    } else if (k !== 1 && k !== 2) {
       throw new Error("member_snapshot_receipt_invalid");
     }
   }

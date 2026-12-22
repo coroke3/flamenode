@@ -140,12 +140,13 @@ export async function applyAdminVideoMemberPermissionBatch(
     // D-17-3: HTTP 401 takes precedence over any body, including a forged
     // success receipt. Only the eventual current-authority host may redirect.
     const status = response.status;
+    const responseType = response.type;
     // A legacy/injected fetch port can ignore redirect:error. A followed
     // response is not an authoritative receipt, including a followed 401.
     if (response.redirected ||
-        response.type === "opaque" ||
-        response.type === "opaqueredirect" ||
-        response.type === "error" ||
+        responseType === "opaque" ||
+        responseType === "opaqueredirect" ||
+        responseType === "error" ||
         (status >= 300 && status < 400)) {
       return { ok: false, message: FAILURE };
     }
@@ -153,8 +154,9 @@ export async function applyAdminVideoMemberPermissionBatch(
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }
     if (status !== 200) return { ok: false, message: FAILURE };
-    if (response.headers && typeof response.headers.get === "function" &&
-        response.headers.get("content-range") !== null) {
+    const headers = response.headers;
+    const getHeader = headers && typeof headers === "object" ? headers.get : undefined;
+    if (typeof getHeader === "function" && getHeader.call(headers, "content-range") !== null) {
       return { ok: false, message: FAILURE };
     }
     const json: unknown = await response.json();
