@@ -73,7 +73,8 @@ export function normalizeModerationText(
   value: string | null | undefined,
   maxLength: number,
 ): string {
-  return String(value ?? "").trim().slice(0, maxLength);
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return "";
+  return String(value ?? "").trim().slice(0, Math.floor(maxLength));
 }
 
 export function normalizeModerationXUserId(

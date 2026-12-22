@@ -1,7 +1,7 @@
 import React from "react";
 import { Image, Link } from "../adapters/index.js";
 import { cx } from "../cx.js";
-import { ScreenIcon, VideoCardLink, type ScreenVideoCard } from "./parts.js";
+import { ratioPercent, ScreenIcon, VideoCardLink, type ScreenVideoCard } from "./parts.js";
 
 /*
  * `/` from the registered mock `docs/migration/mock/static/Main.html` (hero event, `sec`, `shelf`, `fn-vc`) with
@@ -84,20 +84,17 @@ const num = (n: number): string => new Intl.NumberFormat("ja-JP").format(n);
 
 function Recruit({ event, primary }: { event: TopRecruit; primary?: boolean }): React.ReactElement {
   const hasSlotCounts = event.slotTotal != null && event.slotFilled != null;
-  const pct =
-    event.slotTotal != null && event.slotTotal > 0 && event.slotFilled != null
-      ? Math.max(0, Math.min(100, Math.round((event.slotFilled / event.slotTotal) * 100)))
-      : 0;
+  const pct = ratioPercent(event.slotFilled ?? null, event.slotTotal ?? 0);
   return (
     <article className={cx("tp-rec", primary && "tp-rec-primary")} data-kind={event.kind} aria-label={`${event.title} ${event.statusLabel}`}>
       {event.imageUrl ? (
-        <Link href={`/event/${event.id}`} className="tp-rec-visual">
+        <Link href={`/event/${encodeURIComponent(event.id)}`} className="tp-rec-visual">
           <Image src={event.imageUrl} alt={`${event.title} メインビジュアル`} />
         </Link>
       ) : null}
       <div className="stack tp-rec-body">
         <span className="t-sm tp-rec-code">{event.id.toUpperCase()}</span>
-        <Link href={`/event/${event.id}`} className="t-h2 tp-rec-status">
+        <Link href={`/event/${encodeURIComponent(event.id)}`} className="t-h2 tp-rec-status">
           {event.statusLabel}
         </Link>
         <h2 className="t-h3 tp-rec-title">{event.title}</h2>
@@ -254,7 +251,7 @@ export function TopView({ stats, primary, recruits, moreRecruitCount, announceme
           ) : (
             <div className="grid-v">
               {events.map((event) => (
-                <Link key={event.id} href={`/event/${event.id}`} className="scr-card tp-evcard">
+                <Link key={event.id} href={`/event/${encodeURIComponent(event.id)}`} className="scr-card tp-evcard">
                   {event.imageUrl ? <Image className="tp-evposter" src={event.imageUrl} alt="" /> : <span className="tp-evposter" aria-hidden="true" />}
                   <span className="row t-sm tp-evtop">
                     <span className="st" data-tone={event.tone}>{event.statusLabel}</span>

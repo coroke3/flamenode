@@ -194,7 +194,7 @@ test("Personal SPA: Google image cache rewrites web URLs but not non-HTTP lookal
       `${scheme}://drive.google.com/file/d/${id}/view`,
       `${scheme}://lh3.googleusercontent.com/d/${id}`,
     ]) {
-      assert.equal(cachedGoogleImageUrl(source), source, source);
+      assert.equal(cachedGoogleImageUrl(source), null, source);
     }
   }
 });

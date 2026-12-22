@@ -38,6 +38,10 @@ personalRoutes.route("/edit", personalEditRoutes); // MIG-0630
 
 // D1/R2 failures: fixed code only (errors may carry bound values); the SPA shows its "unavailable" state.
 personalRoutes.onError((_error, c) => {
-  console.error("[personal] READ_FAILED");
+  try {
+    console.error("[personal] READ_FAILED");
+  } catch {
+    /* best effort */
+  }
   return c.json({ error: "unavailable" }, 503, { "Cache-Control": NO_STORE });
 });

@@ -219,9 +219,16 @@ const MAX_PAYLOAD_BYTES = 8 * 1024;
 const OPS_WEBHOOK_TARGETS = ["account", "event", "system"];
 
 /** CURRENT validateNotificationPayload (src/lib/notifications/format.ts), thrown as in prepareNotification. */
+class ForcePayloadValidationError extends Error {
+  constructor(reason: string) {
+    super(`通知 payload が不正です: ${reason}`);
+    this.name = "ForcePayloadValidationError";
+  }
+}
+
 function assertForcePayload(type: string, payload: unknown): asserts payload is Record<string, unknown> {
   const fail = (reason: string): never => {
-    throw new Error(`通知 payload が不正です: ${reason}`);
+    throw new ForcePayloadValidationError(reason);
   };
   if (type.length === 0) fail("type が文字列ではありません");
   if (type.length > 64) fail("type が 64 文字を超えています");
@@ -276,8 +283,17 @@ adminNotificationRoutes.post("/:id/force-resend", async (c) => {
   try {
     assertForcePayload(source.type, payload);
   } catch (error) {
-    console.error("[notification-admin] force-resend payload rejected");
-    return respond(c, 400, { ok: false, message: error instanceof Error ? error.message : NOTIFICATION_CONFLICT_MESSAGE });
+    try {
+      console.error("[notification-admin] force-resend payload rejected");
+    } catch {
+      /* best effort */
+    }
+    return respond(c, 400, {
+      ok: false,
+      message: error instanceof ForcePayloadValidationError
+        ? error.message
+        : "通知 payload が不正です",
+    });
   }
 
   const deliveryRoute = source.delivery_route ?? (source.type === "discord_webhook" ? "channel" : "dm");

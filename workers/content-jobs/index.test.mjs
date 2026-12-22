@@ -146,7 +146,7 @@ test("手動rebuildもleaseとqueue処理で同じD1 budgetを共有する", () 
   const manual = source.slice(source.indexOf("export async function handleContentJobsFetch"));
   assert.match(manual, /const rebuildEnv = rebuildEnvironment\(env\)/);
   assert.match(manual, /withCronLease\(\s*rebuildEnv,/);
-  assert.match(manual, /queueResult = await runQueue\(rebuildEnv\)/);
+  assert.match(manual, /queueResult = await runQueue\(rebuildEnv(?:,\s*signal)?\)/);
 });
 
 test("無認証 rebuild / process-queue を拒否する", () => {

@@ -71,7 +71,7 @@ function isSafePathId(id: string): boolean {
 }
 
 export function eventGroupPublicHref(slug: string): string {
-  return `/event#event-group-${slug}`;
+  return `/event#event-group-${encodeURIComponent(slug)}`;
 }
 
 /** CURRENT normalizes unknown visibility and type filters to "any". */

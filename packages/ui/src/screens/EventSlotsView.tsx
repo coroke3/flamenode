@@ -2,7 +2,7 @@ import React from "react";
 import { Link } from "../adapters/index.js";
 import { Badge, type BadgeStatus } from "../components/Badge.js";
 import { cx } from "../cx.js";
-import { ScreenIcon } from "./parts.js";
+import { clampPercent, ratioPercent, ScreenIcon } from "./parts.js";
 
 /*
  * Event slots (/event/[id]/slots) from the registered EventSlots mock and CURRENT page.
@@ -177,7 +177,7 @@ function SlotStatusBoard({
   // or the slot is owned by this viewer; an X ID alone does not reveal the row.
   const selectedOwner = selected?.displayName?.trim() || null;
   const canShowIdentity = Boolean(selectedOwner) || selected?.ownedByViewer === true;
-  const ratio = stats && stats.total > 0 ? stats.ratio : null;
+  const ratio = stats && Number.isFinite(stats.total) && stats.total > 0 && Number.isFinite(stats.ratio) ? clampPercent(stats.ratio) : null;
   const eyebrow = manuallySelected ? "選択中の枠" : selected?.status === "open" ? "次の空き枠" : "枠の詳細";
   return (
     <aside className="ev-slots-board" aria-label="選択した枠の詳細">
@@ -231,9 +231,7 @@ function SlotStatusBoard({
         <section className="ev-slots-board-parts" aria-label="部ごとの埋まり状況">
           <h2 className="ev-slots-board-section-title">部ごとの埋まり状況</h2>
           {board.parts.map((part) => {
-            const partRatio = part.filled === null ? null : part.total > 0
-              ? Math.round((part.filled / part.total) * 100)
-              : 0;
+            const partRatio = part.filled === null ? null : ratioPercent(part.filled, part.total);
             return (
               <div className="ev-slots-board-part" key={part.label}>
                 <div className="ev-slots-board-part-head">
@@ -296,7 +294,7 @@ export function EventSlotsView({ model, className }: EventSlotsViewProps): React
             <small>/{stats ? stats.total : "–"}</small>
           </strong>
           <span>埋まり枠</span>
-          {stats ? <em>{stats.ratio}% 埋まり</em> : null}
+          {stats && Number.isFinite(stats.ratio) ? <em>{clampPercent(stats.ratio)}% 埋まり</em> : null}
         </div>
         {model.live === "unavailable" ? (
           <div className="notice ev-slots-notice" role="status">

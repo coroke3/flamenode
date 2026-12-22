@@ -515,12 +515,12 @@ export async function handleContentJobsFetch(
     leaseResult = await withCronLease(
       rebuildEnv,
       { jobName: "content-jobs", leaseSeconds: CONTENT_JOBS_LEASE_SEC },
-      async () => {
+      async (signal) => {
         await runJob(
           "content-jobs",
           "manual-static-rebuild",
           async () => {
-            queueResult = await runQueue(rebuildEnv);
+            queueResult = await runQueue(rebuildEnv, signal);
             return queueResult;
           },
           { rethrow: true, commitSha: env.BUILD_COMMIT_SHA },

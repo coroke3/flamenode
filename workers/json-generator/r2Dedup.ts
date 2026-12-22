@@ -138,7 +138,7 @@ function meaningfulJsonText(
 /** 最上位generated_atだけを除外し、公開内容が同一なら同じhashを返す。 */
 export async function staticArtifactContentHash(value: string): Promise<string> {
   const row = parseJsonObject(value);
-  return sha256Hex(row ? meaningfulJsonText(row) : value);
+  return sha256Hex(row ? meaningfulJsonText(row, value) : value);
 }
 
 function metadataScalar(value: unknown): string | null {

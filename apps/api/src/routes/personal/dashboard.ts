@@ -135,7 +135,11 @@ export const personalDashboardRoutes = new Hono<AppEnv>().get("/", async (c) => 
       sections[key] = parseJsonColumn<unknown>(sections[key], null);
     }
   } catch {
-    console.error("[personal] DASHBOARD_SECTIONS_FAILED");
+    try {
+      console.error("[personal] DASHBOARD_SECTIONS_FAILED");
+    } catch {
+      /* best effort */
+    }
     sections = {};
   }
 

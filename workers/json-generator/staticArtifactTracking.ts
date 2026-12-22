@@ -97,7 +97,9 @@ export async function deleteStaticArtifacts(
 ): Promise<void> {
   throwIfAborted(signal, "static rebuild aborted");
   if (objectKeys.length === 0) return;
-  await env.R2.delete([...objectKeys]);
+  for (let i = 0; i < objectKeys.length; i += 1000) {
+    await env.R2.delete(objectKeys.slice(i, i + 1000));
+  }
   throwIfAborted(signal, "static rebuild aborted");
   await env.DB.prepare(STATIC_ARTIFACT_MARK_DELETED_SQL)
     .bind(

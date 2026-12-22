@@ -154,7 +154,7 @@ adminEventGroupOptionsRoutes.get("/event-options", async (c) => {
   const query = (c.req.query("q") ?? "").trim();
   let cursor: Cursor | null;
   try {
-    if (!groupId || groupId.length > MAX_EVENT_GROUP_ID_LENGTH || query.length > 64) {
+    if (!groupId || query.length > 64) {
       throw new Error("event_group_search_invalid");
     }
     cursor = parseEventGroupOptionCursor(c.req.query("cursor") ?? null);

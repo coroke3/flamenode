@@ -865,7 +865,10 @@ async function deliverWithOutcome(
       fetchImpl,
       signal,
     );
-    throwIfAborted(signal);
+    if (signal?.aborted) {
+      if (!request.deferred) await cancelResponseBody(request.response);
+      throwIfAborted(signal);
+    }
     if (request.deferred) return request.deferred;
     if (request.response.ok) {
       await cancelResponseBody(request.response);
@@ -981,7 +984,10 @@ async function deliverWithOutcome(
     fetchImpl,
     signal,
   );
-  throwIfAborted(signal);
+  if (signal?.aborted) {
+    if (!message.deferred) await cancelResponseBody(message.response);
+    throwIfAborted(signal);
+  }
   if (message.deferred) return message.deferred;
   if (message.response.ok) {
     await cancelResponseBody(message.response);

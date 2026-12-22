@@ -105,7 +105,7 @@ function isSafeImageSrc(raw: string): boolean {
 export function cachedGoogleImageUrl(input: string | null | undefined): string | null {
   const raw = input?.trim();
   if (!raw) return null;
-  if (raw.startsWith("/api/google-drive-image/")) return raw;
+  if (raw.startsWith("/api/google-drive-image/")) return isSafeImageSrc(raw) ? raw : null;
   const id = extractGoogleDriveImageId(raw);
   if (id) return googleDriveImageCacheUrl(id);
   return isSafeImageSrc(raw) ? raw : null;

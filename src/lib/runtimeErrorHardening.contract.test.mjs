@@ -105,13 +105,13 @@ test("visibility manifestは既知R2 sizeなら本文を再encodeしない", () 
   assert.match(reader, /typeof size === "number" &&\s*\(!Number\.isSafeInteger\(size\) \|\|\s*size < 0 \|\|\s*size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES\)/);
   const guard = reader.indexOf("size > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES");
   const cancel = reader.indexOf("await cancelR2BodyBestEffort(object)", guard);
-  const text = reader.indexOf("const text = await object.text()");
-  const fallback = reader.indexOf("!hasKnownSize && utf8ByteLength(text)");
+  const text = reader.indexOf("text = await object.text()");
+  const fallback = reader.indexOf("!hasKnownSize && !utf8TextFitsLimit(text, PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES)");
   assert.ok(guard >= 0 && cancel > guard && text > cancel && fallback > text);
   // Metadata-less adapters still require the UTF-8 bound before parsing;
   // known-size objects never repeat a full UTF-8 encoding pass.
-  assert.match(reader, /if \(!hasKnownSize && utf8ByteLength\(text\) > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES\)/);
-  assert.equal((reader.match(/\butf8ByteLength\(text\)/g) ?? []).length, 1);
+  assert.match(reader, /if \(!hasKnownSize && !utf8TextFitsLimit\(text, PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES\)\)/);
+  assert.equal((reader.match(/\butf8TextFitsLimit\(text,/g) ?? []).length, 1);
   assert.ok(reader.indexOf("JSON.parse(text)") > fallback);
 });
 

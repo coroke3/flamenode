@@ -4,8 +4,20 @@
  * Cloudflare D1 の retry guidance / error list にある current transient markers もここへ集約する。
  * overloaded / CPU / memory limit は負荷を増幅し得るため自動retry対象にしない。
  */
+const MAX_ERROR_MESSAGE_SCAN_LEN = 4096;
 const TRANSIENT_DB_MARKERS =
-  /ECONNRESET|ECONNREFUSED|ETIMEDOUT|fetch failed|UND_ERR_SOCKET|socket hang up|Network connection lost|Replica disconnected from primary|Cannot resolve D1 DB due to transient issue on remote node|storage caused object to be reset|reset because its code was updated|SQLITE_BUSY|database is locked|D1_ERROR.*internal error|Failed to parse body as JSON.*internal error/i;
+  /ECONNRESET|ECONNREFUSED|ETIMEDOUT|fetch failed|UND_ERR_SOCKET|socket hang up|Network connection lost|Replica disconnected from primary|Cannot resolve D1 DB due to transient issue on remote node|storage caused object to be reset|reset because its code was updated|SQLITE_BUSY|database is locked/i;
+
+function matchesTransientDbMessage(message: string): boolean {
+  const sample = message.slice(0, MAX_ERROR_MESSAGE_SCAN_LEN);
+  if (TRANSIENT_DB_MARKERS.test(sample)) return true;
+  const lower = sample.toLowerCase();
+  const d1Idx = lower.indexOf("d1_error");
+  if (d1Idx !== -1 && lower.indexOf("internal error", d1Idx + 8) !== -1) return true;
+  const jsonIdx = lower.indexOf("failed to parse body as json");
+  if (jsonIdx !== -1 && lower.indexOf("internal error", jsonIdx + 28) !== -1) return true;
+  return false;
+}
 
 /** 読み取り専用 retry 対象の一時的 DB エラーか判定する。 */
 export function isTransientDbError(err: unknown): boolean {
@@ -26,14 +38,14 @@ export function isTransientDbError(err: unknown): boolean {
       }
       if (
         typeof o.message === "string" &&
-        TRANSIENT_DB_MARKERS.test(o.message)
+        matchesTransientDbMessage(o.message)
       ) {
         return true;
       }
       cur = o.cause;
       continue;
     }
-    if (typeof cur === "string" && TRANSIENT_DB_MARKERS.test(cur)) {
+    if (typeof cur === "string" && matchesTransientDbMessage(cur)) {
       return true;
     }
     break;

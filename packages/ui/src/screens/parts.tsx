@@ -112,3 +112,49 @@ export function VideoCardLink({ video }: { video: ScreenVideoCard }): React.Reac
 
 /** External link attributes used by CURRENT for every off-site link. */
 export const EXTERNAL = { target: "_blank", rel: "noopener noreferrer" } as const;
+
+export function safeHttpUrl(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.username && !parsed.password
+      ? parsed.toString()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function safeSocialHref(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (/^mailto:/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "mailto:" ? parsed.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+  return safeHttpUrl(trimmed);
+}
+
+export function safeMediaUrl(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (trimmed.startsWith("/")) {
+    return !trimmed.startsWith("//") && !trimmed.includes("\\") ? trimmed : null;
+  }
+  return safeHttpUrl(trimmed);
+}
+
+export function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+export function ratioPercent(filled: number | null, total: number): number {
+  if (filled == null || !Number.isFinite(filled) || !Number.isFinite(total) || total <= 0) return 0;
+  return clampPercent((filled / total) * 100);
+}

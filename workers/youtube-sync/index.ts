@@ -158,6 +158,9 @@ async function delayWithSignal(
     return;
   }
   signal.throwIfAborted();
+  if (!Number.isFinite(ms) || ms > 2_147_483_647) {
+    throw new RangeError("Invalid retry delay");
+  }
   if (ms <= 0) return;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(done, ms);
@@ -887,7 +890,7 @@ function buildChunkFailureWrites(
   error: unknown,
 ): MetadataWrite[] {
   const message = error instanceof Error
-    ? error.message
+    ? safeErrorSummary(error)
     : "permanent:youtube_api_unknown";
   return rows.map((row) => ({
     videoId: row.id,

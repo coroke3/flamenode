@@ -258,13 +258,13 @@ async function putTrackedJson(
   );
 }
 
-function listPayloadFits(body: unknown): boolean {
+function serializeListPayloadIfFits(body: unknown): string | null {
   const serialized = JSON.stringify(body);
-  if (serialized.length * 3 <= STATIC_LIST_MAX_OBJECT_BYTES) return true;
-  return (
-    OPTIMIZED_UTF8_ENCODER.encode(serialized).byteLength <=
+  if (serialized.length * 3 <= STATIC_LIST_MAX_OBJECT_BYTES) return serialized;
+  return OPTIMIZED_UTF8_ENCODER.encode(serialized).byteLength <=
     STATIC_LIST_MAX_OBJECT_BYTES
-  );
+    ? serialized
+    : null;
 }
 
 async function capturePendingVideoProjectionRows(
@@ -667,7 +667,9 @@ async function rebuildRankingBundle(
 
     // 5000件以下でも文字列が大きいとlist artifactの8MB上限を超え得る。
     // その場合は既存target実装へfallbackし、pending CASも行わない。
-    if (!listPayloadFits(recentPayload) || !listPayloadFits(popularPayload)) {
+    const serializedRecent = serializeListPayloadIfFits(recentPayload);
+    const serializedPopular = serializeListPayloadIfFits(popularPayload);
+    if (!serializedRecent || !serializedPopular) {
       return null;
     }
 
@@ -681,6 +683,7 @@ async function rebuildRankingBundle(
         "global",
         signal,
         sourceUpdatedAt,
+        serializedRecent,
       ),
       putTrackedJson(
         env,
@@ -691,6 +694,7 @@ async function rebuildRankingBundle(
         "global",
         signal,
         sourceUpdatedAt,
+        serializedPopular,
       ),
       putTrackedJson(
         env,
