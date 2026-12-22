@@ -127,38 +127,44 @@ async function readMutationResponseJson(
 function resultFromResponse(data: unknown, submitted: Record<string, string>): AdminVideoMutationResult | null {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const x = data as Record<string, unknown>;
-  if (typeof x.ok !== "boolean" ||
-      (x.message !== undefined && typeof x.message !== "string") ||
-      (x.nextHref !== undefined && typeof x.nextHref !== "string") ||
-      (x.retryable !== undefined && typeof x.retryable !== "boolean") ||
-      (x.pendingPublicReflection !== undefined && typeof x.pendingPublicReflection !== "boolean")) {
+  const ok = x.ok;
+  const message = x.message;
+  const rawNextHref = x.nextHref;
+  const retryable = x.retryable;
+  const pendingPublicReflection = x.pendingPublicReflection;
+  const errorCode = x.errorCode;
+  if (typeof ok !== "boolean" ||
+      (message !== undefined && typeof message !== "string") ||
+      (rawNextHref !== undefined && typeof rawNextHref !== "string") ||
+      (retryable !== undefined && typeof retryable !== "boolean") ||
+      (pendingPublicReflection !== undefined && typeof pendingPublicReflection !== "boolean")) {
     return null;
   }
   // MIG-0603 uses status_unverified with retryable:false to forbid
   // replaying a write whose outcome cannot be established. This adapter's
   // retryable flag means an authorized GET, not permission to repeat POST.
   // Keep all four local mutation ports behind the existing readback gate.
-  if (x.errorCode === "status_unverified") {
-    if (x.ok) return null;
+  if (errorCode === "status_unverified") {
+    if (ok) return null;
     return {
       ok: false,
-      message: typeof x.message === "string" ? x.message : "状態を再取得してから操作してください。",
+      message: typeof message === "string" ? message : "状態を再取得してから操作してください。",
       retryable: true,
       outcomeUnknown: true,
     };
   }
   // Only CURRENT's public approve-and-next operation can return a queue
   // navigation receipt. Ordinary approve/status/case mutations only refresh.
-  const nextHref = x.ok === true && submitted.and_next === "1" &&
-    submitted.status === "public" && typeof x.nextHref === "string" &&
-    safeAdminNextHref(x.nextHref, { videoId: submitted.video_id, eventId: submitted.review_event_id ?? "" })
-    ? x.nextHref : undefined;
+  const nextHref = ok === true && submitted.and_next === "1" &&
+    submitted.status === "public" && typeof rawNextHref === "string" &&
+    safeAdminNextHref(rawNextHref, { videoId: submitted.video_id, eventId: submitted.review_event_id ?? "" })
+    ? rawNextHref : undefined;
   return {
-    ok: x.ok,
-    ...(typeof x.message === "string" ? { message: x.message } : {}),
+    ok,
+    ...(typeof message === "string" ? { message } : {}),
     ...(nextHref ? { nextHref } : {}),
-    ...(x.pendingPublicReflection === true ? { pendingPublicReflection: true } : {}),
-    ...(x.retryable === true ? { retryable: true } : {}),
+    ...(pendingPublicReflection === true ? { pendingPublicReflection: true } : {}),
+    ...(retryable === true ? { retryable: true } : {}),
   };
 }
 /** CURRENT resolveApproveAndNextHref returns a next detail OR the review queue
