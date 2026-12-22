@@ -364,7 +364,6 @@ async function readSlotJsonBody(
   optional: boolean,
 ): Promise<{ kind: "ok"; value: Record<string, unknown> } | { kind: "invalid" } | { kind: "too_large" }> {
   const declared = request.headers.get("content-length");
-  let declaredLength = 0;
   if (declared !== null) {
     const trimmed = declared.trim();
     if (/^[0-9]+$/.test(trimmed)) {
@@ -375,9 +374,6 @@ async function readSlotJsonBody(
         }
         return { kind: "too_large" };
       }
-      if (length > 0) {
-        declaredLength = length;
-      }
     }
   }
   if (!request.body) {
@@ -385,8 +381,17 @@ async function readSlotJsonBody(
   }
 
   const reader = request.body.getReader();
+  const signal = request.signal;
+  const onAbort = () => {
+    try { void reader.cancel(signal.reason).catch(() => undefined); } catch { /* best effort */ }
+  };
+  if (signal?.aborted) {
+    onAbort();
+    reader.releaseLock();
+    throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
   // Keep only the bounded byte payload, not an unbounded list of provider chunks.
-  // Single-chunk requests decode directly without allocating or copying a buffer.
   let firstChunk: Uint8Array | null = null;
   let bytes: Uint8Array | null = null;
   let total = 0;
@@ -395,6 +400,9 @@ async function readSlotJsonBody(
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+      }
       if (done) {
         complete = true;
         break;
@@ -413,13 +421,13 @@ async function readSlotJsonBody(
       if (nextTotal > MAX_ADMIN_JSON_BODY_BYTES) return { kind: "too_large" };
       if (bytes === null) {
         if (firstChunk === null) {
-          firstChunk = value;
+          firstChunk = value.slice();
           total = chunkLength;
           continue;
         }
         const initialCapacity = Math.min(
           MAX_ADMIN_JSON_BODY_BYTES,
-          Math.max(nextTotal, declaredLength, 1024),
+          Math.max(nextTotal, 1024),
         );
         bytes = new Uint8Array(initialCapacity);
         bytes.set(firstChunk, 0);
@@ -437,6 +445,7 @@ async function readSlotJsonBody(
       total = nextTotal;
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     // A tee/provider cancellation may remain pending. Settle the first
     // response without awaiting cleanup and always release this reader lock.
     if (!complete) {
