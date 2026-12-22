@@ -49,12 +49,15 @@ export function validEditPermissionsReceipt(
   // truncated solo receipt may legitimately have lost all its subjects.
   if (data.video.collaboration_type !== "collab" && data.subjects.length === 0 && !data.truncated) return false;
   const seen = new Set<string>();
-  for (const subject of data.subjects) {
+  for (let i = 0; i < data.subjects.length; i += 1) {
+    if (!Object.hasOwn(data.subjects, i)) return false;
+    const subject = data.subjects[i];
     // CURRENT/Hono aggregate the output of normalizeXId, not raw input.
     // Prefixing @ tests whether this value could be a producer output,
     // while preserving legacy leading whitespace exposed by removing @.
     // Do not require a canonical writable handle at this read boundary.
-    if (!subject.x_user_id || normalizeXId("@" + subject.x_user_id) !== subject.x_user_id ||
+    if (!subject || typeof subject !== "object" ||
+        !subject.x_user_id || normalizeXId("@" + subject.x_user_id) !== subject.x_user_id ||
         seen.has(subject.x_user_id) || subject.user_id !== null ||
         (subject.can_notify && !subject.has_discord_link) ||
         (subject.can_edit !== 0 && subject.can_edit !== 1) ||

@@ -76,15 +76,20 @@ function notificationSiteOrigin(
     throw new Error("NEXT_PUBLIC_SITE_URL_INVALID_ORIGIN");
   }
   const host = url.hostname.toLowerCase().replace(/\.+$/, "");
+  const isForbiddenIpv4 =
+    /^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  const isForbiddenIpv6 =
+    host === "[::]" ||
+    host === "[::1]" ||
+    /^\[::(?:0|[0-9a-f]{1,4})\]$/i.test(host) ||
+    /^\[(?:::|::ffff:|::ffff:0:|64:ff9b::)(?:7f[0-9a-f]{2}|0{1,4}):[0-9a-f]{1,4}\]$/i.test(host);
   if (
     env.NODE_ENV === "production" &&
     (host === "localhost" ||
       host.endsWith(".localhost") ||
-      host === "0.0.0.0" ||
-      host === "[::]" ||
-      host === "[::1]" ||
-      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
-      /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/i.test(host))
+      isForbiddenIpv4 ||
+      isForbiddenIpv6)
   ) {
     throw new Error("NEXT_PUBLIC_SITE_URL_LOCALHOST_FORBIDDEN");
   }
