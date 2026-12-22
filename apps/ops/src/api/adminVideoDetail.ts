@@ -67,11 +67,14 @@ export function adminVideoBackHref(event: string | null): string {
  * rejected by that handler, so do not advertise un-void until one exists.
  */
 export function selectOpenVoidCaseId(cases: readonly AdminVideoModerationCase[]): string | null {
+  const hasId = (item: AdminVideoModerationCase) => typeof item.id === "string" && item.id.trim().length > 0;
   return (
-    cases.find((item) => item.status === "open" && item.case_type === "void")?.id ??
+    cases.find((item) => item.status === "open" && item.case_type === "void" && hasId(item))?.id ??
     cases.find(
       (item) =>
-        item.status === "open" && (item.case_type === "duplicate" || item.case_type === "rights"),
+        item.status === "open" &&
+        (item.case_type === "duplicate" || item.case_type === "rights") &&
+        hasId(item),
     )?.id ??
     null
   );

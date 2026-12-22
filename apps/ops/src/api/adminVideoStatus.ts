@@ -51,13 +51,20 @@ async function readMutationResponseHeaders(
     }, deadlineMs);
   });
   try {
-    const pending = Promise.resolve().then(() => fetchFn(url, init)).then(response => {
-      if (controller.signal.aborted) {
-        discardLateMutationResponse(response);
-        throw new Error("admin_video_mutation_header_retired");
-      }
-      return response;
-    });
+    const pending = Promise.resolve()
+      .then(() => {
+        if (controller.signal.aborted) {
+          throw new Error("admin_video_mutation_header_retired");
+        }
+        return fetchFn(url, init);
+      })
+      .then(response => {
+        if (controller.signal.aborted) {
+          discardLateMutationResponse(response);
+          throw new Error("admin_video_mutation_header_retired");
+        }
+        return response;
+      });
     return await Promise.race([pending, deadline]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -70,18 +77,39 @@ async function readMutationResponseJson(
   deadlineMs: number,
 ): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const reader = response.body?.getReader();
   try {
+    const readBody = (async () => {
+      if (!reader) return await response.json();
+      const chunks: Uint8Array[] = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) chunks.push(value);
+      }
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let text = "";
+      for (const chunk of chunks) {
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+      return JSON.parse(text);
+    })();
     return await Promise.race([
-      response.json(),
+      readBody,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
+          if (reader) void reader.cancel().catch(() => {});
           reject(new Error("admin_video_mutation_body_timeout"));
         }, deadlineMs);
       }),
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (reader) {
+      try { reader.releaseLock(); } catch {}
+    }
   }
 }
 

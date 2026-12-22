@@ -24,11 +24,12 @@ export type AdminVideoOperationKind = "status" | "moderation_case";
 
 export const DEFAULT_ADMIN_VIDEO_BARRIER_WAIT_MS = 15_000;
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 interface InFlightVideoOperation {
   readonly token: symbol;
   readonly kind: AdminVideoOperationKind;
-  readonly promise: Promise<void>;
-  readonly resolve: () => void;
+  readonly waiters: Set<() => void>;
 }
 
 const inFlightOperations = new Map<string, InFlightVideoOperation>();
@@ -46,12 +47,9 @@ export function beginAdminVideoOperation(
     return { ok: false, inFlightKind: existing.kind };
   }
 
-  let resolve!: () => void;
-  const promise = new Promise<void>((res) => {
-    resolve = res;
-  });
+  const waiters = new Set<() => void>();
   const token = Symbol(kind);
-  const entry: InFlightVideoOperation = { token, kind, promise, resolve };
+  const entry: InFlightVideoOperation = { token, kind, waiters };
   inFlightOperations.set(videoId, entry);
 
   let released = false;
@@ -62,7 +60,10 @@ export function beginAdminVideoOperation(
     if (current?.token === token) {
       inFlightOperations.delete(videoId);
     }
-    resolve();
+    for (const notify of waiters) {
+      notify();
+    }
+    waiters.clear();
   };
 
   return { ok: true, release };
@@ -99,7 +100,7 @@ export async function waitForAdminVideoOperations(
       return { ok: false, reason: "timeout" };
     }
 
-    const outcome = await waitForSingleOperation(entry.promise, signal, remainingMs);
+    const outcome = await waitForSingleOperation(entry, signal, deadline);
     if (outcome !== "settled") {
       return { ok: false, reason: outcome };
     }
@@ -107,9 +108,9 @@ export async function waitForAdminVideoOperations(
 }
 
 function waitForSingleOperation(
-  promise: Promise<void>,
+  entry: InFlightVideoOperation,
   signal: AbortSignal | undefined,
-  timeoutMs: number | null,
+  deadline: number | null,
 ): Promise<"settled" | "aborted" | "timeout"> {
   return new Promise((resolve) => {
     let settled = false;
@@ -123,6 +124,7 @@ function waitForSingleOperation(
       if (signal) {
         signal.removeEventListener("abort", onAbort);
       }
+      entry.waiters.delete(onSettled);
     };
 
     const finish = (outcome: "settled" | "aborted" | "timeout") => {
@@ -133,6 +135,7 @@ function waitForSingleOperation(
     };
 
     const onAbort = () => finish("aborted");
+    const onSettled = () => finish("settled");
 
     if (signal) {
       if (signal.aborted) {
@@ -142,14 +145,22 @@ function waitForSingleOperation(
       signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    if (timeoutMs !== null) {
-      timer = setTimeout(() => finish("timeout"), timeoutMs);
-    }
+    const armTimer = () => {
+      if (deadline === null || settled) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finish("timeout");
+        return;
+      }
+      const step = Math.min(remaining, MAX_TIMEOUT_MS);
+      timer = setTimeout(() => {
+        timer = undefined;
+        armTimer();
+      }, step);
+    };
 
-    void promise.then(
-      () => finish("settled"),
-      () => finish("settled"),
-    );
+    entry.waiters.add(onSettled);
+    armTimer();
   });
 }
 
