@@ -72,7 +72,12 @@ export async function commitSlotMutationPlanCore(args: {
   const fallback = args.honoReadPath !== undefined && args.honoReadPath !== "standard"
     ? args.honoReadPath
     : undefined;
-  if (fallback !== undefined && SLOT_HONO_FALLBACK_REASONS[fallback] !== args.reason) {
+  if (
+    fallback !== undefined &&
+    (typeof fallback !== "string" ||
+      !Object.hasOwn(SLOT_HONO_FALLBACK_REASONS, fallback) ||
+      SLOT_HONO_FALLBACK_REASONS[fallback] !== args.reason)
+  ) {
     throw new Error("slot_mutation_unexpected_operation_pre_read");
   }
 
@@ -82,17 +87,28 @@ export async function commitSlotMutationPlanCore(args: {
   // This core is shared by CURRENT and future Hono hosts. Never trust a
   // caller-supplied plan to retarget another event or rewrite slot identity.
   // Reject before the first D1/Queue read, not merely after a failed UPDATE.
-  for (const mutation of args.mutations) {
-    if (IMMUTABLE_SLOT_COLUMNS.some((column) => Object.prototype.hasOwnProperty.call(mutation.patch, column))) {
+  const capturedMutations: SlotCoreBulkMutation[] = Array.from(args.mutations, (mutation) => {
+    const patch = mutation?.patch ? { ...mutation.patch } : ({} as SlotPatch);
+    if (IMMUTABLE_SLOT_COLUMNS.some((column) => Object.prototype.hasOwnProperty.call(patch, column))) {
       throw new Error("slot_mutation_forbidden_identity_patch");
     }
-    for (const row of mutation.rows) {
-      if (row.event_id !== args.eventId) {
-        throw new Error("slot_mutation_cross_event");
-      }
-    }
-  }
-  const plan = buildSlotAtomicAuditPlan(args.mutations, now);
+    const rows = Array.isArray(mutation?.rows)
+      ? Array.from(mutation.rows, (row) => {
+          if (!row || typeof row !== "object") return row;
+          const capturedRow = { ...row };
+          if (capturedRow.event_id !== args.eventId) {
+            throw new Error("slot_mutation_cross_event");
+          }
+          return capturedRow;
+        })
+      : (mutation?.rows as SlotRow[]);
+    return {
+      rows,
+      patch,
+      statusGuard: mutation?.statusGuard,
+    };
+  });
+  const plan = buildSlotAtomicAuditPlan(capturedMutations, now);
   const mutationStatements: BatchItem<"sqlite">[] = plan.updates.map(
     (mutation) =>
       args.db

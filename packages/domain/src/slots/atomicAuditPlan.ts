@@ -46,12 +46,17 @@ export function buildSlotAtomicAuditPlan<
   }> = [];
   for (const mutation of mutations) {
     if (!Array.isArray(mutation.rows) || mutation.rows.length === 0) continue;
+    const capturedRows: Row[] = [];
     for (let index = 0; index < mutation.rows.length; index += 1) {
       if (!Object.hasOwn(mutation.rows, index)) {
         throw new Error("slot_mutation_invalid_row");
       }
-      const row = mutation.rows[index];
-      if (!row || typeof row !== "object" || typeof row.id !== "string" || row.id.length === 0) {
+      const rawRow = mutation.rows[index];
+      if (!rawRow || typeof rawRow !== "object") {
+        throw new Error("slot_mutation_invalid_row");
+      }
+      const row = { ...rawRow };
+      if (typeof row.id !== "string" || row.id.length === 0) {
         throw new Error("slot_mutation_invalid_row");
       }
       if (!Number.isSafeInteger(row.version) || row.version < 0 || row.version >= Number.MAX_SAFE_INTEGER) {
@@ -61,17 +66,18 @@ export function buildSlotAtomicAuditPlan<
         throw new Error("同一枠を複数の更新に含めることはできません。");
       }
       auditedIds.add(row.id);
+      capturedRows.push(row);
     }
     const definedPatch = Object.fromEntries(
       Object.entries(mutation.patch).filter(([, value]) => value !== undefined),
     );
     updates.push({
-      rows: mutation.rows,
-      patch: mutation.patch,
+      rows: capturedRows,
+      patch: definedPatch as Patch,
       statusGuard: mutation.statusGuard,
-      expectedChanges: mutation.rows.length,
+      expectedChanges: capturedRows.length,
     });
-    for (const row of mutation.rows) {
+    for (const row of capturedRows) {
       auditDeltas.push({
         targetId: row.id,
         before: { ...row },
