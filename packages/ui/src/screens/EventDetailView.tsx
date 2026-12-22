@@ -4,7 +4,7 @@ import { Badge, type BadgeStatus } from "../components/Badge.js";
 import { EmptyState } from "../feedback/EmptyState.js";
 import { cx } from "../cx.js";
 import { RecruitCard, type TopRecruit } from "./TopView.js";
-import { Avatar, EXTERNAL, ScreenIcon, VideoCardLink, type ScreenVideoCard } from "./parts.js";
+import { Avatar, EXTERNAL, ScreenIcon, VideoCardLink, safeHttpUrl, type ScreenVideoCard } from "./parts.js";
 
 /*
  * Event detail (`/event/[id]`) from the registered mock `docs/migration/mock/static/EventDetail.html`
@@ -136,8 +136,8 @@ export function EventDetailView({ event, className }: EventDetailViewProps): Rea
                 作品を提出する
               </Link>
             ) : null}
-            {event.playlistUrl ? (
-              <a href={event.playlistUrl} {...EXTERNAL} className="fn-btn fn-btn--secondary">
+            {safeHttpUrl(event.playlistUrl) ? (
+              <a href={safeHttpUrl(event.playlistUrl)!} {...EXTERNAL} className="fn-btn fn-btn--secondary">
                 YouTube再生リスト
                 <ScreenIcon name="external" />
               </a>

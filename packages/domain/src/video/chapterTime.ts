@@ -29,9 +29,13 @@ export function validateChapterTime(
   if (!s) {
     return { ok: false, code: "empty", message: "時刻を入力してください。" };
   }
+  if (s.length > 64) {
+    return { ok: false, code: "invalid_format", message: "時刻の形式が不正です。" };
+  }
 
   if (/^-?\d+(\.\d+)?$/.test(s)) {
-    const n = Number(s);
+    const rawNum = Number(s);
+    const n = rawNum === 0 ? 0 : rawNum;
     if (n < 0) {
       return { ok: false, code: "negative", message: "負の時刻は指定できません。" };
     }

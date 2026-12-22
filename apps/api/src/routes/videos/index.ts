@@ -66,6 +66,11 @@ export function createVideosRoutes(
   options: { session?: MiddlewareHandler<AppEnv> } = {},
 ): Hono<AppEnv> {
   const videos = new Hono<AppEnv>();
+  videos.onError((_error, c) => {
+    try { console.error("[videos] UNHANDLED_ERROR"); } catch { /* best effort */ }
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ ok: false, error: "internal_error" }, 500);
+  });
   videos.route("/", videoListRoutes);
   videos.route("/", createVideoViewerOverlayRoutes(options));
   videos.route("/", videoDetailRoutes);

@@ -48,6 +48,7 @@ export interface StaticEventsIndex {
 export function normalizeStaticEventsIndex(
   payload: StaticEventsIndexPayload,
 ): StaticEventsIndex | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   if (!Array.isArray(payload.items)) return null;
   const events = payload.items
     .map(normalizeEvent)

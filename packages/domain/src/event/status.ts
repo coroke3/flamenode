@@ -55,14 +55,21 @@ export function computeEventStatus(
   now: number = Math.floor(Date.now() / 1000),
 ): EventDisplayStatus {
   if (getEventVisibility(ev) !== "public") return "private";
+  if (!Number.isFinite(now)) return "private";
 
   if (isPointEvent(ev)) return "published";
 
   const effectiveEnd = getEffectiveEventEnd(ev);
-  if (effectiveEnd != null && effectiveEnd <= now) return "ended";
+  if (effectiveEnd != null) {
+    if (!Number.isFinite(effectiveEnd)) return "private";
+    if (effectiveEnd <= now) return "ended";
+  }
 
   const effectiveStart = getEffectiveEventStart(ev);
-  if (effectiveStart != null && effectiveStart > now) return "scheduled";
+  if (effectiveStart != null) {
+    if (!Number.isFinite(effectiveStart)) return "private";
+    if (effectiveStart > now) return "scheduled";
+  }
 
   if (effectiveStart != null || effectiveEnd != null) return "active";
   return "published";
@@ -92,10 +99,11 @@ export function isAcceptingEntries(
   ev: EventStatusInput,
   now: number = Math.floor(Date.now() / 1000),
 ): boolean {
+  if (!Number.isFinite(now)) return false;
   const status = computeEventStatus(ev, now);
   if (status === "private" || status === "ended") return false;
   if (ev.entry_start_time == null && ev.entry_end_time == null) return false;
-  if (ev.entry_start_time != null && now < ev.entry_start_time) return false;
-  if (ev.entry_end_time != null && now >= ev.entry_end_time) return false;
+  if (ev.entry_start_time != null && (!Number.isFinite(ev.entry_start_time) || now < ev.entry_start_time)) return false;
+  if (ev.entry_end_time != null && (!Number.isFinite(ev.entry_end_time) || now >= ev.entry_end_time)) return false;
   return true;
 }

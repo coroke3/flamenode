@@ -64,8 +64,9 @@ export type StaticEventReleasePayload = {
 export function normalizeStaticEventRelease(
   payload: StaticEventReleasePayload,
 ): StaticEventRelease | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   if (payload.schema_version !== EVENT_RELEASE_SCHEMA_VERSION) return null;
-  if (!payload.event || typeof payload.event !== "object") return null;
+  if (!payload.event || typeof payload.event !== "object" || Array.isArray(payload.event)) return null;
   const eventRow = payload.event as Record<string, unknown>;
   const eventId = normalizeTrimmedString(eventRow.id);
   const title = normalizeTrimmedString(eventRow.title);

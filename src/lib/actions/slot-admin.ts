@@ -81,14 +81,15 @@ function snapshot(row: SlotRow): Record<string, unknown> {
   return { ...row };
 }
 
+const MAX_SLOT_IDS_JSON_CHARS = 32_768;
+
 function parseSlotIds(formData: FormData): string[] {
   const raw = String(formData.get("slot_ids") ?? "").trim();
-  if (!raw) return [];
+  if (!raw || raw.length > MAX_SLOT_IDS_JSON_CHARS) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? Array.from(new Set(parsed.map((id) => String(id).trim()).filter(Boolean)))
-      : [];
+    if (!Array.isArray(parsed) || parsed.length > MAX_ATOMIC_SLOT_ROWS) return [];
+    return Array.from(new Set(parsed.map((id) => String(id).trim()).filter(Boolean)));
   } catch {
     return [];
   }
@@ -281,6 +282,13 @@ export async function generateSlotsBatch(
       return { ok: false, message: "開始・終了日時を正しく指定してください。" };
     }
     const interval = data.interval_minutes * 60;
+    const estimatedCount = Math.floor((end - start) / interval);
+    if (estimatedCount > MAX_SLOT_BATCH_GENERATE_COUNT) {
+      return {
+        ok: false,
+        message: `一度に作成できる枠は ${MAX_SLOT_BATCH_GENERATE_COUNT} 件までです。`,
+      };
+    }
     for (let cursor = start, order = 0; cursor + interval <= end; cursor += interval) {
       newRows.push({
         id: generateId("slot"),

@@ -125,7 +125,8 @@ export interface StaticVideoDetail {
 export function normalizeStaticVideoDetail(
   payload: StaticVideoDetailPayload,
 ): StaticVideoDetail | null {
-  if (!payload.video || typeof payload.video !== "object") return null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  if (!payload.video || typeof payload.video !== "object" || Array.isArray(payload.video)) return null;
   const video = normalizeVideo(payload.video);
   if (!video) return null;
 

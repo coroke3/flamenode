@@ -71,8 +71,9 @@ export function ManageSidebarNav({ events, showXLinkRequests, warnActiveX, activ
     <label className="console-sidebar-search"><Icon name="search" size={13} aria-hidden /><span className="fn-sr-only">イベントを検索</span><input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="イベント名・ID" /></label>
     {categories.map(cat => {
       if (!cat.rows.length) return null;
-      const body = cat.rows.map(ev => { const href = "/manage/events/" + encodeURIComponent(ev.id); const active = isManageHrefActive(href, pathname);
-        return <Link key={ev.id} href={href} className={"adminnav-navLink" + (active ? " adminnav-navLinkActive" : "")} aria-current={active ? "page" : undefined} style={ev.accent_color ? { "--event-accent": ev.accent_color } as React.CSSProperties : undefined}><span className="console-sidebar-event-dot" aria-hidden /><span className="console-sidebar-link-label">{ev.title}</span>{ev.pending_review_count > 0 ? <span className="console-sidebar-count">{ev.pending_review_count}</span> : null}</Link>;
+      const hexColorRe = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+      const body = cat.rows.map(ev => { const href = "/manage/events/" + encodeURIComponent(ev.id); const active = isManageHrefActive(href, pathname); const accent = ev.accent_color?.trim(); const accentStyle = accent && hexColorRe.test(accent) ? ({ "--event-accent": accent } as React.CSSProperties) : undefined;
+        return <Link key={ev.id} href={href} className={"adminnav-navLink" + (active ? " adminnav-navLinkActive" : "")} aria-current={active ? "page" : undefined} style={accentStyle}><span className="console-sidebar-event-dot" aria-hidden /><span className="console-sidebar-link-label">{ev.title}</span>{ev.pending_review_count > 0 ? <span className="console-sidebar-count">{ev.pending_review_count}</span> : null}</Link>;
       });
       // CURRENT EventGroup: only the ended group is collapsible (<details>).
       return cat.collapsible

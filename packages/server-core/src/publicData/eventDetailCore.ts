@@ -109,7 +109,7 @@ export function applyEventSlotsOverride(
   detail: StaticEventDetail,
   artifact: StaticEventSlotsPayload | null,
 ): StaticEventDetail {
-  if (!artifact) return detail;
+  if (!artifact || typeof artifact !== "object" || Array.isArray(artifact)) return detail;
   const artifactGenerated = normalizeUnix(artifact.generated_at) ?? 0;
   const detailGenerated = detail.generatedAt ?? 0;
   if (artifactGenerated < detailGenerated) return detail;
@@ -133,7 +133,8 @@ export function applyEventSlotsOverride(
 export function normalizeStaticEventDetail(
   payload: StaticEventDetailPayload,
 ): StaticEventDetail | null {
-  if (!payload.event || typeof payload.event !== "object") return null;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  if (!payload.event || typeof payload.event !== "object" || Array.isArray(payload.event)) return null;
   const event = normalizeEvent(payload.event);
   const id = event?.id;
   if (!id) return null;
@@ -197,19 +198,27 @@ function normalizeEvent(value: unknown): StaticEventDetailEvent | null {
   };
 }
 
+const MAX_PARTS_JSON_LENGTH = 16_384;
+
 function normalizeEventParts(partsValue: unknown, partsJsonValue: unknown): string[] {
   const source = Array.isArray(partsValue)
     ? partsValue
     : typeof partsJsonValue === "string"
       ? (() => {
+          if (partsJsonValue.length > MAX_PARTS_JSON_LENGTH) return [];
           try { return JSON.parse(partsJsonValue) as unknown; } catch { return []; }
         })()
       : [];
   if (!Array.isArray(source)) return [];
-  return source
-    .map((value) => (typeof value === "string" ? value.trim() : ""))
-    .filter(Boolean)
-    .slice(0, 64);
+  const result: string[] = [];
+  for (const value of source) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    result.push(trimmed);
+    if (result.length >= 64) break;
+  }
+  return result;
 }
 
 function normalizeSlotVisibilityMode(

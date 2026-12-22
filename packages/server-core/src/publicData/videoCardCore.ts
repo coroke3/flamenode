@@ -39,7 +39,7 @@ export interface StaticVideoCardData {
 export function normalizeStaticVideoCardBase(
   value: unknown,
 ): StaticVideoCardBase | null {
-  if (!value || typeof value !== "object") return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Record<string, unknown>;
   const id = normalizePresentString(row.id);
   const title = normalizePresentString(row.title);

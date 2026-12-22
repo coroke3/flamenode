@@ -24,11 +24,18 @@ export function manageKpiClasses(data: Pick<ManageDashboardResponse, "pendingRev
 }
 function dateOnly(value: number | null | undefined): string { return value ? formatUnix(value, { dateOnly: true }) : "—"; }
 function DateCell({ value }: { value: number }): React.ReactElement { return <><div>{formatUnix(value)}</div><div className="fn-td-muted">{formatRelative(value)}</div></>; }
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+function safeAccentStyle(color: string | null | undefined): React.CSSProperties | undefined {
+  const trimmed = color?.trim();
+  return trimmed && HEX_COLOR_RE.test(trimmed)
+    ? ({ "--event-accent": trimmed } as React.CSSProperties)
+    : undefined;
+}
 function EventCard({ ev, isAdmin }: { ev: ManageDashboardEvent; isAdmin: boolean }): React.ReactElement {
   const status = computeEventStatus(ev);
   const pending = ev.pending_review_count;
   const href = "/manage/events/" + encodeURIComponent(ev.id);
-  return <article className="manage-event-card manage-event-status-card" style={ev.accent_color ? { "--event-accent": ev.accent_color } as React.CSSProperties : undefined}>
+  return <article className="manage-event-card manage-event-status-card" style={safeAccentStyle(ev.accent_color)}>
     <div className="fn-console-event-body">
       <div className="fn-console-event-title-row"><Link href={href}>{ev.title}</Link><span className={"fn-badge " + eventStatusBadgeClass(status)}>{eventStatusLabel(status)}</span>
         {!isAdmin ? <span className="fn-badge fn-badge-soft">{ev.staff_role === "representative" ? "代表" : "運営"}</span> : null}

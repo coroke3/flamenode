@@ -122,7 +122,11 @@ export async function handleUnmountedAuthRequest(
     const response = await invokeUnmountedAuth(request, config);
     // Auth.js may have converted AdapterError into a successful 200/null.
     // Never return its Set-Cookie or cacheable response on a D1 outage.
-    return databaseFailed ? databaseSessionUnavailableResponse() : response;
+    if (databaseFailed) {
+      await response.body?.cancel().catch(() => undefined);
+      return databaseSessionUnavailableResponse();
+    }
+    return response;
   } catch (error) {
     if (databaseFailed) return databaseSessionUnavailableResponse();
     if (isAuthConfigUnavailable(error)) {

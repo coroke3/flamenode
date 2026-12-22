@@ -43,6 +43,15 @@ export const MIN_BUILD_INTERVAL_MS = Math.ceil(86_400_000 / MAX_DATA_BUILDS_PER_
  */
 export function decidePublicBuild(input: BuildDecisionInput): BuildDecision {
   const { requestedAt, lastHookAt, hooksDay, hooksToday, now } = input;
+  if (
+    !Number.isFinite(requestedAt) ||
+    !Number.isFinite(lastHookAt) ||
+    !Number.isFinite(hooksToday) ||
+    hooksToday < 0 ||
+    !Number.isFinite(now)
+  ) {
+    return "skip";
+  }
 
   // T01: 前回の hook の後に変更なし
   if (requestedAt <= lastHookAt) {
@@ -128,6 +137,12 @@ export async function checkAndTriggerPublicBuild(
   const hookUrl = env.PUBLIC_BUILD_DEPLOY_HOOK_URL?.trim();
   // T07: an environment without a hook does nothing (no D1 read, no claim).
   if (!env.DB || !hookUrl) return skip();
+  try {
+    const parsedHook = new URL(hookUrl);
+    if (parsedHook.protocol !== "https:" || !parsedHook.hostname) return skip();
+  } catch {
+    return skip();
+  }
 
   const now = options?.now ?? Date.now();
   const fetchFn = options?.fetchFn ?? fetch;

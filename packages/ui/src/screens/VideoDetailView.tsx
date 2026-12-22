@@ -4,7 +4,7 @@ import { Badge, type BadgeStatus } from "../components/Badge.js";
 import { EmptyState } from "../feedback/EmptyState.js";
 import { TableScroll } from "../data/TableScroll.js";
 import { cx } from "../cx.js";
-import { Avatar, EXTERNAL, ScreenIcon } from "./parts.js";
+import { Avatar, EXTERNAL, ScreenIcon, safeHttpUrl } from "./parts.js";
 
 /*
  * Video detail (`/[id]`) from the registered mock `docs/migration/mock/static/VideoDetail.html`
@@ -204,8 +204,8 @@ export function VideoDetailView({
                         <ScreenIcon name="x" />
                       </a>
                     ) : null}
-                    {creator.youtubeChannelUrl ? (
-                      <a href={creator.youtubeChannelUrl} {...EXTERNAL} className="ib sm" aria-label="YouTube チャンネルを開く">
+                    {safeHttpUrl(creator.youtubeChannelUrl) ? (
+                      <a href={safeHttpUrl(creator.youtubeChannelUrl)!} {...EXTERNAL} className="ib sm" aria-label="YouTube チャンネルを開く">
                         <ScreenIcon name="youtube" />
                       </a>
                     ) : null}
@@ -233,8 +233,8 @@ export function VideoDetailView({
                   ) : null}
                   {video.primaryEvent.accepting ? <Badge status="public" label="受付中" /> : null}
                   <span className="vd-spacer" />
-                  {video.primaryEvent.playlistUrl ? (
-                    <a href={video.primaryEvent.playlistUrl} {...EXTERNAL} className="il t-sm">
+                  {safeHttpUrl(video.primaryEvent.playlistUrl) ? (
+                    <a href={safeHttpUrl(video.primaryEvent.playlistUrl)!} {...EXTERNAL} className="il t-sm">
                       <ScreenIcon name="youtube" />
                       YouTube再生リスト
                       <ScreenIcon name="external" />

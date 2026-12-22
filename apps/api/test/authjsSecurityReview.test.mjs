@@ -184,7 +184,7 @@ if (runTestWithTsx(import.meta.url)) {
         if (fixture.known) {
           const response = await createUnmountedAuthRoutes(inputs).request(request);
           assert.equal(response.status, 503, label);
-          assert.equal(response.headers.get("cache-control"), "no-store", label);
+          assert.equal(response.headers.get("cache-control"), "private, no-store", label);
           assert.deepEqual(response.headers.getSetCookie(), [], label);
           assert.equal(await response.text(), '{"error":"auth_temporarily_unavailable"}', label);
         } else {

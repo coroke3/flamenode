@@ -17,6 +17,7 @@ export function normalizeStaticPopularVideoPage(
   page: number,
   pageSize: number,
 ): StaticRecentVideoPage | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   if (!Array.isArray(payload.items)) return null;
   const normalized = payload.items
     .map(normalizeStaticPopularVideoRow)

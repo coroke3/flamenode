@@ -26,7 +26,7 @@ export function parseCanonicalXId(raw: string | null | undefined): string | null
  */
 export function parseXIdentityInput(raw: string): string | null {
   const trimmed = String(raw ?? "").trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 2048) return null;
 
   let candidate = trimmed;
 

@@ -561,7 +561,7 @@ if (runTestWithTsx(import.meta.url)) {
       ]) {
         const res = await app.request(`${AUTH_BASELINE_ENV.AUTH_URL}${path}`, { method });
         assert.equal(res.status, 503, `${method} ${path}`);
-        assert.equal(res.headers.get("cache-control"), "no-store");
+        assert.equal(res.headers.get("cache-control"), "private, no-store");
         const body = await res.text();
         assert.equal(body, '{"error":"auth_temporarily_unavailable"}');
         assert.doesNotMatch(body, new RegExp(secret));

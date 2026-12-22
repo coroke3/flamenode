@@ -1067,6 +1067,12 @@ export async function uploadXIdIcon(
 
   const env = getEnv();
   if (!env.BUCKET) return { ok: false, message: "ストレージが利用できません。" };
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return { ok: false, message: "空のファイルはアップロードできません。" };
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    return { ok: false, message: "アイコン画像は 2MB 以下にしてください。" };
+  }
   const traceId = createTraceId();
   let buffer: ArrayBuffer;
   try {

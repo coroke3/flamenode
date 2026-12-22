@@ -2,7 +2,7 @@ import React from "react";
 import { Link } from "../adapters/index.js";
 import { cx } from "../cx.js";
 import type { CreatorSocialLink } from "./CreatorView.js";
-import { Avatar, EXTERNAL, ScreenIcon, VideoCardLink, type ScreenVideoCard } from "./parts.js";
+import { Avatar, EXTERNAL, ScreenIcon, VideoCardLink, safeHttpUrl, safeSocialHref, type ScreenVideoCard } from "./parts.js";
 
 /*
  * Portfolio (`/user/[id]/portfolio`) from the registered mock `docs/migration/mock/static/Portfolio.html`
@@ -106,22 +106,26 @@ export function PortfolioView({ portfolio, className }: PortfolioViewProps): Rea
               >
                 <ScreenIcon name="x" />
               </a>
-              {portfolio.youtubeChannelUrl ? (
-                <a href={portfolio.youtubeChannelUrl} {...EXTERNAL} className="ib" aria-label="YouTube">
+              {safeHttpUrl(portfolio.youtubeChannelUrl) ? (
+                <a href={safeHttpUrl(portfolio.youtubeChannelUrl)!} {...EXTERNAL} className="ib" aria-label="YouTube">
                   <ScreenIcon name="youtube" />
                 </a>
               ) : null}
-              {(portfolio.socialLinks ?? []).map((link) => (
-                <a
-                  key={link.url}
-                  href={link.url}
-                  {...(link.url.startsWith("mailto:") ? {} : EXTERNAL)}
-                  className="ib"
-                  aria-label={link.label}
-                >
-                  <ScreenIcon name="globe" />
-                </a>
-              ))}
+              {(portfolio.socialLinks ?? []).flatMap((link) => {
+                const href = safeSocialHref(link.url);
+                if (!href) return [];
+                return [
+                  <a
+                    key={link.url}
+                    href={href}
+                    {...(href.startsWith("mailto:") ? {} : EXTERNAL)}
+                    className="ib"
+                    aria-label={link.label}
+                  >
+                    <ScreenIcon name="globe" />
+                  </a>,
+                ];
+              })}
             </span>
           </div>
         </section>

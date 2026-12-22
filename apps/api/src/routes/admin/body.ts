@@ -47,15 +47,36 @@ export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_ADMIN_JSON_BODY_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      return { kind: "too_large" };
+  let emptyChunks = 0;
+  const MAX_EMPTY_CHUNKS = 32;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) {
+        if (++emptyChunks > MAX_EMPTY_CHUNKS) {
+          await reader.cancel().catch(() => undefined);
+          return { kind: "invalid" };
+        }
+        continue;
+      }
+      emptyChunks = 0;
+      total += value.byteLength;
+      if (total > MAX_ADMIN_JSON_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return { kind: "too_large" };
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return { kind: "invalid" };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released.
+    }
   }
   const bytes = new Uint8Array(total);
   let offset = 0;

@@ -19,10 +19,16 @@ export function presetLabel(preset: string | null): string {
 
 function safeIconUrl(value: string | null): string | null {
   if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u0020\u007f\\]/.test(trimmed)) return null;
   // Signed internal icons are resolved by Hono. Do not accept arbitrary schemes.
-  if (value.startsWith("/api/media/xicons/")) return value;
+  if (trimmed.startsWith("/api/media/xicons/") && !trimmed.includes("..")) return trimmed;
   try {
-    return new URL(value).protocol === "https:" ? value : null;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
   } catch {
     return null;
   }
