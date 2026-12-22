@@ -131,6 +131,9 @@ export async function resolveHonoVideoCreatorIcon(args: {
     return { ok: true, iconUrl, uploadedKey: null, bucket: null, queryCount: 0 };
   }
 
+  if (!args.activeXId || !args.videoId) {
+    return { ok: false, status: 400, message: "選択できないアイコンです。" };
+  }
   const file = args.formData.get("icon_file");
   if (!(file instanceof File) || file.size === 0) {
     return { ok: false, status: 400, message: "画像ファイルが必要です。" };
