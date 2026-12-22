@@ -5,9 +5,14 @@ export function formatSpreadsheetCellValue(value: unknown): string {
   if (value == null) return "";
   if (typeof value === "object") {
     try {
-      return JSON.stringify(value);
+      const serialized = JSON.stringify(value);
+      return typeof serialized === "string" ? serialized : "";
     } catch {
-      return String(value);
+      try {
+        return String(value);
+      } catch {
+        return Object.prototype.toString.call(value);
+      }
     }
   }
   return String(value);
@@ -53,9 +58,13 @@ export function matchSpreadsheetColumnName(
   const h = header.trim();
   if (!h) return null;
   const lower = h.toLowerCase();
+  let caseInsensitiveMatch: string | null = null;
   for (const col of columns) {
     const name = typeof col === "string" ? col : col.name;
-    if (name === h || name.toLowerCase() === lower) return name;
+    if (name === h) return name;
+    if (caseInsensitiveMatch === null && name.toLowerCase() === lower) {
+      caseInsensitiveMatch = name;
+    }
   }
-  return null;
+  return caseInsensitiveMatch;
 }

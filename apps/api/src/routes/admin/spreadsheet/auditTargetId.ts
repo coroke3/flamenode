@@ -34,10 +34,13 @@ export type SpreadsheetAuditIdentityV1 = {
 export type SpreadsheetAuditPkParts = readonly (readonly [string, string])[];
 
 function canonicalPkParts(pk: Record<string, string>): [string, string][] {
+  if (!pk || typeof pk !== "object" || Array.isArray(pk)) {
+    throw new Error("missing_primary_key");
+  }
   const parts = Object.entries(pk);
   if (parts.length === 0) throw new Error("missing_primary_key");
   for (const [key, value] of parts) {
-    if (typeof value !== "string" || !key || !value.trim()) {
+    if (typeof value !== "string" || !key.trim() || !value.trim()) {
       throw new Error("missing_primary_key");
     }
     // SQLite TEXT bindings may truncate U+0000; a logged identity must be
