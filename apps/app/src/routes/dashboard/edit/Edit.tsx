@@ -127,9 +127,24 @@ function validEditFormControls(page: EditablePage): boolean {
     !s.memberChapters ? "chapters" : null,
     !s.members ? "members" : null,
   ].filter((v): v is string => Boolean(v));
-  return page.disabledSections.length === disabledSections.length &&
-    disabledSections.every(section => page.disabledSections.includes(section)) &&
-    requiredDisabledFields.every(field => page.disabledFields.includes(field)) &&
+  if (!Array.isArray(page.disabledSections) || !Array.isArray(page.disabledFields)) return false;
+  if (page.disabledSections.length !== disabledSections.length) return false;
+  const actualSections = new Set<string>();
+  for (let i = 0; i < page.disabledSections.length; i += 1) {
+    if (!Object.hasOwn(page.disabledSections, i)) return false;
+    const item = page.disabledSections[i];
+    if (typeof item !== "string") return false;
+    actualSections.add(item);
+  }
+  const actualFields = new Set<string>();
+  for (let i = 0; i < page.disabledFields.length; i += 1) {
+    if (!Object.hasOwn(page.disabledFields, i)) return false;
+    const item = page.disabledFields[i];
+    if (typeof item !== "string") return false;
+    actualFields.add(item);
+  }
+  return disabledSections.every(section => actualSections.has(section)) &&
+    requiredDisabledFields.every(field => actualFields.has(field)) &&
     page.canEditEvents === s.primaryEvent &&
     page.canChangeSubmitter === (privilegeMode === "admin" && page.user.role === "admin");
 }
@@ -140,10 +155,15 @@ function validEditFormControls(page: EditablePage): boolean {
 // the original collaboration flag. Preserve raw names, duplicate X IDs,
 // blank legacy X IDs and can_edit values; those are not this read's identity.
 function validEditMemberInventory(page: EditablePage): boolean {
-  return !page.membersTruncated && !page.collabTruncated &&
-    page.members.length <= 100 &&
-    page.members.every(member => member.is_public_member === 1) &&
-    page.isCollab === (page.video.collaboration_type === "collab" || page.members.length > 0);
+  if (page.membersTruncated || page.collabTruncated || !Array.isArray(page.members)) return false;
+  const count = page.members.length;
+  if (count > 100) return false;
+  for (let i = 0; i < count; i += 1) {
+    if (!Object.hasOwn(page.members, i)) return false;
+    const member = page.members[i];
+    if (!member || typeof member !== "object" || member.is_public_member !== 1) return false;
+  }
+  return page.isCollab === (page.video.collaboration_type === "collab" || count > 0);
 }
 
 /** U02c preparation: actual VideoForm input from the joined read, never
