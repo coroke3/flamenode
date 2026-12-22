@@ -86,7 +86,7 @@ test("aborted run closes history and releases only its own lease", async () => {
   }, 1000);
   assert.match(calls[0].sql, /status = 'skipped'/);
   assert.match(calls[1].sql, /run_lease_token = \?6/);
-  assert.deepEqual(calls[1].args.slice(-2), ["run-1", 2000]);
+  assert.deepEqual(calls[1].args.slice(-3), ["run-1", 2000, 1000]);
 });
 
 test("playlist API quota reasonはmetadata同期と同じ集合をdeferred扱いにする", () => {

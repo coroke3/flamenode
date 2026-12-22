@@ -141,7 +141,7 @@ function buildManageSnapshot(
     if (displayRole) {
       const activeXUserId = row.active_x_user_id?.trim() || null;
       const isActiveX = Boolean(xUserId && activeXUserId === xUserId);
-      const displayPriority = isActiveX ? 2 : displayRole === "representative" ? 1 : 0;
+      const displayPriority = (displayRole === "representative" ? 2 : 0) + (isActiveX ? 1 : 0);
       if (displayPriority > (rolePriorityByEvent.get(eventId) ?? -1)) {
         roleByEvent.set(eventId, displayRole);
         rolePriorityByEvent.set(eventId, displayPriority);

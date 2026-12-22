@@ -263,7 +263,7 @@ async function canSkipSameGeneration(
     const expectedImmutable = liveKeys.filter(
       (key) => key !== USERS_INDEX_V2_MANIFEST_OBJECT_KEY,
     );
-    const generationPrefix = `${USERS_INDEX_V2_GENERATION_PREFIX}${generation}/`;
+    const generationPrefix = `${USERS_INDEX_V2_GENERATION_PREFIX}/${generation}/`;
     const listedKeys = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < USERS_INDEX_V2_R2_LIST_MAX_PAGES; page += 1) {

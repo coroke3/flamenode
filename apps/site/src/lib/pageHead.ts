@@ -123,6 +123,7 @@ export function absoluteUrl(path: string, origin: string = siteOrigin()): string
     if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.toString();
     return new URL(BRAND_SOCIAL_IMAGE_PATH, origin).toString();
   } catch {
+    if (path.startsWith("//")) return new URL(BRAND_SOCIAL_IMAGE_PATH, origin).toString();
     return new URL(path.startsWith("/") ? path : `/${path}`, origin).toString();
   }
 }
@@ -136,7 +137,7 @@ const PAGE_TITLE_FALLBACKS: Readonly<Record<string, string>> = {
 /** CURRENT readableTitle: reject empty/mojibake titles, retain fixed-route fallbacks. */
 function readableTitle(value: string, path: string): string {
   const title = value.trim();
-  return title && !looksLikeMojibake(title) ? title : (PAGE_TITLE_FALLBACKS[path] ?? SITE_NAME);
+  return title && !looksLikeMojibake(title) ? title : (Object.hasOwn(PAGE_TITLE_FALLBACKS, path) ? PAGE_TITLE_FALLBACKS[path] : SITE_NAME);
 }
 
 export function buildPageHead(input: {

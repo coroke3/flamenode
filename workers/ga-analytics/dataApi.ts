@@ -269,6 +269,7 @@ async function runGa4ReportPage(
   signal?: AbortSignal,
 ): Promise<Ga4RunReportResponse> {
   signal?.throwIfAborted();
+  if (!propertyId || !/^\d+$/.test(propertyId)) throw new Error("ga4_property_id_invalid");
   const url = `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`;
   const response = await fetchWithTimeout(
     url,

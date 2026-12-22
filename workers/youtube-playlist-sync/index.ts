@@ -937,7 +937,7 @@ export async function abortPlaylistSyncRun(
           SET sync_status = 'failed', next_sync_at = ?1,
               last_error = ?2, last_duration_ms = ?3,
               run_lease_token = NULL, run_lease_expires_at = NULL,
-              updated_at = MAX(updated_at, ?1)
+              updated_at = MAX(updated_at, ?8)
         WHERE event_id = ?4 AND playlist_id = ?5
           AND run_lease_token = ?6
           AND run_lease_expires_at = ?7`,
@@ -949,6 +949,7 @@ export async function abortPlaylistSyncRun(
       config.playlist_id,
       config.run_id,
       config.run_lease_expires_at,
+      now,
     ),
   ]);
 }

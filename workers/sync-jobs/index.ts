@@ -293,6 +293,7 @@ async function maybeContinueYoutubePlaylistSync(
           AND playlist_id <> ''
           AND sync_mode IN ('append_only', 'mirror')
           AND COALESCE(next_sync_at, 0) <= ?1
+          AND (run_lease_token IS NULL OR run_lease_expires_at IS NULL OR run_lease_expires_at <= ?1)
         LIMIT 1`,
     )
       .bind(now)
