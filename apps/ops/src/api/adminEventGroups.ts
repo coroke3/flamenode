@@ -125,6 +125,7 @@ export async function searchEventGroupEventOptions(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });

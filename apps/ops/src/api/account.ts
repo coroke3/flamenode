@@ -58,6 +58,7 @@ export function createOpsApi(fetchFn: FetchLike = (input, init) => fetch(input, 
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal: requestSignal(signal),
     });

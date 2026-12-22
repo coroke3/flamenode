@@ -51,7 +51,10 @@ export async function fetchLiveSlots(
       headers: { accept: "application/json" },
     });
     if (signal?.aborted || !response.ok || response.status !== 200 || response.redirected ||
-        response.type === "opaque" || response.type === "opaqueredirect") return null;
+        response.type === "opaque" || response.type === "opaqueredirect") {
+      void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      return null;
+    }
     const payload: unknown = await response.json();
     if (signal?.aborted || !payload || typeof payload !== "object" || Array.isArray(payload)) return null;
     const receipt = payload as Record<string, unknown>;

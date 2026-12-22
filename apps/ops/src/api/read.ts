@@ -53,6 +53,7 @@ export async function getJson<T>(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });
@@ -74,7 +75,7 @@ export async function getJson<T>(
         status: "forbidden",
         ...(typeof payload.redirect === "string" && FORBIDDEN_REDIRECTS.has(payload.redirect)
           ? { redirect: payload.redirect } : {}),
-        ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
+        ...(typeof payload.reason === "string" && payload.reason.length <= 128 ? { reason: payload.reason } : {}),
       };
     }
     if (response.status !== 200) return { status: "unavailable" };

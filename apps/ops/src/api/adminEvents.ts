@@ -71,6 +71,7 @@ export async function deleteAdminEventTemplate(
       method: "DELETE",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
     });
     // Authorization must be decided from HTTP before any success-shaped JSON.

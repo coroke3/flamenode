@@ -6,6 +6,7 @@ import { isEventOwner } from "@flamenode/domain/event";
 import type { RestoreAdapter, RestoreStrategy } from "./types.ts";
 import { expectedRowCondition as buildExpectedRowCondition } from "./expectedRowCondition.ts";
 import { buildVideoMemberBulkInsertSql, buildVideoMemberSetGuardSql, buildVideoMemberSetSnapshot, parseVideoMemberSetSnapshot } from "../video/memberSetSnapshot.ts";
+import { operableOwnerXSql, remainingOperableEventOwnerSql } from "../event/eventOwnership.ts";
 
 export function expectedRowCondition(options: {
   forceOverwrite?: boolean;
@@ -193,15 +194,15 @@ const eventStaffAdapter: RestoreAdapter = {
     // the live last-owner invariant. Preserve the prior conservative guard
     // and only allow its non-owner branch if the target is still a non-owner.
     // Finding the second indexed owner is sufficient; do not count them all.
+    const snapshotXUserId = typeof snapshot.x_user_id === "string" ? snapshot.x_user_id : "";
     const ownerMutationGuard = (nextPreset: string | null): SQL => sql`
       ${hasExpectedPreset ? 1 : 0} = 1 AND (
         (${currentIsOwner ? 0 : 1} = 1 AND event_staff.permission_preset <> 'owner')
-        OR ${nextPreset} = 'owner'
-        OR EXISTS (
-          SELECT 1 FROM event_staff
-          WHERE event_id = ${eventId} AND permission_preset = 'owner'
-          LIMIT 1 OFFSET 1
+        OR (
+          ${nextPreset} = 'owner'
+          AND ${snapshotXUserId !== "" ? operableOwnerXSql(snapshotXUserId) : sql`0 = 1`}
         )
+        OR ${remainingOperableEventOwnerSql(eventId, id)}
       )
     `;
     if (strategy === "delete_created") {

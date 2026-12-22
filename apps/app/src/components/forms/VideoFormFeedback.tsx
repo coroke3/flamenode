@@ -55,7 +55,7 @@ export function VideoFormFeedback({
             ) : null}
             {result.eventId ? (
               <a
-                href={`/event/${result.eventId}`}
+                href={`/event/${encodeURIComponent(result.eventId)}`}
                 className="fn-btn fn-btn-ghost fn-btn-sm"
               >
                 <Icon name="calendar" size={12} aria-hidden /> イベントへ戻る
@@ -63,7 +63,7 @@ export function VideoFormFeedback({
             ) : null}
             {mode !== "edit" && result.videoId ? (
               <a
-                href={`/dashboard/edit/${result.videoId}`}
+                href={`/dashboard/edit/${encodeURIComponent(result.videoId)}`}
                 className="fn-btn fn-btn-ghost fn-btn-sm"
               >
                 <Icon name="edit" size={12} aria-hidden /> 編集を続ける

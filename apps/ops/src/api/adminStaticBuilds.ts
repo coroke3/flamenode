@@ -49,7 +49,7 @@ export async function postAdminOp(
 ): Promise<AdminMutationResult> {
   try {
     const response = await fetchFn("/api/admin/" + path, {
-      method: "POST", cache: "no-store", credentials: "same-origin",
+      method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(payload),
     });

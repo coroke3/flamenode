@@ -133,8 +133,17 @@ export function createAccountStore(options: AccountStoreOptions = {}): AccountSt
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const fetcher = options.fetchImpl ?? fetch;
-      const response = await fetcher(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal });
-      if (response.status === 503 || !response.ok) return { status: "failed" };
+      const response = await fetcher(url, {
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (response.status === 503 || !response.ok || response.redirected ||
+          response.type === "opaque" || response.type === "opaqueredirect") {
+        void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+        return { status: "failed" };
+      }
       const body: unknown = await response.json();
       // A 2xx response with JSON null, an array, or a scalar is not a valid
       // RH-001 summary. Treat it as unavailable instead of dereferencing it.

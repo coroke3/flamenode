@@ -56,7 +56,11 @@ export function entryLoginRedirectTo(next?: string | null): string {
 /** CURRENT settings/page.tsx:72-79: guard next = sanitized ?next unless it is settings itself. */
 export function settingsNext(rawNextParam: string | null | undefined): string | null {
   const rawNext = rawNextParam?.trim();
-  return rawNext && rawNext !== "/dashboard/settings" ? sanitizeNextPath(rawNext, "/dashboard") : null;
+  if (!rawNext) return null;
+  const candidate = sanitizeNextPath(rawNext, "/dashboard");
+  const pathOnly = candidate.split(/[?#]/, 1)[0] || "/";
+  if (pathOnly === "/dashboard/settings" || pathOnly.startsWith("/dashboard/settings/")) return null;
+  return candidate;
 }
 
 export function settingsGateNext(rawNextParam: string | null | undefined): string {

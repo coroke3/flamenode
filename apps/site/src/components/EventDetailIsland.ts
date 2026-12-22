@@ -21,10 +21,11 @@ export function EventDetailIsland({ detail, builtAt }: EventDetailIslandProps): 
   const [live, setLive] = React.useState<LiveSlotStatus | null>(null);
   React.useEffect(() => {
     setNow(Math.floor(Date.now() / 1000));
+    setLive(null);
     if (detail.slots.length === 0) return;
     const controller = new AbortController();
     void fetchLiveSlots(detail.event.id, controller.signal).then((result) => {
-      if (result) setLive(result);
+      if (!controller.signal.aborted && result) setLive(result);
     });
     return () => controller.abort();
   }, [detail]);

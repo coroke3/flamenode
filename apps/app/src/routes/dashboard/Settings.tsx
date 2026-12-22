@@ -251,6 +251,7 @@ export function SettingsView({
             <p className="settings-cardDesc">この X ID の公開プロフィールとアクティブ設定を管理します。</p>
           </div>
           <XAccountPanel key={activeXPanel.id} x={activeXPanel} isActive={activeXPanel.id === user.active_x_user_id}
+            activeXUserId={user.active_x_user_id}
             profileApi={profileApi} onRefresh={onRefresh} next={next}
             iconCandidates={data.panel.xId === activeXPanel.id ? data.panel.iconCandidates : []}
             channelCandidates={data.panel.xId === activeXPanel.id ? data.panel.channelCandidates : []} />
@@ -417,10 +418,11 @@ function StatusPill({ status }: { status: XApprovalStatus }): React.ReactElement
 
 /** CURRENT SettingsXAccountPanel with the MIG-0708 forms; absent fixture adapters stay read-only. */
 function XAccountPanel({
-  x, isActive, profileApi, onRefresh, next, iconCandidates, channelCandidates,
+  x, isActive, activeXUserId = null, profileApi, onRefresh, next, iconCandidates, channelCandidates,
 }: {
   x: SettingsXId;
   isActive: boolean;
+  activeXUserId?: string | null;
   profileApi?: XidProfileApi;
   onRefresh?: () => void;
   next: string | null;
@@ -470,7 +472,7 @@ function XAccountPanel({
           </span>
         ) : null}
         {profileApi && onRefresh && approved && !isActive ? (
-          <SetActiveXButton api={profileApi} xUserId={x.id} approved={approved}
+          <SetActiveXButton api={profileApi} xUserId={x.id} fromXId={activeXUserId} approved={approved}
             isActive={isActive} next={next} onRefresh={onRefresh}
             className="settings-actionBtn settings-actionBtnPrimary" />
         ) : null}

@@ -687,6 +687,7 @@ export async function bulkUpsertEventStaffWithProtection(args: {
             WHERE id = ${before.id}
               AND event_id = ${args.eventId}
               AND updated_at = ${before.updated_at}
+              AND permission_preset <> 'owner'
           `)
         : args.db.run(sql`
             INSERT INTO event_staff (

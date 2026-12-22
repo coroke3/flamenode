@@ -34,7 +34,10 @@ export function createUnmountedAuthCompleteRoutes(
         // Reuse the request-local adapter monitor: Auth.js otherwise hides
         // provider failures behind 200/null, which would look like logout.
         const response = await handleUnmountedAuthRequest(new Request(url, { headers }), input);
-        if (!response.ok) throw new Error("AUTH_COMPLETE_SESSION_READ_UNAVAILABLE");
+        if (!response.ok) {
+          void Promise.resolve(response.body?.cancel?.()).catch(() => undefined);
+          throw new Error("AUTH_COMPLETE_SESSION_READ_UNAVAILABLE");
+        }
         const session = await response.json() as CompleteSession | null;
         sessionSetCookies = response.headers.getSetCookie();
         return session;

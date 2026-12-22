@@ -621,7 +621,7 @@ export async function executeApprovedXIdMergeRequest(
       }]
     : [];
   const expectedMutationChanges = [
-    ...statements.map((_, index) => (index === 16 || index === 17 ? 1 : null)),
+    ...statements.map((_, index) => (index >= statements.length - 2 ? 1 : null)),
     ...visibilityFence.expectedMutationChanges,
     ...queue.expectedChanges,
   ];

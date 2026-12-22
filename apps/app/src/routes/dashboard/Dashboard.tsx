@@ -236,7 +236,7 @@ export function DashboardView({ data }: { data: DashboardResponse }): React.Reac
         ) : (
           <div className="fn-gallery-grid dash-galleryGrid">
             {myVideos.items.map((video) => (
-              <VideoCard key={video.id} video={video} href={`/dashboard/edit/${video.id}`} />
+              <VideoCard key={video.id} video={video} href={`/dashboard/edit/${encodeURIComponent(video.id)}`} />
             ))}
           </div>
         )}
@@ -259,7 +259,7 @@ export function DashboardView({ data }: { data: DashboardResponse }): React.Reac
         ) : (
           <div className="fn-gallery-grid dash-galleryGrid">
             {collabVideos.items.map((video) => (
-              <VideoCard key={video.id} video={video} href={`/dashboard/edit/${video.id}`} />
+              <VideoCard key={video.id} video={video} href={`/dashboard/edit/${encodeURIComponent(video.id)}`} />
             ))}
           </div>
         )}
@@ -336,16 +336,16 @@ function HeroCard({
           <div className="fn-highlight-card-actions">
             {slot.status === "submitted" && slot.video_id ? (
               <>
-                <AppLink href={`/dashboard/edit/${slot.video_id}`} className="fn-btn fn-btn-primary">
+                <AppLink href={`/dashboard/edit/${encodeURIComponent(slot.video_id)}`} className="fn-btn fn-btn-primary">
                   <Icon name="edit" size={14} aria-hidden /> 提出内容を確認
                 </AppLink>
-                <AppLink href={`/event/${event.id}`} className="fn-btn fn-btn-ghost">
+                <AppLink href={`/event/${encodeURIComponent(event.id)}`} className="fn-btn fn-btn-ghost">
                   イベントへ
                 </AppLink>
               </>
             ) : slot.status === "reserved" ? (
               <AppLink
-                href={canPost ? `/entry/slotted?slot=${slot.id}` : onboardingHref(`/entry/slotted?slot=${slot.id}`)}
+                href={canPost ? `/entry/slotted?slot=${encodeURIComponent(slot.id)}` : onboardingHref(`/entry/slotted?slot=${encodeURIComponent(slot.id)}`)}
                 className="fn-btn fn-btn-primary"
               >
                 <Icon name="upload" size={14} aria-hidden /> 動画を提出する

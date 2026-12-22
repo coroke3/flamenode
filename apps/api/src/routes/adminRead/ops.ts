@@ -886,17 +886,29 @@ adminOpsRoutes.get("/static-builds", async (c) => {
         return createEmptyStaticBackfillState();
       }
     })(),
-    Promise.all(
-      SHARED_INPUT_OBJECTS.map(async ({ kind, objectKey }) => {
-        try {
-          const object = await c.env.BUCKET?.head(objectKey);
-          if (c.env.BUCKET === undefined) return { kind, objectKey, objectState: "unavailable" as const };
-          return { kind, objectKey, objectState: object ? ("present" as const) : ("missing" as const) };
-        } catch {
-          return { kind, objectKey, objectState: "unavailable" as const };
-        }
-      }),
-    ),
+    (() => {
+      let bucket: R2Bucket | undefined;
+      try { bucket = c.env.BUCKET; } catch { bucket = undefined; }
+      if (bucket === undefined) {
+        return Promise.resolve(
+          SHARED_INPUT_OBJECTS.map(({ kind, objectKey }) => ({
+            kind,
+            objectKey,
+            objectState: "unavailable" as const,
+          })),
+        );
+      }
+      return Promise.all(
+        SHARED_INPUT_OBJECTS.map(async ({ kind, objectKey }) => {
+          try {
+            const object = await bucket.head(objectKey);
+            return { kind, objectKey, objectState: object ? ("present" as const) : ("missing" as const) };
+          } catch {
+            return { kind, objectKey, objectState: "unavailable" as const };
+          }
+        }),
+      );
+    })(),
   ]);
 
   if (oversizedKvState) {

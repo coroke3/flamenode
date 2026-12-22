@@ -214,6 +214,7 @@ export function AdminSpreadsheetEditableGrid({
 
   // CURRENT keeps widths and an active drag by column name across mounted page/table changes.
   React.useEffect(() => {
+    if (!dragging) return;
     const onMove = (event: MouseEvent) => {
       const drag = resizeRef.current;
       if (!drag) return;
@@ -227,7 +228,7 @@ export function AdminSpreadsheetEditableGrid({
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, []);
+  }, [dragging]);
   const insertColumns = columns.filter(c => !c.generated && (c.pk > 0 || c.editable));
   // A same-page refresh with identical insert metadata may retain the draft.
   // A changed write mode, PK or eligible schema requires a fresh explicit form.

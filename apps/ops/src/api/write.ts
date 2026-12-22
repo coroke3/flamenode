@@ -20,6 +20,7 @@ export async function send<T extends { ok: boolean }>(
       method,
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers,
       ...(body === undefined ? {} : { body: formData ? body : JSON.stringify(body) }),
     });

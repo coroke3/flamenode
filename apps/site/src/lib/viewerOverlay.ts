@@ -56,9 +56,12 @@ export async function loadVideoViewerOverlay(
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   const params = playlist ? `?playlist=${encodeURIComponent(playlist)}` : "";
   const request = fetcher(`/api/videos/${encodeURIComponent(videoId)}/viewer-overlay${params}`, {
-    credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" }, signal: controller.signal,
+    credentials: "same-origin", cache: "no-store", redirect: "error", headers: { accept: "application/json" }, signal: controller.signal,
   }).then(async (res) => {
-    if (!res.ok) return emptyOverlay(true);
+    if (!res.ok || res.redirected || res.type === "opaque" || res.type === "opaqueredirect") {
+      void Promise.resolve(res.body?.cancel?.()).catch(() => {});
+      return emptyOverlay(true);
+    }
     const parsed = VideoViewerOverlayResponseSchema.safeParse(await res.json());
     return parsed.success ? parsed.data : emptyOverlay(true);
   }).catch(() => emptyOverlay(true))

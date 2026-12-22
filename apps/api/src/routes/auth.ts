@@ -126,13 +126,7 @@ export async function handleUnmountedAuthRequest(
   } catch (error) {
     if (databaseFailed) return databaseSessionUnavailableResponse();
     if (isAuthConfigUnavailable(error)) {
-      return new Response(JSON.stringify({ error: "auth_temporarily_unavailable" }), {
-        status: 503,
-        headers: {
-          "Content-Type": "application/json",
-          "Cache-Control": "no-store",
-        },
-      });
+      return databaseSessionUnavailableResponse();
     }
     throw error;
   }

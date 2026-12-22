@@ -72,7 +72,8 @@ function textResponse(
   });
 }
 
-const unavailable = () => textResponse(503, "Service Unavailable");
+const unavailable = (method: string = "GET") =>
+  textResponse(503, "Service Unavailable", { "Retry-After": "30" }, method);
 
 // Discard an upstream body only when the gateway owns it and will not
 // forward it. Provider cancellation is best effort and must not delay a
@@ -89,20 +90,35 @@ function isDirectHtmlReceipt(asset: Response): boolean {
   return !asset.redirected && !asset.headers.has("content-range");
 }
 
+function isUtf8HtmlContentType(raw: string | null): boolean {
+  if (!raw || !/^text\/html(?:[ \t]*;|$)/i.test(raw)) return false;
+  for (const param of raw.split(";").slice(1)) {
+    const eq = param.indexOf("=");
+    if (eq === -1) continue;
+    const name = param.slice(0, eq).replace(/^[ \t]+|[ \t]+$/g, "").toLowerCase();
+    if (name !== "charset") continue;
+    const value = param.slice(eq + 1).replace(/^[ \t]+|[ \t]+$/g, "").replace(/^"(.*)"$/, "$1").toLowerCase();
+    if (value !== "utf-8") return false;
+  }
+  return true;
+}
+
 async function errorPage(status: 404 | 503, env: GatewayEnv, url: URL, method: string): Promise<Response> {
   const extra = status === 503 ? { "Retry-After": "30" } : {};
   const assetPath = status === 404 ? "/404" : "/503/";
-  if (env.ASSETS) {
+  let assets: Fetcher | undefined;
+  try { assets = env.ASSETS; } catch { assets = undefined; }
+  if (assets) {
     let asset: Response | undefined;
     let transferred = false;
     try {
-      asset = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
+      asset = await assets.fetch(new Request(new URL(assetPath, url.origin), { method, redirect: "manual" }));
       // Static Assets may return 200 for /503/ or 404 for the generated
       // /404 HTML (not_found_handling="404-page"). In both cases, verify the
       // payload before relabeling it as HTML. A generic 200 text/plain or an
       // empty asset is not a trustworthy public error page.
       const validStatus = asset.status === 200 || (status === 404 && asset.status === 404);
-      const validHtml = /^text\/html(?:\s*;|$)/i.test(asset.headers.get("Content-Type") ?? "");
+      const validHtml = isUtf8HtmlContentType(asset.headers.get("Content-Type"));
       const nonempty = asset.headers.get("Content-Length") !== "0" &&
         (method === "HEAD" || asset.body !== null);
       if (isDirectHtmlReceipt(asset) && validStatus && validHtml && nonempty) {
@@ -255,11 +271,17 @@ export function createKvRevocationChecker(
 }
 
 async function forwardToAuth(request: Request, env: GatewayEnv): Promise<Response> {
-  if (!env.AUTH_ORIGIN) return unavailable();
+  let authOrigin: Fetcher | undefined;
   try {
-    return await env.AUTH_ORIGIN.fetch(request);
+    authOrigin = env.AUTH_ORIGIN;
   } catch {
-    return unavailable();
+    return unavailable(request.method);
+  }
+  if (!authOrigin) return unavailable(request.method);
+  try {
+    return await authOrigin.fetch(request);
+  } catch {
+    return unavailable(request.method);
   }
 }
 

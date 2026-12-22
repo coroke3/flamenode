@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import type { ProfileFields, XidProfileApi } from "../../../api/xidProfile.js";
 import { isSafeRelativePath } from "../../next.js";
 import { isMountedPersonalPath, personalDocumentNavigation } from "../../personalPaths.js";
+import { dispatchActiveXChanged, dispatchBeforeActiveXSwitch } from "../../../lib/activeXSwitchEvents.js";
 import { SocialLinksEditor } from "../../../components/shared/SocialLinksEditor.js";
 import { YoutubeChannelPicker } from "../../../components/shared/YoutubeChannelPicker.js";
 import { SquareIconEditor } from "../../../components/shared/SquareIconEditor.js";
@@ -38,10 +39,11 @@ function usePendingAction() {
 }
 
 export function SetActiveXButton({
-  api, xUserId, approved, isActive = false, next, onRefresh, label = "アクティブに設定", className,
+  api, xUserId, fromXId = null, approved, isActive = false, next, onRefresh, label = "アクティブに設定", className,
 }: {
   api: XidProfileApi;
   xUserId: string;
+  fromXId?: string | null;
   approved: boolean;
   isActive?: boolean;
   next?: string | null;
@@ -62,12 +64,15 @@ export function SetActiveXButton({
   const run = () => {
     const requestIdentity = identityRef.current;
     void execute(async () => {
+      const detail = { fromXId, toXId: xUserId };
+      if (!dispatchBeforeActiveXSwitch(detail)) return;
       setError(null);
       try {
         const result = await api.setActive(xUserId);
         // Do not navigate the next account on a previous account's completion.
         if (identityRef.current !== requestIdentity) return;
         if (!result.ok) { setError(result.message ?? "切替に失敗しました。"); return; }
+        dispatchActiveXChanged(detail);
         // Do not turn a malformed / external next parameter into a navigation.
         if (next && isSafeRelativePath(next)) {
           if (isMountedPersonalPath(next)) navigate(next);

@@ -249,7 +249,7 @@ export function EntryIndexView({
               <ul className="fn-pc-slot-list">
                 {data.reservedSlots.map((slot) => {
                   const needsSubmission = !slot.video_id && slot.status === "reserved";
-                  const href = resolvePostHref(`/entry/slotted?slot=${slot.id}`);
+                  const href = resolvePostHref(`/entry/slotted?slot=${encodeURIComponent(slot.id)}`);
                   return (
                     <li key={slot.id}>
                       <div className="entry-slotRow">
@@ -283,7 +283,7 @@ export function EntryIndexView({
               <p className="fn-text-muted-sm">現在受付中のイベントはありません。</p>
             ) : (
               events.map((event) => (
-                <AppLink key={event.id} href={resolveSlotHref(`/event/${event.id}/slots`)} className="entry-eventCard">
+                <AppLink key={event.id} href={resolveSlotHref(`/event/${encodeURIComponent(event.id)}/slots`)} className="entry-eventCard">
                   <span className="entry-eventCardTitle">{event.title}</span>
                   <span className="entry-eventCardMeta">残り {event.slots_available} 枠</span>
                   {event.entry_end_time != null ? (

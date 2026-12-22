@@ -51,7 +51,11 @@ export interface PageMetadata {
 /** CURRENT `absoluteUrl`: absolute URLs stay, paths resolve against the site origin. */
 function absoluteUrl(path: string): string {
   try {
-    return new URL(path).toString();
+    const parsed = new URL(path);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return new URL("/", SITE_ORIGIN).toString();
+    }
+    return parsed.toString();
   } catch {
     return new URL(path.startsWith("/") ? path : `/${path}`, SITE_ORIGIN).toString();
   }

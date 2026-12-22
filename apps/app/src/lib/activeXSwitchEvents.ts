@@ -11,7 +11,8 @@ export function dispatchBeforeActiveXSwitch(
   detail: ActiveXSwitchDetail,
 ): boolean {
   if (typeof window === "undefined") return true;
-  const event = new CustomEvent(ACTIVE_X_BEFORE_SWITCH_EVENT, {
+  const EventCtor = window.CustomEvent ?? CustomEvent;
+  const event = new EventCtor(ACTIVE_X_BEFORE_SWITCH_EVENT, {
     detail,
     cancelable: true,
   });
@@ -21,7 +22,8 @@ export function dispatchBeforeActiveXSwitch(
 
 export function dispatchActiveXChanged(detail: ActiveXSwitchDetail): void {
   if (typeof window === "undefined") return;
+  const EventCtor = window.CustomEvent ?? CustomEvent;
   window.dispatchEvent(
-    new CustomEvent(ACTIVE_X_CHANGED_EVENT, { detail }),
+    new EventCtor(ACTIVE_X_CHANGED_EVENT, { detail }),
   );
 }

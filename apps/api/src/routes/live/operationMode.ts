@@ -23,22 +23,24 @@ export type OperationModeEnv = {
   FORCE_STATIC_ONLY?: string;
 };
 
-let isolateMode: { mode: OperationMode | null; expiresAt: number } = {
+let isolateMode: { mode: OperationMode | null; cachedAt: number; expiresAt: number } = {
   mode: null,
+  cachedAt: 0,
   expiresAt: 0,
 };
 // Preserve the parsed reason alongside the mode. CURRENT caches the entire
 // mirror for 30 seconds, so the public banner must not bypass it with a
 // separate KV.get on every request.
-let kvCache: { mirror: ParsedOperationModeKvMirror | null; expiresAt: number } = {
+let kvCache: { mirror: ParsedOperationModeKvMirror | null; cachedAt: number; expiresAt: number } = {
   mirror: null,
+  cachedAt: 0,
   expiresAt: 0,
 };
 let kvMirrorInFlight: Promise<ParsedOperationModeKvMirror | null> | null = null;
 
 export function resetOperationModeCachesForTests(): void {
-  isolateMode = { mode: null, expiresAt: 0 };
-  kvCache = { mirror: null, expiresAt: 0 };
+  isolateMode = { mode: null, cachedAt: 0, expiresAt: 0 };
+  kvCache = { mirror: null, cachedAt: 0, expiresAt: 0 };
   kvMirrorInFlight = null;
 }
 
@@ -323,12 +325,12 @@ export async function readOperationModeKvMirror(
   kv: KVNamespace | undefined,
 ): Promise<ParsedOperationModeKvMirror | null> {
   const now = Date.now();
-  if (now < kvCache.expiresAt) return kvCache.mirror;
+  if (now >= kvCache.cachedAt && now < kvCache.expiresAt) return kvCache.mirror;
   // Share a cold KV lookup across requests in the same isolate. Otherwise
   // concurrent banners can each read KV before either populates the cache.
   if (kvMirrorInFlight) return kvMirrorInFlight;
   if (!kv) {
-    kvCache = { mirror: null, expiresAt: now + KV_ERROR_CACHE_TTL_MS };
+    kvCache = { mirror: null, cachedAt: now, expiresAt: now + KV_ERROR_CACHE_TTL_MS };
     return null;
   }
   const pending = (async (): Promise<ParsedOperationModeKvMirror | null> => {
@@ -337,10 +339,12 @@ export async function readOperationModeKvMirror(
         cacheTtl: KV_CACHE_TTL_MS / 1000,
       });
       const mirror = typeof raw === "string" ? parseKvMirror(raw) : null;
-      kvCache = { mirror, expiresAt: Date.now() + KV_CACHE_TTL_MS };
+      const completedAt = Date.now();
+      kvCache = { mirror, cachedAt: completedAt, expiresAt: completedAt + KV_CACHE_TTL_MS };
       return mirror;
     } catch {
-      kvCache = { mirror: null, expiresAt: Date.now() + KV_ERROR_CACHE_TTL_MS };
+      const completedAt = Date.now();
+      kvCache = { mirror: null, cachedAt: completedAt, expiresAt: completedAt + KV_ERROR_CACHE_TTL_MS };
       return null;
     }
   })();
@@ -383,7 +387,8 @@ async function readD1Mode(db: D1Database): Promise<OperationMode | null> {
 }
 
 function remember(mode: OperationMode): OperationMode {
-  isolateMode = { mode, expiresAt: Date.now() + ISOLATE_MODE_TTL_MS };
+  const now = Date.now();
+  isolateMode = { mode, cachedAt: now, expiresAt: now + ISOLATE_MODE_TTL_MS };
   return mode;
 }
 
@@ -408,7 +413,8 @@ export async function resolvePublicOperationMode(
   options: { allowD1?: boolean } = {},
 ): Promise<OperationMode> {
   if (isForceStaticOnlyEnv(getForceStaticOnlyBinding(env))) return remember("static_only");
-  if (isolateMode.mode && Date.now() < isolateMode.expiresAt) return isolateMode.mode;
+  const now = Date.now();
+  if (isolateMode.mode && now >= isolateMode.cachedAt && now < isolateMode.expiresAt) return isolateMode.mode;
   const fromKv = await readKvMode(getOperationModeKvBinding(env));
   if (fromKv) return remember(fromKv);
   const db = options.allowD1 ? getOperationModeDbBinding(env) : undefined;

@@ -26,12 +26,21 @@ export async function fetchPublicJson<T>(
       headers,
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
     });
-    if (!response.ok) return { ok: false, status: response.status };
+    if (response.redirected || response.type === "opaque" || response.type === "opaqueredirect") {
+      void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      return { ok: false, status: 0 };
+    }
+    if (!response.ok) {
+      void Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      return { ok: false, status: response.status };
+    }
     // Only the JSON media type is valid. A substring match also accepted
     // application/jsonp and text/plain; note=application/json.
     const contentType = response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (contentType !== "application/json") {
+      void Promise.resolve(response.body?.cancel?.()).catch(() => {});
       return { ok: false, status: 0 };
     }
     const data: T = await response.json();

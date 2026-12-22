@@ -2,6 +2,8 @@ import * as React from "react";
 import { useNavigate } from "react-router-dom";
 import { parseXIdentityInput } from "@flamenode/domain/xid";
 import type { XidRequestsApi } from "../../../api/xidRequests.js";
+import { isSafeRelativePath } from "../../next.js";
+import { isMountedPersonalPath, personalDocumentNavigation } from "../../personalPaths.js";
 
 const INVALID_X_ID = "@username、username、または x.com / twitter.com のプロフィール URL を入力してください。";
 const SAVE_ERROR = "申請の保存に失敗しました。時間をおいて再試行してください。";
@@ -44,8 +46,12 @@ export function XIdLinkForm({
         }
         setOkMsg(result.message ?? "X ID申請を受け付けました。");
         setRawInput("");
-        if (onSuccessRedirect) navigate(onSuccessRedirect);
-        else onRefresh();
+        if (onSuccessRedirect && isSafeRelativePath(onSuccessRedirect)) {
+          if (isMountedPersonalPath(onSuccessRedirect)) navigate(onSuccessRedirect);
+          else personalDocumentNavigation.assign(onSuccessRedirect);
+        } else {
+          onRefresh();
+        }
       } catch {
         setErrMsg(SAVE_ERROR);
       } finally {
