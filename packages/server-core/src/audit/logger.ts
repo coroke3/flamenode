@@ -107,7 +107,7 @@ const EMPTY_ACTOR_JSON = JSON.stringify({
   icon_url: null,
 });
 
-function actorXPairKey(actorUserId: string, actorXUserId: string): string {
+export function actorXPairKey(actorUserId: string, actorXUserId: string): string {
   return `${actorUserId}\u0000${actorXUserId.trim().toLowerCase()}`;
 }
 
@@ -240,6 +240,13 @@ function buildPreparedAuditLogEntry(
 export type PreloadedAuditContext = {
   settings?: AuditLogSettings;
   actorSnapshotJsonById?: Readonly<Record<string, string>>;
+  /**
+   * Exact `actorXPairKey(actorUserId, actorXUserId)` keys already proven
+   * linked in `x_user_account_links` with `x_users.approval_status = 'approved'`.
+   * Only proven pairs may be included; any unproven pair falls through to
+   * `loadApprovedActorXPairs` (fail-closed).
+   */
+  approvedActorXPairs?: ReadonlySet<string>;
 };
 
 /**
@@ -335,6 +342,22 @@ export function readCanonicalPreloadedAuditSettings(
   }
 }
 
+function snapshotPreloadedApprovedActorXPairs(
+  preloaded: PreloadedAuditContext | undefined,
+): ReadonlySet<string> | undefined {
+  try {
+    const candidate = preloaded?.approvedActorXPairs;
+    if (!(candidate instanceof Set)) return undefined;
+    const copy = new Set<string>();
+    for (const key of Set.prototype.values.call(candidate)) {
+      if (typeof key === "string") copy.add(key);
+    }
+    return copy;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Freeze guard-provided audit preloads once per mutation. Both the D1 budget
  * planner and the actual logger must consume identical validated values,
@@ -351,7 +374,12 @@ export function snapshotPreloadedAuditContext(
     const actorJson = readCanonicalPreloadedActorJson(preloaded, actorId);
     if (actorJson !== null) actorSnapshotJsonById[actorId] = actorJson;
   }
-  return { settings, actorSnapshotJsonById };
+  const approvedActorXPairs = snapshotPreloadedApprovedActorXPairs(preloaded);
+  return {
+    settings,
+    actorSnapshotJsonById,
+    ...(approvedActorXPairs !== undefined ? { approvedActorXPairs } : {}),
+  };
 }
 
 /**
@@ -424,16 +452,36 @@ export async function prepareAuditLogEntries(
     );
   }
 
+  const requiredActorXPairKeys = [
+    ...new Set(
+      activeInputs
+        .map((input) => {
+          const normalized = input.actor_x_user_id?.trim().toLowerCase() || "";
+          return normalized ? actorXPairKey(input.actor_user_id, normalized) : null;
+        })
+        .filter((key): key is string => key !== null),
+    ),
+  ];
+  const preloadedApprovedPairs = snapshotPreloadedApprovedActorXPairs(preloaded);
   let approvedActorXPairs = new Set<string>();
-  try {
-    approvedActorXPairs = await loadApprovedActorXPairs(db, activeInputs);
-  } catch (error) {
+  if (requiredActorXPairKeys.length > 0) {
     if (
-      activeInputs.some(
-        (input) => Boolean(input.strict && input.actor_x_user_id?.trim()),
-      )
+      preloadedApprovedPairs &&
+      requiredActorXPairKeys.every((key) => preloadedApprovedPairs.has(key))
     ) {
-      throw error;
+      approvedActorXPairs = new Set(requiredActorXPairKeys);
+    } else {
+      try {
+        approvedActorXPairs = await loadApprovedActorXPairs(db, activeInputs);
+      } catch (error) {
+        if (
+          activeInputs.some(
+            (input) => Boolean(input.strict && input.actor_x_user_id?.trim()),
+          )
+        ) {
+          throw error;
+        }
+      }
     }
   }
 
