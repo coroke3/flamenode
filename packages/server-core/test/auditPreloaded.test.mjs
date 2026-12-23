@@ -10,6 +10,7 @@ import * as schema from "@flamenode/db/schema";
 import { mutateWithAudit, planAtomicAuditMutationBudget } from "@flamenode/server-core/audit/mutate";
 import { planD1AuditMutationBudget } from "@flamenode/server-core/audit/mutateBudget";
 import { actorSnapshotFromRow, actorXPairKey, isValidPreloadedAuditSettings, prepareAuditLogEntries, snapshotPreloadedAuditContext } from "@flamenode/server-core/audit/logger";
+import { restoreAuditLog } from "@flamenode/server-core/audit/restore";
 import { mapAuditSettings } from "@flamenode/server-core/audit/settings";
 import { sql } from "@flamenode/server-core/sql";
 import { buildEventGroupChangeQueueBatch } from "@flamenode/server-core/staticRebuild/hooks";
@@ -869,5 +870,166 @@ test("Issue #724: approvedActorXPairs skips D1 only when every required pair is 
     mutable.add(actorXPairKey("admin-1", "forged"));
     assert.equal(snap.approvedActorXPairs.has(actorXPairKey("admin-1", "x1")), true);
     assert.equal(snap.approvedActorXPairs.has(actorXPairKey("admin-1", "forged")), false);
+  }
+});
+
+test("Issue #691: restoreAuditLog preloaded context skips role/settings/actor reads, combines audit_logs+runs, and fails closed", async () => {
+  const noopHost = {
+    manifest: { read: async () => ({ manifest: { schema_version: 1, revision: 0, generated_at: 0, entities: [] }, etag: null }), write: async () => undefined },
+    publicCacheKeys: { staticObjectKeys: [], userMaxPages: 0, eventObjectKeys: () => [] },
+    deletePublicJsonCaches: async () => undefined,
+    invalidateEventExportCache: async () => undefined,
+    loadQueueWakeHost: async () => ({ readEnv: () => null, readWaitUntil: () => null, readKv: () => null }),
+  };
+
+  function seedAnnouncementRestore(w) {
+    const now = Math.floor(Date.now() / 1000);
+    const before = {
+      id: "anc-1", title: "Old", body: "Old body", severity: "info", is_published: 1,
+      publish_at: now - 100, expire_at: now + 1000, target_audience: "all",
+      created_by_user_id: "admin-1", created_at: now - 100, updated_at: now - 50,
+    };
+    const after = { ...before, title: "Current", updated_at: now - 10 };
+    w.sqlite.prepare(
+      `INSERT INTO announcements (id, title, body, severity, is_published, publish_at, expire_at, target_audience, created_by_user_id, created_at, updated_at)
+       VALUES ('anc-1', 'Current', 'Old body', 'info', 1, ?, ?, 'all', 'admin-1', ?, ?)`,
+    ).run(now - 100, now + 1000, now - 100, now - 10);
+    w.sqlite.prepare(
+      `INSERT INTO audit_logs (id, table_name, target_id, operation, restore_strategy, restore_status, before_json, after_json, created_at, actor_user_id)
+       VALUES ('aud-1', 'announcements', 'anc-1', 'UPDATE', 'update_before', 'restorable', ?, ?, ?, 'admin-1')`,
+    ).run(JSON.stringify(before), JSON.stringify(after), now - 10);
+  }
+
+  function makePreload(w, ...actorArg) {
+    const settingsRow = w.sqlite.prepare("SELECT * FROM system_settings WHERE id = 'default'").get();
+    const actorRow = w.sqlite.prepare(`SELECT u.discord_id AS discord_id, u.name AS discord_name, u.active_x_user_id AS active_x_user_id,
+      u.image AS user_image, x.x_name AS x_name, x.icon_url AS x_icon_url FROM "user" u LEFT JOIN x_users x ON x.id = u.active_x_user_id WHERE u.id = 'admin-1'`).get();
+    const actor = actorArg.length > 0 ? actorArg[0] : { id: "admin-1", role: "admin" };
+    return {
+      settings: mapAuditSettings(settingsRow),
+      actorSnapshotJsonById: { "admin-1": JSON.stringify(actorSnapshotFromRow(actorRow)) },
+      actor,
+    };
+  }
+
+  // 1. Without preloaded (CURRENT Next path): 5 D1 reads (role, combined audit+runs, announcements, settings, actor).
+  const withoutPreload = await (async () => {
+    const w = world();
+    const restore = freeze();
+    try {
+      seedAnnouncementRestore(w);
+      const res = await restoreAuditLog(w.db, {
+        auditId: "aud-1", userId: "admin-1", reason: "restore", confirmText: "RESTORE aud-1",
+      }, noopHost);
+      assert.equal(res.ok, true);
+      return {
+        reads: w.stats.reads.length,
+        batches: w.stats.batches,
+        title: w.sqlite.prepare("SELECT title FROM announcements WHERE id = 'anc-1'").get().title,
+        auditRow: w.sqlite.prepare("SELECT * FROM audit_logs WHERE operation = 'RESTORE'").get(),
+      };
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
+  })();
+  assert.equal(withoutPreload.reads, 5);
+  assert.equal(withoutPreload.batches, 1);
+  assert.equal(withoutPreload.title, "Old");
+
+  // 2. With full preloaded (settings + actorSnapshotJsonById + verified admin actor): 2 D1 reads (combined audit+runs, announcements), byte-identical audit row.
+  const withPreload = await (async () => {
+    const w = world();
+    const restore = freeze();
+    try {
+      seedAnnouncementRestore(w);
+      const res = await restoreAuditLog(w.db, {
+        auditId: "aud-1", userId: "admin-1", reason: "restore", confirmText: "RESTORE aud-1",
+        preloaded: makePreload(w),
+      }, noopHost);
+      assert.equal(res.ok, true);
+      return {
+        reads: w.stats.reads.length,
+        batches: w.stats.batches,
+        title: w.sqlite.prepare("SELECT title FROM announcements WHERE id = 'anc-1'").get().title,
+        auditRow: w.sqlite.prepare("SELECT * FROM audit_logs WHERE operation = 'RESTORE'").get(),
+      };
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
+  })();
+  assert.equal(withPreload.reads, 2, "preloaded skips role + settings + actorSnapshot (-3 reads in restoreAuditLog)");
+  assert.equal(withPreload.batches, 1);
+  assert.equal(withPreload.title, "Old");
+  assert.deepEqual(withPreload.auditRow, withoutPreload.auditRow);
+
+  // 3. Combined audit_logs + audit_restore_runs single SELECT handles missing log & already-restored log in 1 read when actor is preloaded.
+  {
+    const w = world();
+    const restore = freeze();
+    try {
+      seedAnnouncementRestore(w);
+      const missing = await restoreAuditLog(w.db, {
+        auditId: "no-such-log", userId: "admin-1", reason: "restore", confirmText: "RESTORE no-such-log",
+        preloaded: makePreload(w),
+      }, noopHost);
+      assert.equal(missing.ok, false);
+      assert.equal(missing.message, "監査ログが見つかりません。");
+      assert.equal(w.stats.reads.length, 1);
+
+      w.sqlite.prepare(
+        `INSERT INTO audit_restore_runs (id, audit_log_id, executed_by_user_id, reason, status, executed_at)
+         VALUES ('rst-prior', 'aud-1', 'admin-1', 'done', 'success', 100)`,
+      ).run();
+      w.stats.reads.length = 0;
+      const already = await restoreAuditLog(w.db, {
+        auditId: "aud-1", userId: "admin-1", reason: "restore", confirmText: "RESTORE aud-1",
+        preloaded: makePreload(w),
+      }, noopHost);
+      assert.equal(already.ok, false);
+      assert.equal(already.message, "この監査ログはすでに復元済みです。");
+      assert.equal(w.stats.reads.length, 1, "already-restored check uses the combined single SELECT");
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
+  }
+
+  // 4. Fail-closed actor preload: mismatched id, non-admin role, inherited prototype, or throwing getter falls back to D1 role read.
+  const getterActor = { id: "admin-1" };
+  Object.defineProperty(getterActor, "role", {
+    enumerable: true,
+    get() { return "admin"; },
+  });
+  const inheritedActor = Object.assign(Object.create({ role: "admin" }), { id: "admin-1" });
+  const throwingActorProxy = new Proxy({}, {
+    get() { throw new Error("hostile actor proxy"); },
+  });
+  for (const [label, badActor] of [
+    ["undefined actor", undefined],
+    ["mismatched id", { id: "other-admin", role: "admin" }],
+    ["non-admin role", { id: "admin-1", role: "moderator" }],
+    ["getter role", getterActor],
+    ["inherited role", inheritedActor],
+    ["throwing proxy", throwingActorProxy],
+  ]) {
+    const w = world();
+    const restore = freeze();
+    try {
+      seedAnnouncementRestore(w);
+      w.sqlite.prepare(`UPDATE "user" SET role = 'user' WHERE id = 'admin-1'`).run();
+      const res = await restoreAuditLog(w.db, {
+        auditId: "aud-1", userId: "admin-1", reason: "restore", confirmText: "RESTORE aud-1",
+        preloaded: makePreload(w, badActor),
+      }, noopHost);
+      assert.equal(res.ok, false, label);
+      assert.equal(res.message, "site admin のみ監査ログを復元できます。", label);
+      assert.equal(w.stats.reads.length, 1, `${label}: must execute authoritative D1 role read`);
+      assert.equal(w.stats.batches, 0, `${label}: must reject before D1 batch`);
+    } finally {
+      restore();
+      w.sqlite.close();
+    }
   }
 });

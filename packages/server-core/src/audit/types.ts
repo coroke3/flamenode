@@ -1,5 +1,6 @@
 import type { ServerCoreDb } from "../db.ts";
 import type { BatchItem } from "drizzle-orm/batch";
+import type { PreloadedAuditContext } from "./logger.ts";
 
 // ============================================================
 // 監査ログ操作種別
@@ -128,6 +129,8 @@ export interface RestoreOptions {
   forceOverwrite?: boolean;
   /** true の場合は実際に書き込まず dry run 結果だけ返す */
   dry_run?: boolean;
+  /** 同じ request の guard が既に読んだ監査設定 / actor 情報。省略時は従来どおり D1 から読む。 */
+  preloaded?: PreloadedAuditContext;
 }
 
 export interface RestoreResult {

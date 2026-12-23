@@ -232,6 +232,11 @@ function buildPreparedAuditLogEntry(
   };
 }
 
+export type PreloadedAuditActor = {
+  readonly id: string;
+  readonly role: string;
+};
+
 /**
  * Values the caller already read in the same request (a guard's single user / system_settings
  * read), so the preparation skips those reads. `actorSnapshotJsonById` holds exactly the JSON
@@ -247,6 +252,13 @@ export type PreloadedAuditContext = {
    * `loadApprovedActorXPairs` (fail-closed).
    */
   approvedActorXPairs?: ReadonlySet<string>;
+  /**
+   * Verified actor identity already read from D1 in the same request by the
+   * caller's write guard. Only a plain own-property object whose `id` matches
+   * the requested `userId` and whose `role === "admin"` may skip a redundant
+   * pre-flight role read; atomic D1 batch assertions still re-verify `role = 'admin'`.
+   */
+  actor?: PreloadedAuditActor;
 };
 
 /**
