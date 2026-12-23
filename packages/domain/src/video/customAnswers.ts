@@ -32,7 +32,7 @@ const OPTION_MAX_LENGTH = 200;
 
 /** Byte-for-byte match for CURRENT's parseOptionsJson normalization. */
 export function parseSubmissionQuestionOptionsJson(raw: string | null | undefined): string[] {
-  if (!raw || !raw.trim()) return [];
+  if (typeof raw !== "string" || !raw.trim()) return [];
   try {
     const values: unknown = JSON.parse(raw);
     if (!Array.isArray(values)) return [];
@@ -70,18 +70,36 @@ export function validateSubmissionCustomAnswers(
 ):
   | { ok: true; drafts: SubmissionCustomAnswerDraft[] }
   | { ok: false; message: string } {
+  if (!Array.isArray(questions)) return { ok: true, drafts: [] };
   const drafts: SubmissionCustomAnswerDraft[] = [];
   let overLimit = false;
-  for (const question of questions) {
-    if (!question || !question.is_active) continue;
-    const key = `custom_answer:${question.event_id}:${question.question_key}`;
-    const options = Array.isArray(question.options) ? question.options : [];
+  for (let i = 0; i < questions.length; i += 1) {
+    if (!Object.hasOwn(questions, i)) continue;
+    const question = questions[i];
+    if (!question || typeof question !== "object" || !question.is_active) continue;
+    const eventId = question.event_id;
+    const questionId = question.id;
+    const questionKey = question.question_key;
+    const label = question.label;
+    const questionType = question.type;
+    const required = question.required;
+    const maxLength = question.max_length;
+    const rawOptions = question.options;
+    const key = `custom_answer:${eventId}:${questionKey}`;
+    const optionSet = new Set<string>();
+    if (Array.isArray(rawOptions)) {
+      for (let j = 0; j < rawOptions.length; j += 1) {
+        if (!Object.hasOwn(rawOptions, j)) continue;
+        const opt = rawOptions[j];
+        if (typeof opt === "string") optionSet.add(opt);
+      }
+    }
     // CURRENT uses only the first nonblank string for scalar questions.
     // Avoid trimming/copying every ignored duplicate or trailing value.
     // Checkbox answers retain first-occurrence order and validate each
     // distinct selection before retaining it; invalid selections fail closed.
     const values: string[] = [];
-    const seen = question.type === "checkbox" ? new Set<string>() : null;
+    const seen = questionType === "checkbox" ? new Set<string>() : null;
     for (const entry of formData.getAll(key)) {
       if (typeof entry !== "string") continue;
       const value = entry.trim();
@@ -91,37 +109,37 @@ export function validateSubmissionCustomAnswers(
         break;
       }
       if (seen.has(value)) continue;
-      if (!options.includes(value)) {
-        return { ok: false, message: `${question.label}は選択肢から選んでください。` };
+      if (!optionSet.has(value)) {
+        return { ok: false, message: `${label}は選択肢から選んでください。` };
       }
       seen.add(value);
       values.push(value);
     }
-    if (question.required && values.length === 0) {
-      return { ok: false, message: `${question.label}を入力してください。` };
+    if (required && values.length === 0) {
+      return { ok: false, message: `${label}を入力してください。` };
     }
     if (values.length === 0) continue;
     let answerText: string | null = null;
     let answerJson: string | null = null;
-    if (question.type === "text" || question.type === "textarea") {
+    if (questionType === "text" || questionType === "textarea") {
       const value = values[0]!;
-      const defaultMaxLen = question.type === "text" ? 200 : 1000;
+      const defaultMaxLen = questionType === "text" ? 200 : 1000;
       const maxLen =
-        typeof question.max_length === "number" &&
-        Number.isFinite(question.max_length) &&
-        question.max_length > 0
-          ? Math.floor(question.max_length)
+        typeof maxLength === "number" &&
+        Number.isFinite(maxLength) &&
+        maxLength > 0
+          ? Math.floor(maxLength)
           : defaultMaxLen;
       if (value.length > maxLen) {
-        return { ok: false, message: `${question.label}は${maxLen}文字以内で入力してください。` };
+        return { ok: false, message: `${label}は${maxLen}文字以内で入力してください。` };
       }
       answerText = value;
-    } else if (question.type === "select" || question.type === "radio") {
-      if (!options.includes(values[0]!)) {
-        return { ok: false, message: `${question.label}は選択肢から選んでください。` };
+    } else if (questionType === "select" || questionType === "radio") {
+      if (!optionSet.has(values[0]!)) {
+        return { ok: false, message: `${label}は選択肢から選んでください。` };
       }
       answerText = values[0]!;
-    } else if (question.type === "checkbox") {
+    } else if (questionType === "checkbox") {
       // Validation above must still run after overflow; serialization of
       // a draft that cannot be returned is unnecessary.
       if (drafts.length < MAX_ATOMIC_VIDEO_CUSTOM_ANSWERS) {
@@ -135,9 +153,9 @@ export function validateSubmissionCustomAnswers(
       continue;
     }
     drafts.push({
-      event_id: question.event_id,
-      question_id: question.id,
-      question_key: question.question_key,
+      event_id: eventId,
+      question_id: questionId,
+      question_key: questionKey,
       answer_text: answerText,
       answer_json: answerJson,
     });

@@ -121,7 +121,8 @@ function parseLegacySocialLinks(raw: string): SocialLink[] {
 }
 
 export function parseSocialLinks(raw: string | null | undefined): SocialLink[] {
-  const text = raw?.trim();
+  if (typeof raw !== "string") return [];
+  const text = raw.trim();
   if (!text) return [];
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -146,6 +147,9 @@ export function validateSocialLinksJson(raw: string): {
   value: string | null;
   message?: string;
 } {
+  if (typeof raw !== "string") {
+    return { ok: false, value: null, message: "SNSリンクのJSON形式が不正です。" };
+  }
   const text = raw.trim();
   if (!text) return { ok: true, value: null };
   if (text.length > 5000) {

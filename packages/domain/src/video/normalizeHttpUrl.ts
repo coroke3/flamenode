@@ -10,9 +10,10 @@ export function normalizeHttpUrl(
   raw: string | null | undefined,
   options: { maxLength?: number } = {},
 ): string | null {
-  const s = String(raw ?? "").trim();
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
   if (!s || /[\x00-\x1F\x7F]/.test(s)) return null;
-  const maxLength = options.maxLength ?? 500;
+  const maxLength = options && typeof options === "object" ? (options.maxLength ?? 500) : 500;
   if (!Number.isFinite(maxLength) || maxLength <= 0) return null;
   if (s.length > maxLength) return null;
 
@@ -32,6 +33,7 @@ export function normalizeHttpUrl(
 
 /** URI の一部を表示用にデコードし、壊れた入力では null を返す。 */
 export function safeDecodeURIComponent(raw: string): string | null {
+  if (typeof raw !== "string") return null;
   try {
     return decodeURIComponent(raw);
   } catch {
