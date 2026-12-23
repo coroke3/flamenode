@@ -14,16 +14,21 @@ export function notificationUrlEnvFromBuild(input: {
   publicSiteUrl?: string;
   runtimeMode: string;
 }): NotificationUrlEnv & { NODE_ENV: NotificationRuntimeMode } {
+  if (!input || typeof input !== "object") {
+    throw new Error("NOTIFICATION_RUNTIME_MODE_MISSING");
+  }
+  const runtimeMode = input.runtimeMode;
+  const publicSiteUrl = input.publicSiteUrl;
   if (
-    input.runtimeMode !== "production" &&
-    input.runtimeMode !== "development" &&
-    input.runtimeMode !== "test"
+    runtimeMode !== "production" &&
+    runtimeMode !== "development" &&
+    runtimeMode !== "test"
   ) {
     throw new Error("NOTIFICATION_RUNTIME_MODE_MISSING");
   }
   return {
-    NEXT_PUBLIC_SITE_URL: input.publicSiteUrl,
-    NODE_ENV: input.runtimeMode,
+    NEXT_PUBLIC_SITE_URL: publicSiteUrl,
+    NODE_ENV: runtimeMode,
   };
 }
 
@@ -56,6 +61,7 @@ type VideoEditPermissionGrantedNotification = {
 function notificationSiteOrigin(
   env: NotificationUrlEnv,
 ): string {
+  if (!env || typeof env !== "object") throw new Error("NEXT_PUBLIC_SITE_URL_MISSING");
   const rawSiteUrl = env.NEXT_PUBLIC_SITE_URL;
   const nodeEnv = env.NODE_ENV;
   const raw = typeof rawSiteUrl === "string" ? rawSiteUrl.trim() : "";
@@ -107,7 +113,7 @@ function appUrl(
   path: string,
   env: NotificationUrlEnv,
 ): string {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(path) || /^[/\\]{2}/.test(path)) {
+  if (typeof path !== "string" || /^[a-z][a-z0-9+.-]*:/i.test(path) || /^[/\\]{2}/.test(path)) {
     throw new Error("NOTIFICATION_PATH_MUST_BE_RELATIVE");
   }
   const origin = notificationSiteOrigin(env);

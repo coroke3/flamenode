@@ -15,7 +15,7 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 /** The video path is an exact resource identity, not a normalized user input. */
 export function encodeCollaboratorVideoId(videoId: string): string | null {
-  if (!videoId || videoId === "." || videoId === "..") return null;
+  if (typeof videoId !== "string" || !videoId || videoId === "." || videoId === "..") return null;
   try {
     return encodeURIComponent(videoId);
   } catch {
@@ -36,10 +36,13 @@ export function validEditPermissionsReceipt(
   // mode. Auto-fallback to another privileged mode is allowed only when
   // there is no single nonblank query value. This checks receipt coherence,
   // not the caller's entitlement; the server still decides authorization.
-  const explicitMode = privilegeModes.length === 1 ? privilegeModes[0]?.trim() : "";
+  if (!data || typeof data !== "object" || typeof videoId !== "string" || !Array.isArray(privilegeModes)) return false;
+  const firstMode = privilegeModes.length === 1 && Object.hasOwn(privilegeModes, 0) ? privilegeModes[0] : "";
+  const explicitMode = typeof firstMode === "string" ? firstMode.trim() : "";
   if (explicitMode && data.privilegeMode !== "normal" &&
       data.privilegeMode !== explicitMode) return false;
   if (data.kind === "no_access") return true;
+  if (!data.video || typeof data.video !== "object" || !Array.isArray(data.subjects) || !Array.isArray(data.publicMembers)) return false;
   if (data.video.id !== videoId || data.subjects.length > 100 || data.publicMembers.length > 100) return false;
   if (!data.showCollabSection) {
     return data.video.collaboration_type !== "collab" && data.subjects.length === 0 &&
@@ -56,14 +59,18 @@ export function validEditPermissionsReceipt(
     // Prefixing @ tests whether this value could be a producer output,
     // while preserving legacy leading whitespace exposed by removing @.
     // Do not require a canonical writable handle at this read boundary.
-    if (!subject || typeof subject !== "object" ||
-        !subject.x_user_id || normalizeXId("@" + subject.x_user_id) !== subject.x_user_id ||
-        seen.has(subject.x_user_id) || subject.user_id !== null ||
+    if (!subject || typeof subject !== "object") return false;
+    const xUserId = subject.x_user_id;
+    const canEdit = subject.can_edit;
+    const isPublicMember = subject.is_public_member;
+    if (typeof xUserId !== "string" ||
+        !xUserId || normalizeXId("@" + xUserId) !== xUserId ||
+        seen.has(xUserId) || subject.user_id !== null ||
         (subject.can_notify && !subject.has_discord_link) ||
-        (subject.can_edit !== 0 && subject.can_edit !== 1) ||
-        (subject.is_public_member !== 0 && subject.is_public_member !== 1) ||
-        (subject.can_edit !== 1 && subject.is_public_member !== 1)) return false;
-    seen.add(subject.x_user_id);
+        (canEdit !== 0 && canEdit !== 1) ||
+        (isPublicMember !== 0 && isPublicMember !== 1) ||
+        (canEdit !== 1 && isPublicMember !== 1)) return false;
+    seen.add(xUserId);
   }
   return true;
 }
