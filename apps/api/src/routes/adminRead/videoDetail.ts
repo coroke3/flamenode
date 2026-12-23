@@ -5,6 +5,7 @@ import type { AppEnv } from "../../env.ts";
 import { stagePermissionJson, reviewSummarySql, type StageQuestion } from "../../lib/videoReviewSummaries.ts";
 import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
 import { adminReadJsonBody } from "./jsonBody.ts";
+import { waitForAdminVideoOperations } from "../../lib/adminVideoOperationBarrier.ts";
 
 // CURRENT: app/(admin)/admin/videos/[id]/page.tsx + src/lib/admin/videoReviewDetail.ts (fetchVideoReviewDetail)
 // + src/lib/admin/videoReviewAnswer.ts (formatVideoReviewAnswer) + videoModerationCases query.
@@ -18,8 +19,15 @@ function parseSurface<T>(value: unknown): { items: T[]; truncated: boolean } {
   if (value == null) return { items: [], truncated: false };
   if (typeof value !== "string") throw new Error("json_column_invalid");
   if (!isJsonColumnWithinBytes(value)) return { items: [], truncated: true };
-  const items = (JSON.parse(value) as T[] | null) ?? [];
-  return { items: items.slice(0, MAX_DETAIL_ROWS), truncated: items.length > MAX_DETAIL_ROWS };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("json_column_invalid");
+  }
+  if (parsed == null) return { items: [], truncated: false };
+  if (!Array.isArray(parsed)) throw new Error("json_column_invalid");
+  return { items: (parsed as T[]).slice(0, MAX_DETAIL_ROWS), truncated: parsed.length > MAX_DETAIL_ROWS };
 }
 
 function formatAnswer(answerText: string | null | undefined, answerJson: string | null | undefined): string {
@@ -70,6 +78,10 @@ interface RawVideoRow {
 export const adminVideoDetailRoutes = new Hono<AppEnv>().get("/:id", async (c) => {
   const videoId = c.req.param("id");
   const eventParam = c.req.query("event")?.trim() || null;
+  const barrier = await waitForAdminVideoOperations(videoId, { signal: c.req.raw.signal });
+  if (!barrier.ok) {
+    return c.json({ error: "unavailable" }, 503);
+  }
   const db = c.env.DB;
 
   const summary = reviewSummarySql("v.id");
