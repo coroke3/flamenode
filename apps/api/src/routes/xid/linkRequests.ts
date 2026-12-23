@@ -123,8 +123,13 @@ const xidLinkRequestReviewCandidateAuthorizationMiddleware =
         snapshot.selectedX !== user.active_x_user_id) {
       throw new Error("X ID review authority identity mismatch");
     }
-    // Overflow must use the full canonical resolver, not truncated evidence.
-    return snapshot.evidence ?? resolveXIdLinkRequestAuthorization(db, user);
+    // S3 enforces <= 3 pre-reads and bounded payloads: when the combined guard
+    // signals an oversized/non-ordinary authority receipt (null), fail closed
+    // (503) without issuing the unbounded 2-read canonical fallback.
+    if (!snapshot.evidence) {
+      throw new Error("X ID review authority receipt overflow");
+    }
+    return snapshot.evidence;
   });
 
 type XIdLinkApprovalOutcome = {
@@ -229,10 +234,11 @@ export function createXIdLinkApprovalHostRoutes(
 
 
 /**
- * SA-090 decision-only host candidate. The audited decision leaves the
- * approved/pending continuation marker in D1. No slot-bind port runs in
- * this HTTP request. The notification snapshot belongs to the authorized
- * request and is never built from a request-supplied site origin.
+ * SA-090 mounted decision-only host (POST /api/xid/link-requests/:requestId/approve).
+ * The audited decision leaves the approved/pending continuation marker in D1.
+ * No slot-bind port runs in this HTTP request (S3: <= 3 pre-reads + 1 atomic batch).
+ * The notification snapshot belongs to the authorized request and is never built
+ * from a request-supplied site origin.
  */
 export function createXIdLinkApprovalSnapshotHostRoutes(
   guard: MiddlewareHandler<AppEnv>,
@@ -389,13 +395,11 @@ function createRejectionRoutes(
 }
 
 /**
- * SA-091 guarded host integration candidate. Each authorized invocation owns
- * fresh notification ports and the configured-origin policy of the write
- * stack. The explicit wake host is resolved only after the audited D1 batch
- * commits; a loader failure must not convert a committed mutation into denial.
- * No default queue configuration or global router mount is provided here.
- * The full guard/authority read budget, HTTP mapping and authorizing-X
- * policy must be accepted before the application can mount this factory.
+ * SA-091 mounted guarded host (POST /api/xid/link-requests/:requestId/reject).
+ * Each authorized invocation owns fresh notification ports and the
+ * configured-origin policy of the write stack (S3: <= 3 pre-reads + 1 atomic batch).
+ * The explicit wake host is resolved only after the audited D1 batch commits;
+ * a loader failure must not convert a committed mutation into denial.
  */
 export function createXIdLinkRejectionHostRoutes(
   guard: MiddlewareHandler<AppEnv>,
@@ -416,14 +420,13 @@ export function createXIdLinkRejectionHostRoutes(
 }
 
 /**
- * SA-091 candidate guard using the existing one-read X ID identity/CostGuard
+ * SA-090/091 combined guard using the existing one-read X ID identity/CostGuard
  * snapshot. Origin and the real session stack still run first. This guard
  * includes a bounded staff authority receipt in the same SELECT. The route's
- * separate review middleware still consumes and enforces the decision; the
- * strict independent actor-X audit lookup remains mandatory. The canonical
- * resolver handles overflow, which is not S3 eligible.
+ * separate review middleware consumes and enforces the decision, failing closed
+ * (503, 0 extra reads) when the authority receipt overflows S3 bounds, while
+ * commit-time authority and actor-X checks remain mandatory in the atomic batch.
  * Reuse the shared guard decision and permission query, not duplicate policy.
- * Not production-mounted and not yet within the full S3 budget.
  */
 export function createXIdLinkRejectionCombinedGuard(
   session?: MiddlewareHandler<AppEnv>,

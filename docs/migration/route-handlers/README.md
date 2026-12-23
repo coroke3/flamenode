@@ -95,7 +95,7 @@ Route HandlerはHonoへ機械copyしない。HTTP transport、business/read mode
 
 - **RH-010/011** intentionally remain Auth.js compatibility methods until Phase 8; MIG-0802 is the integration PoC owner, and actual Auth parity/cutover is gated by MIG-0803–0806. Their presence in this ownership ledger does **not** authorize an Auth.js → Hono switch.
 - RH-003/007/009 are the existing read half delivered under MIG-0605 (#392); RH-004/005/006/008 and the `/export` pagination follow-up are MIG-0638.
-- MIG-0605 retains SA-090/091 X link review mutations as a separate unfinished unit. SA-107 login-inline UI is tracked by MIG-0703 / MIG-0802; SA-108/109 page wrappers delegate to the MIG-0602 typed API; SA-110 X merge dispatcher belongs to **MIG-0644** under later D-14-10 / `PHASE_6_SPEC.md` source snapshot. An earlier U07 note saying MIG-0637 for SA-110 conflicts with that delegation; do not assign it to both without a Lead ledger correction.
+- MIG-0605 owns SA-090/091 X link review mutations (`POST /api/xid/link-requests/:requestId/{approve,reject}`, mounted in `apps/api/src/routes/xid/index.ts`). SA-107 login-inline UI is tracked by MIG-0703 / MIG-0802; SA-108/109 page wrappers delegate to the MIG-0602 typed API; SA-110 X merge dispatcher belongs to **MIG-0644** under D-14-10 / `PHASE_6_SPEC.md` (U07 cross-doc typo reconciled from MIG-0637 to MIG-0644).
 - A method owner can have separate follow-up tasks (e.g. MIG-0664's RH-001 degraded reason); the primary method owner here remains unique. Owner assignment is not evidence of production route cutover.
 
 ## Reuse candidates
@@ -134,4 +134,4 @@ public/live/media APIのcache/freshness変更はUXへ影響し得るため、MIG
 
 A static check of the table above found exactly **33 rows / 33 unique method IDs**, covering RH-001 through RH-033 with no missing IDs, extras, duplicate IDs or empty primary-owner cells. This validates only the ownership table's structure; it does not mark any method DONE, mounted, independently reviewed or production-routed.
 
-**SA-110 cross-document discrepancy remains unresolved.** This README records the later D-14-10 allocation to MIG-0644, consistent with the MIG-0644 section and the D-14-10 grouping in `PHASE_6_SPEC.md`. An older U07 sentence in `PHASE_6_SPEC.md` still says MIG-0637. Do not assign SA-110 to both tasks or silently edit the shared spec; obtain the required Lead ledger correction before treating that cross-document ownership as settled.
+**SA-110 cross-document discrepancy resolved:** `PHASE_6_SPEC.md` U07 now matches D-14-10 and `### MIG-0644`, assigning SA-110 uniquely to **MIG-0644** (not MIG-0637). No method or SA has duplicate ownership.

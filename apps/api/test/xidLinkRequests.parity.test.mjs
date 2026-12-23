@@ -70,6 +70,7 @@ import {
   createXIdLinkRejectionCombinedGuard,
   xidLinkRequestReviewAuthorizationMiddleware,
 } from "../src/routes/xid/linkRequests.ts";
+import { app as mountedApiApp } from "../src/app.ts";
 import { xidWriteStack } from "../src/routes/xid/index.ts";
 
 test("SA-090/091 T08: review authorization allows admin and explicitly authorized approved-X staff only", async () => {
@@ -1730,41 +1731,81 @@ test("SA-091 combined guard receipt enforces bounded authority, exact selection 
   }
 });
 
-test("SA-091 combined guard aggregate overflow falls back to full canonical authority before mutation", async () => {
-  const sqlite = createSqlite();
-  try {
-    seedChapterWorld(sqlite);
-    insert(sqlite, "session", { sessionToken: "tok_review_overflow", userId: "u_multi", expires: Date.now() + 3600000 });
-    for (let i = 0; i < 10; i++) {
-      insert(sqlite, "events", { id: "large-permission-" + i, title: "Fixture " + i });
-      insert(sqlite, "event_staff", {
-        id: "large-staff-" + i, event_id: "large-permission-" + i, x_user_id: "x_staff",
-        display_name: "Fixture", permission_preset: "custom",
-        custom_permission_keys_json: JSON.stringify(["xid.link_requests", "fixture-" + i + "a".repeat(7000)]),
-      });
+test("SA-090/091 combined guard oversized authority fails closed within S3 (<= 3 reads, 0 writes)", async () => {
+  for (const action of ["approve", "reject"]) {
+    for (const mode of ["aggregate-custom-bytes", "staff-row-cap"]) {
+      const sqlite = createSqlite();
+      try {
+        seedChapterWorld(sqlite);
+        insert(sqlite, "session", { sessionToken: "tok_review_overflow", userId: "u_multi", expires: Date.now() + 3600000 });
+        if (mode === "aggregate-custom-bytes") {
+          for (let i = 0; i < 10; i++) {
+            insert(sqlite, "events", { id: "large-permission-" + i, title: "Fixture " + i });
+            insert(sqlite, "event_staff", {
+              id: "large-staff-" + i, event_id: "large-permission-" + i, x_user_id: "x_staff",
+              display_name: "Fixture", permission_preset: "custom",
+              custom_permission_keys_json: JSON.stringify(["xid.link_requests", "fixture-" + i + "a".repeat(7000)]),
+            });
+          }
+          insert(sqlite, "event_staff", { id: "chosen-x", event_id: "ev1", x_user_id: "x_m1", display_name: "Chosen", permission_preset: "xid_reviewer" });
+        } else {
+          for (let i = 0; i < 129; i++) {
+            insert(sqlite, "events", { id: "cap-ev-" + i, title: "Cap " + i });
+            insert(sqlite, "event_staff", {
+              id: "cap-staff-" + i, event_id: "cap-ev-" + i, x_user_id: "x_staff",
+              display_name: "Cap", permission_preset: "xid_reviewer",
+            });
+          }
+        }
+        insert(sqlite, "x_identity_requests", {
+          id: "overflow-request", request_type: "new_link", requested_by_auth_user_id: "u_owner",
+          requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
+        });
+        const d1 = atomicD1(sqlite);
+        const app = new Hono();
+        let wakes = 0;
+        const loadWakeHost = async () => {
+          wakes++;
+          return { readEnv: () => null, readWaitUntil: () => null, readKv: () => null };
+        };
+        const guard = createXIdLinkRejectionCombinedGuard();
+        app.route("/api/xid", action === "approve"
+          ? createXIdLinkApprovalSnapshotHostRoutes(guard, { loadWakeHost })
+          : createXIdLinkRejectionHostRoutes(guard, loadWakeHost));
+        const site = "https://app.flamenode.example";
+        const originalError = console.error;
+        const logs = [];
+        console.error = (...args) => logs.push(args);
+        let response;
+        try {
+          response = await app.request(`${site}/api/xid/link-requests/overflow-request/${action}`, {
+            method: "POST",
+            headers: {
+              Origin: site,
+              Cookie: "__Secure-authjs.session-token=tok_review_overflow",
+              "Content-Type": "application/json",
+            },
+            body: action === "approve" ? "{}" : JSON.stringify({ reason: "fixture" }),
+          }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+        } finally {
+          console.error = originalError;
+        }
+        const label = `${action}/${mode}`;
+        assert.equal(response.status, 503, label);
+        assert.equal(response.headers.get("cache-control"), "private, no-store", label);
+        assert.deepEqual(await response.json(), { ok: false, message: "時間をおいて再試行してください。" }, label);
+        assert.equal(d1.stats.reads, 2, `${label}: oversized authority fails closed without extra canonical reads`);
+        assert.equal(d1.stats.batches, 0, `${label}: no mutation batch on oversized authority`);
+        assert.equal(wakes, 0, label);
+        assert.deepEqual(logs, [["[xid] review authorization failed"]], label);
+        assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='overflow-request'").get().status, "pending", label);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE target_id='overflow-request'").get().n, 0, label);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM notification_outbox").get().n, 0, label);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM static_rebuild_queue").get().n, 0, label);
+      } finally {
+        sqlite.close();
+      }
     }
-    insert(sqlite, "event_staff", { id: "chosen-x", event_id: "ev1", x_user_id: "x_m1", display_name: "Chosen", permission_preset: "xid_reviewer" });
-    insert(sqlite, "x_identity_requests", {
-      id: "overflow-request", request_type: "new_link", requested_by_auth_user_id: "u_owner",
-      requested_x_id: "candidate", status: "pending", requested_at: 10, updated_at: 10,
-    });
-    const d1 = atomicD1(sqlite);
-    const app = new Hono();
-    app.route("/api/xid", createXIdLinkRejectionHostRoutes(createXIdLinkRejectionCombinedGuard(), async () => ({
-      readEnv: () => null, readWaitUntil: () => null, readKv: () => null,
-    })));
-    const site = "https://app.flamenode.example";
-    const response = await app.request(site + "/api/xid/link-requests/overflow-request/reject", {
-      method: "POST", headers: { Origin: site, Cookie: "__Secure-authjs.session-token=tok_review_overflow", "Content-Type": "application/json" },
-      body: JSON.stringify({ reason: "fixture" }),
-    }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
-    assert.equal(response.status, 200, await response.text());
-    assert.equal(d1.stats.reads, 5, "overflow uses two extra canonical reads; actor-X checked in batch");
-    assert.equal(d1.stats.batches, 1);
-    assert.equal(sqlite.prepare("SELECT actor_x_user_id FROM audit_logs WHERE target_id='overflow-request'").get().actor_x_user_id, "x_m1");
-    assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='overflow-request'").get().status, "rejected");
-  } finally {
-    sqlite.close();
   }
 });
 
@@ -3144,3 +3185,88 @@ for (const action of ["approve", "reject"]) {
     ]) await t.test(name, () => raceDecision({ action, ...options }));
   });
 }
+
+test("SA-090/091 mounted on main Hono app enforce S3 (<= 3 pre-reads + 1 batch) and fail-closed security", async () => {
+  const site = "https://app.flamenode.example";
+  for (const scenario of [
+    { name: "SA-090 admin approve", action: "approve", user: "u_admin", status: 200, reads: 3, batches: 1, actorX: null },
+    { name: "SA-090 staff approve", action: "approve", user: "u_multi", status: 200, reads: 3, batches: 1, actorX: "x_staff" },
+    { name: "SA-091 admin reject", action: "reject", user: "u_admin", status: 200, reads: 3, batches: 1, actorX: null },
+    { name: "SA-091 staff reject", action: "reject", user: "u_multi", status: 200, reads: 3, batches: 1, actorX: "x_staff" },
+    { name: "SA-090 unauthorized staff", action: "approve", user: "u_other", status: 403, reads: 2, batches: 0 },
+    { name: "SA-091 unauthorized staff", action: "reject", user: "u_other", status: 403, reads: 2, batches: 0 },
+    { name: "SA-090 anonymous", action: "approve", user: null, status: 401, reads: 0, batches: 0 },
+    { name: "SA-091 cross-origin", action: "reject", user: "u_admin", crossOrigin: true, status: 403, reads: 0, batches: 0 },
+    { name: "SA-090 oversized authority", action: "approve", user: "u_multi", overflow: true, status: 503, reads: 2, batches: 0 },
+    { name: "SA-091 oversized authority", action: "reject", user: "u_multi", overflow: true, status: 503, reads: 2, batches: 0 },
+  ]) {
+    const sqlite = createSqlite();
+    try {
+      seedChapterWorld(sqlite);
+      insert(sqlite, "event_staff", {
+        id: "mounted-reviewer", event_id: "ev2", x_user_id: "x_staff",
+        display_name: "Mounted reviewer", permission_preset: "xid_reviewer",
+      });
+      if (scenario.overflow) {
+        for (let i = 0; i < 10; i++) {
+          insert(sqlite, "events", { id: "mounted-ov-" + i, title: "Overflow " + i });
+          insert(sqlite, "event_staff", {
+            id: "mounted-ov-staff-" + i, event_id: "mounted-ov-" + i, x_user_id: "x_staff",
+            display_name: "Overflow", permission_preset: "custom",
+            custom_permission_keys_json: JSON.stringify(["xid.link_requests", "pad-" + i + "a".repeat(7000)]),
+          });
+        }
+      }
+      if (scenario.user) {
+        insert(sqlite, "session", {
+          sessionToken: "tok_mounted_review", userId: scenario.user, expires: Date.now() + 3_600_000,
+        });
+      }
+      insert(sqlite, "x_identity_requests", {
+        id: "mounted-req-1", request_type: "new_link", requested_by_auth_user_id: "u_nox",
+        requested_x_id: "MountedX", status: "pending", requested_at: 10, updated_at: 10,
+      });
+      const d1 = atomicD1(sqlite);
+      const originalError = console.error;
+      if (scenario.overflow) console.error = () => {};
+      let res;
+      try {
+        res = await mountedApiApp.request(`${site}/api/xid/link-requests/mounted-req-1/${scenario.action}`, {
+          method: "POST",
+          headers: {
+            Origin: scenario.crossOrigin ? "https://evil.example" : site,
+            "Content-Type": "application/json",
+            ...(scenario.user ? { Cookie: "__Secure-authjs.session-token=tok_mounted_review" } : {}),
+          },
+          body: scenario.action === "approve" ? "{}" : JSON.stringify({ reason: "mounted check" }),
+        }, { DB: d1, NEXT_PUBLIC_SITE_URL: site });
+      } finally {
+        console.error = originalError;
+      }
+      assert.equal(res.status, scenario.status, scenario.name);
+      assert.equal(res.headers.get("cache-control"), "private, no-store", scenario.name);
+      assert.equal(d1.stats.reads, scenario.reads, `${scenario.name}: pre-reads`);
+      assert.equal(d1.stats.batches, scenario.batches, `${scenario.name}: batches`);
+      if (scenario.batches === 1) {
+        assertDecisionBudget(d1.stats.reads, d1.stats.batches, scenario.name);
+        const reqRow = sqlite.prepare("SELECT status, slot_bind_status FROM x_identity_requests WHERE id='mounted-req-1'").get();
+        assert.equal(reqRow.status, scenario.action === "approve" ? "approved" : "rejected", scenario.name);
+        if (scenario.action === "approve") assert.equal(reqRow.slot_bind_status, "pending", scenario.name);
+        const audit = sqlite.prepare("SELECT actor_user_id, actor_x_user_id FROM audit_logs WHERE table_name='x_identity_requests' AND target_id='mounted-req-1'").get();
+        assert.equal(audit.actor_user_id, scenario.user, scenario.name);
+        assert.equal(audit.actor_x_user_id, scenario.actorX, scenario.name);
+      } else {
+        assert.equal(sqlite.prepare("SELECT status FROM x_identity_requests WHERE id='mounted-req-1'").get().status, "pending", scenario.name);
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM audit_logs").get().n, 0, scenario.name);
+      }
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  // Non-POST methods must preserve 404 semantics without touching D1.
+  const getApprove = await mountedApiApp.request(`${site}/api/xid/link-requests/mounted-req-1/approve`, { method: "GET" });
+  const getReject = await mountedApiApp.request(`${site}/api/xid/link-requests/mounted-req-1/reject`, { method: "GET" });
+  assert.equal(getApprove.status, 404);
+  assert.equal(getReject.status, 404);
+});
