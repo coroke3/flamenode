@@ -27,18 +27,36 @@ export function buildSlotReleaseMutationPlan<
   anchorId: string,
   newGroupId: string,
 ): SlotReleaseMutationPlan<Row>[] {
+  const snapshots: Array<{
+    row: Row;
+    id: string;
+    reservation_group_id: string | null;
+  }> = [];
+  if (Array.isArray(groupRows)) {
+    for (let i = 0; i < groupRows.length; i += 1) {
+      if (!Object.hasOwn(groupRows, i)) continue;
+      const row = groupRows[i];
+      if (!row || typeof row !== "object") continue;
+      snapshots.push({
+        row,
+        id: row.id,
+        reservation_group_id: row.reservation_group_id,
+      });
+    }
+  }
   const decisions = new Map(
-    buildReleaseGroupDecisions(groupRows, anchorId, { newGroupId }).map(
+    buildReleaseGroupDecisions(snapshots, anchorId, { newGroupId }).map(
       (decision) => [decision.id, decision],
     ),
   );
   const mutations: SlotReleaseMutationPlan<Row>[] = [];
-  const releasedRows = groupRows.filter(
-    (row) => decisions.get(row.id)?.release,
-  );
+  const releasedRows: Row[] = [];
+  for (const snap of snapshots) {
+    if (decisions.get(snap.id)?.release) releasedRows.push(snap.row);
+  }
   if (releasedRows.length > 0) {
     mutations.push({
-      rows: [...releasedRows],
+      rows: releasedRows,
       patch: {
         reserved_by_user_id: null,
         x_user_id: null,
@@ -52,13 +70,13 @@ export function buildSlotReleaseMutationPlan<
   }
 
   const groupByTarget = new Map<string | null, Row[]>();
-  for (const row of groupRows) {
-    const decision = decisions.get(row.id);
+  for (const snap of snapshots) {
+    const decision = decisions.get(snap.id);
     if (!decision || decision.release) continue;
-    if (decision.reservation_group_id === row.reservation_group_id) continue;
+    if (decision.reservation_group_id === snap.reservation_group_id) continue;
     const key = decision.reservation_group_id;
     const current = groupByTarget.get(key) ?? [];
-    current.push(row);
+    current.push(snap.row);
     groupByTarget.set(key, current);
   }
   for (const [targetGroupId, rows] of groupByTarget) {

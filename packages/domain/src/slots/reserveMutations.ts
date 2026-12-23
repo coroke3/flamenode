@@ -26,12 +26,21 @@ export function buildSlotReserveMutationPlan<Row>(
   };
   statusGuard: "available";
 }> {
+  const sourceRows = input.rows;
+  const denseRows: Row[] = [];
+  if (Array.isArray(sourceRows)) {
+    for (let i = 0; i < sourceRows.length; i += 1) {
+      if (!Object.hasOwn(sourceRows, i)) continue;
+      denseRows.push(sourceRows[i]!);
+    }
+  }
+  const identity = input.identity;
   return [{
-    rows: [...input.rows],
+    rows: denseRows,
     patch: {
       reserved_by_user_id: input.actorUserId,
-      x_user_id: input.identity.canonicalXUserId,
-      reserved_x_id_snapshot: input.identity.snapshotXId,
+      x_user_id: identity.canonicalXUserId,
+      reserved_x_id_snapshot: identity.snapshotXId,
       display_name: input.displayName,
       reservation_group_id: input.groupId,
       status: "reserved",
