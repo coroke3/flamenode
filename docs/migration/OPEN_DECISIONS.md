@@ -1,11 +1,13 @@
 # FlameNode Migration Decisions — adopted options & remaining evidence
 
 > Status: Active / 仕様上の採用方針と実行ゲートの正本
-> Last updated: 2026-11-27
+> Last updated: 2026-12-23
 > Decision owner: user (2026-10-09, this conversation)
 > Related: [STATUS.md](STATUS.md), [DB_PACKAGE_EXTRACTION_PLAN.md](DB_PACKAGE_EXTRACTION_PLAN.md), [ACTIVE_X_MIGRATION_PLAN.md](ACTIVE_X_MIGRATION_PLAN.md), [ROUTING_AND_DEPLOY_PLAN.md](ROUTING_AND_DEPLOY_PLAN.md), [PHASE_4_5_SPEC.md](PHASE_4_5_SPEC.md), [PHASE_7_SPEC.md](PHASE_7_SPEC.md)
 
 > **2026-11-27 owner policy update:** 本文の過去の「PRごとの人間承認」「個別squash merge承認」は歴史的記録。通常コード統合・既存Workers Builds自動実行は、`AGENT_PROTOCOL.md` の最終HEAD独立レビュー、必須CI、受入条件、最新main、rollbackのゲート合格後にagentが実施する。高リスクは独立Lead追加レビュー。非本番Gateも証拠に基づく独立Leadレビューで通過可能。本番切替、手動deploy、本番DB/データ移行、Route/Secrets、仕様・権限・可視性の意味変更の明示承認は維持する。既存テストを優先し、必要性を説明できない新規テストファイルは作らない。この方針は既存の設計決定を変更しない。
+
+> **2026-12-23 owner policy update (Option 1-B / D-20):** quiet-Linux `ZERO_1102` CPU 計測および非本番 tail CPU 計測は cutover 直前の release gate まで延期する（`DEFERRED_PRE_CUTOVER`）。Phase 5/6/7/8 の個別 `MIG-*` task は、ローカル macOS / hosted CI で公式 quiet-Linux CPU 値を取得できないことだけを理由に `DONE` 遷移をブロックされない。一方、構造的な 1102 予防規律（`S2 <= 3` reads、`S3 <= 3` pre-reads + 可能なら 1 atomic batch、50-query hard cap、`<= 64 KiB` bounded HTTP payloads、bounded stream reads & cancellation、hoisted helpers / zero N+1 loops、fail-closed visibility/auth guards）および本番切替・Worker Routes・Custom Domains・Remote D1・Secrets・権限/可視性の意味変更に対する明示的な人間承認は維持する。
 
 ## 2026-11-27 owner-delegated bottleneck recovery (approved direction; execution gates remain)
 
@@ -60,6 +62,7 @@ The owner approved the recovery direction on 2026-11-27. This is an actionable L
 | D-17 | **Ops SPA の画面を画面群に分割（MIG-0719〜0737）、SA-011 の API（MIG-0662）、Manage navigation の 2 field（MIG-0663）、Ops guard の degraded の写像（MIG-0664）。個別は §D-17** | DECIDED | MIG-0606, 0607, 0626, 0637, 0642〜0644, 0662〜0664, 0704〜0707, 0719〜0737 | 本番操作（Ops の Worker / Route / Custom Domain、Remote D1、secret）は従来どおり作業直前の明示承認 |
 | D-18 | **`/list` の event 名 parity: RH-032 `PublicVideoDto` に event title が無いため DTO は変えず CURRENT の title 欠落時 fallback（chip は event ID、index 行は `イベント`）を採る（Option A、accepted parity limitation）。個別は §D-18** | DECIDED | MIG-0510, 0634 | 公開 API field の追加は MIG-0634 owner の別 task。本番操作なし |
 | D-19 | **停滞 PR の判断・解除と次期タスク整備（MIG-0605 Option A、#524/#475/#519/#436/#505/#682 調整、MIG-0662 契約先行化、MIG-0627 → MIG-0665/0666 分割、MIG-0738 小型モデル分割、MIG-0610 行番号更新）。個別は §D-19** | DECIDED | MIG-0516, 0605, 0610, 0626, 0627, 0636, 0638, 0662, 0665, 0666, 0714, 0738, 0907 | 本番 deploy / Route / Remote D1 / R2 write token / 0065 確認 / PR squash merge 承認は従来どおり人間・owner の個別承認。決定者: Antigravity/Gemini（owner-delegate）2026-11-18 |
+| D-20 | **Option 1-B: quiet-Linux `ZERO_1102` CPU 計測・非本番 tail CPU 計測を cutover 直前の release gate へ延期（`DEFERRED_PRE_CUTOVER`）し、構造的 1102 予防規律はコード上で厳守** | DECIDED | Phase 5/6/7/8 `MIG-*` tasks, MIG-0606, MIG-0639, MIG-0804, pre-cutover release gate | 構造的上限（D1 query 上限・64 KiB payload・bounded stream・zero N+1・fail-closed guard）と本番操作/意味変更の人間明示承認を維持。決定者: repository owner (2026-12-23) |
 
 ## D-01 — DB schemaをpackages/dbへ独立（A）
 
@@ -591,3 +594,17 @@ PR #524 が `U05x-B` で停止していた SA-090/091 承認サービス依存�
 
 - `MIG-0714` は 3,757 行の `VideoForm.tsx` 等を含み STOP 上限（3,000 行）を超えるため、旧 U01 に相当する 12 本の純粋ヘルパー群と `ErrorCallout` / `PublicReflectionDelayNotice`（計 14 ソース + テスト、既存 41 本の Open PR とのファイル重複 0 件、依存 `MIG-0701, MIG-0713` DONE）を **`MIG-0738`** として分離し、`Model: small` + `Readiness: READY_FOR_SMALL_MODEL` として登録する。
 - `MIG-0714` は `Depends on: MIG-0712, MIG-0713, MIG-0738` として差分規模を抑制し、`MIG-0610` の `Source snapshot` を `61463174f` の実ファイル行番号（`createCronWorker.ts:128` 等）へ更新した。
+
+## D-20 — 2026-12-23 Owner Policy (Option 1-B): CPU 計測の pre-cutover 延期と構造的 1102 予防規律の維持（DECIDED）
+
+決定者: repository owner（2026-12-23）。
+
+- **採用方針（Option 1-B）:** quiet-Linux `ZERO_1102` CPU 計測および非本番 `wrangler tail` CPU 計測は、**cutover 直前の release gate まで延期する（`DEFERRED_PRE_CUTOVER`）**。
+- **task 完了判定への効果:** Phase 5/6/7/8 の個別 `MIG-*` task は、ローカル macOS や hosted CI で公式 quiet-Linux CPU 値を取得できないことだけを理由に `DONE` 遷移をブロックされない。計測未実施の task では推定値を書かず `DEFERRED_PRE_CUTOVER` と記録する。既存の D-12 例外記録等におけるコード外の実測受入要件も、同じ pre-cutover release gate で一括判定する（恒久例外の承認ではない）。
+- **厳守する構造的 1102 予防規律:**
+  - D1 read/write query 上限: `S2 <= 3` reads、`S3 <= 3` pre-reads + 可能なら 1 atomic batch、50-query hard cap
+  - HTTP payload 上限: `<= 64 KiB` bounded HTTP payloads（D-12 等の既存 scoped 例外を除く）
+  - bounded stream reads & cancellation
+  - hoisted helpers / zero N+1 loops
+  - fail-closed visibility / auth guards
+- **維持する明示承認境界:** 本番切替、Worker Routes、Custom Domains、Remote D1、Secrets、および仕様・権限・可視性の意味変更は、引き続き個別の明示的な人間承認を要する。本決定は本番切替の許可でも CPU 予算の緩和でもない。
