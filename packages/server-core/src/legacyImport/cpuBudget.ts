@@ -49,12 +49,19 @@ export function legacyImportCpuBudgetErrors(plan: CanonicalLegacyPlan): string[]
   const answersByVideo = grouped(plan.videoCustomAnswers, (row) => row.video_id);
   // Retain the last row for duplicate IDs, without allocating a tuple array.
   const questionsById = new Map<string, (typeof plan.eventCustomQuestions)[number]>();
-  for (const row of plan.eventCustomQuestions) questionsById.set(row.id, row);
+  for (let i = 0; i < plan.eventCustomQuestions.length; i += 1) {
+    if (!Object.hasOwn(plan.eventCustomQuestions, i)) continue;
+    const row = plan.eventCustomQuestions[i];
+    if (row) questionsById.set(row.id, row);
+  }
 
   // The public result is the first 100 messages in CURRENT order. Canonical
   // plans are normalized data records; once the prefix is full, later row
   // envelopes cannot affect it. Avoid serializing undisplayed error tails.
-  for (const event of plan.events) {
+  for (let i = 0; i < plan.events.length; i += 1) {
+    if (!Object.hasOwn(plan.events, i)) continue;
+    const event = plan.events[i];
+    if (!event) continue;
     const staff = staffByEvent.get(event.id) ?? [];
     if (staff.length > MAX_LEGACY_EVENT_STAFF_PER_EVENT) {
       errors.push(`イベント ${event.id} の運営メンバーは1回の取込で最大${MAX_LEGACY_EVENT_STAFF_PER_EVENT}件です。`);
@@ -67,7 +74,10 @@ export function legacyImportCpuBudgetErrors(plan: CanonicalLegacyPlan): string[]
     }
   }
 
-  for (const video of plan.videos) {
+  for (let i = 0; i < plan.videos.length; i += 1) {
+    if (!Object.hasOwn(plan.videos, i)) continue;
+    const video = plan.videos[i];
+    if (!video) continue;
     const relations = eventsByVideo.get(video.id) ?? [];
     const members = membersByVideo.get(video.id) ?? [];
     const chapters = chaptersByVideo.get(video.id) ?? [];

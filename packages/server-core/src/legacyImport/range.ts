@@ -58,7 +58,12 @@ export function findLegacyImportRangeIndex(
   ) {
     return -1;
   }
-  return ranges.findIndex((range) => range != null && range.startRow === startRow && range.endRow === endRow);
+  for (let i = 0; i < ranges.length; i += 1) {
+    if (!Object.hasOwn(ranges, i)) continue;
+    const range = ranges[i];
+    if (range != null && range.startRow === startRow && range.endRow === endRow) return i;
+  }
+  return -1;
 }
 
 /**
@@ -75,12 +80,18 @@ export function nextLegacyImportRowRange(
   }
   const currentIndex = findLegacyImportRangeIndex(ranges, startRow, endRow);
   if (currentIndex >= 0) {
-    return ranges[currentIndex + 1] ?? null;
+    const nextIndex = currentIndex + 1;
+    return Object.hasOwn(ranges, nextIndex) ? (ranges[nextIndex] ?? null) : null;
   }
   if (!Number.isSafeInteger(endRow) || endRow < 1) {
     return null;
   }
-  return ranges.find((range) => range != null && range.startRow > startRow) ?? null;
+  for (let i = 0; i < ranges.length; i += 1) {
+    if (!Object.hasOwn(ranges, i)) continue;
+    const range = ranges[i];
+    if (range != null && range.startRow > startRow) return range;
+  }
+  return null;
 }
 
 function positiveRowNumber(raw: string, label: string, fileName: string): number | null {
@@ -107,33 +118,35 @@ export function selectLegacyParsedFileRange(
   file: LegacyParsedFile,
   input: { start: string; end: string },
 ): RangedLegacyParsedFile {
-  const sourceRows = file.rows.length;
-  const startRow = positiveRowNumber(input.start, "開始位置", file.name) ?? 1;
-  const endRow = positiveRowNumber(input.end, "終了位置", file.name) ?? sourceRows;
+  const { name: fileName, rows: sourceList, rowOffset, ...restFile } = file;
+  const sourceRows = sourceList.length;
+  const startRow = positiveRowNumber(input.start, "開始位置", fileName) ?? 1;
+  const endRow = positiveRowNumber(input.end, "終了位置", fileName) ?? sourceRows;
 
   if (startRow > sourceRows) {
     throw new Error(
-      `${file.name}: 開始位置 ${startRow.toLocaleString()} はデータ件数 ${sourceRows.toLocaleString()} を超えています。`,
+      `${fileName}: 開始位置 ${startRow.toLocaleString()} はデータ件数 ${sourceRows.toLocaleString()} を超えています。`,
     );
   }
   if (endRow > sourceRows) {
     throw new Error(
-      `${file.name}: 終了位置 ${endRow.toLocaleString()} はデータ件数 ${sourceRows.toLocaleString()} を超えています。`,
+      `${fileName}: 終了位置 ${endRow.toLocaleString()} はデータ件数 ${sourceRows.toLocaleString()} を超えています。`,
     );
   }
   if (endRow < startRow) {
-    throw new Error(`${file.name}: 終了位置は開始位置以上にしてください。`);
+    throw new Error(`${fileName}: 終了位置は開始位置以上にしてください。`);
   }
 
-  const rows = file.rows.slice(startRow - 1, endRow);
+  const rows = sourceList.slice(startRow - 1, endRow);
   return {
     file: {
-      ...file,
+      ...restFile,
+      name: fileName,
       rows,
-      rowOffset: (file.rowOffset ?? 0) + startRow - 1,
+      rowOffset: (rowOffset ?? 0) + startRow - 1,
     },
     range: {
-      fileName: file.name,
+      fileName,
       sourceRows,
       startRow,
       endRow,

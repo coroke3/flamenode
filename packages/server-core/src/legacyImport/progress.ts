@@ -27,7 +27,10 @@ export function legacyImportApplyProgressSummary(
   progress: LegacyImportProgress,
 ): LegacyImportProgressSummary {
   const softwareNames = new Set<string>();
-  for (const row of plan.videoSoftwares) {
+  const videoSoftwares = plan.videoSoftwares;
+  for (let i = 0; i < videoSoftwares.length; i += 1) {
+    if (!Object.hasOwn(videoSoftwares, i)) continue;
+    const row = videoSoftwares[i];
     if (!row || typeof row.label !== "string") continue;
     const name = row.label.trim().replace(/\s+/g, " ").toLowerCase();
     if (name) softwareNames.add(name);
@@ -45,22 +48,24 @@ export function legacyImportApplyProgressSummary(
     videos: Math.max(1, plan.videos.length),
   };
   const stages = ["system_user", "x_users", "softwares", "events", "custom_questions", "videos"] as const;
-  const total = stages.reduce((sum, stage) => sum + sizes[stage], 0);
-  const stageIndex = progress.stage === "complete" ? -1 : stages.indexOf(progress.stage);
-  if (progress.stage !== "complete" && stageIndex === -1) {
-    throw new RangeError(`Unknown legacy import progress stage: ${String(progress.stage)}`);
+  const total = stages.reduce((sum, s) => sum + sizes[s], 0);
+  const currentStage = progress.stage;
+  const currentIndex = progress.index;
+  const stageIndex = currentStage === "complete" ? -1 : stages.indexOf(currentStage);
+  if (currentStage !== "complete" && stageIndex === -1) {
+    throw new RangeError(`Unknown legacy import progress stage: ${String(currentStage)}`);
   }
-  const safeIndex = progress.stage === "complete"
+  const safeIndex = currentStage === "complete"
     ? 0
-    : Number.isFinite(progress.index)
-      ? Math.min(sizes[progress.stage], Math.max(0, progress.index))
+    : Number.isFinite(currentIndex)
+      ? Math.min(sizes[currentStage], Math.max(0, currentIndex))
       : 0;
-  const completed = progress.stage === "complete"
+  const completed = currentStage === "complete"
     ? total
     : stages
         .slice(0, stageIndex)
-        .reduce((sum, stage) => sum + sizes[stage], 0) + safeIndex;
-  return { stage: progress.stage, index: progress.index, completed, total };
+        .reduce((sum, s) => sum + sizes[s], 0) + safeIndex;
+  return { stage: currentStage, index: currentIndex, completed, total };
 }
 
 /**
@@ -71,7 +76,17 @@ export function legacyImportApplyProgressSummary(
  */
 export function legacyImportSkipSnapshotFingerprint(ids: readonly string[]): string {
   let hash = 0xcbf29ce484222325n;
-  const sorted = [...ids].sort();
+  const count = ids.length;
+  const sorted: Array<string | undefined> = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    if (!Object.hasOwn(ids, i)) {
+      sorted[i] = undefined;
+      continue;
+    }
+    const raw = ids[i];
+    sorted[i] = typeof raw === "string" ? raw : undefined;
+  }
+  sorted.sort();
   for (let i = 0; i < sorted.length; i += 1) {
     // Hash the same NUL separator as join(), without allocating a second
     // string containing every ID. XOR with a zero code unit is a no-op.
@@ -82,7 +97,7 @@ export function legacyImportSkipSnapshotFingerprint(ids: readonly string[]): str
       hash = BigInt.asUintN(64, hash * 0x100000001b3n);
     }
   }
-  return `${ids.length}:${hash.toString(16).padStart(16, "0")}`;
+  return `${count}:${hash.toString(16).padStart(16, "0")}`;
 }
 
 /**
