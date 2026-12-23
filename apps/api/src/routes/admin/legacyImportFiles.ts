@@ -90,10 +90,11 @@ export async function readLegacyImportPreviewFiles(args: {
   // Match CURRENT RH-002 failure order: count first, then check and parse each
   // file in sequence. An earlier malformed file takes precedence over a later
   // oversized file. Each individual file is bounded before its text() call.
-  if (args.files.length === 0) return {
+  const files = args.files;
+  if (!Array.isArray(files) || files.length === 0) return {
     ok: false, status: 400, body: { ok: false, message: "JSON・CSV・TSVファイルを選択してください。" },
   };
-  if (args.files.length > LEGACY_IMPORT_MAX_FILES) return {
+  if (files.length > LEGACY_IMPORT_MAX_FILES) return {
     ok: false, status: 400,
     body: { ok: false, message: `ファイル数は最大${LEGACY_IMPORT_MAX_FILES}件です。` },
   };
@@ -102,24 +103,43 @@ export async function readLegacyImportPreviewFiles(args: {
   let actualTotalBytes = 0;
   const parsed: LegacyImportParsedFile[] = [];
   const fileRanges: LegacyImportFileRange[] = [];
-  for (const file of args.files) {
-    if (!Number.isFinite(file.size) || file.size < 0 || file.size > LEGACY_IMPORT_MAX_FILE_BYTES) return {
+  for (let i = 0; i < files.length; i += 1) {
+    if (!Object.hasOwn(files, i)) {
+      return {
+        ok: false, status: 400,
+        body: { ok: false, message: "JSON・CSV・TSVファイルを選択してください。" },
+      };
+    }
+    const file = files[i];
+    if (!file || typeof file !== "object" || typeof file.text !== "function") {
+      return {
+        ok: false, status: 400,
+        body: { ok: false, message: "JSON・CSV・TSVファイルを選択してください。" },
+      };
+    }
+    const rawName = file.name;
+    const fileName = typeof rawName === "string" ? rawName : "";
+    const fileSize = file.size;
+    if (typeof fileSize !== "number" || !Number.isFinite(fileSize) || fileSize < 0 || fileSize > LEGACY_IMPORT_MAX_FILE_BYTES) return {
       ok: false, status: 400,
-      body: { ok: false, message: `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
+      body: { ok: false, message: `${fileName}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
     };
-    declaredTotalBytes += file.size;
+    declaredTotalBytes += fileSize;
     if (declaredTotalBytes > LEGACY_IMPORT_MAX_TOTAL_BYTES) return {
       ok: false, status: 400,
       body: { ok: false, message: "ファイル合計は4MBまでです。複数回に分けてください。" },
     };
     try {
       const content = await file.text();
+      if (typeof content !== "string") {
+        throw new Error(`${fileName || "legacy-data.json"}: 取り込める行を検出できませんでした。`);
+      }
       const actualBytes = utf8ByteLengthUpTo(content, LEGACY_IMPORT_MAX_FILE_BYTES);
       if (actualBytes > LEGACY_IMPORT_MAX_FILE_BYTES) {
         return {
           ok: false,
           status: 400,
-          body: { ok: false, message: `${file.name}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
+          body: { ok: false, message: `${fileName}: 1ファイル2MBまでです。大きいファイルは物理分割してください。` },
         };
       }
       actualTotalBytes += actualBytes;
@@ -130,7 +150,7 @@ export async function readLegacyImportPreviewFiles(args: {
           body: { ok: false, message: "ファイル合計は4MBまでです。複数回に分けてください。" },
         };
       }
-      const parsedFile = (args.parseText ?? parseLegacyImportText)(file.name, content);
+      const parsedFile = (args.parseText ?? parseLegacyImportText)(fileName, content);
       const index = parsed.length;
       const ranged = (args.selectRange ?? selectLegacyParsedFileRange)(parsedFile, {
         start: legacyImportStringField(args.formData, `range_start_${index}`),

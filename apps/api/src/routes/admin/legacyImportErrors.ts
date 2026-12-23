@@ -62,36 +62,41 @@ export function legacyImportPreviewFailure(input:
   | { kind: "preview_error"; code: LegacyPreviewErrorCode; message: string }
   | { kind: "other"; transientDb: boolean },
 ): LegacyImportErrorResponse {
-  if (input.kind === "bindings_unavailable") {
+  const kind = input.kind;
+  if (kind === "bindings_unavailable") {
     return { status: 503, body: {
       ok: false, message: "runtime_bindings_unavailable",
       retryable: true, requires_repreview: false,
     } };
   }
-  if (input.kind === "other") {
+  if (kind === "other") {
+    const transientDb = Boolean((input as { transientDb: boolean }).transientDb);
     return {
-      status: input.transientDb ? 503 : 409,
+      status: transientDb ? 503 : 409,
       body: {
         ok: false,
-        message: input.transientDb
+        message: transientDb
           ? "CloudflareまたはR2が一時的に応答できませんでした。"
           : "preview planを確認できませんでした。再度プレビューしてください。",
-        retryable: input.transientDb,
-        requires_repreview: !input.transientDb,
+        retryable: transientDb,
+        requires_repreview: !transientDb,
       },
     };
   }
 
-  const requiresRepreview = MUST_REPREVIEW.has(input.code);
+  const previewInput = input as { kind: "preview_error"; code: LegacyPreviewErrorCode; message: string };
+  const code = previewInput.code;
+  const message = previewInput.message;
+  const requiresRepreview = MUST_REPREVIEW.has(code);
   return {
-    status: input.code === "bucket_unavailable" ? 503
-      : input.code === "already_claimed" ? 423 : 409,
+    status: code === "bucket_unavailable" ? 503
+      : code === "already_claimed" ? 423 : 409,
     body: {
       ok: false,
-      message: input.message,
-      preview_error_code: input.code,
+      message,
+      preview_error_code: code,
       requires_repreview: requiresRepreview,
-      retryable: !requiresRepreview && isLegacyImportTransientPreviewCode(input.code),
+      retryable: !requiresRepreview && isLegacyImportTransientPreviewCode(code),
     },
   };
 }
@@ -100,7 +105,7 @@ export function legacyImportPreviewStoreFailure(
   input: Parameters<typeof legacyImportPreviewFailure>[0],
 ): LegacyImportStoreErrorResponse {
   const mapped = legacyImportPreviewFailure(input);
-  if (input.kind === "preview_error" && input.code === "plan_too_large") {
+  if (mapped.body.preview_error_code === "plan_too_large") {
     return { status: 413, body: mapped.body };
   }
   return { status: mapped.status === 423 ? 409 : mapped.status, body: mapped.body };
