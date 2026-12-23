@@ -8,6 +8,7 @@ import { wakeStaticRebuildQueueAfterCommit } from "../queues/wakeStaticRebuildQu
 import type { WriteAuditLogInput } from "./types.ts";
 import {
   prepareAuditLogEntries,
+  prepareSingleActorAuditBatch,
   readCanonicalPreloadedActorJson,
   readCanonicalPreloadedAuditSettings,
   snapshotPreloadedAuditContext,
@@ -76,6 +77,8 @@ export type AtomicAuditMutationInput = {
   audits: readonly WriteAuditLogInput[];
   /** 同じ request の guard が既に読んだ監査設定 / actor snapshot。省略時は従来どおり読む（MIG-0617 L3）。 */
   preloaded?: PreloadedAuditContext;
+  /** Validate the single actor/X pair in the same batch, before any mutation. */
+  actorXValidation?: "batch";
   /**
    * 監査 INSERT が成功した後に同じ D1 batch で実行する statement。
    * restore_status と audit_restore_runs の更新のように、監査対象 mutation と
@@ -129,6 +132,7 @@ export function planAtomicAuditMutationBudget(
     | "postAuditStatements"
     | "callerQueryCount"
     | "preloaded"
+    | "actorXValidation"
   >,
 ): D1AuditMutationBudget {
   const mutationAssertionCount = Array.isArray(input.expectedMutationChanges)
@@ -148,12 +152,13 @@ export function planAtomicAuditMutationBudget(
   return planD1AuditMutationBudget({
     mutationStatementCount: input.mutationStatements.length,
     mutationAssertionCount,
-    preMutationAssertionCount: input.preMutationAssertions?.length ?? 0,
+    preMutationAssertionCount: (input.preMutationAssertions?.length ?? 0) +
+      (input.actorXValidation === "batch" ? actorXValidationQueryCount : 0),
     postMutationAssertionCount: input.postMutationAssertions?.length ?? 0,
     auditEntryCount: input.audits.length,
     postAuditStatementCount: input.postAuditStatements?.length ?? 0,
     distinctActorCount: distinctActors.size,
-    actorXValidationQueryCount,
+    actorXValidationQueryCount: input.actorXValidation === "batch" ? 0 : actorXValidationQueryCount,
     preloadedSettings: readCanonicalPreloadedAuditSettings(input.preloaded) !== null,
     preloadedActorCount,
     callerQueryCount: input.callerQueryCount,
@@ -394,6 +399,18 @@ export async function mutateWithAudit(
     throw new AuditMutationError("Queue wake の host loader が渡されていません。");
   }
 
+  const isValidExpectedCount = (value: number): boolean =>
+    Number.isSafeInteger(value) && value >= 0;
+  const frozenMutationStatements = [...input.mutationStatements];
+  const frozenPreMutationAssertions = input.preMutationAssertions
+    ? [...input.preMutationAssertions]
+    : undefined;
+  const frozenPostMutationAssertions = input.postMutationAssertions
+    ? [...input.postMutationAssertions]
+    : undefined;
+  const frozenPostAuditStatements = input.postAuditStatements
+    ? [...input.postAuditStatements]
+    : undefined;
   const scalarExpectedChanges =
     typeof input.expectedMutationChanges === "number"
       ? input.expectedMutationChanges
@@ -401,44 +418,73 @@ export async function mutateWithAudit(
   const perStatementExpectedChanges: readonly (number | null)[] | null =
     typeof input.expectedMutationChanges === "number"
       ? null
-      : input.expectedMutationChanges;
-  if (scalarExpectedChanges !== null && input.mutationStatements.length !== 1) {
-    throw new AuditMutationError(
-      "scalar の mutation 件数検査は本体 SQL 1件に限定されます。",
-    );
+      : [...input.expectedMutationChanges];
+  if (scalarExpectedChanges !== null) {
+    if (!isValidExpectedCount(scalarExpectedChanges)) {
+      throw new AuditMutationError(
+        "expectedMutationChanges は0以上の安全な整数である必要があります。",
+      );
+    }
+    if (frozenMutationStatements.length !== 1) {
+      throw new AuditMutationError(
+        "scalar の mutation 件数検査は本体 SQL 1件に限定されます。",
+      );
+    }
   }
-  if (
-    perStatementExpectedChanges &&
-    perStatementExpectedChanges.length !== input.mutationStatements.length
-  ) {
-    throw new AuditMutationError(
-      "原子的監査 mutation の件数検査と本体 SQL の数が一致しません。",
-    );
+  if (perStatementExpectedChanges) {
+    if (perStatementExpectedChanges.length !== frozenMutationStatements.length) {
+      throw new AuditMutationError(
+        "原子的監査 mutation の件数検査と本体 SQL の数が一致しません。",
+      );
+    }
+    if (
+      perStatementExpectedChanges.some(
+        (value) => value !== null && (typeof value !== "number" || !isValidExpectedCount(value)),
+      )
+    ) {
+      throw new AuditMutationError(
+        "expectedMutationChanges は0以上の安全な整数または null である必要があります。",
+      );
+    }
   }
 
+  const actorXValidation = input.actorXValidation;
+  const audits = input.audits.map(audit => ({ ...audit, strict: true }));
   const stablePreloaded = snapshotPreloadedAuditContext(
     input.preloaded,
-    input.audits.map((audit) => audit.actor_user_id),
+    audits.map((audit) => audit.actor_user_id),
   );
-  // Budget and preparation must use the same immutable preload values.
-  // In particular, a Proxy must not change shape or values between checks.
-  const budget = planAtomicAuditMutationBudget({ ...input, preloaded: stablePreloaded });
+  const frozenInput: AtomicAuditMutationInput = {
+    ...input,
+    audits,
+    actorXValidation,
+    preloaded: stablePreloaded,
+    mutationStatements: frozenMutationStatements,
+    expectedMutationChanges:
+      perStatementExpectedChanges !== null
+        ? perStatementExpectedChanges
+        : scalarExpectedChanges!,
+    ...(frozenPreMutationAssertions ? { preMutationAssertions: frozenPreMutationAssertions } : {}),
+    ...(frozenPostMutationAssertions ? { postMutationAssertions: frozenPostMutationAssertions } : {}),
+    ...(frozenPostAuditStatements ? { postAuditStatements: frozenPostAuditStatements } : {}),
+  };
+  // Budget and preparation must use the same immutable preload and statement arrays.
+  // In particular, a Proxy or caller mutation during await must not bypass checks.
+  const budget = planAtomicAuditMutationBudget(frozenInput);
   if (!budget.withinLimit) {
     throw new AuditMutationError(
       `監査前処理と D1 batch の query 数が上限を超えるため拒否しました（caller${budget.callerQueryCount} + 前処理${budget.preparationQueryCount} + batch${budget.batchQueryCount}/${budget.limit}）。`,
     );
   }
-  assertAtomicAuditMutationBindLimits(db, input);
+  assertAtomicAuditMutationBindLimits(db, frozenInput);
 
-  const preparedEntries = await prepareAuditLogEntries(
-    db,
-    input.audits.map((audit) => ({ ...audit, strict: true })),
-    stablePreloaded,
-  );
+  const { entries: preparedEntries, actorXCondition } = actorXValidation === "batch"
+    ? await prepareSingleActorAuditBatch(db, audits, stablePreloaded)
+    : { entries: await prepareAuditLogEntries(db, audits, stablePreloaded), actorXCondition: null };
   const entries = preparedEntries.map((entry, index) => {
     if (!entry) {
       throw new AuditMutationError(
-        `テーブル「${input.audits[index].table_name}」の監査ログを作成できません。`,
+        `テーブル「${audits[index].table_name}」の監査ログを作成できません。`,
       );
     }
     return entry;
@@ -446,16 +492,16 @@ export async function mutateWithAudit(
 
   const condition = sql`1 = 1`;
   const auditChunks = chunkEntries(entries);
-  const preMutationAssertions = (input.preMutationAssertions ?? []).map((statement) =>
+  const preMutationAssertions = (frozenPreMutationAssertions ?? []).map((statement) =>
     asBatchRunnable(db, statement),
   );
-  const mutationStatements = input.mutationStatements.map((statement) =>
+  const mutationStatements = frozenMutationStatements.map((statement) =>
     asBatchRunnable(db, statement),
   );
-  const postMutationAssertions = (input.postMutationAssertions ?? []).map((statement) =>
+  const postMutationAssertions = (frozenPostMutationAssertions ?? []).map((statement) =>
     asBatchRunnable(db, statement),
   );
-  const postAuditStatements = (input.postAuditStatements ?? []).map((statement) =>
+  const postAuditStatements = (frozenPostAuditStatements ?? []).map((statement) =>
     asBatchRunnable(db, statement),
   );
   const mutationBatchItems: BatchItem<"sqlite">[] = perStatementExpectedChanges
@@ -471,6 +517,7 @@ export async function mutateWithAudit(
       ];
 
   const batchItems: BatchItem<"sqlite">[] = [
+    ...(actorXCondition ? [db.run(assertCondition(actorXCondition))] : []),
     ...preMutationAssertions,
     ...mutationBatchItems,
     ...postMutationAssertions,
