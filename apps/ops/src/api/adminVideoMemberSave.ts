@@ -157,12 +157,13 @@ export async function saveAdminVideoMembers(
     // Keep this candidate's existing ok/message port shape; the real host
     // will map the explicit reason to its current-authority navigation.
     const status = response.status;
+    const responseType = response.type;
     // A legacy/injected fetch port can ignore redirect:error. A followed
     // response is not an authoritative receipt, including a followed 401.
     if (response.redirected ||
-        response.type === "opaque" ||
-        response.type === "opaqueredirect" ||
-        response.type === "error" ||
+        responseType === "opaque" ||
+        responseType === "opaqueredirect" ||
+        responseType === "error" ||
         (status >= 300 && status < 400)) {
       return { ok: false, message: UNVERIFIED };
     }
@@ -170,8 +171,9 @@ export async function saveAdminVideoMembers(
       return { ok: false, reason: "unauthenticated", message: ANONYMOUS };
     }
     if (status !== 200) return { ok: false, message: UNVERIFIED };
-    if (response.headers && typeof response.headers.get === "function" &&
-        response.headers.get("content-range") !== null) {
+    const headers = response.headers;
+    if (headers && typeof headers.get === "function" &&
+        headers.get("content-range") !== null) {
       return { ok: false, message: UNVERIFIED };
     }
     const json: unknown = await response.json();

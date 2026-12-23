@@ -63,7 +63,9 @@ export async function readAdminVideoMembers(
   // followed redirect. Keep the shared GET status/403 mapping untouched.
   const directFetch: OpsFetch = async (path, init) => {
     const response = await fetchFn(path, { ...init, redirect: "error" });
-    if (response.redirected || response.type === "opaqueredirect") {
+    const responseType = response?.type;
+    if (!response || response.redirected || responseType === "opaque" ||
+        responseType === "opaqueredirect" || responseType === "error") {
       throw new Error("admin_video_members_redirect");
     }
     return response;
