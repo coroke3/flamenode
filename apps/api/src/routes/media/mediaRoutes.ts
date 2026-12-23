@@ -6,7 +6,6 @@
 import { Hono, type Context } from "hono";
 import type { AppEnv } from "../../env.ts";
 import {
-  getCachedPublicMediaResponse,
   isValidPublicMediaKey,
   servePublicMedia,
 } from "./publicMedia.ts";
@@ -90,7 +89,7 @@ mediaRoutes.get("/slot-submission-icon/:slotId", async (c) => {
     if (probe.kind === "not_found") return notFound(true);
     const options = { waitUntil: executionWaitUntil(c) };
     if (probe.kind === "public") {
-      return serveSlotSubmissionIconRow({ BUCKET }, probe.row, null, c.req.raw, options);
+      return await serveSlotSubmissionIconRow({ BUCKET }, probe.row, null, c.req.raw, options);
     }
 
     // Auth.js is loaded only when D1 says the submitted slot needs a viewer.
@@ -111,9 +110,10 @@ mediaRoutes.get("/slot-submission-icon/:slotId", async (c) => {
         throw error;
       }
     }
-    return serveSlotSubmissionIconRow({ BUCKET }, probe.row, viewer, c.req.raw, options);
+    return await serveSlotSubmissionIconRow({ BUCKET }, probe.row, viewer, c.req.raw, options);
   } catch {
-    console.error("[slot-submission-icon] media read failed");
+    // Diagnostics must not replace the fixed private failure response.
+    try { console.error("[slot-submission-icon] media read failed"); } catch {}
     return unavailable("Media temporarily unavailable");
   }
 });
@@ -121,19 +121,16 @@ mediaRoutes.get("/slot-submission-icon/:slotId", async (c) => {
 // RH-023 — invalid keys are rejected before any cache/D1/R2 I/O.
 mediaRoutes.get("/*", async (c) => {
   const key = pathValue(c, "/api/media/");
-  if (!isValidPublicMediaKey(key)) return notFound();
+  if (!isValidPublicMediaKey(key)) return notFound(true);
 
   try {
-    // Public cache may return before binding acquisition, even if the runtime is degraded.
-    const cached = await getCachedPublicMediaResponse(c.req.raw, key);
-    if (cached) return cached;
     const { DB, BUCKET } = c.env ?? {};
     if (!DB || !BUCKET) return unavailable("Storage temporarily unavailable");
     return await servePublicMedia(
       { DB, BUCKET },
       key,
       c.req.raw,
-      { skipEdgeCacheLookup: true, waitUntil: executionWaitUntil(c) },
+      { waitUntil: executionWaitUntil(c) },
     );
   } catch {
     return unavailable("Storage temporarily unavailable");

@@ -163,20 +163,44 @@ live API は `resolvePublicOperationMode`（env / isolate 30秒 / KV 複製、�
 
 正本定数: `src/lib/publicData/publicJsonCacheTtl.ts`（web）、`workers/shared/staticR2CacheControl.ts`（R2 PUT）。
 
-公開メディア (`/api/media/{key}`) はkeyを検証してからCache APIを確認し、hitならCloudflare
-binding取得・D1 ACL照合・R2読取へ進まず返す。miss時だけD1の公開ACLを確認し、安全なMIME /
-サイズのR2 objectを返す。成功レスポンスのCache API keyは実際のzone hostとcanonical path
-（query stringを除外）を使い、既存の `max-age=86400` / `s-maxage=604800` を維持する。
-Workers Cache API はPoP単位で、`stale-while-revalidate` 指令を `cache.put` / `cache.match`
-では処理しない。isolate内ACL cacheはbooleanと期限だけを保持し、D1 bindingやPromiseを持たない。
-positive 10分 / negative 1分を維持し、D1 quota errorはretryせず503でfail-closedする。
-日次Free row-read quota到達後はUTC 00:00のresetまでD1 query自体が失敗するため、retryでは
-回復しない。Web・Cron横断のrow-read量はD1 Dashboard/Analyticsで確認し、`meta.rows_read`と
-併せて大きいquery/full scanを特定する（上限・usage計測は[Cloudflare D1 pricing]
-(https://developers.cloudflare.com/d1/platform/pricing/)と[limits]
-(https://developers.cloudflare.com/d1/platform/limits/)を正本とする）。公開解除後に以前の公開画像が
-共有cacheに最大7日残る既存性質は変えない。公開枠アイコンは各リクエストでslot / event ACLを
-再確認した後にR2 Cache APIを使う。about statsもqueryを除いたcanonical keyでR2結果を5分保存する。
+公開メディア (`/api/media/{key}`) はkey検証後、**Cache APIの前に毎回D1の公開ACLを照合**する。
+公開権限が取り消された場合は既存のCache API 200/304が残っていても404を返し、D1障害時は503でfail-closedする。
+成功したリクエストだけ、実際のzone hostと版付き内部パス（RH-023/RH-025を区別し、認可したR2 raw keyのUTF-16単位を固定幅hexに変換、query除外）をkeyとするCache APIから
+画像byteを再利用する。旧path-based cacheは再利用しない。内部Cache API用のstorage copyには `s-maxage=604800` を設定するが、
+HTTP 200/304/公開枠アイコンの公開レスポンスは必ず `Cache-Control: no-store` とする。
+RH-023公開メディアの404も全経路（不正URL・D1公開ACL拒否・R2欠損・安全性検証失敗）で
+`Cache-Control: no-store` と `X-Content-Type-Options: nosniff` を付ける。
+非公開→再公開やR2アップロード直後に古い404がブラウザ/CDNに残ることを防ぐためであり、
+**D1 ACLの失効チェックや200/304のCache API処理は変えない**。
+従来のisolate内ACL cache（positive 10分 / negative 1分）は廃止。画像リクエスト1件につき
+D1 readが最低1回必要となる。内部Cache API HIT時は毎回R2 `HEAD` で存在・ETag・MIME・サイズ上限・encodingを再検証する。
+キャッシュ本文を最後まで読み、実バイト数が `head.size` と一致し、`Content-Length` がある場合はその値とも一致したときだけ、本文または条件付き304を再利用する。
+サイズ不一致時はR2 `GET` で取り直す。D1 free枠・レイテンシへの影響は導入前に計測・承認する。
+
+### マージ前必須ゲート（旧共有HTTPキャッシュのロールアウト統制）
+
+`main` へのマージで `flamenode-web` が自動デプロイされる（[DEPLOY.md](../../DEPLOY.md)）。対象はRH-023（公開画像の元URL）と公開RH-025（`/api/media/slot-submission-icon/*`）の全配信ホスト・キャッシュキー変種。旧200とキャッシュ済み302の両方を含む。署名付きRH-024と所有者限定の応答は対象外。以下の時刻はUTCで記録し、対象ごとに時刻が異なる場合は最も遅い時刻を使う。
+
+1. **旧応答の生成・再充填を止める（T0）。** マージ前に別途承認された暫定措置で、全旧配信経路の共有キャッシュへの保存・再検証による延命と、ブラウザへの新たなキャッシュ可能応答を止める。例として共有キャッシュの読み書きを迂回し外向き応答を `no-store` にするか、対象配信を一時停止する。進行中の応答・バックグラウンド再検証の終了と全拠点への適用を確認し、最後の生成・更新が起き得た時刻の上限をT0とする。設定投入・PR作成・マージ予定時刻からは数えない。停止を証明できない場合はマージを保留する。
+2. **共有キャッシュを排出する（T1）。** 停止措置を維持し、次のどちらかを完了する。全対象で旧応答が再配信されないことを配信ログ・キャッシュ状態・元URLの検証で確認した時点をT1とする。単一拠点のMISSだけでは完了としない。
+   - **Option A（purge）** 人間による別途の本番操作認可を得て、T0確定後に全対象のCloudflare purgeを実行する。実行ID、完了時刻、全対象への反映を記録する。停止前に行ったpurgeは再充填され得るため、停止確認後に再実施する。
+   - **Option B（自然失効）** 最終生成・更新の上限T0から最低8日間（`s-maxage=604800` + `stale-while-revalidate=86400` = `691,200s`）待つ。上書きTTLや障害時のstale配信などで延長される場合は実際の最長期間を使う。上限不明なら自然失効を完了扱いにしない。
+3. **ブラウザキャッシュを排出する。** CDN purgeでは端末上の旧応答は消えない。T1と、旧応答をブラウザが最後に取得・再検証できた時刻の上限のうち遅い方から、最低48時間（`max-age=86400` + `stale-while-revalidate=86400` = `172,800s`）待つ。旧200・302を保持したブラウザで元URLが再照合され、非公開時に旧画像・転送先を使わないことを確認する。旧応答の再生成・延命・再配信を観測した場合は停止を再確認し、T0の確定からやり直す。
+4. **完了判定。** 上記の時刻、停止措置、purge完了または自然失効の根拠、ブラウザ検証と下記の非本番検証結果を記録する。未確認の間はマージも即時失効の完了宣言も保留する。新コードが全経路で稼働し、外向き `no-store` とD1照合を確認するまで停止措置を解除しない。旧版へのロールバック時も再充填を防ぐ。
+
+**マージ前の非本番4リクエスト共有キャッシュ検証**では、旧版で元URLの200・公開枠の302をあらかじめ共有キャッシュに保存し、HITを確認する。上記の停止・排出手順を試した後、同じURL・同じキャッシュキーで両経路を検証する。キャッシュを迂回するクエリを付けない。
+
+1. 公開時に元URLが新しい処理へ到達し、画像は200、外部アイコンへの転送は302で、いずれも `Cache-Control: no-store` となる。
+2. 再取得でもD1 ACLを再照合し、共有キャッシュからの再配信がないことをログで確認する。内部画像キャッシュのHITではR2 `HEAD` も確認する。
+3. 独立した公開許可も含めて公開権限を取り消し、直後の元URLが404・`no-store` になり、旧画像・302・304が返らないことを確認する。
+4. 再公開し、404が残らず現在の画像または転送先と `no-store` が返ることを確認する。
+
+`static_artifacts` の `public_media` 行は現行SQLで明示的な公開許可として扱うため、
+その公開権限の取消は行の無効化が必要となる。公開枠アイコンも各リクエストのslot/event ACL後に
+内部byte cacheを使い、共有HTTP cacheには保存させない。
+D1 quota errorはretryせず503でfail-closedする。日次Free row-read quota到達後はUTC 00:00のresetまで
+D1 query自体が失敗するため、Web・Cron横断のrow-read量はD1 Dashboard/Analyticsと
+`meta.rows_read`で監視する。about statsのcanonical keyによる5分Cacheは別実装として維持する。
 
 YouTube thumbnail proxyはR2を使わない。Worker FreeのCPU上限を抑えるため、IDとsizeを
 allowlist検証後にCache APIを参照し、upstream bodyはsize別に96KiB〜1MiBで制限する。
