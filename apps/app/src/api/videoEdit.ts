@@ -37,7 +37,7 @@ async function read<T>(
 ): Promise<VideoEditResult<T>> {
   const { videoId, mode, formOptionsOffset, readScope, optionsSnapshotAt, optionsScope, signal } = request;
   // encodeURIComponent leaves dot segments intact, so the browser would resolve those outside the video route.
-  if (signal.aborted || !videoId || videoId === "." || videoId === "..") return UNAVAILABLE;
+  if (signal.aborted || typeof videoId !== "string" || !videoId || videoId === "." || videoId === "..") return UNAVAILABLE;
   try {
     const query = new URLSearchParams();
     if (mode !== "normal") query.set("privileged", mode);

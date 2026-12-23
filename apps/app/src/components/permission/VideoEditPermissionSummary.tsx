@@ -9,7 +9,8 @@ interface Props {
 
 // Keep the CURRENT management card's markup together to preserve its message and layout order.
 function encodeVideoPathSegment(videoId: string): string {
-  const normalized = videoId.replace(
+  const raw = typeof videoId === "string" ? videoId : "";
+  const normalized = raw.replace(
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
     "\uFFFD",
   );
@@ -24,7 +25,10 @@ export function VideoEditPermissionSummary({ videoId, summary, privilegeMode }: 
       ? `?privileged=${encodeURIComponent(privilegeMode)}`
       : "";
   const manageHref = `/dashboard/edit/${encodeVideoPathSegment(videoId)}/permissions${privilegedQuery}`;
-  const showWarning = summary.warnings.some((warning) => warning.tone === "warning");
+  const warnings = Array.isArray(summary.warnings)
+    ? summary.warnings.filter((warning, index) => Object.hasOwn(summary.warnings, index) && warning != null)
+    : [];
+  const showWarning = warnings.some((warning) => warning.tone === "warning");
 
   return (
     <section
@@ -72,7 +76,7 @@ export function VideoEditPermissionSummary({ videoId, summary, privilegeMode }: 
           </p>
         ) : null}
 
-        {summary.warnings.map((warning, index) => (
+        {warnings.map((warning, index) => (
           <div
             key={`${warning.tone}:${warning.title}:${index}`}
             role="status"
