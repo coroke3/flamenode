@@ -334,7 +334,7 @@ Phase 6 共通契約のとおり。
 - **U05x SA-090/091**: `POST /api/xid/link-requests/:requestId/approve`, `/reject`。guard は `writeGuardMiddleware({ requiredRole: null, activeX: { feature: "xid_links" } })`（CURRENT `xid-admin.ts:78`）+ core の `resolveXIdLinkRequestAuthorization`（監査の `actor_x_user_id` もそこから）。D-19-1（Option A）により、`src/lib/actions/xid-admin.ts` の SA-090/091 承認・却下 CAS / alias / link / 予約紐付け / 通知 / audit / static rebuild plan を `packages/server-core/src/xid/linkRequestReview.ts` へ狭く抽出し、CURRENT `xid-admin.ts` と Hono `linkRequests.ts` が同じ service を呼ぶ（`apps/api` は薄い HTTP adapter に留め、D-10 境界チェックを通す）。
 - **U05d**: MIG-0658 へ分割（D-15-7）。U05e の checkpoint は MIG-0658 の出力を参照する。
 - **U05e D-04 checkpoint**: 一括 cutover の手順と停止点を `D04_CUTOVER_CHECKPOINT.md` に書く。実行は owner の別承認。
-- **U07 coverage**: RH-001〜033 の全メソッドに担当 MIG（RH-010/011 は Phase 8）があることを表にする。SA-107〜110 の行（SA-107 = MIG-0703 / MIG-0802、SA-108/109 = MIG-0602 の型付き API へ写す、SA-110 = MIG-0637）。
+- **U07 coverage**: RH-001〜033 の全メソッドに担当 MIG（RH-010/011 は Phase 8）があることを表にする。SA-107〜110 の行（SA-107 = MIG-0703 / MIG-0802、SA-108/109 = MIG-0602 の型付き API へ写す、SA-110 = MIG-0644）。
 - **Final audit**: MIG-0602/0603/0604/0636〜0638/0640〜0648/0650〜0657/0659/0660 と SA / RH の二重所有が無いこと。
 #### Test cases
 | ID | 入力/操作 | 期待 |
