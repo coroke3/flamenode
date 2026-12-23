@@ -102,12 +102,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function denseRecords(rows: readonly unknown[]): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!Object.hasOwn(rows, i)) continue;
+    const item = rows[i];
+    if (isRecord(item)) result.push(item);
+  }
+  return result;
+}
+
 function unwrapJson(value: unknown): Record<string, unknown>[] {
-  if (Array.isArray(value)) return value.filter(isRecord);
+  if (Array.isArray(value)) return denseRecords(value);
   if (!isRecord(value)) return [];
   for (const key of ["events", "videos", "data", "items", "rows"]) {
+    if (!Object.hasOwn(value, key)) continue;
     const rows = value[key];
-    if (Array.isArray(rows)) return rows.filter(isRecord);
+    if (Array.isArray(rows)) return denseRecords(rows);
   }
   return [value];
 }
@@ -149,7 +160,10 @@ function parseLooseJsonObjects(text: string): Record<string, unknown>[] {
 }
 
 export function parseLegacyImportText(name: string, content: string): LegacyParsedFile {
-  const normalizedName = name || "legacy-data.json";
+  const normalizedName = typeof name === "string" && name ? name : "legacy-data.json";
+  if (typeof content !== "string") {
+    throw new Error(`${normalizedName}: 取り込める行を検出できませんでした。`);
+  }
   const text = stripBom(content);
   let rows: Record<string, unknown>[];
   if (/\.(csv|tsv)$/i.test(normalizedName)) {

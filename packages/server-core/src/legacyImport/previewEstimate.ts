@@ -47,15 +47,20 @@ export function legacyImportPreviewLifecycleHeadroom(record: {
   };
 }): number {
   const { status, attempt, expiresAt, claimId, claimExpiresAt, completedAt } = record;
-  const { stage, index, counts } = record.progress;
+  const rawProgress = record.progress && typeof record.progress === "object" ? record.progress : { stage: "", index: 0, counts: {} };
+  const stage = rawProgress.stage;
+  const index = rawProgress.index;
+  const counts = rawProgress.counts && typeof rawProgress.counts === "object" ? rawProgress.counts : {};
   const current = {
     status, attempt, expiresAt, claimId, claimExpiresAt, completedAt,
     progress: { stage, index, counts },
   };
   const maxNumber = "0".repeat(32);
   const normalClaimId = "0".repeat(32);
-  const maxString = (value: string, floor: string): string =>
-    utf8Bytes(JSON.stringify(value)) > utf8Bytes(JSON.stringify(floor)) ? value : floor;
+  const maxString = (value: unknown, floor: string): string => {
+    if (typeof value !== "string") return floor;
+    return utf8Bytes(JSON.stringify(value)) > utf8Bytes(JSON.stringify(floor)) ? value : floor;
+  };
   const maxSafeIntBytes = utf8Bytes(JSON.stringify(Number.MAX_SAFE_INTEGER));
   const largest = {
     status: maxString(status, "completed"),
@@ -68,7 +73,8 @@ export function legacyImportPreviewLifecycleHeadroom(record: {
       stage: maxString(stage, "custom_questions"),
       index: Number.MAX_SAFE_INTEGER,
       counts: Object.fromEntries(Object.entries(counts).map(([key, value]) => {
-        const curBytes = value === undefined ? 0 : utf8Bytes(JSON.stringify(value));
+        const serialized = value === undefined ? undefined : JSON.stringify(value);
+        const curBytes = typeof serialized === "string" ? utf8Bytes(serialized) : 0;
         return [key, curBytes < maxSafeIntBytes ? Number.MAX_SAFE_INTEGER : value];
       })),
     },
