@@ -7,4 +7,5 @@ export * from "./audit.ts";
 export * from "./auditRestore.ts";
 
 export * from "./ops.ts";
+export * from "../xidLinkRequest.ts";
 export * from "./termsNotifications.ts";
