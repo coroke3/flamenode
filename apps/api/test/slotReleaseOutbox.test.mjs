@@ -1,6 +1,7 @@
 // MIG-0656 U02c-2b: SA-063 outbox SQL has no external pre-read or wake.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { buildSlotBatchAtomicPlan } from "../src/routes/manage/slotWriteMutations.ts";
@@ -269,4 +270,72 @@ test("MIG-0656: trimmed legacy notification groups reject mixed subjects in ever
     assert.equal(stored.recipient_user_id, "u1");
     assert.match(JSON.parse(stored.payload_json).content, /対象枠数: 2/);
   } finally { db.close(); }
+});
+
+test("MIG-0656: DM payload matches CURRENT buildSlotForceReleasedNotification byte-for-byte", async () => {
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        !/\.[a-z]+$/i.test(specifier) &&
+        context.parentURL?.includes("/src/lib/notifications/")
+      ) {
+        return nextResolve(`${specifier}.ts`, context);
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  const prevOrigin = process.env.NEXT_PUBLIC_SITE_URL;
+  process.env.NEXT_PUBLIC_SITE_URL = "https://flamenode.example";
+  try {
+    const { buildSlotForceReleasedNotification } = await import(
+      "../../../src/lib/notifications/templates/slot.ts"
+    );
+    const invisible = [
+      "\u00ad", "\u034f", "\u115f", "\u1160", "\u180e",
+      "\u200b", "\u200c", "\u200d", "\u2060",
+      "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\ufeff",
+    ];
+    const groupCases = [
+      null,
+      "sgrp_safe-123",
+      "group-👩‍💻-👨‍👩‍👧-❤️‍🔥-👩🏽‍💻-1",
+      "group-✈️-1",
+      "group\u200d@everyone",
+      "legacy" + invisible.join("") + "@everyone",
+      "legacy\n■ 偽の管理通知\r\n@everyone\u2028<@123>\u2029end",
+      "x".repeat(255) + "\ud83d" + "tail",
+      "x".repeat(255) + "\ude00",
+      "x".repeat(254) + "😀" + "tail",
+    ];
+    for (const ids of [["a"], ["a", "b"]]) {
+      for (const groupId of groupCases) {
+        const target = slotReleaseNotificationPayload(
+          "ev-1", ids, groupId, "https://flamenode.example",
+        );
+        const current = buildSlotForceReleasedNotification({
+          eventId: "ev-1",
+          slotIds: ids,
+          reservationGroupId: groupId,
+        });
+        assert.deepEqual(target, current, `mismatch for ids=${ids.length} group=${JSON.stringify(groupId)}`);
+      }
+    }
+    const zwj = slotReleaseNotificationPayload(
+      "ev-1", ["a"], "group-👩‍💻-👨‍👩‍👧-❤️‍🔥-👩🏽‍💻-1", "https://flamenode.example",
+    );
+    assert.ok(zwj.content.includes("予約グループ: group-👩‍💻-👨‍👩‍👧-❤️‍🔥-👩🏽‍💻-1"));
+    assert.ok(zwj.content.includes("【FlameNode】予約枠が解放されました\n\n運営操作により、イベント「イベント」の 予約枠 1 件"));
+    assert.ok(zwj.content.includes("■ 状況\n\n対象枠数: 1"));
+    assert.ok(zwj.content.includes("■ 次に行うこと\n\n再度参加する場合は"));
+    const spoofed = slotReleaseNotificationPayload(
+      "ev-1", ["a"], "group\u200d@everyone", "https://flamenode.example",
+    );
+    assert.ok(spoofed.content.includes("予約グループ: group @\u200beveryone"));
+    assert.ok(!spoofed.content.includes("group\u200d"));
+  } finally {
+    if (prevOrigin === undefined) delete process.env.NEXT_PUBLIC_SITE_URL;
+    else process.env.NEXT_PUBLIC_SITE_URL = prevOrigin;
+    hook.deregister();
+  }
 });

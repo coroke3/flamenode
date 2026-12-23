@@ -32,18 +32,23 @@ export function slotSubmissionReleasedPayload(
   }
   const eventUrl = new URL("/event/" + encodeURIComponent(eventId),base).href;
   const slotsUrl = new URL("/event/" + encodeURIComponent(eventId) + "/slots",base).href;
+  // Exact CURRENT parity: slot-admin-danger.ts omits eventTitle,
+  // so buildSlotSubmissionReleasedNotification always renders "イベント".
   const eventName = escapeDiscordMention("イベント");
   const count = ids.length > 1 ? String(ids.length) + "枠" : "1枠";
   // Group ID is an opaque persisted value, not guaranteed display-safe for Discord.
   // Escape visible content only, leaving raw grouping/dedupe/CAS values untouched.
+  // Match CURRENT buildNotificationBlocks: heading and body lines join via "\n\n".
   const content = [
-    "【FlameNode】枠の作品提出が解除されました\n" +
-      "運営操作により、イベント「" + eventName + "」の" + count +
+    "【FlameNode】枠の作品提出が解除されました",
+    "運営操作により、イベント「" + eventName + "」の" + count +
       "から提出作品が解除されました。\n" +
       "予約枠自体は引き続き確保されています。別の作品を再提出できます。",
-    "状態\n対象枠数: " + ids.length +
+    "状態",
+    "対象枠数: " + ids.length +
       (groupId ? "\n提出グループ: " + legacyGroupIdForDiscordDisplay(groupId) : ""),
-    "次にできること\nイベントの枠一覧を開く\n" + slotsUrl +
+    "次にできること",
+    "イベントの枠一覧を開く\n" + slotsUrl +
       "\nイベントページを開く\n" + eventUrl,
   ].join("\n\n");
   return {content, event_id:eventId, url:slotsUrl};

@@ -18,7 +18,17 @@ export type SlotReleaseNotificationPlan = {
  * Group keys, dedupe tokens and persistence must keep the original bytes.
  */
 export function legacyGroupIdForDiscordDisplay(groupId: string): string {
-  const cleaned = groupId.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]+/g, " ");
+  // Match CURRENT #660 sanitization: preserve valid pictograph ZWJ sequences,
+  // convert lone ZWJ joiners and collapse invisible controls into one space.
+  const cleaned = groupId
+    .replace(
+      /(?<!\p{Extended_Pictographic})(?<!\p{Extended_Pictographic}\uFE0F)(?<!\p{Extended_Pictographic}\p{Emoji_Modifier})\u200d|\u200d(?!\p{Extended_Pictographic})/gu,
+      "\u200b",
+    )
+    .replace(
+      /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200c\u200e-\u200f\u2028-\u202e\u2060-\u206f\ufeff]+/g,
+      " ",
+    );
   const clipped = cleaned.slice(0, 256).replace(/[\uD800-\uDBFF]$/, "");
   // Keep CURRENT #660 parity for malformed legacy UTF-16 without changing raw identifiers.
   const safe = clipped.replace(
@@ -37,21 +47,25 @@ export function slotReleaseNotificationPayload(
     throw new Error("slot_release_notification_origin_invalid");
   }
   const url = new URL("/event/" + encodeURIComponent(eventId), base).href;
+  // Exact CURRENT parity: slot-admin.ts and slot-admin-danger.ts omit eventTitle,
+  // so buildSlotForceReleasedNotification always renders "イベント".
   const name = escapeDiscordMention("イベント");
   const countLabel = ids.length > 1 ? "予約枠 " + ids.length + " 件" : "予約枠 1 件";
   // Persisted legacy/imported group IDs are opaque; escape only DM display,
   // never group keys, dedupe identities, CAS snapshots or SQL predicates.
-  const paragraphs = [
-    "【FlameNode】予約枠が解放されました\n" +
-      "運営操作により、イベント「" + name + "」の " + countLabel + " が解放されました。\n" +
+  // Match CURRENT buildNotificationBlocks: heading and body lines join via "\n\n".
+  const sections = [
+    "【FlameNode】予約枠が解放されました",
+    "運営操作により、イベント「" + name + "」の " + countLabel + " が解放されました。\n" +
       "枠は他の参加者が確保できる状態に戻っています。",
-    "■ 状況\n対象枠数: " + ids.length +
+    "■ 状況",
+    "対象枠数: " + ids.length +
       (groupId ? "\n予約グループ: " + legacyGroupIdForDiscordDisplay(groupId) : ""),
-    "■ 次に行うこと\n" +
-      "再度参加する場合は、イベントページから空き枠を確保し直してください。\n" +
+    "■ 次に行うこと",
+    "再度参加する場合は、イベントページから空き枠を確保し直してください。\n" +
       "イベントページを開く\n" + url,
   ];
-  return { content: paragraphs.join("\n\n"), event_id: eventId, url };
+  return { content: sections.join("\n\n"), event_id: eventId, url };
 }
 
 export function buildSlotReleaseOutboxStatements(input: {

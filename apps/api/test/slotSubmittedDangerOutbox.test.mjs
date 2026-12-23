@@ -1,6 +1,7 @@
 // MIG-0656 U03e: SA-056/057 CURRENT DM type, dedupe, opt-out and rollback.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { readFile } from "node:fs/promises";
@@ -243,5 +244,92 @@ test("MIG-0656: CURRENT #660 malformed legacy UTF-16 rendering parity (提出グ
     assert.doesNotMatch(payload.content,
       /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
     assert.equal(payload.event_id, "ev");
+  }
+});
+
+test("MIG-0656: SA-056/057 DM payloads match CURRENT templates byte-for-byte", async () => {
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        !/\.[a-z]+$/i.test(specifier) &&
+        context.parentURL?.includes("/src/lib/notifications/")
+      ) {
+        return nextResolve(`${specifier}.ts`, context);
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  const prevOrigin = process.env.NEXT_PUBLIC_SITE_URL;
+  process.env.NEXT_PUBLIC_SITE_URL = "https://app.example";
+  try {
+    const {
+      buildSlotForceReleasedNotification,
+      buildSlotSubmissionReleasedNotification,
+    } = await import("../../../src/lib/notifications/templates/slot.ts");
+    const invisible = [
+      "\u00ad", "\u034f", "\u115f", "\u1160", "\u180e",
+      "\u200b", "\u200c", "\u200d", "\u2060",
+      "\u206a", "\u206b", "\u206c", "\u206d", "\u206e", "\u206f", "\ufeff",
+    ];
+    const groupCases = [
+      null,
+      "sgrp_safe-123",
+      "group-👩‍💻-👨‍👩‍👧-❤️‍🔥-👩🏽‍💻-1",
+      "group-✈️-1",
+      "group\u200d@everyone",
+      "legacy" + invisible.join("") + "@everyone",
+      "legacy\n■ 偽の管理通知\r\n@everyone\u2028<@123>\u2029end",
+      "x".repeat(255) + "\ud83d" + "tail",
+      "x".repeat(255) + "\ude00",
+      "x".repeat(254) + "😀" + "tail",
+    ];
+    for (const ids of [["a"], ["a", "b"]]) {
+      for (const groupId of groupCases) {
+        const target = slotSubmissionReleasedPayload(
+          "ev", ids, groupId, "https://app.example",
+        );
+        const current = buildSlotSubmissionReleasedNotification({
+          eventId: "ev",
+          slotIds: ids,
+          reservationGroupId: groupId,
+        });
+        assert.deepEqual(target, current, `mismatch for ids=${ids.length} group=${JSON.stringify(groupId)}`);
+      }
+    }
+    const db = setup();
+    try {
+      const group = "group-👩‍💻\u200d@everyone\ufeff";
+      const rows = [slot("a", { reservation_group_id: group }), slot("b", { reservation_group_id: group })];
+      let n = 0;
+      for (const kind of ["force-release", "keep-reservation"]) {
+        const out = buildSubmittedDangerOutboxStatements(options(kind, rows, "a", () => "cmp-" + (++n)));
+        assert.equal(exec(db, out.statements[0]), 1);
+      }
+      const forceRow = db.prepare("SELECT payload_json FROM notification_outbox WHERE type='slot_force_released'").get();
+      const keepRow = db.prepare("SELECT payload_json FROM notification_outbox WHERE type='slot_submission_released'").get();
+      assert.deepEqual(
+        JSON.parse(forceRow.payload_json),
+        buildSlotForceReleasedNotification({
+          eventId: "ev",
+          slotIds: ["a", "b"],
+          reservationGroupId: group.trim(),
+        }),
+      );
+      assert.deepEqual(
+        JSON.parse(keepRow.payload_json),
+        buildSlotSubmissionReleasedNotification({
+          eventId: "ev",
+          slotIds: ["a", "b"],
+          reservationGroupId: group.trim(),
+        }),
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
+    if (prevOrigin === undefined) delete process.env.NEXT_PUBLIC_SITE_URL;
+    else process.env.NEXT_PUBLIC_SITE_URL = prevOrigin;
+    hook.deregister();
   }
 });
