@@ -775,6 +775,51 @@ test("Issue #669: corrupted preload JSON and non-string placeholders never bypas
   }
 });
 
+test("single-actor batch validates the audit pair before DML and charges one statement", async () => {
+  const { sqlite, stats, db } = world();
+  try {
+    sqlite.exec("CREATE TABLE t (id TEXT PRIMARY KEY)");
+    const input = {
+      mutationStatements: [sql`INSERT INTO t VALUES ('a1')`],
+      expectedMutationChanges: 1,
+      audits: [{ ...AUDIT, actor_x_user_id: " X1 " }],
+      callerQueryCount: 45,
+      preloaded: {
+        settings: mapAuditSettings(sqlite.prepare("SELECT * FROM system_settings WHERE id='default'").get()),
+        actorSnapshotJsonById: { "admin-1": JSON.stringify(actorSnapshotFromRow(null)) },
+      },
+    };
+    const atomic = { ...input, actorXValidation: "batch" };
+    const read = planAtomicAuditMutationBudget(input);
+    const batch = planAtomicAuditMutationBudget(atomic);
+    assert.equal(read.totalQueryCount, 50);
+    assert.equal(batch.totalQueryCount, 50);
+    assert.equal(batch.preparationQueryCount, 0);
+    assert.equal(batch.batchQueryCount, read.batchQueryCount + 1);
+    await assert.rejects(() => mutateWithAudit(db, { ...atomic, callerQueryCount: 46 }), /query/);
+    await assert.rejects(() => mutateWithAudit(db, {
+      ...atomic, audits: [...atomic.audits, AUDIT],
+    }), /consistent audit identity/);
+    assert.equal(stats.batches, 0);
+
+    // A user selection and a preloaded actor never prove account ownership.
+    await assert.rejects(() => mutateWithAudit(db, atomic), /malformed JSON/i);
+    sqlite.exec("INSERT INTO x_user_account_links(auth_user_id,x_user_id) VALUES('admin-1','x1')");
+    sqlite.exec("UPDATE x_users SET approval_status='pending' WHERE id='x1'");
+    await assert.rejects(() => mutateWithAudit(db, atomic), /malformed JSON/i);
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM t").get().n, 0);
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM audit_logs").get().n, 0);
+
+    sqlite.exec("UPDATE x_users SET approval_status='approved' WHERE id='x1'");
+    await mutateWithAudit(db, atomic);
+    assert.equal(stats.batches, 3);
+    assert.equal(stats.reads.length, 0);
+    assert.equal(sqlite.prepare("SELECT actor_x_user_id FROM audit_logs").get().actor_x_user_id, "x1");
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("Issue #724: approvedActorXPairs skips D1 only when every required pair is proven; unproven pairs fail closed", async () => {
   const settingsAndActor = (w) => {
     const settingsRow = w.sqlite.prepare("SELECT * FROM system_settings WHERE id = 'default'").get();
