@@ -47,7 +47,7 @@ type XMergeReadPlan = { path: string; selected: string };
 /** Preserve CURRENT trim-before-slice while transporting only well-formed UTF-16. */
 function planXMergeRead(view: XMergeView, impact: string): XMergeReadPlan | null {
   if (view === "reverts") return { path: READ_PATH + "?view=reverts", selected: "" };
-  if (/[\uD800-\uDFFF]/u.test(impact)) return null;
+  if (typeof impact !== "string" || /[\uD800-\uDFFF]/u.test(impact)) return null;
   const trimmed = impact.trim();
   const selected = trimmed.slice(0, 128);
   if (!selected) return { path: READ_PATH, selected };
@@ -72,6 +72,9 @@ function validCount(value: number): boolean {
 
 /** Check API-level identifiers and bounds before rendering protected admin data. */
 export function validXMergeSnapshot(data: AdminXIdMergesResponse, view: XMergeView, impact: string): boolean {
+  if (!data || typeof data !== "object" || !Array.isArray(data.requests) || !Array.isArray(data.reverts)) {
+    return false;
+  }
   const plan = planXMergeRead(view, impact);
   if (!plan) return false;
   const { selected } = plan;

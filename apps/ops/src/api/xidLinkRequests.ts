@@ -7,8 +7,9 @@ const COMPLETE_JSON_CONTENT_TYPE_RE = /^[ \t]*application\/json(?:[ \t]*;[ \t]*c
 
 function hasCompleteJsonReceipt(response: Response): boolean {
   const headers = response.headers;
-  const contentType = headers?.get("content-type");
-  return headers?.get("content-range") == null &&
+  if (!headers || typeof headers.get !== "function") return false;
+  const contentType = headers.get("content-type");
+  return headers.get("content-range") == null &&
     typeof contentType === "string" &&
     COMPLETE_JSON_CONTENT_TYPE_RE.test(contentType);
 }
@@ -116,7 +117,9 @@ const LINK_AUDIT_OPERATIONS = new Set(["UPDATE", "CREATE", "DELETE"]);
  */
 function newestFirst<T>(rows: readonly T[], timestamp: (row: T) => number): boolean {
   let previous = Infinity;
-  for (const row of rows) {
+  for (let index = 0; index < rows.length; index += 1) {
+    if (!Object.prototype.hasOwnProperty.call(rows, index)) return false;
+    const row = rows[index]!;
     const current = timestamp(row);
     if (!Number.isFinite(current) || current > previous) return false;
     previous = current;
