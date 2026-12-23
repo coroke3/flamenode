@@ -31,12 +31,19 @@ const VIDEO_GROUPS = [
  * does not prove that the unanswered count is zero.
  */
 export function adminVideoReviewPresentation(video: Pick<AdminVideoRow, "source_type" | "youtube_video_id" | "review">) {
-  const youtubePresent = !!video.youtube_video_id?.trim();
+  if (!video || typeof video !== "object") {
+    return { youtube: "なし", youtubeMissing: false, stage: "—", unanswered: null };
+  }
+  const rawYoutubeId = video.youtube_video_id;
+  const youtubePresent = typeof rawYoutubeId === "string" && rawYoutubeId.trim().length > 0;
+  const isYoutubeSource = video.source_type === "youtube";
+  const rawReview = video.review;
+  const review = rawReview && typeof rawReview === "object" ? rawReview : null;
   return {
-    youtube: youtubePresent ? "あり" : video.source_type === "youtube" ? "URL未設定" : "なし",
-    youtubeMissing: !youtubePresent && video.source_type === "youtube",
-    stage: video.review?.stage_permission_summary ?? "—",
-    unanswered: video.review?.required_unanswered_count ?? null,
+    youtube: youtubePresent ? "あり" : isYoutubeSource ? "URL未設定" : "なし",
+    youtubeMissing: !youtubePresent && isYoutubeSource,
+    stage: review?.stage_permission_summary ?? "—",
+    unanswered: review?.required_unanswered_count ?? null,
   };
 }
 

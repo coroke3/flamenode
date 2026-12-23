@@ -37,10 +37,12 @@ export function adminVideoPublicHref(video: {
   id: string;
   youtube_video_id?: string | null;
 }): string {
+  if (!video || typeof video !== "object") return "/list";
   const id = adminVideoYoutubeId(video.youtube_video_id);
   if (id) return `/${id}`;
-  return typeof video.id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(video.id)
-    ? `/${video.id}` : "/list";
+  const rawId = video.id;
+  return typeof rawId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(rawId)
+    ? `/${rawId}` : "/list";
 }
 
 /** Use the same route-specific admission as the admin list. In particular,
