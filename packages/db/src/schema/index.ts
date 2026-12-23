@@ -19,6 +19,7 @@ export {
   publicVisibilityFences,
   schemaVersion,
   sessions,
+  slotChunkReceipts,
   softwareCatalog,
   spreadsheetImportRuns,
   staticArtifacts,

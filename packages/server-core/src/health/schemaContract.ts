@@ -32,6 +32,7 @@ export const RUNTIME_CRITICAL_TABLES = Object.freeze([
   "public_visibility_fences",
   "session",
   "slots",
+  "slot_chunk_receipts",
   "slot_reservation_groups",
   "software_aliases",
   "software_catalog",

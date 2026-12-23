@@ -1445,3 +1445,18 @@ export const publicPageRenders = sqliteTable(
       .where(sql`request_version > rendered_version`),
   }),
 );
+
+export const slotChunkReceipts = sqliteTable(
+  "slot_chunk_receipts",
+  {
+    operation_id: text("operation_id").notNull(),
+    chunk_offset: integer("chunk_offset").notNull(),
+    request_hash: text("request_hash").notNull(),
+    next_offset: integer("next_offset"),
+    receipt_json: text("receipt_json").notNull(),
+    created_at: integer("created_at").notNull(),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.operation_id, t.chunk_offset] }),
+  }),
+);

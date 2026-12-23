@@ -257,6 +257,7 @@ export async function loadTosState(
   activeX: WriteActiveXOptions | undefined = undefined,
   includeCostGuardSettings = false,
   deferActiveXReceiptFailure = false,
+  submittedSlotEventId?: string,
 ): Promise<{
   is_tos_accepted: number;
   terms_reaccept_required: number;
@@ -265,6 +266,7 @@ export async function loadTosState(
   active_x: ActiveXRow | null;
   active_x_receipt_unavailable?: true;
   cost_guard_settings?: CostGuardRow | null;
+  submitted_slot_staff_json?: string | null;
 } | null> {
   const needActive = Boolean(
     activeX?.requireActiveXId || activeX?.requireApprovedActiveXId,
@@ -350,6 +352,21 @@ export async function loadTosState(
   const costGuardJoin = includeCostGuardSettings
     ? `LEFT JOIN "system_settings" s ON s."id" = 'default'`
     : "";
+  // SA-056/057 authorize staff before the single target snapshot read.
+  const submittedSlotStaffColumn = submittedSlotEventId === undefined ? "" : `,
+         (SELECT json_group_array(json_object(
+           'permission_preset', staff.permission_preset,
+           'custom_permission_keys_json', staff.custom_permission_keys_json
+         )) FROM (
+           SELECT es.permission_preset, es.custom_permission_keys_json
+           FROM event_staff es
+           JOIN x_user_account_links l ON l.x_user_id = es.x_user_id
+           JOIN x_users linked_x ON linked_x.id = l.x_user_id
+           WHERE es.event_id = ? AND l.auth_user_id = u.id
+             AND linked_x.approval_status = 'approved'
+           ORDER BY es.x_user_id ASC
+           LIMIT 101
+         ) staff) AS submitted_slot_staff_json`;
   // Normalize the already strict numeric ToS flag in SQL; never transfer a
   // malformed large value. Reuse one latest-major row in the
   // correlated CASE; the derived SELECT avoids a materialized CTE and keeps
@@ -417,14 +434,14 @@ export async function loadTosState(
                  AND ax."approval_status" = 'approved'
              )
            THEN 1 ELSE 0
-         END AS active_x_approved_link${activeXColumns}${costGuardColumns}
+         END AS active_x_approved_link${activeXColumns}${costGuardColumns}${submittedSlotStaffColumn}
        FROM "user" u
        LEFT JOIN "x_users" x ON x."id" = u."active_x_user_id"
        ${costGuardJoin}
        WHERE u."id" = ?
        LIMIT ${MAX_SINGLE_ROW_LIMIT}`,
     )
-    .bind(userId)
+    .bind(...(submittedSlotEventId === undefined ? [] : [submittedSlotEventId]), userId)
     .first<
       {
         is_tos_accepted: number | null;
@@ -442,6 +459,7 @@ export async function loadTosState(
         cost_guard_audit_long_retention_days?: number | null;
         cost_guard_audit_max_payload_bytes?: number | null;
         cost_guard_audit_compact_after_days?: number | null;
+        submitted_slot_staff_json?: string | null;
       } & ActorSnapshotRow
     >();
 
@@ -489,6 +507,7 @@ export async function loadTosState(
     // (ZERO_1102 S3: at most 3 pre-reads).
     actor_snapshot_json: JSON.stringify(actorSnapshotFromRow(row)),
     approved_actor_x_user_id: approvedActorXUserId,
+    ...(submittedSlotEventId === undefined ? {} : { submitted_slot_staff_json: row.submitted_slot_staff_json }),
     ...(includeCostGuardSettings
       ? {
           cost_guard_settings: row.cost_guard_settings_id == null
@@ -582,6 +601,10 @@ export type WriteGuardMiddlewareOptions = {
    * cannot be skipped by forgetting costGuardMiddleware.
    */
   activeX?: WriteActiveXOptions & { feature: WriteFeatureKey };
+  /** Include the approved linked staff snapshot for this submitted-slot event. */
+  submittedSlotEventId?: string;
+  /** S3 slot writes require one admission read on any successful path. */
+  requireCombinedAdmission?: boolean;
 };
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -665,6 +688,7 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
     let activeXReceiptUnavailable = false;
     let costGuardSnapshot: CostGuardSnapshot | undefined;
     let costGuardFallbackNeeded = false;
+    let submittedSlotStaffJson: string | null | undefined;
     const outcome = await evaluateAdminWriteGuard({
       user,
       hasDb: db !== undefined,
@@ -678,14 +702,16 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
               try {
                 // Successful writes get a fresh request-local admission snapshot:
                 // identity/ToS/actor and the default CostGuard/audit row share one D1 read.
-                const state = await loadTosState(db, user.id, options.activeX, true, true);
+                const state = await loadTosState(db, user.id, options.activeX, true, true, options.submittedSlotEventId);
                 actorSnapshotJson = state?.actor_snapshot_json;
                 approvedActorXUserId = state?.approved_actor_x_user_id ?? null;
                 activeXRow = state?.active_x ?? null;
                 activeXReceiptUnavailable = state?.active_x_receipt_unavailable === true;
                 costGuardSnapshot = { row: state?.cost_guard_settings ?? null };
+                submittedSlotStaffJson = state?.submitted_slot_staff_json;
                 return state;
-              } catch {
+              } catch (error) {
+                if (options.requireCombinedAdmission) throw error;
                 // Preserve the original failure classes. Re-read ToS alone first;
                 // if that fails, evaluateAdminWriteGuard returns db_unavailable.
                 const state = await loadTosState(db, user.id, options.activeX, false, true);
@@ -703,6 +729,10 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
     });
     if (!outcome.ok) {
       return writeGuardDenyResponse(c, outcome.reason, outcome.status);
+    }
+    if (options.submittedSlotEventId !== undefined) {
+      if (typeof submittedSlotStaffJson !== "string") return writeGuardDenyResponse(c, "db_unavailable", 503);
+      c.set("submittedSlotStaff", { eventId: options.submittedSlotEventId, staffJson: submittedSlotStaffJson });
     }
     if (costGuardFallbackNeeded && db) {
       // The joined read failed, but the canonical ToS read succeeded. Now
