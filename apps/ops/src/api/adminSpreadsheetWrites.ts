@@ -5,11 +5,12 @@
  * Authorization and atomicity MUST be enforced server-side. Never trust this client as a guard.
  */
 import { z } from "zod";
+import { isAdminSpreadsheetV1PatchTarget } from "@flamenode/contracts";
 import type { OpsFetch, OpsResult } from "./read.js";
 import { isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
 
 export type SpreadsheetMutationResult = OpsResult<{ ok: true; pendingPublicReflection?: boolean }> |
-  { status: "disabled" };
+  { status: "disabled" | "conflict" };
 
 const mutationResponseSchema = z.object({
   ok: z.literal(true),
@@ -51,10 +52,10 @@ function isDisabled(body: unknown): boolean {
     "error" in body && body.error === "spreadsheet_disabled";
 }
 
-// A direct 404 is already a rejection; its optional feature-disabled
-// diagnostic must not leave the grid busy indefinitely. Use the same
+// A direct 404 or 409 is already a rejection; optional diagnostics
+// must not leave the grid busy indefinitely. Use the same
 // short diagnostic budget as RH-008's preview_required classifier.
-async function readMutation404Body(
+async function readMutationRejectionBody(
   readBody: () => Promise<unknown>,
   signal?: AbortSignal,
 ): Promise<unknown> {
@@ -136,10 +137,20 @@ async function mutateSpreadsheet(
         if (response.status === 401) return { status: "anonymous" };
         if (response.status === 403) return { status: "forbidden" };
         if (response.status === 501) return { status: "unsupported" };
+        if (response.status === 409 && completeMutationJson(response) && Object.hasOwn(payload, "expectedValue")) {
+          const body = await readMutationRejectionBody(readBody, signal);
+          if (signal?.aborted) return unavailable;
+          if (body !== null && typeof body === "object" &&
+              Object.keys(body).length === 1 && Object.hasOwn(body, "error") &&
+              "error" in body && body.error === "spreadsheet_edit_conflict") {
+            return { status: "conflict" };
+          }
+          return unavailable;
+        }
         if (response.status === 404) {
           // Only a complete JSON marker distinguishes disabled from notFound.
           if (!completeMutationJson(response)) return { status: "notFound" };
-          const body: unknown = await readMutation404Body(readBody, signal);
+          const body: unknown = await readMutationRejectionBody(readBody, signal);
           if (signal?.aborted) return unavailable;
           return isDisabled(body) ? { status: "disabled" } : { status: "notFound" };
         }
@@ -166,7 +177,10 @@ async function mutateSpreadsheet(
 /** RH-004. PK is immutable; do not patch PK columns or secret fields from the UI. */
 export function patchSpreadsheetCell(
   fetchFn: OpsFetch,
-  args: { table: string; primaryKey: SpreadsheetPrimaryKey; column: string; value: string | null },
+  args: {
+    table: string; primaryKey: SpreadsheetPrimaryKey; column: string; value: string | null;
+    expectedValue?: string | null;
+  },
   signal?: AbortSignal,
 ): Promise<SpreadsheetMutationResult> {
   if (!validTable(args.table) || !validPrimaryKey(args.primaryKey) ||
@@ -175,8 +189,10 @@ export function patchSpreadsheetCell(
     Object.hasOwn(args.primaryKey, args.column)) {
     return Promise.resolve({ status: "unavailable" });
   }
+  const expectedValue = isAdminSpreadsheetV1PatchTarget(args.table, args.column) ? args.expectedValue : undefined;
   return mutateSpreadsheet(fetchFn, "PATCH", {
     table: args.table, primaryKey: args.primaryKey, column: args.column, value: args.value,
+    ...(expectedValue !== undefined ? { expectedValue } : {}),
   }, signal);
 }
 

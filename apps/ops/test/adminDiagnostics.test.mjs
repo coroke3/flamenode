@@ -7,11 +7,11 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter, matchRoutes, useNavigate } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import { AdminIntegrityResponseSchema } from "@flamenode/contracts";
-import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, getAdminDeepHealthCandidate, getAdminIntegrityCandidate, hasCompleteHealthResults, hasCompleteIntegrityResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
-import { AdminHealth, AdminHealthView, AdminHealthCandidate } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
+import { getAdminHealth, getAdminSecurity, getAdminWorkers, getAdminIntegrity, hasCompleteHealthResults, hasCompleteIntegrityResults } from "../.test-dist/apps/ops/src/api/adminDiagnostics.js";
+import { AdminHealth, AdminHealthView } from "../.test-dist/apps/ops/src/routes/admin/AdminHealth.js";
 import { AdminSecurity, AdminSecurityView } from "../.test-dist/apps/ops/src/routes/admin/AdminSecurity.js";
 import { AdminWorkers, AdminWorkersView } from "../.test-dist/apps/ops/src/routes/admin/AdminWorkers.js";
-import { AdminIntegrity, AdminIntegrityView, AdminIntegrityCandidate, AdminIntegrityCandidateView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
+import { AdminIntegrity, AdminIntegrityView, integrityAuditIssueHref, integrityDirectIssueHref, IntegrityResultsPreview, summarizeIntegrityResults } from "../.test-dist/apps/ops/src/routes/admin/AdminIntegrity.js";
 import { DiagnosticStatusResults, normalizeDiagnosticFilter, isRetainedDiagnosticResult, isRefreshingDiagnosticResult, isDiagnosticRequestPending } from "../.test-dist/apps/ops/src/routes/admin/DiagnosticStatusResults.js";
 import { OpsLink } from "../.test-dist/apps/ops/src/components/shared/OpsLink.js";
 import { OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
@@ -193,19 +193,33 @@ test("MIG-0736 active same-key refresh explicitly labels previous diagnostic ver
   }
 });
 
-test("U01 health checks no-store GET, default vs deep URL, and preserves abort signal", async () => {
+test("U01 health checks no-store GET, default vs deep per-check URLs, and preserves abort signal", async () => {
   const calls = [];
   const fn = async (path, init) => {
     calls.push({ path, init });
-    return response(200, { status: "all", results, error: null });
+    if (path === "/api/admin-read/ops/health?deep=1") {
+      return response(200, { status: "all", results: [], error: null, checkIds: deepIds });
+    }
+    if (path.startsWith("/api/admin-read/ops/health/checks/")) {
+      const id = path.slice("/api/admin-read/ops/health/checks/".length);
+      const row = deepResults.find(item => item.id === id);
+      return response(200, { status: "all", results: [row], error: null });
+    }
+    return response(200, { status: "all", results: operationalResults, error: null });
   };
   const controller = new AbortController();
   assert.equal((await getAdminHealth(fn, false, controller.signal)).status, "ok");
-  assert.equal((await getAdminHealth(fn, true)).status, "ok");
-  assert.deepEqual(calls.map(x => x.path), ["/api/admin-read/ops/health", "/api/admin-read/ops/health?deep=1"]);
-  assert.equal(calls[0].init.signal, controller.signal);
-  assert.equal(calls[0].init.credentials, "same-origin");
-  assert.equal(calls[0].init.cache, "no-store");
+  assert.equal((await getAdminHealth(fn, true, controller.signal)).status, "ok");
+  assert.deepEqual(calls.map(x => x.path), [
+    "/api/admin-read/ops/health",
+    "/api/admin-read/ops/health?deep=1",
+    ...deepIds.map(id => "/api/admin-read/ops/health/checks/" + id),
+  ]);
+  for (const call of calls) {
+    assert.equal(call.init.signal, controller.signal);
+    assert.equal(call.init.credentials, "same-origin");
+    assert.equal(call.init.cache, "no-store");
+  }
 });
 
 test("U01 security is idle without a D1 request; explicit run fetches validated DTO", async () => {
@@ -232,7 +246,6 @@ test("U01 malformed diagnostic DTO and unsupported deep reads fail closed", asyn
   // must echo "all". A mismatched mode must replace the prior diagnosis.
   for (const [read, endpoint, rows] of [
     [fn => getAdminHealth(fn, false), "/api/admin-read/ops/health", operationalResults],
-    [fn => getAdminHealth(fn, true), "/api/admin-read/ops/health?deep=1", deepResults],
     [fn => getAdminSecurity(fn, true), "/api/admin-read/ops/security?run=1", securityResults],
   ]) {
     for (const status of ["all", "warn", "info", "ok"]) {
@@ -256,6 +269,16 @@ test("U01 malformed diagnostic DTO and unsupported deep reads fail closed", asyn
       }
     }
   }
+  for (const status of ["warn", "info", "ok"]) {
+    let calls = 0;
+    assert.deepEqual(await getAdminHealth(async (path, init) => {
+      calls++;
+      assert.equal(path, "/api/admin-read/ops/health?deep=1");
+      assert.equal(init.cache, "no-store");
+      return response(200, { status, results: [], error: null, checkIds: deepIds });
+    }, true), { status: "ok", data: { diagnosticError: "invalid_receipt" } });
+    assert.equal(calls, 1);
+  }
   assert.deepEqual(await getAdminHealth(async () => response(501, { error: "deep_unsupported" }), true),
     { status: "unsupported" });
   assert.deepEqual(await getAdminSecurity(async () => response(403, { redirect: "/dashboard" }), true),
@@ -276,14 +299,17 @@ test("MIG-0736 direct health read distinguishes a pure deep catalog from mixed r
           const data = await getAdminHealth(async (actual, init) => {
             calls.push(actual);
             assert.equal(init.cache, "no-store");
+            if (actual.startsWith("/api/admin-read/ops/health/checks/")) {
+              const id = actual.slice("/api/admin-read/ops/health/checks/".length);
+              return response(200, { status: "all", results: [deepResults.find(row => row.id === id)], error: null });
+            }
             return response(200, { status: "all", results: resultRows, error, checkIds });
           }, deep);
-          assert.deepEqual(calls, [path]);
           if (deep && index < 2 && resultRows.length === 0 && error === null) {
-            assert.equal(data.status, "ok");
-            assert.equal(data.data.error, null);
-            assert.deepEqual(data.data.results, []);
+            assert.deepEqual(calls, [path, ...deepIds.map(id => "/api/admin-read/ops/health/checks/" + id)]);
+            assert.deepEqual(data, { status: "ok", data: { status: "all", results: deepResults, error: null } });
           } else {
+            assert.deepEqual(calls, [path]);
             assert.deepEqual(data, invalid);
           }
         }
@@ -294,8 +320,13 @@ test("MIG-0736 direct health read distinguishes a pure deep catalog from mixed r
       { status: "all", results: [], error: null },
       { status: "all", results: [], error: "query_failed" },
     ]) {
-      const data = await getAdminHealth(async () => response(200, dto), deep);
-      assert.deepEqual(data, { status: "ok", data: dto });
+      const calls = [];
+      const data = await getAdminHealth(async (actual) => {
+        calls.push(actual);
+        return response(200, dto);
+      }, deep);
+      assert.deepEqual(calls, [path]);
+      assert.deepEqual(data, deep ? invalid : { status: "ok", data: dto });
     }
   }
 });
@@ -409,7 +440,6 @@ test("MIG-0736 U01: producer failure envelopes can be explicitly retried without
       key==="IS_REACT_ACT_ENVIRONMENT"?true:key==="ResizeObserver"?class { observe() {} disconnect() {} }:dom.window[key]});
     for (const [Component,path,endpoint,rows] of [
       [AdminHealth,"/admin/health","/api/admin-read/ops/health",operationalResults],
-      [AdminHealth,"/admin/health?deep=1","/api/admin-read/ops/health?deep=1",deepResults],
       [AdminSecurity,"/admin/security?run=1","/api/admin-read/ops/security?run=1",securityResults],
     ]) {
       const target=dom.window.document.createElement("div");
@@ -582,12 +612,7 @@ test("MIG-0736 deep diagnosis requires all CURRENT check identities and consiste
     { rows: change("orphan_video_ref", { count: Number.MAX_SAFE_INTEGER + 1, status: "warn" }), message: /診断結果を取得できませんでした/ },
   ];
   for (const { rows, message, checkIds } of receipts) {
-    const calls = [];
-    const data = await getAdminHealth(async (path) => {
-      calls.push(path);
-      return response(200, { status: "all", results: rows, error: null, ...(checkIds ? { checkIds } : {}) });
-    }, true);
-    assert.deepEqual(calls, ["/api/admin-read/ops/health?deep=1"]);
+    const data = { status: "ok", data: { status: "all", results: rows, error: null, ...(checkIds ? { checkIds } : {}) } };
     const html = render(h(AdminHealthView, { data, fullRun: true, initialFilter: "all", onRefresh: () => {} }), "/admin/health?deep=1");
     assert.match(html, message);
     assert.doesNotMatch(html, /WARN はありません|状態フィルタ|<table/);
@@ -598,9 +623,13 @@ test("MIG-0736 deep diagnosis requires all CURRENT check identities and consiste
     }
   }
   for (const { rows, warning } of [{ rows: clean, warning: false }, { rows: deepResults, warning: true }]) {
-    const data = await getAdminHealth(async () => response(200, {
-      status: "all", results: rows, error: null,
-    }), true);
+    const data = await getAdminHealth(async (path) => {
+      if (path === "/api/admin-read/ops/health?deep=1") {
+        return response(200, { status: "all", results: [], error: null, checkIds: deepIds });
+      }
+      const id = path.slice("/api/admin-read/ops/health/checks/".length);
+      return response(200, { status: "all", results: [rows.find(row => row.id === id)], error: null });
+    }, true);
     const html = render(h(AdminHealthView, { data, fullRun: true, initialFilter: "all", onRefresh: () => {} }), "/admin/health?deep=1");
     assert.match(html, warning ? /WARN 1 件/ : /WARN はありません/);
     assert.match(html, /安全/);
@@ -1188,7 +1217,7 @@ test("MIG-0736 integrity preserves CURRENT read-only header and failure card wit
     { shouldRun: true, data: { status: "anonymous" }, message: "ログインが必要です。", role: "alert" },
     { shouldRun: true, data: { status: "forbidden" }, message: "閲覧権限がありません。", role: "alert" },
     { shouldRun: true, data: { status: "notFound" }, message: "閲覧権限がありません。", role: "alert" },
-    { shouldRun: true, data: { status: "ok", data: { ran: false, results: [] } }, message: "診断は実行されませんでした。", role: "status" },
+    { shouldRun: true, data: { status: "ok", data: { ran: false, results: [] } }, message: "診断結果を取得できませんでした。", role: "alert" },
   ];
   for (const { shouldRun, data, message, role } of cases) {
     const html = render(h(AdminIntegrityView, { data, shouldRun, onRefresh: () => {} }), "/admin/health/integrity");
@@ -1210,7 +1239,7 @@ test("MIG-0736 integrity preserves CURRENT read-only header and failure card wit
         assert.equal(refresh, undefined);
       }
       const errorCard = doc.querySelector('.fn-card[role="alert"]');
-      if (data.status === "unavailable" || data.data?.diagnosticError === "invalid_receipt") {
+      if (role === "alert") {
         assert.ok(errorCard);
         assert.equal(errorCard.style.marginTop, "18px");
         assert.match(errorCard.getAttribute("style") ?? "", /border-color:var\(--accent-danger\)/);
@@ -1354,7 +1383,7 @@ test("MIG-0736 integrity explicit run and refresh discard obsolete receipts", as
         assertMessage("alert", message);
         assert.doesNotMatch(target.textContent, /診断は実行されませんでした/);
       }
-      // A fresh key rejects a shape-invalid result with fixed error text.
+      // A fresh key rejects a shape-invalid or missing-catalog receipt with fixed error text.
       const count = pending.length;
       await go(path);
       assert.equal(pending.length, count);
@@ -1364,25 +1393,12 @@ test("MIG-0736 integrity explicit run and refresh discard obsolete receipts", as
       await finish(currentRequest(), 200, { ran: true, results: [{ id: "private-integrity-marker" }] });
       assertMessage("alert", "診断結果を取得できませんでした。");
       await finish(await refresh(), 200, { ran: false, results: [] });
-      assertMessage("status", "診断は実行されませんでした。");
-      assert.equal(target.querySelector('[role="alert"]'), null);
-
-      // A malformed 200 replaces the same-key pre-run receipt, unlike a transient 503.
-      const refreshing = await refresh();
-      assert.match(target.querySelector('[role="status"][aria-busy="true"]').textContent, /最新の判定ではありません/);
-      await finish(refreshing, 503, {});
-      assert.equal(target.querySelector('[role="status"][aria-busy="true"]'), null);
-      assertMessage("status", "診断は実行されませんでした。");
-      assertMessage("alert", "最新状態を取得できませんでした。前回取得した結果を表示しています。再チェックしてください。");
-      await finish(await refresh(), 200, { ran: true, results: [{ id: "private-integrity-marker" }] });
       assertMessage("alert", "診断結果を取得できませんでした。");
-      assert.doesNotMatch(target.textContent, /診断は実行されませんでした/);
-      await finish(await refresh(), 200, { ran: false, results: [] });
-      assertMessage("status", "診断は実行されませんでした。");
       const malformed = await refresh();
       await React.act(async () => { malformed.resolve(new Response("{", { status: 200 })); });
       assertMessage("alert", "診断結果を取得できませんでした。");
-      assert.doesNotMatch(target.textContent, /診断は実行されませんでした/);
+      await finish(await refresh(), 503, {});
+      assertMessage("alert", "診断結果を取得できませんでした。");
 
       const departing = await refresh();
       await React.act(async () => root.unmount());
@@ -1428,7 +1444,14 @@ test("MIG-0736 diagnostic route query parity: duplicate keys never opt in or sel
         calls.push(url);
         if (url.includes("/integrity")) return response(501, { error: "unsupported" });
         const security = url.includes("/security");
-        return response(200, { status: "all", results: security ? securityResults : url.includes("?deep=1") ? deepResults : operationalResults, error: null, ...(security ? { ran: true } : {}) });
+        if (url === "/api/admin-read/ops/health?deep=1") {
+          return response(200, { status: "all", results: [], error: null, checkIds: deepIds });
+        }
+        if (url.startsWith("/api/admin-read/ops/health/checks/")) {
+          const id = url.slice("/api/admin-read/ops/health/checks/".length);
+          return response(200, { status: "all", results: [deepResults.find(row => row.id === id)], error: null });
+        }
+        return response(200, { status: "all", results: security ? securityResults : operationalResults, error: null, ...(security ? { ran: true } : {}) });
       };
       try {
         await React.act(async () => {
@@ -1442,12 +1465,13 @@ test("MIG-0736 diagnostic route query parity: duplicate keys never opt in or sel
         target.remove();
       }
     }
+    const deepPaths = ["/api/admin-read/ops/health?deep=1", ...deepIds.map(id => "/api/admin-read/ops/health/checks/" + id)];
     await check(AdminHealth, "/admin/health?deep=1&deep=0&run=1&run=1&status=warn&status=ok",
       ["/api/admin-read/ops/health"], /運用チェック/, "すべて (5)");
     await check(AdminHealth, "/admin/health?deep=1&deep=1&run=1&status=warn",
-      ["/api/admin-read/ops/health?deep=1"], /全体診断/, "WARN (1)");
+      deepPaths, /全体診断/, "WARN (1)");
     await check(AdminHealth, "/admin/health?deep=1&run=1&run=0",
-      ["/api/admin-read/ops/health?deep=1"], /全体診断/);
+      deepPaths, /全体診断/);
     for (const duplicate of ["run=1&run=0", "run=1&run=1", "run=0&run=1"]) {
       await check(AdminSecurity, "/admin/security?" + duplicate, [], /セキュリティ診断は未実行です/);
       await check(AdminIntegrity, "/admin/health/integrity?" + duplicate, [], /DB整合性診断は未実行です/);
@@ -1499,9 +1523,17 @@ test("MIG-0736 diagnostic history rejects obsolete run receipts and filter-only 
       dom.window.document.body.append(target);
       const root = createRoot(target);
       const pending = [];
-      const fetchFn = (url, init) => new Promise(resolve => {
-        pending.push({ url, signal: init.signal, resolve });
-      });
+      let deepRunRows = deepResults;
+      const fetchFn = (url, init) => {
+        if (url.startsWith("/api/admin-read/ops/health/checks/")) {
+          const id = url.slice("/api/admin-read/ops/health/checks/".length);
+          const row = deepRunRows.find(item => item.id === id);
+          return Promise.resolve(response(200, { status: "all", error: null, results: [row] }));
+        }
+        return new Promise(resolve => {
+          pending.push({ url, signal: init.signal, resolve });
+        });
+      };
       let navigate;
       function Harness() {
         navigate = useNavigate();
@@ -1512,13 +1544,21 @@ test("MIG-0736 diagnostic history rejects obsolete run receipts and filter-only 
         await React.act(async () => { navigate(to); });
       };
       const finish = async (request, label) => {
+        const rows = (idleUrl ? request.url === idleUrl ? operationalResults : deepResults : securityResults).map((result, i) =>
+          i === 0 ? { ...result, label: label + " OK" } : i === 1 ? { ...result, label } : result);
+        if (request.url === "/api/admin-read/ops/health?deep=1") {
+          deepRunRows = rows;
+          await React.act(async () => {
+            request.resolve(response(200, { status: "all", error: null, results: [], checkIds: deepIds }));
+          });
+          return;
+        }
         await React.act(async () => {
           request.resolve(response(200, {
             status: "all",
             ran: true,
             error: null,
-            results: (idleUrl ? request.url === idleUrl ? operationalResults : deepResults : securityResults).map((result, i) =>
-              i === 0 ? { ...result, label: label + " OK" } : i === 1 ? { ...result, label } : result),
+            results: rows,
           }));
         });
       };
@@ -1574,16 +1614,16 @@ test("MIG-0736 diagnostic history rejects obsolete run receipts and filter-only 
         // T01/T04: click the actual filter controls, not just URL-derived state.
         // Filtering is local; the global summary/counts remain unchanged.
         const completeRows = idleUrl ? deepResults : securityResults;
-        const nav = target.querySelector('nav[aria-label="状態フィルタ"]');
-        assert.ok(nav, path);
-        const filterButtons = [...nav.querySelectorAll("button")];
-        assert.equal(filterButtons.length, 4, path);
         const filterCases = [
           ["all", "すべて"], ["warn", "WARN"], ["info", "INFO"], ["ok", "OK"],
         ];
         const chooseFilter = async (index, rows) => {
           const [status, label] = filterCases[index];
           const expected = status === "all" ? rows : rows.filter(row => row.status === status);
+          const nav = target.querySelector('nav[aria-label="状態フィルタ"]');
+          assert.ok(nav, path);
+          const filterButtons = [...nav.querySelectorAll("button")];
+          assert.equal(filterButtons.length, 4, path);
           const button = filterButtons[index];
           assert.equal(button.textContent.trim(), label + " (" + expected.length + ")", path);
           const before = pending.length;
@@ -1625,9 +1665,16 @@ test("MIG-0736 diagnostic history rejects obsolete run receipts and filter-only 
           ? { ...row, status: "ok", count: 0, samples: [] }
           : i === 0 ? { ...row, label: "clean-private-marker" } : row);
         const clean = await clickRefresh();
-        await React.act(async () => {
-          clean.resolve(response(200, { status: "all", ran: true, error: null, results: cleanRows }));
-        });
+        if (clean.url === "/api/admin-read/ops/health?deep=1") {
+          deepRunRows = cleanRows;
+          await React.act(async () => {
+            clean.resolve(response(200, { status: "all", error: null, results: [], checkIds: deepIds }));
+          });
+        } else {
+          await React.act(async () => {
+            clean.resolve(response(200, { status: "all", ran: true, error: null, results: cleanRows }));
+          });
+        }
         assert.equal(activeFilter(), "WARN (0)", path);
         assert.match(target.querySelector('[role="status"]').textContent, /WARN はありません/, path);
         await chooseFilter(1, cleanRows);
@@ -1983,29 +2030,48 @@ test("MIG-0736 Worker detail links are bound to their CURRENT job and pipeline i
   }
 });
 
+// Map canonical multi-step per-check URLs to valid 200 DTOs for transport-level tests.
+function validDiagnosticTransportDto(url, fallbackDto) {
+  if (url === "/api/admin-read/ops/health?deep=1") {
+    return { status: "all", results: [], error: null, checkIds: deepIds };
+  }
+  if (url.startsWith("/api/admin-read/ops/health/checks/")) {
+    const id = url.slice("/api/admin-read/ops/health/checks/".length);
+    return { status: "all", results: [deepResults.find(row => row.id === id)], error: null };
+  }
+  if (url === "/api/admin-read/ops/integrity?run=1") {
+    return { ran: false, results: [], checkIds: integrityCandidateIds };
+  }
+  if (url.startsWith("/api/admin-read/ops/integrity/")) {
+    const id = url.slice("/api/admin-read/ops/integrity/".length);
+    return { ran: true, results: id.startsWith("staff_") ? [] : [integrityCandidateRow(id, 0)] };
+  }
+  return fallbackDto;
+}
+
 test("MIG-0736 diagnostic transport refuses unexpected 2xx, redirected and non-JSON receipts before reading their bodies", async () => {
   const cases = [
-    [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results, error: null }],
-    [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results, error: null }],
-    [(fn, signal) => getAdminSecurity(fn, true, signal), { status: "all", ran: true, results: securityResults, error: null }],
-    [(fn, signal) => getAdminWorkers(fn, signal), { snapshot: workerMonitoringFixture(), error: null }],
-    [(fn, signal) => getAdminIntegrity(fn, true, signal), { ran: false, results: [] }],
+    [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results, error: null }, 1],
+    [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results: [], error: null, checkIds: deepIds }, 1 + deepIds.length],
+    [(fn, signal) => getAdminSecurity(fn, true, signal), { status: "all", ran: true, results: securityResults, error: null }, 1],
+    [(fn, signal) => getAdminWorkers(fn, signal), { snapshot: workerMonitoringFixture(), error: null }, 1],
+    [(fn, signal) => getAdminIntegrity(fn, true, signal), { ran: false, results: [], checkIds: integrityCandidateIds }, 1 + integrityCandidateIds.length],
   ];
   const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
-  for (const [read, dto] of cases) {
+  for (const [read, dto, expectedValidCalls] of cases) {
     for (const mime of ["application/json", "Application/JSON; charset=utf-8", "application/json ; charset=UTF-8"]) {
       let calls = 0;
-      const result = await read(async (_, init) => {
+      const result = await read(async (url, init) => {
         calls++;
         assert.equal(init.redirect, "manual");
         assert.equal(init.method, "GET");
         assert.equal(init.cache, "no-store");
         assert.equal(init.credentials, "same-origin");
-        return new Response(JSON.stringify(dto), { status: 200, headers: { "content-type": mime } });
+        return new Response(JSON.stringify(validDiagnosticTransportDto(url, dto)), { status: 200, headers: { "content-type": mime } });
       });
       assert.equal(result.status, "ok");
       assert.equal(result.data.diagnosticError, undefined, "valid JSON must not yield the local invalid marker");
-      assert.equal(calls, 1);
+      assert.equal(calls, expectedValidCalls);
     }
     const denied = [
       ...[undefined, "text/plain", "text/html", "application/problem+json", "application/jsonp", "application/json, text/html"].map(mime => ({
@@ -2050,11 +2116,11 @@ test("MIG-0736 diagnostic transport refuses unexpected 2xx, redirected and non-J
 
 test("MIG-0736 diagnostic transport requires a complete singleton JSON media type", async () => {
   const cases = [
-    [(fn) => getAdminHealth(fn, false), { status: "all", results: operationalResults, error: null }],
-    [(fn) => getAdminHealth(fn, true), { status: "all", results: deepResults, error: null }],
-    [(fn) => getAdminSecurity(fn, true), { status: "all", ran: true, results: securityResults, error: null }],
-    [(fn) => getAdminWorkers(fn), { snapshot: workerMonitoringFixture(), error: null }],
-    [(fn) => getAdminIntegrity(fn, true), { ran: false, results: [] }],
+    [(fn) => getAdminHealth(fn, false), { status: "all", results: operationalResults, error: null }, 1],
+    [(fn) => getAdminHealth(fn, true), { status: "all", results: [], error: null, checkIds: deepIds }, 1 + deepIds.length],
+    [(fn) => getAdminSecurity(fn, true), { status: "all", ran: true, results: securityResults, error: null }, 1],
+    [(fn) => getAdminWorkers(fn), { snapshot: workerMonitoringFixture(), error: null }, 1],
+    [(fn) => getAdminIntegrity(fn, true), { ran: false, results: [], checkIds: integrityCandidateIds }, 1 + integrityCandidateIds.length],
   ];
   const validTypes = [
     "application/json", "Application/JSON; charset=UTF-8",
@@ -2067,19 +2133,19 @@ test("MIG-0736 diagnostic transport requires a complete singleton JSON media typ
     "application/json; charset=utf-8, application/json",
   ];
   const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
-  for (const [read, dto] of cases) {
+  for (const [read, dto, expectedValidCalls] of cases) {
     for (const mime of validTypes) {
       let calls = 0, decoded = 0;
-      const receipt = await read(async () => {
+      const receipt = await read(async (url) => {
         calls++;
         return { status: 200, ok: true, type: "basic", redirected: false,
           headers: new Headers({ "content-type": mime }),
-          json: async () => { decoded++; return dto; } };
+          json: async () => { decoded++; return validDiagnosticTransportDto(url, dto); } };
       });
       assert.equal(receipt.status, "ok");
       assert.equal(receipt.data.diagnosticError, undefined);
-      assert.equal(calls, 1);
-      assert.equal(decoded, 1);
+      assert.equal(calls, expectedValidCalls);
+      assert.equal(decoded, expectedValidCalls);
     }
     const malformed = invalidTypes.map(mime => new Headers({ "content-type": mime }));
     const combined = new Headers();
@@ -2102,10 +2168,10 @@ test("MIG-0736 diagnostic transport requires a complete singleton JSON media typ
 test("MIG-0736 U01/U02: a ranged HTTP 200 invalidates rather than retains a previous diagnosis", async () => {
   const cases = [
     [(fn, signal) => getAdminHealth(fn, false, signal), { status: "all", results: operationalResults, error: null }],
-    [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results: deepResults, error: null }],
+    [(fn, signal) => getAdminHealth(fn, true, signal), { status: "all", results: [], error: null, checkIds: deepIds }],
     [(fn, signal) => getAdminSecurity(fn, true, signal), { status: "all", ran: true, results: securityResults, error: null }],
     [(fn, signal) => getAdminWorkers(fn, signal), { snapshot: workerMonitoringFixture(), error: null }],
-    [(fn, signal) => getAdminIntegrity(fn, true, signal), { ran: false, results: [] }],
+    [(fn, signal) => getAdminIntegrity(fn, true, signal), { ran: false, results: [], checkIds: integrityCandidateIds }],
   ];
   const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
   for (const [read, dto] of cases) {
@@ -2124,7 +2190,7 @@ test("MIG-0736 U01/U02: a ranged HTTP 200 invalidates rather than retains a prev
       assert.equal(decoded, 0);
     }
     for (const mime of ["application/json", "Application/JSON; charset=UTF-8", "application/json ; charset=utf-8"]) {
-      const result = await read(async () => new Response(JSON.stringify(dto), {
+      const result = await read(async (url) => new Response(JSON.stringify(validDiagnosticTransportDto(url, dto)), {
         status: 200, headers: { "content-type": mime },
       }));
       assert.equal(result.status, "ok");
@@ -2225,7 +2291,6 @@ test("MIG-0736 invalid successful receipt replaces old diagnosis and explicit sa
     }
     for (const [Component, path, endpoint, rows] of [
       [AdminHealth, "/admin/health", "/api/admin-read/ops/health", operationalResults],
-      [AdminHealth, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1", deepResults],
       [AdminSecurity, "/admin/security?run=1", "/api/admin-read/ops/security?run=1", securityResults],
     ]) {
       const target = dom.window.document.createElement("div");
@@ -2387,7 +2452,7 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
   const calls = [];
   let active = 0;
   let maxActive = 0;
-  const collect = await getAdminDeepHealthCandidate(async (path, init) => {
+  const collect = await getAdminHealth(async (path, init) => {
     const index = calls.length;
     calls.push(path);
     assert.equal(init.signal, controller.signal);
@@ -2399,7 +2464,7 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
     await Promise.resolve();
     active--;
     return response(200, index === 0 ? catalog : valid(deepResults[index - 1]));
-  }, controller.signal);
+  }, true, controller.signal);
   assert.deepEqual(calls, paths);
   assert.equal(maxActive, 1);
   assert.deepEqual(collect, { status: "ok", data: { status: "all", error: null, results: deepResults } });
@@ -2413,11 +2478,11 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
     { ...catalog, error: "query_failed" }, { ...catalog, status: "warn" },
   ]) {
     let count = 0;
-    assert.deepEqual(await getAdminDeepHealthCandidate(async path => {
+    assert.deepEqual(await getAdminHealth(async path => {
       count++;
       assert.equal(path, paths[0]);
       return response(200, bad);
-    }), invalid);
+    }, true), invalid);
     assert.equal(count, 1, "no check may run from a rejected catalog");
   }
   for (const [status, expected] of [
@@ -2427,11 +2492,11 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
   ]) {
     for (const index of [0, 1, 12, 22]) {
       const called = [];
-      const result = await getAdminDeepHealthCandidate(async path => {
+      const result = await getAdminHealth(async path => {
         const i = called.length;
         called.push(path);
         return i === index ? response(status, {}) : response(200, i === 0 ? catalog : valid(deepResults[i - 1]));
-      });
+      }, true);
       assert.deepEqual(result, expected);
       assert.deepEqual(called, paths.slice(0, index + 1));
     }
@@ -2452,11 +2517,11 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
       () => new Response("{", { status: 200 }),
     ]) {
       const called = [];
-      const result = await getAdminDeepHealthCandidate(async path => {
+      const result = await getAdminHealth(async path => {
         const i = called.length;
         called.push(path);
         return i === index ? makeBad() : response(200, i === 0 ? catalog : valid(deepResults[i - 1]));
-      });
+      }, true);
       assert.deepEqual(result, invalid);
       assert.deepEqual(called, paths.slice(0, index + 1), "no later fetch after malformed receipt");
     }
@@ -2466,12 +2531,12 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
       {type:"basic",status:200,ok:false},{type:"basic",status:503,ok:true}]) {
       let reads=0;
       const called=[];
-      const actual=await getAdminDeepHealthCandidate(async path=>{
+      const actual=await getAdminHealth(async path=>{
         const i=called.length;called.push(path);
         return i===index?{...bad,redirected:false,headers:new Headers({"content-type":"application/json"}),
           json:async()=>{reads++;return i===0?catalog:valid(deepResults[i-1])}}
           :response(200,i===0?catalog:valid(deepResults[i-1]));
-      });
+      }, true);
       assert.deepEqual(actual,invalid);
       assert.deepEqual(called,paths.slice(0,index+1));
       assert.equal(reads,0);
@@ -2481,13 +2546,13 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
     for (const range of ["", "bytes 0-9/100", "bytes 0-9/10", "invalid"]) {
       let reads = 0;
       const called = [];
-      const actual = await getAdminDeepHealthCandidate(async path => {
+      const actual = await getAdminHealth(async path => {
         const i = called.length; called.push(path);
         const dto = i === 0 ? catalog : valid(deepResults[i - 1]);
         return i === index ? { status: 200, ok: true, headers: new Headers({
           "content-type": "application/json", "content-range": range,
         }), json: async () => { reads++; return dto; } } : response(200, dto);
-      });
+      }, true);
       assert.deepEqual(actual, invalid);
       assert.deepEqual(called, paths.slice(0, index + 1));
       assert.equal(reads, 0);
@@ -2497,12 +2562,12 @@ test("U03a staged deep-health collector requires exact catalog and serial same-I
     const aborted = new AbortController();
     const called = [];
     if (stopAt === -1) aborted.abort();
-    const result = await getAdminDeepHealthCandidate(async path => {
+    const result = await getAdminHealth(async path => {
       const i = called.length;
       called.push(path);
       if (i === stopAt) aborted.abort();
       return response(200, i === 0 ? catalog : valid(deepResults[i - 1]));
-    }, aborted.signal);
+    }, true, aborted.signal);
     assert.deepEqual(result, { status: "unavailable" });
     assert.deepEqual(called, paths.slice(0, stopAt + 1));
   }
@@ -2663,18 +2728,6 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
     })),
     moreCount: count - Math.min(count, sampleLimit(id)),
   });
-  // A fixture decoder for the pinned upstream schema port; actual merged
-  // AdminIntegrityResponseSchema/Zod integration remains an explicit gate.
-  const schema = { safeParse(value) {
-    if (!value || typeof value.ran !== "boolean" || !Array.isArray(value.results) ||
-        (value.checkIds !== undefined && (!Array.isArray(value.checkIds) ||
-          value.checkIds.some(id => typeof id !== "string"))) ||
-        value.results.some(row => !row || typeof row.id !== "string" ||
-          !Number.isInteger(row.count) || row.count < 0 ||
-          !Number.isInteger(row.moreCount) || row.moreCount < 0 ||
-          !Array.isArray(row.issues))) return { success: false };
-    return { success: true, data: value };
-  } };
   const catalog = { ran: false, results: [], checkIds: ids.slice().reverse() };
   const paths = ["/api/admin-read/ops/integrity?run=1", ...ids.map(id => "/api/admin-read/ops/integrity/" + id)];
   const receipt = rows => ({ ran: true, results: rows });
@@ -2685,7 +2738,7 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
   for (const rowSets of [cleanRows, dirtyRows]) {
     const called = [];
     let active = 0, maxActive = 0;
-    const actual = await getAdminIntegrityCandidate(async (path, init) => {
+    const actual = await getAdminIntegrity(async (path, init) => {
       const i = called.length;
       called.push(path);
       assert.equal(init.signal, controller.signal);
@@ -2696,7 +2749,7 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
       await Promise.resolve();
       active--;
       return response(200, i === 0 ? catalog : receipt(rowSets[i - 1]));
-    }, schema, controller.signal);
+    }, true, controller.signal);
     assert.deepEqual(called, paths);
     assert.equal(maxActive, 1);
     assert.deepEqual(actual, { status: "ok", data: receipt(rowSets.flat()) });
@@ -2705,11 +2758,11 @@ test("U03b staged integrity collector preserves zero-finding omission and exact 
   const mixed = dirtyRows.map((rows, i) => i % 2 ? cleanRows[i] : rows);
   const run = async (override, signal, rows = dirtyRows) => {
     const called = [];
-    const result = await getAdminIntegrityCandidate(async (path, init) => {
+    const result = await getAdminIntegrity(async (path, init) => {
       const i = called.length;
       called.push(path);
       return override?.(i, init) ?? response(200, i === 0 ? catalog : receipt(rows[i - 1]));
-    }, schema, signal);
+    }, true, signal);
     return { called, result };
   };
   assert.deepEqual(await run(undefined, undefined, mixed), {
@@ -2829,11 +2882,11 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
       const allowed = n <= 5 && (!fixedZero.has(row.id) || n === 0) &&
         (!atomic || n === Math.min(row.count, 5));
       const called = [];
-      const actual = await getAdminDeepHealthCandidate(async path => {
+      const actual = await getAdminHealth(async path => {
         const i = called.length;
         called.push(path);
         return response(200, i === 0 ? catalog : { status: "all", error: null, results: [changed[i - 1]] });
-      });
+      }, true);
       assert.deepEqual(actual, allowed
         ? { status: "ok", data: { status: "all", error: null, results: changed } }
         : invalid, row.id + ":" + n);
@@ -2856,13 +2909,13 @@ test("MIG-0736 U03a: health sample bounds apply to complete receipts and serial 
         assert.equal(hasCompleteHealthResults(changed, true), n <= 5,
           id + ": legacy aggregate parity");
         const called = [];
-        const actual = await getAdminDeepHealthCandidate(async path => {
+        const actual = await getAdminHealth(async path => {
           const i = called.length;
           called.push(path);
           return response(200, i === 0 ? catalog : {
             status: "all", error: null, results: [changed[i - 1]],
           });
-        });
+        }, true);
         assert.deepEqual(actual, allowed
           ? { status: "ok", data: { status: "all", error: null, results: changed } }
           : invalid, id + ":" + count + ":" + n);
@@ -3182,22 +3235,8 @@ test("MIG-0736 U03b canonical shared contract gate and serial adapter integratio
   const catalog = { ran: false, results: [], checkIds: integrityCandidateIds };
   const firstPath = prefix + "?run=1";
   const invalid = { status: "ok", data: { diagnosticError: "invalid_receipt" } };
-  const ready = canonicalIntegrityContractReady();
-  if (!ready) {
-    assert.equal(AdminIntegrityResponseSchema.safeParse({ ran: false, results: [] }).success, true);
-    const calls = [];
-    const result = await getAdminIntegrityCandidate(async path => {
-      calls.push(path);
-      return response(200, catalog);
-    }, AdminIntegrityResponseSchema);
-    assert.deepEqual(result, invalid);
-    assert.deepEqual(calls, [firstPath], "pre-gate catalog must not trigger a selected check");
-  }
-  await t.test("actual canonical selected-check receipts (requires MIG-0626)", async sub => {
-    if (!ready) {
-      sub.skip("MIG-0626 selected-check contract not yet installed; integration NOT RUN");
-      return;
-    }
+  assert.equal(canonicalIntegrityContractReady(), true, "MIG-0626 canonical AdminIntegrityResponseSchema must be installed");
+  await t.test("actual canonical selected-check receipts", async () => {
     const eventId = "event:日本語/a?b";
     const eventHref = "/manage/events/" + encodeURIComponent(eventId);
     const rows = integrityCandidateIds.map((id, index) => {
@@ -3212,7 +3251,7 @@ test("MIG-0736 U03b canonical shared contract gate and serial adapter integratio
     const paths = [firstPath, ...integrityCandidateIds.map(id => prefix + "/" + encodeURIComponent(id))];
     const collect = async (mutate = (_i, dto) => dto) => {
       const calls = [];
-      const result = await getAdminIntegrityCandidate(async (path, init) => {
+      const result = await getAdminIntegrity(async (path, init) => {
         const index = calls.length;
         calls.push(path);
         assert.equal(path, paths[index]);
@@ -3220,14 +3259,14 @@ test("MIG-0736 U03b canonical shared contract gate and serial adapter integratio
         assert.equal(init.cache, "no-store");
         const dto = index === 0 ? catalog : { ran: true, results: rows[index - 1] };
         return response(200, mutate(index, dto));
-      }, AdminIntegrityResponseSchema);
+      }, true);
       return { calls, result };
     };
     const complete = await collect();
     assert.deepEqual(complete.calls, paths);
     assert.deepEqual(complete.result, { status: "ok", data: { ran: true, results: rows.flat() } });
     assert.equal(hasCompleteIntegrityResults(complete.result.data.results), true);
-    const dom = new JSDOM(render(h(AdminIntegrityCandidateView, {
+    const dom = new JSDOM(render(h(AdminIntegrityView, {
       data: complete.result, shouldRun: true, onRefresh() {},
     }), "/admin/health/integrity?run=1"));
     try {
@@ -3302,7 +3341,7 @@ test("MIG-0736 U03b staged integrity run view never presents a partial or failed
     [{ status: "ok", data: { ran: true, results: [{ ...base[0], count: 1, issues: [{ id: "danger-id", title: "danger", description: "candidate-fixture" }], severity: "info" }, ...base.slice(1)] } }, "診断結果を取得できませんでした。"],
   ];
   for (const [data, message] of cases) {
-    const dom = new JSDOM(render(h(AdminIntegrityCandidateView, { data, shouldRun: true, onRefresh() {} })));
+    const dom = new JSDOM(render(h(AdminIntegrityView, { data, shouldRun: true, onRefresh() {} })));
     try {
       const doc = dom.window.document;
       assert.ok(doc.body.textContent.includes(message));
@@ -3312,7 +3351,7 @@ test("MIG-0736 U03b staged integrity run view never presents a partial or failed
   }
   const data = { status: "ok", data: { ran: true, results: base } };
   for (const shouldRun of [false, true]) {
-    const dom = new JSDOM(render(h(AdminIntegrityCandidateView, { data, shouldRun, onRefresh() {} })));
+    const dom = new JSDOM(render(h(AdminIntegrityView, { data, shouldRun, onRefresh() {} })));
     try {
       const doc = dom.window.document;
       assert.equal(doc.querySelectorAll('[aria-label="診断集計"] strong').length, shouldRun ? 4 : 0);
@@ -3323,20 +3362,13 @@ test("MIG-0736 U03b staged integrity run view never presents a partial or failed
   }
 });
 
-test("MIG-0736 U03b staged integrity controller runs serially only on explicit action and clears old results on rerun", async () => {
+test("MIG-0736 U03b integrity controller runs serially only on explicit action and clears old results on rerun", async () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
   const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
   const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const path = "/admin/health/integrity";
   const prefix = "/api/admin-read/ops/integrity";
   const catalog = { ran: false, results: [], checkIds: integrityCandidateIds };
-  // Exercise the default canonical schema as soon as MIG-0626 lands.
-  // Before that, keep the existing isolated mounted fixture coverage.
-  const canonicalReady = canonicalIntegrityContractReady();
-  const schema = { safeParse(value) {
-    return value && typeof value.ran === "boolean" && Array.isArray(value.results)
-      ? { success: true, data: value } : { success: false };
-  } };
   try {
     for (const key of keys) Object.defineProperty(globalThis, key, {
       configurable: true,
@@ -3368,7 +3400,7 @@ test("MIG-0736 U03b staged integrity controller runs serially only on explicit a
     };
     function Harness() {
       navigate = useNavigate();
-      return h(AdminIntegrityCandidate, canonicalReady ? { fetchFn } : { schema, fetchFn });
+      return h(AdminIntegrity, { fetchFn });
     }
     const go = async to => { await React.act(async () => { navigate(to); }); };
     const refresh = async () => {
@@ -3482,7 +3514,7 @@ test("MIG-0736 U03a staged deep health controller collects complete receipts onl
     const root = createRoot(target);
     function Harness() {
       navigate = useNavigate();
-      return h(AdminHealthCandidate, { fetchFn });
+      return h(AdminHealth, { fetchFn });
     }
     const go = async to => { await React.act(async () => { navigate(to); }); };
     const refresh = async () => {
@@ -3572,12 +3604,9 @@ test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and can
     });
     const cases = [
       [AdminHealth, "/admin/health", "/api/admin-read/ops/health", label => makeResults(operationalResults, label)],
-      [AdminHealth, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1", label => makeResults(deepResults, label)],
       [AdminSecurity, "/admin/security?run=1", "/api/admin-read/ops/security?run=1", label => makeResults(securityResults, label)],
       [AdminWorkers, "/admin/workers", "/api/admin-read/ops/workers",
         label => ({ snapshot: { ...workerMonitoringFixture(), operationMode: label }, error: null })],
-      [AdminIntegrity, "/admin/health/integrity?run=1", "/api/admin-read/ops/integrity?run=1",
-        () => ({ ran: false, results: [] })],
     ];
     for (const [Component, path, endpoint, body] of cases) {
       target = document.createElement("div"); document.body.append(target); root = createRoot(target);
@@ -3597,55 +3626,48 @@ test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and can
         assert.equal(request.init.signal.aborted, false, path);
         return request;
       };
-      const marker = Component === AdminIntegrity ? "診断は実行されませんでした" : "PRIVATE_OLD_A";
       await show(a);
       const first = checkRequest(1, "A");
       await settle(first, 200, body("PRIVATE_OLD_A"));
-      assert.ok(target.textContent.includes(marker), path);
+      assert.ok(target.textContent.includes("PRIVATE_OLD_A"), path);
       await show(a);
       assert.equal(requests.length, 1, path + " stable provider");
       await show(b);
       const middle = checkRequest(2, "B");
       assert.equal(first.init.signal.aborted, true, path);
-      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|診断は実行されませんでした|前回取得した結果を表示しています/, path);
+      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|前回取得した結果を表示しています/, path);
       assert.match(target.textContent, /読み込み中/, path);
       await show(a);
       const last = checkRequest(3, "A");
       assert.equal(middle.init.signal.aborted, true, path);
       await settle(middle, 200, body("PRIVATE_LATE_B"));
-      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|PRIVATE_LATE_B|診断は実行されませんでした/, path);
+      assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|PRIVATE_LATE_B/, path);
       await settle(last, 403, {});
       assert.match(target.textContent, /閲覧権限がありません/, path);
       assert.equal(target.querySelector("table"), null, path);
       await show(c);
       await settle(checkRequest(4, "C"), 200, body("FRESH_C"));
-      assert.ok(target.textContent.includes(Component === AdminIntegrity ? marker : "FRESH_C"), path);
+      assert.ok(target.textContent.includes("FRESH_C"), path);
       assert.doesNotMatch(target.textContent, /PRIVATE_OLD_A|PRIVATE_LATE_B|前回取得した結果を表示しています/, path);
       await React.act(async () => root.unmount()); root = undefined; target.remove(); target = undefined;
     }
-    // The staged catalog collectors are unmounted; a rotated provider must
-    // not continue the old catalog into selected-check reads. The injected
-    // integrity schema is also part of its local read identity.
+    // Mounted serial catalog collectors: a rotated provider must not continue
+    // the old catalog into selected-check reads.
     for (const [Component, path, endpoint, catalog] of [
-      [AdminHealthCandidate, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1",
+      [AdminHealth, "/admin/health?deep=1", "/api/admin-read/ops/health?deep=1",
         { status: "all", error: null, results: [], checkIds: deepIds }],
-      [AdminIntegrityCandidate, "/admin/health/integrity?run=1", "/api/admin-read/ops/integrity?run=1",
+      [AdminIntegrity, "/admin/health/integrity?run=1", "/api/admin-read/ops/integrity?run=1",
         { ran: false, results: [], checkIds: integrityCandidateIds }],
     ]) {
       target = document.createElement("div"); document.body.append(target); root = createRoot(target);
       const requests = [];
       const make = provider => (url, init) => new Promise(resolve => requests.push({ provider, url, init, resolve }));
       const a = make("A"), b = make("B");
-      const schema = { safeParse: data => ({ success: true, data }) };
-      const otherSchema = { ...schema };
-      const show = (fetchFn, contract = schema) => React.act(async () => root.render(h(MemoryRouter, { initialEntries: [path] },
-        h(Component, Component === AdminIntegrityCandidate ? { fetchFn, schema: contract } : { fetchFn }))));
+      const show = fetchFn => React.act(async () => root.render(h(MemoryRouter, { initialEntries: [path] },
+        h(Component, { fetchFn }))));
       await show(a); assert.equal(requests.length, 1, path);
       await show(b); assert.equal(requests.length, 2, path);
       await show(a); assert.equal(requests.length, 3, path);
-      if (Component === AdminIntegrityCandidate) {
-        await show(a, otherSchema); assert.equal(requests.length, 4, path);
-      }
       const count = requests.length;
       for (const old of requests.slice(0, -1)) {
         assert.equal(old.init.signal.aborted, true, path);
@@ -3660,8 +3682,7 @@ test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and can
       assert.equal(target.querySelector("table,article,[aria-label='診断集計']"), null, path);
       await React.act(async () => root.unmount()); root = undefined; target.remove(); target = undefined;
     }
-    for (const [Component, path] of [[AdminSecurity, "/admin/security"], [AdminIntegrity, "/admin/health/integrity"],
-      [AdminIntegrityCandidate, "/admin/health/integrity"]]) {
+    for (const [Component, path] of [[AdminSecurity, "/admin/security"], [AdminIntegrity, "/admin/health/integrity"]]) {
       target = document.createElement("div"); document.body.append(target); root = createRoot(target);
       let reads = 0;
       const a = async () => { reads++; return response(403, {}); }, b = async () => { reads++; return response(403, {}); };
@@ -3684,13 +3705,13 @@ test("MIG-0736 U02/U03: diagnostic provider rotation clears old receipts and can
 test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body and auth mapping", async () => {
   const invalid={status:"ok",data:{diagnosticError:"invalid_receipt"}};
   const cases=[
-    [(fn)=>getAdminHealth(fn,false),"/api/admin-read/ops/health",{status:"all",results:operationalResults,error:null}],
-    [(fn)=>getAdminHealth(fn,true),"/api/admin-read/ops/health?deep=1",{status:"all",results:deepResults,error:null}],
-    [(fn)=>getAdminSecurity(fn,true),"/api/admin-read/ops/security?run=1",{status:"all",ran:true,results:securityResults,error:null}],
-    [(fn)=>getAdminWorkers(fn),"/api/admin-read/ops/workers",{snapshot:workerMonitoringFixture(),error:null}],
-    [(fn)=>getAdminIntegrity(fn,true),"/api/admin-read/ops/integrity?run=1",{ran:false,results:[]}],
+    [(fn)=>getAdminHealth(fn,false),"/api/admin-read/ops/health",{status:"all",results:operationalResults,error:null},1],
+    [(fn)=>getAdminHealth(fn,true),"/api/admin-read/ops/health?deep=1",{status:"all",results:[],error:null,checkIds:deepIds},1+deepIds.length],
+    [(fn)=>getAdminSecurity(fn,true),"/api/admin-read/ops/security?run=1",{status:"all",ran:true,results:securityResults,error:null},1],
+    [(fn)=>getAdminWorkers(fn),"/api/admin-read/ops/workers",{snapshot:workerMonitoringFixture(),error:null},1],
+    [(fn)=>getAdminIntegrity(fn,true),"/api/admin-read/ops/integrity?run=1",{ran:false,results:[],checkIds:integrityCandidateIds},1+integrityCandidateIds.length],
   ];
-  for(const [invoke,path,dto] of cases){
+  for(const [invoke,path,dto,validCalls] of cases){
     for(const type of ["basic","cors","default","opaque","opaqueredirect","error"]){
       for(const status of [0,200,201,204,299,300,302,399,400,401,403,404,409,500,501,503,599,600,401.5]){
         for(const redirected of [false,true])for(const ok of [false,true]){
@@ -3700,13 +3721,13 @@ test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body a
             (status===200||(status>=400&&status<=599))&&ok===(status===200);
           const actual=await invoke(async(url,init)=>{
             calls++;
-            assert.equal(url,path);
+            if(calls===1)assert.equal(url,path);
             assert.equal(init.method,"GET");
             assert.equal(init.redirect,"manual");
             assert.equal(init.cache,"no-store");
             assert.equal(init.credentials,"same-origin");
-            return {status,type,redirected,ok,headers:{get(name){headerReads.push(name);return name==="content-type"?"application/json":null}},
-              json:async()=>{bodyReads++;return status===403?{redirect:"/dashboard"}:dto}};
+            return {status,type,redirected,ok,headers:{get(name){if(calls===1)headerReads.push(name);return name==="content-type"?"application/json":null}},
+              json:async()=>{bodyReads++;return status===403?{redirect:"/dashboard"}:validDiagnosticTransportDto(url,dto)}};
           });
           if(!direct)assert.deepEqual(actual,invalid);
           else if(status===200){
@@ -3714,8 +3735,8 @@ test("MIG-0736 U01/U02: direct diagnostic receipt classification precedes body a
             assert.equal(actual.data.diagnosticError,undefined);
           }else assert.deepEqual(actual,status===401?{status:"anonymous"}:status===403?{status:"forbidden",redirect:"/dashboard"}:
             status===404?{status:"notFound"}:status===501?{status:"unsupported"}:{status:"unavailable"});
-          assert.equal(calls,1);
-          assert.equal(bodyReads,direct&&(status===200||status===403)?1:0);
+          assert.equal(calls,direct&&status===200?validCalls:1);
+          assert.equal(bodyReads,direct&&status===200?validCalls:direct&&status===403?1:0);
           assert.deepEqual(headerReads,direct&&status===200?["content-type","content-range"]:[]);
         }
       }
@@ -3801,11 +3822,11 @@ test("MIG-0736 U02b: Cron receipt verdict, interval and next estimate agree with
 test("MIG-0736 U01/U02: retired diagnostic reads release unread receipts without changing denial or failure semantics",async()=>{
   const {getEventListeners}=await import("node:events");
   const cases=[
-    [(fn,s)=>getAdminHealth(fn,false,s),{status:"all",results:operationalResults,error:null}],
-    [(fn,s)=>getAdminHealth(fn,true,s),{status:"all",results:deepResults,error:null}],
-    [(fn,s)=>getAdminSecurity(fn,true,s),{status:"all",ran:true,results:securityResults,error:null}],
-    [(fn,s)=>getAdminWorkers(fn,s),{snapshot:workerMonitoringFixture(),error:null}],
-    [(fn,s)=>getAdminIntegrity(fn,true,s),{ran:false,results:[]}],
+    [(fn,s)=>getAdminHealth(fn,false,s),{status:"all",results:operationalResults,error:null},1],
+    [(fn,s)=>getAdminHealth(fn,true,s),{status:"all",results:[],error:null,checkIds:deepIds},1+deepIds.length],
+    [(fn,s)=>getAdminSecurity(fn,true,s),{status:"all",ran:true,results:securityResults,error:null},1],
+    [(fn,s)=>getAdminWorkers(fn,s),{snapshot:workerMonitoringFixture(),error:null},1],
+    [(fn,s)=>getAdminIntegrity(fn,true,s),{ran:false,results:[],checkIds:integrityCandidateIds},1+integrityCandidateIds.length],
   ];
   const within=async task=>{
     let timer;
@@ -3813,7 +3834,7 @@ test("MIG-0736 U01/U02: retired diagnostic reads release unread receipts without
       timer=setTimeout(()=>fail(Error("retired diagnostic still pending")),1000);
     })]);}finally{clearTimeout(timer);}
   };
-  for(const [read,dto] of cases)for(const mode of ["resolve","reject","throw","pending"]){
+  for(const [read,dto,validCalls] of cases)for(const mode of ["resolve","reject","throw","pending"]){
     const body=inc=>({cancel(){inc();if(mode==="reject")return Promise.reject(Error("cancel"));
       if(mode==="throw")throw Error("cancel");if(mode==="pending")return new Promise(()=>{});
       return Promise.resolve();}});
@@ -3823,17 +3844,18 @@ test("MIG-0736 U01/U02: retired diagnostic reads release unread receipts without
       [501,null,null,"unsupported"],[503,null,null,"unavailable"]]){
       let reads=0,cancels=0,calls=0;
       const controller=new AbortController();
-      const result=await within(read(async(_url,init)=>{
+      const result=await within(read(async(url,init)=>{
         calls++;assert.equal(init.signal,controller.signal);assert.equal(init.redirect,"manual");
         return {status,ok:status>=200&&status<300,type:"basic",
           headers:{get:n=>n==="content-type"?mime:n==="content-range"?range:null},
-          json:async()=>{reads++;return status===403?{redirect:"/dashboard"}:dto;},body:body(()=>cancels++)};
+          json:async()=>{reads++;return status===403?{redirect:"/dashboard"}:validDiagnosticTransportDto(url,dto);},body:body(()=>cancels++)};
       },controller.signal));
       if(expected==="invalid")assert.deepEqual(result,{status:"ok",data:{diagnosticError:"invalid_receipt"}});
       else {assert.equal(result.status,expected);if(expected==="ok")assert.equal(result.data.diagnosticError,undefined);
         if(expected==="forbidden")assert.equal(result.redirect,"/dashboard");}
       const decoded=expected==="ok"||expected==="forbidden";
-      assert.equal(reads,decoded?1:0);assert.equal(cancels,decoded?0:1);assert.equal(calls,1);
+      const expectedCalls=expected==="ok"?validCalls:1;
+      assert.equal(reads,expected==="ok"?validCalls:decoded?1:0);assert.equal(cancels,decoded?0:1);assert.equal(calls,expectedCalls);
       assert.equal(getEventListeners(controller.signal,"abort").length,0);
     }
     for(const phase of ["headers","body200","body403"])for(const timing of ["late","resolved-before-abort"]){
@@ -3863,14 +3885,13 @@ test("MIG-0736 U01/U02: retired diagnostic reads release unread receipts without
 test("MIG-0736 U03: aborted serial diagnostics discard partial results and never start another selected check",async()=>{
   const {getEventListeners}=await import("node:events");
   const ids=Object.values(integrityFixtureAreas).flat();
-  const schema={safeParse:data=>({success:true,data})};
   const cases=[
-    {read:(fn,s)=>getAdminDeepHealthCandidate(fn,s),count:deepIds.length,
+    {read:(fn,s)=>getAdminHealth(fn,true,s),count:deepIds.length,
       payload:(path,i)=>i===0?{status:"all",error:null,results:[],checkIds:deepIds}:
         {status:"all",error:null,results:[deepResults.find(row=>row.id===path.split("/").at(-1))]}},
-    {read:(fn,s)=>getAdminIntegrityCandidate(fn,schema,s),count:ids.length,
+    {read:(fn,s)=>getAdminIntegrity(fn,true,s),count:ids.length,
       payload:(path,i)=>{const id=path.split("/").at(-1);return i===0?{ran:false,results:[],checkIds:ids}:
-        {ran:true,results:id.startsWith("staff_")?[]:[{id,...expectedIntegrityMetadata(id),count:0,issues:[],moreCount:0}]};}},
+        {ran:true,results:id.startsWith("staff_")?[]:[integrityCandidateRow(id,0)]};}},
   ];
   const within=async task=>{let timer;try{return await Promise.race([task,new Promise((_,fail)=>{
     timer=setTimeout(()=>fail(Error("serial retirement pending")),1000);
@@ -3902,4 +3923,102 @@ test("MIG-0736 U03: aborted serial diagnostics discard partial results and never
         assert.equal(getEventListeners(controller.signal,"abort").length,0);
       }finally{controller.abort();}
     }
+});
+
+test("MIG-0736 U03: like_count_drift 503 hold and custom integrity 100-row/48KiB 503 fail closed without partial results", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://flamenode.test" });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const cleanDeep = deepResults.map(row => row.status === "warn" ? { ...row, status: "ok", count: 0, samples: [] } : row);
+  const likeIndex = deepIds.indexOf("like_count_drift");
+  const customIndex = integrityCandidateIds.indexOf("staff_custom_json_invalid");
+  assert.equal(likeIndex, 10);
+  assert.equal(customIndex, 34);
+
+  // Adapter-level: like_count_drift 503 stops immediately at check #11.
+  const healthCalls = [];
+  const healthFetch = async (url) => {
+    healthCalls.push(url);
+    if (url === "/api/admin-read/ops/health?deep=1") {
+      return response(200, { status: "all", results: [], error: null, checkIds: deepIds });
+    }
+    const id = url.slice("/api/admin-read/ops/health/checks/".length);
+    if (id === "like_count_drift") return response(503, { error: "unavailable" });
+    return response(200, { status: "all", results: [cleanDeep.find(r => r.id === id)], error: null });
+  };
+  assert.deepEqual(await getAdminHealth(healthFetch, true), { status: "unavailable" });
+  assert.deepEqual(healthCalls, [
+    "/api/admin-read/ops/health?deep=1",
+    ...deepIds.slice(0, likeIndex + 1).map(id => "/api/admin-read/ops/health/checks/" + id),
+  ]);
+
+  // Adapter-level: staff_custom_json_invalid 503 stops immediately at check #35.
+  const integrityCalls = [];
+  const integrityFetch = async (url) => {
+    integrityCalls.push(url);
+    if (url === "/api/admin-read/ops/integrity?run=1") {
+      return response(200, { ran: false, results: [], checkIds: integrityCandidateIds });
+    }
+    const id = url.slice("/api/admin-read/ops/integrity/".length);
+    if (id === "staff_custom_json_invalid") return response(503, { error: "unavailable" });
+    return response(200, { ran: true, results: id.startsWith("staff_") ? [] : [integrityCandidateRow(id, 0)] });
+  };
+  assert.deepEqual(await getAdminIntegrity(integrityFetch, true), { status: "unavailable" });
+  assert.deepEqual(integrityCalls, [
+    "/api/admin-read/ops/integrity?run=1",
+    ...integrityCandidateIds.slice(0, customIndex + 1).map(id => "/api/admin-read/ops/integrity/" + id),
+  ]);
+
+  // Mounted SPA screens: neither partial deep health nor partial integrity renders as clean.
+  try {
+    for (const key of keys) Object.defineProperty(globalThis, key, {
+      configurable: true, value: key === "IS_REACT_ACT_ENVIRONMENT" ? true
+        : key === "ResizeObserver" ? class { observe() {} disconnect() {} } : dom.window[key],
+    });
+    const healthTarget = dom.window.document.createElement("div");
+    dom.window.document.body.append(healthTarget);
+    const healthRoot = createRoot(healthTarget);
+    try {
+      healthCalls.length = 0;
+      await React.act(async () => {
+        healthRoot.render(h(MemoryRouter, { initialEntries: ["/admin/health?deep=1"] }, h(AdminHealth, { fetchFn: healthFetch })));
+      });
+      assert.equal(healthCalls.length, likeIndex + 2);
+      assert.equal(healthCalls.at(-1), "/api/admin-read/ops/health/checks/like_count_drift");
+      assert.match(healthTarget.textContent, /診断結果を取得できませんでした/);
+      assert.doesNotMatch(healthTarget.textContent, /WARN はありません|状態フィルタ/);
+      assert.equal(healthTarget.querySelector("table"), null);
+      const retry = [...healthTarget.querySelectorAll("button")].find(b => b.textContent.trim() === "最新状態を再チェック");
+      assert.ok(retry, "manual retry remains available after like_count_drift 503 hold");
+    } finally {
+      await React.act(async () => healthRoot.unmount());
+      healthTarget.remove();
+    }
+
+    const integrityTarget = dom.window.document.createElement("div");
+    dom.window.document.body.append(integrityTarget);
+    const integrityRoot = createRoot(integrityTarget);
+    try {
+      integrityCalls.length = 0;
+      await React.act(async () => {
+        integrityRoot.render(h(MemoryRouter, { initialEntries: ["/admin/health/integrity?run=1"] }, h(AdminIntegrity, { fetchFn: integrityFetch })));
+      });
+      assert.equal(integrityCalls.length, customIndex + 2);
+      assert.equal(integrityCalls.at(-1), "/api/admin-read/ops/integrity/staff_custom_json_invalid");
+      assert.match(integrityTarget.textContent, /診断結果を取得できませんでした/);
+      assert.doesNotMatch(integrityTarget.textContent, /総検出件数|危険チェック|問題なし|candidate-fixture/);
+      assert.equal(integrityTarget.querySelectorAll('[aria-label="診断集計"], article, pre').length, 0);
+      assert.ok(integrityTarget.querySelector('.fn-card[role="alert"]'));
+    } finally {
+      await React.act(async () => integrityRoot.unmount());
+      integrityTarget.remove();
+    }
+  } finally {
+    for (const key of keys) {
+      const descriptor = previous.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
 });
