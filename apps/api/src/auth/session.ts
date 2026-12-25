@@ -11,6 +11,8 @@
  * - Framework-neutral session resolver with typed Hono middleware adapter.
  */
 
+import { wrapD1ForReadMeter } from "../middleware/d1QueryMeter.ts";
+
 export interface SessionUser {
   id: string;
   name: string | null;
@@ -456,6 +458,7 @@ export interface SessionMiddlewareOptions {
 type SessionContext = {
   req: { url: string; header(name: string): string | undefined };
   env?: { DB?: D1DatabaseLike };
+  get?(key: string): unknown;
   set(key: string, value: unknown): void;
   header?(name: string, value: string): void;
 };
@@ -506,7 +509,7 @@ export function sessionMiddleware(options?: SessionMiddlewareOptions) {
 
     let user: SessionUser | null;
     try {
-      user = await resolveSessionUser(db, token, {
+      user = await resolveSessionUser(wrapD1ForReadMeter(c, db), token, {
         now: options?.now ? options.now() : undefined,
       });
     } catch (error) {
