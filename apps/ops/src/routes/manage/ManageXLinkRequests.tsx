@@ -1,8 +1,14 @@
-/** MIG-0725 U03c: unmounted X ID queue and injected review UI. Live writes await MIG-0605. */
+/** MIG-0725 U03c: mounted X ID queue wired to canonical MIG-0605 SA-090/091. */
 import * as React from "react";
-import type { ManageXLinkRequest, ManageXLinkRequestsResponse } from "@flamenode/contracts";
+import { sliceCodeUnitsSafe, type ManageXLinkRequest, type ManageXLinkRequestsResponse } from "@flamenode/contracts";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { isExactReviewRequestId, readManageXLinkRequests, type XIdLinkReviewWriteResult } from "../../api/manageXLinkRequests.js";
+import {
+  approveXIdLinkRequest,
+  isExactReviewRequestId,
+  readManageXLinkRequests,
+  rejectXIdLinkRequest,
+  type XIdLinkReviewWriteResult,
+} from "../../api/manageXLinkRequests.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { ManageXIcon } from "../../components/shared/ManageXIcon.js";
 import { FnTable } from "../../components/shared/FnTable.js";
@@ -248,7 +254,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
     try {
       const result = action === "approve"
         ? await adapter.approve(row.id)
-        : await adapter.reject(row.id, reason.trim().slice(0, 500));
+        : await adapter.reject(row.id, sliceCodeUnitsSafe(reason.trim(), 500));
       if (!isCurrent()) return;
       if (result.status === "anonymous" || result.status === "forbidden") {
         // A private queue must not survive an authoritative write denial.
@@ -327,7 +333,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
                 }}>
                   <textarea className="fn-input" placeholder="却下理由 (任意・履歴に残る)"
                     aria-label="却下理由" rows={2} maxLength={500} disabled={pending}
-                    value={reason} onChange={(event) => setReason(event.target.value.slice(0, 500))} />
+                    value={reason} onChange={(event) => setReason(sliceCodeUnitsSafe(event.target.value, 500))} />
                   <div style={{ display: "flex", gap: 6 }}>
                     <button type="button" className="fn-btn fn-btn-danger fn-btn-sm"
                       disabled={pending} onClick={() => { void run(row, "reject"); }}>理由を添えて却下</button>
@@ -351,20 +357,50 @@ export function xLinkRequestRedirect(result: OpsResult<ManageXLinkRequestsRespon
 }
 
 /** OpsGate controls the surface; Hono manageGate controls privileged X link permissions. */
-export function ManageXLinkRequestsView({ data }: {
+export function ManageXLinkRequestsView({ data, reviewActions, authorizedQueue }: {
   data: OpsDataState<ManageXLinkRequestsResponse>;
+  reviewActions?: ReviewActions;
+  authorizedQueue?: AuthorizedQueue;
 }): React.ReactElement {
   if (data.status === "loading" || xLinkRequestRedirect(data)) {
     return <div role="status" aria-busy="true">読み込み中...</div>;
   }
   if (data.status === "notFound") return <NotFoundView />;
-  if (data.status === "ok") return <ManageXLinkRequestsBody data={data.data} />;
+  if (data.status === "ok") {
+    return <ManageXLinkRequestsBody data={data.data} reviewActions={reviewActions} authorizedQueue={authorizedQueue} />;
+  }
   return <div role="alert">X ID連携申請を取得できませんでした。再読み込みしてください。</div>;
 }
 
 export function ManageXLinkRequests({ fetchFn = DEFAULT_FETCH }: { fetchFn?: OpsFetch }): React.ReactElement {
-  const data = useApiResult((signal) => readManageXLinkRequests(fetchFn, signal), "manage-x-link-requests");
+  const [provider, setProvider] = React.useState({ fetchFn, generation: 0 });
+  let generation = provider.generation;
+  if (provider.fetchFn !== fetchFn) {
+    generation += 1;
+    setProvider({ fetchFn, generation });
+  }
+  const [refreshKey, setRefreshKey] = React.useState(0);
+  const authorizationEpoch = "manage-x-link-requests:" + generation;
+  const data = useApiResult(
+    (signal) => readManageXLinkRequests(fetchFn, signal),
+    JSON.stringify(["manage-x-link-requests", generation]),
+    refreshKey,
+  );
   const redirect = xLinkRequestRedirect(data);
   React.useEffect(() => { if (redirect) window.location.assign(redirect); }, [redirect]);
-  return <ManageXLinkRequestsView data={data} />;
+  const reviewActions = React.useMemo<ReviewActions>(() => ({
+    authorizationEpoch,
+    approve: (requestId) => approveXIdLinkRequest(fetchFn, requestId),
+    reject: (requestId, reason) => rejectXIdLinkRequest(fetchFn, requestId, reason),
+    onRefresh: (_epoch, isCurrent) => {
+      if (isCurrent()) setRefreshKey((previous) => previous + 1);
+    },
+    onAnonymous: () => { window.location.assign("/entry?next=%2Fmanage%2Fx-link-requests"); },
+    onForbidden: () => { window.location.assign(AUTH_UNAVAILABLE); },
+  }), [fetchFn, authorizationEpoch]);
+  const authorizedQueue = React.useMemo<AuthorizedQueue>(
+    () => ({ authorizationEpoch, result: data }),
+    [authorizationEpoch, data],
+  );
+  return <ManageXLinkRequestsView data={data} reviewActions={reviewActions} authorizedQueue={authorizedQueue} />;
 }

@@ -146,7 +146,12 @@ test("U03c SA-090: exact encoded request path, no duplicate id or authority in J
 });
 
 test("U03c SA-091: CURRENT trim, optional reason and 500 UTF-16 code-unit limit", async () => {
-  for (const [input, expected] of [[undefined, ""], ["  理由  ", "理由"], ["  " + "あ".repeat(501) + " ", "あ".repeat(500)]]) {
+  for (const [input, expected] of [
+    [undefined, ""],
+    ["  理由  ", "理由"],
+    ["  " + "あ".repeat(501) + " ", "あ".repeat(500)],
+    ["a".repeat(499) + "😀", "a".repeat(499)],
+  ]) {
     let calls = 0;
     const got = await rejectXIdLinkRequest(async (url, init) => {
       calls++;
