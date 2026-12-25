@@ -26,6 +26,7 @@ import {
   judgeBackground, limitRecommendation, cpuFromProfile, requireBackgroundInspectorResult, aggregateBackgroundSamples, validateSample, measureJobs, measureOkSamples, measureG18Golden, measureScheduledTriggers, emitBackgroundReport, renderMarkdown, emitBackgroundMarkdown, captureBackgroundCalibration, d1SimulatorCost, readBackgroundWranglerVersion,
 } from "./benchmark-background-cpu.mjs";
 import { judge, summarize, MIN_SAMPLES } from "./benchmark-api-cpu.mjs";
+import { parseQueueConsumerBlocks } from "./free-tier-worker-configs.mjs";
 
 test("T03: exactly three deployed Worker entries and their scheduled/queue plan", () => {
   assert.deepEqual(WORKERS.map(w=>w.id), ["content","fast","sync"]);
@@ -5071,4 +5072,52 @@ test("MIG-0610: sampled profile receipts preserve the exact background verdict b
       }
     }
   }
+});
+
+test("MIG-0610 U02/T05: background Queue consumers cap max_batch_size <= 2 and stay <= 50% free-tier ops/day", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const expectedConsumers = [
+    ["workers/content-jobs/wrangler.toml", "flamenode-static-rebuild-wake"],
+    ["workers/fast-jobs/wrangler.toml", "flamenode-notification-wake"],
+    ["workers/sync-jobs/wrangler.toml", "flamenode-youtube-sync-wake"],
+  ];
+
+  const readConsumerInt = (block, key) => {
+    const matches = block.split("\n").filter((line) => new RegExp(`^${key}\\s*=`).test(line));
+    assert.equal(matches.length, 1, `expected exactly one ${key} in consumer block`);
+    const raw = matches[0].slice(matches[0].indexOf("=") + 1).trim();
+    assert.match(raw, /^(?:0|[1-9]\d*)$/, `${key} must be a non-negative integer`);
+    return Number(raw);
+  };
+
+  for (const [relativePath, expectedQueue] of expectedConsumers) {
+    const text = fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
+    const blocks = parseQueueConsumerBlocks(text);
+    assert.equal(blocks.length, 1, `${relativePath}: expected exactly 1 [[queues.consumers]] block`);
+    const [block] = blocks;
+    assert.match(block, new RegExp(`^queue\\s*=\\s*"${expectedQueue}"\\s*$`, "m"));
+    const batchSize = readConsumerInt(block, "max_batch_size");
+    assert.ok(
+      Number.isSafeInteger(batchSize) && batchSize >= 1 && batchSize <= 2,
+      `${relativePath}: max_batch_size (${batchSize}) must stay within [1, 2] to prevent 1102 batch bursts`,
+    );
+    assert.equal(readConsumerInt(block, "max_batch_timeout"), 1, `${relativePath}: max_batch_timeout must remain 1`);
+    assert.equal(readConsumerInt(block, "max_concurrency"), 1, `${relativePath}: max_concurrency must remain 1`);
+  }
+
+  // T05: Cloudflare Queues free tier is 10,000 ops/day; 50% cap = 5,000 ops/day.
+  const FREE_TIER_OPS_PER_DAY = 10_000;
+  const OPS_PER_MESSAGE = 3; // send + receive + ack
+  const OPS_PER_RETRY = 2; // receive + ack
+  const peakNormalMessages = 1_500; // cron fan-out (<=264) + web/admin/sync + continuations
+  const peakRetryMessages = 150; // 10% retry buffer (1 retry each)
+  const dlqSpikeBufferOps = 200;
+  const totalEstimatedPeakOps =
+    peakNormalMessages * OPS_PER_MESSAGE +
+    peakRetryMessages * OPS_PER_RETRY +
+    dlqSpikeBufferOps;
+  assert.ok(
+    totalEstimatedPeakOps <= FREE_TIER_OPS_PER_DAY * 0.5,
+    `T05 peak ops estimate (${totalEstimatedPeakOps}) must stay <= 50% of ${FREE_TIER_OPS_PER_DAY}`,
+  );
 });

@@ -449,7 +449,7 @@ test("T45: an unsafe TOML Queue integer cannot silently round into an audited va
 });
 
 test("T46: zero Queue batch size is invalid even if documented",()=>{
-  const changed=fast.replace("max_batch_size = 10","max_batch_size = 0");
+  const changed=fast.replace("max_batch_size = 1","max_batch_size = 0");
   assert.notEqual(changed,fast);
   assert.throws(()=>extractConfigRows(changed,fastPath),/invalid consumer limit range/);
 });

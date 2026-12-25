@@ -652,7 +652,7 @@ function validateQueueConsumerBlock(content, errors, { queue, dlq, retryDelay })
     return;
   }
   const required = [
-    ["max_batch_size", "10"],
+    ["max_batch_size", "1"],
     ["max_batch_timeout", "1"],
     ["max_retries", "3"],
     ["retry_delay", String(retryDelay)],

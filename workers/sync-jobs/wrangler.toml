@@ -41,7 +41,7 @@ binding = "NOTIFICATION_WAKE_QUEUE"
 
 [[queues.consumers]]
 queue = "flamenode-youtube-sync-wake"
-max_batch_size = 10
+max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 3
 retry_delay = 300
