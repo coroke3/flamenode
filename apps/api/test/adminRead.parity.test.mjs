@@ -275,7 +275,10 @@ if (runUnderRootTsx(import.meta.url)) {
         can_create_events: user.can_create_events, is_tos_accepted: user.is_tos_accepted, terms_reaccept_required: user.terms_reaccept_required,
         is_banned: user.is_banned, is_notification_enabled: user.is_notification_enabled, active_x_user_id: user.active_x_user_id, created_at: user.created_at,
       },
-      xIds, recentVideos, recentByOperator, recentOnUser, likeCount, bookmarkCount, linkRequests,
+      xIds,
+      xIdsTotal: xIds.length,
+      xIdsHasMore: false,
+      recentVideos, recentByOperator, recentOnUser, likeCount, bookmarkCount, linkRequests,
     };
   }
 
@@ -703,6 +706,87 @@ if (runUnderRootTsx(import.meta.url)) {
     const missing = await call("/api/admin-read/users/nope", "tok-root");
     assert.equal(missing.status, 404);
     assert.equal(missing.headers.get("cache-control"), "private, no-store");
+  });
+
+  test("Issue #958 user detail: exact joined xIdsTotal and xIdsHasMore at 0, 2, 100, and 105 without extra D1 statement", async () => {
+    const fixture = createSqlite();
+    try {
+      seed(fixture);
+      const insertUser = fixture.prepare(
+        `INSERT INTO "user" (id, name, email, role, discord_id, created_at) VALUES (?, ?, ?, 'user', ?, ?)`,
+      );
+      const insertX = fixture.prepare(
+        `INSERT INTO x_users (id, x_name, approval_status) VALUES (?, ?, ?)`,
+      );
+      const insertLink = fixture.prepare(
+        `INSERT INTO x_user_account_links (x_user_id, auth_user_id, link_role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+      );
+
+      const cases = [
+        { id: "u_x0", count: 0, orphan: 0, hasMore: false },
+        { id: "u_x2", count: 2, orphan: 1, hasMore: false },
+        { id: "u_x100", count: 100, orphan: 0, hasMore: false },
+        { id: "u_x105", count: 105, orphan: 1, hasMore: true },
+      ];
+      for (const { id, count, orphan } of cases) {
+        insertUser.run(id, `Name ${id}`, `${id}@example.test`, `d_${id}`, 1_700_000_000);
+        for (let i = 0; i < count; i += 1) {
+          const xId = `${id}_x${String(i).padStart(3, "0")}`;
+          const status = i % 3 === 0 ? "pending" : i % 3 === 1 ? "rejected" : "approved";
+          insertX.run(xId, `X ${xId}`, status);
+          insertLink.run(xId, id, i === 0 ? "owner" : "manager", 1_700_000_000 + i, 1_700_000_000 + i);
+        }
+        // Orphan links without a matching x_users row must NOT be counted (matches INNER JOIN in xIds).
+        for (let o = 0; o < orphan; o += 1) {
+          insertLink.run(`${id}_missing_${o}`, id, "manager", 1_700_001_000 + o, 1_700_001_000 + o);
+        }
+      }
+
+      for (const { id, count, hasMore } of cases) {
+        const d1 = createD1(fixture);
+        const r = await call(`/api/admin-read/users/${encodeURIComponent(id)}`, "tok-root", { d1 });
+        assert.equal(r.status, 200, `${id}: ${JSON.stringify(r.body)}`);
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.equal(r.stats.statements, 3, `${id}: session + detail + audit (no extra statement)`);
+        assert.equal(r.stats.writes, 0, `${id}: GET must not write`);
+        assert.equal(r.body.xIdsTotal, count, `${id}: exact joined xIdsTotal`);
+        assert.equal(r.body.xIds.length, Math.min(count, 100), `${id}: xIds capped at 100`);
+        assert.equal(r.body.xIdsHasMore, hasMore, `${id}: xIdsHasMore`);
+      }
+
+      // Non-negative safe integer validation: malformed/corrupt x_ids_total fails closed to 503 before audit query.
+      const invalidTotals = [-1, 1.5, "2", null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, 1];
+      for (const badTotal of invalidTotals) {
+        const base = createD1(fixture);
+        const d1 = {
+          stats: base.stats,
+          batch: base.batch.bind(base),
+          prepare(sqlText) {
+            const stmt = base.prepare(sqlText);
+            if (!sqlText.includes("AS x_ids_total")) return stmt;
+            return {
+              bind(...params) {
+                const bound = stmt.bind(...params);
+                return {
+                  ...bound,
+                  async first() {
+                    const row = await bound.first();
+                    return row ? { ...row, x_ids_total: badTotal } : row;
+                  },
+                };
+              },
+            };
+          },
+        };
+        const r = await call("/api/admin-read/users/u_x2", "tok-root", { d1 });
+        assert.equal(r.status, 503, `badTotal=${String(badTotal)}`);
+        assert.equal(r.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(r.body, { error: "unavailable" }, `badTotal=${String(badTotal)}`);
+        assert.equal(r.stats.statements, 2, `badTotal=${String(badTotal)}: fail closed before audit query`);
+      }
+    } finally {
+      fixture.close();
+    }
   });
 
   test("T01 x-link-requests: pending (enriched, signed icons), rejected and audit equal CURRENT incl. legacy ids and bad namespaces", async () => {

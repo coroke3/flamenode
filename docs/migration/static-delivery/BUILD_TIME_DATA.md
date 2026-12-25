@@ -443,7 +443,26 @@ a missing page remains 503 until a build publishes it. Stale-generation HTML
 is served by identity and may still request a deduplicated rebuild while old
 R2 objects exist. Activation requires verifying gateway volume against the budget.
 
+### Gateway Worker bundle size (post-D-11 U01, local dry-run, 2026-12-22)
 
+Measured on `origin/main` `064a017d3c85d408d4c360d7423ba58720dcd26e` (Node `v22.23.4`, Wrangler `4.118.0`, `apps/site/wrangler.toml` with `minify = true`, local no-upload dry-run only — no `--remote`, no deploy, no binding changes):
+
+```bash
+npm run build --workspace=@flamenode/contracts \
+  && npm run build --workspace=@flamenode/ui \
+  && npm run build --workspace=@flamenode/site \
+  && (cd apps/site && CI=true WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run --outdir /tmp/site-dry-run)
+```
+
+| Measurement | Raw upload (`index.js`) | Gzip upload | Notes |
+| --- | ---: | ---: | --- |
+| Pre-U01 (2026-10-18, PR #326; `renderPublicPage.ts` present) | `577 KiB` | `107 KiB` | Included React / UI renderer path |
+| Post-U01 (2026-12-22, `064a017d3c`; includes PRs #465, #971, #974, #983, #990) | **`21.36 KiB`** (`21,874 B`) | **`7.54 KiB`** (Wrangler dry-run; `7,711 B` / `7.53 KiB` via `gzip -c`) | `-555.64 KiB` (`-96.3%`) raw / `-99.46 KiB` (`-93.0%`) gzip |
+
+- Verified from `/tmp/site-dry-run/index.js.map` (9 modules only): `apps/site/src/gateway/{edgePolicy,routeShards,r2Html,visibility,pageRenderRecovery,pageRenderQueue,index}.ts` and `packages/server-core/src/publicData/{visibility,publicXUser}.ts`.
+- Confirmed zero occurrences of `renderToString`, `renderPublicPage`, `react-dom`, `__SECRET_INTERNALS`, `StaticScreen`, or `PUBLIC_PAGE_STYLESHEETS` in the bundled `index.js`.
+- Dry-run read `115 files` from the local non-snapshot `apps/site/dist` directory (not a production asset count).
+- This is a local bundle-size measurement only; it does not measure workerd CPU, Queue/Cron execution, or production traffic. Under `D-20` (merged in PR #994, `b476fb2f2932`; `docs/migration/OPEN_DECISIONS.md`), the `MIG-0411` B-new CPU and `fast-jobs` recovery workerd checks are `DEFERRED_PRE_CUTOVER`. Remaining pre-activation requirements for `MIG-0411` include owner-only production steps 2–3 (Queue creation and bindings), those `DEFERRED_PRE_CUTOVER` workerd checks, and gateway miss volume verification (line 444 above) before Queue activation.
 
 ## D1 row-count receipt (per build; not account-wide)
 
