@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import {
-  ManageXLinkRequestsBody, ManageXLinkRequestsView, xLinkRequestRedirect,
+  ManageXLinkRequests, ManageXLinkRequestsBody, ManageXLinkRequestsView, xLinkRequestRedirect,
 } from "../.test-dist/apps/ops/src/routes/manage/ManageXLinkRequests.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
@@ -636,4 +636,144 @@ test("U03c only exact transport-identical request IDs can show review controls",
     }
     assert.deepEqual(calls, valid.map(id => ["approve", id]));
   }, rows);
+});
+
+test("U04 ManageXLinkRequests wires canonical SA-090/091 approve/reject, double-click guard, 500-char cap, 403 latch and 401 redirect", async () => {
+  const jsonRes = (status, body) => new Response(JSON.stringify(body), {
+    status, headers: { "content-type": "application/json" },
+  });
+  const second = { ...row, id: "req/2", requested_x_id: "bob", requested_x_name: "Bob" };
+  const dom = new JSDOM('<div id="root"></div>', {
+    url: "https://flamenode.test/manage/x-link-requests", pretendToBeVisual: true,
+  });
+  const assigned = [];
+  const winProxy = new Proxy(dom.window, {
+    get(target, prop) {
+      if (prop === "location") {
+        return { assign: (url) => assigned.push(url), href: target.location.href, origin: target.location.origin };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  class TestResizeObserver { observe() {} disconnect() {} }
+  const keys = ["window", "document", "navigator", "HTMLElement", "HTMLTextAreaElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT", "ResizeObserver"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true, writable: true,
+      value: key === "ResizeObserver" ? TestResizeObserver
+        : key === "IS_REACT_ACT_ENVIRONMENT" ? true
+        : key === "window" ? winProxy : dom.window[key],
+    });
+  }
+  const node = dom.window.document.getElementById("root");
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(node);
+  let mode = "normal";
+  let pendingApprove;
+  let rowsState = [row, second];
+  const calls = [];
+  const fetchFn = async (path, init) => {
+    calls.push({ path, method: init?.method, body: init?.body });
+    if (path === "/api/manage/x-link-requests" && init?.method === "GET") {
+      return jsonRes(200, { rows: rowsState });
+    }
+    if (path === "/api/xid/link-requests/req%2F1/approve" && init?.method === "POST") {
+      if (mode === "forbidden") return jsonRes(403, { ok: false, message: "denied" });
+      if (mode === "anonymous") return jsonRes(401, { ok: false, message: "auth" });
+      return pendingApprove.promise;
+    }
+    if (path === "/api/xid/link-requests/req%2F2/reject" && init?.method === "POST") {
+      rowsState = [];
+      return jsonRes(200, { ok: true, message: "却下しました。" });
+    }
+    return jsonRes(404, {});
+  };
+  const renderMounted = () => React.act(async () => root.render(
+    h(MemoryRouter, { initialEntries: ["/manage/x-link-requests"] },
+      h(ManageXLinkRequests, { fetchFn })),
+  ));
+  const rowBtn = (label, rowIndex = 0) => [...node.querySelectorAll("tbody tr")[rowIndex].querySelectorAll("button")]
+    .find(item => item.textContent === label);
+  try {
+    pendingApprove = deferred();
+    await renderMounted();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].path, "/api/manage/x-link-requests");
+    assert.match(node.textContent, /X ID連携申請を承認・却下します/);
+
+    // T05: rapid double-click fires only 1 approve POST
+    await React.act(async () => {
+      rowBtn("承認", 0).click();
+      rowBtn("承認", 0).click();
+    });
+    const approves = calls.filter(c => c.path === "/api/xid/link-requests/req%2F1/approve");
+    assert.equal(approves.length, 1);
+    assert.deepEqual(JSON.parse(approves[0].body), {});
+    rowsState = [second];
+    await React.act(async () => pendingApprove.resolve(jsonRes(200, { ok: true, message: "連携を承認しました。" })));
+    assert.match(node.querySelector('[role="status"]').textContent, /連携を承認しました/);
+    assert.equal(node.querySelectorAll("tbody tr").length, 1);
+
+    // T06: reject reason capped at 500 chars + cancel resets + submit sends trimmed 500-char body
+    await React.act(async () => rowBtn("却下", 0).click());
+    const setVal = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+    const area1 = node.querySelector("textarea");
+    await React.act(async () => {
+      setVal.call(area1, "あ".repeat(501));
+      area1.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.equal(area1.value, "あ".repeat(500));
+    await React.act(async () => rowBtn("キャンセル", 0).click());
+    assert.equal(node.querySelector("textarea"), null);
+
+    await React.act(async () => rowBtn("却下", 0).click());
+    const area2 = node.querySelector("textarea");
+    assert.equal(area2.value, "");
+    await React.act(async () => {
+      setVal.call(area2, "a".repeat(499) + "😀");
+      area2.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.equal(area2.value, "a".repeat(499));
+    await React.act(async () => rowBtn("理由を添えて却下", 0).click());
+    const rejects = calls.filter(c => c.path === "/api/xid/link-requests/req%2F2/reject");
+    assert.equal(rejects.length, 1);
+    assert.deepEqual(JSON.parse(rejects[0].body), { reason: "a".repeat(499) });
+    assert.match(node.textContent, /却下しました/);
+    assert.match(node.textContent, /承認待ちの X ID 連携申請はありません/);
+
+    // 403 on approve hides queue and shows forbidden alert without redirect
+    await React.act(async () => root.unmount());
+    rowsState = [row];
+    mode = "forbidden";
+    const freshRoot1 = createRoot(node);
+    await React.act(async () => freshRoot1.render(
+      h(MemoryRouter, { initialEntries: ["/manage/x-link-requests"] },
+        h(ManageXLinkRequests, { fetchFn })),
+    ));
+    await React.act(async () => rowBtn("承認", 0).click());
+    assert.match(node.querySelector('[role="alert"]').textContent, /権限を再確認/);
+    assert.doesNotMatch(node.textContent, /Discord Staff|account1/);
+    assert.deepEqual(assigned, []);
+    await React.act(async () => freshRoot1.unmount());
+
+    // 401 on approve redirects to /entry?next=%2Fmanage%2Fx-link-requests
+    mode = "anonymous";
+    const freshRoot2 = createRoot(node);
+    await React.act(async () => freshRoot2.render(
+      h(MemoryRouter, { initialEntries: ["/manage/x-link-requests"] },
+        h(ManageXLinkRequests, { fetchFn })),
+    ));
+    await React.act(async () => rowBtn("承認", 0).click());
+    assert.deepEqual(assigned, ["/entry?next=%2Fmanage%2Fx-link-requests"]);
+    await React.act(async () => freshRoot2.unmount());
+  } finally {
+    try { await React.act(async () => root.unmount()); } catch { /* already unmounted */ }
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  }
 });

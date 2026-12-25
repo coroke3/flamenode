@@ -657,6 +657,11 @@ test("MIG-0725 U01: confirmed receipt requires a fresh GET before any new write"
             assert.ok(input && !input.disabled && input !== oldInput);
             assert.equal(input.value, "FRESH_PLAYLIST");
             assert.match(node.textContent, status === 409 ? /EXPLICIT_DENIAL/ : /同期を予約しました/);
+            if (status === 200) {
+              const expectedParam = method === "PUT" ? "?saved=1" : "?queued=1";
+              assert.equal(node.querySelector("#playlist-location").textContent,
+                "/manage/events/event-a/youtube-playlist" + expectedParam);
+            }
           }
           assert.deepEqual(calls, ["GET", method, "GET"]);
         });

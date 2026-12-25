@@ -35,7 +35,10 @@ import { ManageDashboard } from "./manage/ManageDashboard.js";
 import { ManageReviewRedirect } from "./manage/ManageReviewRedirect.js";
 import { EventOverview } from "./manage/EventOverview.js";
 import { EventAudience } from "./manage/EventAudience.js";
+import { EventYoutubePlaylist } from "./manage/EventYoutubePlaylist.js";
+import { ManageNotifications } from "./manage/ManageNotifications.js";
 import { ManageVideosRoute, ManageVideoDetailRoute } from "./manage/ManageVideosRoute.js";
+import { ManageXLinkRequests } from "./manage/ManageXLinkRequests.js";
 import { EventStaffReadOnlyPage } from "./manage/EventStaffReadOnlyPage.js";
 import type { OpsFetch } from "../api/read.js";
 
@@ -73,6 +76,10 @@ export function ManageStaffRoute({ fetchFn }: { fetchFn?: OpsFetch }): React.Rea
   return id ? <EventStaffReadOnlyPage eventId={id} fetchFn={fetchFn} editable />
     : <p role="alert">イベントIDが不正です。</p>;
 }
+/** MIG-0725 U01/U04: event YouTube playlist route, delegated to Hono per-event authorization. */
+export function ManageEventYoutubePlaylistRoute({ fetchFn }: { fetchFn?: OpsFetch } = {}): React.ReactElement {
+  return <EventYoutubePlaylist fetchFn={fetchFn} />;
+}
 
 export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
   // MIG-0719: retain the MIG-0726 Admin shell and routes alongside Manage.
@@ -87,6 +94,9 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
           <Route path="events/:id/staff" element={<ManageStaffRoute />} />
           <Route path="events/:id/videos" element={<ManageVideosRoute />} />
           <Route path="events/:id/videos/:videoId" element={<ManageVideoDetailRoute />} />
+          <Route path="events/:id/youtube-playlist" element={<ManageEventYoutubePlaylistRoute />} />
+          <Route path="notifications" element={<ManageNotifications />} />
+          <Route path="x-link-requests" element={<ManageXLinkRequests />} />
           <Route path="*" element={<UnmigratedView />} />
         </Routes>
       </ManageLayout>

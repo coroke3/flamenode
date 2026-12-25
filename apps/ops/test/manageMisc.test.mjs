@@ -11,6 +11,7 @@ import {
 import {
   ManageNotifications, ManageNotificationsBody, manageNotificationsRedirect, notificationTypePresentation, previewPayload,
 } from "../.test-dist/apps/ops/src/routes/manage/ManageNotifications.js";
+import { OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 
 const fixture = {
   isAdmin: false, activeXUserId: null, manageStaffXUserIds: [],
@@ -706,5 +707,148 @@ test("MIG-0725 U02: provider rotation and explicit retry retire private notifica
     if(oldWindow===undefined)delete globalThis.window;else globalThis.window=oldWindow;
     if(oldDocument===undefined)delete globalThis.document;else globalThis.document=oldDocument;
     if(oldAct===undefined)delete globalThis.IS_REACT_ACT_ENVIRONMENT;else globalThis.IS_REACT_ACT_ENVIRONMENT=oldAct;
+  }
+});
+
+test("MIG-0725 U04: OpsRoutes mounts playlist, notifications and x-link-requests behind OpsGate", async () => {
+  const routes = [
+    ["/manage/events/ev1/youtube-playlist", /同期設定/],
+    ["/manage/notifications", /通知センター/],
+    ["/manage/x-link-requests", /X ID連携申請を承認・却下します/],
+  ];
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+    url: "https://flamenode.test/manage", pretendToBeVisual: true,
+  });
+  const assigned = [];
+  const winProxy = new Proxy(dom.window, {
+    get(target, prop) {
+      if (prop === "location") {
+        return { assign: (url) => assigned.push(url), href: target.location.href, origin: target.location.origin };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  class TestResizeObserver { observe() {} disconnect() {} }
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT", "ResizeObserver", "matchMedia"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const matchMedia = () => ({
+    matches: false, media: "", onchange: null,
+    addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent() { return false; },
+  });
+  dom.window.matchMedia = matchMedia;
+  for (const key of keys) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true, writable: true,
+      value: key === "ResizeObserver" ? TestResizeObserver
+        : key === "IS_REACT_ACT_ENVIRONMENT" ? true
+        : key === "matchMedia" ? matchMedia
+        : key === "window" ? winProxy : dom.window[key],
+    });
+  }
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/manage/navigation")) {
+      return response(200, {
+        access: {
+          isAdmin: false,
+          canAccessAdmin: false,
+          canAccessManage: true,
+          canManageXIdLinkRequests: true,
+        },
+        activeXUserId: null, manageStaffXUserIds: [],
+        events: [{
+          id: "ev1", title: "テストイベント", accent_color: null,
+          visibility_status: "public", start_time: null, end_time: null,
+          entry_start_time: null, entry_end_time: null, pending_review_count: 0,
+        }],
+        truncated: false,
+      });
+    }
+    if (url.includes("/api/admin-read/cost-guard-banner") || url.includes("/api/cost-guard")) {
+      return response(200, { mode: "normal", reason: null });
+    }
+    if (url === "/api/manage/events/ev1/youtube-playlist") {
+      return response(200, {
+        isAdmin: false, event: { id: "ev1", title: "テストイベント", accent_color: null },
+        pendingCount: 0, canEdit: true, activeXUserId: null, manageStaffXUserIds: [],
+        config: {
+          playlist_id: "PL123", enabled: 1, sync_mode: "append_only",
+          sync_interval_minutes: 720, sync_status: "synced",
+          next_sync_at: 1780000000, last_synced_at: 1779990000,
+          last_full_scan_at: 1779980000, last_error: null,
+        },
+        counts: { linked: 1, eligible: 1, synced: 1 },
+        syncHealth: { level: "ok", reason: "healthy", priority: 4 },
+      });
+    }
+    if (url.startsWith("/api/manage/notifications")) {
+      return response(200, { ...fixture, eventFilter: "", managedEvents: [{ id: "ev1", title: "テストイベント" }], eventTitles: { ev1: "テストイベント" } });
+    }
+    if (url === "/api/manage/x-link-requests") {
+      return response(200, {
+        rows: [{
+          id: "req/1", requested_x_id: "alice", requested_by_auth_user_id: "account1",
+          discord_name: "Staff", discord_image: null, requested_at: 1700000000,
+          request_type: "new_link", target_x_user_id: null, requested_x_name: "Alice",
+          requested_icon_url: null, requested_approval_status: "pending",
+          target_icon_url: null, target_approval_status: null,
+        }],
+      });
+    }
+    return response(404, {});
+  };
+  const nonManageApi = {
+    getSummary: async () => ({ status: "ok", summary: { loggedIn: true, role: "member", canAccessAdmin: false, canAccessManage: false } }),
+    checkManageNavigation: async () => "deny",
+  };
+  const manageApi = {
+    getSummary: async () => ({ status: "ok", summary: { loggedIn: true, role: "moderator", canAccessAdmin: false, canAccessManage: true } }),
+    checkManageNavigation: async () => "allow",
+  };
+  const target = dom.window.document.getElementById("root");
+  try {
+    // Blocked when OpsGate denies manage surface
+    for (const [path] of routes) {
+      assigned.length = 0;
+      const root = createRoot(target);
+      try {
+        await React.act(async () => root.render(
+          React.createElement(MemoryRouter, { initialEntries: [path] },
+            React.createElement(OpsRoutes, { api: nonManageApi })),
+        ));
+        assert.deepEqual(assigned, ["/dashboard"], path + " must redirect non-manage user");
+        assert.doesNotMatch(target.textContent, /同期設定|通知センター|Discord Staff|account1/);
+      } finally {
+        await React.act(async () => root.unmount());
+      }
+    }
+    // Allowed when OpsGate allows manage surface
+    for (const [path, pattern] of routes) {
+      const root = createRoot(target);
+      try {
+        await React.act(async () => root.render(
+          React.createElement(MemoryRouter, { initialEntries: [path] },
+            React.createElement(OpsRoutes, { api: manageApi })),
+        ));
+        await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+        assert.doesNotMatch(target.textContent, /移行準備中/, path + " must not hit UnmigratedView");
+        assert.match(target.textContent, pattern, path + " must render mounted screen");
+        if (path === "/manage/x-link-requests") {
+          const labels = [...target.querySelectorAll("tbody button")].map(b => b.textContent);
+          assert.deepEqual(labels, ["承認", "却下"]);
+        }
+      } finally {
+        await React.act(async () => root.unmount());
+      }
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
   }
 });

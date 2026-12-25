@@ -1,13 +1,19 @@
-/** MIG-0725 U03c: unmounted X ID queue and injected review UI. Live writes await MIG-0605. */
+/** MIG-0725 U03/U04: X ID link request queue with canonical MIG-0605 SA-090/091 review controls. */
 import * as React from "react";
-import type { ManageXLinkRequest, ManageXLinkRequestsResponse } from "@flamenode/contracts";
+import { sliceCodeUnitsSafe, type ManageXLinkRequest, type ManageXLinkRequestsResponse } from "@flamenode/contracts";
 import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { isExactReviewRequestId, readManageXLinkRequests, type XIdLinkReviewWriteResult } from "../../api/manageXLinkRequests.js";
+import {
+  approveXIdLinkRequest,
+  isExactReviewRequestId,
+  readManageXLinkRequests,
+  rejectXIdLinkRequest,
+  type XIdLinkReviewWriteResult,
+} from "../../api/manageXLinkRequests.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { ManageXIcon } from "../../components/shared/ManageXIcon.js";
 import { FnTable } from "../../components/shared/FnTable.js";
 import { NotFoundView } from "../NotFoundView.js";
-import { AUTH_UNAVAILABLE } from "../guard.js";
+import { AUTH_UNAVAILABLE, useOpsAuthority } from "../guard.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
 
 const DEFAULT_FETCH: OpsFetch = (path, init) => fetch(path, init);
@@ -128,12 +134,11 @@ function isReviewableLinkRequest(row: ManageXLinkRequest): boolean {
 }
 
 /**
- * Contract-first candidate: absent reviewActions means read-only.
- * A future authorized host may inject a stable adapter only after MIG-0605.
- * A successful schema-validated GET for the same non-retired epoch is also
- * required. Ordinary same-authority refresh may retain that authorized snapshot;
- * a new authority must never inherit it. Server-side permission, CAS and audit
- * remain authoritative; this is not the live host wiring.
+ * Absent reviewActions means read-only (used by unit tests and static previews).
+ * The mounted ManageXLinkRequests route binds canonical MIG-0605 SA-090/091
+ * actions to an authorization-generation-scoped GET receipt. Ordinary
+ * same-authority refresh retains the authorized snapshot; a new authority
+ * never inherits it. Server-side permission, CAS and audit remain authoritative.
  */
 export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: proposedActions, authorizedQueue }: {
   data: ManageXLinkRequestsResponse;
@@ -248,7 +253,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
     try {
       const result = action === "approve"
         ? await adapter.approve(row.id)
-        : await adapter.reject(row.id, reason.trim().slice(0, 500));
+        : await adapter.reject(row.id, sliceCodeUnitsSafe(reason.trim(), 500));
       if (!isCurrent()) return;
       if (result.status === "anonymous" || result.status === "forbidden") {
         // A private queue must not survive an authoritative write denial.
@@ -327,7 +332,7 @@ export function ManageXLinkRequestsBody({ data: readOnlyData, reviewActions: pro
                 }}>
                   <textarea className="fn-input" placeholder="却下理由 (任意・履歴に残る)"
                     aria-label="却下理由" rows={2} maxLength={500} disabled={pending}
-                    value={reason} onChange={(event) => setReason(event.target.value.slice(0, 500))} />
+                    value={reason} onChange={(event) => setReason(sliceCodeUnitsSafe(event.target.value, 500))} />
                   <div style={{ display: "flex", gap: 6 }}>
                     <button type="button" className="fn-btn fn-btn-danger fn-btn-sm"
                       disabled={pending} onClick={() => { void run(row, "reject"); }}>理由を添えて却下</button>
@@ -351,20 +356,63 @@ export function xLinkRequestRedirect(result: OpsResult<ManageXLinkRequestsRespon
 }
 
 /** OpsGate controls the surface; Hono manageGate controls privileged X link permissions. */
-export function ManageXLinkRequestsView({ data }: {
+export function ManageXLinkRequestsView({ data, reviewActions, authorizedQueue }: {
   data: OpsDataState<ManageXLinkRequestsResponse>;
+  reviewActions?: ReviewActions;
+  authorizedQueue?: AuthorizedQueue;
 }): React.ReactElement {
   if (data.status === "loading" || xLinkRequestRedirect(data)) {
     return <div role="status" aria-busy="true">読み込み中...</div>;
   }
   if (data.status === "notFound") return <NotFoundView />;
-  if (data.status === "ok") return <ManageXLinkRequestsBody data={data.data} />;
+  if (data.status === "ok") {
+    return <ManageXLinkRequestsBody
+      data={data.data}
+      reviewActions={reviewActions}
+      authorizedQueue={authorizedQueue}
+    />;
+  }
   return <div role="alert">X ID連携申請を取得できませんでした。再読み込みしてください。</div>;
 }
 
 export function ManageXLinkRequests({ fetchFn = DEFAULT_FETCH }: { fetchFn?: OpsFetch }): React.ReactElement {
-  const data = useApiResult((signal) => readManageXLinkRequests(fetchFn, signal), "manage-x-link-requests");
+  const authority = useOpsAuthority();
+  const authorityKey = authority?.generation ?? null;
+  const [lifetime, setLifetime] = React.useState(() => ({
+    fetchFn,
+    authorityKey,
+    generation: 1,
+  }));
+  let generation = lifetime.generation;
+  if (lifetime.fetchFn !== fetchFn || lifetime.authorityKey !== authorityKey) {
+    generation += 1;
+    setLifetime({ fetchFn, authorityKey, generation });
+  }
+  const authorizationEpoch = `manage-x-link-requests-${generation}`;
+  const [refreshKey, setRefreshKey] = React.useState(0);
+  const data = useApiResult(
+    (signal) => readManageXLinkRequests(fetchFn, signal),
+    authorizationEpoch,
+    refreshKey,
+  );
   const redirect = xLinkRequestRedirect(data);
   React.useEffect(() => { if (redirect) window.location.assign(redirect); }, [redirect]);
-  return <ManageXLinkRequestsView data={data} />;
+  const reviewActions = React.useMemo<ReviewActions>(() => ({
+    authorizationEpoch,
+    approve: (requestId) => approveXIdLinkRequest(fetchFn, requestId),
+    reject: (requestId, reason) => rejectXIdLinkRequest(fetchFn, requestId, reason),
+    onRefresh: (_epoch, isCurrent) => {
+      if (isCurrent()) setRefreshKey((current) => current + 1);
+    },
+    onAnonymous: () => {
+      window.location.assign("/entry?next=%2Fmanage%2Fx-link-requests");
+    },
+    // Keep the forbidden latch visible and fail-closed instead of treating it as sign-out.
+    onForbidden: () => {},
+  }), [authorizationEpoch, fetchFn]);
+  const authorizedQueue = React.useMemo<AuthorizedQueue>(
+    () => ({ authorizationEpoch, result: data }),
+    [authorizationEpoch, data],
+  );
+  return <ManageXLinkRequestsView data={data} reviewActions={reviewActions} authorizedQueue={authorizedQueue} />;
 }

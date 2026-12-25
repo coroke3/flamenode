@@ -77,7 +77,7 @@ export function playlistQueryFeedback(search: URLSearchParams) {
   };
 }
 
-/** U01 presentation stays unmounted until MIG-0719 shell and MIG-0655 write APIs land. */
+/** MIG-0725 U01/U04: event YouTube playlist settings and manual sync presentation. */
 export function EventYoutubePlaylistBody({ data, search, onSave, onQueue, busy = false, writeUncertain = false }: {
   data: ManagePlaylistResponse;
   search: URLSearchParams;

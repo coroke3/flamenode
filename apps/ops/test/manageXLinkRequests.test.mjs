@@ -145,8 +145,14 @@ test("U03c SA-090: exact encoded request path, no duplicate id or authority in J
   assert.deepEqual(JSON.parse(init.body), {});
 });
 
-test("U03c SA-091: CURRENT trim, optional reason and 500 UTF-16 code-unit limit", async () => {
-  for (const [input, expected] of [[undefined, ""], ["  理由  ", "理由"], ["  " + "あ".repeat(501) + " ", "あ".repeat(500)]]) {
+test("U03c SA-091: CURRENT trim, optional reason and 500 UTF-16 code-unit limit (surrogate-safe)", async () => {
+  for (const [input, expected] of [
+    [undefined, ""],
+    ["  理由  ", "理由"],
+    ["  " + "あ".repeat(501) + " ", "あ".repeat(500)],
+    ["a".repeat(499) + "😀", "a".repeat(499)],
+    ["a".repeat(498) + "😀" + "b", "a".repeat(498) + "😀"],
+  ]) {
     let calls = 0;
     const got = await rejectXIdLinkRequest(async (url, init) => {
       calls++;
@@ -186,7 +192,7 @@ test("U03c D-17-3: 401 wins over JSON and non-auth failure messages retain CURRE
   }
 });
 
-test("U03c strict provisional result: unknown fields, malformed messages and transport failures fail closed", async () => {
+test("U04 strict canonical XIdLinkReviewResultSchema: unknown fields, malformed messages and transport failures fail closed", async () => {
   for (const mutate of [approveXIdLinkRequest, rejectXIdLinkRequest]) {
     for (const payload of [null, [], {}, { ok: "true" }, { ok: true, message: null }, { ok: true, message: 123 }, { ok: true, redirect: "https://evil.invalid" }, { ok: false, actor_x_user_id: "unexpected" }]) {
       assert.deepEqual(await mutate(async () => response(200, payload), "req1"), { status: "unavailable" });
