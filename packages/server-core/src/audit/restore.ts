@@ -19,6 +19,7 @@ import {
   type VideoPublicCacheKeyHost,
 } from "../visibility/videoTransition.ts";
 import { evaluateRestoreCapability } from "./capability.ts";
+import type { PreloadedAuditContext } from "./logger.ts";
 import { asBatchRunnable, assertChanges, assertCondition, mutateWithAudit } from "./mutate.ts";
 import { getRestoreRegistration } from "./registry.ts";
 import { computeChangedKeys } from "./snapshot.ts";
@@ -222,6 +223,37 @@ function publicRestoreBuildFailureMessage(error: unknown): string {
 }
 
 /**
+ * Fail-closed check for a guard-preloaded admin actor. Only a plain object with
+ * own enumerable data properties matching `id === userId` and `role === "admin"`
+ * skips the redundant pre-flight role read; the atomic D1 batch assertion still
+ * re-verifies `users.role = 'admin'` inside the transaction.
+ */
+function hasVerifiedPreloadedAdminActor(
+  preloaded: PreloadedAuditContext | undefined,
+  userId: string,
+): boolean {
+  if (!preloaded || typeof userId !== "string" || userId.length === 0) return false;
+  try {
+    const actor = preloaded.actor;
+    if (!actor || typeof actor !== "object" || Array.isArray(actor)) return false;
+    const prototype = Object.getPrototypeOf(actor);
+    if (prototype !== Object.prototype && prototype !== null) return false;
+    const idDesc = Object.getOwnPropertyDescriptor(actor, "id");
+    const roleDesc = Object.getOwnPropertyDescriptor(actor, "role");
+    return Boolean(
+      idDesc?.enumerable &&
+        Object.hasOwn(idDesc, "value") &&
+        idDesc.value === userId &&
+        roleDesc?.enumerable &&
+        Object.hasOwn(roleDesc, "value") &&
+        roleDesc.value === "admin",
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 復元本体、復元履歴、元ログの状態更新、RESTORE 監査ログを単一 D1 batch で確定する。
  * いずれか一つでも失敗した場合は、復元対象を含めて全て rollback される。
  */
@@ -230,7 +262,7 @@ export async function restoreAuditLog(
   options: RestoreOptions,
   host: AuditRestoreHost,
 ): Promise<RestoreResult> {
-  const { auditId, userId, reason, forceOverwrite = false, dry_run = false, confirmText } = options;
+  const { auditId, userId, reason, forceOverwrite = false, dry_run = false, confirmText, preloaded } = options;
   if (!dry_run && confirmText?.trim() !== `RESTORE ${auditId}`) {
     return { ok: false, message: `確認テキスト「RESTORE ${auditId}」を入力してください。` };
   }
@@ -238,26 +270,28 @@ export async function restoreAuditLog(
     return { ok: false, message: "復元理由を入力してください。" };
   }
 
-  const user = await db.select({ role: users.role }).from(users).where(eq(users.id, userId)).get();
-  if (!user || user.role !== "admin") {
-    return { ok: false, message: "site admin のみ監査ログを復元できます。" };
+  if (!hasVerifiedPreloadedAdminActor(preloaded, userId)) {
+    const user = await db.select({ role: users.role }).from(users).where(eq(users.id, userId)).get();
+    if (!user || user.role !== "admin") {
+      return { ok: false, message: "site admin のみ監査ログを復元できます。" };
+    }
   }
 
-  const log = await db.select().from(auditLogs).where(eq(auditLogs.id, auditId)).get();
-  if (!log) return { ok: false, message: "監査ログが見つかりません。" };
-
-  const priorSuccess = await db
-    .select({ id: auditRestoreRuns.id })
-    .from(auditRestoreRuns)
-    .where(
-      and(
-        eq(auditRestoreRuns.audit_log_id, auditId),
-        eq(auditRestoreRuns.status, "success"),
-      )!,
-    )
-    .limit(1)
+  const logRow = await db
+    .select({
+      log: auditLogs,
+      hasPriorSuccess: sql<number>`EXISTS (
+        SELECT 1 FROM ${auditRestoreRuns}
+        WHERE ${auditRestoreRuns.audit_log_id} = ${auditId}
+          AND ${auditRestoreRuns.status} = 'success'
+      )`.as("has_prior_success"),
+    })
+    .from(auditLogs)
+    .where(eq(auditLogs.id, auditId))
     .get();
-  if (priorSuccess) {
+  if (!logRow) return { ok: false, message: "監査ログが見つかりません。" };
+  const log = logRow.log;
+  if (logRow.hasPriorSuccess) {
     return { ok: false, message: "この監査ログはすでに復元済みです。" };
   }
 
@@ -749,6 +783,7 @@ export async function restoreAuditLog(
         restore_strategy: RestoreStrategy.none,
         strict: true,
       }],
+      preloaded,
       postAuditStatements: [
         db.update(auditLogs)
           .set({ restore_status: RestoreStatus.restored })

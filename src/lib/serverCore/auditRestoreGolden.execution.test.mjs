@@ -852,7 +852,7 @@ if (runTestWithTsx(import.meta.url)) {
     assert.equal(result.audit_restore_runs.filter((row) => row.status === "success").length, 1);
     assert.equal(result.log.filter((entry) => entry.op === "batch").length, 1,
       "restore, audit and all rebuild targets must use one atomic D1 batch");
-    assert.equal(result.log.filter((entry) => entry.op === "d1").length, 8,
+    assert.equal(result.log.filter((entry) => entry.op === "d1").length, 7,
       "rebuild target discovery must not add a D1 pre-read");
     const eventTargets = result.static_rebuild_queue
       .filter((row) => row.target_type === "event_base" || row.target_type === "event_release")
@@ -924,7 +924,7 @@ if (runTestWithTsx(import.meta.url)) {
     assert.equal(result.audit_restore_runs.filter((row) => row.status === "success").length, 1);
     assert.equal(result.log.filter((entry) => entry.op === "batch").length, 1,
       "parent reassignment and queue targets must commit atomically");
-    assert.equal(result.log.filter((entry) => entry.op === "d1").length, 7,
+    assert.equal(result.log.filter((entry) => entry.op === "d1").length, 6,
       "unchanged visibility avoids the fence pre-read (one less than the public-to-private path)");
     assert.equal(result.log.filter((entry) => entry.op === "r2.put").length, 0,
       "unchanged public visibility must not write an unrelated R2 fence");
@@ -990,7 +990,7 @@ if (runTestWithTsx(import.meta.url)) {
     const [, atLimit] = await runScenario("sec731_eight_unique_targets", specForRelationCount(7));
     assert.equal(atLimit.outcome.returned?.ok, true,
       "seven related events plus the restored primary must fit the eight-event cap");
-    assert.equal(atLimit.log.filter((entry) => entry.op === "d1").length, 8,
+    assert.equal(atLimit.log.filter((entry) => entry.op === "d1").length, 7,
       "checking the union of parent events must not add a D1 pre-read");
     assert.equal(atLimit.log.filter((entry) => entry.op === "batch").length, 1,
       "the successful restore and rebuild fanout must share one atomic batch");
