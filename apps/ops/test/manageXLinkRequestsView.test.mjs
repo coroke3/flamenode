@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { JSDOM } from "jsdom";
 import {
-  ManageXLinkRequestsBody, ManageXLinkRequestsView, xLinkRequestRedirect,
+  ManageXLinkRequests, ManageXLinkRequestsBody, ManageXLinkRequestsView, xLinkRequestRedirect,
 } from "../.test-dist/apps/ops/src/routes/manage/ManageXLinkRequests.js";
 
 const h = (type, props, ...children) => React.createElement(type, props, ...children);
@@ -636,4 +636,112 @@ test("U03c only exact transport-identical request IDs can show review controls",
     }
     assert.deepEqual(calls, valid.map(id => ["approve", id]));
   }, rows);
+});
+
+test("U03c/U04 mounted ManageXLinkRequests wires canonical SA-090/091 approve, reject, T05/T06 and reload", async () => {
+  const dom = new JSDOM('<div id="root"></div>', {
+    url: "https://flamenode.test/manage/x-link-requests", pretendToBeVisual: true,
+  });
+  class TestResizeObserver { observe() {} disconnect() {} }
+  const keys = ["window", "document", "navigator", "HTMLElement", "HTMLTextAreaElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT", "ResizeObserver"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true,
+    value: key === "ResizeObserver" ? TestResizeObserver
+      : key === "IS_REACT_ACT_ENVIRONMENT" ? true : key === "window" ? dom.window : dom.window[key],
+  });
+  const jsonResponse = (status, body) => new Response(JSON.stringify(body), {
+    status, headers: { "content-type": "application/json" },
+  });
+  const node = dom.window.document.getElementById("root");
+  let root;
+  try {
+    const { createRoot } = await import("react-dom/client");
+    root = createRoot(node);
+
+    // 404 from Hono renders NotFoundView without leaking rows or buttons.
+    await React.act(async () => root.render(
+      h(MemoryRouter, { initialEntries: ["/manage/x-link-requests"] },
+        h(ManageXLinkRequests, { fetchFn: async () => jsonResponse(404, {}) })),
+    ));
+    assert.match(node.textContent, /ページが見つかりません/);
+    assert.equal(node.querySelectorAll("button").length, 0);
+
+    // Wired approve/reject flow with canonical SA-090/091 endpoints.
+    const row2 = { ...row, id: "req/2", requested_x_id: "bob", requested_x_name: "Bob" };
+    let queue = [row, row2];
+    const approveGate = deferred();
+    const calls = [];
+    const fetchFn = async (url, init) => {
+      calls.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : undefined, init });
+      if (init.method === "GET" && url === "/api/manage/x-link-requests") {
+        return jsonResponse(200, { rows: queue });
+      }
+      if (init.method === "POST" && url === "/api/xid/link-requests/req%2F1/approve") {
+        return approveGate.promise;
+      }
+      if (init.method === "POST" && url === "/api/xid/link-requests/req%2F2/reject") {
+        if (calls.filter(c => c.url.endsWith("/reject")).length === 1) {
+          return jsonResponse(409, { ok: false, message: "競合しました。" });
+        }
+        queue = [];
+        return jsonResponse(200, { ok: true, message: "却下しました。" });
+      }
+      throw new Error("unexpected fetch: " + init.method + " " + url);
+    };
+
+    await React.act(async () => root.render(
+      h(MemoryRouter, { initialEntries: ["/manage/x-link-requests"] },
+        h(ManageXLinkRequests, { fetchFn })),
+    ));
+    assert.equal(node.querySelectorAll("tbody tr").length, 2);
+
+    // T05: rapid double-click on approve fires only 1 POST.
+    await React.act(async () => {
+      button(node, "承認", 0).click();
+      button(node, "承認", 0).click();
+    });
+    assert.equal(calls.filter(c => c.method === "POST").length, 1);
+    assert.deepEqual(calls.at(-1).url, "/api/xid/link-requests/req%2F1/approve");
+    assert.deepEqual(calls.at(-1).body, {});
+    assert.equal(calls.at(-1).init.credentials, "same-origin");
+    assert.equal(calls.at(-1).init.cache, "no-store");
+    assert.equal(calls.at(-1).init.redirect, "error");
+
+    queue = [row2];
+    await React.act(async () => approveGate.resolve(jsonResponse(200, { ok: true, message: "連携を承認しました。" })));
+    assert.match(node.querySelector('[role="status"]').textContent, /連携を承認しました/);
+    assert.equal(node.querySelectorAll("tbody tr").length, 1);
+
+    // T06: reject reason 501-char cap (including surrogate pair boundary), error display, cancel, and success reload.
+    await React.act(async () => button(node, "却下", 0).click());
+    const textarea = node.querySelector("textarea");
+    const setVal = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value").set;
+    await React.act(async () => {
+      setVal.call(textarea, "a".repeat(499) + "😀");
+      textarea.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    assert.equal(textarea.value, "a".repeat(499));
+    await React.act(async () => button(node, "理由を添えて却下", 0).click());
+    assert.deepEqual(calls.filter(c => c.url.endsWith("/reject"))[0].body, { reason: "a".repeat(499) });
+    assert.match(node.querySelector('[role="status"]').textContent, /競合しました/);
+    assert.equal(node.querySelector("textarea").value, "a".repeat(499));
+
+    await React.act(async () => button(node, "キャンセル", 0).click());
+    assert.equal(node.querySelector("textarea"), null);
+    await React.act(async () => button(node, "却下", 0).click());
+    await React.act(async () => button(node, "理由を添えて却下", 0).click());
+    assert.deepEqual(calls.filter(c => c.url.endsWith("/reject"))[1].body, { reason: "" });
+    assert.match(node.querySelector('[role="status"]').textContent, /却下しました/);
+    assert.match(node.textContent, /承認待ちの X ID 連携申請はありません/);
+  } finally {
+    try { if (root) await React.act(async () => root.unmount()); }
+    finally {
+      for (const [key, descriptor] of previous) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+      dom.window.close();
+    }
+  }
 });
