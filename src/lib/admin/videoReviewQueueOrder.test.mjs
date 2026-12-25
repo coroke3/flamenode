@@ -26,10 +26,11 @@ test("resolveApproveAndNextHref falls back to review queue list", () => {
 });
 
 test("buildReviewDetailHref scopes manage paths by event and admin filter by query", () => {
-  assert.match(coreSource, /\/admin\/videos\/\$\{videoId\}/);
+  assert.match(coreSource, /const encodedVideoId = encodeURIComponent\(videoId\)/);
+  assert.match(coreSource, /\/admin\/videos\/\$\{encodedVideoId\}/);
   assert.match(
     coreSource,
-    /\/manage\/events\/\$\{encodeURIComponent\(scope\.eventId\)\}\/videos\/\$\{videoId\}/,
+    /\/manage\/events\/\$\{encodeURIComponent\(scope\.eventId\)\}\/videos\/\$\{encodedVideoId\}/,
   );
   assert.match(coreSource, /adminEventFilter/);
   assert.match(coreSource, /\?event=/);
