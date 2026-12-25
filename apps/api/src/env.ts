@@ -43,6 +43,8 @@ export type Variables = {
   xidSelected: { before: Record<string, unknown>; canonicalXId: string };
   /** Request-local executed D1 read counter (#954 / #901 seam). */
   d1ExecutedReads?: number;
+  /** X identity that authorized SA-090/091; used as the audit actor by the mutation handler. */
+  xidLinkRequestActorXUserId: string | null;
 };
 
 export type AppEnv = {

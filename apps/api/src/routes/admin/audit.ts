@@ -246,6 +246,7 @@ auditAdminRoutes.post("/dry-run", async (c) => {
         userId,
         reason: parsed.data.reason,
         dry_run: true,
+        preloaded: auditPreloaded(c),
       },
       dryRunAuditHost,
     );
@@ -353,6 +354,7 @@ auditRestoreCandidateRoutes.post("/restore", async (c) => {
         confirmText: parsed.data.confirm_text,
         forceOverwrite: parsed.data.force_overwrite === 1,
         dry_run: false,
+        preloaded: auditPreloaded(c),
       },
       createAuditRestoreHost(c),
     );
