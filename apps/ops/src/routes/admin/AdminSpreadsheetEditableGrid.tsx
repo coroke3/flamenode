@@ -94,6 +94,7 @@ function statusMessage(code: string): string {
   if (code === "anonymous") return "ログインし直してください。";
   if (code === "forbidden") return "編集権限がありません。";
   if (code === "disabled") return "スプレッドシートは無効です。";
+  if (code === "conflict") return "編集中にセルが変更されました。再読み込みしてから編集し直してください。";
   if (code === "notFound") return "対象のテーブルまたは行が見つかりません。";
   return "保存結果を確認できませんでした。再読み込みして内容を確認してください。";
 }
@@ -555,7 +556,7 @@ export function AdminSpreadsheetEditableGrid({
     if ((after ?? "") === (draft.before ?? "")) return;
     const operationContext = previousContext.current;
     const ok = await runMutation(signal => patchSpreadsheetCell(fetchFn, {
-      table: def.table, primaryKey: pk, column, value: after,
+      table: def.table, primaryKey: pk, column, value: after, expectedValue: draft.before,
     }, signal));
     if (previousContext.current !== operationContext || !isCurrent() || !tableRef.current) return;
     if (!ok) {
@@ -593,6 +594,7 @@ export function AdminSpreadsheetEditableGrid({
     const value = direction === "undo" ? entry.before : entry.after;
     const pending = runMutation(signal => patchSpreadsheetCell(fetchFn, {
       table: def.table, primaryKey: entry.pk, column: entry.column, value,
+      expectedValue: direction === "undo" ? entry.after : entry.before,
     }, signal));
     const controller = inFlight.current;
     historyInFlight.current = controller;
