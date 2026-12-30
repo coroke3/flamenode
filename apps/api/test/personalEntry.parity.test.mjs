@@ -1879,4 +1879,22 @@ if (runUnderRootTsx(import.meta.url)) {
   });
 
 
+
+  test("MIG-0716 U03: slotted encodes reserved chars in submitted video_id redirect and unslotted 400 sets private no-store", async () => {
+    sqlite.exec("SAVEPOINT mig0716_u03_enc");
+    try {
+      sqlite.prepare("UPDATE slots SET video_id = ? WHERE id = 'sl-sub'").run("vid/1?x=2");
+      const res = await call("/api/personal/entry/slotted?slot=sl-sub", "tok-alice");
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(res.body, { kind: "redirect", to: "/dashboard/edit/vid%2F1%3Fx%3D2" });
+
+      const bad = await call("/api/personal/entry/unslotted?event_scope=bad", "tok-alice");
+      assert.equal(bad.status, 400);
+      assert.equal(bad.headers.get("cache-control"), "private, no-store");
+      assert.deepEqual(bad.body, { error: "invalid_query" });
+    } finally {
+      sqlite.exec("ROLLBACK TO mig0716_u03_enc; RELEASE mig0716_u03_enc");
+    }
+  });
 }

@@ -98,7 +98,7 @@ export const personalEntryUnslottedRoutes = new Hono<AppEnv>().get("/", async (c
   const eventQueries = params.getAll("event_q");
   const eventQuery = normalizeUnslottedEventQuery(eventQueries.length === 1 ? eventQueries[0] : undefined);
   const page = parseUnslottedPage(params, c.req.query("offset"));
-  if (!page) return c.json({ error: "invalid_query" }, 400);
+  if (!page) return c.json({ error: "invalid_query" }, 400, { "Cache-Control": "private, no-store" });
   const { offset, limit } = page;
   const requestNow = Math.floor(Date.now() / 1000);
   // Legacy `?offset=N` paging remains HTTP 200 when `event_scope` is absent and no receipt params are sent.

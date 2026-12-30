@@ -821,3 +821,12 @@ test("MIG-0716 U01b: valid bounded picker receipts reach the actual child props 
   }
   assert.deepEqual(portCalls,[]);
 });
+
+
+test("MIG-0716 U03: Slotted preserves encoded dashboard edit redirect and rejects traversal redirects", () => {
+  const encoded = inspectPage(Slotted, pageProps({ kind: "redirect", to: "/dashboard/edit/vid%2F1%3Fx%3D2" }));
+  assert.ok(encoded.some((el) => el.props?.to === "/dashboard/edit/vid%2F1%3Fx%3D2"));
+
+  const traversal = inspectPage(Slotted, pageProps({ kind: "redirect", to: "/dashboard/edit/a/b" }));
+  assert.ok(traversal.some((el) => el.props?.to === "/entry"));
+});

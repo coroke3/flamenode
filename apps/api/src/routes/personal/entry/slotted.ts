@@ -221,7 +221,7 @@ export const personalEntrySlottedRoutes = new Hono<AppEnv>().get("/", async (c) 
   const slot = armOne<SlotRow>(arms, "slot");
   if (!slot) return c.json({ error: "not_found" }, 404);
   if (slot.status === "submitted" && slot.video_id) {
-    return c.json({ kind: "redirect", to: `/dashboard/edit/${slot.video_id}` } satisfies SlottedEntryResponse);
+    return c.json({ kind: "redirect", to: `/dashboard/edit/${encodeURIComponent(slot.video_id)}` } satisfies SlottedEntryResponse);
   }
   if (slot.status !== "reserved") return c.json({ kind: "redirect", to: "/entry" } satisfies SlottedEntryResponse);
   if (slot.x_user_id && activeXId && slot.x_user_id !== activeXId) {
