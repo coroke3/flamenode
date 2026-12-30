@@ -10,7 +10,7 @@ import type { OpsFetch, OpsResult } from "./read.js";
 import { isDirectSpreadsheetResponse } from "./adminSpreadsheet.js";
 
 export type SpreadsheetMutationResult = OpsResult<{ ok: true; pendingPublicReflection?: boolean }> |
-  { status: "disabled" | "conflict" };
+  { status: "disabled" | "conflict" | "preconditionRequired" };
 
 const mutationResponseSchema = z.object({
   ok: z.literal(true),
@@ -144,6 +144,16 @@ async function mutateSpreadsheet(
               Object.keys(body).length === 1 && Object.hasOwn(body, "error") &&
               "error" in body && body.error === "spreadsheet_edit_conflict") {
             return { status: "conflict" };
+          }
+          return unavailable;
+        }
+        if (response.status === 428 && completeMutationJson(response)) {
+          const body = await readMutationRejectionBody(readBody, signal);
+          if (signal?.aborted) return unavailable;
+          if (body !== null && typeof body === "object" &&
+              Object.keys(body).length === 1 && Object.hasOwn(body, "error") &&
+              "error" in body && body.error === "spreadsheet_edit_precondition_required") {
+            return { status: "preconditionRequired" };
           }
           return unavailable;
         }

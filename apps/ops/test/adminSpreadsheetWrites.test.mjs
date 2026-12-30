@@ -444,3 +444,29 @@ test("MIG-0638 V1: 409 conflict diagnostic is bounded and cannot settle twice", 
     t.mock.timers.reset();
   }
 });
+
+
+test("MIG-0737 U02: 428 spreadsheet_edit_precondition_required requires exact single-key JSON and bounded read", async () => {
+  const patchInput = {
+    table: "software_catalog",
+    primaryKey: { id: "sw-1" },
+    column: "name",
+    value: "New Name",
+    expectedValue: "Old Name",
+  };
+  const ok428 = await patchSpreadsheetCell(async () => new Response(
+    JSON.stringify({ error: "spreadsheet_edit_precondition_required" }),
+    { status: 428, headers: { "content-type": "application/json; charset=utf-8" } },
+  ), patchInput);
+  assert.deepEqual(ok428, { status: "preconditionRequired" });
+
+  // Extra keys, wrong error code, content-range, or non-JSON must fail closed to unavailable
+  for (const res of [
+    new Response(JSON.stringify({ error: "spreadsheet_edit_precondition_required", extra: 1 }), { status: 428, headers: { "content-type": "application/json" } }),
+    new Response(JSON.stringify({ error: "other" }), { status: 428, headers: { "content-type": "application/json" } }),
+    new Response(JSON.stringify({ error: "spreadsheet_edit_precondition_required" }), { status: 428, headers: { "content-type": "application/json", "content-range": "bytes 0-1/2" } }),
+    new Response("spreadsheet_edit_precondition_required", { status: 428, headers: { "content-type": "text/plain" } }),
+  ]) {
+    assert.deepEqual(await patchSpreadsheetCell(async () => res, patchInput), { status: "unavailable" });
+  }
+});
