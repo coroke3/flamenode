@@ -22,13 +22,13 @@ const fullDate = new Intl.DateTimeFormat("ja-JP", {
   hour: "2-digit", minute: "2-digit",
 });
 
-function formatRequestedAt(value: number): string {
+export function formatRequestedAt(value: number): string {
   if (!Number.isFinite(value)) return "—";
   const date = new Date(value * 1000);
   return Number.isFinite(date.getTime()) ? fullDate.format(date) : "—";
 }
 
-function safeIconUrl(raw: string | null): string | null {
+export function safeIconUrl(raw: string | null): string | null {
   if (!raw || /[\u0000-\u0020\u007f\\]/.test(raw)) return null;
   // WHATWG treats "/\\evil.example" as an external network-path URL.
   // Check for both slash forms before passing any source to an <img>.
@@ -50,7 +50,7 @@ function xIdPreviewSegment(normalized: string): string | null {
   catch { return null; }
 }
 
-function XIdPreview({ id, name, icon, compact = false }: {
+export function XIdPreview({ id, name, icon, compact = false }: {
   id: string; name?: string | null; icon?: string | null; compact?: boolean;
 }): React.ReactElement {
   const normalized = id.replace(/^@/, "");

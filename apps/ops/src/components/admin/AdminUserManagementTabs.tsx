@@ -26,7 +26,8 @@ export function AdminUserManagementTabs({ active, view, q = "", status = "" }: P
     { key: "discord", href: href("discord"), label: "Discordユーザー", icon: "discord" },
     { key: "xid", href: href("xid"), label: "X ID", icon: "x" },
     { key: "permissions", href: href("permissions"), label: "権限管理", icon: "settings" },
-    // Request and merge tabs return with their protected Ops routes.
+    { key: "link-requests", href: "/admin/x-link-requests", label: "X ID連携申請", icon: "user" },
+    // Merge tab returns with its protected Ops route.
   ];
   return (
     <nav className="fn-console-resource-tabs" aria-label="ユーザー管理メニュー">
