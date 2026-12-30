@@ -4022,3 +4022,42 @@ test("MIG-0736 U03: like_count_drift 503 hold and custom integrity 100-row/48KiB
     dom.window.close();
   }
 });
+
+
+test("MIG-0736 U02: orphan_approved_xid rejects contradictory WARN/1 receipts with non-empty samples fail-closed", async () => {
+  const mkRows = (override) => securityResults.map((item) =>
+    item.id === "orphan_approved_xid" ? { ...item, ...override } : { ...item, count: 0, status: item.id === "public_api_leak" || item.id === "notification_table_mismatch" ? "info" : "ok", samples: [] }
+  );
+
+  // Contradictory WARN/1 with non-empty samples must fail closed
+  const badData = await getAdminSecurity(async () => response(200, {
+    status: "all", ran: true, results: mkRows({ status: "warn", count: 1, samples: ["x:bad-canary"] }), error: null,
+  }), true);
+  assert.equal(badData.status, "ok");
+  const badHtml = render(h(AdminSecurityView, {
+    data: badData, shouldRun: true, initialFilter: "all", onRefresh: () => {},
+  }), "/admin/security?run=1");
+  assert.match(badHtml, /診断結果を取得できませんでした/);
+  assert.doesNotMatch(badHtml, /WARN はありません|状態フィルタ|<table|bad-canary/);
+
+  // Legitimate failed-check WARN/1 with empty samples is accepted
+  const failData = await getAdminSecurity(async () => response(200, {
+    status: "all", ran: true, results: mkRows({ status: "warn", count: 1, samples: [] }), error: null,
+  }), true);
+  assert.equal(failData.status, "ok");
+  const failHtml = render(h(AdminSecurityView, {
+    data: failData, shouldRun: true, initialFilter: "all", onRefresh: () => {},
+  }), "/admin/security?run=1");
+  assert.match(failHtml, /セキュリティ WARN 1 件/);
+
+  // Legitimate INFO/1 with sample is accepted
+  const infoData = await getAdminSecurity(async () => response(200, {
+    status: "all", ran: true, results: mkRows({ status: "info", count: 1, samples: ["x:ok-orphan"] }), error: null,
+  }), true);
+  assert.equal(infoData.status, "ok");
+  const infoHtml = render(h(AdminSecurityView, {
+    data: infoData, shouldRun: true, initialFilter: "all", onRefresh: () => {},
+  }), "/admin/security?run=1");
+  assert.match(infoHtml, /セキュリティ WARN はありません/);
+  assert.match(infoHtml, /x:ok-orphan/);
+});

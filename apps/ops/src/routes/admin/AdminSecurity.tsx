@@ -53,8 +53,8 @@ function hasCompleteSecurityResults(results: AdminSecurityResponse["results"]): 
       case "custom_page_dangerous_html":
         return count === 0 && status === "ok";
       case "orphan_approved_xid":
-        // A failed check is WARN/1 in both CURRENT and Hono.
-        return status === (count === 0 ? "ok" : "info") || (count === 1 && status === "warn");
+        // A failed check is WARN/1 with empty samples in both CURRENT and Hono.
+        return status === (count === 0 ? "ok" : "info") || (count === 1 && status === "warn" && samples.length === 0);
       case "public_api_leak":
       case "notification_table_mismatch":
         return count === 0 && status === "info";
