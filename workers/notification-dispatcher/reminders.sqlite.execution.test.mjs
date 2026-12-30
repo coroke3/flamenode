@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { withD1Budget } from "../shared/d1Budget.ts";
 import {
   enqueueSlotDeadlineReminders,
   REMINDER_GROUPS_SQL,
   REMINDER_INSERT_SQL,
+  REMINDER_LIMIT,
 } from "./reminders.ts";
 
 const SITE = "https://flamenode.example";
@@ -110,14 +112,16 @@ function outboxCount(sqlite, status = null) {
   );
 }
 
-test("既にenqueue済みのgroupがLIMITを占有せず、51件目以降も次回runで通知される", async () => {
+test("既にenqueue済みのgroupがLIMITを占有せず、上限超過分も次回以降のrunで通知される", async () => {
   const sqlite = createSqlite();
   seedGroups(sqlite, 60, Math.floor(Date.now() / 1000) + 3600);
   const env = { DB: d1(sqlite), NEXT_PUBLIC_SITE_URL: SITE };
 
-  assert.equal(await enqueueSlotDeadlineReminders(env), 50);
-  // 旧実装は同じ先頭50 groupを再選択し、UNIQUE違反だけで0件になっていた。
-  assert.equal(await enqueueSlotDeadlineReminders(env), 10);
+  assert.equal(REMINDER_LIMIT, 20);
+  assert.equal(await enqueueSlotDeadlineReminders(env), 20);
+  // 旧実装は同じ先頭groupを再選択し、UNIQUE違反だけで0件になっていた。
+  assert.equal(await enqueueSlotDeadlineReminders(env), 20);
+  assert.equal(await enqueueSlotDeadlineReminders(env), 20);
   assert.equal(await enqueueSlotDeadlineReminders(env), 0);
   assert.equal(outboxCount(sqlite), 60);
   sqlite.close();
@@ -187,4 +191,16 @@ test("NOT EXISTSはdedupe_key indexでSEARCHされ、insertはpartial unique ind
   assert.equal(run("a"), 1);
   assert.equal(run("b"), 0);
   sqlite.close();
+});
+
+test("withD1Budget配下でlimit=50を指定してもREMINDER_LIMITへクランプされD1予算内に収まる", async () => {
+  const sqlite = createSqlite();
+  seedGroups(sqlite, 60, Math.floor(Date.now() / 1000) + 3600);
+  const budgeted = withD1Budget({ DB: d1(sqlite), NEXT_PUBLIC_SITE_URL: SITE });
+
+  const enqueued = await enqueueSlotDeadlineReminders(budgeted, 50);
+  assert.equal(enqueued, REMINDER_LIMIT);
+  assert.equal(budgeted.d1Budget.statements, 1 + REMINDER_LIMIT);
+  assert.ok(budgeted.d1Budget.statements < 40);
+  assert.equal(outboxCount(sqlite, "pending"), REMINDER_LIMIT);
 });

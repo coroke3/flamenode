@@ -1,10 +1,17 @@
+import { D1_QUERY_SOFT_LIMIT } from "../shared/d1Budget.ts";
+
 /** Slot deadline reminder enqueue. Delivery is delegated to fast-jobs. */
 export interface ReminderEnv {
   DB: D1Database;
   NEXT_PUBLIC_SITE_URL?: string;
 }
 
-const REMINDER_LIMIT = 50;
+/**
+ * Cap per invocation below D1_QUERY_HARD_LIMIT (50) and leave headroom for
+ * fast-jobs shared cron leases, outbox recovery, and follow-up jobs under
+ * withD1Budget(env) (1 SELECT + REMINDER_LIMIT batched INSERTs <= 21 stmts).
+ */
+export const REMINDER_LIMIT = Math.min(20, D1_QUERY_SOFT_LIMIT - 1);
 const REMINDER_WINDOW_SEC = 24 * 60 * 60;
 
 type ReminderGroup = {
@@ -127,7 +134,7 @@ export const REMINDER_INSERT_SQL = `INSERT INTO notification_outbox (
         )
         ON CONFLICT DO NOTHING`;
 
-/** Maximum fifty user-scoped reminders per invocation. */
+/** Maximum REMINDER_LIMIT user-scoped reminders per invocation (bounded for D1 budget). */
 export async function enqueueSlotDeadlineReminders(
   env: ReminderEnv,
   limit = REMINDER_LIMIT,
