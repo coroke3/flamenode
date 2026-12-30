@@ -3921,3 +3921,32 @@ test("MIG-0514: timely mutation receipts preserve canonical success, guards and 
     }
   }
 });
+
+
+test("MIG-0514 U04: RH-014 rejects non-JSON content-type on HTTP 200 fail-closed before reading JSON", async () => {
+  const { fetchSlotViewerOverlay } = await import("../apps/site/src/components/EventSlotsViewerIsland.ts");
+  let jsonCalls = 0;
+  const fakePayload = {
+    authenticated: true,
+    activeX: "alice_x",
+    approvedXIds: ["alice_x"],
+    operatorOverrideAllowed: false,
+    slots: [],
+  };
+  for (const ct of ["text/html; charset=utf-8", "text/plain"]) {
+    jsonCalls = 0;
+    const res = await fetchSlotViewerOverlay("ev-1", undefined, async () => ({
+      status: 200,
+      ok: true,
+      redirected: false,
+      type: "basic",
+      headers: new Headers({ "content-type": ct }),
+      json: async () => {
+        jsonCalls += 1;
+        return fakePayload;
+      },
+    }));
+    assert.equal(res.authUnavailable, true, `non-JSON content-type ${ct} must fail closed`);
+    assert.equal(jsonCalls, 0, `json() must not be called for ${ct}`);
+  }
+});

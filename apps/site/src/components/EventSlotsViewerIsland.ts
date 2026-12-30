@@ -223,10 +223,12 @@ export async function fetchSlotViewerOverlay(
         // RH-014 returns a complete private snapshot only on HTTP 200.
         // A partial/accepted/otherwise unexpected success response is not
         // evidence of current viewer permissions, even if its JSON looks valid.
+        const contentType = response.headers?.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
         if (controller.signal.aborted || response.status !== 200 || response.ok !== true ||
             response.redirected || response.type === "opaqueredirect" ||
             response.type === "opaque" || response.type === "error" ||
-            response.headers?.get("content-range") != null) return unavailableSlotViewerOverlay();
+            response.headers?.get("content-range") != null ||
+            (contentType !== undefined && contentType !== "application/json")) return unavailableSlotViewerOverlay();
         const payload = await response.json();
         if (controller.signal.aborted) return unavailableSlotViewerOverlay();
         return parseSlotViewerOverlay(payload) ?? unavailableSlotViewerOverlay();
