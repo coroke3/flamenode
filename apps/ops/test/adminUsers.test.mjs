@@ -2989,3 +2989,58 @@ test("MIG-0731 U01/U02: unregistered admin destinations stay out of the rendered
   assert.match(alias, /href="\/admin\/users"/);
   assert.doesNotMatch(alias, /x-link-requests|aria-busy="true"/);
 });
+
+
+test("MIG-0731 Issue #958: AdminUserDetail validates and renders exact xIdsTotal and xIdsHasMore fail-closed", async () => {
+  const makeXIds = (n) => Array.from({ length: n }, (_, i) => ({
+    ...detailFixture.xIds[0],
+    id: `x_${String(i).padStart(3, "0")}`,
+    x_name: `User ${i}`,
+  }));
+
+  for (const tc of [
+    { shown: 0, total: 0, hasMore: false },
+    { shown: 2, total: 2, hasMore: false },
+    { shown: 100, total: 100, hasMore: false },
+    { shown: 100, total: 105, hasMore: true },
+  ]) {
+    const xIds = makeXIds(tc.shown);
+    const api = createAdminUsersApi(async () => response(200, {
+      ...detailFixture,
+      user: { ...detailFixture.user, active_x_user_id: xIds[0]?.id ?? null },
+      likeCount: xIds.length ? detailFixture.likeCount : 0,
+      bookmarkCount: xIds.length ? detailFixture.bookmarkCount : 0,
+      xIds,
+      xIdsTotal: tc.total,
+      xIdsHasMore: tc.hasMore,
+    }));
+    const result = await api.getUserDetail("u1");
+    assert.equal(result.status, "ok");
+    const label = linkedXCountPresentation(xIds.length, tc.total, tc.hasMore);
+    assert.deepEqual(label, { summary: `${tc.total} 件`, heading: `${tc.total}`, atLimit: tc.hasMore });
+    const html = renderToStaticMarkup(adminPageElement(AdminUserDetailContent, { data: result.data }));
+    assert.ok(html.includes(`<span class="fn-console-kv-value--bold">${tc.total} 件</span>`));
+    assert.ok(html.includes(`<h2 class="fn-console-card-title">連携 X ID (${tc.total})</h2>`));
+    assert.equal(html.includes("正確な総件数は未取得です。"), false);
+    assert.equal(
+      html.includes(`取得上限の100件を表示しています（全${tc.total}件中）。`),
+      tc.hasMore,
+    );
+  }
+
+  const hundred = makeXIds(100);
+  const invalidPayloads = [
+    { ...detailFixture, xIds: hundred, xIdsTotal: 99, xIdsHasMore: false },
+    { ...detailFixture, xIds: hundred, xIdsTotal: 100, xIdsHasMore: true },
+    { ...detailFixture, xIds: hundred, xIdsTotal: 105, xIdsHasMore: false },
+    { ...detailFixture, xIds: hundred, xIdsTotal: 100 },
+    { ...detailFixture, xIds: hundred, xIdsHasMore: false },
+    { ...detailFixture, xIds: hundred, xIdsTotal: -1, xIdsHasMore: false },
+    { ...detailFixture, xIds: hundred, xIdsTotal: 100.5, xIdsHasMore: true },
+    { ...detailFixture, xIds: hundred, xIdsTotal: Number.MAX_SAFE_INTEGER + 1, xIdsHasMore: true },
+  ];
+  for (const bad of invalidPayloads) {
+    const api = createAdminUsersApi(async () => response(200, bad));
+    assert.deepEqual(await api.getUserDetail("u1"), { status: "unavailable" });
+  }
+});

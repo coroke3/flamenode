@@ -188,6 +188,11 @@ function validUserDetail(data: AdminUserDetailResponse, id: string): boolean {
       !hasDescendingTimestamp(data.recentOnUser, row => row.created_at)) return false;
   if (!data.recentByOperator.every(row => row.actor_user_id === id) ||
       !data.recentOnUser.every(row => row.target_id === id)) return false;
+  if (data.xIdsTotal !== undefined || data.xIdsHasMore !== undefined) {
+    if (typeof data.xIdsTotal !== "number" || typeof data.xIdsHasMore !== "boolean") return false;
+    if (!Number.isSafeInteger(data.xIdsTotal) || data.xIdsTotal < data.xIds.length) return false;
+    if (data.xIdsHasMore !== (data.xIdsTotal > data.xIds.length)) return false;
+  }
   if (![data.likeCount, data.bookmarkCount].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
   // Hono's interaction query is empty without a nonempty active X identity.
   return !!data.user.active_x_user_id || (data.likeCount === 0 && data.bookmarkCount === 0);

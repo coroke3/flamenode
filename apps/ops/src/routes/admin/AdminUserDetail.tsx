@@ -52,7 +52,14 @@ function AuditRows({ rows, empty, timeline }: {
  * At the cap, distinguish a guaranteed lower bound from an exact total.
  * This is not a truncation claim: exactly 100 and more than 100 are ambiguous.
  */
-export function linkedXCountPresentation(count: number) {
+export function linkedXCountPresentation(count: number, total?: number, hasMore?: boolean) {
+  if (total !== undefined && hasMore !== undefined) {
+    return {
+      summary: `${total} 件`,
+      heading: `${total}`,
+      atLimit: hasMore,
+    };
+  }
   const atLimit = count === LINKED_X_LIMIT;
   return {
     summary: `${count} 件${atLimit ? "以上" : ""}`,
@@ -64,7 +71,8 @@ export function linkedXCountPresentation(count: number) {
 /** MIG-0731 U02a: read-only CURRENT detail fields, no role/BAN writes. */
 export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse }): React.ReactElement {
   const { user, xIds, recentVideos, linkRequests } = data;
-  const linkedX = linkedXCountPresentation(xIds.length);
+  const hasExactXTotal = data.xIdsTotal !== undefined && data.xIdsHasMore !== undefined;
+  const linkedX = linkedXCountPresentation(xIds.length, data.xIdsTotal, data.xIdsHasMore);
   return <div className="fn-public-container fn-page">
     <header className="fn-page-head">
       <OpsLink href="/admin/users">ユーザー管理へ</OpsLink>
@@ -124,7 +132,9 @@ export function AdminUserDetailContent({ data }: { data: AdminUserDetailResponse
     </section>
     <section className="fn-card fn-console-card">
       <h2 className="fn-console-card-title">連携 X ID ({linkedX.heading})</h2>
-      {linkedX.atLimit ? <p className="fn-muted">取得上限の{LINKED_X_LIMIT}件を表示しています。正確な総件数は未取得です。</p> : null}
+      {hasExactXTotal
+        ? (data.xIdsHasMore ? <p className="fn-muted">取得上限の{LINKED_X_LIMIT}件を表示しています（全{data.xIdsTotal}件中）。</p> : null)
+        : (linkedX.atLimit ? <p className="fn-muted">取得上限の{LINKED_X_LIMIT}件を表示しています。正確な総件数は未取得です。</p> : null)}
       {xIds.length === 0 ? <p className="fn-muted fn-text-sm">未連携です。</p> :
         <div className="fn-console-xid-grid">{xIds.map((x, i) =>
           <section key={x.id + "-user-xid-" + i}

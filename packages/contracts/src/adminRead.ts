@@ -133,6 +133,9 @@ export const AdminUserDetailResponseSchema = z.object({
     created_at: z.number(),
   }),
   xIds: z.array(AdminUserDetailXIdSchema),
+  /** Issue #958: exact linked X ID total & truncation flag when emitted by Hono admin-read. */
+  xIdsTotal: z.number().int().nonnegative().optional(),
+  xIdsHasMore: z.boolean().optional(),
   recentVideos: z.array(AdminUserDetailVideoSchema),
   recentByOperator: z.array(AdminUserDetailAuditRowSchema),
   recentOnUser: z.array(AdminUserDetailAuditRowSchema),
