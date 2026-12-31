@@ -55,19 +55,28 @@ function isExternalHttpsUrl(value: string): boolean {
   }
 }
 
+const encoder = new TextEncoder();
+let cachedSigningKey: { secret: string; key: Promise<CryptoKey> } | null = null;
+
+function getSigningKey(secret: string): Promise<CryptoKey> {
+  if (cachedSigningKey?.secret === secret) return cachedSigningKey.key;
+  const key = globalThis.crypto.subtle
+    .importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+    .catch((err) => {
+      if (cachedSigningKey?.key === key) cachedSigningKey = null;
+      throw err;
+    });
+  cachedSigningKey = { secret, key };
+  return key;
+}
+
 async function createSignedUrl(key: string, secret: string, nowOverride?: number): Promise<string | null> {
   const now = nowOverride ?? Math.floor(Date.now() / 1000);
   const expiresAt = (Math.floor(now / BUCKET_SECONDS) + Math.ceil(TTL_SECONDS / BUCKET_SECONDS)) * BUCKET_SECONDS;
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const cryptoKey = await getSigningKey(secret);
   const payload = [SIGNING_DOMAIN, VERSION, key, String(expiresAt)].join("\n");
   const signature = toBase64Url(
-    new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(payload))),
+    new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(payload))),
   );
   const encodedPath = key.split("/").map((segment) => encodeURIComponent(segment)).join("/");
   const query = new URLSearchParams({ v: VERSION, exp: String(expiresAt), sig: signature });
