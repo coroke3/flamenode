@@ -127,7 +127,7 @@ async function readAuditJsonBody(request: Request): Promise<AdminJsonBody> {
         if (complete) throw error;
       }
     }
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, total)));
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, total)));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed as Record<string, unknown> }
       : { kind: "invalid" };
