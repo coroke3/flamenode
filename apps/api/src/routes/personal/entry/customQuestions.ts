@@ -1,3 +1,4 @@
+import { isJsonColumnWithinBytes } from "../context.ts";
 import type { EntryCustomQuestion } from "@flamenode/contracts";
 
 // CURRENT: src/lib/video/customQuestions.ts (rowToQuestion and its parsers), src/lib/video/customQuestionAnswers.ts
@@ -31,7 +32,7 @@ export interface CustomQuestionRow {
 }
 
 function parseOptionsJson(raw: string | null | undefined): string[] {
-  if (!raw || !raw.trim()) return [];
+  if (!raw || !isJsonColumnWithinBytes(raw) || !raw.trim()) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];

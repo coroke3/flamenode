@@ -1,10 +1,12 @@
+import { isJsonColumnWithinBytes } from "../context.ts";
+
 // CURRENT: src/lib/video/slotPart.ts (resolvePartFromSlot), src/lib/video/parseEventIds.ts (parseEventPartsJson),
 // src/lib/utils/slotGroupingCore.ts (buildSlotParts). The part INDEX of a slot is computed in SQL (SLOT_PART_CTES: the
 // same chronological order, same-day, gap and consecutive sort_order rules, with window functions) so the event slots
 // (CURRENT reads them all) never travel to the Worker; this file maps that index to the configured part name.
 
 export function parseEventPartsJson(value: string | null | undefined): string[] {
-  if (!value) return [];
+  if (!value || !isJsonColumnWithinBytes(value)) return [];
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) return [];
