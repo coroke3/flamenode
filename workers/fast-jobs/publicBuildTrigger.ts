@@ -173,9 +173,14 @@ export async function checkAndTriggerPublicBuild(
   let failure: unknown;
   let status = 0;
   try {
-    const response = await fetchFn(hookUrl, { method: "POST", signal: options?.signal });
+    const response = await fetchFn(hookUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: options?.signal,
+    });
     status = response.status;
-    if (response.ok) {
+    try { void response.body?.cancel?.().catch(() => {}); } catch { /* best effort */ }
+    if (response.ok && !response.redirected && response.type !== "opaqueredirect") {
       return { decision: "trigger", triggered: true, hookFailed: false, d1_changes: 1 };
     }
   } catch (error) {
