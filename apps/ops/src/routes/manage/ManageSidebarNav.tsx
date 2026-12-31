@@ -29,7 +29,8 @@ export function ManageSidebarNav({ events, showXLinkRequests, warnActiveX, activ
   const recentIdsRef = React.useRef<string[]>([]);
   React.useEffect(() => {
     try {
-      const ids: unknown = JSON.parse(window.localStorage.getItem("flamenode:recent-manage-events") ?? "[]");
+      const raw = window.localStorage.getItem("flamenode:recent-manage-events");
+      const ids: unknown = raw && raw.length <= 8192 ? JSON.parse(raw) : [];
       const allowed = new Set(events.map(ev => ev.id));
       const recent = Array.isArray(ids) ? ids.filter((v): v is string => typeof v === "string" && allowed.has(v)).slice(0, 5) : [];
       recentIdsRef.current = recent;
