@@ -43,6 +43,7 @@
     "./queues/youtubePlaylistSyncWake": "./src/queues/youtubePlaylistSyncWake.ts",
     "./queues/youtubeSyncWake": "./src/queues/youtubeSyncWake.ts",
     "./r2Body": "./src/r2Body.ts",
+    "./slot/slot-admin-split-plan-guard": "./src/slot/slot-admin-split-plan-guard.ts",
     "./staticRebuild/types": "./src/staticRebuild/types.ts",
     "./staticRebuild/priorityCore": "./src/staticRebuild/priorityCore.ts",
     "./staticRebuild/activeLookupColumns": "./src/staticRebuild/activeLookupColumns.ts",
