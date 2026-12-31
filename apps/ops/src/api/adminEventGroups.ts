@@ -125,10 +125,14 @@ export async function searchEventGroupEventOptions(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });
     if (signal?.aborted) return { ok: false, message: SEARCH_ERROR, aborted: true };
+    if (response.redirected || response.type === "opaqueredirect") {
+      return { ok: false, message: SEARCH_ERROR };
+    }
     if (response.status === 401) return { ok: false, message: "ログインしてください。", anonymous: true };
     let payload: unknown;
     try {
