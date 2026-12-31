@@ -1,3 +1,4 @@
+import { D1BudgetExceededError } from "./d1Budget.ts";
 /**
  * Cron worker から共有する queue 実行の安全弁。
  * DB の retry 状態を持つ outbox と違い、ここは 1 回の invocation 内の
@@ -64,6 +65,7 @@ export function nextAttemptNumber(value: unknown): number {
 
 /** HTTP・D1・fetchの一時障害だけを再試行対象にする。 */
 export function isRetryableQueueError(error: unknown): boolean {
+  if (error instanceof D1BudgetExceededError) return false;
   if (error && typeof error === "object") {
     const candidate = error as {
       status?: unknown;

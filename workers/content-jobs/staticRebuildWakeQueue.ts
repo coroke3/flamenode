@@ -1,3 +1,4 @@
+import { D1BudgetExceededError } from "../shared/d1Budget.ts";
 import {
   ackAll,
   extractValidatedWakeFromBatch,
@@ -77,8 +78,13 @@ export async function handleStaticRebuildWakeQueue(
       messageCount: messages.length,
       error,
     });
-    retryAll(messages);
-    result.retryBatch = true;
+    const shouldRetry = !(error instanceof D1BudgetExceededError);
+    if (shouldRetry) {
+      retryAll(messages);
+    } else {
+      ackAll(messages);
+    }
+    result.retryBatch = shouldRetry;
     result.failed = messages.length;
     return result;
   }

@@ -1,3 +1,4 @@
+import { D1BudgetExceededError } from "../shared/d1Budget.ts";
 import {
   hasDuePendingNotifications,
   MAX_NOTIFICATION_BATCH,
@@ -69,6 +70,10 @@ export async function handleNotificationWakeQueue(
       messageCount: messages.length,
       error,
     });
-    retryAll(messages);
+    if (error instanceof D1BudgetExceededError) {
+      ackAll(messages);
+    } else {
+      retryAll(messages);
+    }
   }
 }
