@@ -8,7 +8,7 @@ import type {
 import { normalizeXId } from "@flamenode/domain/xid";
 import type { AppEnv } from "../../env.ts";
 import { resolveManageXIconUrl } from "../manage/icon.ts";
-import { parseJsonColumn } from "../personal/context.ts";
+import { isJsonColumnWithinBytes, MAX_JSON_COLUMN_BYTES, parseJsonColumn } from "../personal/context.ts";
 import { sqlNormalizeXId } from "./shared.ts";
 
 // CURRENT: app/(admin)/admin/x-link-requests/page.tsx + src/lib/admin/enrichXLinkPendingRows.ts (no video icon fallback,
@@ -18,8 +18,7 @@ import { sqlNormalizeXId } from "./shared.ts";
 export const ADMIN_XLINK_PENDING_LIMIT = 100;
 export const ADMIN_XLINK_REJECTED_LIMIT = 10;
 export const ADMIN_XLINK_AUDIT_LIMIT = 30;
-/** parse inputs above this are treated as unparsed (ZERO_1102 S2 64 KiB); CURRENT parses any size. */
-const MAX_AUDIT_PAYLOAD_CHARS = 64 * 1024;
+/** parse inputs above 64 KiB UTF-8 are treated as unparsed (ZERO_1102 S2 64 KiB); bounded in SQL and JS. */
 const LINK_TYPES = ["new_link", "existing_link", "alias"];
 
 const XUSER = ["x_name", "icon_url", "approval_status"] as const;
@@ -40,7 +39,7 @@ function stableStringify(value: unknown): string {
 
 function parseObject(raw: string | null): { ok: boolean; value: Record<string, unknown> } {
   if (!raw) return { ok: true, value: {} };
-  if (raw.length > MAX_AUDIT_PAYLOAD_CHARS) return { ok: false, value: {} };
+  if (!isJsonColumnWithinBytes(raw)) return { ok: false, value: {} };
   try {
     const value = JSON.parse(raw) as unknown;
     if (value && typeof value === "object" && !Array.isArray(value)) return { ok: true, value: value as Record<string, unknown> };
@@ -116,18 +115,32 @@ export const adminXLinkRequestsRoutes = new Hono<AppEnv>().get("/", async (c) =>
     .first<{ pending: string | null; rejected: string | null }>();
   const audit = await db
     .prepare(
-      `SELECT id, table_name, operation, target_id, before_json, after_json, created_at FROM audit_logs
+      `SELECT id, table_name, operation, target_id,
+         CASE WHEN before_json IS NOT NULL AND (typeof(before_json) <> 'text' OR length(CAST(before_json AS BLOB)) > ?) THEN 1 ELSE 0 END AS before_oversized,
+         CASE WHEN typeof(before_json) = 'text' AND length(CAST(before_json AS BLOB)) <= ? THEN before_json END AS before_json,
+         CASE WHEN after_json IS NOT NULL AND (typeof(after_json) <> 'text' OR length(CAST(after_json AS BLOB)) > ?) THEN 1 ELSE 0 END AS after_oversized,
+         CASE WHEN typeof(after_json) = 'text' AND length(CAST(after_json AS BLOB)) <= ? THEN after_json END AS after_json,
+         created_at
+       FROM audit_logs
        WHERE table_name IN ('x_identity_requests', 'x_user_account_links', 'x_users')
          AND operation IN ('UPDATE', 'CREATE', 'DELETE')
        ORDER BY created_at DESC LIMIT ?`,
     )
-    .bind(ADMIN_XLINK_AUDIT_LIMIT)
+    .bind(
+      MAX_JSON_COLUMN_BYTES,
+      MAX_JSON_COLUMN_BYTES,
+      MAX_JSON_COLUMN_BYTES,
+      MAX_JSON_COLUMN_BYTES,
+      ADMIN_XLINK_AUDIT_LIMIT,
+    )
     .all<{
       id: string;
       table_name: string;
       operation: string;
       target_id: string | null;
+      before_oversized: number;
       before_json: string | null;
+      after_oversized: number;
       after_json: string | null;
       created_at: number;
     }>();
@@ -167,7 +180,10 @@ export const adminXLinkRequestsRoutes = new Hono<AppEnv>().get("/", async (c) =>
     operation: row.operation,
     target_id: row.target_id,
     created_at: row.created_at,
-    changedKeys: auditChangedKeys(row.before_json, row.after_json).slice(0, 6),
+    changedKeys:
+      row.before_oversized === 1 || row.after_oversized === 1
+        ? []
+        : auditChangedKeys(row.before_json, row.after_json).slice(0, 6),
   }));
   const body: AdminXLinkRequestsResponse = {
     pending,
