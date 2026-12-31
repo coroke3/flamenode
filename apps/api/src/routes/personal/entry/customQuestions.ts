@@ -30,8 +30,10 @@ export interface CustomQuestionRow {
   visibility: string | null;
 }
 
+const MAX_OPTIONS_JSON_CHARS = 65_536;
+
 function parseOptionsJson(raw: string | null | undefined): string[] {
-  if (!raw || !raw.trim()) return [];
+  if (!raw || raw.length > MAX_OPTIONS_JSON_CHARS || !raw.trim()) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
