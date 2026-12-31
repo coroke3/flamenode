@@ -603,18 +603,23 @@ async function bindOneRequest(
       .bind(now, request.id, request.slot_bind_updated_at, request.slot_bind_attempt_count),
     env.DB.prepare(assertChanges(1)),
   ];
-  const eventIds = [...new Set(rows.map((row) => row.event_id))];
   const byEvent = new Map<string, SlotRow[]>();
   for (const row of rows) {
     const eventRows = byEvent.get(row.event_id) ?? [];
     eventRows.push(row);
     byEvent.set(row.event_id, eventRows);
   }
-  let bound = 0;
+  // Fixed overhead per batch: 2 (request CAS + assert) + 1 (queue) + 2 (audit + assert) = 5.
+  // Each slot chunk adds 2 statements (UPDATE + assertChanges). Cap chunks so total statements
+  // never exceed X_ID_SLOT_BIND_RECOVERY_BATCH_RESERVE (<= D1_QUERY_SOFT_LIMIT).
+  const maxChunks = Math.max(1, Math.floor((X_ID_SLOT_BIND_RECOVERY_BATCH_RESERVE - 5) / 2));
+  const selectedRows: SlotRow[] = [];
+  let chunkCount = 0;
   for (const eventRows of byEvent.values()) {
+    if (chunkCount >= maxChunks) break;
     for (
       let offset = 0;
-      offset < eventRows.length;
+      offset < eventRows.length && chunkCount < maxChunks;
       offset += X_ID_SLOT_BIND_RECOVERY_MAX_ATOMIC_ROWS
     ) {
       const chunk = eventRows.slice(
@@ -625,14 +630,17 @@ async function bindOneRequest(
         buildSlotUpdateStatement(env, chunk, request, identity, now),
         env.DB.prepare(assertChanges(chunk.length)),
       );
-      bound += chunk.length;
+      selectedRows.push(...chunk);
+      chunkCount += 1;
     }
   }
+  const bound = selectedRows.length;
+  const eventIds = [...new Set(selectedRows.map((row) => row.event_id))];
   const queue = buildQueueStatement(env, eventIds, request, now);
   if (queue) statements.push(queue);
   statements.push(
-    buildAuditStatement(env, request, rows, identity.bindTargetXUserId, now, attemptAfter),
-    env.DB.prepare(assertChanges(rows.length + 1)),
+    buildAuditStatement(env, request, selectedRows, identity.bindTargetXUserId, now, attemptAfter),
+    env.DB.prepare(assertChanges(selectedRows.length + 1)),
   );
   const results = await env.DB.batch(statements);
   for (const result of results) recordD1Changes(metrics, result);
