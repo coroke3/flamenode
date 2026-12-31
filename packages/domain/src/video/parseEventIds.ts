@@ -11,8 +11,10 @@ export function parseEventIdsFromForm(formData: FormData): string[] {
   );
 }
 
+const MAX_EVENT_PARTS_JSON_CHARS = 65_536;
+
 export function parseEventPartsJson(value: string | null | undefined): string[] {
-  if (!value) return [];
+  if (!value || value.length > MAX_EVENT_PARTS_JSON_CHARS) return [];
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) return [];

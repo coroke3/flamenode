@@ -317,11 +317,13 @@ export function serializeGeneralEditableFields(
   return ordered.length > 0 ? ordered.join(",") : "";
 }
 
+const MAX_GENERAL_EDIT_POLICY_CHARS = 65_536;
+
 export function parseGeneralEditableFields(
   value: string | null | undefined,
 ): Set<GeneralEditableFieldKey> {
   const out = new Set<GeneralEditableFieldKey>();
-  if (!value) return out;
+  if (!value || value.length > MAX_GENERAL_EDIT_POLICY_CHARS) return out;
   let parts: string[] = value.split(",");
   const trimmedValue = value.trim();
   if (trimmedValue.startsWith("[")) {
@@ -369,10 +371,10 @@ function normalizePolicyFieldList(value: unknown): GeneralEditableFieldKey[] | n
 export function parseGeneralEditablePolicyV2(
   value: string | null | undefined,
 ): GeneralEditablePolicyV2 | null {
-  if (!value?.trim()) return null;
+  if (!value || value.length > MAX_GENERAL_EDIT_POLICY_CHARS || !value.trim()) return null;
   try {
     const parsed = JSON.parse(value) as Record<string, unknown>;
-    if (!parsed || parsed.version !== 2) return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.version !== 2) return null;
     if (parsed.fallback !== "inherit" && parsed.fallback !== "deny") return null;
     const allow = normalizePolicyFieldList(parsed.allow);
     const deny = normalizePolicyFieldList(parsed.deny);
