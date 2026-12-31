@@ -58,6 +58,7 @@ export function createOpsApi(fetchFn: FetchLike = (input, init) => fetch(input, 
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal: requestSignal(signal),
     });
@@ -66,6 +67,7 @@ export function createOpsApi(fetchFn: FetchLike = (input, init) => fetch(input, 
     async getSummary(signal) {
       try {
         const response = await get("/api/account/summary", signal);
+        if (response.redirected || response.type === "opaqueredirect") return { status: "unavailable" };
         if (response.status !== 200) return { status: "unavailable" };
         return parseAccountSummary(await response.json());
       } catch {
@@ -75,6 +77,7 @@ export function createOpsApi(fetchFn: FetchLike = (input, init) => fetch(input, 
     async checkManageNavigation(signal) {
       try {
         const response = await get("/api/manage/navigation", signal);
+        if (response.redirected || response.type === "opaqueredirect") return "unavailable";
         if (response.status === 401) return "anonymous";
         if (response.status === 403) {
           const body: unknown = await response.json();

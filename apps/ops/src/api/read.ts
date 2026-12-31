@@ -53,10 +53,12 @@ export async function getJson<T>(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: { accept: "application/json" },
       signal,
     });
     if (signal?.aborted) return { status: "unavailable" };
+    if (response.redirected || response.type === "opaqueredirect") return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 404) return { status: "notFound" };
     if (response.status === 501) return { status: "unsupported" };
