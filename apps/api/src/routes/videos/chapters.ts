@@ -188,7 +188,7 @@ async function loadManaged(
     }
     return { chapter: loaded.chapter, video: loaded.video };
   } catch (error) {
-    console.error("[chapter] read failed", error);
+    console.error("[chapter] read failed");
     return { response: fail(c, 500, CHAPTER_FAILURE_MESSAGE) };
   }
 }
@@ -247,7 +247,7 @@ function createChapterHandler() {
     try {
       video = await loadVideo(c.env.DB, videoId, "[]");
     } catch (error) {
-      console.error("[chapter] video read failed", error);
+      console.error("[chapter] video read failed");
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     if (!video) return fail(c, 404, VIDEO_NOT_FOUND_MESSAGE);
@@ -301,7 +301,7 @@ function createChapterHandler() {
         ],
       });
     } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+      console.error("[chapter] atomic mutation failed");
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: ChapterActionResult = { ok: true, chapterId: id, pendingPublicReflection: true };
@@ -372,7 +372,7 @@ function updateChapterHandler() {
         ],
       });
     } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+      console.error("[chapter] atomic mutation failed");
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: ChapterActionResult = {
@@ -431,7 +431,7 @@ function deleteChapterHandler() {
         ],
       });
     } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+      console.error("[chapter] atomic mutation failed");
       return fail(c, 500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: ChapterActionResult = {
@@ -480,7 +480,7 @@ function bulkChaptersHandler() {
         return bulkFail(403, "この動画のチャプター一括登録権限がありません。");
       }
     } catch (error) {
-      console.error("[chapter] read failed", error);
+      console.error("[chapter] read failed");
       return bulkFail(500, CHAPTER_FAILURE_MESSAGE);
     }
     if (video.visibility_status !== "public") {
@@ -583,7 +583,7 @@ function bulkChaptersHandler() {
         })),
       });
     } catch (error) {
-      console.error("[chapter] atomic mutation failed", error);
+      console.error("[chapter] atomic mutation failed");
       return bulkFail(500, CHAPTER_FAILURE_MESSAGE);
     }
     const body: BulkChapterActionResult = {
