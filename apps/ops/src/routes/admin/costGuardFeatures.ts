@@ -8,8 +8,10 @@ export const WRITE_FEATURE_KEYS=[
 "admin_static_rebuild","admin_video_collab_permissions","admin_legacy_import","admin_spreadsheet","manage_event_update","manage_event_archive",
 "manage_slot_create","manage_slot_update","manage_slot_delete","manage_event_staff","manage_video_status",
 ] as const;
+const MAX_COST_FEATURES_CHARS = 16_384;
 export function parseCostFeatures(raw:string|null):{features:string[];malformed:boolean}{
   if(!raw)return {features:[],malformed:false};
+  if(raw.length>MAX_COST_FEATURES_CHARS)return {features:[],malformed:true};
   try{
     const value:unknown=JSON.parse(raw);
     if(!Array.isArray(value)||value.length>100||!value.every(v=>typeof v==="string"&&WRITE_FEATURE_KEYS.some(k=>k===v)))

@@ -15,6 +15,7 @@ export function NotificationPayloadButton({ payload }: { payload: string }): Rea
     triggerRef.current?.focus();
   }, []);
   const pretty = React.useMemo(() => {
+    if (payload.length > 65_536) return payload;
     try {
       return JSON.stringify(JSON.parse(payload), null, 2);
     } catch {

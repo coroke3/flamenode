@@ -301,8 +301,15 @@ export function summarizeNotificationPayload(
   videoId?: string;
   eventId?: string;
 } {
+  if (typeof payloadJson !== "string" || payloadJson.length === 0 || payloadJson.length > 65_536) {
+    return { preview: "—", fullContent: "—" };
+  }
   try {
-    const obj = JSON.parse(payloadJson) as Record<string, unknown>;
+    const parsed = JSON.parse(payloadJson) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { preview: "—", fullContent: "—" };
+    }
+    const obj = parsed as Record<string, unknown>;
     const content =
       typeof obj.content === "string" ? obj.content.trim() : "";
     const firstLine = content.split("\n").find((line) => line.trim()) ?? "";
