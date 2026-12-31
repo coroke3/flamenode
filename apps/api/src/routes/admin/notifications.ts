@@ -55,6 +55,9 @@ export const NOTIFICATION_OUTBOX_COLUMNS = [
   "created_at",
 ] as const;
 const COLUMN_LIST = NOTIFICATION_OUTBOX_COLUMNS.map((column) => `"${column}"`).join(", ");
+const FORCE_SELECT_COLUMNS = NOTIFICATION_OUTBOX_COLUMNS.filter((column) => column !== "payload_json")
+  .map((column) => `"${column}"`)
+  .join(", ");
 
 type OutboxRow = Record<(typeof NOTIFICATION_OUTBOX_COLUMNS)[number], unknown> & {
   id: string;
@@ -216,6 +219,7 @@ adminNotificationRoutes.post("/:id/cancel", async (c) => {
 });
 
 const MAX_PAYLOAD_BYTES = 8 * 1024;
+const MAX_RAW_PAYLOAD_BYTES = MAX_PAYLOAD_BYTES * 2;
 const OPS_WEBHOOK_TARGETS = ["account", "event", "system"];
 
 /** CURRENT validateNotificationPayload (src/lib/notifications/format.ts), thrown as in prepareNotification. */
@@ -252,16 +256,30 @@ adminNotificationRoutes.post("/:id/force-resend", async (c) => {
   const id = c.req.param("id").trim();
   if (!id || id.length > 128) return respond(c, 400, { ok: false, message: "idが不正です。" });
   // The recipient existence check is folded into the source read (one D1 read).
+  // Bound payload_json bytes at SQL and before JSON.parse so an oversized row cannot exhaust Worker CPU.
   const found = await c.env.DB
     .prepare(
-      `SELECT ${COLUMN_LIST},
+      `SELECT ${FORCE_SELECT_COLUMNS},
+         CASE WHEN typeof(payload_json) = 'text' AND length(CAST(payload_json AS BLOB)) <= ? THEN payload_json END AS payload_json,
+         CASE WHEN length(CAST(payload_json AS BLOB)) > ? THEN 1 ELSE 0 END AS _payload_too_large,
          (SELECT 1 FROM "user" WHERE "user".id = trim(notification_outbox.recipient_user_id)) AS _recipient_exists
        FROM notification_outbox WHERE id = ? LIMIT 1`,
     )
-    .bind(id)
-    .first<OutboxRow & { _recipient_exists: number | null }>();
+    .bind(MAX_RAW_PAYLOAD_BYTES, MAX_RAW_PAYLOAD_BYTES, id)
+    .first<OutboxRow & { _recipient_exists: number | null; _payload_too_large: number | null }>();
   if (!found) return respond(c, 404, { ok: false, message: "通知が見つかりません。" });
-  const { _recipient_exists, ...source } = found;
+  const { _recipient_exists, _payload_too_large, ...source } = found;
+
+  if (
+    _payload_too_large === 1 ||
+    (typeof source.payload_json === "string" && new TextEncoder().encode(source.payload_json).byteLength > MAX_RAW_PAYLOAD_BYTES)
+  ) {
+    console.error("[notification-admin] force-resend payload rejected");
+    return respond(c, 400, { ok: false, message: `通知 payload が不正です: payload が ${MAX_PAYLOAD_BYTES} バイトを超えています` });
+  }
+  if (typeof source.payload_json !== "string") {
+    return respond(c, 400, { ok: false, message: "payloadを解析できません。" });
+  }
 
   let payload: unknown;
   try {
