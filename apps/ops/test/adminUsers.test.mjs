@@ -407,7 +407,8 @@ test("MIG-0731 U01: admin tab navigation preserves q/status only where CURRENT d
   assert.match(html, /view=discord&amp;q=A%26B&amp;status=banned/);
   assert.match(html, /view=xid&amp;q=A%26B/);
   assert.match(html, /view=permissions/);
-  assert.doesNotMatch(html, /\/admin\/(?:x-link-requests|x-id-merges)/);
+  assert.match(html, /\/admin\/x-id-merges/);
+  assert.doesNotMatch(html, /\/admin\/x-link-requests/);
 });
 
 const detailFixture = {
@@ -2981,7 +2982,8 @@ test("MIG-0731 U01/U02: unregistered admin destinations stay out of the rendered
       React.createElement(AdminUserTabs, { userId: "u_alice", active: "detail" }),
     ),
   ));
-  assert.doesNotMatch(tabs, /\/admin\/(?:x-link-requests|x-id-merges|audit)|X ID連携申請|X ID統合申請|操作履歴/);
+  assert.match(tabs, /\/admin\/x-id-merges/);
+  assert.doesNotMatch(tabs, /\/admin\/(?:x-link-requests|audit)|X ID連携申請|操作履歴/);
   assert.match(tabs, /href="\/admin\/users\/u_alice\/edit"/);
   const alias = renderToStaticMarkup(React.createElement(MemoryRouter, { initialEntries: ["/admin/users?view=links"] },
     React.createElement(AdminUsers),

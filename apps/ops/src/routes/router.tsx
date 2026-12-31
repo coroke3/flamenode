@@ -17,6 +17,7 @@ import { AdminUserDetail } from "./admin/AdminUserDetail.js";
 import { AdminUserEdit } from "./admin/AdminUserEdit.js";
 import { AdminUsers } from "./admin/AdminUsers.js";
 import { AdminWorkers } from "./admin/AdminWorkers.js";
+import { AdminXIdMerges } from "./admin/AdminXIdMerges.js";
 import { AnnouncementCreatePage, AnnouncementEditPage } from "./admin/AnnouncementEditor.js";
 import { AnnouncementsPage } from "./admin/Announcements.js";
 import { EventGroupCreatePage, EventGroupEditPage } from "./admin/EventGroupEdit.js";
@@ -120,6 +121,7 @@ export function OpsRoutes({ api }: { api: OpsApi }): React.ReactElement {
               <Route path="users" element={<AdminUsers />} />
               <Route path="users/:id" element={<AdminUserDetail />} />
               <Route path="users/:id/edit" element={<AdminUserEdit />} />
+              <Route path="x-id-merges" element={<AdminXIdMerges />} />
               <Route path="moderation" element={<AdminModeration readOnly />} />
               <Route path="permissions/simulator" element={<PermissionSimulator />} />
               <Route path="announcements" element={<AnnouncementsPage />} />
