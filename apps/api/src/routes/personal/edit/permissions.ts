@@ -26,8 +26,10 @@ export const personalEditPermissionsRoutes = new Hono<AppEnv>().get("/:id/permis
   if (!video) return c.json({ error: "not_found" }, 404);
 
   const queries = c.req.queries("privileged");
+  const hasDuplicatePrivilegeQuery = (queries?.length ?? 0) > 1;
   const rawRequestedMode = (queries?.length === 1 ? queries[0] : undefined)?.trim();
-  const hasExplicitPrivilegeMode = Boolean(rawRequestedMode);
+  // Repeated ?privileged= queries must fail closed at "normal" without auto-escalating to admin/event.
+  const hasExplicitPrivilegeMode = hasDuplicatePrivilegeQuery || Boolean(rawRequestedMode);
   const requestedMode = normalizePrivilegeMode(rawRequestedMode);
 
   const context = buildAccessContext({ userId: user.id, video, approvedXIds, data });
