@@ -200,12 +200,27 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
     .prepare(editStatementSql("form", formExtra()))
     .bind(id, approvedIdsJson(approvedXIds), now, offset)
     .all<{ k: string; j: string | null }>();
-  const arms = parseDataRows(results, MAX_FORM_ROWS);
-  const data = editDataOf(arms);
+  const FORM_ACCESS_ARMS = new Set([
+    "video",
+    "vevent",
+    "etitle",
+    "member",
+    "staff",
+    "mine",
+    "pol_event",
+    "pol_sys",
+    "collab",
+    "x",
+    "sw",
+  ]);
+  const accessRows = results.filter((row) => FORM_ACCESS_ARMS.has(row.k));
+  const accessArms = parseDataRows(accessRows, MAX_FORM_ROWS);
+  const data = editDataOf(accessArms);
   const video = data.video;
   if (!video) return c.json({ error: "not_found" }, 404);
 
   // The same gate as GET /api/personal/edit/:id: the page renders the form only for kind "edit".
+  // Short-circuit unauthorized callers before JSON.parse of up to ~1,200 option/stage rows.
   const requested = c.req.queries("privileged");
   const decision = decideEditPage({
     userRole: user.role,
@@ -218,6 +233,8 @@ export const personalEditFormOptionsRoutes = new Hono<AppEnv>().get("/:id/form-o
     return c.json({ kind: "no_access" } satisfies EditFormOptionsResponse);
   }
 
+  const optionRows = results.filter((row) => !FORM_ACCESS_ARMS.has(row.k));
+  const arms = parseDataRows(optionRows, MAX_FORM_ROWS - accessRows.length);
   const accepting = armOf<OptionRow>(arms, "acc");
   // ALL attached events come first on page 0 (so a byte cut never drops them), each exactly once. Accepting rows that are
   // attached are skipped on every page (they are on page 0 already), so no page repeats them and offset accounting has no gaps.
