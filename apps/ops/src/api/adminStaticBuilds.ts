@@ -49,10 +49,11 @@ export async function postAdminOp(
 ): Promise<AdminMutationResult> {
   try {
     const response = await fetchFn("/api/admin/" + path, {
-      method: "POST", cache: "no-store", credentials: "same-origin",
+      method: "POST", redirect: "error", cache: "no-store", credentials: "same-origin",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (response.redirected || response.type === "opaqueredirect") return { status: "unavailable" };
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
     // The two redirect-equivalent actions return explicit outcome fields, including
