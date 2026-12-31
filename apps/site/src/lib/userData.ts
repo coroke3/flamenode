@@ -117,6 +117,16 @@ async function loadPages(
   artifactPageSize: number,
 ): Promise<Map<number, StaticUserVideoPage>> {
   const pages = new Map<number, StaticUserVideoPage>();
+  if (
+    !Number.isSafeInteger(total) ||
+    total <= 0 ||
+    !Number.isSafeInteger(artifactPageSize) ||
+    artifactPageSize <= 0 ||
+    !Number.isSafeInteger(STATIC_USER_MAX_PAGES) ||
+    STATIC_USER_MAX_PAGES < 2
+  ) {
+    return pages;
+  }
   const last = Math.min(STATIC_USER_MAX_PAGES, Math.ceil(total / artifactPageSize));
   for (let page = 2; page <= last; page += 1) {
     const payload = await source.page(id, section, page);

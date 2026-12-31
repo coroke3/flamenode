@@ -33,16 +33,50 @@ export function snapshotAccessFromEnv(env: Record<string, string | undefined> = 
         // this filesystem adapter must not allow a malformed key or symlink to escape the root.
         if (!key || path.isAbsolute(key) || key.includes("\\") || key.includes("\0")) return null;
         const file = path.resolve(root, key);
-        if (!isInsideSnapshotRoot(root, file) || !fs.existsSync(file)) return null;
+        if (!isInsideSnapshotRoot(root, file)) return null;
 
         // Resolve symlinks before reading: a snapshot entry must never dereference a file
         // outside the snapshot root, even if its lexically normalized path looks safe.
-        realRoot ??= fs.realpathSync(root);
-        const actualFile = fs.realpathSync(file);
-        if (!isInsideSnapshotRoot(realRoot, actualFile) || !fs.statSync(actualFile).isFile()) {
+        const MAX_SNAPSHOT_FILE_BYTES = 8 * 1024 * 1024;
+        let actualFile: string;
+        try {
+          realRoot ??= fs.realpathSync(root);
+          actualFile = fs.realpathSync(file);
+        } catch (error) {
+          if (error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT") {
+            return null;
+          }
+          throw error;
+        }
+        if (!isInsideSnapshotRoot(realRoot, actualFile)) {
           return null;
         }
-        return new Uint8Array(fs.readFileSync(actualFile));
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+        let fd: number;
+        try {
+          fd = fs.openSync(actualFile, openFlags);
+        } catch (error) {
+          if (error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT") {
+            return null;
+          }
+          throw error;
+        }
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile() || stat.size > MAX_SNAPSHOT_FILE_BYTES) {
+            return null;
+          }
+          const buf = Buffer.allocUnsafe(stat.size);
+          let offset = 0;
+          while (offset < stat.size) {
+            const bytesRead = fs.readSync(fd, buf, offset, stat.size - offset, offset);
+            if (bytesRead <= 0) break;
+            offset += bytesRead;
+          }
+          return new Uint8Array(buf.buffer, buf.byteOffset, offset);
+        } finally {
+          fs.closeSync(fd);
+        }
       },
     },
     options: { manifest: JSON.parse(fs.readFileSync(manifestFile, "utf-8")), generation },
