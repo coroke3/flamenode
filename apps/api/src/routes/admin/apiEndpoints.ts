@@ -115,8 +115,8 @@ async function setPublicApi(
       )
       .bind(eventId)
       .first<EventRow>();
-  } catch (error) {
-    console.error("[api-endpoints] preflight read failed", error);
+  } catch {
+    console.error("[api-endpoints] preflight read failed (D1 unavailable)");
     return failure(c, 500, API_ENDPOINT_FAILURE_MESSAGE);
   }
   const activationCheck = validateEventForApiActivation(before, enabled);
@@ -150,8 +150,8 @@ async function setPublicApi(
         },
       ],
     });
-  } catch (error) {
-    console.error("[api-endpoints] atomic mutation failed", error);
+  } catch {
+    console.error("[api-endpoints] atomic mutation failed (D1/audit unavailable)");
     return failure(c, 500, API_ENDPOINT_FAILURE_MESSAGE);
   }
 
