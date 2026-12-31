@@ -91,7 +91,10 @@ function estimateDelimitedSourceRows(text: string): number {
   return Math.max(0, lines.length - 1);
 }
 
-function estimateSourceRows(name: string, text: string): number | null {
+const MAX_ESTIMATE_TEXT_CHARS = 2 * 1024 * 1024;
+
+export function estimateSourceRows(name: string, text: string): number | null {
+  if (text.length > MAX_ESTIMATE_TEXT_CHARS) return null;
   try {
     if (/\.json$/i.test(name)) return estimateJsonSourceRows(text);
     if (/\.(csv|tsv)$/i.test(name)) return estimateDelimitedSourceRows(text);
