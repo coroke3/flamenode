@@ -23,6 +23,7 @@ export async function send<T extends { ok: boolean }>(
   try {
     response = await fetchFn(path, {
       method,
+      redirect: "error",
       credentials: "same-origin",
       cache: "no-store",
       headers,
@@ -31,6 +32,8 @@ export async function send<T extends { ok: boolean }>(
   } catch {
     return { status: "unavailable" };
   }
+  if (response.redirected || response.type === "opaqueredirect") return { status: "unavailable" };
+  if (response.status === 401) return { status: "anonymous" };
 
   let value: unknown;
   try {
