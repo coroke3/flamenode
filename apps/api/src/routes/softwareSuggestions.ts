@@ -209,7 +209,7 @@ softwareSuggestionsRoutes.get("/", async (c) => {
       }
     }
   } catch (error) {
-    console.error("[software-suggestions] query failed", error);
+    console.error("[software-suggestions] query failed");
     return databaseUnavailable();
   }
 

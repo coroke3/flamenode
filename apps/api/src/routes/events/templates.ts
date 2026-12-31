@@ -220,7 +220,7 @@ eventTemplateRoutes.delete("/:id", async (c) => {
       ],
     });
   } catch (error) {
-    console.error("[event-template-admin] operation failed", error);
+    console.error("[event-template-admin] operation failed");
     return result(c, isAssertionConflict(error) ? 409 : 500, {
       ok: false,
       message: EVENT_TEMPLATE_FAILURE_MESSAGE,

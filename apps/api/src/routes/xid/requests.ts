@@ -69,7 +69,7 @@ export function createXIdRequestRoutes(guard: MiddlewareHandler<AppEnv>): Hono<A
     try {
       return respond(c, await requestXIdLinkCore(c.get("db"), contextOf(c), parsed.data));
     } catch (error) {
-      console.error("[xid] requestXIdLink failed", error);
+      console.error("[xid] requestXIdLink failed");
       return fail(c, `申請を保存できませんでした。${UNAVAILABLE_MESSAGE}`, 503);
     }
   });
@@ -82,7 +82,7 @@ export function createXIdRequestRoutes(guard: MiddlewareHandler<AppEnv>): Hono<A
     try {
       return respond(c, await cancelXIdLinkRequestCore(c.get("db"), contextOf(c), requestId));
     } catch (error) {
-      console.error("[xid] cancelXIdLinkRequest failed", error);
+      console.error("[xid] cancelXIdLinkRequest failed");
       return fail(c, `申請の取り下げに失敗しました。${UNAVAILABLE_MESSAGE}`, 503);
     }
   });
@@ -99,7 +99,7 @@ export function createXIdRequestRoutes(guard: MiddlewareHandler<AppEnv>): Hono<A
         await requestXIdMergeRevertCore(c.get("db"), contextOf(c), parsed.data.parent_request_id.trim()),
       );
     } catch (error) {
-      console.error("[xid] requestXIdMergeRevert failed", error);
+      console.error("[xid] requestXIdMergeRevert failed");
       return fail(c, `差し戻し申請を保存できませんでした。${UNAVAILABLE_MESSAGE}`, 503);
     }
   });
