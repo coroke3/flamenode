@@ -145,6 +145,7 @@ import {
   type PublicVisibilityFenceEntityType,
 } from "../shared/publicVisibilityManifest.ts";
 import { abortGuard } from "../shared/abort.ts";
+import { safeErrorSummary } from "../shared/safeLog.ts";
 import {
   deleteStaticArtifacts,
   recordStaticArtifacts,
@@ -1113,9 +1114,13 @@ export async function ensureDailyTopNostalgicShuffle(
     }
     return 0;
   } catch (error) {
-    console.error("[ensureDailyTopNostalgicShuffle] failed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    try {
+      console.error("[ensureDailyTopNostalgicShuffle] failed", {
+        error: safeErrorSummary(error),
+      });
+    } catch {
+      // Diagnostic sink failure must not mask the bounded fallback return.
+    }
     return 0;
   }
 }
