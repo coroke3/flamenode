@@ -43,8 +43,11 @@ function parseVisibility(value: unknown): CustomQuestionVisibility {
 function normalizeQuestionKey(raw: unknown): string {
   return typeof raw === "string" ? raw.trim().replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) : "";
 }
+const MAX_OPTIONS_JSON_CHARS = 65_536;
+const MAX_EVENT_TEMPLATE_SNAPSHOT_CHARS = 256 * 1024;
+
 function parseOptionsJson(raw: string | null | undefined): string[] {
-  if (!raw || !raw.trim()) return [];
+  if (!raw || raw.length > MAX_OPTIONS_JSON_CHARS || !raw.trim()) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -310,11 +313,14 @@ export function snapshotFromEvent(
 export function parseEventTemplateSnapshot(
   raw: string,
 ): EventTemplateSnapshot | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_EVENT_TEMPLATE_SNAPSHOT_CHARS) {
+    return null;
+  }
   try {
     const parsed = JSON.parse(raw) as EventTemplateSnapshot & {
       custom_question_definitions?: unknown;
     };
-    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     if (
       !isEventTemplateEventType(parsed.event_type) ||
       !isEventTemplateSlotType(parsed.slot_type)

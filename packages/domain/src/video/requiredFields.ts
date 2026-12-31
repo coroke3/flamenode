@@ -154,6 +154,7 @@ export function parseRequiredVideoFields(
 ): OptionalRequiredVideoField[] {
   let parsed: unknown = raw;
   if (typeof raw === "string") {
+    if (raw.length > 16_384) return [];
     const trimmed = raw.trim();
     if (!trimmed) return [];
     try {
@@ -237,6 +238,7 @@ export function isRequiredVideoFieldFilled(
     if (!isFilledText(raw)) return false;
     const trimmed = String(raw).trim();
     if (trimmed === "[]" || trimmed === "{}" || trimmed === "null") return false;
+    if (trimmed.length > 32_768) return true;
     try {
       const parsed = JSON.parse(trimmed) as unknown;
       if (Array.isArray(parsed)) return parsed.length > 0;
