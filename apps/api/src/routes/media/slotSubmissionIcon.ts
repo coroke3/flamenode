@@ -154,8 +154,8 @@ export async function probeSlotSubmissionIcon(
     row = await env.DB.prepare(SLOT_SUBMISSION_ICON_LOOKUP_SQL)
       .bind(slotId)
       .first<SlotSubmissionIconLookupRow>();
-  } catch (error) {
-    console.error("[slot-submission-icon] D1 lookup failed", error);
+  } catch {
+    console.error("[slot-submission-icon] D1 lookup failed");
     return { kind: "unavailable" };
   }
 
@@ -240,8 +240,8 @@ export async function serveSlotSubmissionIconRow(
   let obj: R2ObjectBody | null;
   try {
     obj = await env.BUCKET.get(r2Key);
-  } catch (error) {
-    console.error("[slot-submission-icon] R2 read failed", error);
+  } catch {
+    console.error("[slot-submission-icon] R2 read failed");
     return mediaUnavailableResponse("Media storage unavailable");
   }
   if (!obj) return mediaNotFoundResponse();
@@ -252,9 +252,14 @@ export async function serveSlotSubmissionIconRow(
     return mediaNotFoundResponse();
   }
 
+  const etag = typeof obj.httpEtag === "string" && obj.httpEtag.length > 0 && !/[\r\n\x00-\x1F\x7F]/.test(obj.httpEtag) ? obj.httpEtag : null;
+  if (!etag) {
+    await cancelR2BodyBestEffort(obj);
+    return mediaNotFoundResponse();
+  }
   const headers = new Headers();
   headers.set("content-type", contentType);
-  headers.set("etag", obj.httpEtag);
+  headers.set("etag", etag);
   headers.set("cache-control", cacheControl);
   headers.set("x-content-type-options", "nosniff");
   const response = new Response(obj.body, { headers });

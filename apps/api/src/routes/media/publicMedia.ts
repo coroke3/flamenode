@@ -298,16 +298,22 @@ export async function servePublicMedia(
     return new Response("Not found", { status: 404 });
   }
 
+  const etag = typeof obj.httpEtag === "string" && obj.httpEtag.length > 0 && !/[\r\n\x00-\x1F\x7F]/.test(obj.httpEtag) ? obj.httpEtag : null;
+  if (!etag) {
+    await cancelR2BodyBestEffort(obj);
+    return new Response("Not found", { status: 404 });
+  }
+  const normalizedEtag = etag.replace(/^W\//, "");
   const headers = new Headers();
   headers.set("content-type", contentType);
-  headers.set("etag", obj.httpEtag);
+  headers.set("etag", etag);
   headers.set("cache-control", PUBLIC_MEDIA_CACHE_CONTROL);
   headers.set("x-content-type-options", "nosniff");
   if (
     ifNoneMatch &&
     ifNoneMatch.split(",").some((candidate) => {
       const normalized = candidate.trim();
-      return normalized === "*" || normalized.replace(/^W\//, "") === obj.httpEtag;
+      return normalized === "*" || normalized.replace(/^W\//, "") === normalizedEtag;
     })
   ) {
     // ACL・MIME・サイズ検証の後にだけ304を返す。非公開化後のcache bypassを防ぐ。

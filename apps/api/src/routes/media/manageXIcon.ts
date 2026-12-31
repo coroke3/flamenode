@@ -325,13 +325,18 @@ export async function serveManageXIcon(
     return new Response("Not found", { status: 404 });
   }
 
+  const etag = typeof object.httpEtag === "string" && object.httpEtag.length > 0 && !/[\r\n\x00-\x1F\x7F]/.test(object.httpEtag) ? object.httpEtag : null;
+  if (!etag) {
+    await cancelR2BodyBestEffort(object);
+    return new Response("Not found", { status: 404 });
+  }
   const maxAge = Math.max(0, Math.min(MANAGE_X_ICON_TTL_SECONDS, expiresAt - now));
   const headers = new Headers();
   headers.set("content-type", contentType);
-  headers.set("etag", object.httpEtag);
+  headers.set("etag", etag);
   headers.set("cache-control", `${CACHE_CONTROL_PREFIX}${maxAge}, must-revalidate`);
   headers.set("x-content-type-options", "nosniff");
-  if (isIfNoneMatch(request, object.httpEtag)) {
+  if (isIfNoneMatch(request, etag)) {
     await cancelR2BodyBestEffort(object);
     return new Response(null, { status: 304, headers });
   }
