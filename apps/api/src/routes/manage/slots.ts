@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { ManageSlotRow, ManageSlotsResponse } from "@flamenode/contracts";
 import type { AppEnv } from "../../env.ts";
-import { parseJsonColumn } from "../personal/context.ts";
+import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
 import { canEditEvent, loadManageSnapshot, manageGate } from "./access.ts";
 
 // CURRENT: app/(manage)/manage/events/[id]/slots/page.tsx.
@@ -42,7 +42,7 @@ function parseSlotOffset(raw: string | undefined): number {
 
 /** CURRENT parseEventPartsJson. */
 function parseEventParts(value: string | null | undefined): string[] {
-  if (!value) return [];
+  if (!value || !isJsonColumnWithinBytes(value)) return [];
   try {
     const parsed: unknown = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];

@@ -7,6 +7,7 @@ import {
 } from "@flamenode/domain/auth/permissions";
 import type { AppEnv } from "../../env.ts";
 import type { SessionUser } from "../../auth/session.ts";
+import { isJsonColumnWithinBytes } from "../personal/context.ts";
 
 // CURRENT: src/lib/auth/manageAuthorization.ts (buildManageAuthorizationSnapshot, loadStaffRows),
 // src/lib/auth/permissions/permissionResolver.ts and presets.ts, app/(manage)/layout.tsx (gate).
@@ -47,7 +48,7 @@ export interface ManageStaffRow extends StaffPermissionRow {
 }
 
 function safeParseCustomPermissionKeys(json: string | null | undefined): PermissionKey[] {
-  if (!json) return [];
+  if (!json || !isJsonColumnWithinBytes(json)) return [];
   try {
     const parsed: unknown = JSON.parse(json);
     if (!Array.isArray(parsed)) return [];
