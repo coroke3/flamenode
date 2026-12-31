@@ -18,6 +18,7 @@
     "./memberSuggestion/postingsV2": "./src/memberSuggestion/postingsV2.ts",
     "./memberSuggestion/v2Loader": "./src/memberSuggestion/v2Loader.ts",
     "./audit/adapters": "./src/audit/adapters.ts",
+    "./audit/audit-restore-dryrun-diff-guard": "./src/audit/audit-restore-dryrun-diff-guard.ts",
     "./audit/capability": "./src/audit/capability.ts",
     "./audit/diff": "./src/audit/diff.ts",
     "./audit/expectedRowCondition": "./src/audit/expectedRowCondition.ts",
