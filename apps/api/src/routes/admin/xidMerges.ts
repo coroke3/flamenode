@@ -162,7 +162,7 @@ async function releaseFailedMergeManifestRead(object: { body?: unknown }): Promi
   try { await cancelR2BodyBestEffort(object); } catch { /* best effort */ }
 }
 
-function mergeManifestBucket(bucket: VisibilityManifestBucket): VisibilityManifestBucket {
+export function mergeManifestBucket(bucket: VisibilityManifestBucket): VisibilityManifestBucket {
   return {
     async get(key) {
       const object = await bucket.get(key);

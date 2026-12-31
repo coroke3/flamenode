@@ -1,3 +1,4 @@
+import { mergeManifestBucket } from "./xidMerges.ts";
 /**
  * MIG-0643 U03 SA-050: strict D1-fence + R2-token visibility repair.
  * Mounted beneath the parent admin guards on the migration PR branch only.
@@ -50,7 +51,7 @@ visibilityRepairAdminRoutes.post("/", async (c) => {
     } else {
       const rawBucket = c.env.BUCKET;
       if (!rawBucket) throw new Error("public_visibility_manifest_bucket_missing");
-      const bucket = rawBucket as unknown as VisibilityManifestBucket;
+      const bucket = mergeManifestBucket(rawBucket as unknown as VisibilityManifestBucket);
       const { manifest, etag } = await readVisibilityManifestObject(bucket);
       const released = releaseBlockedEntityInManifest(
         manifest, entityType, entityId, token, Math.floor(Date.now() / 1000),
