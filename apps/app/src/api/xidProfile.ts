@@ -37,6 +37,7 @@ async function request(
       method,
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       headers: isMultipart ? { accept: "application/json" } : jsonHeaders,
       body: isMultipart ? body : JSON.stringify(body),
     });
@@ -44,6 +45,7 @@ async function request(
     // Do not expose network/provider errors or falsely report a successful write.
     return INVALID;
   }
+  if (response.redirected || response.type === "opaqueredirect") return INVALID;
   let value: unknown;
   try { value = await response.json(); }
   catch { return INVALID; }

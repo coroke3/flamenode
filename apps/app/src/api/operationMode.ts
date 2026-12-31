@@ -27,9 +27,11 @@ export function createOperationModeBannerApi(
           method: "GET",
           credentials: "same-origin",
           cache: "no-store",
+          redirect: "error",
           headers: { accept: "application/json" },
           signal,
         });
+        if (response.redirected || response.type === "opaqueredirect") return null;
         const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
         // Only the JSON endpoint contract can drive a cost guard notice.
         // A proxy/error page containing JSON-shaped text must fail closed.
