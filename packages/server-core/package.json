@@ -90,6 +90,7 @@
     "./auth/approvedXPredicate": "./src/auth/approvedXPredicate.ts",
     "./video/generalEditPermissions": "./src/video/generalEditPermissions.ts",
     "./auth/ownership": "./src/auth/ownership.ts",
+    "./event/event-schedule-overlap-guard": "./src/event/event-schedule-overlap-guard.ts",
     "./event/eventOwnership": "./src/event/eventOwnership.ts",
     "./publicData/videoCardCore": "./src/publicData/videoCardCore.ts",
     "./publicData/recentVideoCore": "./src/publicData/recentVideoCore.ts",
