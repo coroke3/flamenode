@@ -18,11 +18,13 @@ export async function send<T extends { ok: boolean }>(
   try {
     const response = await fetchFn(path, {
       method,
+      redirect: "error",
       credentials: "same-origin",
       cache: "no-store",
       headers,
       ...(body === undefined ? {} : { body: formData ? body : JSON.stringify(body) }),
     });
+    if (response.redirected || response.type === "opaqueredirect") return { status: "unavailable" };
     // HTTP 401 takes precedence over all JSON payloads, even {ok:false}.
     if (response.status === 401) return { status: "anonymous" };
     let payload: unknown;
