@@ -61,11 +61,20 @@ export function accessFactsColumnsSql(videoIdExpr: string, primaryEventExpr: str
                         LIMIT ${MAX_STAFF_ROWS}) s) AS staff_json`;
 }
 
+/** ZERO_1102 §4: bound request-time JSON.parse inputs to 64 KiB UTF-8 bytes. */
+export const MAX_ACCESS_FACTS_JSON_BYTES = 64 * 1024;
+const accessFactsUtf8Encoder = new TextEncoder();
+
 export function parseAccessFacts(veJson: unknown, staffJson: unknown): AccessFacts {
   const parse = (value: unknown): never[] => {
     if (Array.isArray(value)) return value as never[];
+    if (typeof value !== "string") return [];
+    if (value.length > MAX_ACCESS_FACTS_JSON_BYTES ||
+        accessFactsUtf8Encoder.encode(value).byteLength > MAX_ACCESS_FACTS_JSON_BYTES) {
+      return [];
+    }
     try {
-      const parsed = typeof value === "string" ? JSON.parse(value) : [];
+      const parsed = JSON.parse(value);
       return Array.isArray(parsed) ? (parsed as never[]) : [];
     } catch {
       return [];
