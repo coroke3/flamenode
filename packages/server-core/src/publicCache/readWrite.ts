@@ -64,7 +64,7 @@ async function boundedBody(response: Response): Promise<string | null> {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 export async function readPublicJsonCache<T>(key: string, host: PublicJsonCacheHost): Promise<T | null> {
