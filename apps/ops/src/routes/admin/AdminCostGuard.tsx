@@ -13,9 +13,12 @@ import { CostGuardForm } from "./CostGuardForm.js";
 import { CostGuardOverrideForm } from "./CostGuardOverrideForm.js";
 
 /** CURRENT parseAuditDiff().changedKeys: sorted union of keys whose JSON value differs; unparsable -> none. */
+const MAX_COST_GUARD_DIFF_CHARS = 256 * 1024;
+
 export function changedCostGuardKeys(before: string | null, after: string | null): string[] {
   const parse = (raw: string | null): Record<string, unknown> | null => {
     if (!raw) return {};
+    if (raw.length > MAX_COST_GUARD_DIFF_CHARS) return null;
     try {
       const value: unknown = JSON.parse(raw);
       return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : { value };
