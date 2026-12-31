@@ -76,8 +76,11 @@ export type ParsedWriteFeatureList =
   | { ok: false };
 
 /** CostGuard configuration is fail-closed when malformed. */
+const MAX_WRITE_FEATURE_LIST_CHARS = 16_384;
+
 export function parseWriteFeatureList(raw: string | null): ParsedWriteFeatureList {
   if (raw == null || raw === "") return { ok: true, features: [] };
+  if (raw.length > MAX_WRITE_FEATURE_LIST_CHARS) return { ok: false };
   try {
     const value: unknown = JSON.parse(raw);
     if (

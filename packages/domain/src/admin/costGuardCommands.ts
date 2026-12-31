@@ -107,7 +107,7 @@ export function checkExpectedDisabledFeatures(
   currentDisabledFeaturesJson: string | null,
 ): { ok: true } | Rejected {
   const stale = { ok: false, message: "設定の取得時点を確認できません。ページを再読み込みしてください。" } as const;
-  if (typeof expectedDisabledFeatures !== "string") return stale;
+  if (typeof expectedDisabledFeatures !== "string" || expectedDisabledFeatures.length > 32_768) return stale;
   let expectedDisabledFeaturesValue: string | null;
   try {
     const decoded = JSON.parse(expectedDisabledFeatures) as unknown;
