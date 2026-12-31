@@ -200,7 +200,7 @@ function normalizeEvent(value: unknown): StaticEventDetailEvent | null {
 function normalizeEventParts(partsValue: unknown, partsJsonValue: unknown): string[] {
   const source = Array.isArray(partsValue)
     ? partsValue
-    : typeof partsJsonValue === "string"
+    : typeof partsJsonValue === "string" && partsJsonValue.length <= 65_536
       ? (() => {
           try { return JSON.parse(partsJsonValue) as unknown; } catch { return []; }
         })()

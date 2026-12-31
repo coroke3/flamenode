@@ -134,8 +134,12 @@ function isoFromUnix(value: number | null): string | null {
  */
 type PublicAnswerValue = string | string[] | number | boolean | null;
 
+const MAX_PUBLIC_ANSWER_JSON_CHARS = 65_536;
+const MAX_PUBLIC_SOCIAL_JSON_CHARS = 65_536;
+const MAX_SANITIZE_DEPTH = 16;
+
 function parsePublicAnswerJson(value: string | null): PublicAnswerValue {
-  if (!value?.trim()) return null;
+  if (!value || value.length > MAX_PUBLIC_ANSWER_JSON_CHARS || !value.trim()) return null;
   try {
     const parsed = JSON.parse(value) as unknown;
     if (Array.isArray(parsed)) {
@@ -161,18 +165,19 @@ function parsePublicAnswerJson(value: string | null): PublicAnswerValue {
  * newer array form.  Keep that public shape for compatibility, but remove
  * forbidden keys recursively before serializing arbitrary legacy JSON.
  */
-function sanitizePublicJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sanitizePublicJson);
+function sanitizePublicJson(value: unknown, depth = 0): unknown {
+  if (depth >= MAX_SANITIZE_DEPTH) return null;
+  if (Array.isArray(value)) return value.map((item) => sanitizePublicJson(item, depth + 1));
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>)
       .filter(([key]) => !FORBIDDEN_PUBLIC_KEYS.has(key))
-      .map(([key, nested]) => [key, sanitizePublicJson(nested)]),
+      .map(([key, nested]) => [key, sanitizePublicJson(nested, depth + 1)]),
   );
 }
 
 function parsePublicJson(value: string | null): unknown {
-  if (!value) return null;
+  if (!value || value.length > MAX_PUBLIC_SOCIAL_JSON_CHARS) return null;
   try {
     return sanitizePublicJson(JSON.parse(value) as unknown);
   } catch {
