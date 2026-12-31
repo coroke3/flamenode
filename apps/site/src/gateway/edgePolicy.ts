@@ -142,10 +142,13 @@ export function resetEdgePolicyCache(): void {
 }
 
 /** CURRENT `parseOperationModeKvMirror`, reduced to the mode string; null when invalid. */
+const MAX_MIRROR_MODE_CHARS = 4096;
+
 function parseMirrorMode(raw: string | null): string | null {
-  if (!raw) return null;
+  if (!raw || raw.length > MAX_MIRROR_MODE_CHARS) return null;
   try {
     const parsed = JSON.parse(raw) as { mode?: unknown; updated_at?: unknown };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     if (typeof parsed.mode !== "string" || !OPERATION_MODES.has(parsed.mode)) return null;
     if (typeof parsed.updated_at !== "number" || !Number.isFinite(parsed.updated_at)) return null;
     return parsed.mode;

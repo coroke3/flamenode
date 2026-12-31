@@ -65,6 +65,11 @@ export function rulesSourceFromEnv(env: Record<string, string | undefined> = pro
   return {
     async read() {
       if (!file) return null;
+      const MAX_RULES_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size > MAX_RULES_SNAPSHOT_BYTES) {
+        throw new Error("Rules snapshot file exceeds size limit or is not a regular file");
+      }
       return JSON.parse(fs.readFileSync(file, "utf-8")) as unknown;
     },
   };
