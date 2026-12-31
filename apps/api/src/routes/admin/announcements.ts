@@ -103,6 +103,12 @@ export function logAnnouncementFailure(): void {
 }
 
 export const announcementRoutes = new Hono<AppEnv>();
+
+announcementRoutes.onError((_error, c) => {
+  console.error("[announcements] unhandled route error");
+  c.header("Cache-Control", "private, no-store");
+  return failure(c, 500, ANNOUNCEMENT_FAILURE_MESSAGE);
+});
 announcementRoutes.use("*", onlyMutating(costGuardMiddleware("admin_announcement_broadcast")));
 
 // SA-004 createAnnouncement
