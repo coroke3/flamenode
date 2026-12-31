@@ -761,8 +761,13 @@ async function enqueueDeadLetterOpsAlert(
   throwIfAborted(signal);
 }
 
+const MAX_NOTIFICATION_PAYLOAD_CHARS = 65_536;
+
 /** outbox payload から Discord API が受理するキーだけを残す。 */
 function discordApiBodyJson(payloadJson: string): string | null {
+  if (typeof payloadJson !== "string" || payloadJson.length === 0 || payloadJson.length > MAX_NOTIFICATION_PAYLOAD_CHARS) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(payloadJson);
@@ -788,9 +793,13 @@ function discordApiBodyJson(payloadJson: string): string | null {
 }
 
 function parseWebhookTarget(payloadJson: string): OpsWebhookTarget | null {
+  if (typeof payloadJson !== "string" || payloadJson.length === 0 || payloadJson.length > MAX_NOTIFICATION_PAYLOAD_CHARS) {
+    return null;
+  }
   try {
-    const parsed = JSON.parse(payloadJson) as Record<string, unknown>;
-    const target = parsed.webhook_target;
+    const parsed = JSON.parse(payloadJson) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const target = (parsed as Record<string, unknown>).webhook_target;
     return isOpsWebhookTarget(target) ? target : null;
   } catch {
     return null;

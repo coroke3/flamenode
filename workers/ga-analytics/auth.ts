@@ -89,10 +89,13 @@ async function createServiceAccountJwt(
   return `${signingInput}.${base64UrlEncode(signature)}`;
 }
 
+const MAX_CACHED_TOKEN_CHARS = 16_384;
+
 function parseCachedToken(raw: string | null): CachedAccessToken | null {
-  if (!raw) return null;
+  if (!raw || raw.length > MAX_CACHED_TOKEN_CHARS) return null;
   try {
     const parsed = JSON.parse(raw) as CachedAccessToken;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     if (
       typeof parsed.access_token !== "string" ||
       !parsed.access_token ||
