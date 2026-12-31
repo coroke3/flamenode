@@ -94,10 +94,19 @@ export type XIdMergeExecutionResult = {
 
 export type MergeRequestRow = typeof xIdentityRequests.$inferSelect;
 
+const MAX_MERGE_SNAPSHOT_CHARS = 2 * 1024 * 1024;
+
 export function parseSnapshot(raw: string): XIdMergeRestoreSnapshot {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_MERGE_SNAPSHOT_CHARS) {
+    throw new Error("restore_snapshot_json をJSONとして解析できません。");
+  }
   let parsed: Partial<XIdMergeRestoreSnapshot>;
   try {
-    parsed = JSON.parse(raw) as Partial<XIdMergeRestoreSnapshot>;
+    const rawParsed = JSON.parse(raw) as unknown;
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      throw new Error("restore_snapshot_json をJSONとして解析できません。");
+    }
+    parsed = rawParsed as Partial<XIdMergeRestoreSnapshot>;
   } catch {
     throw new Error("restore_snapshot_json をJSONとして解析できません。");
   }
