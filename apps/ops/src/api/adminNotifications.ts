@@ -79,11 +79,17 @@ async function postNotificationBody(
       ok: response.ok,
       async json() {
         let deadline: ReturnType<typeof setTimeout> | undefined;
+        const bodyPromise = Promise.resolve().then(() => response.json());
+        // Swallow late rejection if the timeout wins Promise.race to prevent unhandledRejection.
+        bodyPromise.catch(() => {});
         try {
           return await Promise.race([
-            response.json(),
+            bodyPromise,
             new Promise<never>((_, reject) => {
-              deadline = setTimeout(() => reject(new Error("notification_403_body_deadline")), FORBIDDEN_BODY_LIMIT_MS);
+              deadline = setTimeout(() => {
+                void response.body?.cancel?.().catch(() => {});
+                reject(new Error("notification_403_body_deadline"));
+              }, FORBIDDEN_BODY_LIMIT_MS);
             }),
           ]);
         } finally {
