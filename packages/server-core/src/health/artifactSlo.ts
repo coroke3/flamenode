@@ -318,12 +318,20 @@ export async function assertArtifactSloFresh(
       await cancelR2BodyBestEffort(object);
       throw new Error(`static artifact too large: ${probe.key}`);
     }
-    let payload: Record<string, unknown>;
+    const text = await object.text();
+    if (typeof text !== "string" || text.length > ARTIFACT_SLO_MAX_OBJECT_BYTES) {
+      throw new Error(`static artifact too large: ${probe.key}`);
+    }
+    let parsed: unknown;
     try {
-      payload = JSON.parse(await object.text()) as Record<string, unknown>;
+      parsed = JSON.parse(text);
     } catch {
       throw new Error(`static artifact malformed: ${probe.key}`);
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`static artifact malformed: ${probe.key}`);
+    }
+    const payload = parsed as Record<string, unknown>;
     for (const key of probe.requiredKeys) {
       if (!(key in payload)) {
         throw new Error(`${probe.key}: missing required field ${key}`);

@@ -326,9 +326,13 @@ async function checkPublicVisibilityManifestHealth(
       await cancelR2BodyBestEffort(object);
       return reportDegraded("manifest_too_large");
     }
+    const text = await object.text();
+    if (typeof text !== "string" || text.length > PUBLIC_VISIBILITY_MANIFEST_MAX_BYTES) {
+      return reportDegraded("manifest_too_large");
+    }
     let payload: unknown;
     try {
-      payload = JSON.parse(await object.text());
+      payload = JSON.parse(text);
     } catch (error) {
       return reportDegraded("manifest_malformed", error);
     }
