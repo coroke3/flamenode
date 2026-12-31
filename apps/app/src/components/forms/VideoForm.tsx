@@ -66,7 +66,7 @@ export function VideoForm(props: VideoFormProps): React.ReactElement {
 }
 
 function parsePartsJson(value: string | null | undefined): string[] {
-  if (!value) return [];
+  if (!value || value.length > 65_536) return [];
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -716,7 +716,7 @@ function VideoFormForIdentity({
     let hasCurrentDraft = false;
     try {
       const raw = window.localStorage.getItem(draftStorageKey);
-      if (raw) {
+      if (raw && raw.length <= 512 * 1024) {
         const envelope = JSON.parse(raw) as {
           savedAt?: unknown;
           metadata?: unknown;

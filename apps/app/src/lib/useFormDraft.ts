@@ -203,10 +203,16 @@ export function useFormDraft<T>({
     try {
       const raw = window.localStorage.getItem(storageKey);
       if (!raw) return;
+      if (raw.length > 512 * 1024) {
+        window.localStorage.removeItem(storageKey);
+        return;
+      }
       const parsed = JSON.parse(raw) as StoredDraftEnvelope<T>;
       const now = Date.now();
       if (
         !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
         typeof parsed.savedAt !== "number" ||
         !Number.isFinite(parsed.savedAt) ||
         !Object.prototype.hasOwnProperty.call(parsed, "value")
