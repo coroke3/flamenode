@@ -55,37 +55,68 @@ export type AdminJsonBody =
   | { kind: "invalid" }
   | { kind: "too_large" };
 
-export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody> {
-  const declared = request.headers.get("content-length");
-  if (declared !== null) {
-    const length = Number(declared);
-    if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
-      return { kind: "too_large" };
-    }
-  }
-  if (!request.body) return { kind: "invalid" };
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const byteChunkTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)?.get;
+const byteChunkLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")?.get;
 
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_ADMIN_JSON_BODY_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      return { kind: "too_large" };
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+function isUint8Chunk(value: unknown): value is Uint8Array {
+  if (!value || typeof value !== "object") return false;
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return byteChunkTag?.call(value) === "Uint8Array" && typeof byteChunkLength?.call(value) === "number";
+  } catch {
+    return false;
+  }
+}
+
+export async function readAdminJsonBody(request: Request): Promise<AdminJsonBody> {
+  try {
+    const declared = request.headers.get("content-length");
+    if (declared !== null) {
+      const length = Number(declared);
+      if (Number.isFinite(length) && length > MAX_ADMIN_JSON_BODY_BYTES) {
+        void request.body?.cancel().catch(() => undefined);
+        return { kind: "too_large" };
+      }
+    }
+    if (!request.body) return { kind: "invalid" };
+
+    const reader = request.body.getReader();
+    let complete = false;
+    let total = 0;
+    let buffer = new Uint8Array(Math.min(1024, MAX_ADMIN_JSON_BODY_BYTES));
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          complete = true;
+          break;
+        }
+        if (!isUint8Chunk(value)) return { kind: "invalid" };
+        const chunkLen = value.byteLength;
+        if (total + chunkLen > MAX_ADMIN_JSON_BODY_BYTES) {
+          return { kind: "too_large" };
+        }
+        if (total + chunkLen > buffer.byteLength) {
+          const nextSize = Math.min(MAX_ADMIN_JSON_BODY_BYTES, Math.max(buffer.byteLength * 2, total + chunkLen));
+          const next = new Uint8Array(nextSize);
+          next.set(buffer.subarray(0, total));
+          buffer = next;
+        }
+        buffer.set(value, total);
+        total += chunkLen;
+      }
+    } finally {
+      if (!complete) {
+        void reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release failures on aborted/errored streams.
+      }
+    }
+
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, total)));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? { kind: "ok", value: parsed as Record<string, unknown> }
       : { kind: "invalid" };
