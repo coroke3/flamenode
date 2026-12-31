@@ -345,7 +345,7 @@ export async function verifySpreadsheetImportPreviewTokenEnvelope(
   if (!claimBytes) return null;
   if (!(await verifySignature(signingSecret, encodedClaims, signature))) return null;
   try {
-    const value = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(claimBytes)) as unknown;
     if (!isClaims(value)) return null;
     const claims = value;
     const now = options.now ?? Math.floor(Date.now() / 1000);
@@ -421,7 +421,7 @@ export async function verifySpreadsheetImportPreviewToken(
   if (!claimBytes) return null;
   if (!(await verifySignature(signingSecret, encodedClaims, signature))) return null;
   try {
-    const claims = JSON.parse(new TextDecoder().decode(claimBytes)) as unknown;
+    const claims = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(claimBytes)) as unknown;
     if (!isClaims(claims) || !matchesAuthenticatedSpreadsheetImportPreviewBinding(claims, expected)) return null;
     const now = options.now ?? Math.floor(Date.now() / 1000);
     if (!isAuthenticatedSpreadsheetImportPreviewTimeValid(claims, now)) return null;
