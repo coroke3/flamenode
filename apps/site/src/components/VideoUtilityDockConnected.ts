@@ -102,10 +102,11 @@ export function VideoUtilityDockConnected({
     try {
       const url = `/api/videos/${encodeURIComponent(videoId)}/viewer-overlay?editChapterId=${encodeURIComponent(chapterId)}`;
       const response = await fetch(url, {
-        credentials: "same-origin", cache: "no-store",
+        credentials: "same-origin", cache: "no-store", redirect: "error",
         headers: { accept: "application/json" }, signal: controller.signal,
       });
-      if (!response.ok || latestOverlay.current !== originalOverlay ||
+      if (!response.ok || response.redirected || response.type === "opaqueredirect" ||
+          latestOverlay.current !== originalOverlay ||
           editRequestEpoch.current !== requestEpoch) return false;
       const parsed = VideoViewerOverlayResponseSchema.safeParse(await response.json());
       if (!parsed.success || latestOverlay.current !== originalOverlay ||
