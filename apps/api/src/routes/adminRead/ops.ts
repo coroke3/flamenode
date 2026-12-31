@@ -1667,18 +1667,27 @@ adminOpsRoutes.get("/cost-guard", async (c) => {
     // falsely reporting normal operation while the system is restricted.
     body = found;
     const { results } = await c.env.DB.prepare(
-      "SELECT id, created_at, actor_user_id, target_id, before_json, after_json FROM audit_logs " +
+      "SELECT id, created_at, actor_user_id, target_id, " +
+        "CASE WHEN before_json IS NULL OR length(CAST(before_json AS BLOB)) <= ? THEN before_json ELSE NULL END AS before_json, " +
+        "CASE WHEN after_json IS NULL OR length(CAST(after_json AS BLOB)) <= ? THEN after_json ELSE NULL END AS after_json, " +
+        "CASE WHEN (before_json IS NOT NULL AND length(CAST(before_json AS BLOB)) > ?) " +
+        "OR (after_json IS NOT NULL AND length(CAST(after_json AS BLOB)) > ?) THEN 1 ELSE 0 END AS __oversized " +
+        "FROM audit_logs " +
         "WHERE table_name = 'system_settings' AND operation = 'UPDATE' ORDER BY created_at DESC LIMIT ?",
     )
-      .bind(MAX_COST_GUARD_HISTORY)
-      .all<AdminCostGuardResponse["history"][number]>();
+      .bind(MAX_OPS_LIST_BYTES, MAX_OPS_LIST_BYTES, MAX_OPS_LIST_BYTES, MAX_OPS_LIST_BYTES, MAX_COST_GUARD_HISTORY)
+      .all<AdminCostGuardResponse["history"][number] & { __oversized: number }>();
     // Retain the 48 KiB history budget and bound the complete envelope.
     // headerBytes includes the empty array; each preceding row adds a comma.
     // truncated:true is one byte shorter than the measured false header.
     const history: AdminCostGuardResponse["history"] = [];
     let used = 0;
     let truncated = false;
-    for (const row of results) {
+    for (const { __oversized, ...row } of results) {
+      if (__oversized) {
+        truncated = true;
+        break;
+      }
       const remaining = Math.min(MAX_OPS_LIST_BYTES - used, MAX_OPS_HTTP_BYTES - headerBytes - used - history.length);
       const textUnits = Object.values(row).reduce<number>((sum, value) =>
         sum + (typeof value === "string" ? value.length : 0), 0);
