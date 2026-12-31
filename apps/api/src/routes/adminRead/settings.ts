@@ -9,6 +9,7 @@ import type {
   AdminRulesResponse,
 } from "@flamenode/contracts";
 import type { AppEnv } from "../../env.ts";
+import { MAX_JSON_COLUMN_BYTES } from "../personal/context.ts";
 import { SPOTLIGHT_KEYS, permissionLabel, presetLabel, resolveStaffPermissionKeys } from "./permissions.ts";
 
 // MIG-0626 settings-type admin screens. D1 budget (ZERO_1102 S2): <= 3 statements per request including the
@@ -218,9 +219,9 @@ adminSettingsRoutes.get("/permissions/simulator", async (c) => {
   let result = empty;
   if (xUserId) {
     const row = await c.env.DB.prepare(
-      "SELECT x_user_id, display_name, permission_preset, custom_permission_keys_json FROM event_staff WHERE event_id = ? AND x_user_id = ? LIMIT 1",
+      "SELECT x_user_id, display_name, permission_preset, CASE WHEN typeof(custom_permission_keys_json) = 'text' AND length(CAST(custom_permission_keys_json AS BLOB)) <= ? THEN custom_permission_keys_json END AS custom_permission_keys_json FROM event_staff WHERE event_id = ? AND x_user_id = ? LIMIT 1",
     )
-      .bind(eventId, xUserId)
+      .bind(MAX_JSON_COLUMN_BYTES, eventId, xUserId)
       .first<{
         x_user_id: string;
         display_name: string | null;

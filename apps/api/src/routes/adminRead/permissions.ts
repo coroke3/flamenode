@@ -1,3 +1,4 @@
+import { isJsonColumnWithinBytes } from "../personal/context.ts";
 import {
   PERMISSION_DEFINITIONS,
   canonicalizePermissionKey,
@@ -43,7 +44,7 @@ function isPreset(value: unknown): value is Preset {
 }
 
 function customKeys(json: string | null | undefined): PermissionKey[] {
-  if (!json) return [];
+  if (!json || !isJsonColumnWithinBytes(json)) return [];
   try {
     const parsed: unknown = JSON.parse(json);
     if (!Array.isArray(parsed)) return [];
