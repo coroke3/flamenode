@@ -69,10 +69,12 @@ export async function deleteAdminEventTemplate(
   try {
     const response = await fetchFn("/api/admin/event-templates/" + encodeURIComponent(id), {
       method: "DELETE",
+      redirect: "error",
       credentials: "same-origin",
       cache: "no-store",
       headers: { accept: "application/json" },
     });
+    if (response.redirected || response.type === "opaqueredirect") return { status: "unavailable" };
     // Authorization must be decided from HTTP before any success-shaped JSON.
     if (response.status === 401) return { status: "anonymous" };
     if (response.status === 403) return { status: "forbidden" };
