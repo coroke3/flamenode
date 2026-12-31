@@ -1,3 +1,4 @@
+import { isJsonColumnWithinBytes } from "../context.ts";
 import { Hono } from "hono";
 import type { EditFormOptionsResponse, SlottedEventOption } from "@flamenode/contracts";
 import type { AppEnv } from "../../../env.ts";
@@ -165,7 +166,7 @@ function customAnswersOf(rows: readonly AnswerRow[]): Record<string, string | st
   const out: Record<string, string | string[]> = {};
   for (const row of rows) {
     const key = `${row.event_id}:${row.question_key}`;
-    if (row.answer_json?.trim()) {
+    if (row.answer_json && isJsonColumnWithinBytes(row.answer_json) && row.answer_json.trim()) {
       try {
         const parsed = JSON.parse(row.answer_json) as unknown;
         if (Array.isArray(parsed)) {
