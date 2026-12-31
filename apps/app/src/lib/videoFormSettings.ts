@@ -72,10 +72,12 @@ function normalizeStagePermissionQuestion(
   };
 }
 
+const MAX_VIDEO_FORM_SETTINGS_CHARS = 65_536;
+
 export function parseVideoFormSettings(
   raw: string | null | undefined,
 ): VideoFormSettings {
-  if (!raw || !raw.trim()) return {};
+  if (!raw || raw.length > MAX_VIDEO_FORM_SETTINGS_CHARS || !raw.trim()) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -167,7 +169,7 @@ export function resolveStagePermissionFieldsFromJson(
 export function parseStagePermissionAnswers(
   raw: string | null | undefined,
 ): StagePermissionAnswer[] {
-  if (!raw || !raw.trim()) return [];
+  if (!raw || raw.length > MAX_VIDEO_FORM_SETTINGS_CHARS || !raw.trim()) return [];
   try {
     const parsed = JSON.parse(raw.trim()) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

@@ -230,7 +230,7 @@ export function parseVideoFormDraft(value: unknown): VideoFormDraftV1 | null {
   }
   const membersRaw = value.members_json;
   let members: VideoMemberInput[] = [];
-  if (typeof membersRaw === "string") {
+  if (typeof membersRaw === "string" && membersRaw.length <= 256 * 1024) {
     try {
       const parsed = JSON.parse(membersRaw);
       if (Array.isArray(parsed)) members = cleanMembers(parsed as VideoMemberInput[]);
