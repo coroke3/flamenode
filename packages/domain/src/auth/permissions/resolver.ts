@@ -32,11 +32,13 @@ export function normalizePermissionKeys(
   return Array.from(out);
 }
 
+const MAX_CUSTOM_PERMISSION_JSON_BYTES = 64 * 1024;
+
 export function safeParseCustomPermissionKeys(
   json: string | null | undefined,
   options: { allowAdminOnly?: boolean } = {},
 ): PermissionKey[] {
-  if (!json) return [];
+  if (!json || json.length > MAX_CUSTOM_PERMISSION_JSON_BYTES || new TextEncoder().encode(json).byteLength > MAX_CUSTOM_PERMISSION_JSON_BYTES) return [];
   try {
     const parsed = JSON.parse(json);
     if (!Array.isArray(parsed)) return [];
