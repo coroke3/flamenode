@@ -210,13 +210,16 @@ export function isValidResolution(value: unknown): value is RouteResolution {
 
 /** Validates the shard envelope; entries are validated when looked up. */
 export function parseRouteShard(raw: string, expectedIndex: number): RouteShard | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_ROUTE_SHARD_BYTES) {
+    return null;
+  }
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
     return null;
   }
-  if (!value || typeof value !== "object") return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const s = value as Partial<RouteShard>;
   if (s.schemaVersion !== 1 || typeof s.generation !== "string" || !s.generation.trim() ||
       s.shard !== expectedIndex || s.shardCount !== ROUTE_SHARD_COUNT ||
