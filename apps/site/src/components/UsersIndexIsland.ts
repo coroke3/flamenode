@@ -43,13 +43,22 @@ export function UsersIndexIsland({ initial, unavailable, indexUrl }: UsersIndexI
     const page = parseIndexPage(pageValues.length > 1 ? pageValues : pageValues[0]);
     if (!q && sort === "score" && page === 1) return;
     let cancelled = false;
-    fetch(indexUrl)
+    const controller = new AbortController();
+    fetch(indexUrl, {
+      credentials: "same-origin",
+      redirect: "error",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    })
       .then((response) => {
-        if (!response.ok) throw new Error(String(response.status));
-        return response.json() as Promise<StaticUsersIndexEntry[]>;
+        if (!response.ok || response.redirected || response.type === "opaqueredirect") {
+          throw new Error(String(response.status));
+        }
+        return response.json() as Promise<unknown>;
       })
       .then((entries) => {
-        if (!cancelled) setState({ q, sort, view: computeUsersIndexView(entries, q, sort, page), unavailable: false });
+        if (!Array.isArray(entries)) throw new Error("invalid_index");
+        if (!cancelled) setState({ q, sort, view: computeUsersIndexView(entries as StaticUsersIndexEntry[], q, sort, page), unavailable: false });
       })
       .catch(() => {
         if (cancelled) return;
@@ -58,6 +67,7 @@ export function UsersIndexIsland({ initial, unavailable, indexUrl }: UsersIndexI
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [indexUrl]);
 
