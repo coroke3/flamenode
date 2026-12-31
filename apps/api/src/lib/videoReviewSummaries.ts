@@ -109,11 +109,20 @@ function summarizeStagePermission(raw: string | null | undefined): string {
  * Stage permission JSON (CURRENT batchReadStagePermissionCustomAnswers value, also used by the video detail page).
  * Throws like CURRENT when more than 4 stage questions apply to the video (-> 503 in the routes).
  */
+const MAX_STAGE_QUESTIONS_JSON_CHARS = 65_536;
+
 export function stagePermissionJson(row: Pick<ReviewSummaryRow, "stage_questions">): string | null {
-  const questions: StageQuestion[] =
-    typeof row.stage_questions === "string"
-      ? (JSON.parse(row.stage_questions) as StageQuestion[])
-      : (row.stage_questions ?? []);
+  let rawQuestions: unknown;
+  if (typeof row.stage_questions === "string") {
+    if (row.stage_questions.length > MAX_STAGE_QUESTIONS_JSON_CHARS) {
+      throw new Error("video_stage_answer_read_limit_exceeded");
+    }
+    rawQuestions = JSON.parse(row.stage_questions) as unknown;
+  } else {
+    rawQuestions = row.stage_questions ?? [];
+  }
+  if (!Array.isArray(rawQuestions)) throw new Error("video_stage_answer_read_limit_exceeded");
+  const questions = rawQuestions as StageQuestion[];
   if (questions.length > MAX_STAGE_PERMISSION_QUESTIONS) throw new Error("video_stage_answer_read_limit_exceeded");
   return serializeStagePermission(questions);
 }
