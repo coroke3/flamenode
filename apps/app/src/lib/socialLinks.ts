@@ -94,8 +94,11 @@ function parseLegacySocialLinks(raw: string): SocialLink[] {
   return out;
 }
 
+const MAX_STORED_SOCIAL_LINKS_CHARS = 32_768;
+
 export function parseSocialLinks(raw: string | null | undefined): SocialLink[] {
-  const text = raw?.trim();
+  if (!raw || raw.length > MAX_STORED_SOCIAL_LINKS_CHARS) return [];
+  const text = raw.trim();
   if (!text) return [];
   try {
     const parsed = JSON.parse(text) as unknown;

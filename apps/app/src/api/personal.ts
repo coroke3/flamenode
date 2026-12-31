@@ -216,7 +216,7 @@ export function validSlottedEntryOption(option: SlottedOption): boolean {
   if (!validEntryQuestionOption(option)) return false;
   const raw = option.video_form_settings_json;
   if (raw === null) return true;
-  if (typeof raw !== "string") return false;
+  if (typeof raw !== "string" || raw.length > 65_536) return false;
   try {
     const settings: unknown = JSON.parse(raw);
     if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
