@@ -69,6 +69,7 @@ function parseObject(raw: string | null): {
   pretty: string | null;
 } {
   if (!raw) return { parsed: true, value: null, pretty: null };
+  if (raw.length > 2 * 1024 * 1024) return { parsed: false, value: null, pretty: null };
   try {
     const value = JSON.parse(raw) as unknown;
     const pretty = JSON.stringify(value, null, 2);

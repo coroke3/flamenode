@@ -70,8 +70,10 @@ function logFailedRestoreRunPersistenceFailure(): void {
   }
 }
 
+const MAX_AUDIT_SNAPSHOT_CHARS = 2 * 1024 * 1024;
+
 function parseSnapshot(json: string | null): Record<string, unknown> | null {
-  if (!json) return null;
+  if (!json || json.length > MAX_AUDIT_SNAPSHOT_CHARS) return null;
   try {
     const parsed = JSON.parse(json) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)

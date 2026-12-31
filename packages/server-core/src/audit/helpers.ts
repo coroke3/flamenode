@@ -46,7 +46,7 @@ function parseJsonField(
 ): Record<string, unknown> | null {
   if (!data) return null;
   if (typeof data === "object" && !Array.isArray(data)) return data;
-  if (typeof data !== "string") return null;
+  if (typeof data !== "string" || data.length > 2 * 1024 * 1024) return null;
   try {
     const parsed = JSON.parse(data) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
