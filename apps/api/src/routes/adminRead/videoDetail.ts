@@ -14,11 +14,19 @@ const MAX_DETAIL_ROWS = 100;
 const MODERATION_CASES_LIMIT = 20;
 
 /** Work Order U01: a surface over 100 rows or 64 KiB is reported as `truncated` instead of failing the page. */
-function parseSurface<T>(value: unknown): { items: T[]; truncated: boolean } {
+export function parseSurface<T>(value: unknown): { items: T[]; truncated: boolean } {
   if (value == null) return { items: [], truncated: false };
   if (typeof value !== "string") throw new Error("json_column_invalid");
   if (!isJsonColumnWithinBytes(value)) return { items: [], truncated: true };
-  const items = (JSON.parse(value) as T[] | null) ?? [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("json_column_invalid");
+  }
+  if (parsed === null) return { items: [], truncated: false };
+  if (!Array.isArray(parsed)) throw new Error("json_column_invalid");
+  const items = parsed as T[];
   return { items: items.slice(0, MAX_DETAIL_ROWS), truncated: items.length > MAX_DETAIL_ROWS };
 }
 
