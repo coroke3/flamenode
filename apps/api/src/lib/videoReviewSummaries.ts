@@ -8,6 +8,8 @@
 //   finishReviewSummary(row)            -> { stage_permission_summary, required_unanswered_count }
 // The video list itself must be bounded by the caller (<= 100 rows, ZERO_1102 S2).
 
+import { parseJsonColumn } from "../routes/personal/context.ts";
+
 const DEFAULT_STAGE_PERMISSION_QUESTION_KEY = "stage_permission";
 const DEFAULT_STAGE_PERMISSION_LABEL = "ステージ・素材・権利まわりの使用許可";
 /** CURRENT MAX_STAGE_PERMISSION_QUESTIONS (src/lib/event/eventLimits.ts). */
@@ -110,10 +112,14 @@ function summarizeStagePermission(raw: string | null | undefined): string {
  * Throws like CURRENT when more than 4 stage questions apply to the video (-> 503 in the routes).
  */
 export function stagePermissionJson(row: Pick<ReviewSummaryRow, "stage_questions">): string | null {
-  const questions: StageQuestion[] =
-    typeof row.stage_questions === "string"
-      ? (JSON.parse(row.stage_questions) as StageQuestion[])
-      : (row.stage_questions ?? []);
+  let questions: StageQuestion[];
+  if (typeof row.stage_questions === "string") {
+    const parsed: unknown = parseJsonColumn<unknown>(row.stage_questions, []);
+    if (!Array.isArray(parsed)) throw new Error("json_column_invalid");
+    questions = parsed as StageQuestion[];
+  } else {
+    questions = row.stage_questions ?? [];
+  }
   if (questions.length > MAX_STAGE_PERMISSION_QUESTIONS) throw new Error("video_stage_answer_read_limit_exceeded");
   return serializeStagePermission(questions);
 }
