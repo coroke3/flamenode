@@ -22,11 +22,13 @@ function parseSurface<T>(value: unknown): { items: T[]; truncated: boolean } {
   return { items: items.slice(0, MAX_DETAIL_ROWS), truncated: items.length > MAX_DETAIL_ROWS };
 }
 
-function formatAnswer(answerText: string | null | undefined, answerJson: string | null | undefined): string {
+/** CURRENT formatVideoReviewAnswer (ZERO_1102 S2: cap JSON.parse input at 64 KiB UTF-8). */
+export function formatAnswer(answerText: string | null | undefined, answerJson: string | null | undefined): string {
   const text = answerText?.trim() ?? "";
   if (text) return text;
   const rawJson = answerJson?.trim() ?? "";
   if (!rawJson) return "";
+  if (!isJsonColumnWithinBytes(rawJson)) return rawJson;
   try {
     const parsed: unknown = JSON.parse(rawJson);
     if (Array.isArray(parsed)) {

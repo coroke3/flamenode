@@ -3,7 +3,7 @@ import type { ManageVideoDetailResponse } from "@flamenode/contracts";
 import { formatChapterTime } from "@flamenode/domain/video";
 import type { AppEnv } from "../../env.ts";
 import { stagePermissionJson, reviewSummarySql, type StageQuestion } from "../../lib/videoReviewSummaries.ts";
-import { parseJsonColumn } from "../personal/context.ts";
+import { isJsonColumnWithinBytes, parseJsonColumn } from "../personal/context.ts";
 import { canEditEvent, loadManageSnapshot, manageGate } from "./access.ts";
 
 // CURRENT: app/(manage)/manage/events/[id]/videos/[videoId]/page.tsx + src/lib/admin/videoReviewDetail.ts
@@ -14,12 +14,13 @@ import { canEditEvent, loadManageSnapshot, manageGate } from "./access.ts";
 // CURRENT is unbounded for questions / members / chapters; S2 caps each at 100 rows and sets `truncated`.
 const MAX_DETAIL_ROWS = 100;
 
-/** CURRENT formatVideoReviewAnswer. */
-function formatAnswer(answerText: string | null | undefined, answerJson: string | null | undefined): string {
+/** CURRENT formatVideoReviewAnswer (ZERO_1102 S2: cap JSON.parse input at 64 KiB UTF-8). */
+export function formatAnswer(answerText: string | null | undefined, answerJson: string | null | undefined): string {
   const text = answerText?.trim() ?? "";
   if (text) return text;
   const rawJson = answerJson?.trim() ?? "";
   if (!rawJson) return "";
+  if (!isJsonColumnWithinBytes(rawJson)) return rawJson;
   try {
     const parsed: unknown = JSON.parse(rawJson);
     if (Array.isArray(parsed)) {
