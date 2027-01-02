@@ -2063,6 +2063,9 @@
 | `packages/server-core/test/mig0605Wave10Guards.regression.test.mjs` | TEST | SA-090/091 audit key collision, prototype inheritance, expectedMutationChanges and TOCTOU hardening regression | MIG-0605 | packages/server-core/test/mig0605Wave10Guards.regression.test.mjs (regression test) | PARITY_VERIFIED | PR#524 SHA=6ddf513fbf21cdcb6436e9145ade63d409e47161 TEST=packages/server-core/test/mig0605Wave10Guards.regression.test.mjs LOG=local (325/325 server-core tests PASS) |
 | `packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs` | TEST | SA-090/091 local origin guard and custom loadRequest ID mismatch regression | MIG-0605 | packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs (regression test) | PARITY_VERIFIED | PR#524 SHA=6ddf513fbf21cdcb6436e9145ade63d409e47161 TEST=packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs LOG=local (325/325 server-core tests PASS) |
 
+| `packages/server-core/src/event/event-rename-slug-history-guard.ts` | HELPER | event rename slug validation & redirect history guard (MIG-0652-u20) | MIG-0652 | SAME (new file) | NOT_STARTED | local pre-PR commit pending CI |
+| `packages/server-core/test/event-rename-slug-history-guard.test.mjs` | TEST | regression tests for event-rename-slug-history-guard.ts (MIG-0652-u20) | MIG-0652 | SAME (new file) | NOT_STARTED | local pre-PR commit pending CI |
+
 ## Future files requiring source/target registration
 
 | Planned path or family | Owning MIG | Status | Required connection |
