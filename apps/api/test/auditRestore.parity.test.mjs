@@ -819,6 +819,8 @@ test("T01 real Hono session resolver on SQLite measures the SA-011 S3 gate", asy
   assert.equal((await res.json()).ok, true);
   assert.equal(changes(ctx.sqlite).row.title, "Old Title");
   assert.equal(ctx.stats.batches, 1);
+  assert.equal(ctx.stats.reads, 4,
+    "announcements restore uses 4 D1 pre-reads after #691 consolidation (8 -> 4)");
   assert.deepEqual(ctx.readTrace[0].referenced_tables, ["session", "user"]);
   recordRestoreD1Budget(
     "announcements_authjs_sqlite_session_success", ctx.stats, ctx.readTrace,
@@ -837,9 +839,9 @@ test("T01 real Auth.js cookie restores event and video with full S3 read trace",
   try {
     for (const scenario of [
       { kind: "event", auditId: "event-audit", entityId: "ev-1", table: "events",
-        seed: seedVisibilityRestore },
+        expectedReads: 5, seed: seedVisibilityRestore },
       { kind: "video", auditId: "video-audit", entityId: "vid-restore", table: "videos",
-        seed: seedVideoVisibilityRestore },
+        expectedReads: 6, seed: seedVideoVisibilityRestore },
     ]) {
       const ctx = setup({ useRealSessionMiddleware: true });
       scenario.seed(ctx);
@@ -866,7 +868,8 @@ test("T01 real Auth.js cookie restores event and video with full S3 read trace",
       "the restored entity must have a matching R2 visibility block");
       assert.deepEqual(ctx.readTrace[0].referenced_tables, ["session", "user"],
         "the first D1 read must be the real secure-cookie Auth.js session");
-      assert.ok(ctx.stats.reads >= 1, "secure-cookie session performs an actual D1 read");
+      assert.equal(ctx.stats.reads, scenario.expectedReads,
+        `${scenario.table} restore uses ${scenario.expectedReads} D1 pre-reads after #691 consolidation`);
       assert.equal(ctx.stats.batches, 1,
         "restore, audit and fence must use one D1 atomic batch");
       recordRestoreD1Budget(
@@ -918,10 +921,13 @@ test("T01 real Auth.js cookie visibility restore missing R2 fails closed before 
   }
 });
 
-// #691: reducing the 9/10 D1 pre-reads must not remove the independent
-// role check inside shared restore core. Simulate a concurrent admin downgrade
-// AFTER Auth.js has accepted the cookie, but BEFORE core reads current role.
-test("T01 #691 mid-request admin role revocation blocks the restore before D1 batch", async () => {
+// #691: reducing D1 pre-reads (8/9/10 -> 4/5/6) skips the redundant standalone
+// role read only when the guard already verified admin in the same request, while
+// keeping the atomic D1 batch preMutationAssertions check AND preserving the
+// standalone role read whenever preloaded.actor is absent or unproven.
+test("T01 #691 mid-request admin role revocation blocks the restore atomically and fails closed without preload", async () => {
+  // 1. Preloaded Hono path: mid-request downgrade after Auth.js/writeGuard is
+  // rejected inside the atomic D1 batch by preMutationAssertions (zero mutation).
   const ctx = setup({ useRealSessionMiddleware: true });
   seedRestorableAnnouncement(ctx.sqlite);
   const prepare = ctx.db.prepare.bind(ctx.db);
@@ -941,20 +947,53 @@ test("T01 #691 mid-request admin role revocation blocks the restore before D1 ba
     return prepare(sql);
   };
   const response = await ctx.request(body());
-  assert.equal(downgraded, true, "downgrade must occur at the shared-core role read");
+  assert.equal(downgraded, true, "downgrade must occur before the atomic batch role assertion executes");
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   const result = await response.json();
   assert.equal(result.ok, false);
-  assert.match(result.message, /site admin/);
-  assert.equal(ctx.stats.batches, 0, "a revoked admin must never start the restore D1 batch");
+  assert.equal(result.message, "復元状態を確定できませんでした。監査ログを再取得してください。");
+  assert.equal(ctx.stats.batches, 1, "atomic batch must roll back on failed role assertion");
   assert.equal(ctx.sqlite.prepare('SELECT role FROM "user" WHERE id = ?')
     .get(ADMIN.id).role, "user");
   assert.equal(changes(ctx.sqlite).row.title, "Current Title");
-  assert.equal(changes(ctx.sqlite).runs.length, 0);
+  assert.equal(changes(ctx.sqlite).runs.filter((row) => row.status === "success").length, 0);
   assert.equal(changes(ctx.sqlite).restored, "restorable");
-  assert.deepEqual(ctx.readTrace.at(-1).referenced_tables, ["user"],
-    "shared core must independently consult current role after the middleware guard");
+
+  // 2. Non-preloaded / unproven-actor core path (CURRENT Next callers & fail-closed
+  // fallback): standalone role read rejects before any D1 batch starts.
+  for (const preloaded of [
+    undefined,
+    { actor: { id: "other-admin", role: "admin" } },
+    { actor: { id: ADMIN.id, role: "moderator" } },
+  ]) {
+    const direct = setup();
+    seedRestorableAnnouncement(direct.sqlite);
+    direct.sqlite.prepare('UPDATE "user" SET role = ? WHERE id = ?').run("user", ADMIN.id);
+    const directResult = await restoreAuditLog(
+      drizzle(direct.db),
+      {
+        auditId: "audit-1",
+        userId: ADMIN.id,
+        reason: "非admin/未検証preload拒否",
+        confirmText: "RESTORE audit-1",
+        preloaded,
+      },
+      {
+        manifest: { read: async () => { throw new Error("unused"); }, write: async () => { throw new Error("unused"); } },
+        publicCacheKeys: { staticObjectKeys: [], userMaxPages: 0, eventObjectKeys: () => [] },
+        deletePublicJsonCaches: async () => undefined,
+        invalidateEventExportCache: async () => undefined,
+        loadQueueWakeHost: async () => ({ readEnv: () => null, readWaitUntil: () => null, readKv: () => null }),
+      },
+    );
+    assert.equal(directResult.ok, false);
+    assert.match(directResult.message, /site admin/);
+    assert.equal(direct.stats.batches, 0, "unproven actor must be denied before D1 batch");
+    assert.deepEqual(direct.readTrace.at(-1).referenced_tables, ["user"]);
+    assert.equal(changes(direct.sqlite).row.title, "Current Title");
+    assert.equal(changes(direct.sqlite).runs.length, 0);
+  }
 });
 
 test("T01 real Hono session resolver denies expired or role-revoked users before restore", async () => {
@@ -1977,12 +2016,8 @@ test("T04 #718 separate-colo scheduled export cannot expose a restored private v
       "Cache API deletes cannot directly target another colo");
     // A generic successful cache.delete is insufficient: restore must
     // invalidate the real canonical v5/legacy entries from the writer colo.
-    // On the current #690 branch shared-core restore.ts is still main's old
-    // implementation: #679 owns this missing video-export invalidation.
-    // CI #44953935642 reproduced a missing v5 delete. Do not turn the
-    // entire parent TODO: independently verify the reader-colo fixture and
-    // every HTTP/restore/privacy invariant below, then isolate only this
-    // known #679 dependency as a non-accepting child TODO until integration.
+    // Shared-core PR #679 integrated video-export invalidation; enforce strict
+    // writer-colo eviction here while keeping reader-colo isolation separate below.
     const writerInvalidationGaps = [];
     for (const item of snapshots) {
       const staleKey = publicJsonCacheUrl(eventExportPayloadCacheKey("ev-1", item.format, 15));
@@ -1996,12 +2031,7 @@ test("T04 #718 separate-colo scheduled export cannot expose a restored private v
         item.format + ": reader-colo stale entry must remain independently present");
     }
     assert.equal(perColo.reader.size, 2, "the independent reader-colo cache remains populated");
-    await t.test("#718 writer-colo canonical scheduled exports are evicted", (subtest) => {
-      if (writerInvalidationGaps.length > 0) {
-        subtest.todo("#718 STOP / shared-core owner PR #679 unmerged: " +
-          writerInvalidationGaps.join(", "));
-        return;
-      }
+    await t.test("#718 writer-colo canonical scheduled exports are evicted", () => {
       assert.deepEqual(writerInvalidationGaps, [],
         "both canonical v5/legacy keys must be evicted from writer colo");
     });
@@ -2084,11 +2114,9 @@ test("T04 #718 separate-colo scheduled export cannot expose a restored private v
   }
 });
 
-// Issue #718: establish executable evidence without modifying the shared
-// restore.ts writer-owned by PR #679. The current implementation omits
-// scheduled event-export invalidation after a successful video audit restore.
-// A TODO is not a pass or waiver of the security gate: when the shared-core
-// owner fixes the parity gap this test becomes a normal strict assertion.
+// Issue #718: shared-core PR #679 integrated scheduled event-export
+// invalidation after a successful video audit restore. Enforce strict
+// eviction of every affected primary and linked event export key.
 test("T04 #718 video restore invalidates scheduled exports for primary and linked events", async (t) => {
   const ctx = setup();
   seedVideoVisibilityRestore(ctx);
@@ -2125,19 +2153,11 @@ test("T04 #718 video restore invalidates scheduled exports for primary and linke
     const missing = keys.filter((key) =>
       !deleted.includes("https://flamenode.internal/public-json/" + key),
     );
-    // Keep scope and negative-cache assertions on the strict parent even
-    // while the shared-core fanout defect is a non-accepting #718 TODO.
-    // Marking this entire parent TODO would also mask unrelated-event purges.
     assert.equal(keys.length, 16, "two affected events x two formats x four windows");
     assert.equal(deleted.some((url) =>
       url.includes("public-event-export:9:ev-unrelated:"),
     ), false, "only affected event export keys may be deleted");
-    await t.test("#718 related event scheduled exports must be invalidated", (subtest) => {
-      if (missing.length !== 0) {
-        subtest.todo("#718 STOP: shared-core video audit restore misses " +
-          missing.length + "/" + keys.length + " scheduled event-export keys");
-        return;
-      }
+    await t.test("#718 related event scheduled exports must be invalidated", () => {
       assert.deepEqual(missing, [], "primary and related events must have all export keys evicted");
     });
   } finally {
@@ -2198,15 +2218,9 @@ test("T04 #718 video primary-event-only scheduled export invalidation", async (t
     const missing = expectedKeys.filter((key) =>
       !deleted.includes("https://flamenode.internal/public-json/" + key),
     );
-    // The shared core is owned by #679. Only its known missing export-key
-    // fanout is a non-accepting TODO; parent validity is never waived.
-    await t.test("#718 primary-only export cache must be invalidated", (subtest) => {
-      if (missing.length > 0) {
-        subtest.todo("#718 STOP: video restore misses " + missing.length +
-          "/8 export keys with no video_events relations");
-        return;
-      }
-      assert.deepEqual(missing, []);
+    // Shared-core PR #679 integrated primary-event-only export invalidation.
+    await t.test("#718 primary-only export cache must be invalidated", () => {
+      assert.deepEqual(missing, [], "primary-only event must have all 8 export keys evicted");
     });
   } finally {
     if (previous === undefined) delete globalThis.caches;
@@ -2774,8 +2788,8 @@ test("T04 double failure: R2 precommit survives D1 rollback and unavailable comp
   }
 });
 
-// #691: exact observed D1 counts (9/10) must not become a test contract:
-// optimizing the shared preflights should lower them without breaking parity.
+// #691: partial pre-read consolidation lowered real-session counts from 8/9/10
+// to 4/5/6 (announcements/events/videos), but S3 <=3 is still exceeded.
 // Preserve strict auth/rollback assertions on the parent. Only the genuinely
 // unresolved S3 <=3 budget violation is a non-accepting child TODO.
 async function assertS3PreReadGate(t, scenario, stats) {
