@@ -55,6 +55,7 @@ import {
   resolveStagePermissionFieldsFromJson,
 } from "@flamenode/domain/video/formSettings";
 import {
+  assertCondition,
   mutateWithAudit,
   planAtomicAuditMutationBudget,
 } from "@flamenode/server-core/audit/mutate";
@@ -94,6 +95,14 @@ import { eventArchiveNextRevision } from "./archiveRoute.ts";
 
 const NO_STORE = "private, no-store";
 const STAGE_PERMISSION_KEY_PREFIX = `${DEFAULT_STAGE_PERMISSION_QUESTION_KEY}_`;
+const MAX_DELEGATED_STAFF_PERMISSION_ROWS = 100;
+const DELEGATED_STAFF_PERMISSION_QUERY_LIMIT =
+  MAX_DELEGATED_STAFF_PERMISSION_ROWS + 1;
+// D1 enforces a 100-bind-per-statement limit:
+// video_custom_answers has 7 columns (10 * 7 = 70 <= 100),
+// event_custom_questions has 15 columns (6 * 15 = 90 <= 100).
+const GENERAL_ANSWER_DELETE_CHUNK_SIZE = 10;
+const GENERAL_QUESTION_DELETE_CHUNK_SIZE = 6;
 
 const UPDATE_FORBIDDEN = "このイベント設定を変更する権限がありません。";
 const UPDATE_NOT_FOUND = "イベントが見つかりません。";
@@ -198,6 +207,7 @@ export function buildEventUpdateSuccessBody(
 }
 
 type StaffPermissionSnapshotRow = {
+  x_user_id: string;
   permission_preset: string | null;
   custom_permission_keys_json: string | null;
 };
@@ -284,18 +294,22 @@ eventUpdateRoutes.patch(
       const staffJsonExpr = isAdmin
         ? sql`'[]'`
         : sql`(
-            SELECT json_group_array(json_object(
-              'permission_preset', ${eventStaff.permission_preset},
-              'custom_permission_keys_json', ${eventStaff.custom_permission_keys_json}
-            ))
-            FROM ${eventStaff}
-            INNER JOIN ${xUserAccountLinks}
-              ON ${xUserAccountLinks.x_user_id} = ${eventStaff.x_user_id}
-            INNER JOIN ${xUsers}
-              ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
-            WHERE ${eventStaff.event_id} = ${routeEventId}
-              AND ${xUserAccountLinks.auth_user_id} = ${actorUserId}
-              AND ${xUsers.approval_status} = 'approved'
+            SELECT json_group_array(json(s.obj)) FROM (
+              SELECT json_object(
+                'x_user_id', ${eventStaff.x_user_id},
+                'permission_preset', ${eventStaff.permission_preset},
+                'custom_permission_keys_json', ${eventStaff.custom_permission_keys_json}
+              ) AS obj
+              FROM ${eventStaff}
+              INNER JOIN ${xUserAccountLinks}
+                ON ${xUserAccountLinks.x_user_id} = ${eventStaff.x_user_id}
+              INNER JOIN ${xUsers}
+                ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
+              WHERE ${eventStaff.event_id} = ${routeEventId}
+                AND ${xUserAccountLinks.auth_user_id} = ${actorUserId}
+                AND ${xUsers.approval_status} = 'approved'
+              LIMIT ${DELEGATED_STAFF_PERMISSION_QUERY_LIMIT}
+            ) AS s
           )`;
 
       const stageKeyCond = stagePermissionKeyCondition();
@@ -380,17 +394,32 @@ eventUpdateRoutes.patch(
 
       // Authorize strictly BEFORE returning 404 or reading/checking revision.
       let permissions;
+      const delegatedGrantRows: Array<{
+        row: StaffPermissionSnapshotRow;
+        sections: ReturnType<typeof delegatedEventEditPermissions>;
+      }> = [];
       if (isAdmin) {
         permissions = adminEventEditPermissions();
       } else {
         const staffRows = parseJsonArray<StaffPermissionSnapshotRow>(
           snapshot.staff_permissions_json,
         );
+        if (staffRows.length > MAX_DELEGATED_STAFF_PERMISSION_ROWS) {
+          return c.json({ ok: false, message: UPDATE_MUTATION_FAILURE }, 503);
+        }
         const permissionKeys = new Set<string>();
         for (const row of staffRows) {
-          if (!row.permission_preset) continue;
+          if (!row.permission_preset || typeof row.x_user_id !== "string" || !row.x_user_id) {
+            continue;
+          }
+          const rowKeys = new Set<string>();
           for (const key of resolveStaffPermissionKeys(row)) {
             permissionKeys.add(key);
+            rowKeys.add(key);
+          }
+          const rowSections = delegatedEventEditPermissions(rowKeys);
+          if (hasAnyEventEditPermission(rowSections)) {
+            delegatedGrantRows.push({ row, sections: rowSections });
           }
         }
         permissions = delegatedEventEditPermissions(permissionKeys);
@@ -660,20 +689,26 @@ eventUpdateRoutes.patch(
           }
         }
         if (deletedGeneralAnswers.length > 0) {
+          const answerDeleteChunks = chunkRows(
+            deletedGeneralAnswers,
+            GENERAL_ANSWER_DELETE_CHUNK_SIZE,
+          );
           baseMutations.push(
-            db.delete(videoCustomAnswers).where(
-              or(
-                ...deletedGeneralAnswers.map((answer) =>
-                  exactRowCasWhere(videoCustomAnswers, answer, [
-                    "video_id",
-                    "event_id",
-                    "question_id",
-                  ]),
+            ...answerDeleteChunks.map((chunk) =>
+              db.delete(videoCustomAnswers).where(
+                or(
+                  ...chunk.map((answer) =>
+                    exactRowCasWhere(videoCustomAnswers, answer, [
+                      "video_id",
+                      "event_id",
+                      "question_id",
+                    ]),
+                  ),
                 ),
               ),
             ),
           );
-          baseExpected.push(deletedGeneralAnswers.length);
+          baseExpected.push(...answerDeleteChunks.map((chunk) => chunk.length));
           baseAudits.push(
             ...deletedGeneralAnswers.map((answer) => ({
               table_name: "video_custom_answers",
@@ -689,16 +724,22 @@ eventUpdateRoutes.patch(
           );
         }
         if (generalDiff.obsolete.length > 0) {
+          const questionDeleteChunks = chunkRows(
+            generalDiff.obsolete,
+            GENERAL_QUESTION_DELETE_CHUNK_SIZE,
+          );
           baseMutations.push(
-            db.delete(eventCustomQuestions).where(
-              or(
-                ...generalDiff.obsolete.map((row) =>
-                  exactRowCasWhere(eventCustomQuestions, row, ["id"]),
+            ...questionDeleteChunks.map((chunk) =>
+              db.delete(eventCustomQuestions).where(
+                or(
+                  ...chunk.map((row) =>
+                    exactRowCasWhere(eventCustomQuestions, row, ["id"]),
+                  ),
                 ),
               ),
             ),
           );
-          baseExpected.push(generalDiff.obsolete.length);
+          baseExpected.push(...questionDeleteChunks.map((chunk) => chunk.length));
           baseAudits.push(
             ...generalDiff.obsolete.map((row) => ({
               table_name: "event_custom_questions",
@@ -813,11 +854,57 @@ eventUpdateRoutes.patch(
         postMutationAssertions = combined.plan.postMutationAssertions;
       }
 
+      // Commit-time authority verification for non-admin delegated staff:
+      // re-assert every granting event_staff + approved X-link row inside the
+      // atomic D1 batch before any mutation executes (closes pre-read TOCTOU).
+      let preMutationAssertions: BatchItem<"sqlite">[] | undefined;
+      if (!isAdmin) {
+        const requiredRowsByXUser = new Map<string, StaffPermissionSnapshotRow>();
+        const sectionsToVerify = built.updatedSections;
+        for (const section of sectionsToVerify) {
+          const grant = delegatedGrantRows.find((entry) => entry.sections[section]);
+          if (grant) {
+            requiredRowsByXUser.set(grant.row.x_user_id, grant.row);
+          }
+        }
+        if (requiredRowsByXUser.size === 0 && delegatedGrantRows.length > 0) {
+          requiredRowsByXUser.set(
+            delegatedGrantRows[0].row.x_user_id,
+            delegatedGrantRows[0].row,
+          );
+        }
+        const authorityChecks = [...requiredRowsByXUser.values()].map((grantRow) => {
+          const customKeysCond =
+            grantRow.custom_permission_keys_json === null
+              ? sql`${eventStaff.custom_permission_keys_json} IS NULL`
+              : sql`typeof(${eventStaff.custom_permission_keys_json}) = 'text' AND CAST(${eventStaff.custom_permission_keys_json} AS BLOB) = CAST(${grantRow.custom_permission_keys_json} AS BLOB)`;
+          return sql`EXISTS (
+            SELECT 1
+            FROM ${eventStaff}
+            INNER JOIN ${xUserAccountLinks}
+              ON ${xUserAccountLinks.x_user_id} = ${eventStaff.x_user_id}
+            INNER JOIN ${xUsers}
+              ON ${xUsers.id} = ${xUserAccountLinks.x_user_id}
+            WHERE ${eventStaff.event_id} = ${routeEventId}
+              AND ${eventStaff.x_user_id} = ${grantRow.x_user_id}
+              AND ${xUserAccountLinks.auth_user_id} = ${actorUserId}
+              AND ${xUsers.approval_status} = 'approved'
+              AND typeof(${eventStaff.permission_preset}) = 'text'
+              AND CAST(${eventStaff.permission_preset} AS BLOB) = CAST(${grantRow.permission_preset} AS BLOB)
+              AND ${customKeysCond}
+          )`;
+        });
+        preMutationAssertions = [
+          db.run(assertCondition(sql.join(authorityChecks, sql` AND `))),
+        ];
+      }
+
       // Enforce D1 budget strictly BEFORE any externally visible R2 write,
       // sharing the exact preload validation and read count used at commit.
       const budget = planAtomicAuditMutationBudget({
         mutationStatements: finalMutations,
         expectedMutationChanges: finalExpected,
+        preMutationAssertions,
         postMutationAssertions,
         audits: finalAudits,
         callerQueryCount: finalCallerQueryCount,
@@ -855,6 +942,7 @@ eventUpdateRoutes.patch(
             await mutateWithAudit(db, {
               mutationStatements: finalMutations,
               expectedMutationChanges: finalExpected,
+              preMutationAssertions,
               postMutationAssertions,
               audits: finalAudits,
               preloaded,

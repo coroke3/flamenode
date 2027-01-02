@@ -153,17 +153,43 @@ export const EventCreateResultSchema = z
   .strict();
 
 /**
- * SA-023 (`PATCH /api/manage/events/:eventId`):
- * Requires target `id` and safe-integer optimistic-lock `revision` matching
- * CURRENT `src/lib/actions/event-admin.ts#updateEvent`.
+ * Strict safe-integer revision accepted by SA-023 `updateRoute.ts`:
+ * accepts non-negative safe integers or decimal digit strings without
+ * coercing booleans, null, or empty strings.
  */
-export const EventUpdateFormBodySchema = z.record(z.string(), FormControlValueSchema);
+export const EventUpdateRevisionSchema = z.union([
+  z.number().int().safe().nonnegative(),
+  z
+    .string()
+    .trim()
+    .regex(/^\d+$/)
+    .transform((v) => Number(v))
+    .refine((v) => Number.isSafeInteger(v), {
+      message: "リビジョンが不正です。",
+    }),
+]);
+
+/**
+ * SA-023 (`PATCH /api/manage/events/:eventId`):
+ * Accepts FormData-shaped JSON records (string / string[]) plus numeric
+ * `revision` matching `updateRoute.ts#readUpdateForm`.
+ */
+export const EventUpdateFormBodySchema = z
+  .record(z.string(), FormControlValueSchema)
+  .or(
+    z
+      .object({
+        revision: z.union([z.string(), z.number().int().safe().nonnegative()]),
+      })
+      .catchall(FormControlValueSchema),
+  );
 
 export const EventUpdateBodySchema = z
   .object({
     ...EventFormBaseFields,
+    title: EventFormBaseFields.title.optional(),
     id: z.string().trim().min(1),
-    revision: z.coerce.number().int().safe().nonnegative(),
+    revision: EventUpdateRevisionSchema,
   })
   .passthrough();
 

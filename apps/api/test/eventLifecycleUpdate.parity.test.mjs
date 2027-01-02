@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Hono } from "hono";
 import { D1_MAX_BATCH_QUERIES } from "@flamenode/server-core/audit/mutateBudget";
+import {
+  EventUpdateBodySchema,
+  EventUpdateFormBodySchema,
+} from "@flamenode/contracts";
 import { createSqlite, insert } from "./support/personalHarness.mjs";
 import { eventUpdateRoutes } from "../src/eventLifecycle/updateRoute.ts";
 import { d1QueryMeterMiddleware } from "../src/middleware/d1QueryMeter.ts";
@@ -29,11 +33,14 @@ const COOKIE_OTHER = "__Secure-authjs.session-token=" + SESSION_OTHER;
 const MANIFEST_KEY = "visibility/blocked-entities.v1.json";
 
 function createAtomicD1(sqlite, timeline, { beforeBatch = null, failBatch = false } = {}) {
-  const stats = { batches: 0, statements: 0, preReads: 0, batchStatements: 0, queries: [] };
+  const stats = { batches: 0, statements: 0, preReads: 0, batchStatements: 0, maxBatchParams: 0, queries: [] };
   const run = (query, params, arrays = false, inBatch = false) => {
     stats.statements++;
     if (inBatch) {
       stats.batchStatements++;
+      if (params.length > stats.maxBatchParams) {
+        stats.maxBatchParams = params.length;
+      }
     } else if (stats.batches === 0) {
       stats.preReads++;
       stats.queries.push(query.replace(/\s+/g, " ").trim().slice(0, 120));
@@ -579,4 +586,191 @@ test("SA-023 general custom question reconciliation (replace old with new) in 3 
   assert.equal(questions.length, 1);
   assert.equal(questions[0].question_key, "credit_memo");
   assert.equal(questions[0].label, "Credit Memo");
+});
+
+test("SA-023 regression: commit-time delegated permission verification rolls back atomically on concurrent revoke", async () => {
+  const f = setup({
+    visibility: "private",
+    staffPreset: "custom",
+    staffKeys: ["event.basic"],
+    beforeBatch: (sqlite) => {
+      sqlite
+        .prepare("DELETE FROM event_staff WHERE event_id = ?")
+        .run(EVENT_ID);
+    },
+  });
+  const oldCaches = globalThis.caches;
+  globalThis.caches = { default: { delete: async () => true } };
+  let res;
+  try {
+    res = await f.request(
+      EVENT_ID,
+      {
+        id: EVENT_ID,
+        title: "Should Roll Back",
+        visibility_status: "private",
+        revision: String(f.timestamp),
+      },
+      { cookie: COOKIE_STAFF },
+    );
+  } finally {
+    globalThis.caches = oldCaches;
+  }
+
+  assert.equal(res.status, 500);
+  const [ev] = f.read("events", `WHERE id = '${EVENT_ID}'`);
+  assert.notEqual(ev.title, "Should Roll Back");
+  assert.equal(f.read("audit_logs").length, 0);
+});
+
+test("SA-023 regression: staffJsonExpr LIMIT 101 fails closed with 503 and zero writes", async () => {
+  const f = setup({
+    visibility: "private",
+    staffPreset: "custom",
+    staffKeys: ["event.basic"],
+  });
+  for (let i = 0; i < 101; i++) {
+    const xid = `x_staff_cap_${i}`;
+    insert(f.sqlite, "x_users", {
+      id: xid,
+      x_name: `Staff Cap ${i}`,
+      approval_status: "approved",
+    });
+    insert(f.sqlite, "x_user_account_links", {
+      auth_user_id: STAFF_ID,
+      x_user_id: xid,
+      link_role: "owner",
+      created_at: f.timestamp,
+    });
+    insert(f.sqlite, "event_staff", {
+      id: `es_cap_${i}`,
+      event_id: EVENT_ID,
+      x_user_id: xid,
+      display_name: `Staff Cap ${i}`,
+      permission_preset: "custom",
+      custom_permission_keys_json: JSON.stringify(["event.basic"]),
+      created_at: f.timestamp,
+      updated_at: f.timestamp,
+    });
+  }
+  const res = await f.request(
+    EVENT_ID,
+    {
+      id: EVENT_ID,
+      title: "Oversized Staff Authority",
+      visibility_status: "private",
+      revision: String(f.timestamp),
+    },
+    { cookie: COOKIE_STAFF },
+  );
+
+  assert.equal(res.status, 503);
+  assert.equal(f.d1.stats.batches, 0);
+  const [ev] = f.read("events", `WHERE id = '${EVENT_ID}'`);
+  assert.notEqual(ev.title, "Oversized Staff Authority");
+});
+
+test("SA-023 regression: general question and answer deletion chunks stay within D1 100-bind limit", async () => {
+  const f = setup({
+    visibility: "private",
+  });
+  for (let i = 0; i < 18; i++) {
+    insert(f.sqlite, "event_custom_questions", {
+      id: `ecq_gen_bulk_${i}`,
+      event_id: EVENT_ID,
+      question_key: `bulk_q_${i}`,
+      label: `Bulk Q ${i}`,
+      description: `Desc ${i}`,
+      type: "text",
+      required: 0,
+      options_json: null,
+      placeholder: `Placeholder ${i}`,
+      max_length: 200,
+      sort_order: i,
+      is_active: 1,
+      visibility: "review",
+      created_at: f.timestamp,
+      updated_at: f.timestamp,
+    });
+  }
+  for (let i = 0; i < 20; i++) {
+    const vid = `vid_bulk_${i}`;
+    const ytId = `bulk${String(i).padStart(7, "0")}`;
+    insert(f.sqlite, "videos", {
+      id: vid,
+      youtube_video_id: ytId,
+      submitted_by_user_id: ADMIN_ID,
+      creator_display_name: "Creator",
+      title: `Bulk Video ${i}`,
+      primary_event_id: EVENT_ID,
+      visibility_status: "public",
+      created_at: f.timestamp,
+      updated_at: f.timestamp,
+    });
+    insert(f.sqlite, "video_custom_answers", {
+      video_id: vid,
+      event_id: EVENT_ID,
+      question_id: `ecq_gen_bulk_${i % 18}`,
+      answer_text: `Answer ${i}`,
+      answer_json: null,
+      created_at: f.timestamp,
+      updated_at: f.timestamp,
+    });
+  }
+
+  const oldCaches = globalThis.caches;
+  globalThis.caches = { default: { delete: async () => true } };
+  let res;
+  try {
+    res = await f.request(EVENT_ID, {
+      id: EVENT_ID,
+      title: "Bulk Delete General Q",
+      visibility_status: "private",
+      revision: String(f.timestamp),
+      general_custom_questions_present: "1",
+    });
+  } finally {
+    globalThis.caches = oldCaches;
+  }
+
+  assert.equal(res.status, 200);
+  assert.equal(f.d1.stats.batches, 1);
+  assert.ok(
+    f.d1.stats.maxBatchParams <= 100,
+    `expected every batch statement <= 100 binds, got ${f.d1.stats.maxBatchParams}`,
+  );
+  assert.equal(f.read("event_custom_questions", `WHERE event_id = '${EVENT_ID}'`).length, 0);
+  assert.equal(f.read("video_custom_answers", `WHERE event_id = '${EVENT_ID}'`).length, 0);
+});
+
+test("SA-023 regression: EventUpdateBodySchema and EventUpdateFormBodySchema align with updateRoute revision and partial payloads", () => {
+  const numRev = EventUpdateBodySchema.safeParse({
+    id: EVENT_ID,
+    revision: 1700000000,
+  });
+  assert.equal(numRev.success, true);
+  assert.equal(numRev.data.revision, 1700000000);
+
+  const strRev = EventUpdateBodySchema.safeParse({
+    id: EVENT_ID,
+    revision: "1700000000",
+  });
+  assert.equal(strRev.success, true);
+  assert.equal(strRev.data.revision, 1700000000);
+
+  const formWithNumRev = EventUpdateFormBodySchema.safeParse({
+    id: EVENT_ID,
+    revision: 1700000000,
+    title: "Updated",
+    general_custom_question_key: ["k1"],
+  });
+  assert.equal(formWithNumRev.success, true);
+
+  for (const badRevision of ["", "   ", false, true, null, 1.5, -1, "abc"]) {
+    const bad = EventUpdateBodySchema.safeParse({
+      id: EVENT_ID,
+      revision: badRevision,
+    });
+    assert.equal(bad.success, false, `expected revision ${JSON.stringify(badRevision)} to fail`);
+  }
 });
