@@ -404,8 +404,8 @@ test("MIG-0603: full quiet-status planner, real audited D1 queue and stale grant
     const preloadStart = d1.stats.statements;
     const snapshot = await loadManageVideoStatusSnapshot(db, actor, "evA", "v1");
     assert.equal(snapshot.ok, true);
-    assert.equal(d1.stats.statements - preloadStart, 2,
-      "manager grant and exact video+full linked-ID snapshot use exactly two D1 reads");
+    assert.equal(d1.stats.statements - preloadStart, 1,
+      "manager grant and exact video+full linked-ID snapshot fold into one D1 read (SA-040..042 S3 <= 3 pre-reads)");
     assert.deepEqual(snapshot.rebuildEventIds, ["evA"]);
 
     const visibilityHost = createVideoVisibilityTransitionHost({

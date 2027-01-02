@@ -25,6 +25,11 @@ export const MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT = 256;
 export const MAX_MANAGE_STATUS_CUSTOM_PERMISSION_JSON_BYTES = 1024;
 const VIDEO_STATUS_PERMISSION_KEYS_JSON =
   JSON.stringify(expandPermissionAliases("video.status"));
+const VIDEO_STATUS_GRANTING_PRESETS = EVENT_STAFF_PRESETS.filter(
+  (preset) =>
+    preset !== "custom" &&
+    staffRowHasPermissionKey({ permission_preset: preset }, "video.status"),
+);
 // Keep in sync with MAX_VIDEO_STATUS_REBUILD_EVENT_TARGETS in staticRebuild/hooks.
 // This module deliberately does NOT import the much larger queue/planner chain.
 export const MAX_MANAGE_STATUS_REBUILD_EVENTS = 8;
@@ -550,18 +555,19 @@ export async function loadManageVideoStatusSnapshot(
   videoId: string,
   notificationStatus?: "public" | "voided",
 ): Promise<ManageVideoStatusSnapshot> {
-  if (!(await hasManageVideoStatusGrant(db, user, eventId))) {
-    return { ok: false, message: "このイベントの作品審査権限がありません。" };
-  }
   // CURRENT loadVideoRebuildEventIds performs one more D1 SELECT after
   // fetching the target. This bounded correlated JSON projection folds the
-  // link fan-out into the same already-authorized exact association read.
-  // The +1 row is essential: rejecting overflow must never silently discard
-  // affected rebuild events. No Queue, R2, audit or mutation is performed.
+  // link fan-out (and, for non-admin staff, the bounded event_staff grant
+  // check) into ONE single D1 pre-read so SA-040..042 stays within S3 <= 3
+  // total D1 pre-reads (auth + this single snapshot read). Unauthorized
+  // callers never join videos/events or evaluate rebuild/notification
+  // subqueries, so zero private video bytes leave SQLite.
   const rebuildEventIdsJson = boundedVideoRebuildEventIdsJson(videoId);
-  const receipt = await db
-      .select({ video: videos, rebuildEventIdsJson,
-        ...notificationReadProjection(notificationStatus, videoId) })
+  const notif = notificationReadProjection(notificationStatus, videoId);
+
+  if (user.role === "admin") {
+    const receipt = await db
+      .select({ video: videos, rebuildEventIdsJson, ...notif })
       .from(videoEvents)
       .innerJoin(videos, eq(videos.id, videoEvents.video_id))
       .innerJoin(events, eq(events.id, videoEvents.event_id))
@@ -572,7 +578,123 @@ export async function loadManageVideoStatusSnapshot(
         )!,
       )
       .limit(1);
-  const target = captureVideoStatusReceipt(receipt, videoId, notificationStatus);
+    const target = captureVideoStatusReceipt(receipt, videoId, notificationStatus);
+    if (!target) {
+      return { ok: false, message: "このイベントに紐づく作品ではありません。" };
+    }
+    return finishVideoStatusSnapshotWithNotification(target, notificationStatus);
+  }
+
+  const staffAuthTable = sql`(
+    WITH bounded_staff AS MATERIALIZED (
+      SELECT "permission_preset", "custom_permission_keys_json"
+      FROM ${eventStaff}
+      WHERE ${eventStaff.event_id} = ${eventId}
+        AND ${eventStaff.x_user_id} IN (${approvedStatusSubjectIds(user.id)})
+      LIMIT ${MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT + 1}
+    )
+    SELECT CASE
+      WHEN (SELECT COUNT(*) FROM bounded_staff) > ${MANAGE_VIDEO_STATUS_STAFF_ROW_LIMIT} THEN 3
+      WHEN EXISTS (
+        SELECT 1 FROM bounded_staff
+        WHERE typeof("permission_preset") = 'text'
+          AND "permission_preset" COLLATE BINARY = 'custom'
+          AND length(CAST("custom_permission_keys_json" AS BLOB)) >
+            ${MAX_MANAGE_STATUS_CUSTOM_PERMISSION_JSON_BYTES}
+      ) THEN 2
+      WHEN EXISTS (
+        SELECT 1 FROM bounded_staff
+        WHERE (
+          typeof("permission_preset") = 'text'
+          AND ${inArray(sql`"permission_preset" COLLATE BINARY`, [...VIDEO_STATUS_GRANTING_PRESETS])}
+        ) OR (
+          typeof("permission_preset") = 'text'
+          AND "permission_preset" COLLATE BINARY = 'custom'
+          AND "custom_permission_keys_json" IS NOT NULL
+          AND length(CAST("custom_permission_keys_json" AS BLOB)) <=
+            ${MAX_MANAGE_STATUS_CUSTOM_PERMISSION_JSON_BYTES}
+          AND json_valid("custom_permission_keys_json") = 1
+          AND json_type("custom_permission_keys_json") = 'array'
+          AND EXISTS (
+            SELECT 1 FROM json_each("custom_permission_keys_json") custom_key
+            WHERE custom_key.type = 'text'
+              AND custom_key.value IN (
+                SELECT value FROM json_each(${VIDEO_STATUS_PERMISSION_KEYS_JSON})
+              )
+          )
+        )
+      ) THEN 1
+      ELSE 0
+    END AS "staff_auth_status"
+  ) AS "_staff_auth"`;
+
+  const receipt = await db
+    .select({
+      staffAuthStatus: sql<number>`"_staff_auth"."staff_auth_status"`,
+      video: videos,
+      rebuildEventIdsJson: sql<string | null>`CASE
+        WHEN "_staff_auth"."staff_auth_status" = 1 AND ${videos.id} IS NOT NULL
+        THEN ${rebuildEventIdsJson}
+        ELSE NULL END`,
+      recipientEnabled: sql<number>`CASE
+        WHEN "_staff_auth"."staff_auth_status" = 1 AND ${videos.id} IS NOT NULL
+        THEN ${notif.recipientEnabled}
+        ELSE 0 END`,
+      activeDedupe: sql<number>`CASE
+        WHEN "_staff_auth"."staff_auth_status" = 1 AND ${videos.id} IS NOT NULL
+        THEN ${notif.activeDedupe}
+        ELSE 0 END`,
+    })
+    .from(staffAuthTable)
+    .leftJoin(
+      videoEvents,
+      and(
+        sql`"_staff_auth"."staff_auth_status" = 1`,
+        eq(videoEvents.event_id, eventId),
+        eq(videoEvents.video_id, videoId),
+      )!,
+    )
+    .leftJoin(
+      events,
+      and(
+        sql`"_staff_auth"."staff_auth_status" = 1`,
+        eq(events.id, videoEvents.event_id),
+      )!,
+    )
+    .leftJoin(
+      videos,
+      and(
+        sql`"_staff_auth"."staff_auth_status" = 1`,
+        sql`${events.id} IS NOT NULL`,
+        eq(videos.id, videoEvents.video_id),
+      )!,
+    )
+    .limit(1);
+
+  const count = statusReadLength(receipt, INVALID_STATUS_SNAPSHOT);
+  if (count !== 1) throw new Error(INVALID_STATUS_SNAPSHOT);
+  const row = statusReceiptField(receipt, "0", INVALID_STATUS_SNAPSHOT);
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    throw new Error(INVALID_STATUS_SNAPSHOT);
+  }
+  const staffAuthStatus = statusReceiptField(row, "staffAuthStatus", INVALID_STATUS_SNAPSHOT);
+  if (staffAuthStatus === 3) {
+    throw new Error("manage_video_status_staff_read_limit_exceeded");
+  }
+  if (staffAuthStatus === 2) {
+    throw new Error("manage_video_status_staff_json_limit_exceeded");
+  }
+  if (staffAuthStatus === 0) {
+    return { ok: false, message: "このイベントの作品審査権限がありません。" };
+  }
+  if (staffAuthStatus !== 1) {
+    throw new Error(INVALID_STATUS_SNAPSHOT);
+  }
+  const rawVideo = statusReceiptField(row, "video", INVALID_STATUS_SNAPSHOT);
+  if (rawVideo === null) {
+    return { ok: false, message: "このイベントに紐づく作品ではありません。" };
+  }
+  const target = captureVideoStatusReceipt([row], videoId, notificationStatus);
   if (!target) {
     return { ok: false, message: "このイベントに紐づく作品ではありません。" };
   }

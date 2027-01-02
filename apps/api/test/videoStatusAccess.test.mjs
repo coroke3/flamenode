@@ -654,7 +654,7 @@ test("MIG-0603: opt-in snapshot preloads full video row within the existing boun
     const outsider = { id: "u_plain", role: "user" };
 
     for (const [user, eventId, videoId, expectedReads] of [
-      [manager, "evA", "v1", 2],
+      [manager, "evA", "v1", 1],
       [admin, "evA", "v1", 1],
     ]) {
       const before = d1.stats.statements;
@@ -738,7 +738,7 @@ test("MIG-0603: opt-in video status snapshot fails closed for revoked grants and
     const allowed = await loadManageVideoStatusSnapshot(db, manager, "evA", "v1");
     assert.equal(allowed.ok, true, "256 joined rows allow a complete authorized video snapshot");
     assert.equal(allowed.video.id, "v1");
-    assert.equal(d1.stats.statements - capStart, 2);
+    assert.equal(d1.stats.statements - capStart, 1);
     addStaff(255);
     const overflowStart = d1.stats.statements;
     await assert.rejects(
@@ -768,8 +768,8 @@ test("MIG-0603: same association SELECT includes bounded rebuild event targets",
     const baseline = await loadManageVideoStatusSnapshot(db, manager, "evA", "v1");
     assert.equal(baseline.ok, true);
     assert.deepEqual(baseline.rebuildEventIds, ["evA"]);
-    assert.equal(d1.stats.statements - before, 2,
-      "permission and exact association+rebuild projection use only two D1 statements");
+    assert.equal(d1.stats.statements - before, 1,
+      "permission and exact association+rebuild projection fold into one D1 statement");
 
     // Valid references other than the selected manage event must still be
     // included in the rebuild fan-out, like CURRENT's linkedEventIds loader.
@@ -782,7 +782,7 @@ test("MIG-0603: same association SELECT includes bounded rebuild event targets",
     assert.equal(max.ok, true);
     assert.deepEqual(max.rebuildEventIds, ["evA", ...extra].sort(),
       "the complete eight target event IDs are preloaded in deterministic order");
-    assert.equal(d1.stats.statements - capStart, 2);
+    assert.equal(d1.stats.statements - capStart, 1);
 
     insert(sqlite, "video_events", { video_id: "v1", event_id: "evGen19" });
     const overflowStart = d1.stats.statements;
@@ -791,7 +791,7 @@ test("MIG-0603: same association SELECT includes bounded rebuild event targets",
       { ok: false, message: "関連イベント数が処理上限を超えています。" },
       "a ninth link fails closed instead of dropping a queue rebuild target",
     );
-    assert.equal(d1.stats.statements - overflowStart, 2,
+    assert.equal(d1.stats.statements - overflowStart, 1,
       "overflow needs no extra D1 round trip");
     assert.equal(d1.stats.batches, 0);
     assert.equal(d1.stats.writes, 0);
@@ -904,7 +904,7 @@ test("MIG-0603: linked rebuild JSON is bounded before D1 transfer, preserving ex
       }
       for (const [role, load, expectedReads] of [
         ["admin", db => loadAdminVideoStatusSnapshot(db, admin, "v1"), 1],
-        ["manager", db => loadManageVideoStatusSnapshot(db, manager, "evA", "v1"), 2],
+        ["manager", db => loadManageVideoStatusSnapshot(db, manager, "evA", "v1"), 1],
       ]) {
         const d1 = createVideoStatusD1(sqlite);
         const prepare = d1.prepare;
@@ -963,7 +963,7 @@ test("MIG-0603: status snapshot rejects oversized primary event ID even when lin
       .run("evt-" + "x".repeat(5000));
     const cases = [
       [{ id: "u_admin", role: "admin" }, 1, loadAdminVideoStatusSnapshot],
-      [{ id: "u_mgr", role: "user" }, 2, (db, user) =>
+      [{ id: "u_mgr", role: "user" }, 1, (db, user) =>
         loadManageVideoStatusSnapshot(db, user, "evA", "v1")],
     ];
     for (const [user, expectedReads, load] of cases) {
@@ -1010,7 +1010,7 @@ test("MIG-0603: combined primary and linked snapshot JSON must fit the atomic 40
     sqlite.prepare("INSERT INTO video_events (video_id,event_id) VALUES ('v1',?)").run(linked);
     for (const [tag, load, reads] of [
       ["admin", () => loadAdminVideoStatusSnapshot(db, admin, "v1"), 1],
-      ["manager", () => loadManageVideoStatusSnapshot(db, manager, "evA", "v1"), 2],
+      ["manager", () => loadManageVideoStatusSnapshot(db, manager, "evA", "v1"), 1],
     ]) {
       const start = d1.stats.statements;
       await assert.rejects(load(), /manage_status_rebuild_event_snapshot_invalid/,
@@ -1225,7 +1225,7 @@ test("MIG-0603: multibyte imported event IDs cannot bypass the 4096-byte rebuild
     const second = d1.stats.statements;
     await assert.rejects(loadManageVideoStatusSnapshot(db, manager, "evA", "v1"),
       /manage_status_rebuild_event_snapshot_invalid/);
-    assert.equal(d1.stats.statements - second, 2, "manager denial adds no preflight reads");
+    assert.equal(d1.stats.statements - second, 1, "manager denial adds no preflight reads");
     assert.equal(d1.stats.batches, 0, "failed preloads never start an audited transaction");
     assert.equal(d1.stats.writes, 0, "preload itself performs no D1 writes");
   } finally {
@@ -2142,8 +2142,8 @@ test("MIG-0603: notifiable status facts fit inside existing authorized snapshot 
       assert.equal(result.video.id, "v1", "full-row status/audit CAS still available");
       assert.deepEqual(result.rebuildEventIds, ["evA"],
         "notification projection cannot replace or truncate rebuild targets");
-      assert.equal(d1.stats.statements - before, scope === "manage" ? 2 : 1,
-        "permission-first + associated snapshot stays <=2 reads; admin stays at 1");
+      assert.equal(d1.stats.statements - before, 1,
+        "folded manage staff-auth + snapshot and admin snapshot both stay at 1 read");
     }
 
     await read("public", { recipientEnabled: enabled, activeDedupe: false });
@@ -2767,13 +2767,10 @@ test("MIG-0603 U02a: authorized status snapshot requires exact full own-data CAS
     const manager = { id: "u_mgr", role: "user" };
     let reads = 0, getters = 0, writes = 0;
     const fakeDb = (rows, manage) => {
-      let call = 0;
-      const builder = { from: () => builder, innerJoin: () => builder, where: () => builder,
+      const builder = { from: () => builder, innerJoin: () => builder, leftJoin: () => builder, where: () => builder,
         limit: async () => {
           reads++;
-          return manage && call++ === 0
-            ? [{ permission_preset: "manager", oversized_custom: 0, custom_status_allowed: 0 }]
-            : rows;
+          return rows;
         } };
       return { select: () => builder, update() { writes++; throw Error("unexpected write"); },
         run() { writes++; throw Error("unexpected write"); },
@@ -2808,25 +2805,33 @@ test("MIG-0603 U02a: authorized status snapshot requires exact full own-data CAS
         [{ ...baseline, video: { ...video, [key]: { invalid: true } } }]);
     }
     for (const manage of [false, true]) {
+      const withAuth = (row) => (manage ? { staffAuthStatus: 1, ...row } : row);
       const load = (rows, status = "public") => manage
         ? loadManageVideoStatusSnapshot(fakeDb(rows, true), manager, "evA", "v1", status)
         : loadAdminVideoStatusSnapshot(fakeDb(rows, false), admin, "v1", status);
-      const count = manage ? 2 : 1;
+      const count = 1;
       const start = reads;
-      const absent = await load([]);
+      const absent = await load(manage ? [{ staffAuthStatus: 1, video: null, rebuildEventIdsJson: null, recipientEnabled: 0, activeDedupe: 0 }] : []);
       assert.equal(absent.ok, false);
       assert.equal(reads - start, count);
-      for (const rows of faultRows) {
+      for (let i = 0; i < faultRows.length; i++) {
+        const rows = faultRows[i];
         const start = reads;
-        await assert.rejects(load(rows), /manage_status_video_snapshot_invalid/);
+        const shaped = manage && i >= 10
+          ? [Object.defineProperties(Object.create(Object.getPrototypeOf(rows[0])), {
+              ...Object.getOwnPropertyDescriptors(rows[0]),
+              staffAuthStatus: { value: 1, enumerable: true, configurable: true },
+            })]
+          : rows;
+        await assert.rejects(load(shaped), /manage_status_video_snapshot_invalid/);
         assert.equal(reads - start, count);
       }
-      for (const row of [accessor(baseline, "rebuildEventIdsJson"),
-        inherited(baseline, "rebuildEventIdsJson"), { ...baseline, rebuildEventIdsJson: null }]) {
+      for (const row of [accessor(withAuth(baseline), "rebuildEventIdsJson"),
+        inherited(withAuth(baseline), "rebuildEventIdsJson"), { ...withAuth(baseline), rebuildEventIdsJson: null }]) {
         await assert.rejects(load([row]), /manage_status_rebuild_event_snapshot_invalid/);
       }
       const mutable = { ...pristine };
-      const admitted = await load([{ ...baseline, video: mutable }]);
+      const admitted = await load([withAuth({ ...baseline, video: mutable })]);
       assert.equal(admitted.ok, true);
       assert.deepEqual(admitted.video, pristine);
       assert.deepEqual(admitted.notification, { recipientEnabled: true, activeDedupe: false });
@@ -2837,7 +2842,7 @@ test("MIG-0603 U02a: authorized status snapshot requires exact full own-data CAS
       assert.deepEqual(admitted.video, pristine);
       assert.equal(Object.isFrozen(admitted.video), true);
       const quiet = manage
-        ? await loadManageVideoStatusSnapshot(fakeDb([baseline], true), manager, "evA", "v1")
+        ? await loadManageVideoStatusSnapshot(fakeDb([withAuth(baseline)], true), manager, "evA", "v1")
         : await loadAdminVideoStatusSnapshot(fakeDb([baseline], false), admin, "v1");
       assert.equal(quiet.ok, true);
       assert.equal("notification" in quiet, false);
@@ -2857,7 +2862,7 @@ test("MIG-0603 U02a: staff and link receipts require exact own-data projection b
   let reads = 0, writes = 0, getters = 0;
   const fakeDb = (...receipts) => {
     let at = 0;
-    const builder = { from: () => builder, innerJoin: () => builder, where: () => builder,
+    const builder = { from: () => builder, innerJoin: () => builder, leftJoin: () => builder, where: () => builder,
       limit: async () => {
         reads++;
         if (at >= receipts.length) throw Error("unexpected read");
@@ -2890,12 +2895,17 @@ test("MIG-0603 U02a: staff and link receipts require exact own-data projection b
       [good, getter(good, key)]);
   }
   for (const receipt of badStaff) {
-    for (const fn of [checkManageVideoStatusAccess, loadManageVideoStatusSnapshot]) {
-      const start = reads;
-      await assert.rejects(fn(fakeDb(receipt), manager, "evA", "v1"),
-        /manage_status_staff_snapshot_invalid/);
-      assert.equal(reads - start, 1, "malformed staff must not reach link/video read");
-    }
+    const start = reads;
+    await assert.rejects(checkManageVideoStatusAccess(fakeDb(receipt), manager, "evA", "v1"),
+      /manage_status_staff_snapshot_invalid/);
+    assert.equal(reads - start, 1, "malformed staff must not reach link/video read");
+  }
+  for (const receipt of [null, undefined, [], [{}], [{ staffAuthStatus: null }], [{ staffAuthStatus: "1" }], [{ staffAuthStatus: 4 }],
+    [getter({ staffAuthStatus: 1 }, "staffAuthStatus")], [inherited({ staffAuthStatus: 1 }, "staffAuthStatus")]]) {
+    const start = reads;
+    await assert.rejects(loadManageVideoStatusSnapshot(fakeDb(receipt), manager, "evA", "v1"),
+      /manage_status_video_snapshot_invalid/);
+    assert.equal(reads - start, 1, "malformed combined staff+snapshot receipt fails closed in one read");
   }
   for (const [receipt, error] of [
     [Array.from({ length: 257 }, () => good), /manage_video_status_staff_read_limit_exceeded/],
