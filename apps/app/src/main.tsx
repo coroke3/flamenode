@@ -17,6 +17,8 @@ import "./styles/cost-guard-banner.css";
 import "./styles/video-form.css";
 import "./styles/status-panel.css";
 import "./styles/entry-unslotted.css";
+import "./styles/video-edit-permission-overview.css";
+import "./styles/empty-state.css";
 import { App } from "./App.js";
 
 const rootElement = document.getElementById("root");
