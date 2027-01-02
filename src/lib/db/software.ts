@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import type { DB } from "./client";
 import { softwareAliases, softwareCatalog, videoSoftwares } from "./schema";
 import { generateId } from "@/lib/utils/id";
@@ -173,29 +173,5 @@ export async function buildReplaceVideoSoftwarePlan(
   return plan;
 }
 
-export async function getVideoSoftwareLabels(
-  db: DB,
-  videoId: string,
-): Promise<string[]> {
-  const rows = await db
-    .select({ raw_label: videoSoftwares.raw_label })
-    .from(videoSoftwares)
-    .innerJoin(
-      softwareCatalog,
-      eq(softwareCatalog.id, videoSoftwares.software_id),
-    )
-    .where(eq(videoSoftwares.video_id, videoId))
-    .orderBy(
-      asc(softwareCatalog.name),
-      asc(videoSoftwares.raw_label),
-    );
-  return rows.map((row) => row.raw_label);
-}
 
-export async function getVideoSoftwareLabel(
-  db: DB,
-  videoId: string,
-): Promise<string | null> {
-  const labels = await getVideoSoftwareLabels(db, videoId);
-  return labels.length > 0 ? labels.join(", ") : null;
-}
+export { getVideoSoftwareLabel, getVideoSoftwareLabels } from "@flamenode/server-core/video/softwareLabels";
