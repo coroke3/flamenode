@@ -1,9 +1,9 @@
-/** MIG-0736 U01: Mounted at /admin/health under guarded AdminLayout; deep per-check backend integration remains deferred to PR #505 (MIG-0626). */
+/** MIG-0736: Mounted at /admin/health under guarded AdminLayout, wired to canonical MIG-0626 operational and per-check deep health endpoints. */
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
 import type { AdminHealthResponse } from "@flamenode/contracts";
-import type { OpsFetch, OpsResult } from "../../api/read.js";
-import { getAdminHealth, getAdminDeepHealthCandidate, hasCompleteHealthResults, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
+import type { OpsFetch } from "../../api/read.js";
+import { getAdminHealth, hasCompleteHealthResults, isInvalidDiagnosticReceipt, type DiagnosticReceipt } from "../../api/adminDiagnostics.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
@@ -73,7 +73,7 @@ export function AdminHealthView({
   );
 }
 
-function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candidateDeep: boolean }): React.ReactElement {
+export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
   const [params] = useSearchParams();
   const [refreshKey, setRefreshKey] = React.useState(0);
   // A retry of a rejected or failed receipt is not a silent refresh of
@@ -87,27 +87,14 @@ function AdminHealthPage({ fetchFn, candidateDeep }: { fetchFn: OpsFetch; candid
   const fullRun = (deep.length === 1 && deep[0] === "1") ||
     (run.length === 1 && run[0] === "1");
   const initialFilter = normalizeDiagnosticFilter(status.length === 1 ? status[0] : null);
-  // Only the staged serial full-run path discards all previous results on
-  // explicit refresh. Operational reads keep the existing same-key semantics.
-  const stagedDeep = candidateDeep && fullRun;
+  // Deep per-check refreshes discard previous results immediately via a new
+  // request key. Operational reads keep the existing same-key retention semantics.
   const { data, retained, refreshing, pending } = useDiagnosticResult(
-    (signal) => stagedDeep
-      ? getAdminDeepHealthCandidate(fetchFn, signal)
-      : getAdminHealth(fetchFn, fullRun, signal),
-    JSON.stringify([stagedDeep ? `admin-health:candidate-deep:${refreshKey}`
-      : fullRun ? "admin-health:deep" : "admin-health:operational", retryKey]),
-    fetchFn, stagedDeep ? 0 : refreshKey,
+    (signal) => getAdminHealth(fetchFn, fullRun, signal),
+    JSON.stringify([fullRun ? `admin-health:deep:${refreshKey}` : "admin-health:operational", retryKey]),
+    fetchFn, fullRun ? 0 : refreshKey,
   );
   return <AdminHealthView data={data} fullRun={fullRun} initialFilter={initialFilter}
     retained={retained} refreshing={refreshing} pending={pending} onRefresh={() => { if (!pending) setRefreshKey((key) => key + 1); }}
     onRetry={() => { if (!pending) setRetryKey(key => key + 1); }} />;
-}
-
-export function AdminHealth({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
-  return <AdminHealthPage fetchFn={fetchFn} candidateDeep={false} />;
-}
-
-/** MIG-0736 U03a staged controller; not a registered route before MIG-0626 acceptance. */
-export function AdminHealthCandidate({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
-  return <AdminHealthPage fetchFn={fetchFn} candidateDeep />;
 }
