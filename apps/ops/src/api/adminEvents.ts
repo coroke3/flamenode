@@ -6,10 +6,14 @@
 import {
   AdminEventsResponseSchema,
   AdminEventTemplatesResponseSchema,
+  AdminEventNewResponseSchema,
   type AdminEventsResponse,
   type AdminEventTemplatesResponse,
+  type AdminEventNewResponse,
 } from "@flamenode/contracts";
+import { parseEventTemplateSnapshot, snapshotToFormInitial } from "@flamenode/domain/eventTemplates";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
+import { readEventFormJson } from "./eventLifecycle.js";
 
 type Parser<T> = { safeParse(input: unknown): { success: true; data: T } | { success: false } };
 async function readAdmin<T>(
@@ -49,6 +53,85 @@ export function readAdminEventTemplates(
   signal?: AbortSignal,
 ): Promise<OpsResult<AdminEventTemplatesResponse>> {
   return readAdmin<AdminEventTemplatesResponse>("events/templates", AdminEventTemplatesResponseSchema, fetchFn, signal);
+}
+
+// The authenticated owner is opaque; EventForm's draft key trims it.
+// Reject aliases rather than opening another account's draft namespace.
+// Hono's new-event template list is at most 100 unique stored IDs and
+// empty when its list guard denies access. Each displayed link must
+// address exactly that ID under CURRENT's trimmed query selection.
+// The selected template row is independent of the guarded list (two SQL
+// statements). Only the selected row itself may supply its name/settings.
+// Match the producer's 64 KiB UTF-8 settings column bound, not a limit on
+// the complete streamed list response. Do not trim or parse the raw JSON here.
+const MAX_TEMPLATE_SETTINGS_BYTES = 64 * 1024;
+function validSelectedTemplate(data: AdminEventNewResponse): boolean {
+  const { templateId, templateName, templateSettingsJson } = data;
+  if (!templateId) return templateName === null && templateSettingsJson === null;
+  if (templateSettingsJson === null) return true;
+  if (templateName === null || templateSettingsJson.length > MAX_TEMPLATE_SETTINGS_BYTES) return false;
+  let bytes = 0;
+  for (const character of templateSettingsJson) {
+    const point = character.codePointAt(0)!;
+    bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
+    if (bytes > MAX_TEMPLATE_SETTINGS_BYTES) return false;
+  }
+  return true;
+}
+function validNewEventReceipt(data: AdminEventNewResponse): boolean {
+  if (!validSelectedTemplate(data)) return false;
+  if (!data.userId || data.userId !== data.userId.trim() ||
+      data.templates.length > 100 || (!data.guardOk && data.templates.length > 0)) return false;
+  const seen = new Set<string>();
+  for (const template of data.templates) {
+    const id = template.id;
+    if (!id || id !== id.trim() || seen.has(id)) return false;
+    try { encodeURIComponent(id); } catch { return false; }
+    seen.add(id);
+  }
+  return true;
+}
+
+/** MIG-0721 U03a: existing admin new-event read with CURRENT template defaults. */
+export async function readAdminEventNew(
+  template: string | null = null,
+  fetchFn: OpsFetch = defaultFetch,
+  signal?: AbortSignal,
+): Promise<OpsResult<AdminEventNewResponse & {
+  formProps: {
+    initial: ReturnType<typeof snapshotToFormInitial> | undefined;
+    templateId: string | undefined;
+    draftAuthUserId: string;
+  };
+}>> {
+  if (signal?.aborted) return { status: "unavailable" };
+  const templateId = typeof template === "string" ? template.trim() : "";
+  const selection = new URLSearchParams({ template: templateId });
+  // URLSearchParams converts malformed UTF-16 to USVString. Match the
+  // canonical ID actually sent on the wire, not the unencoded caller value.
+  const expectedTemplateId = selection.get("template") ?? "";
+  const query = expectedTemplateId ? "?" + selection : "";
+  const response = await readEventFormJson(fetchFn, "/api/admin-read/events/new" + query, signal);
+  // The outer template/form consumer may resume after its read was retired.
+  if (signal?.aborted) return { status: "unavailable" };
+  if (response.status !== "ok") return response;
+  const parsed = AdminEventNewResponseSchema.safeParse(response.data);
+  if (!parsed.success) return { status: "unavailable" };
+  const data = parsed.data;
+  // Hono echoes the normalized requested ID even for a missing template or
+  // a guard-denied template list. A different ID cannot seed this form/draft.
+  if (data.templateId !== expectedTemplateId || !validNewEventReceipt(data)) return { status: "unavailable" };
+  // CURRENT gates the list, not the separately selected template, on guardOk.
+  const snapshot = data.templateId && data.templateSettingsJson !== null
+    ? parseEventTemplateSnapshot(data.templateSettingsJson) : null;
+  return { status: "ok", data: {
+    ...data,
+    formProps: {
+      initial: snapshot ? snapshotToFormInitial(snapshot) : undefined,
+      templateId: data.templateId || undefined,
+      draftAuthUserId: data.userId,
+    },
+  } };
 }
 
 export type TemplateDeleteResult =
