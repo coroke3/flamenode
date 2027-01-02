@@ -2063,6 +2063,9 @@
 | `packages/server-core/test/mig0605Wave10Guards.regression.test.mjs` | TEST | SA-090/091 audit key collision, prototype inheritance, expectedMutationChanges and TOCTOU hardening regression | MIG-0605 | packages/server-core/test/mig0605Wave10Guards.regression.test.mjs (regression test) | PARITY_VERIFIED | PR#524 SHA=6ddf513fbf21cdcb6436e9145ade63d409e47161 TEST=packages/server-core/test/mig0605Wave10Guards.regression.test.mjs LOG=local (325/325 server-core tests PASS) |
 | `packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs` | TEST | SA-090/091 local origin guard and custom loadRequest ID mismatch regression | MIG-0605 | packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs (regression test) | PARITY_VERIFIED | PR#524 SHA=6ddf513fbf21cdcb6436e9145ade63d409e47161 TEST=packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs LOG=local (325/325 server-core tests PASS) |
 
+| `packages/server-core/src/slot/slot-admin-batch-reorder-guard.ts` | HELPER | slot admin batch reorder & minimal D1 diff guard (MIG-0656-u17) | MIG-0656 | SAME (new file) | NOT_STARTED | local pre-PR commit pending CI |
+| `packages/server-core/test/slot-admin-batch-reorder-guard.test.mjs` | TEST | regression tests for slot-admin-batch-reorder-guard.ts (MIG-0656-u17) | MIG-0656 | SAME (new file) | NOT_STARTED | local pre-PR commit pending CI |
+
 ## Future files requiring source/target registration
 
 | Planned path or family | Owning MIG | Status | Required connection |
