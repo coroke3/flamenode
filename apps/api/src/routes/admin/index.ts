@@ -31,6 +31,8 @@ import { adminTermsRoutes } from "./terms.ts";
 import { adminUsersRoutes, adminXUsersRoutes } from "./users.ts";
 import { adminXIdMergeRoutes } from "./xidMerges.ts";
 import { mountMig0643AdminRoutes } from "./mig0643.ts";
+import { adminModerationWriteRoutes } from "./moderation.ts";
+import { adminVideoStatusRoutes } from "./videoStatus.ts";
 
 export function createAdminRoutes(
   options: {
@@ -80,6 +82,9 @@ export function createAdminRoutes(
   admin.route("/x-users", adminXUsersRoutes);
   // SA-092..097: admin X ID merge & revert lifecycle endpoints (D-17-4).
   admin.route("/x-id-merges", adminXIdMergeRoutes);
+  // MIG-0729 / SA-001..003 & SA-043: admin video status & moderation case writes with per-video barrier.
+  admin.route("/videos", adminVideoStatusRoutes);
+  admin.route("/moderation", adminModerationWriteRoutes);
   // MIG-0643 routes inherit the shared admin origin, auth and read/write guards.
   mountMig0643AdminRoutes(admin);
   return admin;
