@@ -39,6 +39,24 @@ test("MIG-0737 RH-004/005/006 preserve CURRENT methods, URL and JSON payloads", 
   }
 });
 
+test("MIG-0638 V1 sends captured expected value only for software catalog name edits", async () => {
+  const calls = [];
+  const fetchFn = async (_, init) => {
+    calls.push(JSON.parse(init.body));
+    return json(409, { error: "spreadsheet_edit_conflict" });
+  };
+  const v1 = {
+    table: "software_catalog", primaryKey: { id: "record:雪" }, column: "name",
+    expectedValue: "original 雪", value: "edited",
+  };
+  assert.deepEqual(await patchSpreadsheetCell(fetchFn, v1), { status: "conflict" });
+  assert.deepEqual(await patchSpreadsheetCell(fetchFn, { ...patch, expectedValue: "do not send" }),
+    { status: "unavailable" });
+  assert.deepEqual(calls, [v1, patch]);
+  assert.deepEqual(await patchSpreadsheetCell(async () => json(409, { error: "unrelated" }), v1),
+    { status: "unavailable" });
+});
+
 test("MIG-0737 RH-004 null cell updates and empty string are distinct", async () => {
   const bodies = [];
   const fn = async (_, init) => {
@@ -346,6 +364,81 @@ test("MIG-0737 RH-004/005/006: optional 404 diagnostic is bounded and cannot set
           outcome === "abort" ? "unavailable" : "notFound");
         await receipt.body.cancel();
       }
+    }
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("MIG-0638 V1: 409 conflict requires exact single-key JSON, complete headers, and V1 column match", async () => {
+  const nonV1Col = { table: "software_catalog", primaryKey: { id: "sw-1" }, column: "normalized_name", value: "next", expectedValue: "old" };
+  let sentBody = null;
+  const nonV1Res = await patchSpreadsheetCell(async (_path, init) => {
+    sentBody = JSON.parse(init.body);
+    return json(409, { error: "spreadsheet_edit_conflict" });
+  }, nonV1Col);
+  assert.equal(Object.hasOwn(sentBody, "expectedValue"), false);
+  assert.deepEqual(nonV1Res, { status: "unavailable" });
+
+  const undefExpected = { table: "software_catalog", primaryKey: { id: "sw-1" }, column: "name", value: "next", expectedValue: undefined };
+  const undefRes = await patchSpreadsheetCell(async (_path, init) => {
+    sentBody = JSON.parse(init.body);
+    return json(409, { error: "spreadsheet_edit_conflict" });
+  }, undefExpected);
+  assert.equal(Object.hasOwn(sentBody, "expectedValue"), false);
+  assert.deepEqual(undefRes, { status: "unavailable" });
+
+  const v1 = { table: "software_catalog", primaryKey: { id: "sw-1" }, column: "name", value: "next", expectedValue: "old" };
+  for (const badBody of [{ error: "spreadsheet_edit_conflict", extra: 1 }, null, []]) {
+    const res = await patchSpreadsheetCell(async () => json(409, badBody), v1);
+    assert.deepEqual(res, { status: "unavailable" });
+  }
+  for (const headers of [
+    { "content-type": "text/plain" },
+    { "content-type": "application/json", "content-range": "bytes 0-9/10" },
+  ]) {
+    let reads = 0;
+    let cancels = 0;
+    const response = {
+      ok: false,
+      status: 409,
+      headers: new Headers(headers),
+      json: async () => { reads += 1; return { error: "spreadsheet_edit_conflict" }; },
+      body: { cancel: async () => { cancels += 1; } },
+    };
+    const res = await patchSpreadsheetCell(async () => response, v1);
+    assert.deepEqual(res, { status: "unavailable" });
+    assert.equal(reads, 0);
+    assert.equal(cancels, 1);
+  }
+});
+
+test("MIG-0638 V1: 409 conflict diagnostic is bounded and cannot settle twice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const v1 = { table: "software_catalog", primaryKey: { id: "sw-1" }, column: "name", value: "next", expectedValue: "old" };
+    for (const outcome of ["timely", "late", "abort", "reject"]) {
+      const ac = new AbortController();
+      let calls = 0, reads = 0, release, fail, entered;
+      const reading = new Promise(resolve => { entered = resolve; });
+      const receipt = json(409, { error: "spreadsheet_edit_conflict" });
+      receipt.json = () => {
+        reads++; entered();
+        return new Promise((resolve, reject) => { release = resolve; fail = reject; });
+      };
+      const pending = patchSpreadsheetCell(async () => { calls++; return receipt; }, v1, ac.signal);
+      await reading;
+      if (outcome === "timely") release({ error: "spreadsheet_edit_conflict" });
+      else if (outcome === "abort") ac.abort();
+      else if (outcome === "reject") fail(new Error("body failed"));
+      else t.mock.timers.tick(250);
+      const result = await pending;
+      assert.deepEqual(result, { status: outcome === "timely" ? "conflict" : "unavailable" });
+      if (outcome === "abort" || outcome === "late") release({ error: "spreadsheet_edit_conflict" });
+      await Promise.resolve();
+      assert.equal(calls, 1);
+      assert.equal(reads, 1);
+      await receipt.body.cancel();
     }
   } finally {
     t.mock.timers.reset();
