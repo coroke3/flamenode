@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { EditFormOptionsResponse, SlottedEventOption } from "@flamenode/contracts";
 import type { AppEnv } from "../../../env.ts";
-import { approvedXIdsOf, loadPersonalContext } from "../context.ts";
+import { approvedXIdsOf, isJsonColumnWithinBytes, loadPersonalContext } from "../context.ts";
 import { channelCandidatesOf, iconCandidatesOf, softwareSuggestionsOf } from "../entry/formData.ts";
 import {
   groupCustomQuestions,
@@ -160,12 +160,12 @@ function stagePermissionInitialOf(video: VideoRow, videoEventIds: readonly strin
   return cleaned.length === 0 ? null : JSON.stringify({ version: 1, answers: cleaned });
 }
 
-/** CURRENT initialCustomAnswers (keys `<event_id>:<question_key>`; an invalid answer JSON falls back to the text). */
-function customAnswersOf(rows: readonly AnswerRow[]): Record<string, string | string[]> {
+/** CURRENT initialCustomAnswers (keys `<event_id>:<question_key>`; invalid or >64 KiB UTF-8 answer JSON falls back to text). */
+export function customAnswersOf(rows: readonly AnswerRow[]): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const row of rows) {
     const key = `${row.event_id}:${row.question_key}`;
-    if (row.answer_json?.trim()) {
+    if (row.answer_json?.trim() && isJsonColumnWithinBytes(row.answer_json)) {
       try {
         const parsed = JSON.parse(row.answer_json) as unknown;
         if (Array.isArray(parsed)) {
