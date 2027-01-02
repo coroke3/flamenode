@@ -11,6 +11,7 @@ import {
 import {
   ManageNotifications, ManageNotificationsBody, manageNotificationsRedirect, notificationTypePresentation, previewPayload,
 } from "../.test-dist/apps/ops/src/routes/manage/ManageNotifications.js";
+import { OpsRoutes } from "../.test-dist/apps/ops/src/routes/router.js";
 
 const fixture = {
   isAdmin: false, activeXUserId: null, manageStaffXUserIds: [],
@@ -706,5 +707,107 @@ test("MIG-0725 U02: provider rotation and explicit retry retire private notifica
     if(oldWindow===undefined)delete globalThis.window;else globalThis.window=oldWindow;
     if(oldDocument===undefined)delete globalThis.document;else globalThis.document=oldDocument;
     if(oldAct===undefined)delete globalThis.IS_REACT_ACT_ENVIRONMENT;else globalThis.IS_REACT_ACT_ENVIRONMENT=oldAct;
+  }
+});
+
+test("MIG-0725 router: OpsRoutes mounts all 3 Manage routes behind OpsGate", async () => {
+  const routes = [
+    ["/manage/events/ev1/youtube-playlist", /同期設定/],
+    ["/manage/notifications", /通知センター/],
+    ["/manage/x-link-requests", /X ID 申請/],
+  ];
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+    url: "https://flamenode.test/manage", pretendToBeVisual: true,
+  });
+  class TestResizeObserver { observe() {} disconnect() {} }
+  const assigned = [];
+  const winProxy = new Proxy(dom.window, {
+    get(target, prop) {
+      if (prop === "location") {
+        return { assign: (url) => assigned.push(url), href: target.location.href, origin: target.location.origin };
+      }
+      const val = Reflect.get(target, prop);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+  Object.defineProperty(dom.window, "matchMedia", {
+    configurable: true,
+    value: (query) => ({
+      matches: false, media: query, onchange: null,
+      addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; },
+    }),
+  });
+  const keys = ["window", "document", "navigator", "HTMLElement", "Node", "Event", "IS_REACT_ACT_ENVIRONMENT", "ResizeObserver", "fetch"];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const mockFetch = async (input) => {
+    const path = String(input);
+    if (path === "/api/manage/navigation") {
+      return response(200, {
+        access: { isAdmin: false, canAccessAdmin: false, canAccessManage: true, canManageXIdLinkRequests: true },
+        activeXUserId: null, manageStaffXUserIds: [], events: [], truncated: false,
+      });
+    }
+    if (path === "/api/operation-mode") return response(200, { mode: "normal", reason: null });
+    if (path === "/api/manage/events/ev1/youtube-playlist") {
+      return response(200, {
+        isAdmin: false, event: { id: "ev1", title: "Ev1", accent_color: null },
+        pendingCount: 0, canEdit: true, activeXUserId: null, manageStaffXUserIds: [],
+        config: null, counts: { linked: 0, eligible: 0, synced: 0 },
+        syncHealth: { level: "unknown", reason: "disabled", priority: 5 },
+      });
+    }
+    if (path.startsWith("/api/manage/notifications")) return response(200, { ...fixture, eventFilter: "" });
+    if (path === "/api/manage/x-link-requests") return response(200, { rows: [] });
+    return response(404, {});
+  };
+  for (const key of keys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true,
+    value: key === "window" ? winProxy
+      : key === "IS_REACT_ACT_ENVIRONMENT" ? true
+      : key === "ResizeObserver" ? TestResizeObserver
+      : key === "fetch" ? mockFetch
+      : dom.window[key],
+  });
+  try {
+    const denyApi = {
+      getSummary: async () => ({
+        status: "ok", summary: { loggedIn: true, role: "user", canAccessAdmin: false, canAccessManage: false },
+      }),
+      checkManageNavigation: async () => "deny",
+    };
+    const allowApi = {
+      getSummary: async () => ({
+        status: "ok", summary: { loggedIn: true, role: "moderator", canAccessAdmin: false, canAccessManage: true },
+      }),
+      checkManageNavigation: async () => "allow",
+    };
+    for (const [path, heading] of routes) {
+      assigned.length = 0;
+      const target = dom.window.document.getElementById("root");
+      const root = createRoot(target);
+      try {
+        await React.act(async () => root.render(React.createElement(MemoryRouter, { initialEntries: [path] }, React.createElement(OpsRoutes, { api: denyApi }))));
+        assert.deepEqual(assigned, ["/dashboard"], path + " must redirect unauthorized user");
+        assert.doesNotMatch(target.textContent, heading, path + " must not leak screen when denied");
+      } finally {
+        await React.act(async () => root.unmount());
+      }
+      assigned.length = 0;
+      const allowedRoot = createRoot(target);
+      try {
+        await React.act(async () => allowedRoot.render(React.createElement(MemoryRouter, { initialEntries: [path] }, React.createElement(OpsRoutes, { api: allowApi }))));
+        assert.deepEqual(assigned, [], path + " must stay mounted when authorized");
+        assert.match(target.textContent, heading, path + " must render mounted screen");
+        assert.equal(dom.window.document.querySelectorAll("main").length, 1, path + " single main landmark");
+      } finally {
+        await React.act(async () => allowedRoot.unmount());
+      }
+    }
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    dom.window.close();
   }
 });
