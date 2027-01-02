@@ -29,6 +29,7 @@ import {
 } from "@flamenode/domain/admin";
 import type { Context, Next } from "hono";
 import type { D1DatabaseLike, SessionUser } from "../auth/session.ts";
+import { wrapD1ForReadMeter } from "./d1QueryMeter.ts";
 import { actorSnapshotFromRow, type ActorSnapshotRow } from "@flamenode/server-core/audit/logger";
 import { MAX_SINGLE_ROW_LIMIT } from "../lib/limits.ts";
 import {
@@ -652,7 +653,8 @@ export function writeGuardMiddleware(options: WriteGuardMiddlewareOptions) {
     // Resolve Origin and identity first; neither should consult a failing D1 binding.
     if (!originUnavailable && originOk && !sessionUnavailable && user) {
       try {
-        db = (c.env as { DB?: D1DatabaseLike } | undefined)?.DB;
+        const rawDb = (c.env as { DB?: D1DatabaseLike } | undefined)?.DB;
+        db = rawDb ? wrapD1ForReadMeter(c, rawDb) : undefined;
       } catch {
         // Fixed-code denial only: the thrown provider error is not logged/serialized.
         return writeGuardDenyResponse(c, "db_unavailable", 503);

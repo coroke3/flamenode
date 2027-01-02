@@ -18,6 +18,7 @@ import {
   writeGuardMiddleware,
 } from "../../middleware/writeOrigin.ts";
 import { adminReadGuardMiddleware, onlyReads } from "../../middleware/adminReadGuard.ts";
+import { d1QueryMeterMiddleware } from "../../middleware/d1QueryMeter.ts";
 import { dbMiddleware } from "../../middleware/db.ts";
 import { announcementRoutes } from "./announcements.ts";
 import { apiEndpointRoutes } from "./apiEndpoints.ts";
@@ -45,6 +46,8 @@ export function createAdminRoutes(
     // Never derived from NODE_ENV: only the explicit preview flag.
     allowLocalPreview: () => c.env.FLAMENODE_LOCAL_PREVIEW === "1",
   });
+  // 0. request-local D1 executed-read meter (pure, never touches c.env.DB).
+  admin.use("*", onlyMutating(d1QueryMeterMiddleware));
   // 1. origin first (pure, no D1): a cross-origin request never costs a read.
   admin.use("*", onlyMutating((c, next) => originGuardMiddleware(originOptions(c))(c, next)));
   // 2. session (tri-state)
