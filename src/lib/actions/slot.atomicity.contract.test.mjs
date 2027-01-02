@@ -68,7 +68,7 @@ test("slot CASは共通executorのversionedSlotWhereでid+version+updated_at+sna
   assert.match(coreSource, /from "\.\/versionedPredicate\.ts"/);
   assert.match(coreSource, /versionedSlotWhere\(/);
   assert.match(coreSource, /version: sql`\$\{slots\.version\} \+ 1`/);
-  assert.match(coreSource, /const plan = buildSlotAtomicAuditPlan\(args\.mutations, now\)/);
+  assert.match(coreSource, /const plan = buildSlotAtomicAuditPlan\((?:args\.mutations|capturedMutations), now\)/);
   assert.match(coreSource, /before: delta\.before/);
   assert.match(coreSource, /after: delta\.after/);
   assert.match(atomicPlannerSource, /before: \{ \.\.\.row \}/);

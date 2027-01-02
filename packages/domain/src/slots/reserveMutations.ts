@@ -34,13 +34,12 @@ export function buildSlotReserveMutationPlan<Row>(
       denseRows.push(sourceRows[i]!);
     }
   }
-  const identity = input.identity;
   return [{
     rows: denseRows,
     patch: {
       reserved_by_user_id: input.actorUserId,
-      x_user_id: identity.canonicalXUserId,
-      reserved_x_id_snapshot: identity.snapshotXId,
+      x_user_id: input.identity.canonicalXUserId,
+      reserved_x_id_snapshot: input.identity.snapshotXId,
       display_name: input.displayName,
       reservation_group_id: input.groupId,
       status: "reserved",
