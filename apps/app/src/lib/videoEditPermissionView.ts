@@ -28,7 +28,9 @@ export type VideoFieldPermission = {
 export function formatVideoFieldPermissionReason(
   permission: VideoFieldPermission,
 ): string {
-  switch (permission.reason) {
+  if (!permission || typeof permission !== "object") return "";
+  const reason = permission.reason;
+  switch (reason) {
     case "allowed":
       return "";
     case "owner_policy_denied":
@@ -40,8 +42,9 @@ export function formatVideoFieldPermissionReason(
     case "event_permission_denied": {
       const base =
         "この操作に必要なイベント運営権限が付与されていません。";
-      if (permission.label) {
-        return `${base}必要な権限: ${permission.label}`;
+      const label = typeof permission.label === "string" ? permission.label : "";
+      if (label) {
+        return `${base}必要な権限: ${label}`;
       }
       return base;
     }
@@ -68,8 +71,16 @@ export type VideoPermissionGroupState = "editable" | "mixed" | "locked";
 export function resolveVideoPermissionGroupState(
   permissions: readonly VideoFieldPermission[],
 ): VideoPermissionGroupState {
-  const editableCount = permissions.filter((permission) => permission.editable).length;
-  if (permissions.length > 0 && editableCount === permissions.length) return "editable";
+  if (!Array.isArray(permissions) || permissions.length === 0) return "locked";
+  let editableCount = 0;
+  for (let i = 0; i < permissions.length; i += 1) {
+    if (!Object.hasOwn(permissions, i)) continue;
+    const permission = permissions[i];
+    if (permission && typeof permission === "object" && permission.editable === true) {
+      editableCount += 1;
+    }
+  }
+  if (editableCount === permissions.length) return "editable";
   if (editableCount > 0) return "mixed";
   return "locked";
 }
@@ -91,6 +102,9 @@ export function formatPermissionGroupBadge(
 export function formatPermissionBadge(
   permission: VideoFieldPermission,
 ): PermissionBadge {
+  if (!permission || typeof permission !== "object") {
+    return { kind: "locked", text: "編集不可" };
+  }
   switch (permission.reason) {
     case "allowed":
       return { kind: "editable", text: "編集可能" };
