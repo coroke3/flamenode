@@ -201,7 +201,9 @@ test("主要行の監査は投影ではなく完全なbefore/after rowを保持�
   const insertPlan = read("../../../packages/server-core/src/video/freeVideoInsertPlan.ts");
   assert.match(create, /buildFreeVideoInsertPlan\(db, videoAfter, userId\)/);
   assert.match(create, /appendVideoAtomicWritePlan\([\s\S]*?buildFreeVideoInsertPlan/);
-  assert.match(insertPlan, /after: \{ \.\.\.videoAfter \}/);
+  assert.match(insertPlan, /const snapshot: typeof videos\.\$inferSelect = \{ \.\.\.videoAfter \};/);
+  assert.match(insertPlan, /auditAfter = \{ \.\.\.videoAfter \};/);
+  assert.match(insertPlan, /after: auditAfter,/);
   assert.match(insertPlan, /strict: true/);
   assert.match(submit, /before: existingVideo \? \{ \.\.\.existingVideo \} : null/);
   assert.match(submit, /after: \{ \.\.\.videoAfter \}/);
