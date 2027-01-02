@@ -1,4 +1,5 @@
 import type { EntryCustomQuestion } from "@flamenode/contracts";
+import { isJsonColumnWithinBytes } from "../context.ts";
 
 // CURRENT: src/lib/video/customQuestions.ts (rowToQuestion and its parsers), src/lib/video/customQuestionAnswers.ts
 // (MAX_VIDEO_CUSTOM_QUESTIONS_READ, fetchActiveCustomQuestionsForEvents limits), src/lib/video/formSettings.ts and
@@ -30,8 +31,10 @@ export interface CustomQuestionRow {
   visibility: string | null;
 }
 
-function parseOptionsJson(raw: string | null | undefined): string[] {
+/** CURRENT parseOptionsJson (ZERO_1102 S2: cap JSON.parse input at 64 KiB UTF-8). */
+export function parseOptionsJson(raw: string | null | undefined): string[] {
   if (!raw || !raw.trim()) return [];
+  if (!isJsonColumnWithinBytes(raw)) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
