@@ -166,10 +166,19 @@ export async function setManageVideoStatus(
       return { ok: false, message: transition.validationError };
     }
 
-    const mutationStatements = [...transition.mutationStatements];
+    const mutationStatements = [
+      ...transition.mutationStatements,
+      ...transition.notificationBatch.statements,
+    ];
+    const expectedMutationChanges = [
+      ...transition.expectedMutationChanges,
+      ...transition.notificationBatch.expectedChanges,
+    ];
     const budget = planD1AuditMutationBudget({
       mutationStatementCount: mutationStatements.length,
-      mutationAssertionCount: mutationStatements.length,
+      mutationAssertionCount: expectedMutationChanges.filter(
+        (expected) => expected !== null,
+      ).length,
       auditEntryCount: 1,
       distinctActorCount: 1,
     });

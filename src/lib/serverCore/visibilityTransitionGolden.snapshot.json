@@ -618,7 +618,7 @@
           "notificationBatch": {
             "statementCount": 1,
             "expectedChanges": [
-              1
+              null
             ]
           },
           "queueBatch": {
@@ -976,7 +976,7 @@
           "notificationBatch": {
             "statementCount": 1,
             "expectedChanges": [
-              1
+              null
             ]
           },
           "queueBatch": {
@@ -2785,7 +2785,7 @@
       "returned": {
         "statementCount": 1,
         "expectedChanges": [
-          1
+          null
         ]
       }
     },
@@ -2817,7 +2817,7 @@
       },
       {
         "op": "d1",
-        "sql": "insert into \"notification_outbox\" (\"id\", \"recipient_user_id\", \"type\", \"payload_json\", \"delivery_route\", \"correlation_id\", \"status\", \"attempt_count\", \"processing_started_at\", \"lease_token\", \"lease_expires_at\", \"next_attempt_at\", \"last_error\", \"processed_at\", \"event_id\", \"dedupe_key\", \"created_at\") values (?, ?, ?, ?, null, null, ?, ?, ?, null, null, ?, ?, null, ?, ?, ?)",
+        "sql": "insert into \"notification_outbox\" (\"id\", \"recipient_user_id\", \"type\", \"payload_json\", \"delivery_route\", \"correlation_id\", \"status\", \"attempt_count\", \"processing_started_at\", \"lease_token\", \"lease_expires_at\", \"next_attempt_at\", \"last_error\", \"processed_at\", \"event_id\", \"dedupe_key\", \"created_at\") values (?, ?, ?, ?, null, null, ?, ?, ?, null, null, ?, ?, null, ?, ?, ?) on conflict do nothing",
         "params": [
           "00000000-0000-4000-8000-000000000001",
           "u-recipient",
