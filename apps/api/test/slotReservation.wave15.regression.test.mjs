@@ -85,7 +85,7 @@ test("readSlotJsonBody copies firstChunk before the next read (buffer reuse safe
       backing.fill(0x58);
       controller.close();
     },
-  });
+  }, { highWaterMark: 0 });
 
   const req = new Request("https://example.test/evt-1/slots/slot-1/reserve", {
     method: "POST",
@@ -94,7 +94,7 @@ test("readSlotJsonBody copies firstChunk before the next read (buffer reuse safe
     duplex: "half",
   });
 
-  const res = await makeApp().request(req, {
+  const res = await makeApp().request(req, undefined, {
     DB: mockDbReturningValidGate(),
     NEXT_PUBLIC_SITE_URL: "https://example.test",
   });
@@ -122,7 +122,7 @@ test("readSlotJsonBody cancels stalled stream and returns 503 when request.signa
   });
 
   setTimeout(() => controller.abort(new Error("client_abort")), 10);
-  const res = await makeApp().request(req, {
+  const res = await makeApp().request(req, undefined, {
     DB: mockDbReturningValidGate(),
     NEXT_PUBLIC_SITE_URL: "https://example.test",
   });
@@ -154,7 +154,7 @@ test("readSlotJsonBody accepts valid multi-chunk JSON with inflated Content-Leng
     duplex: "half",
   });
 
-  const res = await makeApp().request(req, {
+  const res = await makeApp().request(req, undefined, {
     DB: mockDbReturningValidGate(),
     NEXT_PUBLIC_SITE_URL: "https://example.test",
   });

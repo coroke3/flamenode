@@ -18,11 +18,11 @@ test("SA-065: count bound stays identical to CURRENT domain", () => {
     display_name: "出演者",
     consecutive_count: 1,
   });
-  for (const count of [1, 2, 20, "1", "02", "20"]) {
+  for (const count of [1, 2, 20, "1", "2", "20"]) {
     const result = SlotReserveBodySchema.parse({ ...base, consecutive_count: count });
     assert.equal(result.consecutive_count, Number(count));
   }
-  for (const count of [0, 21, -1, 1.5, "0", "21", "-1", "1.5", "NaN", "", " ", null, true, false, Number.POSITIVE_INFINITY]) {
+  for (const count of [0, 21, -1, 1.5, "0", "02", "21", "-1", "1.5", "NaN", "", " ", null, true, false, Number.POSITIVE_INFINITY]) {
     assert.equal(
       SlotReserveBodySchema.safeParse({ ...base, consecutive_count: count }).success,
       false,

@@ -18,8 +18,10 @@ test("MIG-0657 U01g: one available CAS maps one statement and one exact audit de
   const patch = { status: "reserved", display_name: "name", x_user_id: null };
   const p = canonical([{ rows: [before], patch, statusGuard: "available" }], 123);
   assert.equal(p.updates.length, 1);
-  assert.strictEqual(p.updates[0].rows[0], before);
-  assert.strictEqual(p.updates[0].patch, patch);
+  assert.deepEqual(p.updates[0].rows[0], before);
+  assert.notStrictEqual(p.updates[0].rows[0], before);
+  assert.deepEqual(p.updates[0].patch, patch);
+  assert.notStrictEqual(p.updates[0].patch, patch);
   assert.equal(p.updates[0].statusGuard, "available");
   assert.equal(p.updates[0].expectedChanges, 1);
   assert.deepEqual(p.auditDeltas, [{
