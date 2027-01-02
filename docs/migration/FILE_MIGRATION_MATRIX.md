@@ -2063,6 +2063,9 @@
 | `packages/server-core/test/mig0605Wave10Guards.regression.test.mjs` | TEST | SA-090/091 audit key collision, prototype inheritance, expectedMutationChanges and TOCTOU hardening regression | MIG-0605 | packages/server-core/test/mig0605Wave10Guards.regression.test.mjs (regression test) | PARITY_VERIFIED | PR#524 SHA=6ddf513fbf21cdcb6436e9145ade63d409e47161 TEST=packages/server-core/test/mig0605Wave10Guards.regression.test.mjs LOG=local (325/325 server-core tests PASS) |
 | `packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs` | TEST | SA-090/091 local origin guard and custom loadRequest ID mismatch regression | MIG-0605 | packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs (regression test) | PARITY_VERIFIED | PR#524 SHA=6ddf513fbf21cdcb6436e9145ade63d409e47161 TEST=packages/server-core/test/xidLinkRequestReview.wave14.regression.test.mjs LOG=local (325/325 server-core tests PASS) |
 
+| `packages/server-core/src/video/video-submit-payload-depth-guard.ts` | HELPER | video submit payload validation & ZERO_1102 depth guard (MIG-0651-u20) | MIG-0651 | SAME (new file) | NOT_STARTED | local pre-PR commit pending CI |
+| `packages/server-core/test/video-submit-payload-depth-guard.test.mjs` | TEST | regression tests for video-submit-payload-depth-guard.ts (MIG-0651-u20) | MIG-0651 | SAME (new file) | NOT_STARTED | local pre-PR commit pending CI |
+
 ## Future files requiring source/target registration
 
 | Planned path or family | Owning MIG | Status | Required connection |
