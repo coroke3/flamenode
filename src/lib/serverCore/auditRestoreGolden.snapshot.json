@@ -396,8 +396,9 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
+          "aud-missing",
           "aud-missing"
         ]
       }
@@ -497,18 +498,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       }
     ],
@@ -657,18 +650,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       }
     ],
@@ -808,18 +793,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -1016,18 +993,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -1224,18 +1193,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -1431,18 +1392,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       }
     ],
@@ -1582,18 +1535,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -1806,18 +1751,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       }
     ],
@@ -1983,18 +1920,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -2171,18 +2100,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -2362,18 +2283,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -2574,18 +2487,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -2753,18 +2658,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -3074,18 +2971,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -3388,18 +3277,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -3691,18 +3572,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -4067,18 +3940,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -4381,18 +4246,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -4582,18 +4439,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -4890,18 +4739,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -5493,18 +5334,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -6096,18 +5929,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -6615,18 +6440,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -7494,18 +7311,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -8329,18 +8138,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -9156,18 +8957,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -9989,18 +9782,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -10494,18 +10279,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -10931,18 +10708,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -11414,18 +11183,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -11852,18 +11613,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -12149,18 +11902,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
@@ -12854,18 +12599,10 @@
       },
       {
         "op": "d1",
-        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
-        "params": [
-          "aud-1"
-        ]
-      },
-      {
-        "op": "d1",
-        "sql": "select \"id\" from \"audit_restore_runs\" where (\"audit_restore_runs\".\"audit_log_id\" = ? and \"audit_restore_runs\".\"status\" = ?) limit ?",
+        "sql": "select \"id\", \"table_name\", \"target_id\", \"operation\", \"before_json\", \"after_json\", \"changed_keys_json\", \"inverse_patch_json\", \"actor_user_id\", \"actor_x_user_id\", \"actor_snapshot_json\", \"reason\", \"context\", \"retention_class\", \"restore_strategy\", \"restore_status\", \"restore_unavailable_reason_code\", \"restore_unavailable_message\", \"payload_size_bytes\", \"expires_at\", \"created_at\", EXISTS (\n        SELECT 1 FROM \"audit_restore_runs\"\n        WHERE \"audit_log_id\" = ?\n          AND \"status\" = 'success'\n      ) as \"has_prior_success\" from \"audit_logs\" where \"audit_logs\".\"id\" = ?",
         "params": [
           "aud-1",
-          "success",
-          1
+          "aud-1"
         ]
       },
       {
