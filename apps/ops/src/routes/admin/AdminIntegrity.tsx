@@ -1,18 +1,17 @@
-/** MIG-0736 U02c: Mounted at /admin/health/integrity under guarded AdminLayout; explicit run backend/per-check integration remains deferred to PR #505 (MIG-0626). */
+/** MIG-0736: Mounted at /admin/health/integrity under guarded AdminLayout, wired to canonical MIG-0626 per-check integrity endpoints. */
 import * as React from "react";
 import { useSearchParams } from "react-router-dom";
-import { AdminIntegrityResponseSchema, type AdminIntegrityResponse } from "@flamenode/contracts";
+import type { AdminIntegrityResponse } from "@flamenode/contracts";
 import type { OpsFetch } from "../../api/read.js";
 import {
-  getAdminIntegrity, getAdminIntegrityCandidate, hasCompleteIntegrityResults,
-  isInvalidDiagnosticReceipt, type DiagnosticReceipt, type IntegrityCandidateResponse,
-  type IntegrityCandidateSchema,
+  getAdminIntegrity, hasCompleteIntegrityResults, isInvalidDiagnosticReceipt,
+  type DiagnosticReceipt,
 } from "../../api/adminDiagnostics.js";
 import { ConsolePageHeader } from "../../components/shared/ConsolePageHeader.js";
 import { AdminSectionTabs } from "../../components/shared/AdminSectionTabs.js";
 import { OpsLink } from "../../components/shared/OpsLink.js";
 import { useApiResult, type OpsDataState } from "../useApiResult.js";
-import { DiagnosticRefreshNotice, useDiagnosticReadKey, useDiagnosticResult } from "./DiagnosticStatusResults.js";
+import { useDiagnosticReadKey } from "./DiagnosticStatusResults.js";
 
 /**
  * U03b staged audit-issue navigation only. Use the returned href as evidence
@@ -95,19 +94,8 @@ function integrityPreviewEventHref(
   return integrityDirectIssueHref(checkId, issue);
 }
 
-/** Presentation-only subset of the pinned MIG-0626 result, not a runtime DTO schema. */
-type IntegrityPresentationRow = {
-  id: string;
-  title: string;
-  area: string;
-  severity: "danger" | "warning" | "info";
-  description: string;
-  count: number;
-  issues: readonly { id: string; title: string; description: string; adminHref?: string }[];
-  moreCount: number;
-  recommendation: string;
-  sqlPreview?: string;
-};
+/** Canonical MIG-0626 integrity check result row. */
+type IntegrityPresentationRow = AdminIntegrityResponse["results"][number];
 
 /** Caller supplies a complete validated collection; never round the sum of safe counts. */
 export function summarizeIntegrityResults(results: readonly Pick<IntegrityPresentationRow, "severity" | "count">[]) {
@@ -231,42 +219,9 @@ function IntegrityPageFrame({ shouldRun, onRefresh, pending, children }: {
 }
 
 
-/** Deliberately does not invent check results: the current Hono run=1 still returns 501. */
-export function AdminIntegrityView({ data, shouldRun, onRefresh, retained = false, refreshing = false, pending = data.status === "loading" || refreshing }: {
+/** Render complete validated integrity results or a fail-closed error card without partial/fabricated counts. */
+export function AdminIntegrityView({ data, shouldRun, onRefresh }: {
   data: OpsDataState<DiagnosticReceipt<AdminIntegrityResponse>>;
-  shouldRun: boolean;
-  onRefresh: () => void;
-  retained?: boolean;
-  refreshing?: boolean;
-  pending?: boolean;
-}): React.ReactElement {
-  return <IntegrityPageFrame shouldRun={shouldRun} onRefresh={onRefresh} pending={pending}>
-    {(retained || refreshing) && data.status === "ok" && !isInvalidDiagnosticReceipt(data.data)
-      ? <DiagnosticRefreshNotice refreshing={refreshing} /> : null}
-{data.status === "loading" ? <p role="status">読み込み中…</p>
-            : data.status === "unavailable" || (data.status === "ok" && isInvalidDiagnosticReceipt(data.data)) ? (
-              <div role="alert" className="fn-card" style={{ marginTop: 18, borderColor: "var(--accent-danger)" }}>
-                <strong style={{ color: "var(--accent-danger)" }}>エラー</strong>
-                <p style={{ marginBottom: 0 }}>診断結果を取得できませんでした。</p>
-              </div>
-            ) : (
-            <p role={data.status === "ok" ? "status" : "alert"} style={{ marginTop: 16 }}>
-              {data.status === "unsupported" ? "DB整合性診断は現在利用できません。"
-                : data.status === "anonymous" ? "ログインが必要です。"
-                : data.status === "forbidden" || data.status === "notFound" ? "閲覧権限がありません。"
-                : data.status === "ok" && !isInvalidDiagnosticReceipt(data.data) && data.data.ran === false
-                  ? "診断は実行されませんでした。"
-                  : "診断結果を取得できませんでした。"}
-            </p>
-          )}
-  </IntegrityPageFrame>;
-}
-
-type IntegrityRunReceipt = DiagnosticReceipt<IntegrityCandidateResponse<IntegrityPresentationRow>>;
-
-/** Future-schema preview only; no actual route is registered here. */
-export function AdminIntegrityCandidateView({ data, shouldRun, onRefresh }: {
-  data: OpsDataState<IntegrityRunReceipt>;
   shouldRun: boolean;
   onRefresh: () => void;
 }): React.ReactElement {
@@ -288,48 +243,24 @@ export function AdminIntegrityCandidateView({ data, shouldRun, onRefresh }: {
 }
 
 /**
- * MIG-0736 U03b staged controller. Use the canonical shared schema by
- * default; the current pre-run-only schema rejects a catalog before any
- * selected check. This candidate controller remains unregistered until MIG-0626 acceptance.
- * Schema injection is retained only for isolated pre-integration fixtures.
- * Explicit reruns use a new read key, hiding the preceding complete receipt
- * before the new collection starts, even if a transient request fails.
+ * Mounted /admin/health/integrity controller wired to canonical MIG-0626 per-check
+ * endpoints. Explicit reruns use a new read key, hiding the preceding complete
+ * receipt before the new collection starts, even if a transient 503 occurs.
  */
-export function AdminIntegrityCandidate({
-  schema = AdminIntegrityResponseSchema, fetchFn = fetch,
-}: {
-  schema?: IntegrityCandidateSchema<IntegrityPresentationRow>;
-  fetchFn?: OpsFetch;
-} = {}): React.ReactElement {
+export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch } = {}): React.ReactElement {
   const [params] = useSearchParams();
   const [generation, setGeneration] = React.useState(0);
-  const run = params.getAll("run");
-  const shouldRun = run.length === 1 && run[0] === "1";
-  const readKey = useDiagnosticReadKey(
-    shouldRun ? `admin-integrity-candidate:run:${generation}` : "admin-integrity-candidate:idle",
-    fetchFn, schema,
-  );
-  const data = useApiResult<IntegrityRunReceipt>(
-    (signal) => shouldRun
-      ? getAdminIntegrityCandidate(fetchFn, schema, signal)
-      : Promise.resolve({ status: "ok", data: { ran: false, results: [] } }),
-    readKey,
-  );
-  return <AdminIntegrityCandidateView data={data} shouldRun={shouldRun}
-    onRefresh={() => { if (data.status !== "loading") setGeneration(key => key + 1); }} />;
-}
-
-export function AdminIntegrity({ fetchFn = fetch }: { fetchFn?: OpsFetch }): React.ReactElement {
-  const [params] = useSearchParams();
-  const [refreshKey, setRefreshKey] = React.useState(0);
   // CURRENT rejects array-valued run parameters, including repeated "1".
   const run = params.getAll("run");
   const shouldRun = run.length === 1 && run[0] === "1";
-  const { data, retained, refreshing, pending } = useDiagnosticResult(
+  const readKey = useDiagnosticReadKey(
+    shouldRun ? `admin-integrity:run:${generation}` : "admin-integrity:idle",
+    fetchFn,
+  );
+  const data = useApiResult<DiagnosticReceipt<AdminIntegrityResponse>>(
     (signal) => getAdminIntegrity(fetchFn, shouldRun, signal),
-    shouldRun ? "admin-integrity:run" : "admin-integrity:idle",
-    fetchFn, refreshKey,
+    readKey,
   );
   return <AdminIntegrityView data={data} shouldRun={shouldRun}
-    retained={retained} refreshing={refreshing} pending={pending} onRefresh={() => { if (!pending) setRefreshKey((key) => key + 1); }} />;
+    onRefresh={() => { if (data.status !== "loading") setGeneration(key => key + 1); }} />;
 }
