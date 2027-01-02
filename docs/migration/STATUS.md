@@ -48,7 +48,7 @@ Next: one unowned READY task per wake (AGENT_PROTOCOL.md Wake decision)
 
 テストは既存suite・fixture・helperを優先し、既存ファイルへの最小限の回帰ケース追加を原則とする。既存テストで受入条件を証明できる場合は新規テストを作らない。重複・同等ケース、証跡だけのtest-only PR、別ファイルへの細分化を避ける。新規ファイルは既存suiteでは必要な契約を検証できない場合に限り、理由・非重複性をPRへ記録する。必須検証・安全性・失敗系カバレッジを削減したり、未実行をPASSにしたりしない。
 
-2026-12-25 集計: 184 MIG / DONE 135 / READY 29 / BLOCKED 20 (73.4% task-count; individual rows authoritative). READYはmainの依存状態であり、稼働中のowner/進捗はopen PRのwork-itemを確認する。
+2027-01-02 集計: 184 MIG / DONE 136 / READY 28 / BLOCKED 20 (73.9% task-count; individual rows authoritative). READYはmainの依存状態であり、稼働中のowner/進捗はopen PRのwork-itemを確認する。
 
 - 1 iteration = exactly 1 MIG task
 - 原則 1 task = 1 short-lived branch = 1 PR = 1 squash merge
@@ -120,7 +120,7 @@ Phase 0 GateはMIG-0012でPASSED（未監査必須機能・UX/FN mapping・backe
 | 4 | Public PoC: performance-first P0 + later visual | PARTIALLY_READY (Gate MIG-0407 DONE: owner-approved 2026-10-23 with deferrals in PHASE_4_GATE.md §5; MIG-0401, MIG-0404, MIG-0405, MIG-0406, MIG-0402, MIG-0403, MIG-0409 DONE (MIG-0409 closed by D-13-10; its remaining Cloudflare owner steps are tracked by MIG-0509 / MIG-0410) / MIG-0410 BLOCKED on owner production steps / MIG-0411 BLOCKED on owner steps 1–3 and the non-production B-new measurement (code remainder merged in #465: render path removed, DELETE + tracker close only, Cron recovery; #326 merged, migration 0066 applied to production)) | PASSED (owner approval 2026-10-23, with deferrals) |
 | 5 | Public migration | PARTIALLY_READY (2026-10-30: MIG-0501 / 0502 / 0503 / 0504 / 0505 / 0506 / 0507 / 0509 / 0510 / 0511 / 0512 / 0513 / 0515 / 0516 / 0517 / 0518 / 0519 DONE (MIG-0516 DONE (2026-11-28, PR #436); MIG-0507 DONE (2026-11-28, PR #448); MIG-0515 DONE (2026-11-21, PR #446); MIG-0518 PR#468 merged 2026-11-09; MIG-0509 PR#469 integrated 2026-11-02, merge pending human approval; MIG-0501 PR#429, MIG-0506 PR#431, MIG-0519 PR#447, MIG-0510 PR#450 merged 2026-11-01; MIG-0513 PR#452 builder-complete 2026-11-01, merge pending human approval); MIG-0514 READY (0514 contract-first, D-16-1); partial PRs #340 #344 #350 #352 #354 #355 #356 #357 merged; MIG-0508 Gate BLOCKED; Issue #710 tracked in PR #705 / MIG-0513 / MIG-0508) | CLOSED |
 | 6 | Hono API | PARTIALLY_READY (49 DONE / 13 READY / 5 BLOCKED; individual rows authoritative, production cutover not authorized) | CLOSED |
-| 7 | Private SPA (現行UI流用) | PARTIALLY_READY (19 DONE / 13 READY / 6 BLOCKED; Ops /manage production cutover NOT STARTED) | CLOSED |
+| 7 | Private SPA (現行UI流用) | PARTIALLY_READY (20 DONE / 12 READY / 6 BLOCKED; Ops /manage production cutover NOT STARTED) | CLOSED |
 | 8 | Auth | IN_PROGRESS (MIG-0801 / MIG-0802 (non-production PoC, D-14-5, PR#471) / MIG-0803 (Discord/account-linking parity, PR#688) / MIG-0804 (PR#693, #695; CPU DEFERRED_PRE_CUTOVER per D-20 / PR#994) / MIG-0807 DONE (MIG-0807 Hono session/write guard review, PR#444; SEC-0807-01 fixed in #445); MIG-0805 READY; MIG-0806 BLOCKED; production cutover NOT STARTED) | CLOSED |
 | 9 | Next/OpenNext retirement | BLOCKED | CLOSED |
 
@@ -451,7 +451,7 @@ MIG-0608 は Phase 8 の Auth.js 移行を待たずに、認証付き Hono API �
 | MIG-0722 | `/manage/events/:id/slots` (SA-056..064; merge gate MIG-0707, MIG-0719, MIG-0656) | READY | MIG-0624 |
 | MIG-0723 | `/manage/events/:id/staff` (SA-031..034; merge gate MIG-0707, MIG-0719, MIG-0654) | DONE | MIG-0624 |
 | MIG-0724 | `/manage/events/:id/videos` + video detail (SA-040..042; merge gate MIG-0707, MIG-0719, MIG-0603) | READY | MIG-0624, MIG-0630 |
-| MIG-0725 | `/manage/events/:id/youtube-playlist`, `/manage/notifications`, `/manage/x-link-requests` (SA-038/039, 090/091; merge gate MIG-0707, MIG-0719, MIG-0655, MIG-0605) | READY | MIG-0624 |
+| MIG-0725 | `/manage/events/:id/youtube-playlist`, `/manage/notifications`, `/manage/x-link-requests` (SA-038/039, 090/091; merge gate MIG-0707, MIG-0719, MIG-0655, MIG-0605) | DONE | MIG-0624 |
 | MIG-0726 | Ops Admin shell (guard, sidebar, banner), `/admin`, permission simulator, 5 compat redirects (merge gate MIG-0707, MIG-0661) | DONE | MIG-0625 |
 | MIG-0727 | `/admin/announcements` x3, `/admin/api-endpoints`, `/admin/rules` x3 (SA-004..008, 051..055; merge gate MIG-0707, MIG-0726, MIG-0642) | DONE | MIG-0602, MIG-0625 |
 | MIG-0728 | `/admin/event-groups` x3, `/admin/events`, `/admin/events/templates` (SA-025..030, 036; merge gate MIG-0707, MIG-0726, MIG-0653) | DONE | MIG-0625 |
@@ -481,6 +481,8 @@ MIG-0608 は Phase 8 の Auth.js 移行を待たずに、認証付き Hono API �
 2026-11-21 MIG-0708 merge-time integration (PR #486): Personal SPA `/dashboard/settings` Active X / X profile / icon / delete forms (`SA-098`, `SA-102..105`, `SetActiveXButton`, `XIdCompactProfileForm`, `XIdIconPicker` + `SquareIconEditor`, `DeleteXIdForm` + `ConfirmDialog`, canonical `@flamenode/contracts` `xid.ts`) integrated as `DONE`. Source HEAD `80961ea10d669aba9756042a5bc7cc12aecff603` passed both mandatory CI jobs ([Actions #44770387702](https://github.com/coroke3/flamenode/actions/runs/44770387702): `migration-contract` SUCCESS / `migration-workspaces` SUCCESS), 358/358 `@flamenode/app` tests, `390x844` / `1440x900` headless Chrome verification, and independent Neon review ([comment](https://github.com/coroke3/flamenode/pull/486#issuecomment-7044413713), `APPROVE`). `MIG-0702` is now `READY` (`MIG-0703..0706, 0716, 0717` remain `BLOCKED`). No production cutover, Worker Route, D1, R2, Queue, or secret changes occurred.
 
 2026-11-22 MIG-0702 merge-time integration (PR #704): Personal dashboard mutations Final audit (U01 `SA-076` / `SA-098..105` / onboarding complete 全10件の SPA 呼び出し元・`@flamenode/contracts` スキーマ・`API_MATRIX.md` 照合、および U02 `T01`–`T03` 横断テスト — PR #707 `573ceb24b` の manager-only X リンク `T03` パリティ含む) を `DONE` とした。Source HEAD `61a2bd79fc58e8a27fd29b759f465f41a09b60db` は両必須 CI ([Actions #45016971719](https://github.com/coroke3/flamenode/actions/runs/45016971719): `migration-contract` SUCCESS / `migration-workspaces` SUCCESS)、359/359 `@flamenode/app` テスト、独立 `rev-neon` 一次レビュー ([comment](https://github.com/coroke3/flamenode/pull/704#issuecomment-7078424854), `APPROVE`) を通過済み。`D-16-6`（通知既読化・ゼロ X 誘導モーダル非追加）を維持し、`D-04` 本番 Active X 一斉切替は別承認 STOP 維持、他依存未完により `MIG-0703..0706, 0716, 0717` は引き続き `BLOCKED`。
+
+2027-01-02 MIG-0725 merge-time integration (PR #1003, squash `f709f2d6d` + browser-verification DONE PR): Ops `/manage/events/:id/youtube-playlist`, `/manage/notifications`, and `/manage/x-link-requests` (`SA-038/039`, `SA-090/091` canonical `@flamenode/contracts`, `OpsGate surface="manage"` + `ManageLayout` mount) promoted to `DONE` after all merge gates (`MIG-0605`, `MIG-0624`, `MIG-0655`, `MIG-0707`, `MIG-0719`) reached `DONE` and headless Chromium (`156.0.8078.114`) `390x844` / `1440x900` verification passed 6/6 routes×viewports (0 console errors, 0 uncaught exceptions, 0 horizontal overflow, single `<main>` landmark, 0 unmatched API calls). `MIG-0704` remains `BLOCKED` on `MIG-0721`, `MIG-0722`, and `MIG-0724`. No production cutover, Worker Route, D1, R2, Queue, or secret changes occurred.
 
 ## Phase 8 — Auth
 
