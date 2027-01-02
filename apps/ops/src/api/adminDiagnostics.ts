@@ -1,4 +1,4 @@
-/** MIG-0736 U01: validated, read-only Admin diagnostics adapter. Role checks live in Hono/OpsGate. */
+/** MIG-0736: validated, read-only Admin diagnostics adapter wired to canonical MIG-0626 endpoints. Role checks live in Hono/OpsGate. */
 import {
   AdminHealthResponseSchema,
   AdminWorkersResponseSchema,
@@ -136,18 +136,18 @@ function unfilteredDiagnosticSchema<T extends { status: string }>(
   };
 }
 
-// Main's health schema projects unknown fields away; the merged schema
-// retains checkIds. Use the raw envelope to distinguish protocol stages in
-// both versions, and one catalog validator for both direct and staged reads.
+// Distinguish catalog responses from selected-check receipts using the raw
+// envelope before Zod validation so unexpected checkIds cannot be stripped.
 function hasDiagnosticCatalog(value: unknown): value is { checkIds: unknown } {
   return typeof value === "object" && value !== null &&
     Object.prototype.hasOwnProperty.call(value, "checkIds");
 }
 
 function parseDeepHealthCatalog(value: unknown) {
+  if (!hasDiagnosticCatalog(value)) return { success: false as const };
   const parsed = AdminHealthResponseSchema.safeParse(value);
   if (!parsed.success) return parsed;
-  const ids = hasDiagnosticCatalog(value) ? value.checkIds : undefined;
+  const ids = parsed.data.checkIds;
   if (parsed.data.status !== "all" || parsed.data.error !== null ||
       parsed.data.results.length !== 0 || !Array.isArray(ids) ||
       ids.length !== FULL_CHECK_IDS.length ||
@@ -157,19 +157,17 @@ function parseDeepHealthCatalog(value: unknown) {
   return parsed;
 }
 
-function healthReadSchema(deep: boolean) {
-  const unfiltered = unfilteredDiagnosticSchema(AdminHealthResponseSchema);
-  return {
-    safeParse(value: unknown) {
-      if (hasDiagnosticCatalog(value)) {
-        // Operational reads never receive a catalog. A legacy direct deep
-        // read may show the valid idle catalog as unsupported, but a mixed
-        // or malformed envelope is an invalid receipt, not an all-clear.
-        return deep ? parseDeepHealthCatalog(value) : { success: false as const };
-      }
-      return unfiltered.safeParse(value);
-    },
-  };
+function parseIntegrityCatalog(value: unknown) {
+  if (!hasDiagnosticCatalog(value)) return { success: false as const };
+  const parsed = AdminIntegrityResponseSchema.safeParse(value);
+  if (!parsed.success) return parsed;
+  const { ran, results, checkIds } = parsed.data;
+  if (ran || results.length !== 0 || !Array.isArray(checkIds) ||
+      checkIds.length !== INTEGRITY_CHECK_IDS.length ||
+      !INTEGRITY_CHECK_IDS.every(id => checkIds.includes(id))) {
+    return { success: false as const };
+  }
+  return parsed;
 }
 
 export function getAdminHealth(
@@ -177,10 +175,11 @@ export function getAdminHealth(
   deep: boolean,
   signal?: AbortSignal,
 ): Promise<OpsResult<DiagnosticReceipt<AdminHealthResponse>>> {
+  if (deep) return collectAdminDeepHealth(fetchFn, signal);
   return validatedDiagnosticRead(
     fetchFn,
-    `/api/admin-read/ops/health${deep ? "?deep=1" : ""}`,
-    healthReadSchema(deep),
+    "/api/admin-read/ops/health",
+    selectedDiagnosticSchema(unfilteredDiagnosticSchema(AdminHealthResponseSchema)),
     signal,
   );
 }
@@ -217,16 +216,14 @@ export function getAdminWorkers(
     selectedDiagnosticSchema(AdminWorkersResponseSchema), signal);
 }
 
-/** U02c: never run whole-table integrity scans without explicit run=1.
- * CURRENT backend responds 501 for run=1 until MIG-0626 finishes per-check routes.
- */
+/** Never run integrity scans without explicit run=1; collect the canonical MIG-0626 catalog and per-check receipts serially. */
 export function getAdminIntegrity(
   fetchFn: OpsFetch,
   run: boolean,
   signal?: AbortSignal,
 ): Promise<OpsResult<DiagnosticReceipt<AdminIntegrityResponse>>> {
   if (!run) return Promise.resolve({ status: "ok", data: { ran: false, results: [] } });
-  return validatedDiagnosticRead(fetchFn, "/api/admin-read/ops/integrity?run=1", AdminIntegrityResponseSchema, signal);
+  return collectAdminIntegrity(fetchFn, signal);
 }
 
 // CURRENT runOperationalHealthChecks and Hono GET /ops/health return these five
@@ -337,12 +334,11 @@ function selectedDiagnosticSchema<T>(
 }
 
 /**
- * MIG-0736 U03a preparation: collect the pinned MIG-0626 (#505) deep-health
- * catalog and one receipt per allowlisted check, serially. NOT wired to the
- * screen until that API merges and protected-browser acceptance is possible.
- * Never return a partial diagnosis or run a server-supplied arbitrary ID.
+ * Collect the canonical MIG-0626 deep-health catalog and one receipt per
+ * allowlisted check, serially. Never return a partial diagnosis (including
+ * when like_count_drift returns HTTP 503) or run an arbitrary server ID.
  */
-export async function getAdminDeepHealthCandidate(
+async function collectAdminDeepHealth(
   fetchFn: OpsFetch,
   signal?: AbortSignal,
 ): Promise<OpsResult<DiagnosticReceipt<AdminHealthResponse>>> {
@@ -350,8 +346,6 @@ export async function getAdminDeepHealthCandidate(
     ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
   if (signal?.aborted) return { status: "unavailable" };
 
-  // The existing shared schema on main strips future checkIds. Validate the
-  // raw catalog against the pinned upstream allowlist before that stripping.
   const catalog = await validatedDiagnosticRead<AdminHealthResponse>(
     fetchFn, "/api/admin-read/ops/health?deep=1",
     { safeParse: parseDeepHealthCatalog }, signal,
@@ -368,10 +362,9 @@ export async function getAdminDeepHealthCandidate(
     );
     if (receipt.status !== "ok" || isInvalidDiagnosticReceipt(receipt.data)) return receipt;
     const { status, error, results: rows } = receipt.data;
-    // The pinned #505 mixed-group, Auth-like, slot-pair and retention checks
+    // The MIG-0626 mixed-group, like-drift, slot-pair and retention checks
     // return count and sample from one SQL receipt (retention settings are
     // separate). Do not impose this equality on legacy independent reads.
-    // Recheck this staged contract when MIG-0626 is integrated.
     if (status !== "all" || error !== null || rows.length !== 1 ||
         rows[0].id !== id || !isConsistentHealthResult(rows[0]) ||
         ((id === "reservation_group_user_mix" || id === "like_count_drift" ||
@@ -385,35 +378,12 @@ export async function getAdminDeepHealthCandidate(
   return { status: "ok", data: { status: "all", results, error: null } };
 }
 
-/**
- * MIG-0736 U03b preparation against the pinned #505 per-ID integrity API.
- * The future caller supplies the canonical merged AdminIntegrityResponseSchema;
- * main's pre-run-only schema is intentionally NOT replaced in this branch.
- * No mounted caller, schema fork, or new dependency.
- */
-type IntegrityCandidateRow = {
-  id: string;
-  area: string;
-  severity: "danger" | "warning" | "info";
-  count: number;
-  issues: readonly unknown[];
-  moreCount: number;
-};
+type IntegrityResultRow = AdminIntegrityResponse["results"][number];
 
-export type IntegrityCandidateResponse<R extends IntegrityCandidateRow> = {
-  ran: boolean;
-  results: R[];
-  checkIds?: string[];
-};
-
-export type IntegrityCandidateSchema<R extends IntegrityCandidateRow> = {
-  safeParse(value: unknown): { success: true; data: IntegrityCandidateResponse<R> } | { success: false };
-};
-
-// Match the exact staged MIG-0626 producer catalog. A check's severity and
+// Match the canonical MIG-0626 producer catalog. A check's severity and
 // area are defined by its ID, not by its finding count or server-supplied label.
 // Keep one ordered registry for the allowlist, collector and presentation gate.
-const INTEGRITY_CHECK_METADATA = new Map<string, Pick<IntegrityCandidateRow, "area" | "severity">>([
+const INTEGRITY_CHECK_METADATA = new Map<string, Pick<IntegrityResultRow, "area" | "severity">>([
   ["videos_primary_event_missing_event", { area: "videos", severity: "danger" }],
   ["videos_primary_event_not_in_video_events", { area: "videos", severity: "warning" }],
   ["videos_creator_x_missing", { area: "videos", severity: "danger" }],
@@ -458,7 +428,7 @@ const INTEGRITY_CHECK_IDS = [...INTEGRITY_CHECK_METADATA.keys()];
 // All return up to 50 samples except slots_duplicate_start_time (5).
 const INTEGRITY_OPTIONAL_IDS = new Set<string>(INTEGRITY_CHECK_IDS.filter(id => id.startsWith("staff_")));
 
-function isConsistentIntegrityRow(row: IntegrityCandidateRow, id: string): boolean {
+function isConsistentIntegrityRow(row: IntegrityResultRow, id: string): boolean {
   const sampleLimit = id === "slots_duplicate_start_time" ? 5 : 50;
   const metadata = INTEGRITY_CHECK_METADATA.get(id);
   return metadata !== undefined && row.id === id &&
@@ -470,7 +440,7 @@ function isConsistentIntegrityRow(row: IntegrityCandidateRow, id: string): boole
 }
 
 /** The collector emits every base check in order; staff zero rows are omitted. */
-export function hasCompleteIntegrityResults(results: readonly IntegrityCandidateRow[]): boolean {
+export function hasCompleteIntegrityResults(results: readonly IntegrityResultRow[]): boolean {
   let index = 0;
   for (const id of INTEGRITY_CHECK_IDS) {
     const row = results[index];
@@ -484,34 +454,28 @@ export function hasCompleteIntegrityResults(results: readonly IntegrityCandidate
   return index === results.length;
 }
 
-export async function getAdminIntegrityCandidate<R extends IntegrityCandidateRow>(
+/**
+ * Collect the canonical MIG-0626 integrity catalog and per-check results
+ * serially using AdminIntegrityResponseSchema. Any 503 unavailability
+ * (including the 100-row / 48 KiB custom-staff cap or 64 KiB envelope cap),
+ * denial, abort, or invalid receipt fails closed with no partial result.
+ */
+async function collectAdminIntegrity(
   fetchFn: OpsFetch,
-  schema: IntegrityCandidateSchema<R>,
   signal?: AbortSignal,
-): Promise<OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>>> {
-  const invalidReceipt = (): OpsResult<DiagnosticReceipt<IntegrityCandidateResponse<R>>> =>
+): Promise<OpsResult<DiagnosticReceipt<AdminIntegrityResponse>>> {
+  const invalidReceipt = (): OpsResult<DiagnosticReceipt<AdminIntegrityResponse>> =>
     ({ status: "ok", data: { diagnosticError: "invalid_receipt" } });
   if (signal?.aborted) return { status: "unavailable" };
 
-  const catalog = await validatedDiagnosticRead<IntegrityCandidateResponse<R>>(
-    fetchFn, "/api/admin-read/ops/integrity?run=1", {
-      safeParse(value: unknown) {
-        const parsed = schema.safeParse(value);
-        if (!parsed.success) return parsed;
-        const { ran, results, checkIds } = parsed.data;
-        if (ran || results.length !== 0 || !Array.isArray(checkIds) ||
-            checkIds.length !== INTEGRITY_CHECK_IDS.length ||
-            !INTEGRITY_CHECK_IDS.every(id => checkIds.includes(id))) {
-          return { success: false as const };
-        }
-        return parsed;
-      },
-    }, signal,
+  const catalog = await validatedDiagnosticRead<AdminIntegrityResponse>(
+    fetchFn, "/api/admin-read/ops/integrity?run=1",
+    { safeParse: parseIntegrityCatalog }, signal,
   );
   if (catalog.status !== "ok" || isInvalidDiagnosticReceipt(catalog.data)) return catalog;
 
-  const results: R[] = [];
-  const selectedSchema = selectedDiagnosticSchema(schema);
+  const results: IntegrityResultRow[] = [];
+  const selectedSchema = selectedDiagnosticSchema(AdminIntegrityResponseSchema);
   for (const id of INTEGRITY_CHECK_IDS) {
     if (signal?.aborted) return { status: "unavailable" };
     const receipt = await validatedDiagnosticRead(
