@@ -1,6 +1,13 @@
-// D-16-1 provisional: replace with @flamenode/contracts at merge
-/** MIG-0725 U03: pending X ID link requests and unmounted SA-090/091 transport. */
-import { ManageXLinkRequestsResponseSchema, type ManageXLinkRequestsResponse } from "@flamenode/contracts";
+/** MIG-0725 U03: pending X ID link requests and canonical MIG-0605 SA-090/091 transport. */
+import {
+  ManageXLinkRequestsResponseSchema,
+  XIdLinkApproveBodySchema,
+  XIdLinkRejectBodySchema,
+  XIdLinkReviewRequestIdSchema,
+  XIdLinkReviewResultSchema,
+  type ManageXLinkRequestsResponse,
+  type XIdLinkReviewResult,
+} from "@flamenode/contracts";
 import { getJson, type OpsFetch, type OpsResult } from "./read.js";
 import { send, type OpsWriteResult } from "./write.js";
 
@@ -38,18 +45,9 @@ export async function readManageXLinkRequests(
     ? { status: "ok", data: parsed.data } : { status: "unavailable" };
 }
 
-/** Provisional SA-090/091 result; matches MIG-0605's strict XIdLinkReviewResultSchema. */
-export type XIdLinkReviewResult = { ok: boolean; message?: string };
+/** Canonical SA-090/091 result from merged MIG-0605 (@flamenode/contracts). */
+export type { XIdLinkReviewResult };
 export type XIdLinkReviewWriteResult = OpsWriteResult<XIdLinkReviewResult> | { status: "forbidden" };
-
-function isReviewResult(value: unknown): value is XIdLinkReviewResult {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const data = value as Record<string, unknown>;
-  return Object.prototype.hasOwnProperty.call(data, "ok") &&
-    typeof data.ok === "boolean" &&
-    Object.keys(data).every((key) => key === "ok" || key === "message") &&
-    (data.message === undefined || typeof data.message === "string");
-}
 
 /** A queue row may be reviewed only if CURRENT's trimmed transport preserves its exact ID. */
 export function isExactReviewRequestId(id: string): boolean {
@@ -59,8 +57,8 @@ export function isExactReviewRequestId(id: string): boolean {
 }
 
 /**
- * Contract-first only. No mounted caller until MIG-0605 completes.
- * The API must authorize xid.link_requests and enforce its own CAS/audit.
+ * Canonical SA-090/091 transport wired to merged MIG-0605 routes.
+ * The API authorizes xid.link_requests and enforces its own CAS/audit.
  * Request identity belongs exclusively to the URL (D-16-1).
  */
 async function reviewXIdLinkRequest(
@@ -69,13 +67,16 @@ async function reviewXIdLinkRequest(
   action: "approve" | "reject",
   reason?: string,
 ): Promise<XIdLinkReviewWriteResult> {
-  const id = requestId.trim();
-  if (!id) return { status: "ok", data: { ok: false, message: "申請 ID がありません。" } };
+  const parsedId = XIdLinkReviewRequestIdSchema.safeParse(requestId);
+  if (!parsedId.success) return { status: "ok", data: { ok: false, message: "申請 ID がありません。" } };
+  const id = parsedId.data;
   // Literal dot segments are normalized by URL parsers, even when percent-encoded.
   if (id === "." || id === "..") return { status: "unavailable" };
   try {
     const path = "/api/xid/link-requests/" + encodeURIComponent(id) + "/" + action;
-    const body = action === "approve" ? {} : { reason: (reason ?? "").trim().slice(0, 500) };
+    const body = action === "approve"
+      ? XIdLinkApproveBodySchema.parse({})
+      : XIdLinkRejectBodySchema.parse({ reason });
     // Keep shared D-17-3 send() unchanged. For this privileged queue a 403
     // requires revalidation, irrespective of its body or provider message.
     let forbidden = false;
@@ -99,8 +100,9 @@ async function reviewXIdLinkRequest(
     }, "POST", path, body);
     if (forbidden) return { status: "forbidden" };
     if (result.status !== "ok") return result;
-    if (!isReviewResult(result.data)) return { status: "unavailable" };
-    return { status: "ok", data: { ok: result.data.ok, ...(result.data.message === undefined ? {} : { message: result.data.message }) } };
+    const parsed = XIdLinkReviewResultSchema.safeParse(result.data);
+    if (!parsed.success) return { status: "unavailable" };
+    return { status: "ok", data: parsed.data };
   } catch {
     return { status: "unavailable" };
   }
