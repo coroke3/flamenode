@@ -17,7 +17,8 @@ export function auditPreloaded(c: {
   get(key: "actorSnapshotJsonById"): PreloadedAuditContext["actorSnapshotJsonById"];
 }): PreloadedAuditContext {
   const getVar = c.get as (key: string) => unknown;
-  const user = getVar.call(c, "user") as { id?: unknown } | null | undefined;
+  const user = getVar.call(c, "user") as { id?: unknown; role?: unknown } | null | undefined;
+  const actorSnapshotJsonById = c.get("actorSnapshotJsonById");
   const approvedActorXUserId = getVar.call(c, "approvedActorXUserId");
   const approvedActorXPairs =
     typeof user?.id === "string" &&
@@ -26,10 +27,24 @@ export function auditPreloaded(c: {
     approvedActorXUserId.trim().length > 0
       ? new Set([actorXPairKey(user.id, approvedActorXUserId)])
       : undefined;
+  // Fail-closed: only surface preloaded actor identity when writeGuardMiddleware
+  // already verified this exact user id in the current request (setting
+  // actorSnapshotJsonById[user.id]) and the session holds a canonical role.
+  const actor =
+    typeof user?.id === "string" &&
+    user.id.length > 0 &&
+    (user.role === "admin" || user.role === "moderator" || user.role === "user") &&
+    actorSnapshotJsonById !== undefined &&
+    actorSnapshotJsonById !== null &&
+    typeof actorSnapshotJsonById === "object" &&
+    Object.prototype.hasOwnProperty.call(actorSnapshotJsonById, user.id)
+      ? { id: user.id, role: user.role }
+      : undefined;
   return {
     settings: c.get("auditSettings"),
-    actorSnapshotJsonById: c.get("actorSnapshotJsonById"),
+    actorSnapshotJsonById,
     ...(approvedActorXPairs ? { approvedActorXPairs } : {}),
+    ...(actor ? { actor } : {}),
   };
 }
 
