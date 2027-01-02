@@ -3,8 +3,12 @@
 // same chronological order, same-day, gap and consecutive sort_order rules, with window functions) so the event slots
 // (CURRENT reads them all) never travel to the Worker; this file maps that index to the configured part name.
 
+import { isJsonColumnWithinBytes } from "../context.ts";
+
+/** CURRENT parseEventPartsJson (ZERO_1102 S2: cap JSON.parse input at 64 KiB UTF-8). */
 export function parseEventPartsJson(value: string | null | undefined): string[] {
   if (!value) return [];
+  if (!isJsonColumnWithinBytes(value)) return [];
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) return [];
